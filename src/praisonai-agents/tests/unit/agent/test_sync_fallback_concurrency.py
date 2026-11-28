@@ -9,6 +9,7 @@ from praisonaiagents import llm
 from praisonaiagents.llm import error_classifier
 from praisonaiagents.hooks.types import HookEvent, HookResult
 from praisonaiagents.config.feature_configs import ExecutionConfig
+from praisonaiagents.compaction.strategy import CompactionStrategy
 
 
 @pytest.fixture(autouse=True)
@@ -113,3 +114,50 @@ def test_multiple_sync_fallbacks_keep_original_model(monkeypatch):
     assert agent.chat("go", stream=False) == "ok"
     assert models == ["gpt-primary", "gpt-backup", "gpt-final"]
     assert agent.llm == "gpt-primary"
+
+
+def test_sync_fallback_summarizes_with_its_own_dispatcher(monkeypatch):
+    calls = []
+
+    def response(content):
+        message = SimpleNamespace(content=content, tool_calls=None)
+        return SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="stop")], usage=None)
+
+    class Dispatcher:
+        def __init__(self, model):
+            self.model = model
+
+        def chat_completion(self, **kwargs):
+            calls.append(("chat", self.model))
+            if self.model == "gpt-primary":
+                raise ConnectionError("synthetic failure")
+            assert any("summarized history" in message["content"] for message in kwargs["messages"])
+            return response("ok")
+
+        async def achat_completion(self, **kwargs):
+            calls.append(("summary", self.model))
+            assert kwargs["messages"][0]["role"] == "user"
+            assert "old conversation" in kwargs["messages"][0]["content"]
+            return response("summarized history")
+
+    monkeypatch.setattr(llm, "create_llm_dispatcher", lambda **kwargs: Dispatcher(kwargs["model"]))
+    classification = SimpleNamespace(should_compress_context=False, should_rotate_credential=False,
+                                     should_fallback_model=True, is_retryable=False, backoff_seconds=0,
+                                     error_category="provider_down", user_message="unavailable")
+    monkeypatch.setattr(error_classifier, "classify_llm_error", lambda *args, **kwargs: classification)
+    agent = Agent(
+        name="worker", instructions="work", model="gpt-primary", fallback_models=["gpt-backup"],
+        output="silent", retry=False, rules=False,
+        execution=ExecutionConfig(context_compaction=True, compaction_strategy=CompactionStrategy.LLM_SUMMARIZE),
+    )
+    monkeypatch.setattr(agent, "_resolve_compaction_max_tokens",
+                        lambda config, model=None: 500 if model == "gpt-backup" else 100_000)
+    for _ in range(4):
+        agent.chat_history.extend([
+            {"role": "user", "content": "old conversation " * 75},
+            {"role": "assistant", "content": "previous answer"},
+        ])
+
+    assert agent.chat("go", stream=False) == "ok"
+    assert calls == [("chat", "gpt-primary"), ("summary", "gpt-backup"), ("chat", "gpt-backup")]
+    assert agent.llm == agent._unified_dispatcher.model == "gpt-primary"

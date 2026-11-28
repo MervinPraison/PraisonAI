@@ -2710,7 +2710,8 @@ Your Role: {self.role}"""
         # --- Context compaction (opt-in via ExecutionConfig.context_compaction) ---
         # Compacts message history before sending to LLM. Zero overhead when disabled.
         from ..hooks import HookEvent as _HookEvent
-        self._apply_context_compaction(messages, _HookEvent, **model_override)
+        compaction_override = {"_dispatcher": _dispatcher} if _dispatcher is not None else {}
+        self._apply_context_compaction(messages, _HookEvent, **model_override, **compaction_override)
 
         # Trigger BEFORE_LLM hook
         # Only build the input if a BEFORE_LLM hook is actually registered
@@ -6949,7 +6950,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         finally:
             _stream_traced_agent.reset(_traced)
 
-    def _create_llm_summarize_function(self):
+    def _create_llm_summarize_function(self, *, _dispatcher=None):
         """
         Create an async LLM summarization function for context compaction.
         
@@ -6969,6 +6970,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     tools=None,  # No tools for summarization
                     stream=False,  # No streaming for internal summarization
                     emit_events=False,  # Don't emit events for internal calls
+                    _dispatcher=_dispatcher,
                 )
                 
                 # Extract the content from response using existing method
@@ -7006,7 +7008,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         except Exception:
             return 8000
 
-    def _apply_context_compaction(self, messages, hook_event_class, model=None):
+    def _apply_context_compaction(self, messages, hook_event_class, model=None, *, _dispatcher=None):
         """
         Apply context compaction to messages if enabled (sync version).
         
@@ -7033,7 +7035,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             _llm_fn = None
             if _strategy == CompactionStrategy.LLM_SUMMARIZE:
                 try:
-                    _llm_fn = self._create_llm_summarize_function()
+                    _llm_fn = self._create_llm_summarize_function(_dispatcher=_dispatcher)
                 except Exception as e:
                     logger.warning(f"Failed to create LLM summarize function: {e}")
             
