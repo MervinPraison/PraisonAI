@@ -373,7 +373,9 @@ def _parse_json_output(output: Any, step_name: str = "step") -> Any:
     logger.debug(f"Could not parse JSON from step '{step_name}' output")
     return output
 
-def _substitute_action_variables(action: str, all_variables: dict, previous_output: Any, task_input: str) -> str:
+def _substitute_action_variables(
+    action: str, all_variables: dict, previous_output: Any, task_input: str, *, append_context: bool = True
+) -> str:
     """
     Substitute templating placeholders in a prompt/action string.
 
@@ -381,7 +383,7 @@ def _substitute_action_variables(action: str, all_variables: dict, previous_outp
     - ``{{key}}`` substitution for each key/value in ``all_variables``
     - ``{{previous_output}}`` in-place replacement when present, otherwise
       appending a "Context from previous step" section (only if there is a
-      previous output)
+      previous output and context is enabled)
     - ``{{input}}`` substitution
 
     Returns the rendered action string.
@@ -391,7 +393,7 @@ def _substitute_action_variables(action: str, all_variables: dict, previous_outp
     if previous_output:
         if "{{previous_output}}" in action:
             action = action.replace("{{previous_output}}", str(previous_output))
-        else:
+        elif append_context:
             # Auto-append context if not explicitly referenced
             action = f"{action}\n\nContext from previous step:\n{previous_output}"
     return action.replace("{{input}}", task_input)
@@ -2271,7 +2273,8 @@ class AgentFlow:
                         if agent_class_name in ('AudioAgent', 'VideoAgent', 'ImageAgent', 'OCRAgent', 'DeepResearchAgent'):
                             # Use specialized agent dispatch
                             output = self._execute_specialized_agent(
-                                step.agent, agent_class_name, action, step, all_variables, stream
+                                step.agent, agent_class_name, action, step, all_variables, stream,
+                                previous_output=previous_output,
                             )
                         else:
                             # Standard Agent with chat() method
@@ -3031,7 +3034,9 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
         action: str,
         step: 'Task',
         variables: Dict[str, Any],
-        stream: bool
+        stream: bool,
+        *,
+        previous_output: Any,
     ) -> Any:
         """
         Execute a specialized agent (AudioAgent, VideoAgent, ImageAgent, OCRAgent).
@@ -3046,15 +3051,18 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
             step: The workflow step containing additional config
             variables: Current workflow variables
             stream: Whether to stream output
+            previous_output: Output available for explicit action placeholders
             
         Returns:
             Output from the agent execution
         """
-        # Get yaml_action which specifies the method to call
-        yaml_action = _substitute_action_variables(step.action or action, variables, None, variables.get('input', ''))
-        
         # AudioAgent - TTS (speech) or STT (transcribe)
         if agent_class_name == 'AudioAgent':
+            # Use the rendered command without the contextual prompt suffix.
+            task_input = variables.get('input', '')
+            yaml_action = _substitute_action_variables(
+                step.action or task_input, variables, previous_output, task_input, append_context=False
+            )
             if yaml_action == 'speech' or 'speech' in yaml_action.lower():
                 # Text-to-Speech
                 text = variables.get('text', action)
@@ -3541,7 +3549,8 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                 # Check if this is a specialized agent (AudioAgent, VideoAgent, ImageAgent, OCRAgent)
                 agent_class_name = agent.__class__.__name__
                 out = self._execute_specialized_agent(
-                    agent, agent_class_name, action, normalized, all_variables, stream
+                    agent, agent_class_name, action, normalized, all_variables, stream,
+                    previous_output=previous_output,
                 )
                 # Parse JSON output if output_json was requested
                 step_output_json = getattr(normalized, '_output_json', None)

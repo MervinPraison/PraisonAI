@@ -1,5 +1,7 @@
 """Each YAML occurrence of an agent owns its step settings."""
 
+from textwrap import indent
+
 import pytest
 
 from praisonaiagents.agent.agent import Agent
@@ -153,19 +155,34 @@ def test_route_executes_reused_agent_without_stale_action(monkeypatch, tmp_path)
     assert calls[1].startswith('topic')
 
 
-def test_reused_audio_agent_dispatches_each_action(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    ('listen_step', 'first_output', 'workflow_input', 'parallel'),
+    [
+        ('    action: transcribe', 'previous speech output', 'topic', False),
+        ('    action: transcribe', 'previous speech output', 'topic', True),
+        ('    action: "{{previous_output}}"', 'transcribe', 'topic', False),
+        ('    action: "{{previous_output}}"', 'transcribe', 'topic', True),
+        ('', 'transcribe', 'topic', False),
+        ('', 'previous speech output', 'transcribe', True),
+    ],
+)
+def test_reused_audio_agent_dispatches_each_action(
+    monkeypatch, tmp_path, listen_step, first_output, workflow_input, parallel
+):
     from praisonaiagents.agent.audio_agent import AudioAgent
     monkeypatch.chdir(tmp_path)
     calls = []
-    monkeypatch.setattr(AudioAgent, 'speech', lambda self, *a, **kw: calls.append('speech') or 'speech.wav')
+    monkeypatch.setattr(AudioAgent, 'speech', lambda self, *a, **kw: calls.append('speech') or first_output)
     monkeypatch.setattr(AudioAgent, 'transcribe', lambda self, *a, **kw: calls.append('transcribe') or 'text')
+    listen = '  - agent: speaker\n    name: listen\n' + listen_step
+    if parallel:
+        listen = '  - parallel:\n' + indent(listen, '    ')
     wf = YAMLWorkflowParser().parse_string('''
 name: audio-reuse
 agents:
   speaker: {agent: AudioAgent, role: Speaker, goal: Speak, llm: openai/tts-1}
 steps:
   - {agent: speaker, name: speak, action: speech}
-  - {agent: speaker, name: listen, action: transcribe}
-''')
-    assert wf.start('topic')['status'] == 'completed'
+''' + listen)
+    assert wf.start(workflow_input)['status'] == 'completed'
     assert calls == ['speech', 'transcribe']
