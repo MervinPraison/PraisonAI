@@ -213,6 +213,8 @@ def _timestamp_fresh(timestamp: Optional[str], tolerance_seconds: float) -> bool
         ts = float(str(timestamp).strip())
     except (TypeError, ValueError):
         return False
+    if not math.isfinite(ts):
+        return False
     return abs(time.time() - ts) <= tolerance_seconds
 
 
@@ -258,7 +260,12 @@ def verify_webhook_signature(
         ``True`` only if a non-empty signature matches the computed HMAC using a
         constant-time comparison (and, when enforced, the timestamp is fresh).
     """
-    if not secret or not signature or scheme not in SIGNATURE_SCHEMES:
+    if (
+        not secret
+        or not isinstance(signature, str)
+        or not signature
+        or scheme not in SIGNATURE_SCHEMES
+    ):
         return False
 
     candidates = [signature]
@@ -290,13 +297,19 @@ def verify_webhook_signature(
 
     if prefix:
         computed = f"{prefix}{computed}"
+    computed_bytes = computed.encode("utf-8")
     matched = False
     for provided in candidates:
         if not prefix and scheme != "hmac_base64" and "=" in provided \
                 and provided.split("=", 1)[0].isalnum():
             provided = provided.split("=", 1)[1]
         # Evaluate every candidate so timing does not reveal which one matched.
-        matched |= hmac.compare_digest(computed, provided)
+        # Encode to bytes so non-ASCII signature headers fail closed instead of
+        # raising TypeError from hmac.compare_digest on str.
+        matched |= hmac.compare_digest(
+            computed_bytes,
+            provided.encode("utf-8", "surrogatepass"),
+        )
     return matched
 
 

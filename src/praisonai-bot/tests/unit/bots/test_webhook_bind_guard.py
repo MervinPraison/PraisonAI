@@ -123,3 +123,18 @@ def test_placeholder_key_never_verifies():
     assert verify_hmac(key, body, sig) is False
     real = hmac.new(b"real", body, hashlib.sha256).hexdigest()
     assert verify_hmac("real", body, real) is True
+
+
+@pytest.mark.parametrize(
+    ("sig", "prefix"),
+    [
+        ("caf\xe9", None),
+        ("sha256=caf\xe9", "sha256="),
+        ("\ud800", None),
+        (123, None),
+        (["abc"], "sha256="),
+    ],
+)
+def test_verify_hmac_fails_closed_on_non_ascii_and_non_str(sig, prefix):
+    """Non-ASCII or non-str signatures must return False instead of raising."""
+    assert verify_hmac("s3cr3t", b'{"x": 1}', sig, prefix=prefix) is False

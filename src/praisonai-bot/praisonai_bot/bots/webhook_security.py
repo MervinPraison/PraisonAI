@@ -106,7 +106,7 @@ def verify_hmac(
         constant-time comparison. Fail-closed: a missing secret/signature or an
         unknown ``digest`` algorithm returns False (never raises).
     """
-    if not configured_secret(secret) or not signature:
+    if not configured_secret(secret) or not isinstance(signature, str) or not signature:
         return False
 
     secret_bytes = secret.encode() if isinstance(secret, str) else secret
@@ -127,13 +127,19 @@ def verify_hmac(
     provided = signature
     if prefix:
         expected = f"{prefix}{computed}"
-        return hmac.compare_digest(expected, provided)
+        return hmac.compare_digest(
+            expected.encode("utf-8"),
+            provided.encode("utf-8", "surrogatepass"),
+        )
 
     # Tolerate an "algo=" style prefix on the provided signature.
     if "=" in provided and provided.split("=", 1)[0].isalnum():
         provided = provided.split("=", 1)[1]
 
-    return hmac.compare_digest(computed, provided)
+    return hmac.compare_digest(
+        computed.encode("utf-8"),
+        provided.encode("utf-8", "surrogatepass"),
+    )
 
 
 def _first_header(headers: Mapping[str, str], names: Iterable[str]) -> Optional[str]:

@@ -154,3 +154,39 @@ def test_resolve_message_fences_payload_and_escapes_fence_closer():
     # Exactly one real closer (the fence's own), the smuggled one is escaped.
     assert msg.count("</external_request_payload>") == 1
     assert "&lt;/external_request_payload&gt;" in msg
+
+
+@pytest.mark.parametrize(
+    ("sig", "kwargs"),
+    [
+        ("caf\xe9", {}),
+        ("sha256=caf\xe9", {"prefix": "sha256="}),
+        ("\ud800", {}),
+        ("t=1700000000,v1=caf\xe9", {"scheme": "structured"}),
+        (123, {}),
+        (["abc"], {}),
+    ],
+)
+def test_verify_webhook_signature_fails_closed_on_non_ascii_and_non_str(sig, kwargs):
+    """Non-ASCII or non-str signatures must return False instead of raising."""
+    assert verify_webhook_signature("s3cr3t", b'{"a":1}', sig, **kwargs) is False
+
+
+def test_verify_webhook_signature_rejects_non_finite_timestamp():
+    """Non-finite timestamps (nan/inf) must fail closed even with infinite tolerance."""
+    secret = "s3cr3t"
+    body = b'{"a":1}'
+    for bad_ts in ("nan", "inf", "-inf"):
+        signed_payload = f"{bad_ts}.".encode() + body
+        sig = hmac.new(secret.encode(), signed_payload, "sha256").hexdigest()
+        assert (
+            verify_webhook_signature(
+                secret,
+                body,
+                sig,
+                scheme="hmac_timestamped",
+                timestamp=bad_ts,
+                tolerance_seconds=float("inf"),
+            )
+            is False
+        )
