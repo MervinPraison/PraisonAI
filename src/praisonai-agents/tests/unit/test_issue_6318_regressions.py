@@ -73,14 +73,24 @@ def test_rag_dedup_keeps_chunks_sharing_long_prefix():
 
 
 
-def test_artifact_list_uses_normalized_directory_names(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("agent_id", "run_id", "agent_dir_name", "run_dir_name"),
+    [
+        ("team:researcher", "run:daily", "team_researcher", "run_daily"),
+        # Drive-relative ids: on Windows, root / "C:outside" leaves the store root.
+        ("C:outside", "D:daily", "C_outside", "D_daily"),
+    ],
+)
+def test_artifact_list_uses_normalized_directory_names(
+    tmp_path, monkeypatch, agent_id, run_id, agent_dir_name, run_dir_name,
+):
     store = FileSystemArtifactStore(base_dir=str(tmp_path))
     metadata = ArtifactMetadata(
-        agent_id="team:researcher", run_id="run:daily", tool_name="lookup", turn_id=1,
+        agent_id=agent_id, run_id=run_id, tool_name="lookup", turn_id=1,
     )
     artifact = store.store("result", metadata)
-    agent_dir = tmp_path / "team_researcher"
-    lookup_dirs = {agent_dir, agent_dir / "run_daily"}
+    agent_dir = tmp_path / agent_dir_name
+    lookup_dirs = {agent_dir, agent_dir / run_dir_name}
     is_dir = Path.is_dir
 
     def check_directory(path):
