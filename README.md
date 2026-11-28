@@ -403,6 +403,15 @@ Sandboxes shut themselves down when idle (`auto_shutdown`, `idle_timeout_s`), an
   </picture>
 </p>
 
+**PraisonAI Ship (OpenShip).** From feature branch to reviewed, CI-green draft PR on any LLM or local Ollama, while you keep the merge. [Quickstart](products/openship/) · [Docs](https://praison.ai/docs/features/openship)
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/images/readme/praisonai-ship-dark.svg" />
+    <img src=".github/images/readme/praisonai-ship-light.svg" alt="PraisonAI Ship (OpenShip) four-step flow on any LLM or local Ollama: 01 Ship PR with secret guard and AI PR text, 02 Self-Review on lockfile-filtered diff with typed findings, 03 PR Steward fixing CI, conflicts and threads up to a 3-try cap, and 04 Approvals and Merge using .praisonai/approvals.yml where a human always merges, with a changes requested loop back to PR Steward." width="880" />
+  </picture>
+</p>
+
 **One agent turn.** What happens between your prompt and the answer, and what stops it. [Docs](https://praison.ai/docs/features/doom-loop-detection)
 
 <p align="center">
