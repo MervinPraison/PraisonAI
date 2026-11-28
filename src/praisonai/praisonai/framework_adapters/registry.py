@@ -36,6 +36,10 @@ _BUILTIN_ADAPTERS = {
     "praisonai": _praisonai_loader,
 }
 
+class _UnsupportedAG2AdapterError(ValueError):
+    """The wrapper has no executable AG2 adapter."""
+
+
 class FrameworkAdapterRegistry(PluginRegistry[FrameworkAdapter]):
     """
     Registry for framework adapters.
@@ -205,6 +209,29 @@ class FrameworkAdapterRegistry(PluginRegistry[FrameworkAdapter]):
                 )
         self._validated_classes.add(cls)
 
+    def resolve(self, name: str) -> Type[FrameworkAdapter]:
+        """Resolve a registered framework, excluding the two known AG2 stubs."""
+        if name.lower() != "ag2":
+            return super().resolve(name)
+        if self.has(name):
+            adapter = super().resolve(name)
+            if not (
+                getattr(adapter, "__name__", None) == "AG2Adapter"
+                and adapter.__module__ in {
+                    "praisonai.framework_adapters.autogen_adapter",
+                    "praisonai_frameworks.autogen.adapter_ag2",
+                }
+                and getattr(adapter, "implemented", True) is False
+            ):
+                return adapter
+
+        choices = ", ".join(other for other in self.list_names() if other != "ag2")
+        raise _UnsupportedAG2AdapterError(
+            f"Framework {name!r} requires an implemented adapter. "
+            "The AG2 adapter shipped by PraisonAI is a stub. "
+            f"Registered alternatives: {choices or 'none'}."
+        )
+
     def create(self, name: str, *args, **kwargs):
         """Create an adapter instance with protocol validation.
 
@@ -295,6 +322,8 @@ class FrameworkAdapterRegistry(PluginRegistry[FrameworkAdapter]):
             # after the cool-down; only a POSITIVE result is memoised for the
             # process lifetime (an installed framework does not vanish).
             transient = not ok
+        except _UnsupportedAG2AdapterError:
+            return False  # A working adapter can still be registered at runtime.
         except (ValueError, TypeError):
             # Structural failure (bad name / bad adapter shape): permanent —
             # re-probing cannot change a mis-registered adapter.
@@ -357,16 +386,26 @@ def list_framework_choices(*, include_unavailable: bool = False) -> list[str]:
     validated (argparse ``choices``, doctor checks, etc.).
 
     Args:
-        include_unavailable: When True, return every registered adapter name;
-            otherwise only those reporting availability.
+        include_unavailable: When True, include registered adapters with
+            missing dependencies. The known AG2 stub is omitted in both modes.
 
     Returns:
         Sorted list of framework adapter names.
     """
     registry = get_default_registry()
-    if include_unavailable:
-        return sorted(registry.list_names())
-    return registry.list_available_frameworks()
+    if not include_unavailable:
+        return registry.list_available_frameworks()
+
+    names = sorted(registry.list_names())
+    if "ag2" in names:
+        try:
+            registry.resolve("ag2")
+        except _UnsupportedAG2AdapterError:
+            names.remove("ag2")
+        except Exception:
+            # A plugin's import must not prevent an unrelated CLI command.
+            logger.debug("Could not inspect the registered AG2 adapter", exc_info=True)
+    return names
 
 
 def list_available_frameworks() -> list[str]:
