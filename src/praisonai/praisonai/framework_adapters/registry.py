@@ -36,16 +36,9 @@ _BUILTIN_ADAPTERS = {
     "praisonai": _praisonai_loader,
 }
 
-# Frameworks that were once accepted but whose adapter is an unimplemented
-# stub, so accepting the name only leads users into a dead end. ``ag2`` is
-# removed (see https://github.com/MervinPraison/PraisonAI/issues/6661):
-# AG2Adapter has ``implemented = False`` here and in praisonai-frameworks,
-# and AgentsGenerator._run_ag2 was removed, so no install can make
-# framework='ag2' run. Reject the name with a clear error naming the
-# supported frameworks instead of an install hint.
-REMOVED_FRAMEWORKS: dict[str, str] = {
-    "ag2": "the AG2 adapter is not implemented",
-}
+class _UnsupportedAG2AdapterError(ValueError):
+    """The wrapper has no executable AG2 adapter."""
+
 
 class FrameworkAdapterRegistry(PluginRegistry[FrameworkAdapter]):
     """
@@ -216,6 +209,29 @@ class FrameworkAdapterRegistry(PluginRegistry[FrameworkAdapter]):
                 )
         self._validated_classes.add(cls)
 
+    def resolve(self, name: str) -> Type[FrameworkAdapter]:
+        """Resolve a registered framework, excluding the two known AG2 stubs."""
+        if name.lower() != "ag2":
+            return super().resolve(name)
+        if self.has(name):
+            adapter = super().resolve(name)
+            if not (
+                getattr(adapter, "__name__", None) == "AG2Adapter"
+                and adapter.__module__ in {
+                    "praisonai.framework_adapters.autogen_adapter",
+                    "praisonai_frameworks.autogen.adapter_ag2",
+                }
+                and getattr(adapter, "implemented", True) is False
+            ):
+                return adapter
+
+        choices = ", ".join(other for other in self.list_names() if other != "ag2")
+        raise _UnsupportedAG2AdapterError(
+            f"Framework {name!r} requires an implemented adapter. "
+            "The AG2 adapter shipped by PraisonAI is a stub. "
+            f"Registered alternatives: {choices or 'none'}."
+        )
+
     def create(self, name: str, *args, **kwargs):
         """Create an adapter instance with protocol validation.
 
@@ -224,9 +240,6 @@ class FrameworkAdapterRegistry(PluginRegistry[FrameworkAdapter]):
         *owning* registry rather than reaching into the process-default one,
         honouring the ``adapter_registry`` DI seam for multi-tenant/test setups.
         """
-        message = removed_framework_message(name, registry=self)
-        if message is not None:
-            raise ValueError(message)
         adapter = super().create(name, *args, **kwargs)
         try:
             adapter._owning_registry = self
@@ -309,6 +322,8 @@ class FrameworkAdapterRegistry(PluginRegistry[FrameworkAdapter]):
             # after the cool-down; only a POSITIVE result is memoised for the
             # process lifetime (an installed framework does not vanish).
             transient = not ok
+        except _UnsupportedAG2AdapterError:
+            return False  # A working adapter can still be registered at runtime.
         except (ValueError, TypeError):
             # Structural failure (bad name / bad adapter shape): permanent —
             # re-probing cannot change a mis-registered adapter.
@@ -356,53 +371,6 @@ class FrameworkAdapterRegistry(PluginRegistry[FrameworkAdapter]):
                 self._avail_cache.pop(name.lower(), None)
 
 
-def removed_framework_message(name: str, *, registry: Optional[FrameworkAdapterRegistry] = None) -> Optional[str]:
-    """Clear rejection message for a removed framework name, or ``None``.
-
-    A removed framework (see :data:`REMOVED_FRAMEWORKS`) must fail with an
-    error naming the supported frameworks, never with an install hint:
-    installing the extra cannot make it run. The supported list comes from
-    the given registry when available, falling back to the default priority
-    (so mocked registries in tests still get a usable message).
-    """
-    reason = REMOVED_FRAMEWORKS.get(str(name).strip().lower())
-    if reason is None:
-        return None
-    supported = ""
-    supported_names: list[str] = []
-    if registry is not None:
-        try:
-            names = registry.list_registered()
-        except Exception:  # noqa: BLE001 -- mocked/partial registries
-            names = []
-        if names:
-            try:
-                # Removed frameworks are never valid choices, even when a
-                # third-party entry point still registers one (same filter
-                # list_framework_choices() applies).
-                supported_names = sorted(
-                    n for n in names if str(n).lower() not in REMOVED_FRAMEWORKS
-                )
-                supported = ", ".join(supported_names)
-            except Exception:  # noqa: BLE001 -- non-iterable mock
-                supported = ""
-    if not supported:
-        supported = ", ".join(FrameworkAdapterRegistry.DEFAULT_PRIORITY)
-        supported_names = list(FrameworkAdapterRegistry.DEFAULT_PRIORITY)
-    # Only point at autogen when it is actually among the supported names;
-    # otherwise the message suggests a framework the user may not have.
-    suggestion = (
-        " Use framework='autogen' instead."
-        if "autogen" in supported_names
-        else ""
-    )
-    return (
-        f"Framework '{name}' is not supported: {reason} "
-        f"(see https://github.com/MervinPraison/PraisonAI/issues/6661). "
-        f"Supported frameworks: {supported}.{suggestion}"
-    )
-
-
 # Default registry access - replaced by FrameworkAdapterRegistry.default()
 def get_default_registry() -> FrameworkAdapterRegistry:
     """Return the process-default registry. Prefer DI; use this only at the edge."""
@@ -418,20 +386,26 @@ def list_framework_choices(*, include_unavailable: bool = False) -> list[str]:
     validated (argparse ``choices``, doctor checks, etc.).
 
     Args:
-        include_unavailable: When True, return every registered adapter name;
-            otherwise only those reporting availability.
+        include_unavailable: When True, include registered adapters with
+            missing dependencies. The known AG2 stub is omitted in both modes.
 
     Returns:
         Sorted list of framework adapter names.
     """
     registry = get_default_registry()
-    if include_unavailable:
-        names = registry.list_names()
-    else:
-        names = registry.list_available_frameworks()
-    # Removed frameworks (e.g. 'ag2', #6661) are not accepted values even when
-    # a third-party package still registers an adapter under the name.
-    return sorted(name for name in names if name.lower() not in REMOVED_FRAMEWORKS)
+    if not include_unavailable:
+        return registry.list_available_frameworks()
+
+    names = sorted(registry.list_names())
+    if "ag2" in names:
+        try:
+            registry.resolve("ag2")
+        except _UnsupportedAG2AdapterError:
+            names.remove("ag2")
+        except Exception:
+            # A plugin's import must not prevent an unrelated CLI command.
+            logger.debug("Could not inspect the registered AG2 adapter", exc_info=True)
+    return names
 
 
 def list_available_frameworks() -> list[str]:

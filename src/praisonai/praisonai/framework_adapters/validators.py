@@ -5,7 +5,7 @@ Provides early validation of framework availability to fail fast at CLI entry
 rather than inside run() methods after expensive setup work.
 """
 
-from .registry import get_default_registry, get_install_hint, removed_framework_message
+from .registry import _UnsupportedAG2AdapterError, get_default_registry, get_install_hint
 
 
 def assert_framework_available(name: str, *, registry=None) -> None:
@@ -24,15 +24,6 @@ def assert_framework_available(name: str, *, registry=None) -> None:
     """
     registry = registry or get_default_registry()
 
-    # Removed frameworks (e.g. 'ag2', #6661) are rejected with a clear error
-    # naming the supported frameworks. Checking before the availability probe
-    # keeps the generic install hint below from telling users to
-    # `pip install 'praisonai-frameworks[ag2]'`, which cannot help: the AG2
-    # adapter is an unimplemented stub.
-    message = removed_framework_message(name, registry=registry)
-    if message is not None:
-        raise ImportError(message)
-
     if registry.is_available(name):
         return
 
@@ -46,6 +37,14 @@ def assert_framework_available(name: str, *, registry=None) -> None:
     default_registry = get_default_registry()
     if registry is not default_registry and default_registry.is_available(name):
         return
+
+    if name.lower() == "ag2":
+        try:
+            registry.resolve(name)
+        except _UnsupportedAG2AdapterError as exc:
+            raise ImportError(str(exc)) from exc
+        except (ValueError, ImportError):
+            pass  # Preserve the install hint for an unavailable third-party adapter.
 
     hint = get_install_hint(name, registry=registry)
     raise ImportError(

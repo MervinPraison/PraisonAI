@@ -75,6 +75,18 @@ def classify_unknown_command(command: Optional[str], special_commands: Sequence[
     return None
 
 
+def _validate_framework_option(name: str) -> str:
+    if name.lower() == "ag2":
+        from praisonai.framework_adapters.validators import assert_framework_available
+
+        try:
+            assert_framework_available(name)
+        except ImportError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from exc
+        return "ag2"
+    return name
+
+
 def build_argument_parser(in_test_env: bool):
     """Build ArgumentParser and parse argv. Returns (args, unknown_args, special_commands)."""
     special_commands = list(LEGACY_SPECIAL_COMMANDS)
@@ -91,6 +103,7 @@ def build_argument_parser(in_test_env: bool):
         _framework_choices = ["autogen", "crewai", "praisonai"]
     parser.add_argument(
         "--framework",
+        type=_validate_framework_option,
         choices=_framework_choices,
         help="Specify the agent framework (discovered from installed adapters)",
     )
