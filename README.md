@@ -165,6 +165,9 @@ vLLM and LM Studio work the same way: use `hosted_vllm/` (vLLM) or `lm_studio/` 
 </tr>
 </table>
 
+> **Open Products** — Built directly on PraisonAI with zero duplicated code:
+> **[PraisonAI Ship](products/openship/)** *(OpenShip)* — open-source PR shipping, self-review, PR Steward, and declarative `.praisonai/approvals.yml` on any LLM or local Ollama (draft PRs only; never merges). Browse all [`products/`](products/).
+
 ## The Five-Layer Agent Stack
 
 Most frameworks hand you one or two layers and leave the rest as homework. PraisonAI covers **all five** — plus the outer layer that decides *where* your agent actually runs.
@@ -388,6 +391,24 @@ Sandboxes shut themselves down when idle (`auto_shutdown`, `idle_timeout_s`), an
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/images/readme/multi-agent-patterns-dark.svg" />
     <img src=".github/images/readme/multi-agent-patterns-light.svg" alt="An AgentFlow runs steps in order, and seven patterns change how: route picks one branch, parallel runs steps at once, loop runs once per item, repeat runs until a condition holds, when or If branches on a check, include reuses another flow, and handoffs pass work to another agent." width="880" />
+  </picture>
+</p>
+
+**Agent teams.** One `AgentTeam`, three ways to run the same tasks: in order, under a manager agent, or as a workflow. [Docs](https://praison.ai/docs/concepts/process)
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/images/readme/agent-team-dark.svg" />
+    <img src=".github/images/readme/agent-team-light.svg" alt="AgentTeam runs the same tasks three ways. Sequential: Research, Write and Review run in list order. Hierarchical: a manager agent tells each agent to execute or stop and reads their status back. Workflow: a start task, a decision that routes to Publish or Revise, and Revise routes back to the start." width="880" />
+  </picture>
+</p>
+
+**PraisonAI Ship (OpenShip).** From feature branch to reviewed, CI-green draft PR on any LLM or local Ollama, while you keep the merge. [Quickstart](products/openship/) · [Docs](https://praison.ai/docs/features/openship)
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/images/readme/praisonai-ship-dark.svg" />
+    <img src=".github/images/readme/praisonai-ship-light.svg" alt="PraisonAI Ship (OpenShip) four-step flow on any LLM or local Ollama: 01 Ship PR with secret guard and AI PR text, 02 Self-Review on lockfile-filtered diff with typed findings, 03 PR Steward fixing CI, conflicts and threads up to a 3-try cap, and 04 Approvals and Merge using .praisonai/approvals.yml where a human always merges, with a changes requested loop back to PR Steward." width="880" />
   </picture>
 </p>
 
