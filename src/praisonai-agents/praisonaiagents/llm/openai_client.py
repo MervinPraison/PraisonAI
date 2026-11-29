@@ -10,7 +10,7 @@ import base64
 import logging
 import mimetypes
 from praisonaiagents._logging import get_logger
-from ._helpers import inject_steering, usage_detail, usage_value
+from ._helpers import _captured_tool_turns, inject_steering, usage_detail, usage_value
 import time
 import json
 import asyncio
@@ -2218,6 +2218,7 @@ class OpenAIClient:
         # turns and the graceful wrap-up control message) never leak back into
         # the caller's conversation history and pollute subsequent turns.
         messages = list(messages)
+        initial_len = len(messages)
         
         # Format tools for OpenAI API
         formatted_tools = self.format_tools(tools)
@@ -2557,6 +2558,12 @@ class OpenAIClient:
 
         # Usage is recorded per iteration inside the loop above so every billed
         # completion (including intermediate tool-call rounds) is accounted for.
+        captured = _captured_tool_turns.get()
+        if captured is not None and final_response is not None:
+            captured.append((final_response, [
+                message for message in messages[initial_len:]
+                if message.get("tool_calls") or message.get("role") == "tool"
+            ]))
         return final_response
         
     def chat_completion_with_tools_stream(
