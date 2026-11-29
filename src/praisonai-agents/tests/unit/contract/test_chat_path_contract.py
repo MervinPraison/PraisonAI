@@ -14,6 +14,7 @@ are the remaining drift list.
 """
 
 import asyncio
+import io
 import itertools
 import json
 import threading
@@ -33,7 +34,7 @@ ENDPOINT = {"openai_client": "/chat/completions", "litellm_chat": "/chat/complet
 
 REQUESTS = []  # (path, request body) for every call that reached the stub
 STATE = {"fail": False, "delay": 0.0, "filter_chunk": False, "tool_rounds": 1,
-         "ignore_tools": False}
+         "ignore_tools": False, "reject_stream": False}
 _ERR = {"error": {"message": "Incorrect API key provided", "type": "invalid_request_error",
                   "code": "invalid_api_key"}}
 USAGE_IN, USAGE_OUT = 7, 3
@@ -104,6 +105,8 @@ class _Handler(BaseHTTPRequestHandler):
                 events.append({"type": "response.output_item.done", "output_index": i, "item": item})
             events.append({"type": "response.completed", "response": resp})
             return self._send(200, _sse(events), "text/event-stream")
+        if STATE["reject_stream"] and req.get("stream"):
+            return self._send(400, json.dumps({"error": {"message": "Streaming unsupported"}}))
         msg, finish = _chat_reply(req)
         usage = {"prompt_tokens": USAGE_IN, "completion_tokens": USAGE_OUT, "total_tokens": USAGE_IN + USAGE_OUT}
         if not req.get("stream"):
@@ -131,8 +134,13 @@ class _Handler(BaseHTTPRequestHandler):
 
 @pytest.fixture
 def stub(monkeypatch, tmp_path):
+    from praisonaiagents.telemetry import token_collector
+
+    monkeypatch.setattr(token_collector, "_token_collector", token_collector.TokenCollector())
+    monkeypatch.chdir(tmp_path)
     REQUESTS.clear()
-    STATE.update(fail=False, delay=0.0, filter_chunk=False, tool_rounds=1, ignore_tools=False)
+    STATE.update(fail=False, delay=0.0, filter_chunk=False, tool_rounds=1,
+                 ignore_tools=False, reject_stream=False)
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{server.server_address[1]}/v1"
@@ -343,6 +351,70 @@ def test_token_usage_recorded(stub, mode, route):
     assert _turn(agent, mode) == "hello"
     usage = agent.cost_summary
     assert (usage["tokens_in"], usage["tokens_out"], usage["llm_calls"]) == (USAGE_IN, USAGE_OUT, 1)
+
+
+@pytest.mark.parametrize("mode", ["chat", "achat"])
+@pytest.mark.parametrize("filter_chunk", [False, True])
+def test_verbose_native_chat_records_usage_without_retry(stub, mode, filter_chunk):
+    STATE["filter_chunk"] = filter_chunk
+    agent = _agent("openai_client", stub, output="verbose")
+
+    assert _turn(agent, mode, stream=False) == "hello"
+
+    assert len(REQUESTS) == 1
+    assert REQUESTS[0][1]["stream_options"] == {"include_usage": True}
+    usage = agent.cost_summary
+    assert (usage["tokens_in"], usage["tokens_out"], usage["llm_calls"]) == (USAGE_IN, USAGE_OUT, 1)
+
+
+@pytest.mark.parametrize("mode", ["chat", "achat"])
+def test_verbose_native_chat_honors_budget_with_stream_usage(stub, mode, monkeypatch):
+    from praisonaiagents.config.feature_configs import ExecutionConfig
+    from praisonaiagents.errors import BudgetExceededError
+
+    agent = _agent(
+        "openai_client", stub, output="verbose", execution=ExecutionConfig(max_budget=0.005),
+    )
+    monkeypatch.setattr(agent, "_estimate_min_call_cost", lambda *args: 0.0)
+
+    def price_usage(tokens_in, tokens_out, **kwargs):
+        return 0.01 if tokens_in + tokens_out else 0.0
+
+    monkeypatch.setattr(agent, "_calculate_llm_cost", price_usage)
+    if mode == "chat":
+        with pytest.raises(BudgetExceededError, match="exceeded budget: "):
+            _turn(agent, mode, stream=False)
+    else:
+        with pytest.warns(FutureWarning, match="BudgetExceededError"):
+            assert _turn(agent, mode, stream=False) is None
+        assert isinstance(agent._last_error, BudgetExceededError)
+
+    assert len(REQUESTS) == 1
+    assert agent.cost_summary["llm_calls"] == 1
+
+
+@pytest.mark.asyncio
+async def test_verbose_native_fallback_omits_stream_options(stub):
+    from rich.console import Console
+    from praisonaiagents.llm.openai_client import OpenAIClient
+
+    STATE["reject_stream"] = True
+    client = OpenAIClient(base_url=stub, api_key="sk-local-fake")
+
+    response = await client.achat_completion_with_tools(
+        messages=[{"role": "user", "content": "go"}],
+        stream=False,
+        stream_options={"include_usage": False},
+        display_fn=lambda text, _: text,
+        console=Console(file=io.StringIO()),
+    )
+
+    assert response.choices[0].message.content == "hello"
+    streaming, fallback = [request for _, request in REQUESTS]
+    assert streaming["stream"] is True
+    assert streaming["stream_options"] == {"include_usage": False}
+    assert fallback["stream"] is False
+    assert "stream_options" not in fallback
 
 
 def test_stream_budget_stop_raises_without_fallback_call(stub, monkeypatch):
