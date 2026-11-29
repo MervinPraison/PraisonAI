@@ -40,7 +40,10 @@ BROKEN = textwrap.dedent(
 def _allow_local_tools(tmp_path, monkeypatch):
     monkeypatch.setenv("PRAISONAI_ALLOW_LOCAL_TOOLS", "true")
     # Never read the developer's machine or write into the checkout.
-    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    home = str(tmp_path / "home")
+    monkeypatch.setenv("HOME", home)
+    monkeypatch.setenv("USERPROFILE", home)
+    monkeypatch.setenv("PRAISONAI_HOME", home)
     monkeypatch.setenv("PRAISONAI_NO_UPDATE_CHECK", "1")
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("PRAISONAI_ALLOW_TEMPLATE_TOOLS", raising=False)
@@ -133,16 +136,11 @@ def test_missing_tools_dir_is_reported(tmp_path: Path, caplog):
     assert _warnings_naming(caplog, "no_such_tools_dir"), "a --tools-dir typo must be logged"
 
 
-def test_broken_file_in_default_dir_stays_at_debug(tmp_path: Path, caplog, monkeypatch):
-    # The implicit ~/.praison/tools scan is not something the operator asked
-    # for on this run, so a stale file there is DEBUG noise, not a warning.
-    from praisonai.templates.tool_override import ToolOverrideLoader
-
-    default_dir = tmp_path / "default_tools"
-    default_dir.mkdir()
+def test_broken_file_in_default_dir_stays_at_debug(caplog):
+    default_dir = Path.home() / ".praison" / "tools"
+    default_dir.mkdir(parents=True)
     (default_dir / "good.py").write_text(GOOD)
     (default_dir / "stale.py").write_text(BROKEN)
-    monkeypatch.setattr(ToolOverrideLoader, "get_default_tool_dirs", lambda self: [default_dir])
     with caplog.at_level(logging.DEBUG, logger=LOGGER):
         registry = create_tool_registry_with_overrides(include_defaults=True)
     assert "brew_tea" in registry
