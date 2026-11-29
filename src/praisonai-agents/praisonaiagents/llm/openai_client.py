@@ -2278,23 +2278,29 @@ class OpenAIClient:
                     try:
                         Live = _get_rich_live()
                         with Live(display_fn("", start_time), console=console, refresh_per_second=4, transient=True) as live:
-                            # Use streaming when display_fn is provided for progressive display
+                            # Use streaming when display_fn is provided for progressive display.
+                            # Ask for the trailing usage chunk (as the other stream paths do)
+                            # so verbose runs record real tokens and cost; a caller-supplied
+                            # stream_options still wins.
+                            live_kwargs = dict(kwargs)
+                            live_kwargs.setdefault("stream_options", {"include_usage": True})
                             response_stream = await self.acreate_completion(
                                 messages=messages,
                                 model=model,
                                 temperature=temperature,
                                 tools=formatted_tools,
                                 stream=True,  # Always stream when verbose/display_fn
-                                **kwargs
+                                **live_kwargs
                             )
                             
                             full_response_text = ""
                             chunks = []
                             
-                            # Process streaming response
+                            # Process streaming response. The usage chunk and Azure's
+                            # prompt_filter_results chunk have an empty choices list.
                             async for chunk in response_stream:
                                 chunks.append(chunk)
-                                if chunk.choices[0].delta.content:
+                                if chunk.choices and chunk.choices[0].delta.content:
                                     full_response_text += chunk.choices[0].delta.content
                                     _live_update(live, display_fn, full_response_text, start_time)
                             
