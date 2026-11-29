@@ -271,6 +271,34 @@ async def test_workflow_strict_schema_preserves_patterns(
 
 
 @pytest.mark.offline
+async def test_evaluator_schema_only_accepts_plain_agent_steps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    generator = WorkflowAutoGenerator(
+        topic="Draft, review, and revise",
+        workflow_file=str(tmp_path / "workflow.yaml"),
+        framework="praisonai",
+        config_list=[{"model": "test-model", "api_key": "test-key"}],
+    )
+
+    async def complete(*, response_model: type[BaseModel], **kwargs: Any) -> BaseModel:
+        schema = to_strict_json_schema(response_model)
+        assert_closed_schema(schema)
+        step_ref = schema["properties"]["steps"]["items"]["$ref"].rsplit("/", 1)[-1]
+        fields = schema["$defs"][step_ref]["properties"]
+        assert {"agent", "action"} <= fields.keys()
+        assert {"route", "parallel", "loop", "repeat", "include", "if"}.isdisjoint(fields)
+        return response_model.model_validate(
+            {"name": "Review", "description": "Review a draft", "agents": [], "steps": []}
+        )
+
+    monkeypatch.setattr(generator, "_structured_completion_async", complete)
+    monkeypatch.setattr(generator, "get_available_tools", lambda: [])
+    monkeypatch.setattr(generator, "_dangerous_tool_names", lambda: set())
+    await generator.agenerate(pattern="evaluator-optimizer")
+
+
+@pytest.mark.offline
 def test_public_models_still_accept_keyed_data() -> None:
     from praisonai.auto import TeamStructure, WorkflowStructure
 

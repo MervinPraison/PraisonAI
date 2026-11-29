@@ -1805,8 +1805,12 @@ def _get_workflow_models():
             steps: List[StepOutput]
             gates: Optional[List[validation_gate]] = None
 
+        class EvaluatorWorkflowOutput(WorkflowOutput):
+            steps: List[AgentStepOutput]
+
         return {
             'WorkflowOutput': WorkflowOutput,
+            'EvaluatorWorkflowOutput': EvaluatorWorkflowOutput,
             'WorkflowStepDetails': WorkflowStepDetails,
             'WorkflowRouteDetails': WorkflowRouteDetails,
             'WorkflowParallelDetails': WorkflowParallelDetails,
@@ -1992,8 +1996,9 @@ Respond with:
         preserving the historical sync provider path while keeping merge/save
         logic in one place.
         """
+        model_name = 'EvaluatorWorkflowOutput' if pattern == "evaluator-optimizer" else 'WorkflowOutput'
         response = await self._structured_completion_async(
-            response_model=_get_workflow_models()['WorkflowOutput'],
+            response_model=_get_workflow_models()[model_name],
             messages=[
                 {"role": "system", "content": (
                     "Design a workflow. Return agents as a list with unique id fields; "
