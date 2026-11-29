@@ -214,12 +214,15 @@ class ToolOverrideLoader:
         self._loaded_tools.update(tools)
         return tools
     
-    def load_from_directory(self, dir_path: str) -> Dict[str, Callable]:
+    def load_from_directory(
+        self, dir_path: str, *, skip_log_level: int = logging.WARNING
+    ) -> Dict[str, Callable]:
         """
         Load tools from all Python files in a directory.
         
         Args:
             dir_path: Path to directory containing tool files
+            skip_log_level: Log level for files that fail to load and are skipped
             
         Returns:
             Dict mapping tool names to callable functions
@@ -252,8 +255,10 @@ class ToolOverrideLoader:
             except Exception as exc:
                 # Skip files that fail to load, but say so: otherwise the
                 # agent runs without those tools and nobody knows why.
-                logger.warning(
-                    "skipping tool file %s: %s", py_file, exc,
+                # (DEBUG for the implicit default-dir scan, WARNING for
+                # directories the operator named).
+                logger.log(
+                    skip_log_level, "skipping tool file %s: %s", py_file, exc,
                     exc_info=logger.isEnabledFor(logging.DEBUG),
                 )
         
@@ -406,7 +411,9 @@ def create_tool_registry_with_overrides(
         for dir_path in loader.get_default_tool_dirs():
             if dir_path.exists():
                 try:
-                    tools = loader.load_from_directory(str(dir_path))
+                    tools = loader.load_from_directory(
+                        str(dir_path), skip_log_level=logging.DEBUG,
+                    )
                     registry.update(tools)
                 except Exception:
                     logger.debug(
