@@ -18,6 +18,13 @@ from praisonaiagents.llm.unified_adapters import OpenAIAdapter
 from praisonaiagents.telemetry import token_collector
 
 
+@pytest.fixture(autouse=True)
+def _isolated_home(tmp_path, monkeypatch):
+    # AGENTS.md 9.4: never read the developer's machine or write into the checkout.
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+
+
 def _chunk(content=None, finish_reason=None):
     delta = SimpleNamespace(content=content, tool_calls=None, role='assistant')
     return SimpleNamespace(
