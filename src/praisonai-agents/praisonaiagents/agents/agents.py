@@ -1371,13 +1371,13 @@ class AgentTeam(SpawnAnnounceProtocol):
                     self.shared_memory = Memory(config=mem_cfg, verbose=_verbose)
                     if _verbose >= 5:
                         logger.info("Initialized shared memory for Agents")
-                    for task in tasks:
-                        if not task.memory:
-                            task.memory = self.shared_memory
-                            if _verbose >= 5:
-                                logger.info(f"Assigned shared memory to task {task.id}")
             except Exception as e:
                 logger.error(f"Failed to initialize shared memory: {e}")
+        
+        if self.shared_memory:
+            for task in tasks:
+                    task.memory = self.shared_memory
+                    logger.info(f"Assigned shared memory to task {task.id}")
 
         # Telemetry
         try:
