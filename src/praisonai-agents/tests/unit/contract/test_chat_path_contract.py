@@ -14,6 +14,7 @@ are the remaining drift list.
 """
 
 import asyncio
+import io
 import itertools
 import json
 import threading
@@ -32,29 +33,34 @@ ENDPOINT = {"openai_client": "/chat/completions", "litellm_chat": "/chat/complet
             "litellm_responses": "/responses"}
 
 REQUESTS = []  # (path, request body) for every call that reached the stub
-STATE = {"fail": False, "delay": 0.0, "filter_chunk": False}
+STATE = {"fail": False, "delay": 0.0, "filter_chunk": False, "tool_rounds": 1,
+         "ignore_tools": False, "reject_stream": False}
 _ERR = {"error": {"message": "Incorrect API key provided", "type": "invalid_request_error",
                   "code": "invalid_api_key"}}
 USAGE_IN, USAGE_OUT = 7, 3
 
 
 def _tool_name(req):
+    if not req.get("tools"):
+        return "lookup"  # ignore_tools: a server that calls tools it was not offered
     tool = req["tools"][0]
     return tool.get("function", tool).get("name")
 
 
 def _chat_reply(req):
-    if req.get("tools") and not any(m.get("role") == "tool" for m in req.get("messages", [])):
+    done = sum(m.get("role") == "tool" for m in req.get("messages", []))
+    if (req.get("tools") or STATE["ignore_tools"]) and done < STATE["tool_rounds"]:
         return {"role": "assistant", "content": None, "tool_calls": [{
-            "id": "call_1", "type": "function",
+            "id": f"call_{done + 1}", "type": "function",
             "function": {"name": _tool_name(req), "arguments": '{"query": "x"}'}}]}, "tool_calls"
     return {"role": "assistant", "content": "hello"}, "stop"
 
 
 def _responses_output(req):
     items = req.get("input") if isinstance(req.get("input"), list) else []
-    if req.get("tools") and not any(isinstance(i, dict) and i.get("type") == "function_call_output" for i in items):
-        return [{"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": _tool_name(req),
+    done = sum(isinstance(i, dict) and i.get("type") == "function_call_output" for i in items)
+    if req.get("tools") and done < STATE["tool_rounds"]:
+        return [{"type": "function_call", "id": f"fc_{done + 1}", "call_id": f"call_{done + 1}", "name": _tool_name(req),
                  "arguments": '{"query": "x"}', "status": "completed"}]
     return [{"type": "message", "id": "msg_1", "status": "completed", "role": "assistant",
              "content": [{"type": "output_text", "text": "hello", "annotations": []}]}]
@@ -99,6 +105,8 @@ class _Handler(BaseHTTPRequestHandler):
                 events.append({"type": "response.output_item.done", "output_index": i, "item": item})
             events.append({"type": "response.completed", "response": resp})
             return self._send(200, _sse(events), "text/event-stream")
+        if STATE["reject_stream"] and req.get("stream"):
+            return self._send(400, json.dumps({"error": {"message": "Streaming unsupported"}}))
         msg, finish = _chat_reply(req)
         usage = {"prompt_tokens": USAGE_IN, "completion_tokens": USAGE_OUT, "total_tokens": USAGE_IN + USAGE_OUT}
         if not req.get("stream"):
@@ -126,8 +134,13 @@ class _Handler(BaseHTTPRequestHandler):
 
 @pytest.fixture
 def stub(monkeypatch, tmp_path):
+    from praisonaiagents.telemetry import token_collector
+
+    monkeypatch.setattr(token_collector, "_token_collector", token_collector.TokenCollector())
+    monkeypatch.chdir(tmp_path)
     REQUESTS.clear()
-    STATE.update(fail=False, delay=0.0, filter_chunk=False)
+    STATE.update(fail=False, delay=0.0, filter_chunk=False, tool_rounds=1,
+                 ignore_tools=False, reject_stream=False)
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{server.server_address[1]}/v1"
@@ -254,6 +267,38 @@ def test_tool_round_costs_two_model_calls(stub, mode, route):
     assert len(REQUESTS) == 2, [p for p, _ in REQUESTS]
 
 
+@pytest.mark.parametrize("mode,route", _cells())
+def test_turn_runs_more_than_one_tool_round(stub, mode, route):
+    """A turn keeps calling tools until the model answers (Issue #6748)."""
+    STATE["tool_rounds"] = 2
+    calls = []
+
+    def lookup(query: str) -> str:
+        """Look something up."""
+        calls.append(query)
+        return "found it"
+
+    agent = _agent(route, stub, tools=[lookup])
+    assert _turn(agent, mode) == "hello"
+    assert len(calls) == 2, calls
+    assert len(REQUESTS) == 3, [p for p, _ in REQUESTS]
+
+
+def test_stream_tool_rounds_stop_at_max_steps(stub):
+    """A server that keeps calling tools after they are removed cannot run past max_steps."""
+    from praisonaiagents.config.feature_configs import ExecutionConfig
+    STATE.update(tool_rounds=10, ignore_tools=True)
+    agent = _agent("openai_client", stub, tools=[lookup], execution=ExecutionConfig(max_steps=2))
+    try:
+        "".join(str(c) for c in agent.start("go", stream=True) or [])
+    except RuntimeError:
+        pass  # the model never answers; only the bound matters here
+    streamed = [r for _, r in REQUESTS if r.get("stream")]
+    # first request + one follow-up per allowed round; tools dropped on the last
+    assert len(streamed) == 3, len(streamed)
+    assert "tools" in streamed[1] and "tools" not in streamed[2]
+
+
 @pytest.mark.parametrize("route", ROUTES)
 def test_stream_survives_a_chunk_without_choices(stub, route):
     """Azure OpenAI opens a stream with a content-filter chunk that has ``choices: []``."""
@@ -306,6 +351,70 @@ def test_token_usage_recorded(stub, mode, route):
     assert _turn(agent, mode) == "hello"
     usage = agent.cost_summary
     assert (usage["tokens_in"], usage["tokens_out"], usage["llm_calls"]) == (USAGE_IN, USAGE_OUT, 1)
+
+
+@pytest.mark.parametrize("mode", ["chat", "achat"])
+@pytest.mark.parametrize("filter_chunk", [False, True])
+def test_verbose_native_chat_records_usage_without_retry(stub, mode, filter_chunk):
+    STATE["filter_chunk"] = filter_chunk
+    agent = _agent("openai_client", stub, output="verbose")
+
+    assert _turn(agent, mode, stream=False) == "hello"
+
+    assert len(REQUESTS) == 1
+    assert REQUESTS[0][1]["stream_options"] == {"include_usage": True}
+    usage = agent.cost_summary
+    assert (usage["tokens_in"], usage["tokens_out"], usage["llm_calls"]) == (USAGE_IN, USAGE_OUT, 1)
+
+
+@pytest.mark.parametrize("mode", ["chat", "achat"])
+def test_verbose_native_chat_honors_budget_with_stream_usage(stub, mode, monkeypatch):
+    from praisonaiagents.config.feature_configs import ExecutionConfig
+    from praisonaiagents.errors import BudgetExceededError
+
+    agent = _agent(
+        "openai_client", stub, output="verbose", execution=ExecutionConfig(max_budget=0.005),
+    )
+    monkeypatch.setattr(agent, "_estimate_min_call_cost", lambda *args: 0.0)
+
+    def price_usage(tokens_in, tokens_out, **kwargs):
+        return 0.01 if tokens_in + tokens_out else 0.0
+
+    monkeypatch.setattr(agent, "_calculate_llm_cost", price_usage)
+    if mode == "chat":
+        with pytest.raises(BudgetExceededError, match="exceeded budget: "):
+            _turn(agent, mode, stream=False)
+    else:
+        with pytest.warns(FutureWarning, match="BudgetExceededError"):
+            assert _turn(agent, mode, stream=False) is None
+        assert isinstance(agent._last_error, BudgetExceededError)
+
+    assert len(REQUESTS) == 1
+    assert agent.cost_summary["llm_calls"] == 1
+
+
+@pytest.mark.asyncio
+async def test_verbose_native_fallback_omits_stream_options(stub):
+    from rich.console import Console
+    from praisonaiagents.llm.openai_client import OpenAIClient
+
+    STATE["reject_stream"] = True
+    client = OpenAIClient(base_url=stub, api_key="sk-local-fake")
+
+    response = await client.achat_completion_with_tools(
+        messages=[{"role": "user", "content": "go"}],
+        stream=False,
+        stream_options={"include_usage": False},
+        display_fn=lambda text, _: text,
+        console=Console(file=io.StringIO()),
+    )
+
+    assert response.choices[0].message.content == "hello"
+    streaming, fallback = [request for _, request in REQUESTS]
+    assert streaming["stream"] is True
+    assert streaming["stream_options"] == {"include_usage": False}
+    assert fallback["stream"] is False
+    assert "stream_options" not in fallback
 
 
 def test_stream_budget_stop_raises_without_fallback_call(stub, monkeypatch):
