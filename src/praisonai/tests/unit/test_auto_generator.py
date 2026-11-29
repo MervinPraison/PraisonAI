@@ -615,6 +615,8 @@ class TestWorkflowPatterns:
             assert "generator" in prompt.lower()
             assert "feedback" in prompt.lower()
             assert "APPROVED" not in prompt
+            assert "distinct agent IDs" in prompt
+            assert "Create 1-2 agents" not in prompt
 
 
 class TestPatternRecommendation:

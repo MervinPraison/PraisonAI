@@ -2126,7 +2126,9 @@ Respond with:
         """Generate the prompt based on the workflow pattern."""
         # Analyze complexity to determine agent count
         complexity = self.analyze_complexity(self.topic)
-        if complexity == 'simple':
+        if pattern == "evaluator-optimizer":
+            agent_guidance = "Create three agents with distinct agent IDs."
+        elif complexity == 'simple':
             agent_guidance = "Create 1-2 agents (simple task detected)."
         elif complexity == 'complex':
             agent_guidance = "Create 3-4 agents (complex task detected)."
@@ -2234,8 +2236,8 @@ Example structure:
 """
         elif pattern == "evaluator-optimizer":
             base_prompt += """
-Use sequential steps to have a generator draft the content, an evaluator give
-specific feedback, and the generator revise the draft from that feedback.
+Use three sequential steps: the generator drafts the content, the evaluator
+gives specific feedback, and the reviser applies that feedback to the draft.
 """
         else:  # sequential
             base_prompt += """
