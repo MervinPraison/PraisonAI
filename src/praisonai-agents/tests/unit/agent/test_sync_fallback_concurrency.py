@@ -1,4 +1,5 @@
 """A fallback turn must not change another turn's model."""
+import asyncio
 import threading
 from types import SimpleNamespace
 
@@ -47,6 +48,9 @@ def test_fallback_does_not_change_concurrent_chat_model(monkeypatch, stream, mid
                 kwargs["usage_callback"](response)
             return response
 
+        async def achat_completion(self, **kwargs):
+            return self.chat_completion(**kwargs)
+
     monkeypatch.setattr(llm, "create_llm_dispatcher", lambda **kwargs: Dispatcher(kwargs["model"]))
     classification = SimpleNamespace(should_compress_context=False, should_rotate_credential=False,
                                      should_fallback_model=True, is_retryable=False, backoff_seconds=0,
@@ -73,7 +77,8 @@ def test_fallback_does_not_change_concurrent_chat_model(monkeypatch, stream, mid
     thread.start()
     try:
         assert started.wait(10)
-        results["B"] = agent.chat("task-b-marker", stream=stream)
+        # Two sync turns serialize. A public async turn can overlap a sync fallback.
+        results["B"] = asyncio.run(agent.achat("task-b-marker", stream=stream))
     finally:
         release.set()
         thread.join(timeout=10)
