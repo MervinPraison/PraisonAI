@@ -564,6 +564,10 @@ def handle_direct_prompt(self, prompt):
                 llm_config["force_tool_usage"] = self.args.force_tool_usage
             
             agent_config["llm"] = llm_config
+
+        if hasattr(self, "args") and getattr(self.args, "server_side_conversation", False):
+            llm_config = agent_config.get("llm") or {"model": self.config_list[0]["model"]}
+            agent_config["llm"] = {**llm_config, "server_side_conversation": True}
         
         # Add feature flags if enabled
         if hasattr(self, 'args'):

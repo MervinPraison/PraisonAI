@@ -105,6 +105,8 @@ def build_argument_parser(in_test_env: bool):
     parser.add_argument("--max-retries", type=int, default=3, help="Maximum retry attempts for scheduled deployments")
     parser.add_argument("--model", type=str, help="Model name")
     parser.add_argument("--llm", type=str, help="LLM model to use for direct prompts")
+    parser.add_argument("--server-side-conversation", action="store_true",
+                        help="Reuse provider-stored Responses history for direct prompts (opt-in)")
     parser.add_argument("--hf", type=str, help="Hugging Face model name")
     parser.add_argument("--ollama", type=str, help="Ollama model name")
     parser.add_argument("--dataset", type=str, help="Dataset name for training", default="yahma/alpaca-cleaned")

@@ -2,6 +2,8 @@
 
 This opts into provider-side response storage. Historical tokens still count
 toward the context window and input-token billing.
+
+CLI: praisonai "Remember ORANGE-PANDA" --llm gpt-4o-mini --server-side-conversation
 """
 
 from praisonaiagents import Agent
