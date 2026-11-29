@@ -1,9 +1,4 @@
-"""AgentTeam(memory=True) gives the shared memory to its tasks (#6671).
-
-#6671 removes a redundant first assignment loop. This pins the behavior the
-issue keeps: a task without memory of its own receives the team's shared
-memory, from the single remaining assignment.
-"""
+"""AgentTeam(memory=True) assigns the shared store to every task (#6671)."""
 
 import pytest
 
@@ -23,12 +18,27 @@ class _FakeMemory:
         self.config = config
 
 
-def test_task_without_memory_gets_shared_memory(monkeypatch):
+def test_team_memory_replaces_task_memory(monkeypatch):
     monkeypatch.setattr("praisonaiagents.memory.memory.Memory", _FakeMemory)
-    agent = Agent(name="writer", instructions="write", llm="gpt-4o-mini")
-    task = Task(description="uses the team store", expected_output="text", agent=agent)
+    agent = Agent(
+        name="writer", instructions="write", llm="gpt-4o-mini", api_key="sk-test"
+    )
+    task_without_memory = Task(
+        description="uses the team store", expected_output="text", agent=agent
+    )
+    explicit_memory = _FakeMemory()
+    task_with_memory = Task(
+        description="starts with its own store",
+        expected_output="text",
+        agent=agent,
+        memory=explicit_memory,
+    )
+    assert task_with_memory.memory is explicit_memory
 
-    team = AgentTeam(agents=[agent], tasks=[task], memory=True)
+    team = AgentTeam(
+        agents=[agent], tasks=[task_without_memory, task_with_memory], memory=True
+    )
 
     assert isinstance(team.shared_memory, _FakeMemory)
-    assert task.memory is team.shared_memory
+    assert task_without_memory.memory is team.shared_memory
+    assert task_with_memory.memory is team.shared_memory
