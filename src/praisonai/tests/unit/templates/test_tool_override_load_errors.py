@@ -9,6 +9,7 @@ tools and nothing would say why.
 from __future__ import annotations
 
 import logging
+import sys
 import textwrap
 from pathlib import Path
 
@@ -40,6 +41,7 @@ def _allow_local_tools(tmp_path, monkeypatch):
     monkeypatch.setenv("PRAISONAI_ALLOW_LOCAL_TOOLS", "true")
     # Never read the developer's machine or write into the checkout.
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("PRAISONAI_NO_UPDATE_CHECK", "1")
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("PRAISONAI_ALLOW_TEMPLATE_TOOLS", raising=False)
 
@@ -51,15 +53,45 @@ def _warnings_naming(caplog, name: str):
     ]
 
 
-def test_broken_tools_file_is_reported(tmp_path: Path, caplog):
+@pytest.mark.parametrize("workflow", ["team", "steps"])
+def test_cli_warns_for_broken_overrides_and_runs_with_valid_tools(tmp_path, caplog, monkeypatch, workflow):
+    from praisonai.__main__ import main
+    from praisonaiagents import AgentFlow, AgentTeam
+    import yaml
+
     broken = tmp_path / "my_tools.py"
     broken.write_text(BROKEN)
+    tools_dir = tmp_path / "tools"
+    tools_dir.mkdir()
+    (tools_dir / "good.py").write_text(GOOD)
+    (tools_dir / "bad.py").write_text(BROKEN)
+    template = tmp_path / "tea"
+    template.mkdir()
+    agent = {"name": "brewer", "tools": ["brew_tea"]}
+    loaded_tools = []
+    if workflow == "team":
+        config = {
+            "agents": [agent],
+            "tasks": [{"agent": "brewer", "description": "Brew tea", "expected_output": "Tea"}],
+        }
+        monkeypatch.setattr(AgentTeam, "start", lambda team: loaded_tools.extend(team.agents[0].tools))
+    else:
+        config = {"steps": [{"name": "brew", "agent": agent}]}
+        monkeypatch.setattr(AgentFlow, "run", lambda flow: loaded_tools.extend(flow.steps[0]["agent"]["tools"]))
+    (template / "TEMPLATE.yaml").write_text(yaml.safe_dump({"name": "tea", "workflow": config}))
+    monkeypatch.setattr(sys, "argv", [
+        "praisonai", "templates", "run", str(template), "--offline",
+        "--tools", str(broken), "--tools-dir", str(tools_dir),
+    ])
+
     with caplog.at_level(logging.WARNING, logger=LOGGER):
-        registry = create_tool_registry_with_overrides(
-            override_files=[str(broken)], include_defaults=False,
-        )
-    assert "brew_coffee" not in registry
-    assert _warnings_naming(caplog, "my_tools.py"), "a failed --tools file must be logged"
+        with pytest.raises(SystemExit) as raised:
+            main()
+
+    assert raised.value.code == 0
+    assert [tool("small") for tool in loaded_tools] == ["ready"]
+    assert _warnings_naming(caplog, "my_tools.py")
+    assert _warnings_naming(caplog, "bad.py")
 
 
 def test_missing_tools_file_is_reported(tmp_path: Path, caplog):
@@ -71,17 +103,25 @@ def test_missing_tools_file_is_reported(tmp_path: Path, caplog):
     assert _warnings_naming(caplog, "my_toolz.py"), "a --tools typo must be logged"
 
 
-def test_broken_file_in_tools_dir_is_reported(tmp_path: Path, caplog):
-    tools_dir = tmp_path / "tools"
-    tools_dir.mkdir()
-    (tools_dir / "good.py").write_text(GOOD)
-    (tools_dir / "bad.py").write_text(BROKEN)
-    with caplog.at_level(logging.WARNING, logger=LOGGER):
-        registry = create_tool_registry_with_overrides(
-            override_dirs=[str(tools_dir)], include_defaults=False,
+def test_broken_template_sources_stay_at_debug(tmp_path, caplog, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_ALLOW_TEMPLATE_TOOLS", "true")
+    direct = tmp_path / "direct.py"
+    direct.write_text(BROKEN)
+    source_dir = tmp_path / "sources"
+    source_dir.mkdir()
+    nested = source_dir / "nested.py"
+    nested.write_text(BROKEN)
+
+    with caplog.at_level(logging.DEBUG, logger=LOGGER):
+        create_tool_registry_with_overrides(
+            tools_sources=[str(direct), str(source_dir)], include_defaults=False,
         )
-    assert "brew_tea" in registry  # one bad file does not sink the rest
-    assert _warnings_naming(caplog, "bad.py"), "a broken file in --tools-dir must be logged"
+
+    for path in (direct, nested):
+        assert [
+            record.levelno for record in caplog.records
+            if record.name == LOGGER and path.name in record.getMessage()
+        ] == [logging.DEBUG]
 
 
 def test_missing_tools_dir_is_reported(tmp_path: Path, caplog):
