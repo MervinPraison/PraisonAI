@@ -134,6 +134,10 @@ class _Handler(BaseHTTPRequestHandler):
 
 @pytest.fixture
 def stub(monkeypatch, tmp_path):
+    from praisonaiagents.telemetry import token_collector
+
+    monkeypatch.setattr(token_collector, "_token_collector", token_collector.TokenCollector())
+    monkeypatch.chdir(tmp_path)
     REQUESTS.clear()
     STATE.update(fail=False, delay=0.0, filter_chunk=False, tool_rounds=1,
                  ignore_tools=False, reject_stream=False)
