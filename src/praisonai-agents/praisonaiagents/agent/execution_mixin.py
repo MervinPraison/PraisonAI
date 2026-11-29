@@ -1441,7 +1441,11 @@ Write the complete compiled report:"""
             result = await self._execute_tool_async_hooked(function_name, arguments, tool_call_id, tools_override)
         finally:
             _model_facing_holder.reset(token)
-        return _swap_in_model_facing(result, holder)
+        result = _swap_in_model_facing(result, holder)
+        record = getattr(self, "_arecord_db_tool_call", None)
+        if record is not None:
+            await record(function_name, arguments, result, tool_call_id=tool_call_id)
+        return result
 
     async def _execute_tool_async_hooked(self, function_name: str, arguments: Dict[str, Any], tool_call_id: Optional[str] = None, tools_override: Optional[List] = None) -> Any:
         """Body of ``execute_tool_async``: hooks, middleware and the retry loop.

@@ -2213,6 +2213,7 @@ class OpenAIClient:
         # turns and the graceful wrap-up control message) never leak back into
         # the caller's conversation history and pollute subsequent turns.
         messages = list(messages)
+        initial_len = len(messages)
         
         # Format tools for OpenAI API
         formatted_tools = self.format_tools(tools)
@@ -2551,6 +2552,16 @@ class OpenAIClient:
 
         # Usage is recorded per iteration inside the loop above so every billed
         # completion (including intermediate tool-call rounds) is accounted for.
+        if final_response is not None and not isinstance(final_response, dict):
+            tool_turns = [
+                m for m in messages[initial_len:]
+                if isinstance(m, dict) and (m.get("tool_calls") or m.get("role") == "tool")
+            ]
+            if tool_turns:
+                try:
+                    final_response._tool_turns = tool_turns
+                except Exception:
+                    pass
         return final_response
         
     def chat_completion_with_tools_stream(
