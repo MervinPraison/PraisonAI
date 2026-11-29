@@ -14,7 +14,7 @@ import hmac
 
 import pytest
 
-from praisonaiagents.gateway import HookConfig, verify_webhook_signature
+from praisonaiagents.gateway import HookConfig, hooks, verify_webhook_signature
 
 
 def _sign(secret: str, body: bytes, *, algo: str = "sha256", prefix: str = "") -> str:
@@ -170,6 +170,14 @@ def test_resolve_message_fences_payload_and_escapes_fence_closer():
 def test_verify_webhook_signature_fails_closed_on_non_ascii_and_non_str(sig, kwargs):
     """Non-ASCII or non-str signatures must return False instead of raising."""
     assert verify_webhook_signature("s3cr3t", b'{"a":1}', sig, **kwargs) is False
+
+
+def test_verify_webhook_signature_checks_raw_header_before_parsing(monkeypatch):
+    def unexpected_parse(value):
+        pytest.fail("Invalid headers should not reach the structured parser")
+
+    monkeypatch.setattr(hooks, "_parse_structured", unexpected_parse)
+    assert not verify_webhook_signature("test-key", b"{}", "caf\xe9", scheme="structured")
 
 
 def test_verify_webhook_signature_rejects_non_finite_timestamp():

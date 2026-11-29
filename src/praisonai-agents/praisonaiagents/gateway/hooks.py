@@ -264,6 +264,7 @@ def verify_webhook_signature(
         not secret
         or not isinstance(signature, str)
         or not signature
+        or not signature.isascii()
         or scheme not in SIGNATURE_SCHEMES
     ):
         return False
@@ -304,12 +305,7 @@ def verify_webhook_signature(
                 and provided.split("=", 1)[0].isalnum():
             provided = provided.split("=", 1)[1]
         # Evaluate every candidate so timing does not reveal which one matched.
-        # Encode to bytes so non-ASCII signature headers fail closed instead of
-        # raising TypeError from hmac.compare_digest on str.
-        matched |= hmac.compare_digest(
-            computed_bytes,
-            provided.encode("utf-8", "surrogatepass"),
-        )
+        matched |= hmac.compare_digest(computed_bytes, provided.encode("ascii"))
     return matched
 
 

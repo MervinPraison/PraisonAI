@@ -138,3 +138,11 @@ def test_placeholder_key_never_verifies():
 def test_verify_hmac_fails_closed_on_non_ascii_and_non_str(sig, prefix):
     """Non-ASCII or non-str signatures must return False instead of raising."""
     assert verify_hmac("s3cr3t", b'{"x": 1}', sig, prefix=prefix) is False
+
+
+def test_verify_hmac_checks_raw_header_before_hashing(monkeypatch):
+    def unexpected_hash(*args, **kwargs):
+        pytest.fail("Invalid headers should not reach the HMAC implementation")
+
+    monkeypatch.setattr(hmac, "new", unexpected_hash)
+    assert not verify_hmac("test-key", b"{}", "caf\xe9")
