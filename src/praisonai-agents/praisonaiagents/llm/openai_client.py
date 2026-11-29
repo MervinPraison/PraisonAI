@@ -10,7 +10,7 @@ import base64
 import logging
 import mimetypes
 from praisonaiagents._logging import get_logger
-from ._helpers import inject_steering, usage_detail, usage_value
+from ._helpers import _captured_tool_turns, inject_steering, usage_detail, usage_value
 import time
 import json
 import asyncio
@@ -1021,6 +1021,9 @@ class OpenAIClient:
                     if fn.get("strict") is not None:
                         responses_tool["strict"] = fn["strict"]
                     responses_tools.append(responses_tool)
+                elif isinstance(tool, dict) and tool.get("type") == "mcp":
+                    from ..tools.hosted import hosted_mcp_to_openai
+                    responses_tools.append(hosted_mcp_to_openai(tool))
                 else:
                     responses_tools.append(tool)
             params["tools"] = responses_tools
@@ -1039,7 +1042,34 @@ class OpenAIClient:
         if reasoning_effort:
             params["reasoning"] = {"effort": reasoning_effort}
 
+        # Chat Completions takes ``response_format``; the Responses API takes it
+        # as ``text: {"format": ...}`` with the json_schema fields one level up.
+        # Dropping it left output_pydantic with no schema: the prompt omits the
+        # schema text when native structured output is in use (N-7).
+        text_format = self._responses_text_format(kwargs.get("response_format"))
+        if text_format:
+            params["text"] = {"format": text_format}
+
         return params
+
+    @staticmethod
+    def _responses_text_format(response_format: Any) -> Optional[Dict[str, Any]]:
+        """Map a Chat Completions ``response_format`` to a Responses ``text.format``."""
+        if not isinstance(response_format, dict):
+            return None
+        kind = response_format.get("type")
+        if kind == "json_schema":
+            spec = response_format.get("json_schema") or {}
+            fmt = {"type": "json_schema", "name": spec.get("name") or "response",
+                   "schema": spec.get("schema") or {}}
+            if "strict" in spec:
+                fmt["strict"] = spec["strict"]
+            if spec.get("description"):
+                fmt["description"] = spec["description"]
+            return fmt
+        if kind in ("json_object", "text"):
+            return {"type": kind}
+        return None
 
     @staticmethod
     def _normalise_responses_image_url(image_url: Any) -> str:
@@ -2171,6 +2201,11 @@ class OpenAIClient:
         parallel_tool_calls = bool(kwargs.pop("parallel_tool_calls", False))
         # Agent hook: report each billed call except the final one (F-07).
         usage_callback = kwargs.pop("usage_callback", None)
+
+        # The verbose display streams even when the caller requested a regular
+        # response. Keep its options out of the non-streaming fallback.
+        if not stream:
+            stream_options = kwargs.pop("stream_options", {"include_usage": True})
         _unreported_usage = None
 
         def _is_cancelled() -> bool:
@@ -2183,6 +2218,7 @@ class OpenAIClient:
         # turns and the graceful wrap-up control message) never leak back into
         # the caller's conversation history and pollute subsequent turns.
         messages = list(messages)
+        initial_len = len(messages)
         
         # Format tools for OpenAI API
         formatted_tools = self.format_tools(tools)
@@ -2248,23 +2284,24 @@ class OpenAIClient:
                     try:
                         Live = _get_rich_live()
                         with Live(display_fn("", start_time), console=console, refresh_per_second=4, transient=True) as live:
-                            # Use streaming when display_fn is provided for progressive display
                             response_stream = await self.acreate_completion(
                                 messages=messages,
                                 model=model,
                                 temperature=temperature,
                                 tools=formatted_tools,
                                 stream=True,  # Always stream when verbose/display_fn
+                                stream_options=stream_options,
                                 **kwargs
                             )
                             
                             full_response_text = ""
                             chunks = []
                             
-                            # Process streaming response
+                            # Process streaming response. The usage chunk and Azure's
+                            # prompt_filter_results chunk have an empty choices list.
                             async for chunk in response_stream:
                                 chunks.append(chunk)
-                                if chunk.choices[0].delta.content:
+                                if chunk.choices and chunk.choices[0].delta.content:
                                     full_response_text += chunk.choices[0].delta.content
                                     _live_update(live, display_fn, full_response_text, start_time)
                             
@@ -2521,6 +2558,12 @@ class OpenAIClient:
 
         # Usage is recorded per iteration inside the loop above so every billed
         # completion (including intermediate tool-call rounds) is accounted for.
+        captured = _captured_tool_turns.get()
+        if captured is not None and final_response is not None:
+            captured.append((final_response, [
+                message for message in messages[initial_len:]
+                if message.get("tool_calls") or message.get("role") == "tool"
+            ]))
         return final_response
         
     def chat_completion_with_tools_stream(

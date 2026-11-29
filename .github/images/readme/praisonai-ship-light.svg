@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 208" width="880" height="208" role="img" aria-label="PraisonAI Ship (OpenShip) turns a feature branch into a reviewed, CI-green draft PR — any LLM or local Ollama — and leaves merge to the human.">
+<style>.bgr{fill:#ffffff}
+.eb{font:500 11px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#74756e;letter-spacing:.12em}
+.ebA{font:600 11px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#9a6a12;letter-spacing:.12em}
+.h1{font:650 22px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;fill:#20211e}
+.h2{font:600 15px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;fill:#20211e}
+.tx{font:400 13px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;fill:#3c3d38}
+.sm{font:400 12px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;fill:#74756e}
+.mono{font:500 12px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#20211e}
+.pill{fill:#fffef8;stroke:#b8b7ab;stroke-width:1}
+.pillHi{fill:#efe6cf;stroke:#9a6a12;stroke-width:1.2}
+.card{fill:#fffef8;stroke:#20211e;stroke-width:1.4}
+.soft{fill:#f3f0e6;stroke:#b8b7ab;stroke-width:1}
+.dash{fill:none;stroke:#9a6a12;stroke-width:1.4;stroke-dasharray:6 6}
+.wire{fill:none;stroke:#b8b7ab;stroke-width:1.4}
+.life{fill:none;stroke:#b8b7ab;stroke-width:1.2;stroke-dasharray:4 4}
+.flow{fill:none;stroke:#9a6a12;stroke-width:1.6;stroke-dasharray:4 10;animation:flow 1.6s linear infinite}
+.flowR{fill:none;stroke:#9a6a12;stroke-width:1.6;stroke-dasharray:4 10;animation:flowR 1.6s linear infinite}
+.back{fill:none;stroke:#9b3b2e;stroke-width:1.6;stroke-dasharray:6 6;animation:flowR 1.6s linear infinite}
+.box{fill:#fffef8;stroke:#20211e;stroke-width:1.4}
+.boxHi{fill:#efe6cf;stroke:#9a6a12;stroke-width:1.6}
+.boxBack{fill:#fffef8;stroke:#9b3b2e;stroke-width:1.6;stroke-dasharray:4 3}
+.node{fill:#fffef8;stroke:#20211e;stroke-width:1.4}
+.nodeHi{fill:#efe6cf;stroke:#9a6a12;stroke-width:1.6}
+.nodeBack{fill:#fffef8;stroke:#9b3b2e;stroke-width:1.6;stroke-dasharray:4 3}
+.orbit{fill:none;stroke:#b8b7ab;stroke-width:1.4}
+.orbitF{fill:none;stroke:#9a6a12;stroke-width:2;stroke-dasharray:3 12;animation:flow 1.8s linear infinite}
+.ring{fill:none;stroke:#20211e;stroke-width:1.3}
+.ring.m{stroke-dasharray:7 6;stroke:#9a6a12;animation:flow 2.4s linear infinite}
+.inner{fill:#efe6cf;stroke:#9a6a12;stroke-width:1.4}
+.lab{font:650 12px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#20211e;letter-spacing:.06em}
+.q{font:italic 400 12.5px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;fill:#74756e}
+.p{font:500 11.5px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#9a6a12}
+.edgeTag{fill:#fffef8;stroke:#b8b7ab;stroke-width:1}
+.noteBox{fill:#efe6cf;stroke:#9a6a12;stroke-width:1.2;stroke-dasharray:4 3}
+.noteTx{font:500 12px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;fill:#20211e}
+.arr{fill:#9a6a12}
+.arrBack{fill:#9b3b2e}
+.okb{fill:#e1eedf}.okt{font:600 11px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;fill:#2f6b45}
+.dot{fill:#9a6a12}
+.bt{font:600 11px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#9b3b2e;letter-spacing:.08em}
+.num{font:650 12px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#9a6a12}
+@keyframes flow{to{stroke-dashoffset:-28}}
+@keyframes flowR{to{stroke-dashoffset:28}}
+@media (prefers-reduced-motion:reduce){*{animation:none!important}}</style>
+<rect class="bgr" x="0" y="0" width="880" height="208" rx="12"/>
+<text class="eb" x="20" y="24">PRAISONAI SHIP (OPENSHIP) · ANY LLM OR LOCAL OLLAMA</text>
+<rect class="box" x="20" y="48" width="189" height="84" rx="10"/>
+<text class="h2" x="114.5" y="74" text-anchor="middle">01 Ship PR</text>
+<text class="sm" x="114.5" y="96" text-anchor="middle">Secret guard, AI PR text,</text>
+<text class="sm" x="114.5" y="112" text-anchor="middle">draft PR</text>
+<path class="flow" d="M211 90 H235"/>
+<rect class="box" x="237" y="48" width="189" height="84" rx="10"/>
+<text class="h2" x="331.5" y="74" text-anchor="middle">02 Self-Review</text>
+<text class="sm" x="331.5" y="96" text-anchor="middle">Lockfile-filtered diff,</text>
+<text class="sm" x="331.5" y="112" text-anchor="middle">typed findings</text>
+<path class="flow" d="M428 90 H452"/>
+<rect class="boxHi" x="454" y="48" width="189" height="84" rx="10"/>
+<text class="h2" x="548.5" y="74" text-anchor="middle">03 PR Steward</text>
+<text class="sm" x="548.5" y="96" text-anchor="middle">Fix CI, conflicts &amp;</text>
+<text class="sm" x="548.5" y="112" text-anchor="middle">threads (3-try cap)</text>
+<path class="flow" d="M645 90 H669"/>
+<rect class="boxBack" x="671" y="48" width="189" height="84" rx="10"/>
+<text class="h2" x="765.5" y="74" text-anchor="middle">04 Approvals &amp; Merge</text>
+<text class="sm" x="765.5" y="96" text-anchor="middle">.praisonai/approvals.yml;</text>
+<text class="sm" x="765.5" y="112" text-anchor="middle">human merges</text>
+<path class="back" d="M765.5 132 C 765.5 188, 548.5 188, 548.5 132"/>
+<text class="bt" x="657" y="194" text-anchor="middle">CHANGES REQUESTED</text>
+</svg>
