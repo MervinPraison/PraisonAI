@@ -249,9 +249,13 @@ class ToolOverrideLoader:
             try:
                 file_tools = self.load_from_file(str(py_file))
                 tools.update(file_tools)
-            except Exception:
-                # Skip files that fail to load
-                pass
+            except Exception as exc:
+                # Skip files that fail to load, but say so: otherwise the
+                # agent runs without those tools and nobody knows why.
+                logger.warning(
+                    "skipping tool file %s: %s", py_file, exc,
+                    exc_info=logger.isEnabledFor(logging.DEBUG),
+                )
         
         return tools
     
@@ -405,7 +409,10 @@ def create_tool_registry_with_overrides(
                     tools = loader.load_from_directory(str(dir_path))
                     registry.update(tools)
                 except Exception:
-                    pass
+                    logger.debug(
+                        "failed to autoload default tool dir %s", dir_path,
+                        exc_info=True,
+                    )
 
     # 4. Implicit ``tools.py`` autoload is only honored when the operator
     # explicitly opts in via the ``PRAISONAI_ALLOW_TEMPLATE_TOOLS`` environment
@@ -498,8 +505,11 @@ def create_tool_registry_with_overrides(
             try:
                 tools = loader.load_from_directory(dir_path)
                 registry.update(tools)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning(
+                    "failed to load --tools-dir %s: %s", dir_path, exc,
+                    exc_info=logger.isEnabledFor(logging.DEBUG),
+                )
     
     # 1. Add override files (highest priority, CLI --tools)
     if override_files:
@@ -507,8 +517,11 @@ def create_tool_registry_with_overrides(
             try:
                 tools = loader.load_from_file(file_path)
                 registry.update(tools)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning(
+                    "failed to load --tools %s: %s", file_path, exc,
+                    exc_info=logger.isEnabledFor(logging.DEBUG),
+                )
     
     return registry
 
