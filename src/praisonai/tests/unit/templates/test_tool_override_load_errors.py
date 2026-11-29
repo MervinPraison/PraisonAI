@@ -36,8 +36,11 @@ BROKEN = textwrap.dedent(
 
 
 @pytest.fixture(autouse=True)
-def _allow_local_tools(monkeypatch):
+def _allow_local_tools(tmp_path, monkeypatch):
     monkeypatch.setenv("PRAISONAI_ALLOW_LOCAL_TOOLS", "true")
+    # Never read the developer's machine or write into the checkout.
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("PRAISONAI_ALLOW_TEMPLATE_TOOLS", raising=False)
 
 
