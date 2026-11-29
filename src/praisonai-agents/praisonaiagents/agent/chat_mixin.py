@@ -1137,16 +1137,22 @@ Your Role: {self.role}"""
 
     async def _acommit_assistant_reply(self, reply, persist=True, tool_turns=None):
         """Async twin of :meth:`_commit_assistant_reply` (DB write off-loop)."""
-        for turn in tool_turns or ():
-            normalized = self._normalize_tool_turn(turn)
-            self._append_to_chat_history(normalized)
-            if persist:
-                await self._apersist_message(
-                    normalized["role"],
-                    normalized.get("content") or "",
-                    tool_calls=normalized.get("tool_calls"),
-                    tool_call_id=normalized.get("tool_call_id"),
-                )
+        if tool_turns:
+            # A cancelled caller must not leave a tool call without its result.
+            pending = asyncio.create_task(asyncio.to_thread(
+                self._commit_assistant_reply, reply, persist=persist, tool_turns=tool_turns,
+            ))
+            try:
+                await asyncio.shield(pending)
+            except asyncio.CancelledError:
+                while not pending.done():
+                    try:
+                        await asyncio.shield(pending)
+                    except asyncio.CancelledError:
+                        continue
+                pending.result()
+                raise
+            return
         text = self._assistant_reply_text(reply)
         self._append_to_chat_history({"role": "assistant", "content": text})
         if persist:
@@ -4776,7 +4782,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 # Apply guardrail validation after satisfactory reflection
                                 try:
                                     validated_response = self._apply_guardrail_with_retry(response_text, original_prompt, temperature, tools, task_name, task_description, task_id, cancel_token=cancel_token, messages=messages, tool_turns=tool_turns)
-                                    self._commit_assistant_reply(validated_response, persist=False, tool_turns=tool_turns)
+                                    self._commit_assistant_reply(validated_response, persist=bool(tool_turns), tool_turns=tool_turns)
                                     # Execute callback after validation
                                     self._execute_callback_and_display(original_prompt, validated_response, time.time() - start_time, task_name, task_description, task_id)
                                     return self._trigger_after_agent_hook(original_prompt, validated_response, start_time)
@@ -4793,7 +4799,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 # Apply guardrail validation after max reflections
                                 try:
                                     validated_response = self._apply_guardrail_with_retry(response_text, original_prompt, temperature, tools, task_name, task_description, task_id, cancel_token=cancel_token, messages=messages, tool_turns=tool_turns)
-                                    self._commit_assistant_reply(validated_response, persist=False, tool_turns=tool_turns)
+                                    self._commit_assistant_reply(validated_response, persist=bool(tool_turns), tool_turns=tool_turns)
                                     # Execute callback after validation
                                     self._execute_callback_and_display(original_prompt, validated_response, time.time() - start_time, task_name, task_description, task_id)
                                     return self._trigger_after_agent_hook(original_prompt, validated_response, start_time)
@@ -4829,7 +4835,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         _get_display_functions()['display_self_reflection']("Maximum reflection count reached after repeated parse errors, returning current response", console=self.console)
                                     try:
                                         validated_response = self._apply_guardrail_with_retry(response_text, original_prompt, temperature, tools, task_name, task_description, task_id, cancel_token=cancel_token, messages=messages, tool_turns=tool_turns)
-                                        self._commit_assistant_reply(validated_response, persist=False, tool_turns=tool_turns)
+                                        self._commit_assistant_reply(validated_response, persist=bool(tool_turns), tool_turns=tool_turns)
                                         self._execute_callback_and_display(original_prompt, validated_response, time.time() - start_time, task_name, task_description, task_id)
                                         return self._trigger_after_agent_hook(original_prompt, validated_response, start_time)
                                     except Exception as guard_e:

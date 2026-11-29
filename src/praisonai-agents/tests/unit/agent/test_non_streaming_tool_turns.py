@@ -1,6 +1,8 @@
 """Non-streaming native tool turns survive chat, guardrail retries and resume."""
 
+import asyncio
 from dataclasses import dataclass
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -9,6 +11,14 @@ from praisonaiagents import Agent
 from praisonaiagents.config import GuardrailConfig
 from praisonaiagents.llm.openai_client import OpenAIClient
 from praisonaiagents.session import DefaultSessionStore
+
+
+@pytest.fixture(autouse=True)
+def isolated_agent_environment(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    for name in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE"):
+        monkeypatch.delenv(name, raising=False)
 
 
 def _lookup(order_id: str) -> str:
@@ -118,3 +128,52 @@ async def test_guardrail_retry_commits_only_the_accepted_tool_turns(tmp_path, mo
         assert history[1]["tool_calls"][0]["id"] == "accepted"
         assert history[2]["tool_call_id"] == "accepted"
         assert history[3]["content"] == "Correct"
+
+
+def test_sync_reflection_persists_the_tool_exchange(tmp_path):
+    client = _ScriptedClient(_response(call_id="reflected"), _response("Found order 42."))
+    parsed = SimpleNamespace(reflection="Looks good", satisfactory="yes")
+    reply = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(parsed=parsed))])
+    client._sync_client = SimpleNamespace(
+        beta=SimpleNamespace(chat=SimpleNamespace(
+            completions=SimpleNamespace(parse=lambda **kwargs: reply),
+        )),
+    )
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    agent = _agent(client, "reflection-history", store, reflection=True)
+
+    assert agent.chat("Where is order 42?", stream=False) == "Found order 42."
+    history = store.get_chat_history("reflection-history")
+    assert [msg["role"] for msg in history] == ["user", "assistant", "tool", "assistant"]
+    assert history[2]["tool_call_id"] == "reflected"
+
+
+@pytest.mark.asyncio
+async def test_async_cancel_during_persistence_keeps_complete_exchange(tmp_path, monkeypatch):
+    client = _ScriptedClient(_response(call_id="cancelled"), _response("Found order 42."))
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    agent = _agent(client, "cancel-history", store)
+    persist = agent._persist_message
+    loop = asyncio.get_running_loop()
+    first_write = asyncio.Event()
+    release_write = Event()
+
+    def block_on_tool_call(role, content, tool_calls=None, tool_call_id=None):
+        persist(role, content, tool_calls, tool_call_id)
+        if tool_calls:
+            loop.call_soon_threadsafe(first_write.set)
+            assert release_write.wait(timeout=5)
+
+    monkeypatch.setattr(agent, "_persist_message", block_on_tool_call)
+    pending = asyncio.create_task(agent.achat("Where is order 42?", stream=False))
+    try:
+        await asyncio.wait_for(first_write.wait(), timeout=5)
+        pending.cancel()
+        await asyncio.sleep(0)
+    finally:
+        release_write.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(pending, timeout=5)
+    for history in (agent.chat_history, store.get_chat_history("cancel-history")):
+        assert [msg["role"] for msg in history] == ["user", "assistant", "tool", "assistant"]
+        assert history[2]["tool_call_id"] == "cancelled"
