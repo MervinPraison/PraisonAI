@@ -1378,11 +1378,6 @@ class AgentTeam(SpawnAnnounceProtocol):
                                 logger.info(f"Assigned shared memory to task {task.id}")
             except Exception as e:
                 logger.error(f"Failed to initialize shared memory: {e}")
-        
-        if self.shared_memory:
-            for task in tasks:
-                    task.memory = self.shared_memory
-                    logger.info(f"Assigned shared memory to task {task.id}")
 
         # Telemetry
         try:
