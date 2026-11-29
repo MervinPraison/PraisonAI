@@ -613,8 +613,13 @@ class TestWorkflowPatterns:
             prompt = generator._get_prompt("evaluator-optimizer")
             assert "evaluator" in prompt.lower()
             assert "generator" in prompt.lower()
-            assert "loop" in prompt.lower()
-            assert "APPROVED" in prompt
+            assert "feedback" in prompt.lower()
+            assert "APPROVED" not in prompt
+            assert "distinct agent IDs" in prompt
+            assert "Create 1-2 agents" not in prompt
+            assert "output_variable" in prompt
+            assert "{{draft}}" in prompt
+            assert "{{previous_output}}" in prompt
 
 
 class TestPatternRecommendation:
