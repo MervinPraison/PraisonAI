@@ -1746,7 +1746,7 @@ def _get_workflow_models():
         class RepeatOutput(BaseModel):
             model_config = {'extra': 'forbid'}
             until: Optional[str] = None
-            max_iterations: int = 5
+            max_iterations: Optional[int] = None
 
         class IncludeOutput(BaseModel):
             model_config = {'extra': 'forbid'}
@@ -2234,27 +2234,8 @@ Example structure:
 """
         elif pattern == "evaluator-optimizer":
             base_prompt += """
-Generate content once, evaluate it with bounded retries until APPROVED, then finalize using the feedback.
-The YAML repeat form retries one agent, not a generator/evaluator pair. Do not claim
-feedback-driven regeneration inside the repeat; that requires a Python composite workflow.
-
-Example structure:
-{
-  "name": "Evaluator-Optimizer Workflow",
-  "description": "Generation, bounded evaluation and finalization",
-  "agents": {
-    "generator": {"name": "Generator", "role": "Content Generator", "goal": "Generate high-quality content", "instructions": "Create content based on the input. If feedback is provided, improve the content accordingly."},
-    "evaluator": {"name": "Evaluator", "role": "Quality Evaluator", "goal": "Evaluate content quality", "instructions": "Evaluate the content on: clarity, accuracy, completeness, and relevance. Score 1-10 for each. If average score < 7, provide specific improvement feedback. If score >= 7, respond with 'APPROVED'."}
-  },
-  "steps": [
-    {"agent": "generator", "action": "Generate initial content for: {{input}}"},
-    {"name": "evaluation_loop", "agent": "evaluator",
-     "action": "Evaluate the generated content", "repeat": {
-      "until": "APPROVED", "max_iterations": 3
-    }},
-    {"agent": "generator", "action": "Finalize content based on all feedback"}
-  ]
-}
+Use sequential steps to have a generator draft the content, an evaluator give
+specific feedback, and the generator revise the draft from that feedback.
 """
         else:  # sequential
             base_prompt += """

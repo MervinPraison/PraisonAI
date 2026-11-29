@@ -14,6 +14,7 @@ from pydantic import BaseModel
 
 def assert_closed_schema(value: object) -> None:
     if isinstance(value, dict):
+        assert "default" not in value, value
         if value.get("type") == "object":
             assert value.get("additionalProperties") is False, value
             assert set(value.get("required", [])) == set(value.get("properties", {})), (
@@ -102,6 +103,10 @@ async def test_team_strict_schema_preserves_named_yaml(
         (
             [{"agent": "greeter", "repeat": {"max_iterations": 3}}],
             [{"agent": "greeter", "repeat": {"max_iterations": 3}}],
+        ),
+        (
+            [{"agent": "greeter", "repeat": {"max_iterations": None}}],
+            [{"agent": "greeter", "repeat": {}}],
         ),
         (
             [{"agent": "greeter", "action": "Greet"}],
@@ -257,6 +262,10 @@ async def test_workflow_strict_schema_preserves_patterns(
     parser = YAMLWorkflowParser()
     workflow = parser.parse_file(target)
     assert len(workflow.steps) == len(expected)
+    if "repeat" in expected[0]:
+        assert workflow.steps[0].max_iterations == expected[0]["repeat"].get(
+            "max_iterations", 5
+        )
     if "parallel" in expected[0]:
         assert workflow.steps[0].steps == [parser._agents["greeter"]]
 
