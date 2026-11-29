@@ -10882,7 +10882,7 @@ class WebSocketGateway:
                 generation = reset_generations.get(
                     _session_key(message, chat_id or ""), 0
                 )
-                if should_debounce_inbound(
+                if chat_id and should_debounce_inbound(
                     # Eligibility is judged on the raw inbound text, exactly as
                     # the standalone adapter does: the prompt above has the
                     # rendered quote block prepended, which would hide a plain
@@ -10890,14 +10890,10 @@ class WebSocketGateway:
                     # ``message_text`` stays the dispatched payload.
                     message.content, has_media=_native_media
                 ):
-                    # Key the window by conversation, not by sender: the
-                    # same user can message the bot privately and in a group
-                    # within one window, and a buffer shared by sender alone
-                    # would hand the private text to the group caller's agent
-                    # and post its answer into the group.
-                    batch = await bot._debouncer.debounce(
-                        f"{user_id}|{chat_id or ''}", message_text
-                    )
+                    # A reset starts a fresh window, even while the previous
+                    # window for this topic is still waiting to flush.
+                    key = (user_id, chat_id, thread_id, generation)
+                    batch = await bot._debouncer.debounce(key, message_text)
                     if batch is None:
                         # Superseded by a later message in the same burst:
                         # that caller's single turn already carries this

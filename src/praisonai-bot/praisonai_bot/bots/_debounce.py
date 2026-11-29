@@ -1,7 +1,7 @@
 """
 Inbound message debounce for PraisonAI bots.
 
-Coalesces rapid messages from the same user into a single
+Coalesces rapid messages from the same user and conversation into a single
 agent.chat() call, preventing duplicate processing and wasted tokens.
 
 Usage::
@@ -18,26 +18,19 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass
-from typing import Dict, List, Optional
+from typing import Dict, Hashable, List, Optional
 from .._lockmap import LockMap
 
 logger = logging.getLogger(__name__)
 
-# Plain-text control words exempt from inbound debouncing (mirror of the core
-# attribution in ``praisonaiagents.bots.admission``).
+# Plain-text control words exempt from inbound debouncing.
 _DEBOUNCE_CONTROL_WORDS = frozenset({"stop", "cancel", "status"})
 
 
-def _fallback_should_debounce_inbound(
+def should_debounce_inbound(
     text: str, *, has_media: bool = False, allow_debounce: bool = True
 ) -> bool:
-    """Dependency-free mirror of the core debounce eligibility gate.
-
-    Bound to ``should_debounce_inbound`` only when the installed core predates
-    the shared predicate. A parity test pins it to the core function so the two
-    cannot drift while both exist; every install that has the core keeps
-    answering through the shared predicate, which stays the single authority.
-    """
+    """Whether the bot may coalesce a plain-text message into a burst."""
     if not allow_debounce or has_media:
         return False
     stripped = text.strip()
@@ -47,18 +40,6 @@ def _fallback_should_debounce_inbound(
         stripped.startswith("/") or stripped.lower() in _DEBOUNCE_CONTROL_WORDS
     )
 
-
-try:  # Shared eligibility gate (Issue #6717); optional at import time.
-    from praisonaiagents.bots.admission import should_debounce_inbound
-except Exception:  # pragma: no cover - only when core predates the shared gate
-    # The bot's dependency floor (``praisonaiagents>=1.7.6``) admits core
-    # releases that predate this symbol, and the dist flywheel ships the bot
-    # and the core as separate wheels. Without this fallback the module-level
-    # imports in telegram/discord/slack — and the gateway handler — raise
-    # ImportError, so the bot cannot start at all on such an install. The
-    # fallback keeps the eligibility rule instead of losing it; new cores keep
-    # answering through the shared predicate, so the rule has one authority.
-    should_debounce_inbound = _fallback_should_debounce_inbound  # type: ignore
 
 # A buffer flushes after this many debounce windows, even if messages keep arriving.
 _MAX_WAIT_FACTOR = 5
@@ -78,9 +59,9 @@ class DebouncedBatch:
 
 
 class InboundDebouncer:
-    """Per-user message debouncer.
+    """Per-conversation message debouncer.
 
-    Buffers rapid messages from the same user and flushes them as a
+    Buffers rapid messages with the same key and flushes them as a
     single joined string after ``debounce_ms`` of silence.  A buffer is
     also flushed ``_MAX_WAIT_FACTOR`` x ``debounce_ms`` after its first
     message, or as soon as it holds ``_MAX_BUFFERED`` messages, so a steady
@@ -100,19 +81,20 @@ class InboundDebouncer:
         self._debounce_s = max(0, debounce_ms) / 1000.0
         self._max_wait_s = _MAX_WAIT_FACTOR * self._debounce_s
         self._max_buffered = _MAX_BUFFERED
-        self._first_enqueued: Dict[str, float] = {}
+        self._first_enqueued: Dict[Hashable, float] = {}
         self._separator = separator
-        self._buffers: Dict[str, List[str]] = {}
-        self._timers: Dict[str, asyncio.TimerHandle] = {}
-        self._futures: Dict[str, List[asyncio.Future]] = {}
+        self._buffers: Dict[Hashable, List[str]] = {}
+        self._timers: Dict[Hashable, asyncio.TimerHandle] = {}
+        self._futures: Dict[Hashable, List[asyncio.Future]] = {}
         self._locks = LockMap()
 
-    def _get_lock(self, user_id: str) -> asyncio.Lock:
+    def _get_lock(self, user_id: Hashable) -> asyncio.Lock:
         return self._locks.get(user_id)
 
-    async def debounce(self, user_id: str, text: str) -> Optional[DebouncedBatch]:
+    async def debounce(self, user_id: Hashable, text: str) -> Optional[DebouncedBatch]:
         """Buffer *text* for *user_id* and return the burst's single batch.
 
+        Use a key that includes the sender and conversation route.
         If ``debounce_ms == 0``, returns a one-message batch immediately
         (no buffering).
 
@@ -160,7 +142,7 @@ class InboundDebouncer:
         # Wait for flush (outside lock so other messages can enqueue)
         return await future
 
-    def _flush(self, user_id: str) -> None:
+    def _flush(self, user_id: Hashable) -> None:
         """Flush the buffer for *user_id*, resolving all pending futures.
 
         Only the final pending caller is resolved with the coalesced
@@ -187,7 +169,7 @@ class InboundDebouncer:
 
     @property
     def pending_count(self) -> int:
-        """Number of users with buffered messages."""
+        """Number of conversations with buffered messages."""
         return len(self._buffers)
 
     def cancel_all(self) -> int:

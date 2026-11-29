@@ -292,7 +292,7 @@ def test_gateway_debounce_eligibility_uses_raw_content(
     if should_buffer:
         # The window is keyed by sender *and* conversation, so a private and a
         # group message from one user never share a buffer.
-        bot._debouncer.debounce.assert_awaited_once_with("777|4242", quoted_prompt)
+        bot._debouncer.debounce.assert_awaited_once_with(("777", "4242", None, 0), quoted_prompt)
     else:
         # Control intent bypasses the window even behind a quote block.
         bot._debouncer.debounce.assert_not_awaited()
@@ -620,11 +620,12 @@ def test_gateway_debounce_window_is_per_conversation(fake_ptb, monkeypatch):
     # Two conversations, two independent windows, two turns.
     assert bot._debouncer.debounce.await_count == 2
     keys = [c.args[0] for c in bot._debouncer.debounce.await_args_list]
-    assert keys == ["777|4242", "777|-100777"]
+    assert keys == [("777", "4242", None, 0), ("777", "-100777", None, 0)]
     assert bot._session.chat.await_count == 2
 
 
-def test_gateway_new_drops_a_batch_buffered_before_the_reset(fake_ptb, monkeypatch):
+@pytest.mark.parametrize("send_fresh_message", [False, True])
+def test_gateway_new_drops_a_batch_buffered_before_the_reset(fake_ptb, monkeypatch, send_fresh_message):
     """``/new`` while a message waits in the window must not replay that text.
 
     The buffered message was written for the conversation that was just reset;
@@ -635,7 +636,7 @@ def test_gateway_new_drops_a_batch_buffered_before_the_reset(fake_ptb, monkeypat
     from praisonai_bot.bots._debounce import InboundDebouncer
 
     inbound = SimpleNamespace(
-        sender=SimpleNamespace(user_id="777"), content="hi", thread_id=None
+        sender=SimpleNamespace(user_id="777"), content="before reset", thread_id=None
     )
     monkeypatch.setattr(
         tg_mod, "process_inbound_telegram_message", AsyncMock(return_value=inbound)
@@ -680,7 +681,14 @@ def test_gateway_new_drops_a_batch_buffered_before_the_reset(fake_ptb, monkeypat
             )
             await asyncio.sleep(0.02)
             await by_name["handle_new"].callback(msg(), None)
-            await asyncio.wait_for(buffered, 5)
+            if send_fresh_message:
+                inbound.content = "after reset"
+                await asyncio.wait_for(
+                    asyncio.gather(buffered, by_name["handle_message"].callback(msg(), None)),
+                    5,
+                )
+            else:
+                await asyncio.wait_for(buffered, 5)
         finally:
             await _stop(task)
         return bot
@@ -688,7 +696,11 @@ def test_gateway_new_drops_a_batch_buffered_before_the_reset(fake_ptb, monkeypat
     bot = asyncio.run(run())
     # The reset happened; the pre-reset batch must not become a turn.
     bot._session.reset.assert_called_once()
-    bot._session.chat.assert_not_awaited()
+    if send_fresh_message:
+        assert bot._session.chat.await_count == 1
+        assert bot._session.chat.await_args.args[2] == "after reset"
+    else:
+        bot._session.chat.assert_not_awaited()
 
 
 def test_gateway_new_from_another_user_keeps_the_buffered_message(

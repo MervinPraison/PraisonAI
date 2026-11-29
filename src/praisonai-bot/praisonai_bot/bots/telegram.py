@@ -823,13 +823,13 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                         or getattr(update.message, "voice", None)
                         or getattr(update.message, "audio", None)
                     )
-                    if should_debounce_inbound(
+                    chat_id = update.message.chat_id
+                    if chat_id is not None and should_debounce_inbound(
                         message.content,
                         has_media=bool(attachments) or _native_media,
                     ):
-                        batch = await self._debouncer.debounce(
-                            user_id, message.content
-                        )
+                        key = (user_id, chat_id, message.thread_id)
+                        batch = await self._debouncer.debounce(key, message.content)
                         if batch is None:
                             # Superseded by a later message in the same burst:
                             # that caller's single turn already carries this

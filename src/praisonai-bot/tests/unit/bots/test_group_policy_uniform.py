@@ -147,11 +147,52 @@ def test_slack_app_mention_runs_under_mention_only(monkeypatch):
 
 
 def test_slack_unhandled_slash_text_is_a_command(monkeypatch):
+    from unittest.mock import AsyncMock
+
     bot, events = _slack_handlers(monkeypatch, "command_only")
-    bot._debouncer = SimpleNamespace(debounce=lambda _u, t: asyncio_done(t))
+    bot._debouncer.debounce = AsyncMock()
     _run(events["message"], {"user": "U1", "channel": "C1", "channel_type": "channel", "ts": "1.0", "text": "/deploy prod"})
+    bot._debouncer.debounce.assert_not_awaited()
     bot._session.chat.assert_called_once()
 
 
-async def asyncio_done(value):
-    return value
+@pytest.mark.parametrize(
+    "other_route",
+    [{"channel": "C2", "thread_ts": "10.0"}, {"channel": "C1", "thread_ts": "20.0"}],
+    ids=["different-channel", "different-thread"],
+)
+def test_slack_debounce_isolates_conversations_and_clears_ack(monkeypatch, other_route):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from praisonai_bot.bots._ack import AckReactor
+    from praisonai_bot.bots._debounce import InboundDebouncer
+
+    bot, events = _slack_handlers(monkeypatch, "respond_all")
+    bot._debouncer = InboundDebouncer(debounce_ms=40)
+    bot._ack = AckReactor(ack_emoji="hourglass", scope="all")
+    bot._client.reactions_add = AsyncMock()
+    bot._client.reactions_remove = AsyncMock()
+    should_reply = AsyncMock()
+    base = {"user": "U1", "channel": "C1", "channel_type": "channel", "thread_ts": "10.0"}
+    messages = [
+        {**base, "ts": "10.1", "text": "first"},
+        {**base, "ts": "10.2", "text": "second"},
+        {**base, **other_route, "ts": "20.1", "text": "another conversation"},
+    ]
+
+    async def dispatch():
+        await asyncio.gather(*(events["message"](m, should_reply) for m in messages))
+
+    asyncio.run(dispatch())
+
+    turns = {
+        (call.kwargs["chat_id"], call.kwargs["thread_id"]): call.args[2]
+        for call in bot._session.chat.await_args_list
+    }
+    assert turns == {
+        ("C1", "10.0"): "first\nsecond",
+        (other_route["channel"], other_route["thread_ts"]): "another conversation",
+    }
+    assert bot._session.chat.await_count == bot._send_response_with_media.await_count == 2
+    bot._client.reactions_remove.assert_any_await(channel="C1", timestamp="10.1", name="hourglass")

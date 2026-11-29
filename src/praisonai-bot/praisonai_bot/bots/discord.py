@@ -513,6 +513,7 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                         ack_ctx = await self._ack.ack(react_fn=_discord_react)
                     
                     async def _send_agent_response():
+                        channel_id = str(message.channel.id)
                         if should_debounce_inbound(
                             bot_message.text,
                             # Native attachments: ``_convert_message()`` does
@@ -522,7 +523,7 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                             has_media=bool(getattr(message, "attachments", None)),
                         ):
                             batch = await self._debouncer.debounce(
-                                user_id, bot_message.text
+                                (user_id, channel_id), bot_message.text
                             )
                             if batch is None:
                                 # Superseded by a later message in the same
@@ -540,7 +541,6 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                             # Control/empty/media-bearing message: never held
                             # in the debounce window, dispatch as its own turn.
                             text_to_send = bot_message.text
-                        channel_id = str(message.channel.id)
 
                         # Streaming path: progressively edit a placeholder in
                         # place using the shared DraftStreamer, mirroring Telegram
