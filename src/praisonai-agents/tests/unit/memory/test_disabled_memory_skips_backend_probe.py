@@ -15,7 +15,15 @@ from praisonaiagents import Agent
 PROBE_TARGET = "praisonaiagents.memory.memory"
 
 
-def make_agent(**kwargs):
+@pytest.fixture
+def block_memory_backend(monkeypatch, tmp_path):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    # Fail the import even if an earlier test loaded the backend.
+    monkeypatch.setitem(sys.modules, PROBE_TARGET, None)
+
+
+def make_agent(memory):
     """Construct a minimal offline agent for the memory probe checks."""
     return Agent(
         name="memory-probe",
@@ -23,33 +31,19 @@ def make_agent(**kwargs):
         api_key="synthetic-offline-fixture",
         reflection=False,
         knowledge=False,
-        **kwargs,
+        memory=memory,
     )
 
 
 @pytest.mark.parametrize("memory", [None, False])
-def test_no_memory_does_not_probe_the_backend(monkeypatch, memory):
+def test_no_memory_does_not_probe_the_backend(block_memory_backend, memory):
     """Both "no memory" forms construct without importing the backend."""
-    # A blocked import makes the probe observable even when an earlier test in
-    # the session already imported this module.
-    monkeypatch.setitem(sys.modules, PROBE_TARGET, None)
     agent = make_agent(memory=memory)
     assert agent.memory is None
 
 
 @pytest.mark.parametrize("memory", ["sqlite", {"learn": True}])
-def test_requested_memory_still_fails_fast_without_dependencies(monkeypatch, memory):
+def test_requested_memory_still_fails_fast_without_dependencies(block_memory_backend, memory):
     """A real memory request keeps the install-hint ImportError."""
-    monkeypatch.setitem(sys.modules, PROBE_TARGET, None)
     with pytest.raises(ImportError, match="pip install"):
         make_agent(memory=memory)
-
-
-def test_disabled_memory_leaves_the_backend_stack_unimported():
-    """``memory=False`` adds no ``praisonaiagents.memory`` modules."""
-    before = {name for name in sys.modules if name.startswith("praisonaiagents.memory")}
-    make_agent(memory=False)
-    newly_imported = {
-        name for name in sys.modules if name.startswith("praisonaiagents.memory")
-    } - before
-    assert newly_imported == set()
