@@ -613,8 +613,8 @@ class TestWorkflowPatterns:
             prompt = generator._get_prompt("evaluator-optimizer")
             assert "evaluator" in prompt.lower()
             assert "generator" in prompt.lower()
-            assert "loop" in prompt.lower()
-            assert "APPROVED" in prompt
+            assert "feedback" in prompt.lower()
+            assert "APPROVED" not in prompt
 
 
 class TestPatternRecommendation:
