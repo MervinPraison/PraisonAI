@@ -2013,6 +2013,18 @@ Respond with:
         json_data = json.loads(response.model_dump_json(exclude_none=True, by_alias=True))
         json_data['agents'] = _index_named_items(json_data['agents'])
         json_data['steps'] = _restore_workflow_steps(json_data['steps'])
+        if pattern == "evaluator-optimizer":
+            steps = json_data['steps']
+            if len(steps) != 3 or len({step['agent'] for step in steps}) != 3:
+                raise ValueError("Evaluator workflows require three steps with distinct agents.")
+            draft, review, revision = steps
+            draft['output_variable'] = 'draft'
+            if review.get('output_variable') == 'draft':
+                del review['output_variable']
+            action = revision.get('action') or "Revise the draft using the evaluation feedback."
+            if "{{draft}}" not in action:
+                action += "\n\nOriginal draft:\n{{draft}}"
+            revision['action'] = action
 
         # Off-loop the blocking merge/read + YAML-dump/fsync so a running event
         # loop (e.g. under `praisonai serve`) is not parked; mirrors the run
@@ -2243,6 +2255,8 @@ Example structure:
             base_prompt += """
 Use three sequential steps: the generator drafts the content, the evaluator
 gives specific feedback, and the reviser applies that feedback to the draft.
+Set output_variable to "draft" on the generator step. In the reviser's action,
+include {{draft}} for the original text and {{previous_output}} for the feedback.
 """
         else:  # sequential
             base_prompt += """

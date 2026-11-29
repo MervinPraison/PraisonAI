@@ -274,9 +274,10 @@ async def test_workflow_strict_schema_preserves_patterns(
 async def test_evaluator_schema_only_accepts_plain_agent_steps(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    target = tmp_path / "workflow.yaml"
     generator = WorkflowAutoGenerator(
         topic="Draft, review, and revise",
-        workflow_file=str(tmp_path / "workflow.yaml"),
+        workflow_file=str(target),
         framework="praisonai",
         config_list=[{"model": "test-model", "api_key": "test-key"}],
     )
@@ -289,13 +290,29 @@ async def test_evaluator_schema_only_accepts_plain_agent_steps(
         assert {"agent", "action"} <= fields.keys()
         assert {"route", "parallel", "loop", "repeat", "include", "if"}.isdisjoint(fields)
         return response_model.model_validate(
-            {"name": "Review", "description": "Review a draft", "agents": [], "steps": []}
+            {
+                "name": "Review",
+                "description": "Review a draft",
+                "agents": [
+                    {"id": role, "name": role, "role": role, "goal": role, "instructions": role}
+                    for role in ("writer", "reviewer", "reviser")
+                ],
+                "steps": [
+                    {"agent": "writer", "action": "Draft the text"},
+                    {"agent": "reviewer", "action": "Review it", "output_variable": "draft"},
+                    {"agent": "reviser", "action": "Apply the feedback"},
+                ],
+            }
         )
 
     monkeypatch.setattr(generator, "_structured_completion_async", complete)
     monkeypatch.setattr(generator, "get_available_tools", lambda: [])
     monkeypatch.setattr(generator, "_dangerous_tool_names", lambda: set())
     await generator.agenerate(pattern="evaluator-optimizer")
+    draft, review, revision = yaml.safe_load(target.read_text())["steps"]
+    assert draft["output_variable"] == "draft"
+    assert review.get("output_variable") != "draft"
+    assert "{{draft}}" in revision["action"]
 
 
 @pytest.mark.offline
