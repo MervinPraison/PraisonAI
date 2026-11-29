@@ -32,3 +32,16 @@ def templates_create(
         argv.extend(['--source', source])
     
     run_wrapper_command(argv, feature="templates")
+
+
+@app.command("run", context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
+def templates_run(ctx: typer.Context, template: str = typer.Argument(..., help="Template directory or URI")):
+    """Run a template, forwarding tool overrides and template arguments."""
+    from praisonai_code._wrapper_bridge import import_wrapper_module, wrapper_available
+
+    if not wrapper_available():
+        typer.echo("templates requires the full wrapper. Install the full wrapper: pip install praisonai", err=True)
+        raise typer.Exit(1)
+
+    handler = import_wrapper_module("praisonai.cli.features.templates").handle_templates_command
+    raise typer.Exit(handler(["run", template, *ctx.args]))
