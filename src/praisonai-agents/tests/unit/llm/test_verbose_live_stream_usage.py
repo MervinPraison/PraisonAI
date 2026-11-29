@@ -15,6 +15,7 @@ from rich.console import Console
 
 from praisonaiagents.llm.openai_client import OpenAIClient
 from praisonaiagents.llm.unified_adapters import OpenAIAdapter
+from praisonaiagents.telemetry import token_collector
 
 
 def _chunk(content=None, finish_reason=None):
@@ -60,7 +61,10 @@ def _client(requests):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('mode', ['sync', 'async'])
-async def test_verbose_round_records_usage_with_one_call(mode):
+async def test_verbose_round_records_usage_with_one_call(mode, monkeypatch):
+    # The tool loop tracks usage on the process-wide token collector: give
+    # this test its own so the 10 synthetic tokens don't leak into others.
+    monkeypatch.setattr(token_collector, "_token_collector", token_collector.TokenCollector())
     requests = []
     client = _client(requests)
     kwargs = dict(
