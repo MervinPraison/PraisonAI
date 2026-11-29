@@ -877,62 +877,6 @@ class MemoryMixin:
             self._persist_message, role, content, tool_calls, tool_call_id
         )
 
-    def _record_db_tool_call(
-        self,
-        tool_name: str,
-        args: Any,
-        result: Any,
-        tool_call_id: Optional[str] = None,
-    ) -> None:
-        """Emit ``DbAdapter.on_tool_call`` when a DB adapter is attached."""
-        db = getattr(self, "_db", None)
-        if db is None or (hasattr(self, "_is_ephemeral") and self._is_ephemeral()):
-            return
-        cb = getattr(db, "on_tool_call", None)
-        if not callable(cb):
-            return
-        session_id = getattr(self, "_session_id", None) or "default"
-        safe_args = args if isinstance(args, dict) else {}
-        metadata = {"tool_call_id": tool_call_id} if tool_call_id is not None else None
-        try:
-            cb(session_id, tool_name, safe_args, result, metadata=metadata)
-        except Exception as e:
-            logger.warning(f"Failed to record tool call to DB: {e}")
-
-    async def _arecord_db_tool_call(
-        self,
-        tool_name: str,
-        args: Any,
-        result: Any,
-        tool_call_id: Optional[str] = None,
-    ) -> None:
-        """Async twin of :meth:`_record_db_tool_call`."""
-        db = getattr(self, "_db", None)
-        if db is None or (hasattr(self, "_is_ephemeral") and self._is_ephemeral()):
-            return
-        session_id = getattr(self, "_session_id", None) or "default"
-        safe_args = args if isinstance(args, dict) else {}
-        metadata = {"tool_call_id": tool_call_id} if tool_call_id is not None else None
-        callback = self._async_db_hook("on_tool_call") if hasattr(self, "_async_db_hook") else None
-        if callback is not None:
-            try:
-                await callback(session_id, tool_name, safe_args, result, metadata=metadata)
-            except Exception as e:
-                logger.warning(f"Failed to record tool call to DB: {e}")
-            return
-        cb = getattr(db, "on_tool_call", None)
-        if callable(cb) and inspect.iscoroutinefunction(cb):
-            try:
-                await cb(session_id, tool_name, safe_args, result, metadata=metadata)
-            except Exception as e:
-                logger.warning(f"Failed to record tool call to DB: {e}")
-            return
-        if callable(cb):
-            import asyncio
-            await asyncio.to_thread(
-                self._record_db_tool_call, tool_name, args, result, tool_call_id
-            )
-
     def _persist_assistant_delta(self, content: str, *, force: bool = False) -> None:
         """Persist the in-progress streamed assistant turn (Issue #5407).
 

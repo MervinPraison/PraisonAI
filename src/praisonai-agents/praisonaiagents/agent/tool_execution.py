@@ -1162,34 +1162,30 @@ class ToolExecutionMixin:
         # into _execute_tool_with_context.
         manager = self._get_tool_middleware_manager()
         if manager is None:
-            result = self._execute_tool_with_context(function_name, arguments, state, tool_call_id)
-        else:
-            from ..hooks import ToolRequest, ToolResponse, InvocationContext
-            request = ToolRequest(
+            return self._execute_tool_with_context(function_name, arguments, state, tool_call_id)
+
+        from ..hooks import ToolRequest, ToolResponse, InvocationContext
+        request = ToolRequest(
+            tool_name=function_name,
+            arguments=arguments,
+            context=InvocationContext(
+                agent_id=self.name,
+                run_id=getattr(self, '_current_run_id', 'unknown'),
+                session_id=getattr(self, '_session_id', None) or 'default',
                 tool_name=function_name,
-                arguments=arguments,
-                context=InvocationContext(
-                    agent_id=self.name,
-                    run_id=getattr(self, '_current_run_id', 'unknown'),
-                    session_id=getattr(self, '_session_id', None) or 'default',
-                    tool_name=function_name,
-                    metadata={"tool_call_id": tool_call_id},
-                    cancel_event=cancel_event,
-                ),
+                metadata={"tool_call_id": tool_call_id},
+                cancel_event=cancel_event,
+            ),
+        )
+
+        def _final_handler(req: ToolRequest) -> ToolResponse:
+            result = self._execute_tool_with_context(
+                req.tool_name, req.arguments, state, tool_call_id
             )
+            return ToolResponse(tool_name=req.tool_name, result=result)
 
-            def _final_handler(req: ToolRequest) -> ToolResponse:
-                inner_result = self._execute_tool_with_context(
-                    req.tool_name, req.arguments, state, tool_call_id
-                )
-                return ToolResponse(tool_name=req.tool_name, result=inner_result)
-
-            response = manager.execute_tool_call(request, _final_handler)
-            result = response.result if isinstance(response, ToolResponse) else response
-        record = getattr(self, "_record_db_tool_call", None)
-        if record is not None:
-            record(function_name, arguments, result, tool_call_id=tool_call_id)
-        return result
+        response = manager.execute_tool_call(request, _final_handler)
+        return response.result if isinstance(response, ToolResponse) else response
 
     def _get_tool_middleware_manager(self):
         """Return a MiddlewareManager if user tool hooks are registered, else None.

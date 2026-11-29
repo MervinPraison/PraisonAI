@@ -10,7 +10,7 @@ import base64
 import logging
 import mimetypes
 from praisonaiagents._logging import get_logger
-from ._helpers import inject_steering, usage_detail, usage_value
+from ._helpers import _captured_tool_turns, inject_steering, usage_detail, usage_value
 import time
 import json
 import asyncio
@@ -2558,16 +2558,12 @@ class OpenAIClient:
 
         # Usage is recorded per iteration inside the loop above so every billed
         # completion (including intermediate tool-call rounds) is accounted for.
-        if final_response is not None and not isinstance(final_response, dict):
-            tool_turns = [
-                m for m in messages[initial_len:]
-                if isinstance(m, dict) and (m.get("tool_calls") or m.get("role") == "tool")
-            ]
-            if tool_turns:
-                try:
-                    final_response._tool_turns = tool_turns
-                except Exception:
-                    pass
+        captured = _captured_tool_turns.get()
+        if captured is not None and final_response is not None:
+            captured.append((final_response, [
+                message for message in messages[initial_len:]
+                if message.get("tool_calls") or message.get("role") == "tool"
+            ]))
         return final_response
         
     def chat_completion_with_tools_stream(
