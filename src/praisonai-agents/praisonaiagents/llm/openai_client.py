@@ -2201,6 +2201,11 @@ class OpenAIClient:
         parallel_tool_calls = bool(kwargs.pop("parallel_tool_calls", False))
         # Agent hook: report each billed call except the final one (F-07).
         usage_callback = kwargs.pop("usage_callback", None)
+
+        # The verbose display streams even when the caller requested a regular
+        # response. Keep its options out of the non-streaming fallback.
+        if not stream:
+            stream_options = kwargs.pop("stream_options", {"include_usage": True})
         _unreported_usage = None
 
         def _is_cancelled() -> bool:
@@ -2278,19 +2283,14 @@ class OpenAIClient:
                     try:
                         Live = _get_rich_live()
                         with Live(display_fn("", start_time), console=console, refresh_per_second=4, transient=True) as live:
-                            # Use streaming when display_fn is provided for progressive display.
-                            # Ask for the trailing usage chunk (as the other stream paths do)
-                            # so verbose runs record real tokens and cost; a caller-supplied
-                            # stream_options still wins.
-                            live_kwargs = dict(kwargs)
-                            live_kwargs.setdefault("stream_options", {"include_usage": True})
                             response_stream = await self.acreate_completion(
                                 messages=messages,
                                 model=model,
                                 temperature=temperature,
                                 tools=formatted_tools,
                                 stream=True,  # Always stream when verbose/display_fn
-                                **live_kwargs
+                                stream_options=stream_options,
+                                **kwargs
                             )
                             
                             full_response_text = ""
