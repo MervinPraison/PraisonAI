@@ -6,8 +6,17 @@ overwrite *every* task's memory, so a task built with its own store silently
 read and wrote the team's store instead.
 """
 
+import pytest
+
 from praisonaiagents import Agent, Task
 from praisonaiagents.agents.agents import AgentTeam
+
+
+@pytest.fixture(autouse=True)
+def _isolated_home(tmp_path, monkeypatch):
+    # AGENTS.md 9.4: never read the developer's machine or write into the checkout.
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
 
 
 class _FakeMemory:
