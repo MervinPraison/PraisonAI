@@ -1,6 +1,8 @@
 """Small stdio MCP server for offline progress tests."""
 
 import asyncio
+import sys
+from pathlib import Path
 
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
@@ -30,6 +32,9 @@ async def call_tool(name: str, arguments: dict):
     token = context.meta.progressToken if context.meta else None
     if token is not None:
         await context.session.send_progress_notification(token, 1, 2, "Started")
+    release_file = Path(sys.argv[1])
+    while not release_file.exists():
+        await asyncio.sleep(0.01)
     return [TextContent(type="text", text=f"Completed {arguments['task']}.")]
 
 

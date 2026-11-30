@@ -22,7 +22,15 @@ def test_agent_stream_restarts_dead_mcp_runner_and_delivers_progress(monkeypatch
         "Index complete.",
     ])
     events = []
-    with MCP(command=sys.executable, args=[str(server)], timeout=15) as mcp:
+    release_file = tmp_path / "release-tool"
+
+    def collect(event):
+        events.append(event)
+        if event.type == StreamEventType.TOOL_PROGRESS:
+            # The server can return the tool result only after progress reaches the agent.
+            release_file.touch()
+
+    with MCP(command=sys.executable, args=[str(server), str(release_file)], timeout=15) as mcp:
         with Agent(
             instructions="Run the requested task.",
             llm=model,
@@ -31,7 +39,7 @@ def test_agent_stream_restarts_dead_mcp_runner_and_delivers_progress(monkeypatch
             reflection=False,
             rules=False,
         ) as agent:
-            agent.stream_emitter.add_callback(events.append)
+            agent.stream_emitter.add_callback(collect)
             original_runner = mcp.runner
             # Model a prior request detecting a closed transport.
             original_runner._dead = "MCP server connection lost"
