@@ -78,7 +78,7 @@ def _validate_skill_dir(skill_path: Path) -> dict:
         return result
     
     try:
-        content = skill_md.read_text()
+        content = skill_md.read_text(encoding="utf-8")
         
         # Check for YAML frontmatter
         if not content.startswith("---"):

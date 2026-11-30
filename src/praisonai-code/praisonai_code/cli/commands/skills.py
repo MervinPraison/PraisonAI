@@ -341,7 +341,7 @@ def _load_configured_skill_sources():
         if not path.exists():
             return []
         try:
-            data = yaml.safe_load(path.read_text()) or {}
+            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
         except Exception:
             return []
         skills_cfg = data.get("skills") or {}
@@ -440,7 +440,7 @@ def skills_search(
             if skill.path:
                 skill_md = skill.path / "SKILL.md"
                 if skill_md.exists():
-                    content = skill_md.read_text()
+                    content = skill_md.read_text(encoding="utf-8")
                     if pattern.search(content):
                         matches.append(skill)
         

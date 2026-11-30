@@ -163,22 +163,22 @@ class SkillsHandler:
             if self.verbose and use_ai and not template:
                 print("⚠ No API key found, using template")
         
-        (skill_dir / "SKILL.md").write_text(skill_md_content)
+        (skill_dir / "SKILL.md").write_text(skill_md_content, encoding="utf-8")
         
         # Generate scripts/skill.py if requested or AI provided it
         if generate_script or (ai_content and ai_content.get("skill_py")):
             script_content = (ai_content or {}).get("skill_py") or self._generate_template_script(name, description)
             # Strip any remaining code blocks from script content
             script_content = self._strip_code_blocks(script_content)
-            (skill_dir / "scripts" / "skill.py").write_text(script_content)
+            (skill_dir / "scripts" / "skill.py").write_text(script_content, encoding="utf-8")
             if self.verbose:
                 print("  - scripts/skill.py")
         else:
-            (skill_dir / "scripts" / ".gitkeep").write_text("")
+            (skill_dir / "scripts" / ".gitkeep").write_text("", encoding="utf-8")
         
         # Create placeholder files
-        (skill_dir / "references" / ".gitkeep").write_text("")
-        (skill_dir / "assets" / ".gitkeep").write_text("")
+        (skill_dir / "references" / ".gitkeep").write_text("", encoding="utf-8")
+        (skill_dir / "assets" / ".gitkeep").write_text("", encoding="utf-8")
         
         if self.verbose:
             print(f"✓ Created skill at {skill_dir}")
@@ -614,7 +614,7 @@ Format your response as:
             client = anthropic.Anthropic(api_key=api_key)
             
             # Read skill name from SKILL.md
-            skill_md_content = skill_md_path.read_text()
+            skill_md_content = skill_md_path.read_text(encoding="utf-8")
             skill_name = path.name
             
             # Extract name from frontmatter if possible
