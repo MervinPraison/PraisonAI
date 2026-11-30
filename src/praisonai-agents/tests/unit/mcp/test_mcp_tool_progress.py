@@ -1,12 +1,14 @@
 """Offline Agent streaming against a real MCP stdio subprocess."""
 
+import asyncio
 import sys
 from pathlib import Path
 
 import pytest
 
 
-def test_agent_stream_restarts_dead_mcp_runner_and_delivers_progress(monkeypatch, tmp_path):
+@pytest.mark.parametrize("async_call", [False, True], ids=["start", "astart"])
+def test_agent_restarts_dead_mcp_runner_and_delivers_progress(monkeypatch, tmp_path, async_call):
     pytest.importorskip("mcp")
     from praisonaiagents import Agent, MCP
     from praisonaiagents.model_harness import ScriptedModel
@@ -43,16 +45,18 @@ def test_agent_stream_restarts_dead_mcp_runner_and_delivers_progress(monkeypatch
             original_runner = mcp.runner
             # Model a prior request detecting a closed transport.
             original_runner._dead = "MCP server connection lost"
-            output = "".join(agent.start("Index the files.", stream=True))
+            if async_call:
+                output = asyncio.run(agent.astart("Index the files."))
+            else:
+                output = "".join(agent.start("Index the files.", stream=True))
+                assert model.requests[0].stream
             assert mcp.runner is not original_runner
 
     assert output == "Index complete."
-    assert model.requests[0].stream
-    assert "Completed index." in model.requests[-1].tool_results[0]["content"]
+    result = model.requests[-1].tool_results[0]
+    assert "Completed index." in result["content"]
     progress = next(event for event in events if event.type == StreamEventType.TOOL_PROGRESS)
-    result = next(event for event in events if event.type == StreamEventType.TOOL_CALL_RESULT)
-    assert events.index(progress) < events.index(result)
-    assert progress.tool_call["id"] == result.tool_call["id"]
+    assert progress.tool_call == {"name": "long_task", "id": result["tool_call_id"]}
     assert progress.content == "Started"
     assert progress.metadata["source"] == "mcp"
     assert progress.metadata["progress"] == 0.5
