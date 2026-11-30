@@ -1157,15 +1157,10 @@ Workflow Finished: {self.workflow_finished} # ADDED: Workflow Finished Status
         MAX_INVALID_SELECTIONS = 3
         error_context = ""
 
-        # Bound the manager-directed delegation loop. Without this a task that
-        # ends in status "failed" (a valid id that is never "completed") is
-        # re-selectable forever, so the loop can run indefinitely. Mirror the
-        # max_iter ceiling workflow() already enforces, plus a per-task cap so a
-        # repeatedly-failing task becomes terminal instead of being retried
-        # without bound.
+        # Bound manager decisions; a worker's exhausted budget stays terminal
+        # within this run. An explicit new run may retry a previously failed task.
         current_iter = 0
-        failed_reselect_counts: Dict[Any, int] = {}
-        MAX_TASK_RESELECTIONS = 3
+        delegated_task_ids = set()
 
         while completed_count < total_tasks:
             current_iter += 1
@@ -1288,26 +1283,20 @@ Provide a JSON with the structure:
                     logger.info(f"Changed agent for task {selected_task_id} from {original_agent} to {selected_agent_name}")
                     break
 
-            # A task whose internal retries are exhausted lands in "failed" — a
-            # valid id that never becomes "completed". Cap how many times the
-            # manager may re-delegate it, then treat it as terminal so the loop
-            # can make progress instead of retrying it forever.
-            if self.tasks[selected_task_id].status == "failed":
-                failed_reselect_counts[selected_task_id] = failed_reselect_counts.get(selected_task_id, 0) + 1
-                if failed_reselect_counts[selected_task_id] > MAX_TASK_RESELECTIONS:
-                    logger.error(
-                        f"Task {selected_task_id} failed {failed_reselect_counts[selected_task_id]} times; "
-                        f"excluding from further delegation."
-                    )
-                    excluded_task_ids.add(selected_task_id)
-                    if selected_task_id not in counted_task_ids:
-                        counted_task_ids.add(selected_task_id)
-                        completed_count += 1
-                    continue
+            # AgentTeam has exhausted this task's own budget. Re-dispatching
+            # would restart its local attempt counter and repeat side effects.
+            if self.tasks[selected_task_id].status == "failed" and selected_task_id in delegated_task_ids:
+                logger.warning(f"Ignoring exhausted task {selected_task_id}; excluding from further delegation.")
+                excluded_task_ids.add(selected_task_id)
+                if selected_task_id not in counted_task_ids:
+                    counted_task_ids.add(selected_task_id)
+                    completed_count += 1
+                continue
 
             if self.tasks[selected_task_id].status != "completed":
                 logger.info(f"Starting execution of task {selected_task_id}")
                 self._trace_delegate(selected_task_id, tasks_summary)
+                delegated_task_ids.add(selected_task_id)
                 yield selected_task_id
                 logger.info(f"Finished execution of task {selected_task_id}, status: {self.tasks[selected_task_id].status}")
                 # Count a task toward completion only the first time it actually
@@ -1849,15 +1838,10 @@ Workflow Finished: {self.workflow_finished} # ADDED: Workflow Finished Status
         MAX_INVALID_SELECTIONS = 3
         error_context = ""
 
-        # Bound the manager-directed delegation loop. Without this a task that
-        # ends in status "failed" (a valid id that is never "completed") is
-        # re-selectable forever, so the loop can run indefinitely. Mirror the
-        # max_iter ceiling workflow() already enforces, plus a per-task cap so a
-        # repeatedly-failing task becomes terminal instead of being retried
-        # without bound.
+        # Bound manager decisions; a worker's exhausted budget stays terminal
+        # within this run. An explicit new run may retry a previously failed task.
         current_iter = 0
-        failed_reselect_counts: Dict[Any, int] = {}
-        MAX_TASK_RESELECTIONS = 3
+        delegated_task_ids = set()
 
         while completed_count < total_tasks:
             current_iter += 1
@@ -1957,26 +1941,20 @@ Provide a JSON with the structure:
                     logger.info(f"Changed agent for task {selected_task_id} from {original_agent} to {selected_agent_name}")
                     break
 
-            # A task whose internal retries are exhausted lands in "failed" — a
-            # valid id that never becomes "completed". Cap how many times the
-            # manager may re-delegate it, then treat it as terminal so the loop
-            # can make progress instead of retrying it forever.
-            if self.tasks[selected_task_id].status == "failed":
-                failed_reselect_counts[selected_task_id] = failed_reselect_counts.get(selected_task_id, 0) + 1
-                if failed_reselect_counts[selected_task_id] > MAX_TASK_RESELECTIONS:
-                    logger.error(
-                        f"Task {selected_task_id} failed {failed_reselect_counts[selected_task_id]} times; "
-                        f"excluding from further delegation."
-                    )
-                    excluded_task_ids.add(selected_task_id)
-                    if selected_task_id not in counted_task_ids:
-                        counted_task_ids.add(selected_task_id)
-                        completed_count += 1
-                    continue
+            # AgentTeam has exhausted this task's own budget. Re-dispatching
+            # would restart its local attempt counter and repeat side effects.
+            if self.tasks[selected_task_id].status == "failed" and selected_task_id in delegated_task_ids:
+                logger.warning(f"Ignoring exhausted task {selected_task_id}; excluding from further delegation.")
+                excluded_task_ids.add(selected_task_id)
+                if selected_task_id not in counted_task_ids:
+                    counted_task_ids.add(selected_task_id)
+                    completed_count += 1
+                continue
 
             if self.tasks[selected_task_id].status != "completed":
                 logger.info(f"Starting execution of task {selected_task_id}")
                 self._trace_delegate(selected_task_id, tasks_summary)
+                delegated_task_ids.add(selected_task_id)
                 yield selected_task_id
                 logger.info(f"Finished execution of task {selected_task_id}, status: {self.tasks[selected_task_id].status}")
                 # Count a task toward completion only the first time it actually

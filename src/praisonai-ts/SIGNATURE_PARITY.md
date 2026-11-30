@@ -135,7 +135,7 @@ TS-only members: `configOrAgents`, `verbose`?, `pretty`?
 
 ### `Task.__init__`
 
-- Python: `src/praisonai-agents/praisonaiagents/task/task.py:62`
+- Python: `src/praisonai-agents/praisonaiagents/task/task.py:64`
 - TypeScript: `src/praisonai-ts/src/agent/types.ts:115` (ctor `src/praisonai-ts/src/agent/types.ts:394`)
 - Counts: 62 python params: 31 exact, 31 camelCase, 0 alias, 0 flattened, 0 missing; 8 mismatches; 8 waived; 1 TS-only of 64
 

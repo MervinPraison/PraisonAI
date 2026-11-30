@@ -152,3 +152,21 @@ def test_workflow_fallback_selects_pending_path_with_no_retries(
         asyncio.run(team.astart())
     assert calls == ["a", "b", "c"]
     assert all(task.status == "completed" for task in tasks)
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("budget,team_budget", [(0, 5), (3, 0)])
+def test_dictionary_execution_retry_budget_is_explicit(tmp_path, monkeypatch, mode, budget, team_budget):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    calls = []
+    task = Task(name="work", description="work", handler=lambda context: calls.append(1) or "",
+                execution={"max_retries": budget})
+    task.retry_delay = 0
+    team = AgentTeam(agents=[], tasks=[task], output="silent",
+                     execution=MultiAgentExecutionConfig(max_retries=team_budget))
+    if mode == "sync":
+        team.start()
+    else:
+        asyncio.run(team.astart())
+    assert len(calls) == budget + 1

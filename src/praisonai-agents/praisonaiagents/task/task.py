@@ -58,6 +58,8 @@ class Task:
 
     In an AgentTeam, ``max_retries=N`` allows one initial attempt plus N
     retries. An omitted/None budget inherits the team's; zero still runs once.
+    The public ``max_retries`` attribute is the task-level value (3 when
+    omitted), not the effective inherited budget used by an AgentTeam.
     """
     def __init__(
         self,
@@ -297,10 +299,10 @@ class Task:
                     self.quality_check = execution.quality_check
             # Resolve max_retries
             # An omitted budget inherits; explicit values override the config.
-            if hasattr(execution, 'max_retries'):
-                if max_retries is None and execution.max_retries is not None:
-                    self.max_retries = execution.max_retries
-                    self._inherit_team_retries = False
+            config_retries = (execution.get('max_retries') if isinstance(execution, dict)
+                              else getattr(execution, 'max_retries', None))
+            if max_retries is None and config_retries is not None:
+                self.max_retries = config_retries
             # Resolve rerun
             # rerun default is False, so if it's False, use config value
             if hasattr(execution, 'rerun'):
