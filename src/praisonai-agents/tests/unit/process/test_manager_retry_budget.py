@@ -48,6 +48,7 @@ def test_sync_manager_retries_and_surfaces_exhaustion(monkeypatch, tmp_path, exh
         if exhausted:
             with pytest.raises(ValueError, match="invalid manager JSON"):
                 gen.send(1)
+            assert manager.status == "failed"
         else:
             assert gen.send(1) == 0
         assert len(calls) == 2
@@ -69,6 +70,7 @@ def test_async_manager_retries_and_surfaces_exhaustion(monkeypatch, tmp_path, ex
             if exhausted:
                 with pytest.raises(ValueError, match="invalid manager JSON"):
                     await gen.asend(1)
+                assert manager.status == "failed"
             else:
                 assert await gen.asend(1) == 0
             assert len(calls) == 2

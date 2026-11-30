@@ -122,3 +122,33 @@ def test_unrelated_task_execution_config_preserves_inheritance(
     else:
         asyncio.run(team.astart())
     assert len(calls) == want_calls
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("budget", [0, 1])
+def test_workflow_fallback_selects_pending_path_with_no_retries(
+    tmp_path, monkeypatch, mode, budget
+):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    calls = []
+
+    def handler(name):
+        def work(context):
+            calls.append(name)
+            return "DONE"
+        return work
+
+    tasks = [
+        Task(name="a", description="work a", handler=handler("a"), is_start=True, next_tasks=["missing"]),
+        Task(name="b", description="work b", handler=handler("b"), next_tasks=["c"]),
+        Task(name="c", description="work c", handler=handler("c")),
+    ]
+    team = AgentTeam(agents=[], tasks=tasks, process="workflow", output="silent",
+                     execution=MultiAgentExecutionConfig(max_retries=budget))
+    if mode == "sync":
+        team.start()
+    else:
+        asyncio.run(team.astart())
+    assert calls == ["a", "b", "c"]
+    assert all(task.status == "completed" for task in tasks)

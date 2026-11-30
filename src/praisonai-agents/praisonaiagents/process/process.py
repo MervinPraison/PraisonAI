@@ -507,7 +507,7 @@ class Process:
             if hasattr(task, '_execution_context'):
                 task._execution_context = None
         
-        while fallback_attempts < self.max_retries and not temp_current_task:
+        while fallback_attempts <= self.max_retries and not temp_current_task:
             fallback_attempts += 1
             logger.debug(f"Fallback attempt {fallback_attempts}: Trying to find next 'not started' task.")
             for task_candidate in self.tasks.values():
@@ -525,7 +525,7 @@ class Process:
                     # Fix TOCTOU bug: Move the entire check-and-increment inside the lock
                     with self._state_lock_init:
                         current_count = self.task_retry_counter.get(task_candidate.id, 0)
-                        if current_count < self.max_retries:
+                        if current_count <= self.max_retries:
                             self.task_retry_counter[task_candidate.id] = current_count + 1
                             temp_current_task = task_candidate
                             logger.debug(f"Fallback attempt {fallback_attempts}: Found 'not started' task: {temp_current_task.name}, retry count: {self.task_retry_counter[temp_current_task.id]}")
@@ -1231,6 +1231,7 @@ Provide a JSON with the structure:
                         # Final attempt failed
                         display_error(f"Manager failed after {MAX_MANAGER_RETRIES} attempts: {e}")
                         logger.error(f"Manager parse error: {str(e)}", exc_info=True)
+                        manager_task.status = "failed"
                         raise
             
             # If all retries failed, break out of the main loop
@@ -1900,6 +1901,7 @@ Provide a JSON with the structure:
                     if manager_attempt == self.max_retries:
                         display_error(f"Manager parse error: {e}")
                         logger.error(f"Manager parse error: {str(e)}", exc_info=True)
+                        manager_task.status = "failed"
                         raise
                     delay = min(2 ** manager_attempt, 300)
                     logger.warning(f"Manager parse error; retrying in {delay}s: {e}")
