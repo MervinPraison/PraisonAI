@@ -484,7 +484,7 @@ class TemplatesHandler:
             return 1
         
         uri = args[0]
-        template_args = args[1:]
+        template_args = []
         offline = "--offline" in args
         strict_tools = "--strict-tools" in args
         no_template_tools_py = "--no-template-tools-py" in args
@@ -493,7 +493,7 @@ class TemplatesHandler:
         tools_files = []
         tools_dirs = []
         tools_sources_override = []
-        i = 0
+        i = 1
         while i < len(args):
             if args[i] == "--tools" and i + 1 < len(args):
                 tools_files.append(args[i + 1])
@@ -505,6 +505,8 @@ class TemplatesHandler:
                 tools_sources_override.append(args[i + 1])
                 i += 2
             else:
+                if args[i] not in ("--offline", "--strict-tools", "--no-template-tools-py"):
+                    template_args.append(args[i])
                 i += 1
         
         try:
@@ -617,7 +619,7 @@ class TemplatesHandler:
                         backstory=agent_cfg.get("backstory", ""),
                         tools=resolved_agent_tools,
                         llm=agent_cfg.get("llm"),
-                        verbose=agent_cfg.get("verbose", True)
+                        output="verbose" if agent_cfg.get("verbose", True) else "silent"
                     )
                     agents.append(agent)
                     agent_map[agent_cfg.get("name", "Agent")] = agent
