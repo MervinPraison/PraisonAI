@@ -565,6 +565,8 @@ def handle_direct_prompt(self, prompt):
             
             agent_config["llm"] = llm_config
 
+        responses_llm = None
+
         # Add feature flags if enabled
         if hasattr(self, 'args'):
             if getattr(self.args, 'web_search', False) or getattr(self.args, 'web_fetch', False):
@@ -804,7 +806,7 @@ def handle_direct_prompt(self, prompt):
             if getattr(self.args, "server_side_conversation", False):
                 llm = agent_config.get("llm")
                 llm_config = llm if isinstance(llm, dict) else {"model": llm or self.config_list[0]["model"]}
-                agent_config["llm"] = {**llm_config, "server_side_conversation": True}
+                responses_llm = {**llm_config, "server_side_conversation": True}
             
             # Metrics - Token/cost tracking (display happens AFTER execution)
             if getattr(self.args, 'metrics', False):
@@ -897,7 +899,7 @@ def handle_direct_prompt(self, prompt):
                                 f"via the {integration.cli_command}_tool. Call the tool for coding/analysis tasks."
                             ),
                             tools=[integration.as_tool()],
-                            llm=agent_config.get('llm') or os.environ.get("MODEL_NAME", "gpt-4o-mini"),
+                            llm=responses_llm or agent_config.get('llm') or os.environ.get("MODEL_NAME", "gpt-4o-mini"),
                         )
                         result = manager.start(prompt)
                         ext_console.print(f"\n[bold green]Manager delegation result:[/bold green]")
@@ -931,7 +933,7 @@ def handle_direct_prompt(self, prompt):
                 
                 agents = handoff_handler.create_agents_with_handoff(
                     handoff_handler.parse_agent_names(self.args.handoff),
-                    llm=agent_config.get('llm'),
+                    llm=responses_llm or agent_config.get('llm'),
                     context_policy=getattr(self.args, 'handoff_policy', None),
                     timeout_seconds=getattr(self.args, 'handoff_timeout', None),
                     max_concurrent=getattr(self.args, 'handoff_max_concurrent', None),
@@ -1011,6 +1013,8 @@ def handle_direct_prompt(self, prompt):
             flow = FlowDisplayHandler(verbose=getattr(self.args, 'verbose', False))
             flow.display_workflow_start("Direct Prompt", ["DirectAgent"])
         
+        if responses_llm is not None:
+            agent_config["llm"] = responses_llm
         agent = PraisonAgent(**agent_config)
 
         # Reasoning effort (mapped from --thinking on `run`/`code`) → core

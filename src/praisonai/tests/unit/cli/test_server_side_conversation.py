@@ -81,3 +81,36 @@ def test_cli_conversation_setting_reaches_llm(
         assert captured["llm"] == "gpt-4o"
     else:
         assert "llm" not in captured
+
+
+def test_conversation_flag_leaves_default_image_model_selection_intact(
+    monkeypatch, tmp_path
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "praisonai",
+            "Draw a flower",
+            "--no-tools",
+            "--no-rules",
+            "--image-generate",
+            "--server-side-conversation",
+        ],
+    )
+    args, unknown, _ = build_argument_parser(in_test_env=False)
+    assert unknown == []
+    cli = PraisonAI()
+    cli.args = args
+
+    def generate(self, *, prompt, llm):
+        assert prompt == "Draw a flower"
+        assert llm is None
+        return {"data": []}
+
+    monkeypatch.setattr(
+        "praisonai.cli.features.image.ImageGenerateHandler.execute", generate
+    )
+    assert cli.handle_direct_prompt("Draw a flower") == {"data": []}
