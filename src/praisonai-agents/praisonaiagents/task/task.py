@@ -298,7 +298,7 @@ class Task:
             # Resolve max_retries
             # An omitted budget inherits; explicit values override the config.
             if hasattr(execution, 'max_retries'):
-                if max_retries is None:  # an explicit task budget wins over config
+                if max_retries is None and execution.max_retries is not None:
                     self.max_retries = execution.max_retries
                     self._inherit_team_retries = False
             # Resolve rerun

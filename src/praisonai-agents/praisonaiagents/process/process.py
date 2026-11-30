@@ -1220,7 +1220,7 @@ Provide a JSON with the structure:
                 except Exception as e:
                     if manager_attempt < MAX_MANAGER_RETRIES - 1:
                         # Not the last attempt, wait with exponential backoff
-                        delay = 2 ** manager_attempt
+                        delay = min(2 ** manager_attempt, 300)
                         logger.warning(
                             f"Manager parse error (attempt {manager_attempt + 1}/{MAX_MANAGER_RETRIES}), "
                             f"retrying in {delay}s: {e}"
@@ -1901,7 +1901,7 @@ Provide a JSON with the structure:
                         display_error(f"Manager parse error: {e}")
                         logger.error(f"Manager parse error: {str(e)}", exc_info=True)
                         raise
-                    delay = 2 ** manager_attempt
+                    delay = min(2 ** manager_attempt, 300)
                     logger.warning(f"Manager parse error; retrying in {delay}s: {e}")
                     time.sleep(delay)
 

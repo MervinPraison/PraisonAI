@@ -214,7 +214,8 @@ class TaskExecutionConfig:
     async_exec: bool = False
     quality_check: bool = True
     rerun: bool = True
-    max_retries: int = 3
+    # None leaves the task budget unset: inherit its team, or use Task's 3.
+    max_retries: Optional[int] = None
     on_error: str = "stop"  # "stop", "continue", "retry"
     
     def to_dict(self) -> Dict[str, Any]:

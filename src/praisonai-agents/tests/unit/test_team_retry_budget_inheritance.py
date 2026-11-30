@@ -93,3 +93,32 @@ def test_explicit_default_budget_overrides_task_execution_config(tmp_path, monke
     task.max_retries = None
     assert task.max_retries == 3
     assert task.to_dict()["max_retries"] is None
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("config_budget,as_dict,team_budget,want_calls", [
+    (None, False, 0, 1),
+    (None, True, 0, 1),
+    (0, False, 5, 1),
+    (3, False, 0, 4),
+])
+def test_unrelated_task_execution_config_preserves_inheritance(
+    tmp_path, monkeypatch, mode, config_budget, as_dict, team_budget, want_calls
+):
+    from praisonaiagents.workflows.workflow_configs import TaskExecutionConfig
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    kwargs = {} if config_budget is None else {"max_retries": config_budget}
+    config = TaskExecutionConfig(async_exec=True, **kwargs)
+    calls = []
+    task = Task(name="work", handler=lambda context: calls.append(1) or "",
+                execution=config.to_dict() if as_dict else config)
+    task.retry_delay = 0
+    team = AgentTeam(agents=[], tasks=[task], output="silent",
+                     execution=MultiAgentExecutionConfig(max_retries=team_budget))
+    if mode == "sync":
+        team.start()
+    else:
+        asyncio.run(team.astart())
+    assert len(calls) == want_calls

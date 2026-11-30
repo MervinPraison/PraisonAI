@@ -120,3 +120,33 @@ def test_team_entry_passes_budget_to_manager(monkeypatch, tmp_path, mode, budget
         assert task.status == "completed"
         assert task.result.raw == "DONE"
     assert len(calls) == budget + 1
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_large_manager_budget_caps_each_backoff(monkeypatch, tmp_path, mode):
+    process, calls, delays = build_process(monkeypatch, tmp_path, fail_count=100)
+    process.max_retries = 13
+    if mode == "sync":
+        gen = process.hierarchical()
+        manager = next(gen)
+        manager.id = 1
+        process.tasks[1] = manager
+        try:
+            with pytest.raises(ValueError, match="invalid manager JSON"):
+                gen.send(1)
+        finally:
+            gen.close()
+    else:
+        async def run():
+            gen = process.ahierarchical()
+            manager = await anext(gen)
+            manager.id = 1
+            process.tasks[1] = manager
+            try:
+                with pytest.raises(ValueError, match="invalid manager JSON"):
+                    await gen.asend(1)
+            finally:
+                await gen.aclose()
+        asyncio.run(run())
+    assert len(calls) == 14
+    assert delays == [min(2 ** attempt, 300) for attempt in range(13)]
