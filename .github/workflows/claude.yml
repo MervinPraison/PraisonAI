@@ -1,13 +1,16 @@
 name: Claude Assistant
+run-name: "Claude ${{ inputs.mode || 'triage-issue' }} #${{ inputs.number || github.event.issue.number }}"
 
 on:
+  issues:
+    types: [opened, labeled]
   workflow_dispatch:
     inputs:
       mode:
-        description: Fix an issue or review a PR
+        description: Triage an issue, fix an issue, or review a PR
         type: choice
         required: true
-        options: [fix-issue, review-pr]
+        options: [triage-issue, fix-issue, review-pr]
       number:
         description: Issue or PR number
         type: string
@@ -22,12 +25,12 @@ on:
 permissions: {}
 
 concurrency:
-  group: claude-owner-${{ inputs.mode }}-${{ inputs.number }}
+  group: claude-${{ inputs.mode || github.event_name }}-${{ inputs.number || github.run_id }}
   cancel-in-progress: false
 
 env:
-  CLAUDE_MODE: ${{ inputs.mode }}
-  TARGET_NUMBER: ${{ inputs.number }}
+  CLAUDE_MODE: ${{ inputs.mode || 'triage-issue' }}
+  TARGET_NUMBER: ${{ inputs.number || github.event.issue.number }}
 
 jobs:
   prepare:
@@ -35,11 +38,17 @@ jobs:
     if: >-
       github.repository == 'MervinPraison/PraisonAI' &&
       github.ref == 'refs/heads/main' &&
-      github.actor == 'MervinPraison' &&
-      github.actor_id == '454862' &&
-      github.triggering_actor == 'MervinPraison'
+      (
+        (github.event_name == 'issues' &&
+         github.event.action == 'opened' && github.event.issue.user.type == 'User') ||
+        (github.actor == 'MervinPraison' && github.actor_id == '454862' &&
+         github.triggering_actor == 'MervinPraison' &&
+         (github.event_name == 'workflow_dispatch' ||
+          (github.event_name == 'issues' && github.event.action == 'labeled' &&
+           github.event.label.name == 'claude' && github.event.issue.state == 'open')))
+      )
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: ${{ (github.event_name == 'issues' || inputs.mode == 'triage-issue') && 10 || 35 }}
     permissions:
       contents: read
       issues: read
@@ -65,9 +74,11 @@ jobs:
           bash .github/scripts/claude-owner.sh prepare
 
       - name: Install Claude Code
+        if: steps.context.outputs.skip != 'true'
         run: npm install -g @anthropic-ai/claude-code@2.1.332
 
       - name: Pick Claude OAuth token
+        if: steps.context.outputs.skip != 'true'
         id: oauth
         uses: ./.github/actions/pick-oauth-token
         with:
@@ -77,11 +88,13 @@ jobs:
           active_slot: ${{ vars.CLAUDE_OAUTH_ACTIVE }}
 
       - name: Run Claude
+        if: steps.context.outputs.skip != 'true'
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.oauth.outputs.token }}
         run: bash .github/scripts/claude-owner.sh run
 
-      - name: Stage review or patch
+      - name: Record triage or stage review or patch
+        if: steps.context.outputs.skip != 'true'
         id: stage
         run: bash .github/scripts/claude-owner.sh stage
 
@@ -96,6 +109,7 @@ jobs:
   verify-fix:
     needs: prepare
     if: >-
+      github.event_name == 'workflow_dispatch' &&
       github.triggering_actor == 'MervinPraison' &&
       inputs.mode == 'fix-issue' && needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
@@ -121,6 +135,7 @@ jobs:
   publish-review:
     needs: prepare
     if: >-
+      github.event_name == 'workflow_dispatch' &&
       github.triggering_actor == 'MervinPraison' &&
       inputs.mode == 'review-pr' && needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
@@ -148,6 +163,7 @@ jobs:
   publish-fix:
     needs: [prepare, verify-fix]
     if: >-
+      github.event_name == 'workflow_dispatch' &&
       github.triggering_actor == 'MervinPraison' &&
       inputs.mode == 'fix-issue' && needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest

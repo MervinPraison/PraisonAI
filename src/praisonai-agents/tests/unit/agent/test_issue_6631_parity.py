@@ -198,7 +198,10 @@ def test_per_turn_tool_beats_agent_mcp_tool(monkeypatch):
 
     class FakeMCP:
         def __init__(self):
-            self.runner = NS(tools=[NS(name="get_weather")], call_tool=lambda n, a: "mcp")
+            self.runner = NS(tools=[NS(name="get_weather")])
+
+        def _call_stdio_tool(self, name, arguments):
+            return "mcp"
 
     monkeypatch.setattr(tool_execution, "_loaded_mcp_class", lambda: FakeMCP)
     RAN.clear()

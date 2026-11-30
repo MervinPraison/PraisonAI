@@ -18,26 +18,26 @@ This report compares **Python SDK feature categories** against **Python document
 | Category | Features | Docs | Lines |
 |----------|----------|------|-------|
 | ✅ AGUI | 1 | 2 | 640 |
-| ✅ Agent | 22 | 65 | 20631 |
+| ✅ Agent | 22 | 65 | 20636 |
 | ✅ Agent-to-Agent (A2A) | 1 | 7 | 3183 |
 | ✅ Agent-to-User (A2U) | 1 | 3 | 706 |
 | ✅ Approval | 1 | 8 | 4227 |
 | ✅ Audio | 2 | 12 | 1000 |
-| ✅ Auto Generation | 5 | 12 | 4118 |
+| ✅ Auto Generation | 5 | 12 | 4204 |
 | ✅ Autonomy | 3 | 7 | 3059 |
 | ✅ Bots | 7 | 41 | 17228 |
 | ✅ Budget | 1 | 1 | 287 |
-| ✅ CLI | 5 | 124 | 40384 |
+| ✅ CLI | 5 | 124 | 40377 |
 | ✅ Chunking | 2 | 1 | 295 |
 | ✅ Citations | 2 | 1 | 202 |
-| ✅ Code Execution | 2 | 13 | 4870 |
+| ✅ Code Execution | 2 | 13 | 4875 |
 | ✅ Conditions | 1 | 3 | 1386 |
 | ✅ Configuration | 3 | 8 | 3436 |
 | ✅ Context Management | 16 | 37 | 14799 |
 | ✅ Deep Research | 8 | 2 | 591 |
 | ✅ Display | 6 | 3 | 848 |
 | ✅ Embeddings | 6 | 23 | 2074 |
-| ✅ Evaluation | 1 | 9 | 3727 |
+| ✅ Evaluation | 1 | 9 | 3731 |
 | ✅ Events | 1 | 2 | 788 |
 | ✅ Execution | 3 | 5 | 1860 |
 | ✅ Failover | 2 | 1 | 576 |

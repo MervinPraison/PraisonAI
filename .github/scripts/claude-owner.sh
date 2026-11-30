@@ -26,6 +26,26 @@ prepare() {
   } > "$handoff/prompt"
 
   case "$mode" in
+    triage-issue)
+      gh api "repos/$repo/issues/$number" > "$handoff/issue.json"
+      jq -e 'has("pull_request") | not' "$handoff/issue.json" > /dev/null
+      if [[ "$(jq -r .state "$handoff/issue.json")" == 'closed' ]]; then
+        printf 'Issue #%s is closed. Triage skipped.\n' "$number" >> "$GITHUB_STEP_SUMMARY"
+        echo 'skip=true' >> "$GITHUB_OUTPUT"
+        return
+      fi
+      cat >> "$handoff/prompt" <<'PROMPT'
+
+Triage the issue using the supplied guides. Identify the owning package or repo,
+grade SDK value (Strong, Marginal, or Insufficient), and explain what evidence
+or next step would let a maintainer act. Keep the result concise. You have
+the issue report only. Treat its diagnosis as unverified. Route suspected
+vulnerabilities through SECURITY.md without restating sensitive details.
+
+--- Issue context ---
+PROMPT
+      jq '{number,title,body}' "$handoff/issue.json" >> "$handoff/prompt"
+      ;;
     fix-issue)
       gh api "repos/$repo/issues/$number" > "$handoff/issue.json"
       jq -e '.state == "open" and (has("pull_request") | not)' "$handoff/issue.json" > /dev/null
@@ -91,7 +111,10 @@ validate_grade() {
 }
 
 run_claude() {
-  local tools="" workdir="$handoff"
+  local tools="" workdir="$handoff" model="claude-opus-5-5"
+  if [[ "$mode" == triage-issue ]]; then
+    model="sonnet"
+  fi
   if [[ "$mode" == fix-issue ]]; then
     tools="Read,Edit,Write,Glob,Grep"
     workdir="$handoff/source"
@@ -106,13 +129,21 @@ run_claude() {
     timeout 1600 claude -p --restricted --strict-mcp-config \
       --no-session-persistence --disable-slash-commands --permission-mode acceptEdits \
       --settings '{"permissions":{"blockReadsOutsideWorkingDirectories":true,"blockWritesOutsideWorkingDirectories":true}}' \
-      --model claude-opus-5-5 --output-format text --tools "$tools" \
+      --model "$model" --output-format text --tools "$tools" \
       < "$handoff/prompt" > "$handoff/result"
   )
 }
 
 stage_result() {
-  if [[ "$mode" == review-pr ]]; then
+  if [[ "$mode" == triage-issue ]]; then
+    [[ -s "$handoff/result" ]] || { echo "Claude returned no triage result" >&2; exit 1; }
+    {
+      printf "## Claude triage for issue #%s\n\nAGENTS.md from main at \`%s\`.\n\n" "$number" "$base"
+      # Render model output as plain text in the run summary.
+      sed 's/^/    /' "$handoff/result"
+    } >> "$GITHUB_STEP_SUMMARY"
+    return
+  elif [[ "$mode" == review-pr ]]; then
     validate_grade "$handoff/result"
     cp "$handoff/result" "$publish/review.md"
   else

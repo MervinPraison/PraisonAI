@@ -770,7 +770,7 @@ class ConfigResolver:
             # Persist the last good copy for offline fail-soft.
             try:
                 cache_path.parent.mkdir(parents=True, exist_ok=True)
-                cache_path.write_text(json.dumps(data))
+                cache_path.write_text(json.dumps(data), encoding="utf-8")
             except OSError:
                 pass
             return data
@@ -778,7 +778,7 @@ class ConfigResolver:
         # Fetch failed: fall back to the cached last-good copy if present.
         if cache_path.exists():
             try:
-                cached = json.loads(cache_path.read_text())
+                cached = json.loads(cache_path.read_text(encoding="utf-8"))
                 if isinstance(cached, dict):
                     return cached
             except (OSError, json.JSONDecodeError):
@@ -1063,7 +1063,7 @@ class ConfigResolver:
         trust keys before interpolation, so it cannot grant itself trust.
         """
         try:
-            content = path.read_text()
+            content = path.read_text(encoding="utf-8")
 
             if path.suffix in (".yaml", ".yml"):
                 data = yaml.safe_load(content) or {}
@@ -1095,7 +1095,7 @@ class ConfigResolver:
         config = {}
         
         try:
-            for line in path.read_text().splitlines():
+            for line in path.read_text(encoding="utf-8").splitlines():
                 line = line.strip()
                 if line and not line.startswith("#") and "=" in line:
                     key, value = line.split("=", 1)
