@@ -1,53 +1,35 @@
-"""Small MCP stdio server used to test notifications/progress end to end."""
+"""Small stdio MCP server for offline progress tests."""
 
 import asyncio
 
-import mcp.types as types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
-from mcp.types import ListToolsRequest, TextContent, Tool
+from mcp.types import TextContent, Tool
 
 server = Server("progress-test")
-release_task = asyncio.Event()
 
 
 @server.list_tools()
-async def list_tools(_request: ListToolsRequest):
+async def list_tools():
     return [
         Tool(
             name="long_task",
-            description="Run a long task and report progress.",
+            description="Run a task and report progress.",
             inputSchema={
                 "type": "object",
-                "properties": {
-                    "task": {"type": "string"},
-                    "hold": {"type": "boolean"},
-                },
+                "properties": {"task": {"type": "string"}},
                 "required": ["task"],
             },
-        ),
-        Tool(
-            name="release_task",
-            description="Release the held test task.",
-            inputSchema={"type": "object", "properties": {}},
         ),
     ]
 
 
 @server.call_tool()
-async def call_tool(name: str, arguments: dict | None):
-    if name == "release_task":
-        release_task.set()
-        return [types.TextContent(type="text", text="Released.")]
-    if name != "long_task":
-        raise ValueError(name)
+async def call_tool(name: str, arguments: dict):
     context = server.request_context
-    token = context.meta.progressToken
-    await context.session.send_progress_notification(token, 1, 2, "Started")
-    if arguments.get("hold"):
-        await release_task.wait()
-    await asyncio.sleep(0.12)
-    await context.session.send_progress_notification(token, 2, 2, "Almost done")
+    token = context.meta.progressToken if context.meta else None
+    if token is not None:
+        await context.session.send_progress_notification(token, 1, 2, "Started")
     return [TextContent(type="text", text=f"Completed {arguments['task']}.")]
 
 

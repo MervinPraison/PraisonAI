@@ -49,7 +49,7 @@ def test_remote_mcp_tool_progress_reaches_stream(module_name, class_name):
 def test_mcp_progress_callback_throttles_with_a_controlled_clock(monkeypatch):
     from praisonaiagents.streaming.events import mcp_progress_callback
 
-    now = [10.0]
+    now = [0.0]
     monkeypatch.setattr(
         "praisonaiagents.streaming.events.time.monotonic", lambda: now[0]
     )

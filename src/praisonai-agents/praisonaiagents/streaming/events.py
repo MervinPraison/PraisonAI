@@ -393,13 +393,14 @@ def mcp_progress_callback(
     if sink is None:
         return None
 
-    last_emit = [0.0]
+    last_emit = float("-inf")
 
     async def report(current: float, total: Optional[float], message: Optional[str]) -> None:
+        nonlocal last_emit
         now = time.monotonic()
-        if now - last_emit[0] < 0.1:
+        if now - last_emit < 0.1:
             return
-        last_emit[0] = now
+        last_emit = now
         ratio = current / total if isinstance(current, (int, float)) and total else None
         _forward_tool_progress(
             sink,

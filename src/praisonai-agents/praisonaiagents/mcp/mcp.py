@@ -333,7 +333,7 @@ class MCPToolRunner(threading.Thread):
             return f"Error: {result[1]}"
         return normalize_prompt_result(result)
 
-    def call_tool(self, tool_name, arguments, progress_sink=None):
+    def call_tool(self, tool_name, arguments):
         """Call an MCP tool and wait for the result."""
         # Import telemetry here to avoid circular imports
         try:
@@ -367,6 +367,10 @@ class MCPToolRunner(threading.Thread):
         try:
             # Put request in queue with caller-specific response channel
             cancelled = threading.Event()
+            from ..streaming.events import mcp_progress_callback
+
+            # Capture the caller's progress sink before crossing into the runner thread.
+            progress_sink = mcp_progress_callback(tool_name)
             request = (response_queue, "tool", tool_name, arguments, cancelled)
             self.queue.put(request if progress_sink is None else (*request, progress_sink))
             if self._dead:
@@ -1062,7 +1066,7 @@ class MCP:
                     new_runner.stop(timeout=1)
             return self.runner or runner
 
-    def _call_stdio_tool(self, tool_name, arguments, progress_sink=None):
+    def _call_stdio_tool(self, tool_name, arguments):
         """Call a stdio tool, lazily respawning the runner if its server died.
 
         The call that observed the crash is never replayed (it may already have
@@ -1072,9 +1076,7 @@ class MCP:
         dead = getattr(runner, "_dead", None)
         if isinstance(dead, str):
             return f"Error: {dead}"
-        if progress_sink is None:
-            return runner.call_tool(tool_name, arguments)
-        return runner.call_tool(tool_name, arguments, progress_sink=progress_sink)
+        return runner.call_tool(tool_name, arguments)
 
     def _create_tool_wrapper(self, tool):
         """Create a wrapper function for an MCP tool."""
@@ -1121,12 +1123,7 @@ class MCP:
             all_args.update(kwargs)
             
             # Call the tool
-            from ..streaming.events import mcp_progress_callback
-
-            return self._call_stdio_tool(
-                tool.name, all_args,
-                progress_sink=mcp_progress_callback(tool.name),
-            )
+            return self._call_stdio_tool(tool.name, all_args)
         
         # Make sure the wrapper has the correct signature for inspection
         wrapper.__signature__ = signature
