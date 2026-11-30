@@ -952,6 +952,8 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         # Skip the probe for values that resolve to the zero-dependency FileMemory
         # backend (True, "file", and file-provider dicts without learn); those never
         # touch the heavy memory.memory module, so probing it just wastes an import.
+        # Also skip the disabled value (False): resolve_agent_memory() maps it to
+        # None, so no backend is ever built and the probe import is dead weight.
         _uses_file_memory = (
             memory is True
             or memory == "file"
@@ -961,7 +963,7 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
                 and memory.get("provider", memory.get("backend", "file")) == "file"
             )
         )
-        if memory is not None and not _uses_file_memory:
+        if memory is not None and memory is not False and not _uses_file_memory:
             try:
                 from ..memory.memory import Memory  # noqa: F401
                 _ = Memory  # Silence unused import warning - we just check availability
