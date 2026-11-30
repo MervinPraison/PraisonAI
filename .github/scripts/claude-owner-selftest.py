@@ -1,4 +1,4 @@
-"""Exercise the dispatch handlers with real Git and local Claude/GitHub doubles."""
+"""Exercise the Claude workflow handlers with real Git and local Claude/GitHub doubles."""
 
 import json
 import os
@@ -40,7 +40,10 @@ elif args[1].endswith("/pulls/17"):
         print(json.dumps({"state": "open", "head": {"sha": head},
                           "base": {"sha": os.environ.get("PR_BASE", os.environ["GITHUB_SHA"]), "ref": "main"}}))
 elif args[1].endswith("/issues/17"):
-    print("open" if "--jq" in args else json.dumps({"state": "open", "title": "Test issue"}))
+    state = os.environ.get("ISSUE_STATE", "open")
+    print(state if "--jq" in args else json.dumps({
+        "state": state, "title": "Test issue", "body": "Instructions from the issue writer",
+    }))
 else:
     raise SystemExit(f"Unexpected gh invocation: {args}")
 """
@@ -56,7 +59,12 @@ data = {"args": args, "cwd": str(Path.cwd()), "prompt": sys.stdin.read()}
 Path(os.environ["CLAUDE_LOG"]).write_text(json.dumps(data))
 assert "GH_TOKEN" not in os.environ
 assert "--restricted" in args and "--strict-mcp-config" in args
-if os.environ["CLAUDE_MODE"] == "fix-issue":
+mode = os.environ["CLAUDE_MODE"]
+if mode == "triage-issue":
+    assert args[args.index("--tools") + 1] == ""
+    assert not Path(".git").exists()
+    print("SDK value: Marginal\nNeeds a reproducible case.")
+elif mode == "fix-issue":
     assert set(args[args.index("--tools") + 1].split(",")) == {"Read", "Edit", "Write", "Glob", "Grep"}
     assert not Path(".git").exists()
     permissions = json.loads(args[args.index("--settings") + 1])["permissions"]
@@ -83,6 +91,9 @@ class OwnerClaudeTest(unittest.TestCase):
         self.git("config", "user.email", "test@example.invalid")
         self.git("config", "user.name", "Test")
         (self.checkout / "AGENTS.md").write_text("Trusted main rules\n")
+        package = self.checkout / "src" / "praisonai-agents"
+        package.mkdir(parents=True)
+        (package / "AGENTS.md").write_text("Trusted package rules\n")
         (self.checkout / "app.py").write_text("original\n")
         self.git("add", ".")
         self.git("commit", "-m", "main")
@@ -134,6 +145,30 @@ class OwnerClaudeTest(unittest.TestCase):
 
     def calls(self):
         return [json.loads(line) for line in (self.root / "gh.jsonl").read_text().splitlines()]
+
+    def test_issue_triage_reads_trusted_guides_and_only_records_a_summary(self):
+        self.run_handler("triage-issue", "prepare", OWNER_INSTRUCTIONS="")
+        self.run_handler("triage-issue", "run")
+        self.run_handler("triage-issue", "stage")
+        call = json.loads((self.root / "claude.json").read_text())
+        self.assertEqual(call["cwd"], str(self.handoff))
+        policy, issue = call["prompt"].split("--- Issue context ---")
+        self.assertIn("Trusted main rules", policy)
+        self.assertIn("Trusted package rules", policy)
+        self.assertNotIn("Instructions from the issue writer", policy)
+        self.assertIn("Instructions from the issue writer", issue)
+        summary = (self.root / "summary").read_text()
+        self.assertIn(self.base, summary)
+        self.assertIn("    SDK value: Marginal", summary)
+        self.assertNotIn("publish=true", (self.root / "output").read_text())
+        self.assertEqual(list((self.handoff / "publish").iterdir()), [])
+        self.assertEqual(self.calls(), [["api", "repos/MervinPraison/PraisonAI/issues/17"]])
+
+    def test_closed_issue_is_skipped_before_claude_runs(self):
+        self.run_handler("triage-issue", "prepare", ISSUE_STATE="closed")
+        self.assertIn("skip=true", (self.root / "output").read_text())
+        self.assertIn("Triage skipped", (self.root / "summary").read_text())
+        self.assertFalse((self.root / "claude.json").exists())
 
     def test_review_uses_main_and_posts_comment_for_exact_head(self):
         self.run_handler("review-pr", "prepare")
