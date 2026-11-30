@@ -220,6 +220,7 @@ def ui(
         praisonai ui agents    # YAML agents dashboard
         praisonai ui bot       # Bot interface
         praisonai ui realtime  # Voice realtime
+        praisonai ui code      # Multi-agent coding workspace (aiui-code)
     """
     if ctx.invoked_subcommand is not None:
         return
@@ -278,3 +279,59 @@ def realtime(
     Uses aiui's OpenAIRealtimeManager for WebRTC voice conversations.
     """
     _launch_aiui_app("ui_realtime", "ui_realtime", port, host, app_file, reload, "Realtime Voice")
+
+
+@app.command()
+def code(
+    workspace: list[Path] | None = typer.Option(
+        None,
+        "--workspace",
+        "-w",
+        help="Workspace folder(s) to open (repeatable; defaults to current directory).",
+    ),
+    port: int = typer.Option(8766, "--port", "-p", help="Port to run the Code Web UI on"),
+    host: str = typer.Option("127.0.0.1", "--host", help="Host to bind to"),
+    require_auth: bool = typer.Option(
+        False, "--require-auth", help="Require bearer-token authentication"
+    ),
+    enable_terminal: bool = typer.Option(
+        False,
+        "--enable-terminal",
+        help="Enable opt-in interactive PTY WebSocket terminal (disabled by default)",
+    ),
+):
+    """
+    Launch the PraisonAI Code Web UI (multi-agent coding workspace).
+
+    Delegates to the standalone ``aiui-code`` plugin package (``aiui code serve``).
+    Install it with ``pip install aiui-code``.
+    """
+    import importlib.util
+
+    if importlib.util.find_spec("aiui_code") is None:
+        print("\n\033[91mERROR: PraisonAI Code Web UI (aiui-code) is not installed.\033[0m")
+        print("\nInstall with:\n  pip install aiui-code\n")
+        sys.exit(1)
+
+    cmd = [
+        sys.executable,
+        "-m",
+        "praisonaiui.cli",
+        "code",
+        "serve",
+        "--host",
+        host,
+        "--port",
+        str(port),
+    ]
+    for root in workspace or []:
+        cmd.extend(["--workspace", str(root)])
+    if require_auth:
+        cmd.append("--require-auth")
+    if enable_terminal:
+        cmd.append("--enable-terminal")
+
+    try:
+        _run_server(cmd)
+    except KeyboardInterrupt:
+        print("\n🤖 PraisonAI Code Web UI stopped.")
