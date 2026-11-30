@@ -8232,7 +8232,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
         request = self._prepare_responses_continuation(params)
         response_stream = (
-            request.call(litellm.responses)
+            request.stream(litellm.responses, self._close_responses_stream)
             if request is not None else litellm.responses(**params)
         )
         try:
@@ -8400,7 +8400,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
         request = self._prepare_responses_continuation(params)
         if request is not None:
-            response_stream = await request.acall(litellm.aresponses)
+            response_stream = request.astream(litellm.aresponses, self._aclose_responses_stream)
         else:
             response_stream = await litellm.aresponses(**params)
         try:

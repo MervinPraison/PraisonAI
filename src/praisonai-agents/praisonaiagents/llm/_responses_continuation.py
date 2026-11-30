@@ -10,6 +10,8 @@ from praisonaiagents._logging import get_logger
 
 logger = get_logger(__name__)
 
+_STREAM_SETUP_EVENTS = frozenset({"response.created", "response.queued", "response.in_progress"})
+
 
 def _get(value, key, default=None):
     return (
@@ -148,14 +150,12 @@ class _Request:
             and code != "previous_response_not_found"
         ):
             return None
-        self.owner.save(self.key, None)
         missing = code == "previous_response_not_found" or (
             param == "previous_response_id"
             and (getattr(error, "status_code", None) == 404 or "not found" in message)
         )
         if missing and "previous_response_id" in self.params:
-            logger.debug("Stored response expired; replaying the full input")
-            self.params = {**self.full, "store": True}
+            self._replay_full_input()
         else:
             self.remember = False
             logger.info(
@@ -165,6 +165,30 @@ class _Request:
             self.params = dict(self.full)
             self.params.pop("store", None)
         return self.params
+
+    def _replay_full_input(self):
+        logger.debug("Stored response expired; replaying the full input")
+        self.owner.save(self.key, None)
+        self.params = {**self.full, "store": True}
+
+    def _retry_expired_stream(self, error):
+        if error is None or "previous_response_id" not in self.params:
+            return False
+        error = _get(error, "original_exception") or error
+        detail = _get(error, "body") or error
+        detail = _get(detail, "error", detail)
+        if _get(detail, "code") != "previous_response_not_found":
+            return False
+        self._replay_full_input()
+        return True
+
+    @staticmethod
+    def _stream_error(event):
+        event_type = _get(event, "type")
+        if event_type == "response.failed":
+            return _get(_get(event, "response"), "error")
+        if event_type == "error":
+            return event
 
     def call(self, function):
         try:
@@ -181,6 +205,44 @@ class _Request:
             if self.fallback(error) is None:
                 raise
             return await function(**self.params)
+
+    def stream(self, function, close):
+        stream = self.call(function)
+        started = False
+        while True:
+            try:
+                for event in stream:
+                    if not started and self._retry_expired_stream(self._stream_error(event)):
+                        break
+                    started = started or _get(event, "type") not in _STREAM_SETUP_EVENTS
+                    yield event
+                else:
+                    return
+            except Exception as error:
+                if started or not self._retry_expired_stream(error):
+                    raise
+            finally:
+                close(stream)
+            stream = function(**self.params)
+
+    async def astream(self, function, close):
+        stream = await self.acall(function)
+        started = False
+        while True:
+            try:
+                async for event in stream:
+                    if not started and self._retry_expired_stream(self._stream_error(event)):
+                        break
+                    started = started or _get(event, "type") not in _STREAM_SETUP_EVENTS
+                    yield event
+                else:
+                    return
+            except Exception as error:
+                if started or not self._retry_expired_stream(error):
+                    raise
+            finally:
+                await close(stream)
+            stream = await function(**self.params)
 
     def complete(self, response, output):
         if not self.remember:

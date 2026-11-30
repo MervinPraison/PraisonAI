@@ -18,6 +18,7 @@ def endpoint(monkeypatch, tmp_path):
     requests = []
     control = {"errors": [], "outputs": [], "auth": []}
     control["texts"] = []
+    control["stream_events"] = []
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -83,6 +84,8 @@ def endpoint(monkeypatch, tmp_path):
                                 }
                             )
                 events.append({"type": "response.completed", "response": response})
+                if control["stream_events"]:
+                    events = control["stream_events"].pop(0)
                 body = "".join(f"data: {json.dumps(e)}\n\n" for e in events).encode()
                 content_type = "text/event-stream"
             else:
@@ -663,3 +666,68 @@ def test_tool_round_sends_only_the_paired_result(endpoint, mode):
             "output": json.dumps("found:7"),
         }
     ]
+
+
+@pytest.mark.parametrize("mode", ["stream", "astream"])
+@pytest.mark.parametrize("partial", [False, True], ids=["early", "after_output"])
+def test_expired_id_reported_inside_stream(endpoint, mode, partial):
+    from litellm import BadRequestError
+
+    from praisonaiagents.llm.llm import LLMResponseError
+    from praisonaiagents.streaming.events import StreamEventType
+
+    base, requests, control = endpoint
+    llm = LLM(
+        model="gpt-4o-mini",
+        api_key="local-test",
+        base_url=base,
+        server_side_conversation=True,
+        max_retries=0,
+    )
+    assert llm.get_response("First", stream=False, verbose=False) == "hello"
+    history = [
+        {"role": "user", "content": "First"},
+        {"role": "assistant", "content": "hello"},
+    ]
+    error = {
+        "type": "invalid_request_error",
+        "code": "previous_response_not_found",
+        "message": "Saved response unavailable",
+        "param": "previous_response_id",
+    }
+    failure = {"type": "error", "sequence_number": 2, "error": error}
+    events = [{"type": "response.created", "response": {"id": "resp_2"}}]
+    if partial:
+        events.append({"type": "response.output_text.delta", "delta": "partial"})
+    control["stream_events"].append([*events, failure])
+    deltas = []
+
+    def capture(event):
+        if event.type == StreamEventType.DELTA_TEXT:
+            deltas.append(event.content)
+
+    options = {
+        "chat_history": history,
+        "stream": True,
+        "verbose": False,
+        "emit_events": True,
+        "stream_callback": capture,
+    }
+
+    def invoke():
+        if mode == "astream":
+            return asyncio.run(llm.get_response_async("Next", **options))
+        return llm.get_response("Next", **options)
+
+    if partial:
+        with pytest.raises((LLMResponseError, BadRequestError), match="Saved response unavailable"):
+            invoke()
+        assert deltas == ["partial"]
+        assert len(requests) == 2
+    else:
+        assert invoke() == "hello"
+        assert deltas == ["hello"]
+        assert len(requests) == 3
+        assert "previous_response_id" not in requests[-1]
+        assert requests[-1]["input"] == [*history, {"role": "user", "content": "Next"}]
+    assert requests[1]["previous_response_id"] == "resp_1"
