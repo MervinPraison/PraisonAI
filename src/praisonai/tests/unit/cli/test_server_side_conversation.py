@@ -9,17 +9,23 @@ from praisonai.cli.main import PraisonAI
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-@pytest.mark.parametrize("explicit_model", [False, True])
+@pytest.mark.parametrize("model_source", ["default", "explicit", "router"])
 def test_cli_conversation_setting_reaches_llm(
-    monkeypatch, tmp_path, enabled, explicit_model
+    monkeypatch, tmp_path, enabled, model_source
 ):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
     argv = ["praisonai", "Say hello", "--no-tools", "--no-rules"]
-    if explicit_model:
+    if model_source in ("explicit", "router"):
         argv += ["--llm", "gpt-4o-mini"]
+    if model_source == "router":
+        argv.append("--router")
+        monkeypatch.setattr(
+            "praisonai.cli.features.router.RouterHandler.select_model",
+            lambda *args: "gpt-4o",
+        )
     if enabled:
         argv.append("--server-side-conversation")
     monkeypatch.setattr(sys, "argv", argv)
@@ -50,10 +56,13 @@ def test_cli_conversation_setting_reaches_llm(
 
     agent = Agent(**captured)
     if enabled:
-        assert captured["llm"]["model"] == "gpt-4o-mini"
+        expected_model = "gpt-4o" if model_source == "router" else "gpt-4o-mini"
+        assert captured["llm"]["model"] == expected_model
         assert agent.llm_instance.server_side_conversation is True
-    elif explicit_model:
+    elif model_source == "explicit":
         assert "server_side_conversation" not in captured["llm"]
         assert agent.llm_instance.server_side_conversation is False
+    elif model_source == "router":
+        assert captured["llm"] == "gpt-4o"
     else:
         assert "llm" not in captured

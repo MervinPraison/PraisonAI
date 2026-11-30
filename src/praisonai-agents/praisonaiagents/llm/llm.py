@@ -7803,7 +7803,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         if instructions:
             params["instructions"] = instructions
         params["input"] = input_items
-        extra_settings = getattr(self, "extra_settings", {})
+        extra_settings = getattr(self, "extra_settings", None) or {}
         if "store" in extra_settings:
             params["store"] = extra_settings["store"]
 

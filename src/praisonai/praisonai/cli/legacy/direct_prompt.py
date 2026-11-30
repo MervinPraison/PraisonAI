@@ -565,10 +565,6 @@ def handle_direct_prompt(self, prompt):
             
             agent_config["llm"] = llm_config
 
-        if hasattr(self, "args") and getattr(self.args, "server_side_conversation", False):
-            llm_config = agent_config.get("llm") or {"model": self.config_list[0]["model"]}
-            agent_config["llm"] = {**llm_config, "server_side_conversation": True}
-        
         # Add feature flags if enabled
         if hasattr(self, 'args'):
             if getattr(self.args, 'web_search', False) or getattr(self.args, 'web_fetch', False):
@@ -1010,6 +1006,11 @@ def handle_direct_prompt(self, prompt):
             flow = FlowDisplayHandler(verbose=getattr(self.args, 'verbose', False))
             flow.display_workflow_start("Direct Prompt", ["DirectAgent"])
         
+        if hasattr(self, "args") and getattr(self.args, "server_side_conversation", False):
+            llm = agent_config.get("llm")
+            llm_config = llm if isinstance(llm, dict) else {"model": llm or self.config_list[0]["model"]}
+            agent_config["llm"] = {**llm_config, "server_side_conversation": True}
+
         agent = PraisonAgent(**agent_config)
 
         # Reasoning effort (mapped from --thinking on `run`/`code`) → core
