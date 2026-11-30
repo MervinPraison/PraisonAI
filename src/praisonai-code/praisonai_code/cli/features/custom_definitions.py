@@ -409,7 +409,7 @@ class CustomDefinitionsDiscovery:
         try:
             if file_path.suffix in [".yaml", ".yml"]:
                 # Load YAML agent
-                with open(file_path, 'r') as f:
+                with open(file_path, 'r', encoding='utf-8') as f:
                     data = yaml.safe_load(f) or {}
                 from praisonaiagents.config.trust import drop_project_trust_keys
                 data = drop_project_trust_keys(data, file_path)
@@ -547,8 +547,8 @@ class CustomDefinitionsDiscovery:
 
     def _parse_markdown_frontmatter(self, file_path: Path) -> Tuple[Dict[str, Any], str]:
         """Parse Markdown file with YAML frontmatter."""
-        with open(file_path, 'r') as f:
-            content = f.read()
+        with open(file_path, 'r', encoding='utf-8', errors='replace') as f:
+            content = f.read().lstrip("\ufeff")
         
         # Check for frontmatter
         if content.startswith("---\n"):
@@ -769,7 +769,7 @@ class TemplateInterpolator:
             # Try to read the file
             try:
                 if file_path.exists() and file_path.is_file():
-                    with open(file_path, 'r') as f:
+                    with open(file_path, 'r', encoding='utf-8', errors='replace') as f:
                         return f.read()
                 else:
                     # File not found, leave as-is
