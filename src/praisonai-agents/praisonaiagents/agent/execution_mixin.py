@@ -1891,6 +1891,17 @@ Write the complete compiled report:"""
                     return policy_result  # Error dict
                 _, arguments = policy_result
 
+            # Use the same progress channel for MCP and native tools.
+            _progress_sink = None
+            _stream_emitter = self._get_existing_stream_emitter() if hasattr(self, "_get_existing_stream_emitter") else None
+            if _stream_emitter is not None and _stream_emitter.has_callbacks:
+                def _progress_sink(_event, _emitter=_stream_emitter):  # noqa: ANN001 — StreamEvent forwarder
+                    _event.tool_call = {"name": function_name, "id": tool_call_id}
+                    _event.agent_id = self.name
+                    _emitter.emit(_event)
+
+            from ..streaming.events import tool_progress_channel
+
             # MCP tools first — parity with the sync path (_execute_tool_impl).
             # Without this an MCP-backed tool call hard-fails via achat()/astart().
             # Only consult MCP when searching the agent's own tools (no override),
@@ -1898,10 +1909,11 @@ Write the complete compiled report:"""
             if tools_override is None:
                 resolve_mcp = getattr(self, "_resolve_mcp_tool_result", None)
                 if resolve_mcp is not None:
-                    found, mcp_result = resolve_mcp(function_name, arguments)
-                    if found:
-                        if inspect.isawaitable(mcp_result):
+                    with tool_progress_channel(_progress_sink):
+                        found, mcp_result = resolve_mcp(function_name, arguments)
+                        if found and inspect.isawaitable(mcp_result):
                             mcp_result = await mcp_result
+                    if found:
                         # Normalize MCP transport/timeout failures into a native
                         # error dict — parity with the sync path so an async MCP
                         # timeout classifies as a retryable failure instead of
@@ -2019,22 +2031,6 @@ Write the complete compiled report:"""
                     )
                 elif decision.action == GuardAction.WARN:
                     logger.warning(f"Loop guard warning for {function_name}: {decision.message}")
-
-            # Activate the tool-progress channel so tools running under the async
-            # path can stream incremental output (emit_tool_progress) and the
-            # built-in todo tool can publish live updates (emit_todo_update),
-            # mirroring the sync execute_tool path. Zero overhead when no stream
-            # callbacks are registered — the sink stays None and the contextvar
-            # is set to None (a no-op for emitters).
-            _progress_sink = None
-            _stream_emitter = self._get_existing_stream_emitter() if hasattr(self, "_get_existing_stream_emitter") else None
-            if _stream_emitter is not None and _stream_emitter.has_callbacks:
-                def _progress_sink(_event, _emitter=_stream_emitter):  # noqa: ANN001 — StreamEvent forwarder
-                    _event.tool_call = {"name": function_name, "id": tool_call_id}
-                    _event.agent_id = self.name
-                    _emitter.emit(_event)
-
-            from ..streaming.events import tool_progress_channel
 
             # breaker.acall() records the invocation outcome itself. Both record
             # sites below then recorded the same failure a SECOND time -- once

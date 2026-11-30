@@ -4324,7 +4324,7 @@ class ToolExecutionMixin:
             if hasattr(mcp_instance, 'runner'):
                 for mcp_tool in mcp_instance.runner.tools:
                     if hasattr(mcp_tool, 'name') and mcp_tool.name == func_name:
-                        return True, mcp_instance.runner.call_tool(func_name, args)
+                        return True, mcp_instance._call_stdio_tool(func_name, args)
             return False, None
 
         # Per-turn ``tools=`` take precedence (same order as _dispatch_tools):
