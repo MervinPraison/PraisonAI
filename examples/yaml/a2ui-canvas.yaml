@@ -5,7 +5,7 @@
 #   praisonai agent run --file a2ui-canvas.yaml --prompt "Show a welcome card"
 #
 # For live A2UI rendering, use PraisonAIUI (AG-UI / surfaces):
-#   pip install praisonaiui
+#   pip install aiui
 #   See examples/python/a2ui/send_surface.py and PraisonAIUI example 29.
 
 agent:

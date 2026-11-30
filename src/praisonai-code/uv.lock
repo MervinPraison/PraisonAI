@@ -171,7 +171,7 @@ wheels = [
 
 [[package]]
 name = "aiui"
-version = "0.3.188"
+version = "0.3.194"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "croniter" },
@@ -184,9 +184,9 @@ dependencies = [
     { name = "uvicorn", extra = ["standard"] },
     { name = "watchfiles" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/5b/1e/3232521f40d8e3e9df5db0f4b217248cec6680ce478f9863234930563377/aiui-0.3.188.tar.gz", hash = "sha256:9df8cd3cfc61a184bca10a14cc67ce0208ea4757eb906c692a76f1000e706ab7", size = 10851125, upload-time = "2026-11-28T06:15:57.706Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/f9/ce/7114c255ceb4436731816e6ae3ce620dc550f0ab773ebf4c5c50c44f4445/aiui-0.3.194.tar.gz", hash = "sha256:1876c7d2ea469f6c6130d4258b1a481650b42ab47d6b4f162fdb270ced6f8d6c", size = 10998215, upload-time = "2026-11-30T00:00:38.301Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/cc/09/819ae41e989d1fb4a3f9c51a129b5fcdc3485e33f25fa7c2a3b6711cf16b/aiui-0.3.188-py3-none-any.whl", hash = "sha256:8caa7aec52f84693bd639002a6435998c2ee7c6da6f4ec34dad7ca0d6926aa2b", size = 4707158, upload-time = "2026-11-28T06:15:55.781Z" },
+    { url = "https://files.pythonhosted.org/packages/ff/57/ae78b7f2d5cf60633f93424909645d78adfc974677ae5f817fdb30f65fb9/aiui-0.3.194-py3-none-any.whl", hash = "sha256:ce4188fea88c1643ac838edc84d1d2c1e722dd2a2d2d90c2bc5012f824c6486f", size = 4793056, upload-time = "2026-11-30T00:00:35.712Z" },
 ]
 
 [[package]]
@@ -1499,7 +1499,7 @@ ui = [
 
 [package.metadata]
 requires-dist = [
-    { name = "aiui", marker = "extra == 'ui'", specifier = ">=0.3.109" },
+    { name = "aiui", marker = "extra == 'ui'", specifier = ">=0.3.194" },
     { name = "click", specifier = ">=8.4.2" },
     { name = "litellm", specifier = ">=1.83.14,<1.106" },
     { name = "mcp", specifier = ">=1.20.0,<2" },
