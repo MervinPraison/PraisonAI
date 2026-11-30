@@ -3,10 +3,31 @@
 Each had its own copy (G-30); this keeps one. Stdlib only, so importing it is free.
 """
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import logging
 from typing import Any, Callable, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
+
+
+_captured_tool_turns = ContextVar("praisonai_captured_tool_turns", default=None)
+
+
+@contextmanager
+def _capture_tool_turns(enabled=True):
+    """Collect tool turns for one completion without modifying the response."""
+    captured = []
+    token = _captured_tool_turns.set(captured if enabled else None)
+    try:
+        yield captured
+    finally:
+        _captured_tool_turns.reset(token)
+
+
+def _tool_turns_for_response(captured, response):
+    # A nested model call or a replaced response must not supply this transcript.
+    return next((turns for result, turns in reversed(captured) if result is response), [])
 
 
 def inject_steering(msgs: List[Dict[str, Any]], steering_drain: Optional[Callable[[], Any]]) -> None:

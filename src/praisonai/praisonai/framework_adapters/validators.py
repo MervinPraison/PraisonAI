@@ -5,7 +5,7 @@ Provides early validation of framework availability to fail fast at CLI entry
 rather than inside run() methods after expensive setup work.
 """
 
-from .registry import get_default_registry, get_install_hint
+from .registry import _UnsupportedAG2AdapterError, get_default_registry, get_install_hint
 
 
 def assert_framework_available(name: str, *, registry=None) -> None:
@@ -37,6 +37,14 @@ def assert_framework_available(name: str, *, registry=None) -> None:
     default_registry = get_default_registry()
     if registry is not default_registry and default_registry.is_available(name):
         return
+
+    if name.lower() == "ag2":
+        try:
+            registry.resolve(name)
+        except _UnsupportedAG2AdapterError as exc:
+            raise ImportError(str(exc)) from exc
+        except (ValueError, ImportError):
+            pass  # Preserve the install hint for an unavailable third-party adapter.
 
     hint = get_install_hint(name, registry=registry)
     raise ImportError(

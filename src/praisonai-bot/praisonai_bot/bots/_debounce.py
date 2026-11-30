@@ -1,25 +1,45 @@
 """
 Inbound message debounce for PraisonAI bots.
 
-Coalesces rapid messages from the same user into a single
+Coalesces rapid messages from the same user and conversation into a single
 agent.chat() call, preventing duplicate processing and wasted tokens.
 
 Usage::
 
     debouncer = InboundDebouncer(debounce_ms=1500)
-    coalesced = await debouncer.debounce("user123", "hello")
-    # If user sends "world" within 1500ms, both are joined:
-    # coalesced == "hello\\nworld"
+    batch = await debouncer.debounce("user123", "hello")
+    # If user sends "world" within 1500ms, the final caller of the burst gets
+    # one batch (batch.final == "hello\\nworld"); superseded callers get
+    # ``None`` and short-circuit instead of running the agent again.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Dict, List
+from dataclasses import dataclass
+from typing import Dict, Hashable, List, Optional
 from .._lockmap import LockMap
 
 logger = logging.getLogger(__name__)
+
+# Plain-text control words exempt from inbound debouncing.
+_DEBOUNCE_CONTROL_WORDS = frozenset({"stop", "cancel", "status"})
+
+
+def should_debounce_inbound(
+    text: str, *, has_media: bool = False, allow_debounce: bool = True
+) -> bool:
+    """Whether the bot may coalesce a plain-text message into a burst."""
+    if not allow_debounce or has_media:
+        return False
+    stripped = text.strip()
+    if not stripped:
+        return False
+    return not (
+        stripped.startswith("/") or stripped.lower() in _DEBOUNCE_CONTROL_WORDS
+    )
+
 
 # A buffer flushes after this many debounce windows, even if messages keep arriving.
 _MAX_WAIT_FACTOR = 5
@@ -27,10 +47,21 @@ _MAX_WAIT_FACTOR = 5
 _MAX_BUFFERED = 100
 
 
-class InboundDebouncer:
-    """Per-user message debouncer.
+@dataclass
+class DebouncedBatch:
+    """One dispatchable turn coalesced from a debounce burst.
 
-    Buffers rapid messages from the same user and flushes them as a
+    ``final`` is the separator-joined burst text to hand the agent (the same
+    input the debouncer always produced).
+    """
+
+    final: str
+
+
+class InboundDebouncer:
+    """Per-conversation message debouncer.
+
+    Buffers rapid messages with the same key and flushes them as a
     single joined string after ``debounce_ms`` of silence.  A buffer is
     also flushed ``_MAX_WAIT_FACTOR`` x ``debounce_ms`` after its first
     message, or as soon as it holds ``_MAX_BUFFERED`` messages, so a steady
@@ -50,29 +81,32 @@ class InboundDebouncer:
         self._debounce_s = max(0, debounce_ms) / 1000.0
         self._max_wait_s = _MAX_WAIT_FACTOR * self._debounce_s
         self._max_buffered = _MAX_BUFFERED
-        self._first_enqueued: Dict[str, float] = {}
+        self._first_enqueued: Dict[Hashable, float] = {}
         self._separator = separator
-        self._buffers: Dict[str, List[str]] = {}
-        self._timers: Dict[str, asyncio.TimerHandle] = {}
-        self._futures: Dict[str, List[asyncio.Future]] = {}
+        self._buffers: Dict[Hashable, List[str]] = {}
+        self._timers: Dict[Hashable, asyncio.TimerHandle] = {}
+        self._futures: Dict[Hashable, List[asyncio.Future]] = {}
         self._locks = LockMap()
 
-    def _get_lock(self, user_id: str) -> asyncio.Lock:
+    def _get_lock(self, user_id: Hashable) -> asyncio.Lock:
         return self._locks.get(user_id)
 
-    async def debounce(self, user_id: str, text: str) -> str:
-        """Buffer *text* for *user_id* and return coalesced result.
+    async def debounce(self, user_id: Hashable, text: str) -> Optional[DebouncedBatch]:
+        """Buffer *text* for *user_id* and return the burst's single batch.
 
-        If ``debounce_ms == 0``, returns *text* immediately (no buffering).
+        Use a key that includes the sender and conversation route.
+        If ``debounce_ms == 0``, returns a one-message batch immediately
+        (no buffering).
 
-        Otherwise, waits for the debounce window to expire, then returns
-        all buffered messages joined by ``separator``.
-
-        Returns:
-            The (possibly coalesced) message text.
+        Otherwise, waits for the debounce window to expire. The final
+        caller of the burst receives :class:`DebouncedBatch` with the
+        separator-joined text and dispatches the one agent turn;
+        superseded callers (their text folded into the batch) receive
+        ``None`` so their adapters short-circuit instead of re-running
+        the agent with the same coalesced string.
         """
         if self._debounce_s <= 0:
-            return text
+            return DebouncedBatch(final=text)
 
         lock = self._get_lock(user_id)
         async with lock:
@@ -108,8 +142,13 @@ class InboundDebouncer:
         # Wait for flush (outside lock so other messages can enqueue)
         return await future
 
-    def _flush(self, user_id: str) -> None:
-        """Flush the buffer for *user_id*, resolving all pending futures."""
+    def _flush(self, user_id: Hashable) -> None:
+        """Flush the buffer for *user_id*, resolving all pending futures.
+
+        Only the final pending caller is resolved with the coalesced
+        batch — one agent turn per burst; superseded callers are resolved
+        with ``None`` (see :meth:`debounce`).
+        """
         messages = self._buffers.pop(user_id, [])
         futures = self._futures.pop(user_id, [])
         self._timers.pop(user_id, None)
@@ -118,14 +157,19 @@ class InboundDebouncer:
         if not messages:
             return
 
-        coalesced = self._separator.join(messages)
-        for fut in futures:
-            if not fut.done():
-                fut.set_result(coalesced)
+        batch = DebouncedBatch(final=self._separator.join(messages))
+        # The last *unfinished* caller owns the batch: a cancelled caller's
+        # future is already done, and resolving by position would then hand
+        # ``None`` to every survivor and drop the burst on the floor.
+        unfinished = [fut for fut in futures if not fut.done()]
+        if unfinished:
+            for fut in unfinished[:-1]:
+                fut.set_result(None)
+            unfinished[-1].set_result(batch)
 
     @property
     def pending_count(self) -> int:
-        """Number of users with buffered messages."""
+        """Number of conversations with buffered messages."""
         return len(self._buffers)
 
     def cancel_all(self) -> int:
