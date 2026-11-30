@@ -283,7 +283,7 @@ def realtime(
 
 @app.command()
 def code(
-    workspace: list[Path] | None = typer.Option(
+    workspace: Optional[list[Path]] = typer.Option(
         None,
         "--workspace",
         "-w",
