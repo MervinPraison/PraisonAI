@@ -1,0 +1,95 @@
+"""Public-entry regressions for issue6903 part3; no provider or network."""
+import asyncio
+
+import pytest
+
+from praisonaiagents import AgentTeam, Task
+from praisonaiagents.config.feature_configs import MultiAgentExecutionConfig
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("task_budget,team_budget,output,want_calls", [
+    (0, 2, "DONE", 1),
+    (None, 0, "", 1),
+    (None, 4, "", 5),
+    (2, 8, "", 3),
+    (3, 10, "", 4),
+])
+def test_retry_budget_counts_retries_after_the_first_attempt(
+    tmp_path, monkeypatch, mode, task_budget, team_budget, output, want_calls
+):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    calls = []
+
+    def work(context):
+        calls.append(context)
+        return output
+
+    kwargs = {} if task_budget is None else {"max_retries": task_budget}
+    task = Task(name="work", handler=work, **kwargs)
+    task.retry_delay = 0
+    team = AgentTeam(
+        agents=[], tasks=[task], output="silent",
+        execution=MultiAgentExecutionConfig(max_retries=team_budget),
+    )
+    if mode == "sync":
+        team.start()
+    else:
+        asyncio.run(team.astart())
+
+    assert len(calls) == want_calls
+    assert task.status == ("completed" if output else "failed")
+
+
+@pytest.mark.parametrize("budget,want_calls", [(0, 1), (2, 3), (3, 4)])
+def test_mutating_task_budget_overrides_team_budget(tmp_path, monkeypatch, budget, want_calls):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    calls = []
+
+    def work(context):
+        calls.append(1)
+        return ""
+
+    task = Task(name="work", handler=work)
+    task.max_retries = budget
+    task.retry_delay = 0
+    team = AgentTeam(agents=[], tasks=[task], output="silent",
+                     execution=MultiAgentExecutionConfig(max_retries=9))
+    team.start()
+    assert len(calls) == want_calls
+    assert task.to_dict()["max_retries"] == budget
+
+
+def test_serialized_omitted_budget_still_inherits(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    original = Task(description="Retry the work")
+    assert original.max_retries == 3
+    calls = []
+
+    def work(context):
+        calls.append(1)
+        return ""
+
+    task = Task(name="work", handler=work,
+                max_retries=original.to_dict()["max_retries"])
+    task.retry_delay = 0
+    AgentTeam(agents=[], tasks=[task], output="silent",
+              execution=MultiAgentExecutionConfig(max_retries=4)).start()
+    assert len(calls) == 5
+
+
+def test_explicit_default_budget_overrides_task_execution_config(tmp_path, monkeypatch):
+    from praisonaiagents.workflows.workflow_configs import TaskExecutionConfig
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    task = Task(description="work", max_retries=3,
+                execution=TaskExecutionConfig(max_retries=10))
+    assert task.max_retries == 3
+    assert task.to_dict()["max_retries"] == 3
+    task.max_retries = None
+    assert task.max_retries == 3
+    assert task.to_dict()["max_retries"] is None

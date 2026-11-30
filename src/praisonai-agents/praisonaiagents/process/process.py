@@ -1199,7 +1199,7 @@ Provide a JSON with the structure:
 """ + error_context
 
             # Retry logic for manager instruction failures
-            MAX_MANAGER_RETRIES = 3
+            MAX_MANAGER_RETRIES = self.max_retries + 1
             parsed_instructions = None
             
             for manager_attempt in range(MAX_MANAGER_RETRIES):
@@ -1231,6 +1231,7 @@ Provide a JSON with the structure:
                         # Final attempt failed
                         display_error(f"Manager failed after {MAX_MANAGER_RETRIES} attempts: {e}")
                         logger.error(f"Manager parse error: {str(e)}", exc_info=True)
+                        raise
             
             # If all retries failed, break out of the main loop
             if parsed_instructions is None:
@@ -1888,16 +1889,21 @@ Provide a JSON with the structure:
 }}
 """ + error_context
 
-            try:
-                logger.info("Requesting manager instructions...")
-                parsed_instructions = self._get_manager_instructions_with_fallback(
-                    manager_task, manager_prompt, ManagerInstructions
-                )
-                logger.info(f"Manager instructions: {parsed_instructions}")
-            except Exception as e:
-                display_error(f"Manager parse error: {e}")
-                logger.error(f"Manager parse error: {str(e)}", exc_info=True)
-                break
+            for manager_attempt in range(self.max_retries + 1):
+                try:
+                    parsed_instructions = self._get_manager_instructions_with_fallback(
+                        manager_task, manager_prompt, ManagerInstructions
+                    )
+                    logger.info(f"Manager instructions: {parsed_instructions}")
+                    break
+                except Exception as e:
+                    if manager_attempt == self.max_retries:
+                        display_error(f"Manager parse error: {e}")
+                        logger.error(f"Manager parse error: {str(e)}", exc_info=True)
+                        raise
+                    delay = 2 ** manager_attempt
+                    logger.warning(f"Manager parse error; retrying in {delay}s: {e}")
+                    time.sleep(delay)
 
             selected_task_id = parsed_instructions.task_id
             selected_agent_name = parsed_instructions.agent_name

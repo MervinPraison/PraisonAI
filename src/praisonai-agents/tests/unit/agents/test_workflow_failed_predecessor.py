@@ -32,13 +32,14 @@ def test_workflow_failed_predecessor_policy(entry, upstream_async, downstream_as
     """Default dependents do not execute; explicit degraded-mode ones still do."""
     upstream = ScriptedAgent("upstream", None)
     downstream = ScriptedAgent("downstream", "done")
+    # This test isolates dependency policy: one attempt, with no retries.
     first = Task(name="first", description="first", agent=upstream,
-                 is_start=True, next_tasks=["second"], async_execution=upstream_async, max_retries=1)
+                 is_start=True, next_tasks=["second"], async_execution=upstream_async, max_retries=0)
     flags = {"on_error": "continue"} if policy == "continue" else {}
     if policy == "skip":
         flags["skip_on_failure"] = True
     second = Task(name="second", description="second", agent=downstream,
-                  async_execution=downstream_async, max_retries=1, **flags)
+                  async_execution=downstream_async, max_retries=0, **flags)
     team = AgentTeam(agents=[upstream, downstream], tasks=[first, second], process="workflow")
     if entry == "astart":
         asyncio.run(team.astart())
