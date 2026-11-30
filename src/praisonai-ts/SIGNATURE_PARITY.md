@@ -30,7 +30,7 @@ This complements `PARITY.md`, which only tracks whether an export exists.
 | `Agent.chat` | 17 | 7 | 9 | 1 | 0 | 0 | 0 | 0 | 2 / 19 |
 | `AgentTeam.start` | 3 | 2 | 1 | 0 | 0 | 0 | 0 | 0 | 1 / 4 |
 | `Handoff.__init__` | 7 | 2 | 2 | 3 | 0 | 0 | 2 | 2 | 13 / 21 |
-| `LLM.__init__` | 25 | 8 | 16 | 1 | 0 | 0 | 1 | 1 | 1 / 26 |
+| `LLM.__init__` | 26 | 8 | 16 | 1 | 0 | 1 | 1 | 2 | 1 / 26 |
 | `Session.__init__` | 7 | 1 | 6 | 0 | 0 | 0 | 1 | 1 | 5 / 12 |
 | `tool()` | 13 | 5 | 7 | 1 | 0 | 0 | 3 | 3 | 3 / 16 |
 | `GoalEngineer.__init__` | 6 | 4 | 2 | 0 | 0 | 0 | 5 | 5 | 2 / 8 |
@@ -40,7 +40,7 @@ This complements `PARITY.md`, which only tracks whether an export exists.
 | `PraisonAIError.__init__` | 6 | 2 | 4 | 0 | 0 | 0 | 1 | 1 | 1 / 7 |
 | `FileTracker.__init__` | 1 | 0 | 1 | 0 | 0 | 0 | 0 | 0 | 0 / 1 |
 | `Knowledge.__init__` | 2 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 / 2 |
-| **Total (17 surfaces)** | 227 | 123 | 92 | 8 | 3 | 1 | 29 | 30 | 85 / 317 |
+| **Total (17 surfaces)** | 228 | 123 | 92 | 8 | 3 | 2 | 29 | 31 | 85 / 317 |
 
 ## Surfaces
 
@@ -282,7 +282,7 @@ TS-only members: `condition`?, `contextPolicy`?, `maxContextTokens`?, `maxContex
 
 - Python: `src/praisonai-agents/praisonaiagents/llm/llm.py:681`
 - TypeScript: `src/praisonai-ts/src/llm/index.ts:236` (ctor `src/praisonai-ts/src/llm/index.ts:416`)
-- Counts: 25 python params: 8 exact, 16 camelCase, 1 alias, 0 flattened, 0 missing; 1 mismatches; 1 waived; 1 TS-only of 26
+- Counts: 26 python params: 8 exact, 16 camelCase, 1 alias, 0 flattened, 1 missing; 1 mismatches; 2 waived; 1 TS-only of 26
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
 |---|---|---|---|---|---|---|---|---|
@@ -311,6 +311,7 @@ TS-only members: `condition`?, `contextPolicy`?, `maxContextTokens`?, `maxContex
 | `failover_manager` | positional | null | `Optional[FailoverManagerProtocol]` | camelCase | `failoverManager` | undefined | `LLMFailoverManager` | ok |
 | `auth` | positional | null | `Optional[str]` | exact | `auth` | undefined | `LLMAuthSource` | ok (type differs) |
 | `max_iter` | positional | null | `Optional[int]` | camelCase | `maxIter` | undefined | `number` | ok |
+| `server_side_conversation` | positional | false | `bool` | missing |  |  |  | MISSING (waived) |
 
 TS-only members: `config`
 
@@ -480,6 +481,7 @@ TS-only members: none
 | `GoalEngineer.__init__.verbose` | The constructor only overrides `verbose` when it is supplied; the default lives on GoalConfig, exactly as Python's None does. The extractor reports no default rather than inventing one, which is the correct reading. | praisonai-ts |  |  |
 | `Handoff.__init__.tool_description_override` | Same derived string, built at a different moment. `defaultHandoffToolDescription` now produces Python's `Transfer task to <name> (<role>) - <goal>` exactly (it previously said "Transfer conversation to <name>", which the model saw). Only the moment of derivation differs. | praisonai-ts |  |  |
 | `Handoff.__init__.tool_name_override` | Same derived string, built at a different moment. `defaultHandoffToolName` now produces Python's `transfer_to_<lowercased, spaces-to-underscores name>` exactly (it previously said `handoff_to_<raw name>`, which could contain a space and be rejected by the provider). Only the moment of derivation differs. | praisonai-ts |  |  |
+| `LLM.__init__.server_side_conversation` | Issue 6690 adds opt-in continuation for the Python LLM's outbound OpenAI Responses path. The TypeScript LLM uses Chat Completions and has no corresponding outbound Responses path. | praisonai-ts | #6690 |  |
 | `LLM.__init__.timeout` | Same effective bound, applied by a different layer. Python's sentinel resolves an unset timeout to 600s in the body (litellm would otherwise wait 6000s); TS leaves `timeout` undefined and the OpenAI Node SDK applies its own 600s (10 minute) default. An explicit value is forwarded on both sides. | praisonai-ts | #5968 |  |
 | `PraisonAIError.__init__.run_id` | Both sides mint a UUID at construction -- Python's `self.run_id = run_id or str(uuid.uuid4())` (errors.py) is NOT lazy. Only the declared default differs. Edge case: `runId: ''` survives TS's `??` but is replaced by Python's `or`. | praisonai-ts |  |  |
 | `Session.__init__.user_id` | Both sides assign eagerly with the same truthiness rule -- Python's `self.user_id = user_id or "default_user"` (session/api.py), TS's `config.userId \|\| 'default_user'`. Only the declared default differs. | praisonai-ts |  |  |

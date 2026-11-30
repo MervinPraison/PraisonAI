@@ -110,6 +110,12 @@ waivers:
       `transfer_to_<lowercased, spaces-to-underscores name>` exactly (it previously said `handoff_to_<raw
       name>`, which could contain a space and be rejected by the provider). Only the moment of derivation
       differs.
+  LLM.__init__.server_side_conversation:
+    owner: praisonai-ts
+    reason: Issue 6690 adds opt-in continuation for the Python LLM's outbound OpenAI Responses path.
+      The TypeScript LLM uses Chat Completions and has no corresponding outbound Responses path.
+    issue: '#6690'
+    kinds: [missing]
   LLM.__init__.timeout:
     owner: praisonai-ts
     reason: Same effective bound, applied by a different layer. Python's sentinel resolves an unset timeout

@@ -4015,11 +4015,11 @@
         "exact": 8,
         "flattened": 0,
         "mismatches": 1,
-        "missing": 0,
-        "params": 25,
+        "missing": 1,
+        "params": 26,
         "ts_only": 1,
         "ts_total": 26,
-        "waived": 1
+        "waived": 2
       },
       "params": [
         {
@@ -4675,6 +4675,26 @@
           "type_class": "number",
           "type_text": "Optional[int]",
           "waived": null,
+          "warnings": []
+        },
+        {
+          "canonical": "serverSideConversation",
+          "default": false,
+          "default_kind": "literal",
+          "gap": {
+            "detail": "is missing from TypeScript (looked for `serverSideConversation`)",
+            "kind": "missing"
+          },
+          "kind": "positional",
+          "match": "missing",
+          "name": "server_side_conversation",
+          "required": false,
+          "ts": null,
+          "ts_members": null,
+          "ts_name": null,
+          "type_class": "boolean",
+          "type_text": "bool",
+          "waived": "LLM.__init__.server_side_conversation",
           "warnings": []
         }
       ],
@@ -7425,12 +7445,12 @@
     "exact": 123,
     "flattened": 3,
     "mismatches": 29,
-    "missing": 1,
-    "params": 227,
+    "missing": 2,
+    "params": 228,
     "surfaces": 17,
     "ts_only": 85,
     "ts_total": 317,
-    "waived": 30
+    "waived": 31
   },
   "waivers": [
     {
@@ -7551,6 +7571,13 @@
       "key": "Handoff.__init__.tool_name_override",
       "owner": "praisonai-ts",
       "reason": "Same derived string, built at a different moment. `defaultHandoffToolName` now produces Python's `transfer_to_<lowercased, spaces-to-underscores name>` exactly (it previously said `handoff_to_<raw name>`, which could contain a space and be rejected by the provider). Only the moment of derivation differs."
+    },
+    {
+      "expires": null,
+      "issue": "#6690",
+      "key": "LLM.__init__.server_side_conversation",
+      "owner": "praisonai-ts",
+      "reason": "Issue 6690 adds opt-in continuation for the Python LLM's outbound OpenAI Responses path. The TypeScript LLM uses Chat Completions and has no corresponding outbound Responses path."
     },
     {
       "expires": null,
