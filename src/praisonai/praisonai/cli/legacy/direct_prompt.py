@@ -800,6 +800,11 @@ def handle_direct_prompt(self, prompt):
                 provider = getattr(self.args, 'router_provider', None)
                 selected_model = router.select_model(prompt, provider)
                 agent_config["llm"] = selected_model
+
+            if getattr(self.args, "server_side_conversation", False):
+                llm = agent_config.get("llm")
+                llm_config = llm if isinstance(llm, dict) else {"model": llm or self.config_list[0]["model"]}
+                agent_config["llm"] = {**llm_config, "server_side_conversation": True}
             
             # Metrics - Token/cost tracking (display happens AFTER execution)
             if getattr(self.args, 'metrics', False):
@@ -1006,11 +1011,6 @@ def handle_direct_prompt(self, prompt):
             flow = FlowDisplayHandler(verbose=getattr(self.args, 'verbose', False))
             flow.display_workflow_start("Direct Prompt", ["DirectAgent"])
         
-        if hasattr(self, "args") and getattr(self.args, "server_side_conversation", False):
-            llm = agent_config.get("llm")
-            llm_config = llm if isinstance(llm, dict) else {"model": llm or self.config_list[0]["model"]}
-            agent_config["llm"] = {**llm_config, "server_side_conversation": True}
-
         agent = PraisonAgent(**agent_config)
 
         # Reasoning effort (mapped from --thinking on `run`/`code`) → core
