@@ -2262,28 +2262,10 @@ class AgentFlow:
                                 if image_var:
                                     step_attachments = [image_var] if isinstance(image_var, str) else image_var
                                     logger.debug(f"Passing image attachment to agent: {image_var}")
-                            # Get structured output options from step
-                            step_output_json = getattr(step, '_output_json', None)
-                            step_output_pydantic = getattr(step, '_output_pydantic', None)
-                            
-                            # Resolve Pydantic class from string reference (Option B)
-                            # If output_pydantic is a string, try to resolve it from tools.py
-                            if step_output_pydantic and isinstance(step_output_pydantic, str):
-                                resolved_class = self._resolve_pydantic_class(step_output_pydantic)
-                                if resolved_class:
-                                    step_output_pydantic = resolved_class
-                                else:
-                                    logger.warning(f"Could not resolve Pydantic class '{step_output_pydantic}' from tools.py")
-                                    step_output_pydantic = None
-                            
                             # Build chat kwargs
                             chat_kwargs = {"stream": stream}
                             if step_attachments:
                                 chat_kwargs["attachments"] = step_attachments
-                            if step_output_json:
-                                chat_kwargs["output_json"] = step_output_json
-                            if step_output_pydantic:
-                                chat_kwargs["output_pydantic"] = step_output_pydantic
                             
                             # Pass tool_choice from YAML if specified (auto, required, none)
                             # This forces the LLM to use tools when tool_choice='required'
@@ -2291,22 +2273,7 @@ class AgentFlow:
                             if yaml_tool_choice:
                                 chat_kwargs["tool_choice"] = yaml_tool_choice
                             
-                            output = step.agent.chat(action, **chat_kwargs)
-                            
-                            # Parse JSON output if output_json was requested and output is a string
-                            if step_output_json and output and isinstance(output, str):
-                                output = _parse_json_output(output, step.name)
-                            
-                            # Handle output_pydantic if present
-                            output_pydantic = getattr(step, 'output_pydantic', None)
-                            if output_pydantic and output:
-                                try:
-                                    # Try to parse output as Pydantic model
-                                    if hasattr(output_pydantic, 'model_validate_json'):
-                                        parsed = output_pydantic.model_validate_json(output)
-                                        output = parsed.model_dump_json()
-                                except Exception as e:
-                                    logger.debug(f"Pydantic parsing failed: {e}")
+                            output = self._chat_step(step, step.agent, action, **chat_kwargs)
                             
                     elif step.action:
                         # Action with agent_config - create temporary agent
@@ -2351,12 +2318,7 @@ class AgentFlow:
                         if validation_feedback:
                             action = f"{action}\n\nPrevious attempt feedback: {validation_feedback}"
                         
-                        output = temp_agent.chat(action, stream=stream)
-                        
-                        # Parse JSON output if output_json was requested
-                        step_output_json = getattr(step, '_output_json', None)
-                        if step_output_json and output and isinstance(output, str):
-                            output = _parse_json_output(output, step.name)
+                        output = self._chat_step(step, temp_agent, action, stream=stream)
                         
                 except Exception as e:
                     step_error = e
@@ -2547,7 +2509,7 @@ class AgentFlow:
                     print(f"⚠️  WARNING: Step '{step.name}' output is None!")
             else:
                 # Check type against output_json schema if defined
-                expected_schema = getattr(step, '_output_json', None)
+                expected_schema = step.output_json
                 if expected_schema and isinstance(expected_schema, dict):
                     expected_type = expected_schema.get('type')
                     actual_type = type(output).__name__
@@ -3003,6 +2965,23 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
             logger.error(f"Planning failed: {e}")
             return None
     
+    def _chat_step(self, step: 'Task', agent: Any, action: str, **chat_kwargs: Any) -> Any:
+        if step.output_json:
+            chat_kwargs["output_json"] = step.output_json
+        output_pydantic = step.output_pydantic
+        if isinstance(output_pydantic, str):
+            model_name = output_pydantic
+            output_pydantic = self._resolve_pydantic_class(model_name)
+            if output_pydantic is None:
+                logger.warning(f"Could not resolve Pydantic class '{model_name}' from tools.py")
+        if output_pydantic:
+            chat_kwargs["output_pydantic"] = output_pydantic
+
+        output = agent.chat(action, **chat_kwargs)
+        if step.output_json and isinstance(output, str):
+            return _parse_json_output(output, step.name)
+        return output
+
     def _execute_specialized_agent(
         self,
         agent: Any,
@@ -3121,7 +3100,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
         
         # Default: standard Agent with chat() method
         else:
-            return agent.chat(action, stream=stream)
+            return self._chat_step(step, agent, action, stream=stream)
     
     def _normalize_single_step(self, step: Any, index: int) -> 'Task':
         """Normalize a single step to Task.
@@ -3508,10 +3487,6 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                 out = self._execute_specialized_agent(
                     agent, agent_class_name, action, normalized, all_variables, stream
                 )
-                # Parse JSON output if output_json was requested
-                step_output_json = getattr(normalized, '_output_json', None)
-                if step_output_json and out and isinstance(out, str):
-                    out = _parse_json_output(out, normalized.name)
                 return out
             elif normalized.action:
                 from ..agent.agent import Agent
@@ -3537,11 +3512,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                 if validation_feedback:
                     action = f"{action}\n\nPrevious attempt feedback: {validation_feedback}"
 
-                out = temp_agent.chat(action, stream=stream)
-                step_output_json = getattr(normalized, '_output_json', None)
-                if step_output_json and out and isinstance(out, str):
-                    out = _parse_json_output(out, normalized.name)
-                return out
+                return self._chat_step(normalized, temp_agent, action, stream=stream)
             return None
 
         # Apply the same retry / guardrail / output_file policies used by the
@@ -4552,7 +4523,7 @@ CONCISE SUMMARY:"""
         
         # Check for type consistency
         if outputs and len(outputs) > 0:
-            expected_type = loop_step.step._output_json if hasattr(loop_step.step, '_output_json') else None
+            expected_type = getattr(loop_step.step, 'output_json', None)
             if expected_type:
                 expected_schema_type = expected_type.get('type') if isinstance(expected_type, dict) else None
                 for i, o in enumerate(outputs):
