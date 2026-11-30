@@ -8040,6 +8040,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
     def _raise_responses_failure(self, error) -> None:
         """Surface a failed Responses request without accepting partial output."""
+        nested_error = error.get("error") if isinstance(error, dict) else getattr(error, "error", None)
+        error = nested_error or error
         code = error.get("code") if isinstance(error, dict) else getattr(error, "code", None)
         message = error.get("message") if isinstance(error, dict) else getattr(error, "message", None)
         if self._last_stop_reason == "completed":
