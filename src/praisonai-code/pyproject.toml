@@ -24,7 +24,7 @@ dependencies = [
 
 [project.optional-dependencies]
 ui = [
-    "aiui>=0.3.109",
+    "aiui>=0.3.194",
 ]
 
 [project.urls]
