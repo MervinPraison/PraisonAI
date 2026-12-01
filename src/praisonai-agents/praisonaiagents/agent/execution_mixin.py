@@ -18,6 +18,7 @@ import threading
 
 # Shared lazy display helpers (cached, thread-safe; avoid circular imports)
 from ._lazy_display import _get_console, _get_live, _get_display_functions
+from .turn_lock import serial_aturn
 
 logger = logging.getLogger(__name__)
 
@@ -205,7 +206,7 @@ class ExecutionMixin:
         kwargs.pop('stream', None)
         if getattr(self, 'backend', None) is None:
             prompt = await _expand_prompt_variables_async(prompt)
-        return await self.achat(prompt, **kwargs)
+        return await self._aexecute_run_prompt(prompt, **kwargs)
 
     async def astart(self, prompt: Optional[str] = None, **kwargs) -> Union[str, "BaseModel", Any, None]:
         """Async version of start() - interactive, streaming-aware.
@@ -323,6 +324,15 @@ class ExecutionMixin:
                 stream_requested = sys.stdout.isatty()
         
         kwargs['stream'] = stream_requested
+        return await self._aexecute_run_prompt(prompt, **kwargs)
+
+    async def _aexecute_run_prompt(self, prompt, **kwargs):
+        if (
+            self.planning
+            and getattr(self, 'backend', None) is None
+            and getattr(self, '_cli_backend', None) is None
+        ):
+            return await self._astart_with_planning(prompt, **kwargs)
         return await self.achat(prompt, **kwargs)
 
     @staticmethod
@@ -727,6 +737,54 @@ class ExecutionMixin:
             )
         return self._planning_agent
 
+    @serial_aturn
+    async def _astart_with_planning(self, prompt: str, **kwargs):
+        """Create and execute a plan using cancellable async calls."""
+        from .run_outcome import PROVIDER_BLOCK_REASONS
+
+        cancel = kwargs.get("cancel_token")
+        if cancel is None:
+            cancel = getattr(self, "interrupt_controller", None)
+        def check_cancelled():
+            if cancel is not None and getattr(cancel, "is_set", lambda: False)():
+                reason = getattr(cancel, "reason", None) or "user"
+                raise InterruptedError(f"Agent chat cancelled: {reason}")
+
+        async def execute_prompt(step_prompt):
+            result = await self.achat(step_prompt, **kwargs)
+            check_cancelled()
+            return result
+
+        check_cancelled()
+        planning_prompt = self._resolve_skill_invocation(prompt)
+        allowed, planning_prompt = await self._aprepare_guarded_prompt(planning_prompt)
+        check_cancelled()
+        if not allowed:
+            return planning_prompt
+        planning_kwargs = {"cancel_token": cancel} if cancel is not None else {}
+        plan = await self._get_planning_agent().create_plan(
+            request=planning_prompt, agents=[self], **planning_kwargs,
+        )
+        check_cancelled()
+        if not plan or not plan.steps:
+            return await execute_prompt(prompt)
+
+        results = []
+        context = ""
+        for i, step in enumerate(plan.steps, start=1):
+            step_prompt = step.description
+            if context:
+                step_prompt = f"{step.description}\n\nContext from previous steps:\n{context}"
+            result = await execute_prompt(step_prompt)
+            if self.last_stop_reason in PROVIDER_BLOCK_REASONS:
+                return result
+            results.append({"step": i, "description": step.description, "result": result})
+            context += f"\n\nStep {i} result: {result if result else 'No result'}"
+
+        if len(results) == 1:
+            return results[0]["result"]
+        return await execute_prompt(self._planning_compilation_prompt(results))
+
     def _start_with_planning(self, prompt: str, **kwargs):
         """Execute with planning mode - creates plan then executes each step."""
         from rich.console import Console
@@ -788,13 +846,20 @@ class ExecutionMixin:
         
         # Compile all results into a comprehensive final output
         if len(results) > 1:
-            # Create a compilation prompt
-            all_results_text = "\n\n".join([
-                f"## Step {r['step']}: {r['description']}\n\n{r['result']}" 
-                for r in results
-            ])
-            
-            compilation_prompt = f"""You are tasked with compiling a comprehensive, detailed report from the following research steps.
+            console.print("\n[bold blue]📝 COMPILING FINAL REPORT[/bold blue]")
+            console.print("[dim]Creating comprehensive output from all steps...[/dim]\n")
+            return self.chat(self._planning_compilation_prompt(results), **kwargs)
+
+        # Return the single result if only one step
+        return results[0]["result"] if results else None
+
+    @staticmethod
+    def _planning_compilation_prompt(results):
+        all_results_text = "\n\n".join(
+            f"## Step {r['step']}: {r['description']}\n\n{r['result']}"
+            for r in results
+        )
+        return f"""You are tasked with compiling a comprehensive, detailed report from the following research steps.
 
 IMPORTANT: Write a DETAILED and COMPREHENSIVE report. Do NOT summarize or compress the information. 
 Include ALL relevant details, data, statistics, and findings from each step.
@@ -812,15 +877,6 @@ Organize the information logically with clear sections and subsections.
 5. Make it comprehensive and detailed
 
 Write the complete compiled report:"""
-            
-            console.print("\n[bold blue]📝 COMPILING FINAL REPORT[/bold blue]")
-            console.print("[dim]Creating comprehensive output from all steps...[/dim]\n")
-            
-            final_result = self.chat(compilation_prompt, **kwargs)
-            return final_result
-        
-        # Return the single result if only one step
-        return results[0]["result"] if results else None
 
     def switch_model(self, new_model: str) -> None:
         """

@@ -4918,22 +4918,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             except Exception as e:
                 logger.warning(f"Steering check failed, continuing without steering: {e}")
 
-        # Input-side validators may perform blocking LLM calls. Keep them off
-        # the event loop, before any backend/LLM dispatch, just like tool guards.
-        if hasattr(self, '_validate_input_with_guardrail'):
-            _input_guard = self._guardrail_fn
-            if (_input_guard is None or not hasattr(_input_guard, "validate_input")
-                    or getattr(_input_guard, "_praison_output_only", False)):
-                _in_ok, _in_prompt, _in_err = self._validate_input_with_guardrail(prompt)
-            else:
-                _in_ok, _in_prompt, _in_err = await asyncio.to_thread(
-                    self._validate_input_with_guardrail, prompt
-                )
-            if not _in_ok:
-                logger.warning(f"Agent {self.name}: input blocked by guardrail: {_in_err}")
-                self._last_guardrail_error = _in_err
-                return self._guardrail_blocked_message(_in_err)
-            prompt = _in_prompt
+        allowed, prompt = await self._aprepare_guarded_prompt(prompt)
+        if not allowed:
+            return prompt
 
         # Check if external managed backend is configured (async parity with the
         # sync chat() path). Without this the configured backend is silently
@@ -5065,6 +5052,27 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             if getattr(_cancel, "timed_out", False):
                                 self._last_stop_reason = "timeout"
                             _cancel.close()
+
+    async def _aprepare_guarded_prompt(self, prompt):
+        """Apply input validation before dispatch, offloading blocking guards."""
+        if not hasattr(self, "_validate_input_with_guardrail"):
+            return True, prompt
+        guard = self._guardrail_fn
+        if (
+            guard is None
+            or not hasattr(guard, "validate_input")
+            or getattr(guard, "_praison_output_only", False)
+        ):
+            allowed, guarded_prompt, error = self._validate_input_with_guardrail(prompt)
+        else:
+            allowed, guarded_prompt, error = await asyncio.to_thread(
+                self._validate_input_with_guardrail, prompt
+            )
+        if allowed:
+            return True, guarded_prompt
+        logger.warning("Agent %s: input blocked by guardrail: %s", self.name, error)
+        self._last_guardrail_error = error
+        return False, self._guardrail_blocked_message(error)
 
     async def _achat_impl(self, prompt, temperature, tools, output_json, output_pydantic, reasoning_steps, stream, task_name, task_description, task_id, config, force_retrieval, skip_retrieval, attachments, _trace_emitter, tool_choice=None, seed=None, cancel_token=None):
         """Internal async chat implementation (extracted for trace wrapping)."""

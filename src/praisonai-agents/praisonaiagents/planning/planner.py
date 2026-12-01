@@ -295,7 +295,9 @@ Provide a concise analysis that will help in creating an implementation plan.'''
         request: str,
         agents: List['Agent'],
         tasks: Optional[List['Task']] = None,
-        context: Optional[str] = None
+        context: Optional[str] = None,
+        *,
+        cancel_token=None,
     ) -> Plan:
         """
         Create an implementation plan for the given request.
@@ -305,12 +307,11 @@ Provide a concise analysis that will help in creating an implementation plan.'''
             agents: List of available agents
             tasks: Optional list of predefined tasks
             context: Optional additional context
+            cancel_token: Optional cancellation token for model and tool calls
             
         Returns:
             Plan instance with steps
         """
-        llm = self._get_llm()
-        
         # Format the prompt
         prompt = self.PLANNING_PROMPT.format(
             request=request,
@@ -322,8 +323,12 @@ Provide a concise analysis that will help in creating an implementation plan.'''
         if self.verbose >= 2:
             logger.info(f"Creating plan for: {request[:100]}...")
             
-        # Get LLM response
-        response = await llm.get_response_async(prompt)
+        agent = self._get_agent()
+        kwargs = {"cancel_token": cancel_token} if cancel_token is not None else {}
+        if agent is not None:
+            response = await agent.achat(prompt, **kwargs)
+        else:
+            response = await self._get_llm().get_response_async(prompt, **kwargs)
         
         # Parse response into Plan
         plan = self._parse_plan_response(response)
