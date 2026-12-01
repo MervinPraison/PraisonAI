@@ -47,9 +47,14 @@ def _a2a_parts():
     """Return the 0.2.x A2A helper module, or None when that layout is absent."""
     if importlib.util.find_spec("a2ui") is None:
         raise ImportError(_A2UI_INSTALL_HINT)
-    if importlib.util.find_spec("a2ui.a2a.parts") is None:
+    parts = "a2ui.a2a.parts"
+    try:
+        spec = importlib.util.find_spec(parts)
+    except ModuleNotFoundError as exc:
+        if exc.name not in ("a2ui.a2a", parts):
+            raise
         return None
-    return _import("a2ui.a2a.parts")
+    return _import(parts) if spec is not None else None
 
 
 def create_a2ui_part(a2ui_data: Dict[str, Any]) -> Any:
