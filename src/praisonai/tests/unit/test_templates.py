@@ -1786,3 +1786,36 @@ class TestCLIToolsDoctor:
 # Run tests
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+
+def test_tool_override_extract_callables_delegates_to_canonical_walk():
+    """_extract_callables keeps public non-class callables via the canonical walk (#6862)."""
+    import types
+    from unittest.mock import patch
+
+    from praisonai.templates.tool_override import ToolOverrideLoader
+
+    mod = types.ModuleType("override_tools")
+
+    def search(q):
+        return q
+
+    def _private():
+        return None
+
+    class Tool:
+        pass
+
+    mod.search = search
+    mod._private = _private
+    mod.Tool = Tool
+
+    assert set(ToolOverrideLoader._extract_callables(mod)) == {"search"}
+
+    with patch(
+        "praisonai_code.tool_resolver.extract_functions_from_loaded_module",
+        return_value={"x": search},
+    ) as walk:
+        assert ToolOverrideLoader._extract_callables(mod) == {"x": search}
+    walk.assert_called_once_with(mod, skip_private=True, exclude_classes=True)

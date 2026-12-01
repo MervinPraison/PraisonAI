@@ -126,19 +126,20 @@ class ToolOverrideLoader:
     def _extract_callables(module) -> Dict[str, Callable]:
         """Extract public callable members (tools) from a loaded module.
 
-        Single owner of the "which members count as a tool" rule: skip
-        underscore-prefixed names and accept callables that are not classes.
-        Shared by ``load_from_file`` and ``load_from_module`` so the filter
-        cannot silently diverge between the two load paths.
+        Delegates to the canonical walk,
+        ``praisonai_code.tool_resolver.extract_functions_from_loaded_module``,
+        so the "which members count as a tool" rule has one owner. The
+        override path keeps its own filter as options of that walk: names
+        starting with ``_`` are skipped, and so are classes.
         """
-        tools = {}
-        for name in dir(module):
-            if name.startswith("_"):
-                continue
-            obj = getattr(module, name)
-            if callable(obj) and not isinstance(obj, type):
-                tools[name] = obj
-        return tools
+        from praisonai._bootstrap import ensure_praisonai_code
+
+        ensure_praisonai_code()
+        from praisonai_code.tool_resolver import extract_functions_from_loaded_module
+
+        return extract_functions_from_loaded_module(
+            module, skip_private=True, exclude_classes=True
+        )
     
     def load_from_file(self, file_path: str) -> Dict[str, Callable]:
         """

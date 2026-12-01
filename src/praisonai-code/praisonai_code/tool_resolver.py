@@ -54,6 +54,7 @@ def extract_functions_from_loaded_module(
     *,
     functions_only: bool = False,
     skip_private: bool = False,
+    exclude_classes: bool = False,
 ) -> Dict[str, Callable]:
     """Canonical public-callable extraction walk for an already-loaded module.
 
@@ -67,9 +68,14 @@ def extract_functions_from_loaded_module(
             accepted (excludes callable class instances). Defaults to False to
             preserve the broader ``isfunction or callable`` behaviour.
         skip_private: If True, members whose name starts with ``_`` are skipped.
+        exclude_classes: If True, class objects are skipped even though they
+            are callable (callable instances are still accepted), so a class
+            imported into a tools module is not registered as a tool.
     """
     def _accept(name: str, obj: object) -> bool:
         if skip_private and name.startswith('_'):
+            return False
+        if exclude_classes and isinstance(obj, type):
             return False
         if functions_only:
             return inspect.isfunction(obj)
