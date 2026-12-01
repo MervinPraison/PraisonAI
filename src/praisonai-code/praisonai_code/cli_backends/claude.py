@@ -12,6 +12,7 @@ import asyncio
 import subprocess
 import copy
 import logging
+from contextlib import suppress
 from typing import Optional, List, Dict, Any, AsyncIterator
 
 logger = logging.getLogger(__name__)
@@ -81,6 +82,15 @@ DEFAULT_CONFIG = CliBackendConfig(
 
 class ClaudeCodeBackend:
     """Claude Code CLI backend implementation."""
+
+    def capabilities(self):
+        from praisonaiagents.runtime.capabilities import RuntimeCapabilityMatrix
+
+        return RuntimeCapabilityMatrix(
+            basic_chat=True, async_execution=True, streaming_deltas=True,
+            multi_modal=bool(self.config.image_arg),
+            session_persistence=self.config.session_mode != "none",
+        )
     
     def __init__(self, config: Optional[CliBackendConfig] = None, unsafe: bool = False):
         """Initialize with custom or default configuration.
@@ -355,9 +365,13 @@ class ClaudeCodeBackend:
                 process.communicate(stdin_data.encode() if stdin_data is not None else None),
                 timeout=self.config.timeout_ms / 1000,
             )
-        except asyncio.TimeoutError as exc:
-            process.kill()
+        except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+            if process.returncode is None:
+                with suppress(ProcessLookupError):
+                    process.kill()
             await process.wait()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
             raise TimeoutError(f"Claude CLI timed out after {self.config.timeout_ms}ms") from exc
         
         if process.returncode != 0:

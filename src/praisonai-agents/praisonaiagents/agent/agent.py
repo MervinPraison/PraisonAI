@@ -2671,6 +2671,8 @@ Your Role: {self.role}
         # plugin tool as a caller-declared tool and disabling the plugin could
         # leave the clone with an executable stale capability.
         clone = self.__class__(**{k: v for k, v in clone_kwargs.items() if v is not None})
+        # The clone receives the resolved model even when it was an SDK default.
+        clone._llm_explicit = self._llm_explicit
         plugin_owners = getattr(self, "_plugin_tool_owners", None)
         if plugin_owners:
             inherited_owners = {
@@ -6820,6 +6822,15 @@ Answer:"""
             session_lock.release()
             lock_held = False
 
+            content = result.content
+            if self._guardrail_fn and content:
+                accepted, content, error = await asyncio.to_thread(
+                    self._validate_with_guardrail, content
+                )
+                if not accepted:
+                    self._last_guardrail_error = error
+                    return self._guardrail_blocked_message(error)
+
             # The external command has completed at this point. Hook emission
             # and history bookkeeping failures are contained here so they are
             # never reported as backend-execution failures — that mislabel
@@ -6837,10 +6848,10 @@ Answer:"""
                         "role": "user",
                         "content": prompt
                     })
-                    if result.content:
+                    if content:
                         self._append_to_chat_history({
                             "role": "assistant",
-                            "content": result.content
+                            "content": content
                         })
             except Exception as post_exc:
                 logger.warning(
@@ -6849,7 +6860,7 @@ Answer:"""
                     f"session_id={session_id!r}): {post_exc}"
                 )
 
-            return result.content
+            return content
 
         except asyncio.CancelledError:
             # Cancellation is BaseException: it bypasses ``except Exception``,

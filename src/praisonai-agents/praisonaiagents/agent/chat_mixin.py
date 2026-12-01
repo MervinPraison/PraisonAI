@@ -4058,12 +4058,10 @@ Your Role: {self.role}"""
                 return self._guardrail_blocked_message(_in_err)
             prompt = _in_prompt
 
-        # Check if external managed backend is configured
-        if hasattr(self, 'backend') and self.backend is not None:
-            # Honour configured throttling and cooperative cancellation before
-            # handing off to the managed backend, so backend requests obey the
-            # same request limits and cancel token as direct-LLM calls instead
-            # of bypassing both guards (parity with the async achat() path).
+        managed_backend = getattr(self, "backend", None)
+        cli_backend = getattr(self, "_cli_backend", None)
+        if managed_backend is not None or cli_backend is not None:
+            # Backend turns share the same cancellation and throttling checks.
             _cancel = cancel_token if cancel_token is not None else getattr(self, "interrupt_controller", None)
             if _cancel is not None and getattr(_cancel, "is_set", lambda: False)():
                 reason = getattr(_cancel, "reason", None) or "cancelled before backend call"
@@ -4073,6 +4071,7 @@ Your Role: {self.role}"""
             if _cancel is not None and getattr(_cancel, "is_set", lambda: False)():
                 reason = getattr(_cancel, "reason", None) or "cancelled before backend call"
                 raise InterruptedError(f"Agent chat cancelled: {reason}")
+        if managed_backend is not None:
             # Extract kwargs for delegation, excluding 'self' and function locals
             delegation_kwargs = {
                 'temperature': temperature,
@@ -4093,7 +4092,7 @@ Your Role: {self.role}"""
             return self._delegate_to_backend(prompt, **delegation_kwargs)
 
         # cli_backend: the whole turn goes to the external CLI, never the LLM.
-        if getattr(self, '_cli_backend', None) is not None:
+        if cli_backend is not None:
             from ..utils.async_bridge import run_coroutine_from_any_context
             # The backend enforces its own timeout (CliBackendConfig.timeout_ms).
             return run_coroutine_from_any_context(
@@ -4932,14 +4931,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 return self._guardrail_blocked_message(_in_err)
             prompt = _in_prompt
 
-        # Check if external managed backend is configured (async parity with the
-        # sync chat() path). Without this the configured backend is silently
-        # ignored on the async path and execution falls through to direct-LLM.
-        if hasattr(self, 'backend') and self.backend is not None:
-            # Honour configured throttling and cooperative cancellation before
-            # handing off to the managed backend, so backend requests obey the
-            # same request limits and cancel token as direct-LLM calls instead
-            # of bypassing both guards.
+        managed_backend = getattr(self, "backend", None)
+        cli_backend = getattr(self, "_cli_backend", None)
+        if managed_backend is not None or cli_backend is not None:
             _cancel = cancel_token if cancel_token is not None else getattr(self, "interrupt_controller", None)
             if _cancel is not None and getattr(_cancel, "is_set", lambda: False)():
                 reason = getattr(_cancel, "reason", None) or "cancelled before backend call"
@@ -4949,6 +4943,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             if _cancel is not None and getattr(_cancel, "is_set", lambda: False)():
                 reason = getattr(_cancel, "reason", None) or "cancelled before backend call"
                 raise InterruptedError(f"Agent chat cancelled: {reason}")
+        if managed_backend is not None:
             delegation_kwargs = {
                 'temperature': temperature,
                 'tools': tools,
@@ -4968,7 +4963,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             return await self._adelegate_to_backend(prompt, **delegation_kwargs)
 
         # cli_backend: the whole turn goes to the external CLI, never the LLM.
-        if getattr(self, '_cli_backend', None) is not None:
+        if cli_backend is not None:
             return await self._chat_via_cli_backend(prompt, attachments=attachments)
 
         # Emit context trace event (zero overhead when not set)
