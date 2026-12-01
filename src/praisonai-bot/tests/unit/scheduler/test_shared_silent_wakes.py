@@ -1,6 +1,7 @@
 import asyncio
 from dataclasses import dataclass
 from threading import Event
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -44,12 +45,14 @@ def scenario(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
 
-    def make(outputs, tools=None):
+    def make(outputs, tools=None, auto_save=None):
         worker = ScriptedModel(["prior answer", *outputs])
         agent = Agent(
             instructions="Check for updates", output="silent", rules=False,
             model=worker, tools=tools,
-            memory=MemoryConfig(history=True, session_id="shared", user_id="user"),
+            memory=MemoryConfig(
+                history=True, session_id="shared", user_id="user", auto_save=auto_save,
+            ),
         )
         assert agent.chat("prior question") == "prior answer"
         executor, delivered, runner = scheduler_for(agent)
@@ -141,6 +144,82 @@ async def test_silent_wake_preserves_an_attended_turn(scenario, monkeypatch, sam
     assert wake.result().status == "succeeded"
     assert delivered == []
     assert_transcript(agent, ["prior question", "prior answer", attended_prompt, "attended answer"])
+
+
+@pytest.mark.asyncio
+async def test_wake_checkpoint_keeps_later_attended_messages_on_resume(scenario, monkeypatch):
+    agent, worker, executor, delivered, _ = scenario(["wake update", "attended answer"])
+    store = agent._session_store
+    assert store.append_compaction_checkpoint("shared", "Earlier checkpoint")
+    entered = Event()
+    release = Event()
+    original = worker._completion_with_retry
+
+    def pause_wake(**kwargs):
+        result = original(**kwargs)
+        agent._persist_compaction_checkpoint(SimpleNamespace(summary="Summary before attended turn"))
+        entered.set()
+        assert release.wait(timeout=10)
+        return result
+
+    monkeypatch.setattr(worker, "_completion_with_retry", pause_wake)
+    job = Job(delivery=Delivery())
+    wake = asyncio.create_task(executor._execute_one(job))
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        assert await agent.achat("attended question") == "attended answer"
+    finally:
+        release.set()
+        await wake
+
+    assert wake.result().status == "succeeded"
+    assert delivered == ["wake update"]
+    messages = [m["content"] for m in store.get_working_history("shared")]
+    assert messages[0] == "Earlier checkpoint"
+    assert messages.count("attended question") == messages.count("attended answer") == 1
+    assert messages.count(job.message) == messages.count("wake update") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wake_reply", ["NO_REPLY", "wake update"])
+@pytest.mark.parametrize("save_target", ["archive", "shared"])
+async def test_auto_save_waits_for_shared_wake_to_finish(scenario, monkeypatch, wake_reply, save_target):
+    agent, worker, executor, delivered, _ = scenario(
+        [wake_reply, "attended answer"], auto_save=save_target,
+    )
+    entered = Event()
+    release = Event()
+    original = worker._completion_with_retry
+
+    def pause_wake(**kwargs):
+        result = original(**kwargs)
+        entered.set()
+        assert release.wait(timeout=10)
+        return result
+
+    monkeypatch.setattr(worker, "_completion_with_retry", pause_wake)
+    job = Job(delivery=Delivery())
+    wake = asyncio.create_task(executor._execute_one(job))
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        assert await agent.achat("attended question") == "attended answer"
+        await asyncio.to_thread(agent._auto_save_session)
+        messages = agent._session_store.get_chat_history(save_target)
+        assert job.message not in [m["content"] for m in messages]
+    finally:
+        release.set()
+        await wake
+
+    assert wake.result().status == "succeeded"
+    saved = [m["content"] for m in agent._session_store.get_chat_history(save_target)]
+    assert saved.count("attended question") == saved.count("attended answer") == 1
+    if wake_reply == "NO_REPLY":
+        assert job.message not in saved
+        assert wake_reply not in saved
+        assert delivered == []
+    else:
+        assert saved.count(job.message) == saved.count(wake_reply) == 1
+        assert delivered == [wake_reply]
 
 
 @pytest.mark.asyncio

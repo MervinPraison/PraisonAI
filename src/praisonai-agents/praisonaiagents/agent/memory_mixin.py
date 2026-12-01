@@ -48,11 +48,14 @@ class _ScheduledWakeTranscript:
     writes: list[Callable[[], None]] = field(default_factory=list)
     active: bool = True
     silent: bool = False
+    auto_save_requested: bool = False
 
 
 _scheduled_wake_transcript: "contextvars.ContextVar[Optional[_ScheduledWakeTranscript]]" = contextvars.ContextVar(
     "praisonai_scheduled_wake_transcript", default=None
 )
+# Autosave can run in an attended turn's context while the wake is provisional.
+_scheduled_wake_autosaves: dict[int, _ScheduledWakeTranscript] = {}
 _live_turns_lock = threading.Lock()
 _auto_memory_init_lock = threading.Lock()
 
@@ -512,6 +515,10 @@ class MemoryMixin:
         token = _scheduled_wake_transcript.set(pending)
         owned_token = _active_turn_owned.set(pending.owned_messages)
         _register_live_turn(pending.owned_messages, scheduled_wake=True)
+        manages_auto_save = bool(self.auto_save)
+        if manages_auto_save:
+            with self._auto_save_lock, _live_turns_lock:
+                _scheduled_wake_autosaves[id(self)] = pending
         try:
             yield pending
         finally:
@@ -532,10 +539,21 @@ class MemoryMixin:
                         write()
             finally:
                 _unregister_live_turn(pending.owned_messages)
+                if manages_auto_save:
+                    with self._auto_save_lock, _live_turns_lock:
+                        _scheduled_wake_autosaves.pop(id(self), None)
+                    if pending.auto_save_requested:
+                        self._auto_save_session()
+
+    def _pending_scheduled_transcript(self):
+        pending = _scheduled_wake_transcript.get()
+        if pending is not None and pending.active and pending.agent is self:
+            return pending
+        return None
 
     def _defer_scheduled_transcript_write(self, write, *args, **kwargs):
-        pending = _scheduled_wake_transcript.get()
-        if pending is None or not pending.active or pending.agent is not self:
+        pending = self._pending_scheduled_transcript()
+        if pending is None:
             return False
         pending.writes.append(partial(write, *args, **kwargs))
         return True
@@ -1354,6 +1372,11 @@ class MemoryMixin:
             lock = threading.Lock()
             self._auto_save_lock = lock
         with lock:
+            with _live_turns_lock:
+                pending = _scheduled_wake_autosaves.get(id(self))
+                if pending is not None:
+                    pending.auto_save_requested = True
+                    return
             try:
                 # Filter out history markers before saving
                 clean_history = [

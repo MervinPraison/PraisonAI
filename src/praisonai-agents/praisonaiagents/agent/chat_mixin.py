@@ -2010,7 +2010,10 @@ Your Role: {self.role}"""
             return
         if not hasattr(store, "append_compaction_checkpoint"):
             return
-        if self._defer_scheduled_transcript_write(self._persist_compaction_checkpoint, result):
+        if self._pending_scheduled_transcript() is not None:
+            # A wake summary can include staged messages. Once the wake
+            # commits, those messages can follow an attended turn the summary
+            # never saw. Keep the previous checkpoint and replay the raw tail.
             return
         try:
             store.append_compaction_checkpoint(
