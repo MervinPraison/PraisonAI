@@ -58,6 +58,7 @@ openai-compat = "praisonai.endpoints.providers.openai_compat:OpenAICompatProvide
 ui = [
     "aiui>=0.3.194,<0.4",
 ]
+diagram = ["aidiagram>=0.2.5,<0.3"]
 gradio = ["gradio>=4.26.0"]
 api = [
     "flask>=3.0.0",
