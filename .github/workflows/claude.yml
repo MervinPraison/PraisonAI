@@ -55,6 +55,7 @@ jobs:
       pull-requests: read
       checks: read
     outputs:
+      triaged: ${{ steps.stage.outputs.triaged }}
       publish: ${{ steps.stage.outputs.publish }}
       head_sha: ${{ steps.context.outputs.head_sha }}
       artifact: ${{ steps.context.outputs.artifact }}
@@ -105,6 +106,25 @@ jobs:
           path: ${{ runner.temp }}/claude-handoff/publish/
           if-no-files-found: error
           retention-days: 30
+
+  publish-triage:
+    needs: prepare
+    if: needs.prepare.outputs.triaged == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Link the triage summary from the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/claude-owner.sh publish-triage
 
   verify-fix:
     needs: prepare

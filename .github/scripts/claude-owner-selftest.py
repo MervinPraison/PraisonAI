@@ -26,12 +26,16 @@ if command == ["pr", "list"] or command == ["auth", "setup-git"]:
 elif command == ["pr", "create"]:
     print("https://example.invalid/draft")
 elif command == ["api", "--method"]:
-    print("https://example.invalid/review")
+    print("https://example.invalid/comment" if args[3].endswith("/comments") else "https://example.invalid/review")
 elif command == ["api", "--paginate"]:
     if "/reviews?" in args[2]:
         if os.environ.get("GH_REVIEW_HISTORY_FAILURE"):
             raise SystemExit(3)
         print(os.environ.get("GH_REVIEW_HISTORY", ""))
+    elif "/issues/17/comments?" in args[2]:
+        if os.environ.get("GH_COMMENT_HISTORY_FAILURE"):
+            raise SystemExit(3)
+        print(os.environ.get("GH_COMMENT_HISTORY", ""))
 elif args[1].endswith("/pulls/17"):
     head = os.environ["PR_HEAD"]
     if "--jq" in args:
@@ -117,6 +121,7 @@ class OwnerClaudeTest(unittest.TestCase):
         self.env = {
             "PATH": f"{programs}{os.pathsep}{os.environ['PATH']}",
             "GITHUB_REPOSITORY": "MervinPraison/PraisonAI",
+            "GITHUB_SERVER_URL": "https://github.com",
             "GITHUB_SHA": self.base,
             "GITHUB_OUTPUT": str(self.root / "output"),
             "GITHUB_STEP_SUMMARY": str(self.root / "summary"),
@@ -146,7 +151,7 @@ class OwnerClaudeTest(unittest.TestCase):
     def calls(self):
         return [json.loads(line) for line in (self.root / "gh.jsonl").read_text().splitlines()]
 
-    def test_issue_triage_reads_trusted_guides_and_only_records_a_summary(self):
+    def test_issue_triage_reads_trusted_guides_and_stages_a_summary(self):
         self.run_handler("triage-issue", "prepare", OWNER_INSTRUCTIONS="")
         self.run_handler("triage-issue", "run")
         self.run_handler("triage-issue", "stage")
@@ -160,15 +165,39 @@ class OwnerClaudeTest(unittest.TestCase):
         summary = (self.root / "summary").read_text()
         self.assertIn(self.base, summary)
         self.assertIn("    SDK value: Marginal", summary)
+        self.assertIn("triaged=true", (self.root / "output").read_text())
         self.assertNotIn("publish=true", (self.root / "output").read_text())
         self.assertEqual(list((self.handoff / "publish").iterdir()), [])
         self.assertEqual(self.calls(), [["api", "repos/MervinPraison/PraisonAI/issues/17"]])
+
+    def test_triage_comment_only_links_to_the_completed_run(self):
+        result = self.run_handler("triage-issue", "publish-triage", cwd=self.publisher)
+        self.assertIn("https://example.invalid/comment", result.stdout)
+        post = next(args for args in self.calls() if "POST" in args)
+        self.assertEqual(post[3], "repos/MervinPraison/PraisonAI/issues/17/comments")
+        self.assertEqual(
+            post[5],
+            "body=Claude completed issue triage. [Read the triage summary]"
+            "(https://github.com/MervinPraison/PraisonAI/actions/runs/42#summary)."
+            "\n\n<!-- claude-triage:42 -->",
+        )
+
+    def test_triage_comment_requires_a_successful_lookup_and_skips_reruns(self):
+        self.run_handler("triage-issue", "publish-triage", expected=3, GH_COMMENT_HISTORY_FAILURE="true")
+        self.run_handler("triage-issue", "publish-triage", GH_COMMENT_HISTORY="<!-- claude-triage:42 -->")
+        self.assertFalse(any("POST" in call for call in self.calls()))
 
     def test_closed_issue_is_skipped_before_claude_runs(self):
         self.run_handler("triage-issue", "prepare", ISSUE_STATE="closed")
         self.assertIn("skip=true", (self.root / "output").read_text())
         self.assertIn("Triage skipped", (self.root / "summary").read_text())
         self.assertFalse((self.root / "claude.json").exists())
+
+    def test_missing_triage_result_does_not_enable_publication(self):
+        self.run_handler("triage-issue", "prepare")
+        result = self.run_handler("triage-issue", "stage", expected=1)
+        self.assertIn("Claude returned no triage result", result.stderr)
+        self.assertNotIn("triaged=true", (self.root / "output").read_text())
 
     def test_review_uses_main_and_posts_comment_for_exact_head(self):
         self.run_handler("review-pr", "prepare")

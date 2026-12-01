@@ -142,6 +142,7 @@ stage_result() {
       # Render model output as plain text in the run summary.
       sed 's/^/    /' "$handoff/result"
     } >> "$GITHUB_STEP_SUMMARY"
+    echo 'triaged=true' >> "$GITHUB_OUTPUT"
     return
   elif [[ "$mode" == review-pr ]]; then
     validate_grade "$handoff/result"
@@ -161,6 +162,19 @@ stage_result() {
     cp "$handoff/result" "$publish/fix.md"
   fi
   echo 'publish=true' >> "$GITHUB_OUTPUT"
+}
+
+publish_triage() {
+  local endpoint="repos/$repo/issues/$number/comments" marker comments body
+  marker="<!-- claude-triage:$GITHUB_RUN_ID -->"
+  comments=$(gh api --paginate "$endpoint?per_page=100" \
+    --jq '.[] | select(.user.login == "github-actions[bot]") | .body')
+  if grep -Fx "$marker" <<< "$comments" > /dev/null; then
+    return
+  fi
+  printf -v body 'Claude completed issue triage. [Read the triage summary](%s/%s/actions/runs/%s#summary).\n\n%s' \
+    "$GITHUB_SERVER_URL" "$repo" "$GITHUB_RUN_ID" "$marker"
+  gh api --method POST "$endpoint" -f "body=$body" --jq .html_url
 }
 
 publish_review() {
@@ -250,6 +264,7 @@ case "${1:-}" in
   prepare) prepare ;;
   run) run_claude ;;
   stage) stage_result ;;
+  publish-triage) publish_triage ;;
   verify-fix) verify_fix ;;
   publish-review) publish_review ;;
   publish-fix) publish_fix ;;
