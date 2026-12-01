@@ -10,6 +10,7 @@ from praisonaiagents.tools import read_file, write_file, list_files
 content = read_file("example.txt")
 """
 
+import difflib
 import os
 import json
 import hashlib
@@ -30,6 +31,9 @@ DEFAULT_MAX_LINES = 2000
 # Default cap on characters rendered per line so one pathologically long line
 # cannot dominate the window.
 DEFAULT_MAX_LINE_CHARS = 2000
+
+# Directory entries listed in a "file not found" hint.
+_NOT_FOUND_MAX_ENTRIES = 10
 
 # Default byte cap for ``download_file`` so an endless or oversized response
 # cannot fill the disk. Override with PRAISONAI_MAX_DOWNLOAD_BYTES.
@@ -118,6 +122,52 @@ class FileTools:
         
         return absolute
 
+    def _not_found_hint(self, safe_path: str) -> str:
+        """Return a hint that helps a model recover from a missing path.
+
+        Suggests look-alike names (wrong case or a typo) next to the missing
+        file and reports the nearest existing directory with a few of its
+        entries. Only paths inside the workspace root (or the current
+        directory when no workspace is set) are ever reported. Returns an
+        empty string when there is nothing useful to say.
+        """
+        try:
+            if self._workspace is not None:
+                root = Path(self._workspace.root).resolve()
+            else:
+                root = Path(os.getcwd()).resolve()
+            target = Path(safe_path)
+            parent = target.parent
+            while not parent.is_dir():
+                if parent == root or root not in parent.parents:
+                    return ""
+                parent = parent.parent
+            if parent != root and root not in parent.parents:
+                return ""
+            entries = sorted(os.listdir(parent))
+        except (OSError, ValueError):
+            return ""
+
+        def rel(path: Path) -> str:
+            relative = os.path.relpath(path, root)
+            return "." if relative == "." else relative
+
+        hints = []
+        if parent == target.parent:
+            matches = [e for e in entries if e.lower() == target.name.lower()]
+            for close in difflib.get_close_matches(target.name, entries, n=3, cutoff=0.6):
+                if close not in matches:
+                    matches.append(close)
+            if matches:
+                hints.append("Did you mean: " + ", ".join(
+                    rel(parent / m) for m in matches[:3]) + "?")
+        shown = ", ".join(entries[:_NOT_FOUND_MAX_ENTRIES])
+        if len(entries) > _NOT_FOUND_MAX_ENTRIES:
+            shown += ", ..."
+        hints.append(
+            f"Nearest existing directory: {rel(parent)}/ (contains: {shown or 'nothing'})")
+        return " ".join(hints)
+
     @staticmethod
     def _content_hash(safe_path: str, encoding: str = 'utf-8') -> str:
         """Hash the on-disk content in the same form EditTools records.
@@ -163,6 +213,7 @@ class FileTools:
             str: Content of the requested window.  When truncated, a trailing
             hint tells the model how to page for the rest via ``offset``.
         """
+        safe_path = None
         try:
             # Validate path to prevent traversal attacks
             safe_path = self._validate_path(filepath)
@@ -226,6 +277,13 @@ class FileTools:
                     f"call again with offset={end + 1} for more)"
                 )
             return body
+        except FileNotFoundError:
+            error_msg = f"Error reading file {filepath}: File not found."
+            hint = self._not_found_hint(safe_path) if safe_path else ""
+            if hint:
+                error_msg += f" {hint}"
+            logger.error(error_msg)
+            return error_msg
         except Exception as e:
             error_msg = f"Error reading file {filepath}: {str(e)}"
             logger.error(error_msg)
@@ -367,7 +425,11 @@ class FileTools:
             safe_path = self._validate_path(filepath)
             path = Path(safe_path)
             if not path.exists():
-                return {'error': f'File not found: {filepath}'}
+                error = f'File not found: {filepath}'
+                hint = self._not_found_hint(safe_path)
+                if hint:
+                    error += f'. {hint}'
+                return {'error': error}
             
             stat = path.stat()
             return {

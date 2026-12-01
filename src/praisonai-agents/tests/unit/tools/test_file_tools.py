@@ -278,3 +278,82 @@ def test_write_file_fails_closed_when_verify_unreadable(_auto_approve_write, mon
         # Verification read fails -> write refused, file untouched.
         assert file_tools.write_file("s.txt", "v2") is False
         assert target.read_text(encoding="utf-8") == "v1"
+
+
+def _workspace_tools(tmpdir):
+    from praisonaiagents.tools.file_tools import FileTools
+    from praisonaiagents.workspace import Workspace
+
+    return FileTools(workspace=Workspace(root=Path(tmpdir)))
+
+
+def test_read_file_missing_suggests_case_look_alike():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        (Path(tmpdir) / "src").mkdir()
+        (Path(tmpdir) / "src" / "utils.py").write_text("x", encoding="utf-8")
+        tools = _workspace_tools(tmpdir)
+
+        result = tools.read_file("src/Utils.py")
+
+        assert result.startswith("Error reading file src/Utils.py: File not found.")
+        assert "Did you mean: src/utils.py?" in result
+        assert "Nearest existing directory: src/ (contains: utils.py)" in result
+
+
+def test_read_file_missing_suggests_typo_look_alike():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        (Path(tmpdir) / "config.yaml").write_text("a: 1", encoding="utf-8")
+        (Path(tmpdir) / "README.md").write_text("r", encoding="utf-8")
+        tools = _workspace_tools(tmpdir)
+
+        result = tools.read_file("confg.yaml")
+
+        assert "Did you mean: config.yaml?" in result
+        assert "Nearest existing directory: ./ (contains: README.md, config.yaml)" in result
+
+
+def test_read_file_missing_dir_reports_nearest_parent():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        (Path(tmpdir) / "src" / "app").mkdir(parents=True)
+        (Path(tmpdir) / "src" / "app" / "core.py").write_text("c", encoding="utf-8")
+        tools = _workspace_tools(tmpdir)
+
+        result = tools.read_file("src/app/core/missing.py")
+
+        assert "Did you mean" not in result
+        assert "Nearest existing directory: src/app/ (contains: core.py)" in result
+
+
+def test_read_file_missing_caps_listed_entries():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        for i in range(15):
+            (Path(tmpdir) / f"f{i:02d}.txt").write_text("", encoding="utf-8")
+        tools = _workspace_tools(tmpdir)
+
+        result = tools.read_file("nothing-like-it.bin")
+
+        assert "f09.txt, ..." in result
+        assert "f10.txt" not in result
+
+
+def test_get_file_info_missing_includes_hint():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        (Path(tmpdir) / "sample.txt").write_text("hello", encoding="utf-8")
+        tools = _workspace_tools(tmpdir)
+
+        info = tools.get_file_info("Sample.txt")
+
+        assert info["error"].startswith("File not found: Sample.txt. ")
+        assert "Did you mean: sample.txt?" in info["error"]
+
+
+def test_read_file_missing_hint_without_workspace(monkeypatch):
+    from praisonaiagents.tools.file_tools import FileTools
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        (Path(tmpdir) / "notes.md").write_text("n", encoding="utf-8")
+        monkeypatch.chdir(tmpdir)
+
+        result = FileTools().read_file("Notes.md")
+
+        assert "Did you mean: notes.md?" in result
