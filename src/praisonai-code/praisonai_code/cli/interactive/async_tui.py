@@ -773,12 +773,13 @@ class AsyncTUI:
                     "goal": "Help the user with their requests",
                     "instructions": instructions,
                     "llm": self.config.model,
-                    "tools": tools if tools else None,
+                    "tools": tools,
                 }
                 
                 # Enable autonomy for complex task handling when autonomy_mode is on
                 if self.config.autonomy_mode:
-                    agent_config["autonomy"] = True
+                    # Keep the resolved tool set authoritative even when empty.
+                    agent_config["autonomy"] = True if tools else {"default_tools": []}
                     logger.debug("Autonomy mode enabled")
                 
                 # Wire cooperative cancellation so Ctrl-C during a turn can stop
@@ -924,13 +925,15 @@ class AsyncTUI:
                 groups=groups,
                 workspace=self.config.workspace,
             )
-            if tools:
-                logger.debug(
-                    "Loaded %d tools from interactive_tools: %s",
-                    len(tools),
-                    [getattr(t, "__name__", getattr(t, "name", repr(t))) for t in tools],
-                )
-                return tools
+            # An empty list is a valid result (e.g. PRAISON_TOOLS_DISABLE turned
+            # every requested group off), not a load failure: return it rather
+            # than falling through to the unfiltered direct-import fallback.
+            logger.debug(
+                "Loaded %d tools from interactive_tools: %s",
+                len(tools),
+                [getattr(t, "__name__", getattr(t, "name", repr(t))) for t in tools],
+            )
+            return tools
         except ImportError as e:
             logger.debug(f"interactive_tools import failed: {e}")
         except Exception as e:
