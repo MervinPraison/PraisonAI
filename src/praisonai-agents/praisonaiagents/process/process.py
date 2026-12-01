@@ -28,7 +28,7 @@ class Process:
         self,
         tasks: Dict[str, Task],
         agents: List[Agent],
-        manager_llm: Optional[str] = None,
+        manager_llm: Optional[str | Dict[str, Any]] = None,
         verbose: bool = False,
         max_iter: int = 10,
         max_retries: int = 3,
@@ -38,7 +38,8 @@ class Process:
         logger.debug(f"=== Initializing Process ===")
         logger.debug(f"Number of tasks: {len(tasks)}")
         logger.debug(f"Number of agents: {len(agents)}")
-        logger.debug(f"Manager LLM: {manager_llm}")
+        manager_model = manager_llm.get("model") if isinstance(manager_llm, dict) else manager_llm
+        logger.debug("Manager LLM: %s", manager_model)
         logger.debug(f"Max iterations: {max_iter}")
 
         self.tasks = tasks
@@ -114,6 +115,8 @@ class Process:
     def _create_llm_instance(self):
         """Create and return a configured LLM instance for manager tasks."""
         from ..llm import LLM
+        if isinstance(self.manager_llm, dict):
+            return LLM(**{"temperature": 0.7, **self.manager_llm})
         return LLM(model=self.manager_llm, temperature=0.7)
 
     def _process_validation_outcome(
