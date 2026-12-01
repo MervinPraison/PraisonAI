@@ -1931,11 +1931,12 @@ class AgentTeam(SpawnAnnounceProtocol):
                     task.status = "in progress"
                     if self.verbose >= 1:
                         logger.info(f"Task {task_id} not completed, retrying")
-                    # Use task's retry policy instead of hardcoded sleep (with cap)
-                    delay = getattr(task, 'retry_delay', 1)
-                    max_delay = getattr(task, 'max_retry_delay', 300)  # 5 min cap
-                    actual_delay = min(delay * (2 ** retries), max_delay)
-                    await asyncio.sleep(actual_delay)
+                    # Wait only when another attempt remains in the budget.
+                    if retries < task_max:
+                        delay = getattr(task, 'retry_delay', 1)
+                        max_delay = getattr(task, 'max_retry_delay', 300)  # 5 min cap
+                        actual_delay = min(delay * (2 ** retries), max_delay)
+                        await asyncio.sleep(actual_delay)
                     retries += 1
             else:
                 if task.status == "failed":
@@ -2586,11 +2587,12 @@ class AgentTeam(SpawnAnnounceProtocol):
                     task.status = "in progress"
                     if self.verbose >= 1:
                         logger.info(f"Task {task_id} not completed, retrying")
-                    # Use task's retry policy instead of hardcoded sleep (with cap)
-                    delay = getattr(task, 'retry_delay', 1)
-                    max_delay = getattr(task, 'max_retry_delay', 300)  # 5 min cap
-                    actual_delay = min(delay * (2 ** retries), max_delay)
-                    time.sleep(actual_delay)
+                    # Wait only when another attempt remains in the budget.
+                    if retries < task_max:
+                        delay = getattr(task, 'retry_delay', 1)
+                        max_delay = getattr(task, 'max_retry_delay', 300)  # 5 min cap
+                        actual_delay = min(delay * (2 ** retries), max_delay)
+                        time.sleep(actual_delay)
                     retries += 1
             else:
                 if task.status == "failed":

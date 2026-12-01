@@ -8,6 +8,34 @@ from praisonaiagents.config.feature_configs import MultiAgentExecutionConfig
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("budget", [0, 1, 2])
+def test_retry_delay_only_between_scheduled_attempts(tmp_path, monkeypatch, mode, budget):
+    import praisonaiagents.agents.agents as agents_module
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    attempts = []
+    waits = []
+
+    async def async_wait(delay):
+        waits.append(delay)
+
+    monkeypatch.setattr(agents_module.time, "sleep", waits.append)
+    monkeypatch.setattr(agents_module.asyncio, "sleep", async_wait)
+    task = Task(name="work", handler=lambda context: attempts.append(1) or "",
+                max_retries=budget, retry_delay=20)
+    team = AgentTeam(agents=[], tasks=[task], output="silent")
+    if mode == "sync":
+        team.start()
+    else:
+        asyncio.run(team.astart())
+
+    assert len(attempts) == budget + 1
+    assert waits == [20 * (2 ** attempt) for attempt in range(budget)]
+    assert task.status == "failed"
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("task_budget,team_budget,output,want_calls", [
     (0, 2, "DONE", 1),
     (None, 0, "", 1),
@@ -62,11 +90,12 @@ def test_mutating_task_budget_overrides_team_budget(tmp_path, monkeypatch, budge
     assert task.to_dict()["max_retries"] == budget
 
 
-def test_serialized_omitted_budget_still_inherits(tmp_path, monkeypatch):
+def test_serialized_omitted_budget_preserves_legacy_default(tmp_path, monkeypatch):
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
     monkeypatch.chdir(tmp_path)
     original = Task(description="Retry the work")
     assert original.max_retries == 3
+    assert original.to_dict()["max_retries"] == 3
     calls = []
 
     def work(context):
@@ -78,7 +107,7 @@ def test_serialized_omitted_budget_still_inherits(tmp_path, monkeypatch):
     task.retry_delay = 0
     AgentTeam(agents=[], tasks=[task], output="silent",
               execution=MultiAgentExecutionConfig(max_retries=4)).start()
-    assert len(calls) == 5
+    assert len(calls) == 4
 
 
 def test_explicit_default_budget_overrides_task_execution_config(tmp_path, monkeypatch):
@@ -92,7 +121,7 @@ def test_explicit_default_budget_overrides_task_execution_config(tmp_path, monke
     assert task.to_dict()["max_retries"] == 3
     task.max_retries = None
     assert task.max_retries == 3
-    assert task.to_dict()["max_retries"] is None
+    assert task.to_dict()["max_retries"] == 3
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])

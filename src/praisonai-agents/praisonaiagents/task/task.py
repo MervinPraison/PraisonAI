@@ -589,7 +589,7 @@ class Task:
             "condition": self.condition,
             "routing": self.routing,
             "is_start": self.is_start,
-            "max_retries": None if getattr(self, "_inherit_team_retries", False) else self.max_retries,
+            "max_retries": self.max_retries,
             "async_execution": self.async_execution,
             "output_file": self.output_file,
             "output_variable": self.output_variable,
