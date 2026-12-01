@@ -559,9 +559,12 @@ class ScheduledAgentExecutor:
                 else:
                     chat_kwargs["session_id"] = f"cron_{job.id}"
 
-            result = await asyncio.to_thread(
-                agent.chat, message, **chat_kwargs,
-            )
+            chat = agent.chat
+            if session_target == "main" and callable(
+                getattr(type(agent), "_chat_for_scheduled_wake", None)
+            ):
+                chat = agent._chat_for_scheduled_wake
+            result = await asyncio.to_thread(chat, message, **chat_kwargs)
             result_str = str(result)
         except Exception as e:
             logger.warning("Job '%s' execution failed: %s", job.id, e)

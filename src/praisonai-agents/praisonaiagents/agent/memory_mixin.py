@@ -11,6 +11,8 @@ import inspect
 import logging
 import threading
 import contextvars
+from dataclasses import dataclass, field
+from functools import partial
 from typing import Any, Awaitable, Callable, Optional, Dict
 
 # Per-turn ownership of appended chat-history messages. Each chat()/achat() turn
@@ -30,19 +32,36 @@ _active_turn_owned: "contextvars.ContextVar[Optional[list]]" = contextvars.Conte
 # ran on another thread that never entered this block's context). Guarded by
 # _live_turns_lock because turns on different threads mutate it concurrently.
 _live_turn_owners: "Dict[int, list]" = {}
+_scheduled_wake_turn_owners: set[int] = set()
 
 # Agents currently inside an ``ephemeral()`` block in this context. Persistence
 # is skipped for them so ephemeral turns never reach the DB / session store.
 _ephemeral_agents: "contextvars.ContextVar[tuple]" = contextvars.ContextVar(
     "praisonai_ephemeral_agents", default=()
 )
+
+
+@dataclass
+class _ScheduledWakeTranscript:
+    agent: Any
+    owned_messages: list[dict] = field(default_factory=list)
+    writes: list[Callable[[], None]] = field(default_factory=list)
+    active: bool = True
+    silent: bool = False
+
+
+_scheduled_wake_transcript: "contextvars.ContextVar[Optional[_ScheduledWakeTranscript]]" = contextvars.ContextVar(
+    "praisonai_scheduled_wake_transcript", default=None
+)
 _live_turns_lock = threading.Lock()
 _auto_memory_init_lock = threading.Lock()
 
 
-def _register_live_turn(owned: list) -> None:
+def _register_live_turn(owned: list, *, scheduled_wake: bool = False) -> None:
     with _live_turns_lock:
         _live_turn_owners[id(owned)] = owned
+        if scheduled_wake:
+            _scheduled_wake_turn_owners.add(id(owned))
 
 
 def _unregister_live_turn(owned: Optional[list]) -> None:
@@ -50,6 +69,18 @@ def _unregister_live_turn(owned: Optional[list]) -> None:
         return
     with _live_turns_lock:
         _live_turn_owners.pop(id(owned), None)
+        _scheduled_wake_turn_owners.discard(id(owned))
+
+
+def _belongs_to_other_pending_wake(message, owned) -> bool:
+    """A provisional wake must not deduplicate an independent turn's input."""
+    with _live_turns_lock:
+        return any(
+            message is pending_message
+            for owner_id in _scheduled_wake_turn_owners
+            if owner_id != id(owned)
+            for pending_message in _live_turn_owners[owner_id]
+        )
 
 
 def _live_turn_message_ids() -> set:
@@ -179,16 +210,18 @@ class MemoryMixin:
             bool: True if message was added, False if duplicate was detected
         """
         with self._history_lock:
+            last = self.chat_history[-1] if self.chat_history else None
+            owned = _active_turn_owned.get()
             # Check for duplicate within the same critical section
-            if (self.chat_history and 
-                self.chat_history[-1].get("role") == role and 
-                self.chat_history[-1].get("content") == content):
+            if (
+                last is not None and last.get("role") == role and last.get("content") == content
+                and not _belongs_to_other_pending_wake(last, owned)
+            ):
                 return False
             
             # Not a duplicate, add the message
             msg = {"role": role, "content": content}
             self.chat_history.append(msg)
-            owned = _active_turn_owned.get()
             if owned is not None:
                 owned.append(msg)
             return True
@@ -225,12 +258,22 @@ class MemoryMixin:
         this in-flight turn appends (see ``_live_turn_message_ids``).
         """
         owned: list = []
-        _register_live_turn(owned)
+        pending = _scheduled_wake_transcript.get()
+        _register_live_turn(
+            owned, scheduled_wake=pending is not None and pending.active and pending.agent is self,
+        )
         return _active_turn_owned.set(owned)
 
     def _end_turn_tracking(self, token):
         """Stop recording for the current turn and drop its ownership list."""
-        _unregister_live_turn(_active_turn_owned.get())
+        owned = _active_turn_owned.get()
+        pending = _scheduled_wake_transcript.get()
+        if (
+            owned and pending is not None and pending.active
+            and pending.agent is self and owned is not pending.owned_messages
+        ):
+            pending.owned_messages.extend(owned)
+        _unregister_live_turn(owned)
         try:
             _active_turn_owned.reset(token)
         except (ValueError, LookupError):
@@ -461,6 +504,41 @@ class MemoryMixin:
     def _is_ephemeral(self) -> bool:
         """True while this agent is inside an ``ephemeral()`` block."""
         return any(a is self for a in _ephemeral_agents.get())
+
+    @contextlib.contextmanager
+    def _capture_scheduled_transcript(self):
+        """Stage transcript writes until the scheduler has the wake reply."""
+        pending = _ScheduledWakeTranscript(self)
+        token = _scheduled_wake_transcript.set(pending)
+        owned_token = _active_turn_owned.set(pending.owned_messages)
+        _register_live_turn(pending.owned_messages, scheduled_wake=True)
+        try:
+            yield pending
+        finally:
+            pending.active = False
+            _active_turn_owned.reset(owned_token)
+            _scheduled_wake_transcript.reset(token)
+            try:
+                if pending.silent:
+                    # An attended turn can finish while the scheduler awaits
+                    # its reply. Roll back only the wake's own messages.
+                    rollback_token = _active_turn_owned.set(pending.owned_messages)
+                    try:
+                        self._rollback_chat_history_to(0)
+                    finally:
+                        _active_turn_owned.reset(rollback_token)
+                else:
+                    for write in pending.writes:
+                        write()
+            finally:
+                _unregister_live_turn(pending.owned_messages)
+
+    def _defer_scheduled_transcript_write(self, write, *args, **kwargs):
+        pending = _scheduled_wake_transcript.get()
+        if pending is None or not pending.active or pending.agent is not self:
+            return False
+        pending.writes.append(partial(write, *args, **kwargs))
+        return True
 
     def _init_db_session(self):
         """Initialize DB session if db adapter is provided (lazy, first chat only)."""
@@ -792,6 +870,10 @@ class MemoryMixin:
         """
         if self._is_ephemeral():
             return  # ephemeral() turns are never permanently stored
+        if self._defer_scheduled_transcript_write(
+            self._persist_message, role, content, tool_calls, tool_call_id,
+        ):
+            return
         # Try DB adapter first
         if self._db is not None:
             try:

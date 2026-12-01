@@ -2010,6 +2010,8 @@ Your Role: {self.role}"""
             return
         if not hasattr(store, "append_compaction_checkpoint"):
             return
+        if self._defer_scheduled_transcript_write(self._persist_compaction_checkpoint, result):
+            return
         try:
             store.append_compaction_checkpoint(
                 session_id,
@@ -4180,6 +4182,16 @@ Your Role: {self.role}"""
                     if getattr(_cancel, "timed_out", False):
                         self._last_stop_reason = "timeout"
                     _cancel.close()
+
+    @serial_turn
+    def _chat_for_scheduled_wake(self, prompt, **kwargs):
+        """Drop a shared-session wake's transcript on intentional silence."""
+        from ..bots.silence import is_intentional_silence_response
+
+        with self._capture_scheduled_transcript() as pending:
+            response = self.chat(prompt, **kwargs)
+            pending.silent = is_intentional_silence_response(str(response))
+        return response
 
     def _chat_impl(self, prompt, temperature, tools, output_json, output_pydantic, reasoning_steps, stream, task_name, task_description, task_id, config, force_retrieval, skip_retrieval, attachments, _trace_emitter, tool_choice=None, seed=None, cancel_token=None):
         """Internal chat implementation (extracted for trace wrapping)."""
