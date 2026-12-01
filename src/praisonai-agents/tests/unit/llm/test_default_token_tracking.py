@@ -449,3 +449,133 @@ async def test_concurrent_agents_sharing_one_llm_do_not_misattribute_tokens(monk
     by_agent = collector.get_session_summary()["by_agent"]
     assert by_agent["SlowAgent"]["input_tokens"] == 100
     assert by_agent["FastAgent"]["input_tokens"] == 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close_at", ["unread", "partial-usage", "pending-read"])
+async def test_async_completion_stream_closes_without_recording_partial_usage(monkeypatch, close_at):
+    import litellm
+    from praisonaiagents.telemetry import token_collector
+
+    collector = token_collector.TokenCollector()
+    monkeypatch.setattr(token_collector, "_token_collector", collector)
+    usage_chunk = SimpleNamespace(usage=SimpleNamespace(prompt_tokens=12, completion_tokens=3))
+    reads, closes = [], []
+    reading, closed = asyncio.Event(), asyncio.Event()
+
+    class ProviderStream:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if not reads:
+                reads.append(usage_chunk)
+                return usage_chunk
+            reading.set()
+            await closed.wait()
+            raise StopAsyncIteration
+
+        async def aclose(self):
+            closes.append(self)
+            closed.set()
+
+    provider_stream = ProviderStream()
+
+    async def fake_acompletion(**kwargs):
+        return provider_stream
+
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+    llm = LLM(model="custom/test-model", api_key="test")
+    stream = await llm._acompletion_with_retry(model=llm.model, stream=True)
+    if close_at != "unread":
+        assert await anext(stream) is usage_chunk
+
+    pending = asyncio.create_task(anext(stream)) if close_at == "pending-read" else None
+    try:
+        if pending is not None:
+            await asyncio.wait_for(reading.wait(), timeout=5)
+        await asyncio.wait_for(stream.aclose(), timeout=5)
+        assert closes == [provider_stream]
+        if pending is not None:
+            with pytest.raises(StopAsyncIteration):
+                await asyncio.wait_for(pending, timeout=5)
+    finally:
+        if pending is not None:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+
+    assert bool(reads) == (close_at != "unread")
+    assert collector.get_session_summary()["total_interactions"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream_options", [None, {"include_usage": False}], ids=["automatic", "explicit"])
+async def test_async_completion_stream_options_follow_failover_target(monkeypatch, stream_options):
+    import litellm
+    from praisonaiagents.llm.failover import AuthProfile, FailoverManager
+
+    primary, backup = "openai/local-model", "anthropic/claude-haiku-4-5"
+    manager = FailoverManager()
+    manager.add_profile(AuthProfile(name="primary", provider="openai", api_key="sk-primary"))
+    manager.add_profile(AuthProfile(name="backup", provider="anthropic", api_key="sk-backup", model=backup, priority=1))
+    monkeypatch.setattr(
+        litellm, "get_supported_openai_params", lambda model: ["stream_options"] if model == primary else [],
+    )
+    attempts = []
+
+    async def chunks():
+        yield SimpleNamespace(usage=None)
+
+    async def fake_acompletion(**kwargs):
+        attempts.append(kwargs)
+        if kwargs["model"] == primary:
+            raise Exception("AuthenticationError: 401 Unauthorized")
+        return chunks()
+
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+    llm = LLM(model=primary, failover_manager=manager)
+    params = {} if stream_options is None else {"stream_options": stream_options}
+    stream = await llm._acompletion_with_retry(model=primary, stream=True, **params)
+    await stream.aclose()
+
+    assert [attempt["model"] for attempt in attempts] == [primary, backup]
+    if stream_options is None:
+        assert attempts[0]["stream_options"] == {"include_usage": True}
+        assert "stream_options" not in attempts[1]
+    else:
+        assert [attempt["stream_options"] for attempt in attempts] == [stream_options, stream_options]
+
+
+@pytest.mark.asyncio
+async def test_async_completion_stream_options_follow_explicit_provider(monkeypatch):
+    import litellm
+
+    model = "production-deployment"
+    lookups = []
+    requests = []
+
+    def supported_params(model, custom_llm_provider=None):
+        lookups.append((model, custom_llm_provider))
+        return ["stream_options"] if custom_llm_provider == "azure" else []
+
+    async def fake_acompletion(**kwargs):
+        requests.append(kwargs)
+
+        async def chunks():
+            yield SimpleNamespace(usage=None)
+
+        return chunks()
+
+    monkeypatch.setattr(litellm, "get_supported_openai_params", supported_params)
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+    llm = LLM(model=model, api_key="test")
+    for provider in ("custom", "azure", "azure"):
+        stream = await llm._acompletion_with_retry(
+            model=model, stream=True, custom_llm_provider=provider,
+        )
+        await stream.aclose()
+
+    assert lookups == [(model, "custom"), (model, "azure")]
+    assert [request.get("stream_options") for request in requests] == [
+        None, {"include_usage": True}, {"include_usage": True},
+    ]
