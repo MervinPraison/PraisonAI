@@ -9,7 +9,7 @@ import inspect
 import asyncio
 import threading
 from contextlib import contextmanager
-from functools import wraps
+from functools import partial, wraps
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Union, Literal, Callable, TYPE_CHECKING, Protocol
 
@@ -204,6 +204,54 @@ class _ReplayStream:
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._stream, name)
+
+
+class _AsyncUsageStream:
+    """Keep the provider stream closable while observing its usage chunks."""
+
+    def __init__(self, stream, llm):
+        self._stream = stream
+        self._llm = llm
+        self._iter = None
+        self._usage_chunk = None
+        self._closed = False
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if self._closed:
+            raise StopAsyncIteration
+        try:
+            if self._iter is None:
+                self._iter = self._stream.__aiter__()
+            chunk = await self._iter.__anext__()
+        except StopAsyncIteration:
+            self._closed = True
+            usage_chunk, self._usage_chunk = self._usage_chunk, None
+            if usage_chunk is not None:
+                self._llm._track_token_usage(usage_chunk, self._llm._response_model_for_tracking(usage_chunk))
+            raise
+        except BaseException:
+            self._closed = True
+            self._usage_chunk = None
+            raise
+        if self._closed:  # aclose() ran while the provider read was pending
+            raise StopAsyncIteration
+        if getattr(chunk, "usage", None):
+            self._usage_chunk = chunk
+        return chunk
+
+    async def aclose(self):
+        self._closed = True
+        self._usage_chunk = None
+        close = getattr(self._stream, "aclose", None)
+        if callable(close):
+            await close()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
 
 # Default per-request timeout (seconds) when ``timeout`` is not passed. Without
 # it litellm falls back to its 6000s ceiling, so a provider that accepts the
@@ -724,6 +772,7 @@ Respond with ONLY a valid JSON tool call in this format:
                 )
 
         self.model = model
+        self._stream_usage_by_model: Dict[str, bool] = {}
         self.timeout = _DEFAULT_LLM_TIMEOUT_S if timeout is _TIMEOUT_UNSET else timeout
         self.temperature = temperature
         self.top_p = top_p
@@ -2015,16 +2064,12 @@ Respond with ONLY a valid JSON tool call in this format:
         # entirely, so scripted turns never reach (or trip) the guard.
         check_model_request(self.model, "litellm.completion")
         import litellm
-        # A stream's only token count is its usage chunk; ask for it where the
-        # provider supports stream_options (F-08), never overriding the caller.
-        if (completion_params.get("stream") and "stream_options" not in completion_params
-                and self._stream_usage_supported()):
-            completion_params["stream_options"] = {"include_usage": True}
+        complete = partial(self._completion_with_stream_usage, litellm.completion)
         _replay = _replay_llm_begin(self, completion_params)
         try:
             for step in range(_CONTEXT_OVERFLOW_SHRINK_STEPS + 1):
                 try:
-                    response = self._call_with_retry(litellm.completion, **completion_params)
+                    response = self._call_with_retry(complete, **completion_params)
                     break
                 except Exception as e:
                     if not self._shrink_on_context_overflow(e, completion_params, step):
@@ -2043,16 +2088,23 @@ Respond with ONLY a valid JSON tool call in this format:
                 response = _ReplayStream(response, _replay)
         return response
 
-    def _stream_usage_supported(self) -> bool:
+    def _completion_with_stream_usage(self, complete, /, **params):
+        """Request usage for the model selected for this attempt, after failover."""
+        if (params.get("stream") and "stream_options" not in params
+                and self._stream_usage_supported(params.get("model", self.model))):
+            params["stream_options"] = {"include_usage": True}
+        return complete(**params)
+
+    def _stream_usage_supported(self, model: str) -> bool:
         """Whether litellm sends ``stream_options`` for this model (cached)."""
-        supported = getattr(self, "_stream_usage_ok", None)
+        supported = self._stream_usage_by_model.get(model)
         if supported is None:
             try:
                 import litellm
-                supported = "stream_options" in (litellm.get_supported_openai_params(model=self.model) or [])
+                supported = "stream_options" in (litellm.get_supported_openai_params(model=model) or [])
             except Exception:  # noqa: BLE001 - unknown model: do not send it
                 supported = False
-            self._stream_usage_ok = supported
+            self._stream_usage_by_model[model] = supported
         return supported
 
     def _track_stream_usage(self, stream):
@@ -2083,12 +2135,13 @@ Respond with ONLY a valid JSON tool call in this format:
         """
         check_model_request(self.model, "litellm.acompletion")
         import litellm
+        complete = partial(self._completion_with_stream_usage, litellm.acompletion)
         _replay = _replay_llm_begin(self, completion_params)
         try:
             for step in range(_CONTEXT_OVERFLOW_SHRINK_STEPS + 1):
                 try:
                     response = await self._call_with_retry_async(
-                        litellm.acompletion,
+                        complete,
                         **completion_params,
                     )
                     break
@@ -2103,8 +2156,10 @@ Respond with ONLY a valid JSON tool call in this format:
             if _replay is not None:
                 _replay_observe(_replay, response, chunk=False)
                 _replay_llm_end(_replay)
-        elif _replay is not None:
-            response = _ReplayStream(response, _replay)
+        else:
+            response = _AsyncUsageStream(response, self)
+            if _replay is not None:
+                response = _ReplayStream(response, _replay)
         return response
 
     def _supports_web_search(self) -> bool:

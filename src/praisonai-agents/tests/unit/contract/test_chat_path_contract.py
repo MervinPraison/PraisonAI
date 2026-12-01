@@ -159,7 +159,8 @@ def _agent(route, base, **kwargs):
     if route == "openai_client":
         return Agent(name="c", instructions="hi", llm="gpt-4o-mini", **kwargs)
     model = "openai/local-model" if route == "litellm_chat" else "openai/gpt-4o-mini"
-    return Agent(name="c", instructions="hi", llm=model, base_url=base, api_key="sk-local-fake", **kwargs)
+    kwargs.setdefault("llm", model)
+    return Agent(name="c", instructions="hi", base_url=base, api_key="sk-local-fake", **kwargs)
 
 
 def _turn(agent, mode, prompt="go", **kwargs):
@@ -351,6 +352,41 @@ def test_token_usage_recorded(stub, mode, route):
     assert _turn(agent, mode) == "hello"
     usage = agent.cost_summary
     assert (usage["tokens_in"], usage["tokens_out"], usage["llm_calls"]) == (USAGE_IN, USAGE_OUT, 1)
+
+
+@pytest.mark.parametrize("output,model", [
+    pytest.param("silent", "openai/local-model", id="silent"),
+    pytest.param("verbose", "openai/local-model", id="verbose"),
+    pytest.param("silent", "llama_cpp/local-model", id="llama-cpp-alias"),
+])
+def test_litellm_achat_stream_records_usage_without_retry(stub, output, model):
+    agent = _agent("litellm_chat", stub, output=output, llm=model)
+
+    assert _turn(agent, "achat", stream=True) == "hello"
+
+    assert [(path, req.get("stream")) for path, req in REQUESTS] == [("/chat/completions", True)]
+    usage = agent.cost_summary
+    assert (usage["tokens_in"], usage["tokens_out"], usage["llm_calls"]) == (USAGE_IN, USAGE_OUT, 1)
+
+
+def test_litellm_achat_stream_enforces_post_call_budget(stub, monkeypatch):
+    from praisonaiagents.config.feature_configs import ExecutionConfig
+    from praisonaiagents.errors import BudgetExceededError
+
+    agent = _agent(
+        "litellm_chat", stub, execution=ExecutionConfig(max_budget=0.005, on_budget_exceeded="stop"),
+    )
+    monkeypatch.setattr(agent, "_estimate_min_call_cost", lambda *args: 0.0)
+
+    def price_usage(tokens_in, tokens_out, **kwargs):
+        return 0.01 if tokens_in + tokens_out else 0.0
+
+    monkeypatch.setattr(agent, "_calculate_llm_cost", price_usage)
+    with pytest.raises(BudgetExceededError, match="exceeded budget: "):
+        _turn(agent, "achat", stream=True)
+
+    assert [(path, req.get("stream")) for path, req in REQUESTS] == [("/chat/completions", True)]
+    assert agent.cost_summary == {"tokens_in": USAGE_IN, "tokens_out": USAGE_OUT, "llm_calls": 1, "cost": 0.01}
 
 
 @pytest.mark.parametrize("mode", ["chat", "achat"])
