@@ -282,6 +282,11 @@ class ClaudeCodeIntegration(BaseCLIIntegration):
         if self.allowed_tools:
             sdk_options.allowed_tools = self.allowed_tools
         
+        # Mirror the CLI's --disallowedTools so the SDK path enforces the
+        # same restriction instead of silently dropping it.
+        if self.disallowed_tools:
+            sdk_options.disallowed_tools = self.disallowed_tools
+        
         if self.skip_permissions:
             sdk_options.permission_mode = 'acceptEdits'
         
