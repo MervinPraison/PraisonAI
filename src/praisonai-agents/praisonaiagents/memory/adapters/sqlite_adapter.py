@@ -8,7 +8,6 @@ LAZY IMPORT: sqlite3 is only imported when this adapter is instantiated.
 """
 
 import os
-import re
 import sqlite3
 import json
 from praisonaiagents._logging import get_logger
@@ -24,14 +23,6 @@ from ..protocols import MemoryProtocol
 logger = get_logger(__name__)
 
 
-_SEARCH_STOP_WORDS = frozenset({
-    "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does", "for",
-    "from", "has", "have", "how", "i", "in", "is", "it", "me", "my", "of", "on",
-    "or", "the", "to", "was", "were", "what", "when", "where", "which", "who",
-    "why", "with", "you", "your",
-})
-
-
 def _execute_search(conn, table, query, limit, user_id=None):
     """Match the whole query or any significant word, best matches first.
 
@@ -39,14 +30,13 @@ def _execute_search(conn, table, query, limit, user_id=None):
     "Which mode does the user prefer?", so rows are also matched per word and
     ranked by exact-phrase hit, then number of matched words, then recency.
     """
-    terms = list(dict.fromkeys(
-        w for w in re.findall(r"\w+", (query or "").lower())
-        if w not in _SEARCH_STOP_WORDS
-    ))[:32]  # keep well under SQLite's bound-parameter limit
-    patterns = [f"%{query}%"] + [f"%{t}%" for t in terms]
+    from ...storage.sqlite import _keyword_like_patterns
+
+    patterns = _keyword_like_patterns(query)
     match = " OR ".join(["content LIKE ?"] * len(patterns))
-    # An empty score would leave ``ORDER BY 0``, which SQLite reads as a column index
-    score = " + ".join(["(content LIKE ?)"] * len(terms)) + " DESC, " if terms else ""
+    score = " + ".join(["(content LIKE ?)"] * (len(patterns) - 1))
+    if score:
+        score += " DESC, "
     user_filter = " AND memory_user_id(metadata) = ?" if user_id is not None else ""
     params = patterns + ([str(user_id)] if user_id is not None else []) + patterns + [limit]
     return conn.execute(
