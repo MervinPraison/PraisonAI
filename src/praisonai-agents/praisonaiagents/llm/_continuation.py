@@ -4,8 +4,13 @@ When a final (no tool calls) assistant message stops with
 ``finish_reason == "length"``, the turn loop re-prompts the model to continue
 and stitches the pieces into one message, up to a small cap. Past the cap the
 existing ``length_truncated`` outcome is surfaced unchanged.
+
+``max_tokens`` therefore limits each call, not the whole answer. Set
+``ExecutionConfig(output_continuation=False)`` (or ``output_continuation=False``
+on ``LLM.get_response``) to make it a hard ceiling.
 """
 
+import warnings
 from typing import Any, Dict, List, Optional
 
 CONTINUE_PROMPT = (
@@ -40,6 +45,17 @@ class OutputContinuation:
         """
         if not truncated or not partial or self.remaining <= 0:
             return False
+        if not self.text:
+            # Python shows this once per location, so a long-form writer that
+            # relies on continuation is told once, not on every turn.
+            warnings.warn(
+                "Answer cut off by the output-token limit; auto-continuing "
+                f"(up to {self.remaining} more calls). max_tokens limits each call, "
+                "not the whole answer. Set ExecutionConfig(output_continuation=False) "
+                "to make it a hard ceiling.",
+                UserWarning,
+                stacklevel=2,
+            )
         self.remaining -= 1
         self.text += partial
         messages.append({"role": "assistant", "content": partial})
