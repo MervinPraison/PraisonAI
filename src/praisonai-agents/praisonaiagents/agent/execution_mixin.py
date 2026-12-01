@@ -55,6 +55,13 @@ def _expand_prompt_variables(prompt):
     return prompt
 
 
+async def _expand_prompt_variables_async(prompt):
+    """Resolve synchronous variable providers off the event loop."""
+    if isinstance(prompt, str) and "{{" in prompt:
+        return await asyncio.to_thread(_expand_prompt_variables, prompt)
+    return prompt
+
+
 class _TimeoutCancelToken:
     """cancel_token for caller-mode ``start(timeout=...)``.
 
@@ -197,7 +204,7 @@ class ExecutionMixin:
         # Remove stream from kwargs since achat() doesn't accept it
         kwargs.pop('stream', None)
         if getattr(self, 'backend', None) is None:
-            prompt = _expand_prompt_variables(prompt)
+            prompt = await _expand_prompt_variables_async(prompt)
         return await self.achat(prompt, **kwargs)
 
     async def astart(self, prompt: Optional[str] = None, **kwargs) -> Union[str, "BaseModel", Any, None]:
@@ -234,7 +241,7 @@ class ExecutionMixin:
 
         if prompt is None:
             prompt = self.instructions or "Hello"
-        prompt = _expand_prompt_variables(prompt)
+        prompt = await _expand_prompt_variables_async(prompt)
         
         # ─────────────────────────────────────────────────────────────────────
         # UNIFIED AUTONOMY API: If autonomy is enabled, route to run_autonomous_async

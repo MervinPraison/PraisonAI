@@ -9,8 +9,9 @@ TDD tests for the new execution API:
 
 import pytest
 import sys
+from threading import get_ident
 from unittest.mock import patch
-from uuid import UUID
+from uuid import UUID, uuid4
 
 
 class TestAgentStartMethod:
@@ -193,27 +194,50 @@ class TestAgentIterStreamMethod:
                 mock_stream.assert_called_once()
 
 
+@pytest.fixture
+def isolated_prompt_home(tmp_path, monkeypatch):
+    for key in ("HOME", "USERPROFILE", "PRAISONAI_HOME"):
+        monkeypatch.setenv(key, str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+
 class TestAsyncMethods:
     """Tests for async versions: arun(), astart()"""
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("method, kwargs", [("arun", {}), ("astart", {}), ("astart", {"return_outcome": True})])
-    async def test_async_prompt_variables_reach_the_model(self, method, kwargs):
+    async def test_async_prompt_variables_reach_the_model(
+        self, method, kwargs, isolated_prompt_home, monkeypatch,
+    ):
         pytest.importorskip("litellm")
         from praisonaiagents import Agent
         from praisonaiagents.model_harness import ScriptedModel
+        from praisonaiagents.utils import variables
+
+        loop_thread = get_ident()
+        provider_threads = []
+
+        def request_id():
+            provider_threads.append(get_ident())
+            return uuid4()
+
+        registry = variables.VariableProviderRegistry()
+        registry.register("request_id", request_id)
+        monkeypatch.setattr(variables, "get_provider_registry", lambda: registry)
 
         model = ScriptedModel(["done"])
         agent = Agent(instructions="Answer", model=model, rules=False, output="silent")
 
-        await getattr(agent, method)("Request ID {{uuid}}", **kwargs)
+        await getattr(agent, method)("Request ID {{request_id}}", **kwargs)
 
         request = model.requests[0].last_user_message
         assert request.startswith("Request ID ")
         assert UUID(request.removeprefix("Request ID ")).version == 4
+        assert len(provider_threads) == 1
+        assert provider_threads[0] != loop_thread
 
     @pytest.mark.asyncio
-    async def test_astart_uses_instructions_without_a_prompt(self):
+    async def test_astart_uses_instructions_without_a_prompt(self, isolated_prompt_home):
         pytest.importorskip("litellm")
         from praisonaiagents import Agent
         from praisonaiagents.model_harness import ScriptedModel
