@@ -463,7 +463,7 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
 
                 streaming = self._streaming_config
                 progress = AppendTodoStreamer(
-                    self, lambda text: self.send_message(chat_id, text, group=is_group), streaming
+                    self, lambda text: self.send_message(chat_id, text, group=is_group, _progress=True), streaming
                 ) if streaming and streaming.mode != StreamingMode.OFF else None
                 completed = False
                 try:
@@ -500,6 +500,7 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         reply_to: Optional[str] = None,
         thread_id: Optional[str] = None,
         group: bool = False,
+        _progress: bool = False,
     ) -> BotMessage:
         """Send a text message via the signal-cli-rest-api bridge."""
         import aiohttp
@@ -537,6 +538,7 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 channel_id=to,
                 reply_text=chunk,
                 reply_to=reply_to,
+                park_failure=not _progress,
             )
             msg_id = ""
             if isinstance(result, dict):

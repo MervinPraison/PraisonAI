@@ -190,3 +190,34 @@ def test_cancelled_signal_turn_discards_pending_progress():
         }}))
     bot.send_message.assert_awaited_once()
     assert "first" in bot.send_message.await_args.args[1]
+
+
+def test_signal_progress_failure_does_not_park_but_final_reply_does():
+    from unittest.mock import AsyncMock
+    from praisonai_bot.bots.signal import SignalBot
+    from praisonai_bot.bots._resilience import BackoffPolicy
+
+    class FailingRequest:
+        async def __aenter__(self):
+            raise ValueError("send failed")
+
+        async def __aexit__(self, *args):
+            return False
+
+    async def run():
+        bot = SignalBot(account="+15550000000")
+        bot._http_session = SimpleNamespace(post=lambda *args, **kwargs: FailingRequest())
+        bot._rate_limiter = SimpleNamespace(acquire=AsyncMock())
+        bot._outbound_resilience_ready = True
+        bot._outbound_backoff = BackoffPolicy(max_attempts=1)
+        bot._outbound_dlq = SimpleNamespace(enqueue_outbound=AsyncMock())
+        results = await asyncio.gather(
+            bot.send_message("group", "progress", group=True, _progress=True),
+            bot.send_message("group", "final", group=True),
+            return_exceptions=True,
+        )
+        assert all(isinstance(result, ValueError) for result in results)
+        bot._outbound_dlq.enqueue_outbound.assert_awaited_once()
+        assert bot._outbound_dlq.enqueue_outbound.await_args.kwargs["reply_text"] == "final"
+
+    asyncio.run(run())

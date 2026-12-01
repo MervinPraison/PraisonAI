@@ -298,7 +298,10 @@ def test_gateway_stream_delivery_failures_are_not_reported_as_sent(fake_ptb, mon
         if failure == "startup":
             bot.send_message = AsyncMock(side_effect=RuntimeError("placeholder failed"))
         else:
-            bot.send_message = AsyncMock(side_effect=[SimpleNamespace(message_id="draft"), RuntimeError("send failed")])
+            bot.send_message = AsyncMock(side_effect=[
+                SimpleNamespace(message_id="draft"), RuntimeError("send failed"),
+                SimpleNamespace(message_id="follow-up"),
+            ])
         bot.edit_message = AsyncMock(side_effect=RuntimeError("edit failed") if failure in ("final", "initial_long") else None)
         task = await _start(bot)
         try:
@@ -322,9 +325,9 @@ def test_gateway_stream_delivery_failures_are_not_reported_as_sent(fake_ptb, mon
         bot._send_response_with_media.assert_not_awaited()
         bot.fire_message_sent.assert_not_called()
         message.reply_text.assert_awaited_once()
-        expected = {"final": "0/1", "initial_long": "0/2", "partial": "1/2"}
+        expected = {"final": "0/1", "initial_long": "1/2", "partial": "1/2"}
         assert expected[failure] in message.reply_text.await_args.args[0]
-        assert bot.send_message.await_count == 2
+        assert bot.send_message.await_count == (3 if failure == "initial_long" else 2)
 
 
 def test_gateway_telegram_stream_error_removes_placeholder(fake_ptb, monkeypatch):

@@ -152,6 +152,7 @@ class OutboundResilienceMixin:
         reply_text: str,
         thread_id: Optional[str] = None,
         reply_to: Optional[str] = None,
+        park_failure: bool = True,
     ) -> Any:
         """Execute ``send_func`` with retry/backoff and DLQ park on failure.
 
@@ -161,6 +162,7 @@ class OutboundResilienceMixin:
             reply_text: The reply text (for DLQ replay metadata).
             thread_id: Optional thread identifier (for DLQ replay metadata).
             reply_to: Optional reply-to identifier (for DLQ replay metadata).
+            park_failure: Whether an exhausted send is persisted for replay.
 
         Returns:
             Whatever ``send_func`` returns on success.
@@ -175,7 +177,7 @@ class OutboundResilienceMixin:
             send_func,
             policy=self._outbound_backoff,
             platform=self._outbound_platform,
-            parked_store=self._outbound_dlq,
+            parked_store=self._outbound_dlq if park_failure else None,
             reply_data={
                 "channel_id": str(channel_id),
                 "reply_text": reply_text,
