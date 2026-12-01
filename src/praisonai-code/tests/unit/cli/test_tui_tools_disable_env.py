@@ -14,13 +14,18 @@ def _names(tools):
 
 def test_load_tools_returns_empty_when_every_group_is_disabled(tmp_path, monkeypatch):
     monkeypatch.setenv("PRAISON_TOOLS_DISABLE", "basic,acp,lsp,mcp")
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
 
     assert get_interactive_tools(
         groups=["basic", "acp", "lsp", "mcp"], workspace=str(tmp_path)
     ) == []
 
-    tui = AsyncTUI(config=AsyncTUIConfig(workspace=str(tmp_path)))
+    tui = AsyncTUI(config=AsyncTUIConfig(workspace=str(tmp_path), no_rules=True))
     assert tui._load_tools() == []
+    agent = tui._get_agent()
+    assert agent.autonomy_enabled
+    assert agent.tools == []
 
 
 def test_load_tools_still_loads_basic_tools_when_enabled(tmp_path, monkeypatch):

@@ -773,12 +773,13 @@ class AsyncTUI:
                     "goal": "Help the user with their requests",
                     "instructions": instructions,
                     "llm": self.config.model,
-                    "tools": tools if tools else None,
+                    "tools": tools,
                 }
                 
                 # Enable autonomy for complex task handling when autonomy_mode is on
                 if self.config.autonomy_mode:
-                    agent_config["autonomy"] = True
+                    # Keep the resolved tool set authoritative even when empty.
+                    agent_config["autonomy"] = True if tools else {"default_tools": []}
                     logger.debug("Autonomy mode enabled")
                 
                 # Wire cooperative cancellation so Ctrl-C during a turn can stop
