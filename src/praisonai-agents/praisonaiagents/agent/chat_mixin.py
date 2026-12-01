@@ -4091,7 +4091,15 @@ Your Role: {self.role}"""
                 'tool_choice': tool_choice
             }
             return self._delegate_to_backend(prompt, **delegation_kwargs)
-        
+
+        # cli_backend: the whole turn goes to the external CLI, never the LLM.
+        if getattr(self, '_cli_backend', None) is not None:
+            from ..utils.async_bridge import run_coroutine_from_any_context
+            # The backend enforces its own timeout (CliBackendConfig.timeout_ms).
+            return run_coroutine_from_any_context(
+                self._chat_via_cli_backend(prompt, attachments=attachments), timeout=None
+            )
+
         # Emit context trace event (zero overhead when not set)
         from ..trace.context_events import get_context_emitter
         _trace_emitter = get_context_emitter()
@@ -4958,6 +4966,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 'tool_choice': tool_choice,
             }
             return await self._adelegate_to_backend(prompt, **delegation_kwargs)
+
+        # cli_backend: the whole turn goes to the external CLI, never the LLM.
+        if getattr(self, '_cli_backend', None) is not None:
+            return await self._chat_via_cli_backend(prompt, attachments=attachments)
 
         # Emit context trace event (zero overhead when not set)
         from ..trace.context_events import get_context_emitter

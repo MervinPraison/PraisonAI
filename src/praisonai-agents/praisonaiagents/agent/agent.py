@@ -6782,12 +6782,20 @@ Answer:"""
                 if not images:
                     images = None
             
+            # Pass the model only when the user chose one: the SDK's own
+            # default (e.g. gpt-4o-mini) means nothing to a CLI backend.
+            exec_kwargs = {}
+            model = getattr(self, 'llm', None)
+            if getattr(self, '_llm_explicit', False) and isinstance(model, str) and model:
+                exec_kwargs['model'] = model
+
             # Execute CLI backend
             result = await backend.execute(
                 prompt=prompt,
                 session=session_binding,
                 images=images,
-                system_prompt=system_prompt
+                system_prompt=system_prompt,
+                **exec_kwargs,
             )
 
             # Check for CLI backend errors BEFORE the (cancellable) hook and

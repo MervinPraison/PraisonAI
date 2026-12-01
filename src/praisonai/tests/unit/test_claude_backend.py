@@ -76,7 +76,7 @@ def test_build_command_with_model():
     assert "--model" in cmd
     model_idx = cmd.index("--model")
     # Should use alias
-    assert cmd[model_idx + 1] == "claude-opus-4-5"
+    assert cmd[model_idx + 1] == "opus"  # the Claude CLI resolves it
 
 
 def test_build_command_with_images():
@@ -193,7 +193,7 @@ def test_model_aliases():
     # Test opus alias
     cmd = backend._build_command("test", model="opus")
     model_idx = cmd.index("--model")
-    assert cmd[model_idx + 1] == "claude-opus-4-5"
+    assert cmd[model_idx + 1] == "opus"  # the Claude CLI resolves it
     
     # Test direct model name (no alias)
     cmd = backend._build_command("test", model="gpt-4")
