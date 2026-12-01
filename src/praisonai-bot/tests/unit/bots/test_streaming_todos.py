@@ -197,7 +197,8 @@ async def test_status_only_channel_receives_todo_update():
 
 
 @pytest.mark.asyncio
-async def test_recoverable_failed_edit_retries_latest_todos():
+@pytest.mark.parametrize("error", ["429 rate limit", "permanent edit failure"])
+async def test_failed_edit_sends_newer_todos(error):
     adapter = Adapter()
     entered, release = asyncio.Event(), asyncio.Event()
     sent = []
@@ -207,7 +208,7 @@ async def test_recoverable_failed_edit_retries_latest_todos():
         if len(sent) == 1:
             entered.set()
             await release.wait()
-            raise RuntimeError("429 rate limit")
+            raise RuntimeError(error)
 
     adapter.edit_message = AsyncMock(side_effect=edit)
     streamer = DraftStreamer(adapter, "channel", StreamingConfig(mode=StreamingMode.DRAFT, min_interval=0))
@@ -220,6 +221,30 @@ async def test_recoverable_failed_edit_retries_latest_todos():
     await asyncio.wait_for(streamer._update_task, 1)
     assert len(sent) == 2
     assert "✅ new" in sent[-1]
+
+
+@pytest.mark.asyncio
+async def test_nonrecoverable_edit_failure_does_not_retry_unchanged_todos():
+    adapter = Adapter()
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def edit(channel, message, content):
+        if adapter.edit_message.await_count == 1:
+            entered.set()
+            await release.wait()
+        raise ValueError("invalid content")
+
+    adapter.edit_message = AsyncMock(side_effect=edit)
+    streamer = DraftStreamer(adapter, "channel", StreamingConfig(mode=StreamingMode.DRAFT, min_interval=0))
+    streamer._message_id = "message"
+    await streamer.on_event(StreamEvent(type=StreamEventType.TODO_UPDATED, metadata={"todos": [{"task": "old", "status": "pending"}]}))
+    await entered.wait()
+    await streamer.on_event(StreamEvent(type=StreamEventType.TODO_UPDATED, metadata={"todos": [{"task": "new", "status": "completed"}]}))
+    release.set()
+    await asyncio.wait_for(streamer._update_task, 1)
+    await asyncio.wait_for(streamer._update_task, 1)
+    assert adapter.edit_message.await_count == 2
+    assert not streamer._todo_dirty
 
 
 @pytest.mark.asyncio

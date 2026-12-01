@@ -849,7 +849,9 @@ class DraftStreamer:
             
         except Exception as e:  # noqa: BLE001 - adapter boundary; classify & back off
             retry = self._handle_edit_failure(e)
-            self._todo_dirty = self._todo_dirty and retry
+            self._todo_dirty = self._todo_dirty and (
+                retry or (self._progressive and self._todo_lines != rendered_todos)
+            )
     
     def _handle_edit_failure(self, err: Exception) -> bool:
         """Adaptively back off on recoverable edit failures.
