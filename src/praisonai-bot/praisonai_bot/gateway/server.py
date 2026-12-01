@@ -5516,18 +5516,9 @@ class WebSocketGateway:
                     "outcome": outcome,
                     "session_id": session.session_id,
                 }
-                observers = self._session_observers.get(session.session_id, {})
-                target_client = session.client_id or (
-                    None if client_id in observers else client_id
+                await self._deliver_session_frame(
+                    session, client_id, final_frame, OperatorScope.READ
                 )
-                if target_client:
-                    await self._send_to_client(target_client, final_frame)
-                else:
-                    self._record_session_event("", final_frame)
-                for observer_id in self._observer_targets(
-                    session.session_id, OperatorScope.READ, exclude=target_client
-                ):
-                    await self._send_to_client(observer_id, dict(final_frame))
         finally:
             session._queue_running = False
             session.mark_executing(False)
@@ -5536,6 +5527,65 @@ class WebSocketGateway:
                 session._close_when_idle = False
                 self.close_session(session.session_id)
 
+    async def _deliver_session_frame(
+        self,
+        session: "GatewaySession",
+        fallback_client_id: Optional[str],
+        payload: Dict[str, Any],
+        observer_scope: OperatorScope,
+    ) -> None:
+        """Record a tracked owner frame and fan it out to owner and observers.
+
+        Enqueues synchronously onto every healthy bounded outbound queue before
+        awaiting any slow-consumer eviction or direct send so an owner eviction
+        cannot stall observer delivery or allow a later chunk to overtake this
+        one.
+        """
+        observers = self._session_observers.get(session.session_id, {})
+        owner_client = session.client_id or (
+            None if fallback_client_id in observers else fallback_client_id
+        )
+        observer_ids = self._observer_targets(
+            session.session_id,
+            observer_scope,
+            exclude=owner_client,
+        )
+        if "_send_to_client" in self.__dict__:
+            coros = []
+            if owner_client:
+                coros.append(self._send_to_client(owner_client, payload))
+            else:
+                self._record_session_event("", payload)
+            for observer_id in observer_ids:
+                coros.append(self._send_to_client(observer_id, dict(payload)))
+            if len(coros) == 1:
+                await coros[0]
+            elif coros:
+                await asyncio.gather(*coros, return_exceptions=True)
+            return
+
+        try:
+            self._record_session_event(owner_client or "", payload)
+        except Exception as e:
+            logger.error(f"Error recording session event for {owner_client}: {e}")
+
+        pending_coros = []
+        if owner_client:
+            coro = self._offer_or_coro(owner_client, payload)
+            if coro is not None:
+                pending_coros.append(coro)
+        for observer_id in observer_ids:
+            coro = self._offer_or_coro(observer_id, dict(payload))
+            if coro is not None:
+                pending_coros.append(coro)
+        if len(pending_coros) == 1:
+            try:
+                await pending_coros[0]
+            except Exception as e:
+                logger.error(f"Error delivering session frame: {e}")
+        elif pending_coros:
+            await asyncio.gather(*pending_coros, return_exceptions=True)
+
     async def _deliver_stream_event(
         self,
         session: "GatewaySession",
@@ -5543,21 +5593,12 @@ class WebSocketGateway:
         gw_event: GatewayEvent,
     ) -> None:
         """Deliver a relayed stream event to the current session owner and observers."""
-        observers = self._session_observers.get(session.session_id, {})
-        owner_client = session.client_id or (
-            None if fallback_client_id in observers else fallback_client_id
-        )
-        payload = gw_event.to_dict()
-        if owner_client:
-            await self._send_to_client(owner_client, payload)
-        else:
-            self._record_session_event("", payload)
-        for observer_id in self._observer_targets(
-            session.session_id,
+        await self._deliver_session_frame(
+            session,
+            fallback_client_id,
+            gw_event.to_dict(),
             self._event_required_scope(gw_event),
-            exclude=owner_client,
-        ):
-            await self._send_to_client(observer_id, dict(payload))
+        )
 
     def _make_stream_relay(
         self,
@@ -6124,30 +6165,41 @@ class WebSocketGateway:
             # Add top-level sequence number for integrity checking
             data["seq"] = cursor
 
+    def _offer_or_coro(self, client_id: str, data: Dict[str, Any]):
+        """Try to enqueue ``data`` synchronously on ``client_id``'s bounded queue.
+
+        Returns ``None`` when delivered synchronously (or when the client is
+        gone), or a coroutine to await for slow-consumer eviction or direct
+        ``ws.send_json`` fallback.
+        """
+        ws = self._clients.get(client_id)
+        if not ws:
+            return None
+        conn = self._client_conns.get(client_id)
+        if conn is not None:
+            if conn.offer(dict(data)):
+                return None
+            return self._evict_slow_consumer(client_id)
+        return self._direct_send_to_client(client_id, ws, data)
+
+    async def _direct_send_to_client(
+        self, client_id: str, ws: Any, data: Dict[str, Any]
+    ) -> None:
+        try:
+            await ws.send_json(data)
+        except Exception as e:
+            logger.error(f"Error sending to client {client_id}: {e}")
+
     async def _send_to_client(self, client_id: str, data: Dict[str, Any]) -> None:
         """Send data to a specific client through its bounded outbound queue."""
         try:
             self._record_session_event(client_id, data)
         except Exception as e:
             logger.error(f"Error recording session event for {client_id}: {e}")
-        ws = self._clients.get(client_id)
-        if ws:
+        coro = self._offer_or_coro(client_id, data)
+        if coro is not None:
             try:
-                # Offer to the per-client bounded queue (isolated, drained by
-                # its own task). A genuine slow consumer is evicted rather than
-                # allowed to grow an unbounded backlog or stall other clients.
-                conn = self._client_conns.get(client_id)
-                if conn is not None:
-                    # Offer a per-client snapshot: ``cursor``/``seq`` are
-                    # client-specific and the caller may reuse the same ``data``
-                    # dict across subscribers, so queue a copy to avoid a later
-                    # call overwriting a not-yet-drained frame.
-                    if not conn.offer(dict(data)):
-                        await self._evict_slow_consumer(client_id)
-                else:
-                    # No bounded conn (e.g. directly registered client) — fall
-                    # back to a best-effort direct send for compatibility.
-                    await ws.send_json(data)
+                await coro
             except Exception as e:
                 logger.error(f"Error sending to client {client_id}: {e}")
 
