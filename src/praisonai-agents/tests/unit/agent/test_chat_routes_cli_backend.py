@@ -45,8 +45,8 @@ def _agent(backend, **kw):
         warnings.simplefilter("ignore", DeprecationWarning)
         agent = Agent(instructions="one word", cli_backend=backend, **kw)
     # Never reach a real LLM, with or without the fix.
-    agent._chat_impl = _no_llm
-    agent._achat_impl = _no_llm
+    agent._chat_completion = _no_llm
+    agent._achat_completion = _no_llm
     return agent
 
 
@@ -127,7 +127,7 @@ def test_cli_dispatch_honors_cancellation_and_throttling(method, cancel_when):
         assert invoke() == "from-cli"
         assert len(backend.calls) == 1
     else:
-        with pytest.raises(InterruptedError, match="cancelled before backend call"):
+        with pytest.raises(InterruptedError, match="Agent chat cancelled"):
             invoke()
         assert backend.calls == []
     acquire_mock = (agent._rate_limiter.acquire_async if method == "achat"
@@ -147,6 +147,48 @@ def test_cli_reply_obeys_output_guardrail(method):
     assert "did not pass the safety guardrail" in result
     assert agent.last_guardrail_error == "blocked by test guardrail"
     assert all(message["content"] != "from-cli" for message in agent.chat_history)
+
+
+@pytest.mark.parametrize("method", ["chat", "achat"])
+@pytest.mark.parametrize("block", [False, True])
+def test_cli_uses_chat_run_lifecycle(method, block):
+    from praisonaiagents import MemoryConfig
+    from praisonaiagents.hooks import HookEvent, HookRegistry, HookResult
+
+    registry = HookRegistry()
+    if block:
+        registry.register_function(HookEvent.BEFORE_AGENT, lambda _: HookResult.block("blocked"))
+    backend = SpyBackend()
+    db = Mock()
+    db.on_agent_start.return_value = []
+    agent = _agent(backend, hooks=registry, memory=MemoryConfig(db=db, user_id="test"))
+    result = getattr(agent, method)("banana")
+    if method == "achat":
+        result = asyncio.run(result)
+
+    assert result == (None if block else "from-cli")
+    assert len(backend.calls) == (0 if block else 1)
+    assert db.on_run_start.call_count == 1
+    assert db.on_run_end.call_count == 1
+    assert db.on_run_end.call_args.kwargs["status"] == ("error" if block else "completed")
+
+
+@pytest.mark.parametrize("method", ["chat", "achat"])
+def test_cli_reply_uses_requested_output_model(method):
+    from pydantic import BaseModel
+
+    class Reply(BaseModel):
+        fruit: str
+
+    backend = SpyBackend()
+    agent = _agent(backend)
+    with patch.object(backend, "execute", AsyncMock(
+        return_value=CliBackendResult(content='{"fruit":"banana"}'),
+    )):
+        result = getattr(agent, method)("banana", output_pydantic=Reply)
+        if method == "achat":
+            result = asyncio.run(result)
+    assert result == Reply(fruit="banana")
 
 
 def test_agent_without_cli_backend_unchanged():

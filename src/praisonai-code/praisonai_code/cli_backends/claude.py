@@ -40,9 +40,6 @@ DEFAULT_CONFIG = CliBackendConfig(
     input="stdin",
     live_session="claude-stdio",
     model_arg="--model",
-    # The Claude CLI resolves its own short aliases to the current models, so
-    # pass them through rather than pinning dated ids that get retired.
-    # Override with CliBackendConfig(model_aliases=...) to pin a model.
     model_aliases={
         "opus": "opus",
         "sonnet": "sonnet",
@@ -319,11 +316,10 @@ class ClaudeCodeBackend:
         
         # Add model if specified
         if model and self.config.model_arg:
-            # Apply aliases
-            # "anthropic/<id>" is the SDK's provider form; the CLI wants "<id>".
-            if model.startswith("anthropic/"):
-                model = model[len("anthropic/"):]
-            resolved_model = self.config.model_aliases.get(model, model)
+            # Prefer exact configured aliases before removing the provider prefix.
+            bare_model = model.removeprefix("anthropic/")
+            aliases = self.config.model_aliases
+            resolved_model = aliases.get(model, aliases.get(bare_model, bare_model))
             cmd.extend([self.config.model_arg, resolved_model])
         
         # Add system prompt if specified and configured

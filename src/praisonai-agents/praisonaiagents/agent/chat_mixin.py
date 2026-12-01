@@ -4058,10 +4058,12 @@ Your Role: {self.role}"""
                 return self._guardrail_blocked_message(_in_err)
             prompt = _in_prompt
 
-        managed_backend = getattr(self, "backend", None)
-        cli_backend = getattr(self, "_cli_backend", None)
-        if managed_backend is not None or cli_backend is not None:
-            # Backend turns share the same cancellation and throttling checks.
+        # Check if external managed backend is configured
+        if hasattr(self, 'backend') and self.backend is not None:
+            # Honour configured throttling and cooperative cancellation before
+            # handing off to the managed backend, so backend requests obey the
+            # same request limits and cancel token as direct-LLM calls instead
+            # of bypassing both guards (parity with the async achat() path).
             _cancel = cancel_token if cancel_token is not None else getattr(self, "interrupt_controller", None)
             if _cancel is not None and getattr(_cancel, "is_set", lambda: False)():
                 reason = getattr(_cancel, "reason", None) or "cancelled before backend call"
@@ -4071,7 +4073,6 @@ Your Role: {self.role}"""
             if _cancel is not None and getattr(_cancel, "is_set", lambda: False)():
                 reason = getattr(_cancel, "reason", None) or "cancelled before backend call"
                 raise InterruptedError(f"Agent chat cancelled: {reason}")
-        if managed_backend is not None:
             # Extract kwargs for delegation, excluding 'self' and function locals
             delegation_kwargs = {
                 'temperature': temperature,
@@ -4090,14 +4091,6 @@ Your Role: {self.role}"""
                 'tool_choice': tool_choice
             }
             return self._delegate_to_backend(prompt, **delegation_kwargs)
-
-        # cli_backend: the whole turn goes to the external CLI, never the LLM.
-        if cli_backend is not None:
-            from ..utils.async_bridge import run_coroutine_from_any_context
-            # The backend enforces its own timeout (CliBackendConfig.timeout_ms).
-            return run_coroutine_from_any_context(
-                self._chat_via_cli_backend(prompt, attachments=attachments), timeout=None
-            )
 
         # Emit context trace event (zero overhead when not set)
         from ..trace.context_events import get_context_emitter
@@ -4204,7 +4197,8 @@ Your Role: {self.role}"""
         
         # Process ephemeral attachments (DRY - builds multimodal prompt)
         # IMPORTANT: Original text 'prompt' is stored in history, attachments are NOT
-        llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments else prompt
+        cli_backend = getattr(self, "_cli_backend", None)
+        llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments and cli_backend is None else prompt
         
         # Apply response template if configured (DRY: TemplateConfig.response is canonical,
         # OutputConfig.template is fallback for backward compatibility)
@@ -4253,7 +4247,17 @@ Your Role: {self.role}"""
             for res in hook_results:
                 if res.output and res.output.modified_input and "prompt" in res.output.modified_input:
                     prompt = res.output.modified_input["prompt"]
-                    llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments else prompt
+                    llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments and cli_backend is None else prompt
+
+        if cli_backend is not None:
+            from ..utils.async_bridge import run_coroutine_from_any_context
+            # The CLI backend enforces its configured execution timeout.
+            return run_coroutine_from_any_context(
+                self._chat_via_cli_backend(
+                    prompt, attachments=attachments, cancel_token=cancel_token,
+                    output_pydantic=output_pydantic,
+                ), timeout=None,
+            )
 
         # Track execution via telemetry
         if hasattr(self, '_telemetry') and self._telemetry:
@@ -4931,9 +4935,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 return self._guardrail_blocked_message(_in_err)
             prompt = _in_prompt
 
-        managed_backend = getattr(self, "backend", None)
-        cli_backend = getattr(self, "_cli_backend", None)
-        if managed_backend is not None or cli_backend is not None:
+        # Check if external managed backend is configured (async parity with the
+        # sync chat() path). Without this the configured backend is silently
+        # ignored on the async path and execution falls through to direct-LLM.
+        if hasattr(self, 'backend') and self.backend is not None:
+            # Honour configured throttling and cooperative cancellation before
+            # handing off to the managed backend, so backend requests obey the
+            # same request limits and cancel token as direct-LLM calls instead
+            # of bypassing both guards.
             _cancel = cancel_token if cancel_token is not None else getattr(self, "interrupt_controller", None)
             if _cancel is not None and getattr(_cancel, "is_set", lambda: False)():
                 reason = getattr(_cancel, "reason", None) or "cancelled before backend call"
@@ -4943,7 +4952,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             if _cancel is not None and getattr(_cancel, "is_set", lambda: False)():
                 reason = getattr(_cancel, "reason", None) or "cancelled before backend call"
                 raise InterruptedError(f"Agent chat cancelled: {reason}")
-        if managed_backend is not None:
             delegation_kwargs = {
                 'temperature': temperature,
                 'tools': tools,
@@ -4962,10 +4970,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             }
             return await self._adelegate_to_backend(prompt, **delegation_kwargs)
 
-        # cli_backend: the whole turn goes to the external CLI, never the LLM.
-        if cli_backend is not None:
-            return await self._chat_via_cli_backend(prompt, attachments=attachments)
-
         # Emit context trace event (zero overhead when not set)
         from ..trace.context_events import get_context_emitter
         _trace_emitter = get_context_emitter()
@@ -4983,6 +4987,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         self._active_turn_token = _cancel
         _cancel_ctx = _enter_turn(self, _cancel)
         try:
+            if _cancel is not None and _cancel.is_set():
+                reason = _cancel.reason or "cancelled before LLM call"
+                raise InterruptedError(f"Agent chat cancelled: {reason}")
             if getattr(getattr(self, "execution", None), "durable", False):
                 from .durable import abegin_durable_run
 
@@ -5088,7 +5095,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             stream = self.stream
         # Process ephemeral attachments (DRY - builds multimodal prompt)
         # IMPORTANT: Original text 'prompt' is stored in history, attachments are NOT
-        llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments else prompt
+        cli_backend = getattr(self, "_cli_backend", None)
+        llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments and cli_backend is None else prompt
         
         # Trigger BEFORE_AGENT hook (only build the input if a hook is actually registered)
         from ..hooks import HookEvent, BeforeAgentInput
@@ -5112,7 +5120,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             for res in hook_results:
                 if res.output and res.output.modified_input and "prompt" in res.output.modified_input:
                     prompt = res.output.modified_input["prompt"]
-                    llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments else prompt
+                    llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments and cli_backend is None else prompt
+
+        if cli_backend is not None:
+            return await self._chat_via_cli_backend(
+                prompt, attachments=attachments, cancel_token=_cancel,
+                output_pydantic=output_pydantic,
+            )
         
         # Track execution via telemetry
         if hasattr(self, '_telemetry') and self._telemetry:

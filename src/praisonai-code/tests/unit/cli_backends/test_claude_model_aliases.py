@@ -48,6 +48,15 @@ def test_custom_aliases_still_apply():
     assert _model_arg(cmd) == "haiku"
 
 
+def test_provider_qualified_custom_alias_wins():
+    cfg = CliBackendConfig(
+        command="claude", model_arg="--model",
+        model_aliases={"anthropic/sonnet": "pinned-model", "sonnet": "sonnet"},
+    )
+    cmd = ClaudeCodeBackend(config=cfg)._build_command("hi", model="anthropic/sonnet")
+    assert _model_arg(cmd) == "pinned-model"
+
+
 def test_no_model_no_flag():
     assert "--model" not in ClaudeCodeBackend()._build_command("hi")
 

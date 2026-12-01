@@ -6784,12 +6784,16 @@ Answer:"""
                 if not images:
                     images = None
             
-            # Pass the model only when the user chose one: the SDK's own
-            # default (e.g. gpt-4o-mini) means nothing to a CLI backend.
+            # Leave the CLI's own model default in place unless explicitly set.
             exec_kwargs = {}
             model = getattr(self, 'llm', None)
             if getattr(self, '_llm_explicit', False) and isinstance(model, str) and model:
                 exec_kwargs['model'] = model
+
+            cancel_token = kwargs.get("cancel_token")
+            if cancel_token is not None and cancel_token.is_set():
+                reason = getattr(cancel_token, "reason", None) or "cancelled before backend call"
+                raise InterruptedError(f"Agent chat cancelled: {reason}")
 
             # Execute CLI backend
             result = await backend.execute(
@@ -6860,11 +6864,10 @@ Answer:"""
                     f"session_id={session_id!r}): {post_exc}"
                 )
 
-            return content
+            return self._coerce_structured_output(content, kwargs.get("output_pydantic"))
 
-        except asyncio.CancelledError:
-            # Cancellation is BaseException: it bypasses ``except Exception``,
-            # so release here or later turns on this session block forever.
+        except (asyncio.CancelledError, InterruptedError):
+            # Release the session lock on either form of cancellation.
             # ``lock_held`` guards against releasing a lock a concurrent turn
             # has since acquired; names may be unbound if cancellation preceded
             # their assignment.
