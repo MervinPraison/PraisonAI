@@ -6063,6 +6063,7 @@ Answer:"""
         exposed programmatically via :attr:`last_guardrail_error`.
         """
         self._mark_db_run_error()
+        self._mark_planned_turn_blocked()
         reason = str(error) if error else getattr(self, "_last_guardrail_error", None)
         if reason:
             logger.info(f"Agent {self.name}: guardrail block reason: {reason}")

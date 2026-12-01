@@ -8,7 +8,7 @@ import pytest
 from praisonaiagents import Agent, ExecutionConfig
 from praisonaiagents.agent.interrupt import InterruptController
 from praisonaiagents.config import PlanningConfig
-from praisonaiagents.hooks import HookEvent, HookResult
+from praisonaiagents.hooks import HookEvent, HookRegistry, HookResult
 from praisonaiagents.model_harness.scripted import ScriptedModel, ScriptedReply
 
 
@@ -313,6 +313,127 @@ async def test_parent_hook_controls_the_planner_input(isolated_home, denied):
         assert "Prepare the approved report" in planner.requests[0].messages[-1]["content"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_tools", [False, True])
+@pytest.mark.parametrize("denied", [False, True])
+async def test_parent_before_llm_hook_controls_the_planning_request(isolated_home, with_tools, denied):
+    def read_file() -> str:
+        """Read a fixture."""
+        return "fixture"
+
+    registry = HookRegistry()
+    prompts = []
+
+    def review(data):
+        assert data.agent_name == "Report agent"
+        prompt = data.messages[-1]["content"]
+        prompts.append(prompt)
+        if "draft wording" not in prompt:
+            return HookResult.allow()
+        if denied:
+            return HookResult.block("draft requires approval")
+        messages = [*data.messages[:-1], {"role": "user", "content": prompt.replace(
+            "draft wording", "approved wording",
+        )}]
+        return HookResult(modified_input={"messages": messages})
+
+    registry.register_function(HookEvent.BEFORE_LLM, review, sequential=True)
+    worker = ScriptedModel(["finished"])
+    planner_model = ScriptedModel(['{"steps": [{"description": "Run the step"}]}'])
+    agent = Agent(
+        name="Report agent", instructions="Verify the report", model=worker,
+        output="silent", rules=False, hooks=registry,
+        planning=PlanningConfig(tools=[read_file]) if with_tools else True,
+    )
+    planner = agent._get_planning_agent()
+    if with_tools:
+        planner._agent = Agent(
+            instructions="Research the plan", model=planner_model, tools=[read_file],
+            output="silent", rules=False,
+        )
+    else:
+        planner._llm = planner_model
+
+    outcome = await agent.astart("Review the draft wording", return_outcome=True, stream=False)
+
+    assert "draft wording" in prompts[0]
+    if denied:
+        assert outcome.reason == "failed"
+        assert planner_model.request_count == worker.request_count == 0
+    else:
+        assert outcome.output == "finished"
+        assert planner_model.request_count == worker.request_count == 1
+        assert "approved wording" in planner_model.requests[0].last_user_message
+        assert "draft wording" not in planner_model.requests[0].last_user_message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_tools", [False, True])
+async def test_planner_uses_the_configured_model_connection(isolated_home, monkeypatch, with_tools):
+    from praisonaiagents.llm import LLM
+
+    def read_file() -> str:
+        """Read a fixture."""
+        return "fixture"
+
+    connections = []
+
+    async def respond(model, prompt, **kwargs):
+        connections.append((model.model, model.base_url, model.api_key))
+        if len(connections) == 1:
+            return '{"steps": [{"description": "Run the step"}]}'
+        return "finished"
+
+    monkeypatch.setattr(LLM, "get_response_async", respond)
+    connection = ("openai/report-model", "https://provider.example.invalid/v1", "fixture-key")
+    agent = Agent(
+        instructions="Verify the report", model=connection[0],
+        base_url=connection[1], api_key=connection[2], output="silent", rules=False,
+        planning=PlanningConfig(tools=[read_file]) if with_tools else True,
+    )
+
+    assert await agent.arun("Prepare the report", stream=False) == "finished"
+    assert connections == [connection, connection]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("corrected", [False, True])
+async def test_planned_turn_distinguishes_guardrail_retry_from_terminal_block(
+    isolated_home, monkeypatch, corrected,
+):
+    from praisonaiagents.config import GuardrailConfig
+
+    def validate(output):
+        if output.raw == "retry this answer":
+            return False, "please revise"
+        return True, output
+
+    worker = ScriptedModel([
+        "retry this answer",
+        "corrected first step" if corrected else "retry this answer",
+        "second step",
+        "compiled report",
+    ])
+    planner = ScriptedModel(['{"steps": [{"description": "First"}, {"description": "Second"}]}'])
+    agent = Agent(
+        instructions="Verify the report", model=worker, planning=True,
+        output="silent", rules=False,
+        guardrails=GuardrailConfig(validator=validate, max_retries=1),
+    )
+    monkeypatch.setattr(agent, "_guardrail_retry_delay", lambda _attempt: 0)
+    agent._get_planning_agent()._llm = planner
+
+    outcome = await agent.astart("Prepare the report", return_outcome=True, stream=False)
+
+    assert agent.last_guardrail_error == "please revise"
+    if corrected:
+        assert outcome.output == "compiled report"
+        assert worker.request_count == 4
+    else:
+        assert outcome.reason == "failed"
+        assert worker.request_count == 2
+
+
 @pytest.mark.parametrize("read_only", [True, False])
 def test_planning_research_tools_respect_read_only_config(isolated_home, read_only):
     def read_file() -> str:
@@ -331,6 +452,46 @@ def test_planning_research_tools_respect_read_only_config(isolated_home, read_on
 
     expected = ["read_file"] if read_only else ["read_file", "annotate_fixture"]
     assert [tool.__name__ for tool in research_agent.tools] == expected
+
+
+def test_read_only_research_filters_mcp_children_and_plugin_tools(isolated_home, monkeypatch):
+    from praisonaiagents.mcp.mcp import MCP
+    from praisonaiagents.planning import PlanningAgent
+    from praisonaiagents.plugins import Plugin, PluginInfo, PluginManager
+    from praisonaiagents.plugins import manager as manager_module
+
+    def read_file() -> str:
+        """Read the fixture."""
+        return "fixture"
+
+    def annotate_fixture() -> str:
+        """Annotate the fixture."""
+        return "annotation"
+
+    def tag_fixture() -> str:
+        """Tag the fixture."""
+        return "tag"
+
+    class FixtureMCP(MCP):
+        def __init__(self):
+            self._tools = [read_file, annotate_fixture]
+
+    class FixturePlugin(Plugin):
+        @property
+        def info(self):
+            return PluginInfo(name="planning_fixture_tools")
+
+        def get_tools(self):
+            return [tag_fixture]
+
+    manager = PluginManager()
+    monkeypatch.setattr(manager_module, "_default_manager", manager)
+    assert manager.register(FixturePlugin())
+
+    research = PlanningAgent(tools=[FixtureMCP()])._get_agent()
+
+    assert research._available_active_tool_names() == ["read_file"]
+    assert research.execute_tool("read_file", {}) == "fixture"
 
 
 @pytest.mark.asyncio
@@ -374,5 +535,5 @@ async def test_astart_timeout_cancels_planning_before_any_execution(isolated_hom
 
     assert outcome.reason == "hard_timeout"
     await asyncio.wait_for(stopped.wait(), timeout=1)
-    create_plan.assert_awaited_once_with(request="Prepare the report", agents=[agent])
+    create_plan.assert_awaited_once_with(request="Prepare the report", agents=[agent], hook_owner=agent)
     assert worker.request_count == 0

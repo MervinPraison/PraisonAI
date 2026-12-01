@@ -2381,15 +2381,23 @@ Your Role: {self.role}"""
             self._hook_runner.execute_sync(HookEvent.AFTER_LLM, after)
         return response
 
+    async def _aprepare_custom_llm_request(self, llm_kwargs):
+        """Apply the calling agent's BEFORE_LLM hooks before dispatch."""
+        from ..hooks import HookEvent
+        owner = self._planned_turn_hook_owner()
+        before = owner._custom_llm_before_input(llm_kwargs)
+        if before is None:
+            return llm_kwargs, None
+        results = await owner._hook_runner.execute(HookEvent.BEFORE_LLM, before)
+        return owner._adopt_custom_llm_before(llm_kwargs, before, results)
+
     async def _custom_llm_get_response_async(self, llm_kwargs):
         """Async twin of :meth:`_custom_llm_get_response`."""
         from ..hooks import HookEvent
-        before = self._custom_llm_before_input(llm_kwargs)
-        if before is not None:
-            results = await self._hook_runner.execute(HookEvent.BEFORE_LLM, before)
-            llm_kwargs, blocked = self._adopt_custom_llm_before(llm_kwargs, before, results)
-            if blocked:
-                return blocked
+        llm_kwargs, blocked = await self._aprepare_custom_llm_request(llm_kwargs)
+        if blocked:
+            self._mark_planned_turn_blocked()
+            return blocked
         start_time, tally = time.time(), []
         response = await self._custom_llm_dispatch_async(llm_kwargs, tally)
         after = self._custom_llm_after_input(llm_kwargs, response, tally, start_time)
@@ -3582,25 +3590,27 @@ Your Role: {self.role}"""
         # async path. Only build the input if a hook is actually registered.
         _achat_start_time = time.time()
         from ..hooks import HookEvent, BeforeLLMInput
-        if self._hook_runner.registry.has_hooks(HookEvent.BEFORE_LLM):
+        hook_owner = self._planned_turn_hook_owner()
+        if hook_owner._hook_runner.registry.has_hooks(HookEvent.BEFORE_LLM):
             before_llm_input = BeforeLLMInput(
-                session_id=getattr(self, '_session_id', 'default'),
+                session_id=getattr(hook_owner, '_session_id', 'default'),
                 cwd=os.getcwd(),
                 event_name=HookEvent.BEFORE_LLM,
                 timestamp=str(time.time()),
-                agent_name=self.name,
+                agent_name=hook_owner.name,
                 messages=messages,
                 model=self.llm if isinstance(self.llm, str) else str(self.llm),
                 temperature=temperature
             )
-            _before_llm_results = await self._hook_runner.execute(HookEvent.BEFORE_LLM, before_llm_input)
-            if self._hook_runner.is_blocked(_before_llm_results):
+            _before_llm_results = await hook_owner._hook_runner.execute(HookEvent.BEFORE_LLM, before_llm_input)
+            if hook_owner._hook_runner.is_blocked(_before_llm_results):
                 _block_reason = next(
                     (getattr(r.output, "reason", None) for r in _before_llm_results
                      if r.output and getattr(r.output, "is_denied", lambda: False)()),
                     None,
                 ) or "Blocked by hook"
-                logger.warning(f"Agent {self.name} LLM request blocked by BEFORE_LLM hook: {_block_reason}")
+                self._mark_planned_turn_blocked()
+                logger.warning(f"Agent {hook_owner.name} LLM request blocked by BEFORE_LLM hook: {_block_reason}")
                 return f"[LLM request blocked by hook: {_block_reason}]"
             # Adopt any BEFORE_LLM hook mutations (e.g. PII redactor).
             messages = before_llm_input.messages

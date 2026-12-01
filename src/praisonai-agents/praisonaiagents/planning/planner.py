@@ -15,7 +15,7 @@ Features:
 
 import json
 from praisonaiagents._logging import get_logger
-from typing import List, Optional, Dict, Any, TYPE_CHECKING
+from typing import List, Optional, Dict, Any, Union, TYPE_CHECKING
 
 from ..errors import PraisonAIError
 from .plan import Plan, PlanStep
@@ -145,25 +145,31 @@ Provide a concise analysis that will help in creating an implementation plan.'''
 
     def __init__(
         self,
-        llm: str = "gpt-4o-mini",
+        llm: Union[str, Dict[str, Any]] = "gpt-4o-mini",
         read_only: bool = True,
         verbose: int = 0,
         tools: Optional[List] = None,
         reasoning: bool = False,
-        max_reasoning_steps: int = 5
+        max_reasoning_steps: int = 5,
+        *,
+        api_key: Optional[str] = None,
     ):
         """
         Initialize PlanningAgent.
         
         Args:
-            llm: LLM model to use for planning
+            llm: Model name or provider settings to use for planning
             read_only: Whether to restrict to read-only tools
             verbose: Verbosity level
             tools: Optional list of tools for research during planning
             reasoning: Whether to enable reasoning mode with chain-of-thought
             max_reasoning_steps: Maximum reasoning iterations (default 5)
+            api_key: Optional API key for a named model
         """
-        self.llm_model = llm
+        self._llm_config = dict(llm) if isinstance(llm, dict) else {"model": llm}
+        if api_key:
+            self._llm_config.setdefault("api_key", api_key)
+        self.llm_model = self._llm_config["model"]
         self.read_only = read_only
         self.verbose = verbose
         self.tools = tools or []
@@ -177,7 +183,7 @@ Provide a concise analysis that will help in creating an implementation plan.'''
         """Lazy load LLM instance."""
         if self._llm is None:
             from ..llm import LLM
-            self._llm = LLM(model=self.llm_model)
+            self._llm = LLM(**self._llm_config)
         return self._llm
     
     def _get_agent(self):
@@ -187,13 +193,16 @@ Provide a concise analysis that will help in creating an implementation plan.'''
         Returns:
             Agent instance if tools are provided, None otherwise
         """
+        from ..agent.tool_execution import ToolExecutionMixin, _loaded_mcp_class
+
         tools = self.tools
         if self.read_only:
+            mcp_class = _loaded_mcp_class()
             tools = [
-                tool for tool in tools
+                tool for item in tools
+                for tool in (item if mcp_class is not None and isinstance(item, mcp_class) else (item,))
                 if self.is_tool_allowed(
-                    tool if isinstance(tool, str)
-                    else getattr(tool, "name", None) or getattr(tool, "__name__", "")
+                    tool if isinstance(tool, str) else ToolExecutionMixin._tool_name_for_plugin_merge(tool)
                 )
             ]
         if not tools:
@@ -201,14 +210,23 @@ Provide a concise analysis that will help in creating an implementation plan.'''
             
         if self._agent is None:
             from ..agent.agent import Agent
+            config = self._llm_config
+            model = config if config.keys() - {"model", "api_key"} else self.llm_model
             self._agent = Agent(
                 name="Planning Research Agent",
                 role="Research and Planning Specialist",
                 goal="Research information and create detailed implementation plans",
-                llm=self.llm_model,
+                llm=model,
+                api_key=config.get("api_key"),
                 tools=tools,
                 output="verbose" if self.verbose > 0 else "silent"
             )
+            if self.read_only:
+                # Agent construction can add tools contributed by plugins.
+                self._agent.tools = [
+                    tool for tool in self._agent.tools
+                    if self.is_tool_allowed(ToolExecutionMixin._tool_name_for_plugin_merge(tool))
+                ]
         return self._agent
     
     def _format_agents_info(self, agents: List['Agent']) -> str:
@@ -316,6 +334,7 @@ Provide a concise analysis that will help in creating an implementation plan.'''
         context: Optional[str] = None,
         *,
         cancel_token=None,
+        hook_owner=None,
     ) -> Plan:
         """
         Create an implementation plan for the given request.
@@ -326,6 +345,7 @@ Provide a concise analysis that will help in creating an implementation plan.'''
             tasks: Optional list of predefined tasks
             context: Optional additional context
             cancel_token: Optional cancellation token for model and tool calls
+            hook_owner: Agent whose BEFORE_LLM hooks apply to this request
             
         Returns:
             Plan instance with steps
@@ -346,9 +366,20 @@ Provide a concise analysis that will help in creating an implementation plan.'''
         agent = self._get_agent()
         kwargs = {"cancel_token": cancel_token} if cancel_token is not None else {}
         if agent is not None:
-            response = await agent.achat(prompt, **kwargs)
+            if hook_owner is None:
+                response = await agent.achat(prompt, **kwargs)
+            else:
+                response, blocked = await agent._achat_planned_prompt(prompt, hook_owner=hook_owner, **kwargs)
+                if blocked:
+                    raise _PlanningResponseStopped()
             stop_reason = agent.last_stop_reason
         else:
+            if hook_owner is not None:
+                request_kwargs, blocked = await hook_owner._aprepare_custom_llm_request({"prompt": prompt})
+                if blocked:
+                    raise _PlanningResponseStopped()
+                prompt = request_kwargs.pop("prompt")
+                kwargs.update(request_kwargs)
             llm = self._get_llm()
             response = await llm.get_response_async(prompt, **kwargs)
             stop_reason = getattr(llm, "_last_stop_reason", None)

@@ -14,6 +14,7 @@ import os
 import asyncio
 import contextvars
 import threading
+from dataclasses import dataclass
 
 
 # Shared lazy display helpers (cached, thread-safe; avoid circular imports)
@@ -22,6 +23,14 @@ from .turn_lock import serial_aturn
 
 logger = logging.getLogger(__name__)
 _PLANNING_FAILED = "planning_failed"
+_planned_turn_block = contextvars.ContextVar("praisonai_planned_turn_block", default=None)
+
+
+@dataclass
+class _PlannedTurn:
+    agent: object
+    hook_owner: object = None
+    blocked: bool = False
 
 # A tool's compact model-facing view (ToolResult.model_output / to_model_output),
 # resolved from the raw result in _execute_tool_async_impl and swapped in by
@@ -734,7 +743,8 @@ class ExecutionMixin:
         if self._planning_agent is None and self.planning:
             from ..planning import PlanningAgent
             self._planning_agent = PlanningAgent(
-                llm=self.llm if hasattr(self, 'llm') else (self.llm_instance.model if hasattr(self, 'llm_instance') else "gpt-4o-mini"),
+                llm=self._llm_init_params or self.llm,
+                api_key=self.api_key,
                 read_only=self.plan_mode,
                 tools=self.planning_tools,
                 reasoning=self.planning_reasoning,
@@ -758,6 +768,26 @@ class ExecutionMixin:
                     self._last_stop_reason = "timeout"
                 cancel.close()
 
+    def _mark_planned_turn_blocked(self):
+        state = _planned_turn_block.get()
+        if state is not None and state.agent is self:
+            state.blocked = True
+
+    def _planned_turn_hook_owner(self):
+        state = _planned_turn_block.get()
+        if state is not None and state.agent is self and state.hook_owner is not None:
+            return state.hook_owner
+        return self
+
+    async def _achat_planned_prompt(self, prompt, *, hook_owner=None, **kwargs):
+        state = _PlannedTurn(self, hook_owner)
+        token = _planned_turn_block.set(state)
+        try:
+            result = await self.achat(prompt, **kwargs)
+            return result, state.blocked
+        finally:
+            _planned_turn_block.reset(token)
+
     async def _aexecute_plan(self, prompt, cancel, **kwargs):
         from .run_outcome import PROVIDER_BLOCK_REASONS
         from ..planning.planner import _PlanningResponseStopped
@@ -773,12 +803,11 @@ class ExecutionMixin:
 
         async def execute_prompt(step_prompt):
             self._last_error = None
-            self._last_guardrail_error = None
-            result = await self.achat(step_prompt, **kwargs)
+            result, blocked = await self._achat_planned_prompt(step_prompt, **kwargs)
             check_cancelled()
             if self.last_stop_reason not in PROVIDER_BLOCK_REASONS:
-                if self._last_guardrail_error is not None:
-                    return failed(result, "A planned turn was blocked by a guardrail")
+                if blocked:
+                    return failed(result, "A planned turn was blocked by a guardrail or hook")
                 if result is None:
                     return failed(result, "A planned turn did not complete")
             return result
@@ -798,7 +827,7 @@ class ExecutionMixin:
         planning_kwargs = {"cancel_token": cancel} if cancel is not None else {}
         try:
             plan = await self._get_planning_agent().create_plan(
-                request=planning_prompt, agents=[self], **planning_kwargs,
+                request=planning_prompt, agents=[self], hook_owner=self, **planning_kwargs,
             )
         except _PlanningResponseStopped as stopped:
             check_cancelled()
