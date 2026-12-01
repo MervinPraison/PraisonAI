@@ -277,7 +277,7 @@ def test_telegram_stream_sends_all_chunks_to_original_topic(fake_ptb):
     assert all(call.kwargs["message_thread_id"] == 99 for call in calls)
 
 
-@pytest.mark.parametrize("failure", ["startup", "final", "partial"])
+@pytest.mark.parametrize("failure", ["startup", "final", "initial_long", "partial"])
 def test_gateway_stream_delivery_failures_are_not_reported_as_sent(fake_ptb, monkeypatch, failure):
     import praisonai_bot.bots.telegram as tg_mod
     from praisonai_bot.bots._streaming import StreamingConfig, StreamingMode
@@ -290,7 +290,7 @@ def test_gateway_stream_delivery_failures_are_not_reported_as_sent(fake_ptb, mon
         bot.configure_streaming(StreamingConfig(mode=StreamingMode.DRAFT))
         bot._rate_limiter = None
         bot._session = MagicMock()
-        bot._session.chat = AsyncMock(return_value="x" * (5000 if failure == "partial" else 6))
+        bot._session.chat = AsyncMock(return_value="x" * (5000 if failure in ("initial_long", "partial") else 6))
         bot._ack = SimpleNamespace(enabled=False)
         bot._agent = object()
         bot.fire_message_sent = MagicMock()
@@ -299,7 +299,7 @@ def test_gateway_stream_delivery_failures_are_not_reported_as_sent(fake_ptb, mon
             bot.send_message = AsyncMock(side_effect=RuntimeError("placeholder failed"))
         else:
             bot.send_message = AsyncMock(side_effect=[SimpleNamespace(message_id="draft"), RuntimeError("send failed")])
-        bot.edit_message = AsyncMock(side_effect=RuntimeError("edit failed") if failure == "final" else None)
+        bot.edit_message = AsyncMock(side_effect=RuntimeError("edit failed") if failure in ("final", "initial_long") else None)
         task = await _start(bot)
         try:
             handler = next(h for h in fake_ptb.handlers if isinstance(h, MessageHandler)
@@ -322,7 +322,8 @@ def test_gateway_stream_delivery_failures_are_not_reported_as_sent(fake_ptb, mon
         bot._send_response_with_media.assert_not_awaited()
         bot.fire_message_sent.assert_not_called()
         message.reply_text.assert_awaited_once()
-        assert ("0/1" if failure == "final" else "1/2") in message.reply_text.await_args.args[0]
+        expected = {"final": "0/1", "initial_long": "0/2", "partial": "1/2"}
+        assert expected[failure] in message.reply_text.await_args.args[0]
         assert bot.send_message.await_count == 2
 
 

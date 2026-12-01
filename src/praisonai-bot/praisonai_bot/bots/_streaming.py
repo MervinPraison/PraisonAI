@@ -968,7 +968,7 @@ class DraftStreamer:
         # Follow-on chunks: adapters' send_message already retries and parks
         # exhausted sends in the DLQ, so do NOT wrap it again (a second retry
         # layer would re-send a chunk that is already parked -> duplicates).
-        for chunk in chunks[1:]:
+        for chunk in chunks[1:] if delivered else []:
             if self._rate_limiter:
                 await self._rate_limiter.acquire(self._channel_id)
             try:
