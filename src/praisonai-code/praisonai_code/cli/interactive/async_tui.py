@@ -924,13 +924,15 @@ class AsyncTUI:
                 groups=groups,
                 workspace=self.config.workspace,
             )
-            if tools:
-                logger.debug(
-                    "Loaded %d tools from interactive_tools: %s",
-                    len(tools),
-                    [getattr(t, "__name__", getattr(t, "name", repr(t))) for t in tools],
-                )
-                return tools
+            # An empty list is a valid result (e.g. PRAISON_TOOLS_DISABLE turned
+            # every requested group off), not a load failure: return it rather
+            # than falling through to the unfiltered direct-import fallback.
+            logger.debug(
+                "Loaded %d tools from interactive_tools: %s",
+                len(tools),
+                [getattr(t, "__name__", getattr(t, "name", repr(t))) for t in tools],
+            )
+            return tools
         except ImportError as e:
             logger.debug(f"interactive_tools import failed: {e}")
         except Exception as e:
