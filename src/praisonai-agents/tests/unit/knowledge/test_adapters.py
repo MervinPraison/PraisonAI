@@ -13,6 +13,73 @@ from unittest.mock import MagicMock
 from praisonaiagents.knowledge.protocols import ScopeRequiredError
 
 
+@pytest.fixture
+def sqlite_knowledge(tmp_path, monkeypatch):
+    from praisonaiagents.knowledge import Knowledge
+    from praisonaiagents.knowledge.adapters.factories import SQLiteKnowledgeAdapter
+
+    monkeypatch.chdir(tmp_path)
+    knowledge = Knowledge(config={"vector_store": {"provider": "sqlite"}})
+    adapter = knowledge.memory
+    assert isinstance(adapter, SQLiteKnowledgeAdapter)
+    yield knowledge
+    adapter._get_conn().close()
+
+
+def test_sqlite_knowledge_search_matches_natural_language(sqlite_knowledge):
+    scope = {"user_id": "customer", "agent_id": "support", "run_id": "current"}
+    refund = "Refunds are accepted within 30 days of purchase with a receipt."
+    assert sqlite_knowledge.store(
+        "Refund requests go through the support team.", **scope, metadata={"kind": "policy"}
+    ).success
+    assert sqlite_knowledge.store(refund, **scope, metadata={"kind": "policy"}).success
+    question = "How many days do I have to get a refund?"
+    for other_scope in (
+        {**scope, "user_id": "another-customer"},
+        {**scope, "agent_id": "another-agent"},
+        {**scope, "run_id": "another-run"},
+    ):
+        assert sqlite_knowledge.store(question, **other_scope, metadata={"kind": "policy"}).success
+    assert sqlite_knowledge.store(question, **scope, metadata={"kind": "draft"}).success
+
+    results = sqlite_knowledge.search(question, **scope, filters={"kind": "policy"}, limit=1)
+
+    assert [item.text for item in results.results] == [refund]
+
+
+def test_sqlite_knowledge_search_keeps_exact_phrase_first(sqlite_knowledge):
+    scope = {"agent_id": "support"}
+    exact = "Read the refund policy here."
+    assert sqlite_knowledge.store("Ask support for a refund.", **scope).success
+    assert sqlite_knowledge.store("A refund is available under this policy.", **scope).success
+    assert sqlite_knowledge.store(exact, **scope).success
+
+    results = sqlite_knowledge.search("refund policy", **scope, limit=2)
+
+    assert [item.text for item in results.results] == [exact, "A refund is available under this policy."]
+    assert sqlite_knowledge.search("where is it?", **scope).results == []
+
+
+def test_sqlite_knowledge_search_skips_keyword_query_when_phrase_fills_limit(sqlite_knowledge):
+    scope = {"agent_id": "support"}
+    exact = "Read the refund policy here."
+    assert sqlite_knowledge.store("A refund is available under this policy.", **scope).success
+    assert sqlite_knowledge.store(exact, **scope).success
+
+    statements = []
+    conn = sqlite_knowledge.memory._get_conn()
+    conn.set_trace_callback(statements.append)
+    try:
+        results = sqlite_knowledge.search("refund policy", **scope, limit=1)
+    finally:
+        conn.set_trace_callback(None)
+
+    assert [item.text for item in results.results] == [exact]
+    searches = [statement for statement in statements if statement.lstrip().startswith("SELECT id, content, metadata")]
+    assert len(searches) == 1
+    assert searches[0].count("content LIKE") == 1
+
+
 class TestMem0AdapterLazyLoading:
     """Tests for Mem0Adapter lazy import behavior."""
     

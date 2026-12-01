@@ -41,6 +41,24 @@ logger = get_logger(__name__)
 # may hold uncheckpointed commits in.
 _WAL_FILE_FORMAT = 2
 
+_SEARCH_STOP_WORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does", "for",
+    "from", "has", "have", "how", "i", "in", "is", "it", "me", "my", "of", "on",
+    "or", "the", "to", "was", "were", "what", "when", "where", "which", "who",
+    "why", "with", "you", "your",
+})
+
+
+def _keyword_like_patterns(query: str) -> list[str]:
+    """Return a phrase pattern followed by bounded, distinct keyword patterns."""
+    import re
+
+    terms = list(dict.fromkeys(
+        word for word in re.findall(r"\w+", (query or "").lower())
+        if word not in _SEARCH_STOP_WORDS
+    ))[:32]  # keep well under SQLite's bound-parameter limit
+    return [f"%{query}%"] + [f"%{term}%" for term in terms]
+
 
 def _resolve_probe_path(path: str) -> Optional[str]:
     """Resolve a connection target to the on-disk file to probe, or None.

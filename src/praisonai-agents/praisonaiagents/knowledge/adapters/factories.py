@@ -520,18 +520,18 @@ class SQLiteKnowledgeAdapter:
     def search(self, query: str, *, user_id: Optional[str] = None, agent_id: Optional[str] = None,
                run_id: Optional[str] = None, limit: int = 10, filters: Optional[Dict[str, Any]] = None,
                **kwargs: Any):
-        """Search for relevant content in SQLite."""
+        """Match a phrase or its keywords while keeping exact matches first."""
         from ..models import SearchResult, SearchResultItem
         from ..protocols import require_scope
+        from ...storage.sqlite import _keyword_like_patterns
         import json
         
         require_scope(user_id, agent_id, run_id, "search", backend="sqlite")
         
         conn = self._get_conn()
         
-        # Build query with filters
-        sql = "SELECT id, content, metadata FROM knowledge WHERE content LIKE ?"
-        params = [f"%{query}%"]
+        sql = "SELECT id, content, metadata FROM knowledge WHERE 1=1"
+        params = []
         
         if user_id:
             sql += " AND user_id = ?"
@@ -556,11 +556,24 @@ class SQLiteKnowledgeAdapter:
                 params.append(f'$."{escaped_key}"')
                 params.append(value)
         
-        sql += " LIMIT ?"
-        params.append(limit)
-        
-        cursor = conn.execute(sql, params)
-        rows = cursor.fetchall()
+        phrase = f"%{query}%"
+        # Keep both reads on the same snapshot if another connection updates a
+        # document between the phrase lookup and the keyword fallback.
+        conn.execute("SAVEPOINT knowledge_search")
+        try:
+            rows = conn.execute(f"{sql} AND content LIKE ? ORDER BY rowid LIMIT ?", [*params, phrase, limit]).fetchall()
+            remaining = limit if limit < 0 else limit - len(rows)
+            if remaining:
+                keywords = _keyword_like_patterns(query)[1:]
+                if keywords:
+                    match = " OR ".join(["content LIKE ?"] * len(keywords))
+                    score = " + ".join(["(content LIKE ?)"] * len(keywords))
+                    rows.extend(conn.execute(
+                        f"{sql} AND content NOT LIKE ? AND ({match}) ORDER BY ({score}) DESC, rowid LIMIT ?",
+                        [*params, phrase, *keywords, *keywords, remaining],
+                    ).fetchall())
+        finally:
+            conn.execute("RELEASE knowledge_search")
         
         items = []
         for row in rows:
