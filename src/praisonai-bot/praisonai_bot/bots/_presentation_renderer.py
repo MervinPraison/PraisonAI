@@ -7,6 +7,7 @@ interactive UI components (Telegram inline keyboards, Slack blocks, etc).
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 from typing import Any, Dict, List, Optional, Protocol, TYPE_CHECKING, runtime_checkable
@@ -311,8 +312,111 @@ class SlackPresentationRenderer:
         return {"blocks": blocks}
 
 
+
+_BODY_SEPARATOR = "\n\n"
+
+
+def _guard_clipped_approval(
+    presentation: MessagePresentation,
+    limit: int,
+    text_parts_of: Any,
+) -> tuple[MessagePresentation, str | None]:
+    """Keep an approval card deny-only when the renderer clips its body.
+
+    ``adapt_presentation`` checks each text block against the channel limit,
+    but a renderer joins the blocks (with separators and wrappers) and clips
+    the result to its own body limit. A card whose blocks each fit can still
+    lose the end of the action text, so the granting ``/approve`` buttons must
+    go there too.
+
+    ``text_parts_of(blocks)`` returns the body parts the renderer builds from
+    ``blocks``. When the joined body would exceed ``limit`` and the card has a
+    grant button, or already carries the approval-disabled note, the grant
+    buttons and the note block are removed from the returned presentation and
+    the note text is returned, for :func:`_clip_keeping_note` to put back at the
+    end of the clipped body. Otherwise the presentation is returned unchanged
+    with ``None``.
+    """
+    try:
+        from praisonaiagents.bots.presentation import (
+            APPROVAL_TRUNCATED_NOTE,
+            BlockType,
+            _is_approval_grant_button,
+        )
+    except ImportError:  # older core without the deny-only downgrade
+        return presentation, None
+
+    if len(_BODY_SEPARATOR.join(text_parts_of(presentation.blocks))) <= limit:
+        return presentation, None
+
+    def _type(block: PresentationBlock) -> str:
+        return block.type.value if hasattr(block.type, "value") else block.type
+
+    has_grant = any(
+        _type(b) == BlockType.BUTTONS.value
+        and any(_is_approval_grant_button(btn) for btn in (b.buttons or []))
+        for b in presentation.blocks
+    )
+    has_note = any(
+        _type(b) == BlockType.CONTEXT.value and b.text == APPROVAL_TRUNCATED_NOTE
+        for b in presentation.blocks
+    )
+    if not has_grant and not has_note:
+        return presentation, None
+
+    blocks = []
+    for block in presentation.blocks:
+        if _type(block) == BlockType.CONTEXT.value and block.text == APPROVAL_TRUNCATED_NOTE:
+            continue
+        if _type(block) == BlockType.BUTTONS.value and block.buttons:
+            kept = [b for b in block.buttons if not _is_approval_grant_button(b)]
+            if not kept:
+                continue
+            block = dataclasses.replace(block, buttons=kept)
+        blocks.append(block)
+    return dataclasses.replace(presentation, blocks=blocks), APPROVAL_TRUNCATED_NOTE
+
+
+def _clip_keeping_note(text_parts: list[str], limit: int, note: str) -> str:
+    """Join ``text_parts`` clipped to ``limit`` with ``note`` kept whole at the end."""
+    room = limit - len(note) - len(_BODY_SEPARATOR)
+    head = _BODY_SEPARATOR.join(p for p in text_parts if p)
+    if room <= 0 or not head:
+        return note[:limit]
+    return head[:room] + _BODY_SEPARATOR + note
+
+
+def _discord_text_parts(blocks: list[PresentationBlock]) -> list[str]:
+    """The body parts Discord builds from ``blocks`` (see ``render``)."""
+    parts: list[str] = []
+    for block in blocks:
+        btype = block.type.value if hasattr(block.type, "value") else block.type
+        if btype == "text" and block.text:
+            parts.append(block.text)
+        elif btype == "context" and block.text:
+            parts.append(f"*{block.text}*")
+        elif btype == "divider":
+            parts.append("—" * 20)
+    return parts
+
+
+def _whatsapp_text_parts(blocks: list[PresentationBlock]) -> list[str]:
+    """The body parts WhatsApp builds from ``blocks`` (see ``render``)."""
+    parts: list[str] = []
+    for block in blocks:
+        btype = block.type.value if hasattr(block.type, "value") else block.type
+        if btype in ("text", "context") and block.text:
+            parts.append(block.text)
+        elif btype == "divider":
+            parts.append("—" * 20)
+    return parts
+
+
 class DiscordPresentationRenderer:
     """Renders presentations as Discord components."""
+
+    # Discord message content cap.
+    _MAX_CONTENT = 2000
     
     @staticmethod
     def get_limits() -> "PresentationLimits":
@@ -337,6 +441,9 @@ class DiscordPresentationRenderer:
         )
         
         presentation = adapt_presentation(presentation, PresentationLimits.discord())
+        presentation, note = _guard_clipped_approval(
+            presentation, DiscordPresentationRenderer._MAX_CONTENT, _discord_text_parts
+        )
         
         text_parts = []
         components = []
@@ -439,7 +546,12 @@ class DiscordPresentationRenderer:
                         "components": [select_menu]
                     })
         
-        result = {"content": "\n\n".join(text_parts)[:2000] if text_parts else "\u200B"}
+        limit = DiscordPresentationRenderer._MAX_CONTENT
+        if note:
+            content = _clip_keeping_note(text_parts, limit, f"*{note}*")
+        else:
+            content = "\n\n".join(text_parts)[:limit] if text_parts else "\u200B"
+        result = {"content": content}
         
         if components:
             result["components"] = components[:5]  # Max 5 action rows
@@ -480,6 +592,31 @@ class WhatsAppPresentationRenderer:
         return PresentationLimits.whatsapp()
 
     @staticmethod
+    def _body_limit(presentation: MessagePresentation) -> int:
+        """The body cap of the message shape ``render`` picks for ``presentation``.
+
+        Reply-button messages (1 to 3 tappable buttons, no select) cap the body
+        at 1024 characters; text and list messages at 4096.
+        """
+        has_select = False
+        tappable = 0
+        for block in presentation.blocks:
+            btype = block.type.value if hasattr(block.type, "value") else block.type
+            if btype == "select" and block.options:
+                has_select = True
+            elif btype == "buttons" and block.buttons:
+                for b in block.buttons:
+                    action = b.action
+                    atype = None
+                    if action is not None:
+                        atype = action.type.value if hasattr(action.type, "value") else action.type
+                    if not b.url and not (atype == "url" and action.url):
+                        tappable += 1
+        if not has_select and 0 < tappable <= WhatsAppPresentationRenderer._MAX_REPLY_BUTTONS:
+            return 1024
+        return 4096
+
+    @staticmethod
     def _button_id(button: "PresentationButton") -> str:
         """Derive a stable reply id (callback/reply/command value) for a button."""
         action = button.action
@@ -513,6 +650,11 @@ class WhatsAppPresentationRenderer:
         )
 
         presentation = adapt_presentation(presentation, PresentationLimits.whatsapp())
+        presentation, note = _guard_clipped_approval(
+            presentation,
+            WhatsAppPresentationRenderer._body_limit(presentation),
+            _whatsapp_text_parts,
+        )
 
         text_parts: List[str] = []
         buttons: List["PresentationButton"] = []
@@ -541,6 +683,8 @@ class WhatsAppPresentationRenderer:
         # text and list-message bodies). Reply-button messages have a tighter
         # 1024-char body cap, applied separately in that branch below.
         body = ("\n\n".join(p for p in text_parts if p) or "\u200b")[:4096]
+        if note:
+            body = _clip_keeping_note(text_parts, 4096, note)
 
         # Link buttons (url actions) cannot be reply buttons; keep them as text
         # links appended to the body so the URL is still reachable.
@@ -610,7 +754,11 @@ class WhatsAppPresentationRenderer:
                     "type": "button",
                     # Reply-button messages cap the body at 1024 chars (tighter
                     # than the 4096 allowed for text/list bodies).
-                    "body": {"text": body[:1024]},
+                    "body": {
+                        "text": _clip_keeping_note(text_parts, 1024, note)
+                        if note
+                        else body[:1024]
+                    },
                     "action": {"buttons": reply_buttons},
                 }
             else:

