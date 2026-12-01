@@ -30,6 +30,7 @@ Design constraints (per PraisonAI principles):
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from typing import Any, Awaitable, Callable, Optional
 
 from ._resilience import BackoffPolicy, deliver_with_retry
@@ -153,6 +154,7 @@ class OutboundResilienceMixin:
         thread_id: Optional[str] = None,
         reply_to: Optional[str] = None,
         park_failure: bool = True,
+        max_attempts: Optional[int] = None,
     ) -> Any:
         """Execute ``send_func`` with retry/backoff and DLQ park on failure.
 
@@ -163,6 +165,7 @@ class OutboundResilienceMixin:
             thread_id: Optional thread identifier (for DLQ replay metadata).
             reply_to: Optional reply-to identifier (for DLQ replay metadata).
             park_failure: Whether an exhausted send is persisted for replay.
+            max_attempts: Optional per-send override for the retry limit.
 
         Returns:
             Whatever ``send_func`` returns on success.
@@ -175,7 +178,8 @@ class OutboundResilienceMixin:
         self._ensure_outbound_resilience()
         return await deliver_with_retry(
             send_func,
-            policy=self._outbound_backoff,
+            policy=replace(self._outbound_backoff, max_attempts=max_attempts)
+            if max_attempts is not None else self._outbound_backoff,
             platform=self._outbound_platform,
             parked_store=self._outbound_dlq if park_failure else None,
             reply_data={

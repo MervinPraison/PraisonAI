@@ -539,6 +539,7 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 reply_text=chunk,
                 reply_to=reply_to,
                 park_failure=not _progress,
+                max_attempts=1 if _progress else None,
             )
             msg_id = ""
             if isinstance(result, dict):

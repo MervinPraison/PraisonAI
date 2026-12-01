@@ -221,3 +221,33 @@ def test_signal_progress_failure_does_not_park_but_final_reply_does():
         assert bot._outbound_dlq.enqueue_outbound.await_args.kwargs["reply_text"] == "final"
 
     asyncio.run(run())
+
+
+def test_signal_progress_does_not_inherit_unlimited_retries():
+    from unittest.mock import AsyncMock, MagicMock
+    import pytest
+    from praisonai_bot.bots.signal import SignalBot
+    from praisonai_bot.bots._resilience import BackoffPolicy
+
+    class FailingRequest:
+        async def __aenter__(self):
+            raise RuntimeError("HTTP 503")
+
+        async def __aexit__(self, *args):
+            return False
+
+    async def run():
+        bot = SignalBot(account="+15550000000")
+        post = MagicMock(return_value=FailingRequest())
+        bot._http_session = SimpleNamespace(post=post)
+        bot._rate_limiter = SimpleNamespace(acquire=AsyncMock())
+        bot._outbound_resilience_ready = True
+        bot._outbound_backoff = BackoffPolicy(max_attempts=0)
+        bot._outbound_dlq = SimpleNamespace(enqueue_outbound=AsyncMock())
+        with pytest.raises(RuntimeError, match="503"):
+            await asyncio.wait_for(bot.send_message("group", "progress", _progress=True), timeout=1)
+        assert post.call_count == 1
+        assert bot._outbound_backoff.max_attempts == 0
+        bot._outbound_dlq.enqueue_outbound.assert_not_awaited()
+
+    asyncio.run(run())
