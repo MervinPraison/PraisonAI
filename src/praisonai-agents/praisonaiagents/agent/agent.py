@@ -54,7 +54,7 @@ _lazy_import_lock = threading.Lock()
 # mode wins.
 _output_mode_lock = threading.Lock()
 _llm_module = None
-_RULES_NOTICE_SEEN: set = set()  # rule-name sets already announced (issue #6257)
+_RULES_NOTICE_SEEN: set = set()  # rule file sets already announced (issue #6257)
 _hooks_module = None
 _stream_emitter_class = None
 
@@ -5095,6 +5095,9 @@ Summary:"""
         Returns:
             RulesManager instance or None if not available
         """
+        # rules=False means no discovery at all, not just no injection.
+        if not getattr(self, "_rules_enabled", True):
+            return None
         if not self._rules_manager_initialized:
             self._init_rules_manager()
         return self._rules_manager
@@ -5137,10 +5140,17 @@ Summary:"""
             if stats["total_rules"] > 0:
                 # Only rules injected without a file/@mention; warn once per set so
                 # the notice is visible under default logging without repeating per agent.
-                names = ", ".join(sorted({r.name for r in self._rules_manager.get_active_rules()}))
-                if names and names not in _RULES_NOTICE_SEEN:
-                    _RULES_NOTICE_SEEN.add(names)
-                    logger.warning(f"Applied rules: {names} (pass rules=False to turn off)")
+                active = self._rules_manager.get_active_rules()
+                files = tuple(sorted({r.file_path or r.name for r in active}))
+                if files and files not in _RULES_NOTICE_SEEN:
+                    context = self.get_rules_context()
+                    if context:
+                        _RULES_NOTICE_SEEN.add(files)
+                        logger.warning(
+                            "Applied rules: %s (~%s tokens of default prompt context, "
+                            "pass rules=False to turn off)",
+                            ", ".join(files), f"{len(context) // 4:,}",
+                        )
             elif not extra_files:
                 self._rules_manager = None
         except ImportError:
