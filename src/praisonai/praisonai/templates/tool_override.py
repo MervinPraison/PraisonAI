@@ -7,6 +7,7 @@ Supports runtime tool registration with context manager pattern.
 
 import ast
 import importlib
+import inspect
 import logging
 import os
 from collections import OrderedDict
@@ -131,15 +132,31 @@ class ToolOverrideLoader:
         so the "which members count as a tool" rule has one owner. The
         override path keeps its own filter as options of that walk: names
         starting with ``_`` are skipped, and so are classes.
+
+        A ``praisonai-code`` release without the ``exclude_classes`` option
+        (0.2.4 and earlier) gets the same filter here instead, so the
+        declared ``praisonai-code>=0.2.4`` pairing keeps working.
         """
         from praisonai._bootstrap import ensure_praisonai_code
 
         ensure_praisonai_code()
         from praisonai_code.tool_resolver import extract_functions_from_loaded_module
 
-        return extract_functions_from_loaded_module(
-            module, skip_private=True, exclude_classes=True
-        )
+        params = inspect.signature(extract_functions_from_loaded_module).parameters
+        if "exclude_classes" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        ):
+            return extract_functions_from_loaded_module(
+                module, skip_private=True, exclude_classes=True
+            )
+        tools = {}
+        for name in dir(module):
+            if name.startswith("_"):
+                continue
+            obj = getattr(module, name)
+            if callable(obj) and not isinstance(obj, type):
+                tools[name] = obj
+        return tools
     
     def load_from_file(self, file_path: str) -> Dict[str, Callable]:
         """

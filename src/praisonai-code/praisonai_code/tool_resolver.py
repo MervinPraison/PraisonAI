@@ -72,19 +72,28 @@ def extract_functions_from_loaded_module(
             are callable (callable instances are still accepted), so a class
             imported into a tools module is not registered as a tool.
     """
-    def _accept(name: str, obj: object) -> bool:
-        if skip_private and name.startswith('_'):
-            return False
+    def _accept(obj: object) -> bool:
         if exclude_classes and isinstance(obj, type):
             return False
         if functions_only:
             return inspect.isfunction(obj)
         return inspect.isfunction(obj) or callable(obj)
 
-    return {
-        name: obj for name, obj in inspect.getmembers(module)
-        if _accept(name, obj)
-    }
+    # Private names are skipped before their attribute is looked up, so a
+    # lazy private member (a module ``__getattr__`` that raises, a property)
+    # is never resolved. Otherwise this is ``inspect.getmembers``: names in
+    # sorted order, and a name whose lookup raises AttributeError is skipped.
+    found = {}
+    for name in sorted(dir(module)):
+        if skip_private and name.startswith('_'):
+            continue
+        try:
+            obj = getattr(module, name)
+        except AttributeError:
+            continue
+        if _accept(obj):
+            found[name] = obj
+    return found
 
 
 class _ResolveResult:
