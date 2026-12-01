@@ -1,6 +1,7 @@
 import asyncio
 import json
 import threading
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -8,6 +9,7 @@ import pytest
 from praisonaiagents import Agent, ExecutionConfig
 from praisonaiagents.agent.interrupt import InterruptController
 from praisonaiagents.config import PlanningConfig
+from praisonaiagents.errors import BudgetExceededError
 from praisonaiagents.hooks import HookEvent, HookRegistry, HookResult
 from praisonaiagents.model_harness.scripted import ScriptedModel, ScriptedReply
 
@@ -101,6 +103,107 @@ async def test_async_planning_runs_a_configured_research_tool(isolated_home, can
         assert result.output == "finished"
         assert planner_model.request_count == 2
         assert worker.request_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("override", ["empty", "unrelated", "allowed"])
+async def test_run_tools_restrict_configured_research(isolated_home, override):
+    calls = []
+
+    def read_file() -> str:
+        """Read the source catalog."""
+        calls.append("read")
+        return "catalog"
+
+    def annotate_catalog() -> str:
+        """Annotate the source catalog."""
+        return "annotation"
+
+    def unrelated() -> str:
+        """Return a fixture value."""
+        return "fixture"
+
+    plan_result = '{"steps": [{"description": "Summarize the catalog"}]}'
+    raw_planner = ScriptedModel([plan_result])
+    research = ScriptedModel([ScriptedModel.tool_call("read_file"), plan_result])
+    worker = ScriptedModel(["finished"])
+    agent = Agent(
+        instructions="Verify the report", model=worker, output="silent", rules=False,
+        planning=PlanningConfig(tools=[read_file, annotate_catalog], read_only=False),
+    )
+    planner = agent._get_planning_agent()
+    planner._llm = raw_planner
+    planner._agent = Agent(
+        instructions="Research the plan", model=research, tools=[read_file, annotate_catalog],
+        output="silent", rules=False,
+    )
+    tools = {"empty": [], "unrelated": [unrelated], "allowed": [read_file]}[override]
+
+    assert await agent.arun("Prepare the report", tools=tools) == "finished"
+    if override == "allowed":
+        assert calls == ["read"]
+        assert research.requests[0].tool_names == ("read_file",)
+        assert raw_planner.request_count == 0
+    else:
+        assert calls == []
+        assert research.request_count == 0
+        assert raw_planner.request_count == 1
+        assert raw_planner.requests[0].tool_names == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["plain", "custom_research", "native_research"])
+async def test_planning_requests_count_toward_parent_budget(isolated_home, monkeypatch, route):
+    def read_file() -> str:
+        """Read a fixture."""
+        return "fixture"
+
+    def price(self, prompt_tokens, completion_tokens, response=None, model=None):
+        return prompt_tokens / 1000 if response is not None else 0.0
+
+    monkeypatch.setattr(Agent, "_calculate_llm_cost", price)
+    plan_result = '{"steps": [{"description": "Run the step"}]}'
+    planning_reply = ScriptedReply(text=plan_result, usage={"prompt_tokens": 650})
+    work_reply = ScriptedReply(text="finished", usage={"prompt_tokens": 100})
+    planner_model = ScriptedModel([planning_reply, planning_reply, planning_reply])
+    worker = ScriptedModel([work_reply, work_reply])
+    agent = Agent(
+        instructions="Verify the report", model=worker, output="silent", rules=False,
+        planning=PlanningConfig(tools=[read_file]) if route != "plain" else True,
+        execution=ExecutionConfig(max_budget=1.0),
+    )
+    planner = agent._get_planning_agent()
+    if route == "plain":
+        planner._llm = planner_model
+    elif route == "custom_research":
+        planner._agent = Agent(
+            instructions="Research the plan", model=planner_model, tools=[read_file],
+            output="silent", rules=False,
+        )
+    else:
+        from praisonaiagents.llm.openai_client import OpenAIClient
+
+        native_plan = AsyncMock(return_value=planner_model._build_response(planning_reply))
+        research = Agent(
+            instructions="Research the plan", model="gpt-4o-mini", tools=[read_file],
+            output="silent", rules=False,
+        )
+        research._Agent__openai_client = OpenAIClient(api_key="fixture-key")
+        research._unified_dispatcher = SimpleNamespace(achat_completion=native_plan)
+        planner._agent = research
+
+    assert await agent.arun("Prepare the report") == "finished"
+    assert agent.total_cost == pytest.approx(0.75)
+    with pytest.raises(BudgetExceededError):
+        await agent.arun("Prepare another report")
+    assert agent.total_cost == pytest.approx(1.40)
+    with pytest.raises(BudgetExceededError):
+        await agent.arun("Prepare a third report")
+    if route == "native_research":
+        assert native_plan.await_count == 2
+    else:
+        assert planner_model.request_count == 2
+    assert worker.request_count == 1
 
 
 @pytest.mark.asyncio
@@ -377,9 +480,11 @@ async def test_planner_uses_the_configured_model_connection(isolated_home, monke
         return "fixture"
 
     connections = []
+    hosted_capabilities = []
 
     async def respond(model, prompt, **kwargs):
         connections.append((model.model, model.base_url, model.api_key))
+        hosted_capabilities.append((model.web_search, model.web_fetch, model.claude_memory))
         if len(connections) == 1:
             return '{"steps": [{"description": "Run the step"}]}'
         return "finished"
@@ -387,13 +492,16 @@ async def test_planner_uses_the_configured_model_connection(isolated_home, monke
     monkeypatch.setattr(LLM, "get_response_async", respond)
     connection = ("openai/report-model", "https://provider.example.invalid/v1", "fixture-key")
     agent = Agent(
-        instructions="Verify the report", model=connection[0],
+        instructions="Verify the report",
+        model={"model": connection[0], "web_search": True, "web_fetch": True, "claude_memory": True},
         base_url=connection[1], api_key=connection[2], output="silent", rules=False,
         planning=PlanningConfig(tools=[read_file]) if with_tools else True,
     )
 
     assert await agent.arun("Prepare the report", stream=False) == "finished"
     assert connections == [connection, connection]
+    assert not any(hosted_capabilities[0])
+    assert all(hosted_capabilities[1])
 
 
 @pytest.mark.asyncio

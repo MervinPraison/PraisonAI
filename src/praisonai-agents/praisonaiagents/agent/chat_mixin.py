@@ -2398,6 +2398,12 @@ Your Role: {self.role}"""
         if blocked:
             self._mark_planned_turn_blocked()
             return blocked
+        owner = self._planned_turn_hook_owner()
+        if owner is not self:
+            owner._require_budget_for_messages(
+                self._custom_llm_hook_messages(llm_kwargs),
+                getattr(self.llm_instance, "max_tokens", None),
+            )
         start_time, tally = time.time(), []
         response = await self._custom_llm_dispatch_async(llm_kwargs, tally)
         after = self._custom_llm_after_input(llm_kwargs, response, tally, start_time)
@@ -2686,6 +2692,9 @@ Your Role: {self.role}"""
         completions call it directly and the custom-LLM (``provider/model``)
         tool loop reaches it through the LLM usage sink, once per call.
         """
+        owner = self._planned_turn_hook_owner()
+        if owner is not self:
+            return owner._record_llm_usage(prompt_tokens, completion_tokens, cost_usd)
         # Thread-safe cost tracking (Gap 1a fix)
         with self._cost_lock:
             self._total_cost += cost_usd
@@ -2712,8 +2721,24 @@ Your Role: {self.role}"""
             elif callable(self._on_budget_exceeded):
                 self._on_budget_exceeded(current_cost, self._max_budget)
 
+    def _require_budget_for_messages(self, messages, max_tokens=None):
+        if not self._max_budget or self._on_budget_exceeded != "stop":
+            return
+        estimated_cost = self._estimate_min_call_cost(messages, max_tokens)
+        with self._cost_lock:
+            current_cost = self._total_cost
+        if current_cost + estimated_cost >= self._max_budget:
+            raise BudgetExceededError(
+                f"Agent '{self.name}' would exceed budget before call: "
+                f"${current_cost:.4f} + est ${estimated_cost:.4f} >= ${self._max_budget:.4f}",
+                budget_type="cost",
+                limit=self._max_budget,
+                used=current_cost,
+                agent_id=self.name,
+            )
+
     @contextlib.contextmanager
-    def _llm_usage_sink(self, llm=None, tally=None):
+    def _llm_usage_sink(self, llm=None, tally=None, *, model=None):
         """Route every call ``llm`` (default: the custom LLM) makes in this block into ``_record_llm_usage``.
 
         Each call's total tokens are also appended to ``tally`` when given.
@@ -2734,7 +2759,8 @@ Your Role: {self.role}"""
         from ..llm.llm import _usage_sink
         llm = llm if llm is not None else self.llm_instance
         # A fallback model is priced as itself, not as the primary ``self.llm``.
-        model = None if llm is self.llm_instance else getattr(llm, 'model', None)
+        if model is None and llm is not self.llm_instance:
+            model = getattr(llm, 'model', None)
         def record(response):
             usage = self._extract_llm_usage(response, model)
             if tally is not None:
@@ -2814,23 +2840,7 @@ Your Role: {self.role}"""
         # configured max_tokens output reservation and refuse to dispatch when
         # it would breach the ceiling. This turns max_budget into a genuine hard
         # cap instead of one that can be overshot by a whole LLM call.
-        if self._max_budget and self._on_budget_exceeded == "stop":
-            _est_min_cost = self._estimate_min_call_cost(
-                messages, getattr(self, 'max_tokens', None)
-            )
-            with self._cost_lock:
-                _projected_cost = self._total_cost + _est_min_cost
-                _current_cost = self._total_cost
-            if _projected_cost >= self._max_budget:
-                raise BudgetExceededError(
-                    f"Agent '{self.name}' would exceed budget before call: "
-                    f"${_current_cost:.4f} + est ${_est_min_cost:.4f} >= "
-                    f"${self._max_budget:.4f}",
-                    budget_type="cost",
-                    limit=self._max_budget,
-                    used=_current_cost,
-                    agent_id=self.name
-                )
+        self._require_budget_for_messages(messages, getattr(self, 'max_tokens', None))
 
         logger.debug("%s sending messages to LLM: %s", self.name, messages)
         
@@ -3566,23 +3576,8 @@ Your Role: {self.role}"""
 
         # Pre-call budget guard (parity with sync _chat_completion). Bots and
         # other async callers route through here, not _chat_completion.
-        if self._max_budget and self._on_budget_exceeded == "stop":
-            _est_min_cost = self._estimate_min_call_cost(
-                messages, getattr(self, 'max_tokens', None)
-            )
-            with self._cost_lock:
-                _projected_cost = self._total_cost + _est_min_cost
-                _current_cost = self._total_cost
-            if _projected_cost >= self._max_budget:
-                raise BudgetExceededError(
-                    f"Agent '{self.name}' would exceed budget before call: "
-                    f"${_current_cost:.4f} + est ${_est_min_cost:.4f} >= "
-                    f"${self._max_budget:.4f}",
-                    budget_type="cost",
-                    limit=self._max_budget,
-                    used=_current_cost,
-                    agent_id=self.name
-                )
+        hook_owner = self._planned_turn_hook_owner()
+        hook_owner._require_budget_for_messages(messages, getattr(self, 'max_tokens', None))
         
         # Trigger BEFORE_LLM hook (parity with sync _chat_completion). Without
         # this, hook-based features registered on BEFORE_LLM (e.g. PII
@@ -3590,7 +3585,6 @@ Your Role: {self.role}"""
         # async path. Only build the input if a hook is actually registered.
         _achat_start_time = time.time()
         from ..hooks import HookEvent, BeforeLLMInput
-        hook_owner = self._planned_turn_hook_owner()
         if hook_owner._hook_runner.registry.has_hooks(HookEvent.BEFORE_LLM):
             before_llm_input = BeforeLLMInput(
                 session_id=getattr(hook_owner, '_session_id', 'default'),

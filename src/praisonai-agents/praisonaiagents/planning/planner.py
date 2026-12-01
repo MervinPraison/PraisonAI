@@ -335,6 +335,7 @@ Provide a concise analysis that will help in creating an implementation plan.'''
         *,
         cancel_token=None,
         hook_owner=None,
+        tools=None,
     ) -> Plan:
         """
         Create an implementation plan for the given request.
@@ -346,11 +347,13 @@ Provide a concise analysis that will help in creating an implementation plan.'''
             context: Optional additional context
             cancel_token: Optional cancellation token for model and tool calls
             hook_owner: Agent whose BEFORE_LLM hooks apply to this request
+            tools: Optional run-level restriction on configured research tools
             
         Returns:
             Plan instance with steps
         """
         from ..agent.run_outcome import PROVIDER_BLOCK_REASONS
+        from ..errors import BudgetExceededError
 
         # Format the prompt
         prompt = self.PLANNING_PROMPT.format(
@@ -363,8 +366,18 @@ Provide a concise analysis that will help in creating an implementation plan.'''
         if self.verbose >= 2:
             logger.info(f"Creating plan for: {request[:100]}...")
             
-        agent = self._get_agent()
+        agent = self._get_agent() if tools is None or tools else None
         kwargs = {"cancel_token": cancel_token} if cancel_token is not None else {}
+        if agent is not None and tools is not None:
+            allowed = agent._turn_tool_names(tools)
+            research_tools = [
+                tool for name, tool in agent._iter_active_named_tools()
+                if name in allowed
+            ]
+            if research_tools:
+                kwargs["tools"] = research_tools
+            else:
+                agent = None
         if agent is not None:
             if hook_owner is None:
                 response = await agent.achat(prompt, **kwargs)
@@ -372,6 +385,8 @@ Provide a concise analysis that will help in creating an implementation plan.'''
                 response, blocked = await agent._achat_planned_prompt(prompt, hook_owner=hook_owner, **kwargs)
                 if blocked:
                     raise _PlanningResponseStopped()
+                if response is None and isinstance(agent._last_error, BudgetExceededError):
+                    raise agent._last_error
             stop_reason = agent.last_stop_reason
         else:
             if hook_owner is not None:
@@ -381,7 +396,18 @@ Provide a concise analysis that will help in creating an implementation plan.'''
                 prompt = request_kwargs.pop("prompt")
                 kwargs.update(request_kwargs)
             llm = self._get_llm()
-            response = await llm.get_response_async(prompt, **kwargs)
+            if hook_owner is None:
+                response = await llm.get_response_async(prompt, **kwargs)
+            else:
+                # Planning needs the complete plan. Use the non-streamed
+                # response so providers report the usage with the result.
+                llm_request = {"prompt": prompt, "stream": False, **kwargs}
+                hook_owner._require_budget_for_messages(
+                    hook_owner._custom_llm_hook_messages(llm_request),
+                    getattr(llm, "max_tokens", None),
+                )
+                with hook_owner._llm_usage_sink(llm, model=self.llm_model):
+                    response = await llm.get_response_async(**llm_request)
             stop_reason = getattr(llm, "_last_stop_reason", None)
         if stop_reason in PROVIDER_BLOCK_REASONS or response is None:
             raise _PlanningResponseStopped(stop_reason)

@@ -742,8 +742,14 @@ class ExecutionMixin:
         """Lazy load PlanningAgent for planning mode."""
         if self._planning_agent is None and self.planning:
             from ..planning import PlanningAgent
+            # Research tools are configured on the planner. Worker model
+            # options can otherwise add hosted tools after that filtering.
+            model_config = {
+                key: value for key, value in (self._llm_init_params or {}).items()
+                if key not in ("web_search", "web_fetch", "claude_memory")
+            }
             self._planning_agent = PlanningAgent(
-                llm=self._llm_init_params or self.llm,
+                llm=model_config or self.llm,
                 api_key=self.api_key,
                 read_only=self.plan_mode,
                 tools=self.planning_tools,
@@ -825,6 +831,8 @@ class ExecutionMixin:
         if not allowed:
             return failed(None, "The planning input was blocked by a BEFORE_AGENT hook")
         planning_kwargs = {"cancel_token": cancel} if cancel is not None else {}
+        if kwargs.get("tools") is not None:
+            planning_kwargs["tools"] = kwargs["tools"]
         try:
             plan = await self._get_planning_agent().create_plan(
                 request=planning_prompt, agents=[self], hook_owner=self, **planning_kwargs,
