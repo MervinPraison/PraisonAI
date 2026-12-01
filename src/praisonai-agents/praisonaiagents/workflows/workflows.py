@@ -3730,16 +3730,17 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
             if key != "default":
                 keys_by_label.setdefault(key.lower(), key)
 
-        def plain_label(text: str) -> str:
-            text = text.rstrip(".!").strip()
-            wrapper = re.fullmatch(r"""(\*\*|__|[`*_'"])(.+)\1""", text)
-            return wrapper[2].strip().rstrip(".!").strip() if wrapper else text
+        def label_forms(text: str) -> Tuple[str, str]:
+            bare = text.rstrip(".!").strip()
+            wrapper = re.fullmatch(r"""(\*\*|__|[`*_'"])(.+)\1""", bare, flags=re.DOTALL)
+            label = wrapper[2].strip() if wrapper else text
+            return label, label.rstrip(".!").strip()
 
         whole = prev_lower.strip()
         first_line = next(iter(whole.splitlines()), "").strip()
         prefix = first_line.partition(":")[0].strip()
-        candidates = (whole, first_line, plain_label(whole), plain_label(first_line),
-                      prefix, plain_label(prefix))
+        candidates = (whole, first_line, *label_forms(whole), *label_forms(first_line),
+                      prefix, *label_forms(prefix))
         key = next((keys_by_label[label] for label in candidates
                     if label and label in keys_by_label), None)
         if key is None:

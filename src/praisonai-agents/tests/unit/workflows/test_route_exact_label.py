@@ -56,6 +56,8 @@ def test_whole_output_label():
     ("reject!\nSee the evidence.", ("reject", "reject!"), "reject!"),
     ("_needs_review", ("needs_review", "_needs_review"), "_needs_review"),
     ("reject\nreview", ("reject", "reject\nreview"), "reject\nreview"),
+    ("**reject!**", ("reject", "reject!"), "reject!"),
+    ("**reject\nreview**", ("reject", "reject\nreview"), "reject\nreview"),
 ])
 def test_exact_route_precedence(output, labels, expected):
     assert _flow(output, labels) == [expected]
