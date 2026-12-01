@@ -54,8 +54,9 @@ class _ScheduledWakeTranscript:
 _scheduled_wake_transcript: "contextvars.ContextVar[Optional[_ScheduledWakeTranscript]]" = contextvars.ContextVar(
     "praisonai_scheduled_wake_transcript", default=None
 )
-# Autosave can run in an attended turn's context while the wake is provisional.
-_scheduled_wake_autosaves: dict[int, _ScheduledWakeTranscript] = {}
+# Attended turns can reach persistence while a wake is provisional.
+_scheduled_wake_transcripts: dict[int, _ScheduledWakeTranscript] = {}
+_compaction_wake_epoch = contextvars.ContextVar("praisonai_compaction_wake_epoch", default=None)
 _live_turns_lock = threading.Lock()
 _auto_memory_init_lock = threading.Lock()
 
@@ -515,10 +516,9 @@ class MemoryMixin:
         token = _scheduled_wake_transcript.set(pending)
         owned_token = _active_turn_owned.set(pending.owned_messages)
         _register_live_turn(pending.owned_messages, scheduled_wake=True)
-        manages_auto_save = bool(self.auto_save)
-        if manages_auto_save:
-            with self._auto_save_lock, _live_turns_lock:
-                _scheduled_wake_autosaves[id(self)] = pending
+        with self._auto_save_lock, _live_turns_lock:
+            _scheduled_wake_transcripts[id(self)] = pending
+            self._scheduled_wake_epoch = getattr(self, "_scheduled_wake_epoch", 0) + 1
         try:
             yield pending
         finally:
@@ -539,11 +539,31 @@ class MemoryMixin:
                         write()
             finally:
                 _unregister_live_turn(pending.owned_messages)
-                if manages_auto_save:
-                    with self._auto_save_lock, _live_turns_lock:
-                        _scheduled_wake_autosaves.pop(id(self), None)
-                    if pending.auto_save_requested:
-                        self._auto_save_session()
+                with self._auto_save_lock, _live_turns_lock:
+                    _scheduled_wake_transcripts.pop(id(self), None)
+                if pending.auto_save_requested:
+                    self._auto_save_session()
+
+    @contextlib.contextmanager
+    def _track_compaction_wake_overlap(self):
+        """Remember if a turn can observe provisional history while building context."""
+        with _live_turns_lock:
+            epoch = None if id(self) in _scheduled_wake_transcripts else getattr(self, "_scheduled_wake_epoch", 0)
+        token = _compaction_wake_epoch.set((self, epoch))
+        try:
+            yield
+        finally:
+            _compaction_wake_epoch.reset(token)
+
+    def _compaction_overlaps_scheduled_wake(self) -> bool:
+        with _live_turns_lock:
+            if id(self) in _scheduled_wake_transcripts:
+                return True
+            scope = _compaction_wake_epoch.get()
+            return (
+                scope is not None and scope[0] is self
+                and scope[1] != getattr(self, "_scheduled_wake_epoch", 0)
+            )
 
     def _pending_scheduled_transcript(self):
         pending = _scheduled_wake_transcript.get()
@@ -1373,7 +1393,7 @@ class MemoryMixin:
             self._auto_save_lock = lock
         with lock:
             with _live_turns_lock:
-                pending = _scheduled_wake_autosaves.get(id(self))
+                pending = _scheduled_wake_transcripts.get(id(self))
                 if pending is not None:
                     pending.auto_save_requested = True
                     return

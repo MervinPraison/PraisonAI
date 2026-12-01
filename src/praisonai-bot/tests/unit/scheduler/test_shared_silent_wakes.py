@@ -181,6 +181,56 @@ async def test_wake_checkpoint_keeps_later_attended_messages_on_resume(scenario,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("finish_wake_before_write", [False, True])
+async def test_attended_checkpoint_excludes_provisional_wake_history(
+    scenario, monkeypatch, finish_wake_before_write,
+):
+    from praisonaiagents.context.policy import CompactionRoute
+
+    agent, worker, executor, delivered, _ = scenario(["NO_REPLY", "attended answer"])
+    job = Job(delivery=Delivery())
+    store = agent._session_store
+    assert store.append_compaction_checkpoint("shared", "Earlier checkpoint")
+    entered = Event()
+    release = Event()
+    original = worker._completion_with_retry
+
+    def pause_wake(**kwargs):
+        response = original(**kwargs)
+        entered.set()
+        assert release.wait(timeout=10)
+        return response
+
+    monkeypatch.setattr(worker, "_completion_with_retry", pause_wake)
+    wake = asyncio.create_task(executor._execute_one(job))
+    summarized = []
+
+    async def compact_attended(messages, **kwargs):
+        summarized.extend(m["content"] for m in messages)
+        if finish_wake_before_write:
+            release.set()
+            await wake
+        summary = " | ".join(summarized)
+        await asyncio.to_thread(agent._persist_compaction_checkpoint, SimpleNamespace(summary=summary))
+        return CompactionRoute.COMPACT_NEEDED, [{"role": "system", "content": summary}, *messages]
+
+    monkeypatch.setattr(agent, "_compute_context_budget_and_route_async", compact_attended)
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        assert await agent.achat("attended question") == "attended answer"
+    finally:
+        release.set()
+        await wake
+
+    assert job.message in summarized
+    assert delivered == []
+    assert [m["content"] for m in store.get_working_history("shared")] == [
+        "Earlier checkpoint", "attended question", "attended answer",
+    ]
+    assert all(job.message not in m["content"] for m in agent.chat_history)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("wake_reply", ["NO_REPLY", "wake update"])
 @pytest.mark.parametrize("save_target", ["archive", "shared"])
 async def test_auto_save_waits_for_shared_wake_to_finish(scenario, monkeypatch, wake_reply, save_target):
