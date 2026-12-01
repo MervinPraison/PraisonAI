@@ -378,6 +378,16 @@ class AppendTodoStreamer:
             await self._task
         self._closed = True
 
+    async def abort(self) -> None:
+        """Discard pending progress when a turn fails or is cancelled."""
+        self._closed = True
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+
 
 class DraftStreamer:
     """
@@ -413,12 +423,16 @@ class DraftStreamer:
         config: StreamingConfig,
         rate_limiter: Optional[Any] = None,
         platform: str = "",
+        reply_to: Optional[str] = None,
+        thread_id: Optional[str] = None,
     ):
         self._adapter = adapter
         self._channel_id = channel_id
         self._config = config
         self._rate_limiter = rate_limiter
         self._platform = platform
+        self._reply_to = reply_to
+        self._thread_id = thread_id
         
         # State
         self._message_id: Optional[str] = None
@@ -536,7 +550,7 @@ class DraftStreamer:
         
         # Send placeholder
         placeholder = self._config.placeholder_text
-        message_info = await self._adapter.send_message(self._channel_id, placeholder)
+        message_info = await self._send_message(placeholder)
         
         # Extract message ID - adapt to different bot adapter formats
         if hasattr(message_info, 'message_id'):
@@ -552,6 +566,14 @@ class DraftStreamer:
         self._last_edit_time = time.monotonic()
         logger.debug("DraftStreamer started, placeholder sent with message_id=%s", self._message_id)
         return self._message_id
+
+    async def _send_message(self, content: str) -> Any:
+        kwargs = {}
+        if self._reply_to is not None:
+            kwargs["reply_to"] = self._reply_to
+        if self._thread_id is not None:
+            kwargs["thread_id"] = self._thread_id
+        return await self._adapter.send_message(self._channel_id, content, **kwargs)
     
     async def _push_status_text(self, text: str) -> None:
         """Push a textual status line; skips unchanged lines (no API cost).
@@ -693,7 +715,7 @@ class DraftStreamer:
                 await asyncio.sleep(delay)
             await self._perform_update()
             self._pending_update = False
-            if self._todo_dirty and self._fail_streak == 0:
+            if self._todo_dirty and self._progressive:
                 await self._schedule_update()
         
         # Cancel existing update task if any
@@ -758,14 +780,20 @@ class DraftStreamer:
         else:
             return None  # Should not happen
         
-        if self._todo_lines:
-            content = "\n".join(self._todo_lines) + "\n\n" + content
-
         # Scrub secrets/credential-shaped tokens from the streamed draft before
         # it is edited into the live message (Issue #5055). Runs before the text
         # limit so a mask cannot be split across the truncation boundary. Passes
         # the adapter so an injected redactor / opt-out governs this seam too.
         content = redact_outbound_text(content, self._adapter)
+        if self._todo_lines:
+            todos = redact_outbound_text("\n".join(self._todo_lines), self._adapter)
+            if self._text_limit > 0 and _calculate_length(todos + "\n\n" + content, self._length_unit) > self._text_limit:
+                todo_budget = max(0, self._text_limit // 2 - 2)
+                todos = _fit_prefix(todos, todo_budget, self._length_unit)
+                content_budget = self._text_limit - _calculate_length(todos, self._length_unit) - (2 if todos else 0)
+                content = _fit_prefix(content, content_budget, self._length_unit)
+            if todos:
+                content = todos + "\n\n" + content
         
         # Apply text limit if configured
         if self._text_limit > 0 and _calculate_length(content, self._length_unit) > self._text_limit:
@@ -808,10 +836,10 @@ class DraftStreamer:
             )
             
         except Exception as e:  # noqa: BLE001 - adapter boundary; classify & back off
-            self._todo_dirty = False
-            self._handle_edit_failure(e)
+            retry = self._handle_edit_failure(e)
+            self._todo_dirty = self._todo_dirty and retry
     
-    def _handle_edit_failure(self, err: Exception) -> None:
+    def _handle_edit_failure(self, err: Exception) -> bool:
         """Adaptively back off on recoverable edit failures.
         
         On flood/429/transient errors, widen the edit interval (capped) and
@@ -843,6 +871,8 @@ class DraftStreamer:
                 )
         else:
             logger.warning("DraftStreamer update failed (non-recoverable): %s", err)
+            return False
+        return self._progressive
     
     async def abort(self) -> None:
         """Stop pending updates and remove the placeholder without a final reply."""
@@ -915,7 +945,7 @@ class DraftStreamer:
         # receives the completed answer regardless of the progressive path taken.
         if not delivered:
             try:
-                await self._adapter.send_message(self._channel_id, chunks[0])
+                await self._send_message(chunks[0])
                 delivered = True
             except Exception as send_exc:  # noqa: BLE001 - last-resort delivery fallback
                 logger.warning(
@@ -929,7 +959,7 @@ class DraftStreamer:
             if self._rate_limiter:
                 await self._rate_limiter.acquire(self._channel_id)
             try:
-                await self._adapter.send_message(self._channel_id, chunk)
+                await self._send_message(chunk)
             except Exception as chunk_exc:  # noqa: BLE001 - keep delivering remaining chunks
                 delivered = False
                 logger.warning("DraftStreamer follow-on chunk send failed: %s", chunk_exc)

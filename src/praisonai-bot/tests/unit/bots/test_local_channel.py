@@ -124,6 +124,33 @@ def test_local_turn_hides_todos_when_disabled():
     assert out.getvalue().count("final reply") == 1
 
 
+def test_cancelled_local_turn_discards_pending_progress():
+    from praisonai_bot.bots._streaming import StreamingConfig, StreamingMode
+    from praisonaiagents.streaming.events import StreamEvent, StreamEventType
+
+    out = io.StringIO()
+    bot = LocalBot(stdout=out)
+    bot.set_agent(_Agent())
+    bot.configure_streaming(StreamingConfig(mode=StreamingMode.PROGRESS, min_interval=60))
+
+    async def chat(agent, user_id, content, **kwargs):
+        callback = kwargs["stream_callback"]
+        await callback(StreamEvent(type=StreamEventType.TODO_UPDATED, metadata={
+            "todos": [{"task": "first", "status": "pending"}],
+        }))
+        await asyncio.sleep(0)
+        await callback(StreamEvent(type=StreamEventType.TODO_UPDATED, metadata={
+            "todos": [{"task": "late", "status": "pending"}],
+        }))
+        raise asyncio.CancelledError()
+
+    bot._session.chat = chat
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(bot._handle_line("hello"))
+    assert "first" in out.getvalue()
+    assert "late" not in out.getvalue()
+
+
 def test_deliver_local_routes_through_router(monkeypatch):
     """``deliver="local:local"`` resolves and writes to stdout via the router."""
     from praisonai_bot.bots import BotOS

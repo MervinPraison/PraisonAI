@@ -243,7 +243,7 @@ def test_gateway_telegram_streams_and_sends_final_text_once(fake_ptb, monkeypatc
         try:
             handler = next(h for h in fake_ptb.handlers if isinstance(h, MessageHandler)
                            and h.callback.__name__ == "handle_message")
-            message = MagicMock(voice=None, audio=None, chat_id=4242, message_id=7)
+            message = MagicMock(voice=None, audio=None, chat_id=4242, message_id=7, message_thread_id=99)
             message.chat.type = "private"
             message.chat.id = 4242
             await handler.callback(SimpleNamespace(message=message), None)
@@ -253,8 +253,28 @@ def test_gateway_telegram_streams_and_sends_final_text_once(fake_ptb, monkeypatc
 
     bot = asyncio.run(run())
     assert any("Plan" in call.args[2] for call in bot.edit_message.await_args_list)
+    assert bot.send_message.await_args_list[0].kwargs == {"reply_to": "7", "thread_id": "99"}
     assert bot.edit_message.await_args_list[-1].args[2] == "Answer"
     assert bot._send_response_with_media.await_args.kwargs["text_already_delivered"] is True
+
+
+def test_telegram_stream_sends_all_chunks_to_original_topic(fake_ptb):
+    from praisonai_bot.bots._streaming import DraftStreamer, StreamingConfig, StreamingMode
+
+    async def run():
+        bot = TelegramBot(token="123:abc", config=BotConfig(token="123:abc"))
+        bot._application = fake_ptb
+        fake_ptb.bot.send_message = AsyncMock(return_value=SimpleNamespace(message_id=5))
+        bot.edit_message = AsyncMock(side_effect=RuntimeError("edit failed"))
+        streamer = DraftStreamer(bot, "4242", StreamingConfig(mode=StreamingMode.DRAFT), reply_to="7", thread_id="99")
+        await streamer.start()
+        await streamer.finalize("x" * 5000)
+
+    asyncio.run(run())
+    calls = fake_ptb.bot.send_message.await_args_list
+    assert len(calls) >= 3
+    assert all(call.kwargs["reply_to_message_id"] == 7 for call in calls)
+    assert all(call.kwargs["message_thread_id"] == 99 for call in calls)
 
 
 def test_gateway_telegram_stream_error_removes_placeholder(fake_ptb, monkeypatch):

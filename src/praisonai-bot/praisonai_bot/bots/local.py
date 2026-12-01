@@ -393,6 +393,7 @@ class LocalBot(ChatCommandMixin, MessageHookMixin):
                 progress = AppendTodoStreamer(
                     self, lambda text: self.send_message(_LOCAL_CHAT_ID, text), streaming
                 ) if streaming and streaming.mode != StreamingMode.OFF else None
+                completed = False
                 try:
                     response = await self._session.chat(
                         self._agent, _LOCAL_USER_ID, content,
@@ -402,9 +403,13 @@ class LocalBot(ChatCommandMixin, MessageHookMixin):
                         account=getattr(self.config, "account", "default"),
                         stream_callback=progress.on_event if progress else None,
                     )
+                    completed = True
                 finally:
                     if progress:
-                        await progress.close()
+                        if completed:
+                            await progress.close()
+                        else:
+                            await progress.abort()
                 if response:
                     send_result = self.fire_message_sending(_LOCAL_CHAT_ID, str(response))
                     if not send_result["cancel"]:

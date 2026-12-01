@@ -10948,7 +10948,10 @@ class WebSocketGateway:
                     if stream_config and stream_config.mode != StreamingMode.OFF:
                         streamer = DraftStreamer(bot, str(chat_id), stream_config,
                                                  rate_limiter=bot._rate_limiter,
-                                                 platform="telegram")
+                                                 platform="telegram",
+                                                 reply_to=str(update.message.message_id),
+                                                 thread_id=str(update.message.message_thread_id)
+                                                 if getattr(update.message, "message_thread_id", None) else None)
                         await streamer.start()
                         _session_ids["stream_callback"] = streamer.on_event
 

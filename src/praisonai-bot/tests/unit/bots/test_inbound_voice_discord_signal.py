@@ -157,3 +157,36 @@ def test_signal_group_streams_todos_before_final_reply():
     assert "Gather" in calls[0].args[1]
     assert calls[1].args[1] == "final reply"
     assert all(call.kwargs["group"] is True for call in calls)
+
+
+def test_cancelled_signal_turn_discards_pending_progress():
+    from unittest.mock import AsyncMock
+    import pytest
+    from praisonai_bot.bots.signal import SignalBot
+    from praisonai_bot.bots._streaming import StreamingConfig, StreamingMode
+    from praisonaiagents.streaming.events import StreamEvent, StreamEventType
+
+    bot = SignalBot(account="+15550000000")
+    bot.set_agent(object())
+    bot.send_message = AsyncMock()
+    bot.configure_streaming(StreamingConfig(mode=StreamingMode.PROGRESS, min_interval=60))
+
+    async def chat(agent, user_id, content, **kwargs):
+        callback = kwargs["stream_callback"]
+        await callback(StreamEvent(type=StreamEventType.TODO_UPDATED, metadata={
+            "todos": [{"task": "first", "status": "pending"}],
+        }))
+        await asyncio.sleep(0)
+        await callback(StreamEvent(type=StreamEventType.TODO_UPDATED, metadata={
+            "todos": [{"task": "late", "status": "pending"}],
+        }))
+        raise asyncio.CancelledError()
+
+    bot._session.chat = chat
+    with pytest.raises(asyncio.CancelledError):
+        _run(bot._handle_envelope({"envelope": {
+            "source": "+15559999999",
+            "dataMessage": {"message": "hello", "groupInfo": {"groupId": "group"}},
+        }}))
+    bot.send_message.assert_awaited_once()
+    assert "first" in bot.send_message.await_args.args[1]

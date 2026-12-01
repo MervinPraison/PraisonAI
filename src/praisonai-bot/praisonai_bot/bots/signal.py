@@ -465,6 +465,7 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 progress = AppendTodoStreamer(
                     self, lambda text: self.send_message(chat_id, text, group=is_group), streaming
                 ) if streaming and streaming.mode != StreamingMode.OFF else None
+                completed = False
                 try:
                     response = await self._session.chat(
                         self._agent, source, content,
@@ -474,9 +475,13 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                         account=getattr(self.config, "account", "default"),
                         stream_callback=progress.on_event if progress else None,
                     )
+                    completed = True
                 finally:
                     if progress:
-                        await progress.close()
+                        if completed:
+                            await progress.close()
+                        else:
+                            await progress.abort()
                 if response:
                     send_result = self.fire_message_sending(chat_id, str(response))
                     if not send_result["cancel"]:
