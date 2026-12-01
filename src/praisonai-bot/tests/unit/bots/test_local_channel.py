@@ -102,6 +102,28 @@ def test_local_turn_streams_todos_before_final_reply():
     assert out.getvalue().index("Gather") < out.getvalue().index("final reply")
 
 
+def test_local_turn_hides_todos_when_disabled():
+    from praisonai_bot.bots._streaming import StreamingConfig, StreamingMode
+    from praisonaiagents.streaming.events import StreamEvent, StreamEventType
+
+    out = io.StringIO()
+    bot = LocalBot(stdout=out)
+    bot.set_agent(_Agent())
+    bot.configure_streaming(StreamingConfig(mode=StreamingMode.PROGRESS, show_todos=False))
+
+    async def chat(agent, user_id, content, **kwargs):
+        await kwargs["stream_callback"](StreamEvent(
+            type=StreamEventType.TODO_UPDATED,
+            metadata={"todos": [{"task": "hidden step", "status": "pending"}]},
+        ))
+        return "final reply"
+
+    bot._session.chat = chat
+    asyncio.run(bot._handle_line("hello"))
+    assert "hidden step" not in out.getvalue()
+    assert out.getvalue().count("final reply") == 1
+
+
 def test_deliver_local_routes_through_router(monkeypatch):
     """``deliver="local:local"`` resolves and writes to stdout via the router."""
     from praisonai_bot.bots import BotOS
