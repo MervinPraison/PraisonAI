@@ -21,6 +21,7 @@ from ._lazy_display import _get_console, _get_live, _get_display_functions
 from .turn_lock import serial_aturn
 
 logger = logging.getLogger(__name__)
+_PLANNING_FAILED = "planning_failed"
 
 # A tool's compact model-facing view (ToolResult.model_output / to_model_output),
 # resolved from the raw result in _execute_tool_async_impl and swapped in by
@@ -409,8 +410,9 @@ class ExecutionMixin:
         the LLM ``finish_reason``/refusal signal — in which case the specific,
         actionable terminal reason (``content_filtered | refused |
         length_truncated``) is surfaced instead of a silent empty ``completed``.
-        Any other stop reason (``completed``/``max_steps``/unknown) preserves the
-        existing ``completed`` semantics, so behaviour is unchanged on success.
+        A failed planned turn also keeps its failure classification. Other
+        stop reasons (``completed``/``max_steps``/unknown) preserve the existing
+        ``completed`` semantics.
         """
         from .run_outcome import RunOutcome, PROVIDER_BLOCK_REASONS
         output = str(result) if result is not None else None
@@ -425,6 +427,8 @@ class ExecutionMixin:
             reason = None
         if reason in PROVIDER_BLOCK_REASONS:
             return RunOutcome(reason=reason, output=output)
+        if reason == _PLANNING_FAILED:
+            return RunOutcome.from_exception(self._last_error, output=output)
         return RunOutcome.completed(output=output)
 
     def run(self, prompt: str, **kwargs: Any) -> Optional[Union[str, "BaseModel"]]:
@@ -739,32 +743,64 @@ class ExecutionMixin:
 
     @serial_aturn
     async def _astart_with_planning(self, prompt: str, **kwargs):
-        """Create and execute a plan using cancellable async calls."""
-        from .run_outcome import PROVIDER_BLOCK_REASONS
+        """Own cancellation for planning and all the turns it starts."""
+        explicit = kwargs.get("cancel_token") is not None
+        source = kwargs["cancel_token"] if explicit else getattr(self, "interrupt_controller", None)
+        cancel = self._turn_cancel_token(source, explicit=explicit)
+        if cancel is not None:
+            kwargs["cancel_token"] = cancel
+        try:
+            return await self._aexecute_plan(prompt, cancel, **kwargs)
+        finally:
+            if cancel is not None:
+                if cancel.timed_out:
+                    self._last_stop_reason = "timeout"
+                cancel.close()
 
-        cancel = kwargs.get("cancel_token")
-        if cancel is None:
-            cancel = getattr(self, "interrupt_controller", None)
+    async def _aexecute_plan(self, prompt, cancel, **kwargs):
+        from .run_outcome import PROVIDER_BLOCK_REASONS
+        from ..planning.planner import _PlanningResponseStopped
+
         def check_cancelled():
-            if cancel is not None and getattr(cancel, "is_set", lambda: False)():
-                reason = getattr(cancel, "reason", None) or "user"
-                raise InterruptedError(f"Agent chat cancelled: {reason}")
+            if cancel is not None:
+                cancel.check()
+
+        def failed(result, message):
+            self._last_stop_reason = _PLANNING_FAILED
+            self._last_error = self._last_error or RuntimeError(message)
+            return result
 
         async def execute_prompt(step_prompt):
+            self._last_error = None
+            self._last_guardrail_error = None
             result = await self.achat(step_prompt, **kwargs)
             check_cancelled()
+            if self.last_stop_reason not in PROVIDER_BLOCK_REASONS:
+                if self._last_guardrail_error is not None:
+                    return failed(result, "A planned turn was blocked by a guardrail")
+                if result is None:
+                    return failed(result, "A planned turn did not complete")
             return result
 
         check_cancelled()
+        self._last_stop_reason = "completed"
+        self._last_error = None
         planning_prompt = self._resolve_skill_invocation(prompt)
         allowed, planning_prompt = await self._aprepare_guarded_prompt(planning_prompt)
         check_cancelled()
         if not allowed:
-            return planning_prompt
+            return failed(planning_prompt, "The planning input was blocked by a guardrail")
         planning_kwargs = {"cancel_token": cancel} if cancel is not None else {}
-        plan = await self._get_planning_agent().create_plan(
-            request=planning_prompt, agents=[self], **planning_kwargs,
-        )
+        try:
+            plan = await self._get_planning_agent().create_plan(
+                request=planning_prompt, agents=[self], **planning_kwargs,
+            )
+        except _PlanningResponseStopped as stopped:
+            check_cancelled()
+            if stopped.reason in PROVIDER_BLOCK_REASONS:
+                self._last_stop_reason = stopped.reason
+                return None
+            return failed(None, str(stopped))
         check_cancelled()
         if not plan or not plan.steps:
             return await execute_prompt(prompt)
@@ -776,7 +812,7 @@ class ExecutionMixin:
             if context:
                 step_prompt = f"{step.description}\n\nContext from previous steps:\n{context}"
             result = await execute_prompt(step_prompt)
-            if self.last_stop_reason in PROVIDER_BLOCK_REASONS:
+            if self.last_stop_reason in (*PROVIDER_BLOCK_REASONS, _PLANNING_FAILED):
                 return result
             results.append({"step": i, "description": step.description, "result": result})
             context += f"\n\nStep {i} result: {result if result else 'No result'}"

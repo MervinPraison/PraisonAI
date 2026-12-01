@@ -17,7 +17,16 @@ import json
 from praisonaiagents._logging import get_logger
 from typing import List, Optional, Dict, Any, TYPE_CHECKING
 
+from ..errors import PraisonAIError
 from .plan import Plan, PlanStep
+
+
+class _PlanningResponseStopped(PraisonAIError):
+    """A model stopped before producing a plan."""
+
+    def __init__(self, reason=None):
+        super().__init__("The planning model did not produce a plan")
+        self.reason = reason
 
 # Define READ_ONLY_TOOLS locally to avoid circular import
 READ_ONLY_TOOLS = [
@@ -312,6 +321,8 @@ Provide a concise analysis that will help in creating an implementation plan.'''
         Returns:
             Plan instance with steps
         """
+        from ..agent.run_outcome import PROVIDER_BLOCK_REASONS
+
         # Format the prompt
         prompt = self.PLANNING_PROMPT.format(
             request=request,
@@ -327,8 +338,13 @@ Provide a concise analysis that will help in creating an implementation plan.'''
         kwargs = {"cancel_token": cancel_token} if cancel_token is not None else {}
         if agent is not None:
             response = await agent.achat(prompt, **kwargs)
+            stop_reason = agent.last_stop_reason
         else:
-            response = await self._get_llm().get_response_async(prompt, **kwargs)
+            llm = self._get_llm()
+            response = await llm.get_response_async(prompt, **kwargs)
+            stop_reason = getattr(llm, "_last_stop_reason", None)
+        if stop_reason in PROVIDER_BLOCK_REASONS or response is None:
+            raise _PlanningResponseStopped(stop_reason)
         
         # Parse response into Plan
         plan = self._parse_plan_response(response)

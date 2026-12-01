@@ -5,8 +5,10 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from praisonaiagents import Agent
+from praisonaiagents import Agent, ExecutionConfig
+from praisonaiagents.agent.interrupt import InterruptController
 from praisonaiagents.config import PlanningConfig
+from praisonaiagents.hooks import HookEvent, HookResult
 from praisonaiagents.model_harness.scripted import ScriptedModel, ScriptedReply
 
 
@@ -155,6 +157,126 @@ async def test_async_planning_validates_input_before_the_first_model_call(isolat
 
     assert await agent.arun("blocked prompt") == await agent.achat("blocked prompt")
     assert planner.request_count == worker.request_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_when", ["idle", "planning"])
+async def test_pending_interrupt_only_cancels_one_planning_run(isolated_home, monkeypatch, cancel_when):
+    controller = InterruptController()
+    worker = ScriptedModel(["finished"])
+    planner = ScriptedModel(['{"steps": [{"description": "Run the step"}]}'])
+    agent = Agent(
+        instructions="Verify the report", model=worker, planning=True,
+        output="silent", rules=False, interrupt_controller=controller,
+    )
+    planning_agent = agent._get_planning_agent()
+    planning_agent._llm = planner
+
+    async def request_interrupt(**kwargs):
+        controller.request("cancel one run")
+        return planning_agent._parse_plan_response('{"steps": [{"description": "Run the step"}]}')
+
+    with monkeypatch.context() as patch:
+        if cancel_when == "idle":
+            controller.request("cancel one run")
+        else:
+            patch.setattr(planning_agent, "create_plan", request_interrupt)
+        outcome = await agent.astart("Cancel this run", return_outcome=True)
+    assert outcome.reason == "cancelled"
+    assert planner.request_count == worker.request_count == 0
+
+    assert await agent.arun("Verify the report") == "finished"
+    assert planner.request_count == worker.request_count == 1
+
+
+@pytest.mark.asyncio
+async def test_planning_and_steps_share_one_execution_deadline(isolated_home, monkeypatch):
+    worker = ScriptedModel(["must not run"])
+    agent = Agent(
+        instructions="Verify the report", model=worker, planning=True,
+        output="silent", rules=False, execution=ExecutionConfig(max_execution_time=1),
+    )
+    planner = agent._get_planning_agent()
+    parse_plan = planner._parse_plan_response
+
+    async def slow_plan(**kwargs):
+        await asyncio.sleep(1.1)
+        return parse_plan('{"steps": [{"description": "Run the step"}]}')
+
+    monkeypatch.setattr(planner, "create_plan", slow_plan)
+    outcome = await agent.astart("Prepare the report", return_outcome=True)
+
+    assert outcome.reason == "cancelled"
+    assert agent.last_stop_reason == "timeout"
+    assert worker.request_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocking", ["guardrail", "hook"])
+async def test_blocked_step_stops_the_plan(isolated_home, blocking):
+    class RejectStep:
+        def validate_input(self, content, **kwargs):
+            return (False, "first step blocked") if content == "First" else (True, content)
+
+        def validate_output(self, content, **kwargs):
+            return True, content
+
+    worker = ScriptedModel(["unexpected second step", "unexpected report"])
+    planner = ScriptedModel(['{"steps": [{"description": "First"}, {"description": "Second"}]}'])
+    agent = Agent(
+        instructions="Verify the report", model=worker, planning=True,
+        output="silent", rules=False, guardrails=RejectStep() if blocking == "guardrail" else None,
+    )
+    agent._get_planning_agent()._llm = planner
+    hook_id = None
+    hook_prompts = []
+    if blocking == "hook":
+        def reject(data):
+            hook_prompts.append(data.prompt)
+            return HookResult.block("step blocked")
+
+        hook_id = agent._hook_runner.registry.register_function(HookEvent.BEFORE_AGENT, reject)
+
+    try:
+        outcome = await agent.astart("Prepare the report", return_outcome=True, stream=False)
+    finally:
+        if hook_id is not None:
+            agent._hook_runner.registry.unregister(hook_id)
+
+    assert outcome.reason == "failed"
+    assert "unexpected" not in (outcome.output or "")
+    assert worker.request_count == 0
+    if blocking == "hook":
+        assert hook_prompts == ["First"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_tools", [False, True])
+async def test_planner_provider_block_stops_before_worker(isolated_home, with_tools):
+    def read_catalog() -> str:
+        """Read the catalog."""
+        return "catalog"
+
+    worker = ScriptedModel(["must not run"])
+    planner_model = ScriptedModel([ScriptedReply(text="", finish_reason="content_filter")])
+    agent = Agent(
+        instructions="Verify the report", model=worker, output="silent", rules=False,
+        planning=PlanningConfig(tools=[read_catalog]) if with_tools else True,
+    )
+    planner = agent._get_planning_agent()
+    if with_tools:
+        planner._agent = Agent(
+            instructions="Research the plan", model=planner_model, tools=[read_catalog],
+            output="silent", rules=False,
+        )
+    else:
+        planner._llm = planner_model
+
+    outcome = await agent.astart("Prepare the report", return_outcome=True, stream=False)
+
+    assert outcome.reason == "content_filtered"
+    assert planner_model.request_count == 1
+    assert worker.request_count == 0
 
 
 @pytest.mark.asyncio

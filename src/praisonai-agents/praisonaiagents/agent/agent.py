@@ -3312,7 +3312,7 @@ Summary:"""
         (``"content_filtered" | "refused" | "length_truncated"``) derived from the
         LLM ``finish_reason``/refusal signal, ``"timeout"`` (the turn passed
         ``ExecutionConfig.max_execution_time`` or the ``run_autonomous``
-        deadline), or ``"error"``. Lets CLI/CI callers
+        deadline), ``"planning_failed"`` (a planned turn failed), or ``"error"``. Lets CLI/CI callers
         branch on the terminal reason instead of parsing a magic string. Reads
         from whichever backend (OpenAI-native or LiteLLM) executed the last turn.
         """
