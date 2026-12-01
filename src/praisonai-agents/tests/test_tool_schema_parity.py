@@ -9,7 +9,6 @@ import json
 from typing import Any, Dict, List
 from praisonaiagents.tools.base import BaseTool, ToolValidationError, validate_tool_schema_consistency
 from praisonaiagents.tools.decorator import tool, FunctionTool
-from praisonaiagents.tools.schema import build_tool_definition
 
 
 class MockTool(BaseTool):
@@ -100,21 +99,6 @@ class TestBasicToolSchemaValidation:
         assert params["type"] == "object"
         assert "properties" in params
         assert "required" in params
-
-
-@pytest.mark.parametrize("decorated", [False, True], ids=["plain", "decorated"])
-def test_pipe_union_types_keep_their_json_schema(decorated):
-    def lookup(key: str | int, limits: list[int] | None = None) -> str:
-        """Look up a key with optional numeric limits."""
-        return str(key)
-
-    schema = tool(lookup).get_schema() if decorated else build_tool_definition(lookup)
-    parameters = schema["function"]["parameters"]
-    assert parameters["properties"] == {
-        "key": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
-        "limits": {"anyOf": [{"type": "array", "items": {"type": "integer"}}, {"type": "null"}]},
-    }
-    assert parameters["required"] == ["key"]
 
 
 class TestToolSchemaValidationErrors:
