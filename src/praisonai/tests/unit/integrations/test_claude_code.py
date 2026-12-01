@@ -279,7 +279,7 @@ class TestClaudeCodeSDKToolRestrictions:
     """The SDK path must forward the same tool restrictions as the CLI path."""
 
     @staticmethod
-    def _run_sdk(monkeypatch, **kwargs):
+    def _run_sdk(monkeypatch, tmp_path, **kwargs):
         import asyncio
         import types
 
@@ -304,13 +304,13 @@ class TestClaudeCodeSDKToolRestrictions:
         monkeypatch.setattr(cc_mod, "ClaudeAgentOptions", SpyClaudeAgentOptions, raising=False)
         monkeypatch.setattr(cc_mod, "claude_query", spy_claude_query, raising=False)
 
-        integration = ClaudeCodeIntegration(workspace="/tmp", **kwargs)
-        result = asyncio.run(integration._execute_sdk("inspect repository"))
+        integration = ClaudeCodeIntegration(workspace=str(tmp_path), use_sdk=True, **kwargs)
+        result = asyncio.run(integration.execute("inspect repository"))
         return integration, captured["options"], result
 
-    def test_disallowed_tools_forwarded_like_cli(self, monkeypatch):
+    def test_disallowed_tools_forwarded_like_cli(self, monkeypatch, tmp_path):
         integration, options, result = self._run_sdk(
-            monkeypatch, allowed_tools=["Read", "Bash"], disallowed_tools=["Bash"]
+            monkeypatch, tmp_path, allowed_tools=["Read", "Bash"], disallowed_tools=["Bash"]
         )
 
         cmd = integration._build_command("inspect repository")
@@ -320,8 +320,8 @@ class TestClaudeCodeSDKToolRestrictions:
         assert options["disallowed_tools"] == ["Bash"]
         assert result == "ok"
 
-    def test_no_restrictions_leaves_sdk_defaults(self, monkeypatch):
-        integration, options, _ = self._run_sdk(monkeypatch)
+    def test_no_restrictions_leaves_sdk_defaults(self, monkeypatch, tmp_path):
+        integration, options, _ = self._run_sdk(monkeypatch, tmp_path)
 
         cmd = integration._build_command("inspect repository")
         assert "--allowedTools" not in cmd

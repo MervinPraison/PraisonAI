@@ -286,7 +286,7 @@ class ClaudeCodeIntegration(BaseCLIIntegration):
         # same restriction instead of silently dropping it.
         if self.disallowed_tools:
             sdk_options.disallowed_tools = self.disallowed_tools
-        
+
         if self.skip_permissions:
             sdk_options.permission_mode = 'acceptEdits'
         
