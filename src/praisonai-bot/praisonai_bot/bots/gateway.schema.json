@@ -925,6 +925,11 @@
           "title": "Mode",
           "type": "string"
         },
+        "show_todos": {
+          "default": true,
+          "title": "Show Todos",
+          "type": "boolean"
+        },
         "min_interval": {
           "default": 1.5,
           "title": "Min Interval",
@@ -2148,13 +2153,13 @@
           "additionalProperties": {
             "anyOf": [
               {
-                "type": "string"
-              },
-              {
                 "items": {
                   "type": "string"
                 },
                 "type": "array"
+              },
+              {
+                "type": "string"
               }
             ]
           },
