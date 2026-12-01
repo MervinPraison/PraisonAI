@@ -3077,7 +3077,10 @@ def _wire_subagent_delegation(
         allowed_agents=list(descriptions.keys()),
         resolvable_agents=descriptions,
     )
-    agent_config["tools"] = list(agent_config.get("tools") or []) + [tool]
+    companions = list(tool.get("companion_tools") or [])
+    if not companions and tool.get("result_tool"):
+        companions = [tool["result_tool"]]
+    agent_config["tools"] = list(agent_config.get("tools") or []) + [tool, *companions]
 
 
 def _wire_subtree_context_hook(
