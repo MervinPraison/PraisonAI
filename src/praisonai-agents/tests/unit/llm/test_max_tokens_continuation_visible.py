@@ -13,6 +13,15 @@ import pytest
 from praisonaiagents.llm._continuation import OutputContinuation
 
 
+@pytest.fixture(autouse=True)
+def _isolate(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / ".praisonai"))
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    monkeypatch.chdir(tmp_path)
+
+
 def _resp(content):
     return {"choices": [{"message": {"role": "assistant", "content": content},
                          "finish_reason": "length"}],

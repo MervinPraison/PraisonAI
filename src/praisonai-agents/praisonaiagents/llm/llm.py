@@ -2065,7 +2065,7 @@ Respond with ONLY a valid JSON tool call in this format:
     def _tool_limit_result(self, messages, limit, resp=None, error=None):
         """The model's final answer, else the notice plus the gathered tool results."""
         if resp is not None:
-            self._track_token_usage(resp, self.model)
+            # Usage is already recorded by the _(a)completion_with_retry wrapper.
             try:
                 text = resp["choices"][0]["message"].get("content")
             except (KeyError, IndexError, TypeError, AttributeError):
@@ -2088,6 +2088,8 @@ Respond with ONLY a valid JSON tool call in this format:
             return self._tool_limit_result(messages, limit)
         try:
             return self._tool_limit_result(messages, limit, resp=self._completion_with_retry(**params))
+        except BudgetExceededError:
+            raise  # a budget stop must reach the caller, not become an answer
         except Exception as e:
             return self._tool_limit_result(messages, limit, error=e)
 
@@ -2097,6 +2099,8 @@ Respond with ONLY a valid JSON tool call in this format:
             return self._tool_limit_result(messages, limit)
         try:
             return self._tool_limit_result(messages, limit, resp=await self._acompletion_with_retry(**params))
+        except BudgetExceededError:
+            raise  # a budget stop must reach the caller, not become an answer
         except Exception as e:
             return self._tool_limit_result(messages, limit, error=e)
 
@@ -3880,7 +3884,8 @@ Respond with ONLY a valid JSON tool call in this format:
                                 self._last_stop_reason = "max_steps"
                                 if not (final_response_text and final_response_text.strip()):
                                     final_response_text = self._answer_after_tool_limit(
-                                        messages, max_tool_calls_per_turn, tool_call_count, temperature, formatted_tools, kwargs)
+                                        messages, max_tool_calls_per_turn, tool_call_count, temperature, formatted_tools,
+                                        dict(kwargs, output_json=output_json, output_pydantic=output_pydantic))
                                 break
                             if tool_call_count + len(tool_calls) > max_tool_calls_per_turn:
                                 tool_calls = tool_calls[:max_tool_calls_per_turn - tool_call_count]
@@ -4567,7 +4572,8 @@ Respond with ONLY a valid JSON tool call in this format:
                             self._last_stop_reason = "max_steps"
                             if not (final_response_text and final_response_text.strip()):
                                 final_response_text = self._answer_after_tool_limit(
-                                    messages, max_tool_calls_per_turn, tool_call_count, temperature, formatted_tools, kwargs)
+                                    messages, max_tool_calls_per_turn, tool_call_count, temperature, formatted_tools,
+                                    dict(kwargs, output_json=output_json, output_pydantic=output_pydantic))
                             break
                         elif tool_call_count + len(tool_calls) > max_tool_calls_per_turn:
                             # Limit the batch to stay within the total limit
@@ -6273,7 +6279,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             self._last_stop_reason = "max_steps"
                             if not (final_response_text and final_response_text.strip()):
                                 final_response_text = await self._aanswer_after_tool_limit(
-                                    messages, max_tool_calls_per_turn, tool_call_count, temperature, formatted_tools, kwargs)
+                                    messages, max_tool_calls_per_turn, tool_call_count, temperature, formatted_tools,
+                                    dict(kwargs, output_json=output_json, output_pydantic=output_pydantic))
                             break
                         elif tool_call_count + len(tool_calls) > max_tool_calls_per_turn:
                             # Limit the batch to stay within the total limit
@@ -6558,7 +6565,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         self._last_stop_reason = "max_steps"
                         if not (final_response_text and final_response_text.strip()):
                             final_response_text = await self._aanswer_after_tool_limit(
-                                messages, max_tool_calls_per_turn, tool_call_count, temperature, formatted_tools, kwargs)
+                                messages, max_tool_calls_per_turn, tool_call_count, temperature, formatted_tools,
+                                dict(kwargs, output_json=output_json, output_pydantic=output_pydantic))
                         break
                     elif tool_call_count + len(tool_calls) > max_tool_calls_per_turn:
                         # Limit the batch to stay within the total limit
