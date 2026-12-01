@@ -3725,19 +3725,27 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
         matched_route = None
         prev_lower = str(previous_output).lower() if previous_output else ""
         
-        keys = [k for k in route_step.routes if k != "default"]
-        # An exact label wins: the whole output, its first line, or the first
-        # line's text before ":" ("reject: because ..."). Only when no key is
-        # the label does a key word found anywhere in the output decide.
-        def _label(text):
-            return text.strip().rstrip(".!").strip("`*_'\"# ").rstrip(".!").strip()
-        first_line = next((ln for ln in prev_lower.splitlines() if ln.strip()), "")
-        labels = {_label(prev_lower), _label(first_line), _label(first_line.split(":", 1)[0])}
-        key = next((k for k in keys if k.lower() in labels), None)
+        keys_by_label = {}
+        for key in route_step.routes:
+            if key != "default":
+                keys_by_label.setdefault(key.lower(), key)
+
+        def plain_label(text: str) -> str:
+            text = text.rstrip(".!").strip()
+            wrapper = re.fullmatch(r"""(\*\*|__|[`*_'"])(.+)\1""", text)
+            return wrapper[2].strip().rstrip(".!").strip() if wrapper else text
+
+        whole = prev_lower.strip()
+        first_line = next(iter(whole.splitlines()), "").strip()
+        prefix = first_line.partition(":")[0].strip()
+        candidates = (whole, first_line, plain_label(whole), plain_label(first_line),
+                      prefix, plain_label(prefix))
+        key = next((keys_by_label[label] for label in candidates
+                    if label and label in keys_by_label), None)
         if key is None:
-            # Word-boundary matching instead of substring containment
-            key = next((k for k in keys
-                        if re.search(r'\b' + re.escape(k.lower()) + r'\b', prev_lower)), None)
+            # Keep the existing word-boundary fallback and its declaration order.
+            key = next((k for k in route_step.routes if k != "default"
+                        and re.search(r'\b' + re.escape(k.lower()) + r'\b', prev_lower)), None)
         if key is not None:
             matched_route = route_step.routes[key]
         

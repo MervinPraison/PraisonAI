@@ -11,7 +11,14 @@ from praisonaiagents import AgentFlow, StepResult, WorkflowContext
 from praisonaiagents.workflows import route
 
 
-def _flow(classifier_output):
+@pytest.fixture(autouse=True)
+def _isolate(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / ".praisonai"))
+    monkeypatch.chdir(tmp_path)
+
+
+def _flow(classifier_output, labels=("approve", "reject", "default")):
     taken = []
 
     def classify(ctx: WorkflowContext) -> StepResult:
@@ -24,11 +31,7 @@ def _flow(classifier_output):
         step.__name__ = f"on_{name}"
         return step
 
-    flow = AgentFlow(steps=[classify, route({
-        "approve": [on("approve")],
-        "reject": [on("reject")],
-        "default": [on("default")],
-    })])
+    flow = AgentFlow(steps=[classify, route({label: [on(label)] for label in labels})])
     flow.start("go")
     return taken
 
@@ -45,6 +48,17 @@ def test_exact_label_beats_word_elsewhere(output):
 
 def test_whole_output_label():
     assert _flow("approve") == ["approve"]
+
+
+@pytest.mark.parametrize(("output", "labels", "expected"), [
+    ("reject: fraud\nSee the evidence.", ("reject", "reject: fraud"), "reject: fraud"),
+    ("reject: fraud", ("reject", "reject: fraud"), "reject: fraud"),
+    ("reject!\nSee the evidence.", ("reject", "reject!"), "reject!"),
+    ("_needs_review", ("needs_review", "_needs_review"), "_needs_review"),
+    ("reject\nreview", ("reject", "reject\nreview"), "reject\nreview"),
+])
+def test_exact_route_precedence(output, labels, expected):
+    assert _flow(output, labels) == [expected]
 
 
 def test_falls_back_to_word_match_when_no_exact_label():
