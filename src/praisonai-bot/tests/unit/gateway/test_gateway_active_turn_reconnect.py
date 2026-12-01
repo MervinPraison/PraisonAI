@@ -1,16 +1,22 @@
-"""Tests for WebSocketGateway session retention and active-turn reconnects.
+"""Tests for WebSocketGateway active-turn session retention and queue rebinding.
 
 Verifies:
 - Explicit ``close_session()`` keeps its synchronous close contract even when
   ``session._is_executing`` is ``True``.
-- Transport disconnects (``_release_client_session()``) defer eviction while a
-  turn is actively executing so reconnecting clients rebind the same live
-  ``GatewaySession`` instance, receive replayed stream chunks and the final
-  response, and can queue/run subsequent turns.
-- Turns that complete while no client is attached record their final frame,
-  close cleanly into the resume cache once idle, and replay on reconnect.
-- Idle disconnects without a persistent store keep a bounded, TTL-checked
-  in-memory resume snapshot pruned by periodic cleanup and isolated by agent.
+- Transport disconnects (``_release_client_session()``) honor ``resume_window``:
+  - ``resume_window=0`` removes an executing session immediately (matching ``main``).
+  - ``resume_window > 0`` defers eviction while a turn is actively executing so
+    a reconnect within the window rebinds the same live ``GatewaySession``,
+    receives replayed stream chunks and the final response, and processes the
+    next queued message.
+  - Expiring ``resume_window`` while a turn is still active evicts the stale
+    session on reconnect (and skips persisting if the turn finishes after expiry)
+    without letting trailing frames leak into a replacement session.
+- Turns that complete while disconnected within ``resume_window`` (with a
+  persistent store) record their final frame, close cleanly as idle, replay on
+  reconnect, and accept the next turn.
+- Slow-owner eviction does not stall or reorder stream chunks for healthy
+  observers.
 """
 
 from __future__ import annotations
@@ -24,7 +30,6 @@ from praisonaiagents.gateway import (
     EventType,
     GatewayConfig,
     GatewayEvent,
-    GatewayMessage,
     SessionConfig,
 )
 from praisonai_bot.gateway.server import WebSocketGateway
@@ -87,17 +92,6 @@ class _PausingStreamingAgent:
         return f"answer:{content}"
 
 
-def _make_message_event(msg_id: str, text: str) -> GatewayEvent:
-    return GatewayEvent(
-        type=EventType.MESSAGE,
-        data={
-            "message_id": msg_id,
-            "sender_id": "agent-1",
-            "content": text,
-        },
-    )
-
-
 def _extract_token(frame: Dict[str, Any]) -> str | None:
     if frame.get("type") == "replay":
         ev = frame.get("event", {})
@@ -153,14 +147,70 @@ def test_explicit_close_session_closes_executing_session_and_returns_true(
 
 
 @pytest.mark.asyncio
-async def test_transport_disconnect_during_active_turn_keeps_live_session_and_delivers_final_and_next_queued_message():
-    """A transport disconnect (``_release_client_session``) while
-    ``_run_session_queue`` is executing keeps the same live ``GatewaySession``,
-    replays missed stream frames on ``hello`` reconnect, delivers the final
-    response, and runs the next queued message and a subsequent idle turn."""
+async def test_disabled_resume_window_closes_executing_session_on_disconnect():
+    """With ``SessionConfig(persist=False, resume_window=0)``, disconnecting an
+    executing session removes it immediately instead of keeping it resumable."""
     agent = _PausingStreamingAgent()
     gw = WebSocketGateway(
-        config=GatewayConfig(session_config=SessionConfig(persist=False))
+        config=GatewayConfig(
+            session_config=SessionConfig(persist=False, resume_window=0)
+        )
+    )
+    gw._agents["a1"] = agent
+
+    ws1 = _CaptureWS()
+    gw._clients["c-1"] = ws1
+    await gw._handle_client_message("c-1", {"type": "hello", "agent_id": "a1"})
+    sid = (await ws1.next_frame())["session_id"]
+    original = gw.get_session(sid)
+    assert original is not None
+
+    await gw._handle_client_message("c-1", {"type": "message", "content": "first turn"})
+    await asyncio.wait_for(agent.first_turn_paused.wait(), timeout=2.0)
+
+    gw._clients.pop("c-1", None)
+    gw._release_client_session("c-1")
+
+    assert gw.get_session(sid) is None
+    assert original.is_active is False
+
+    # Reconnecting with the old session ID starts a fresh session rather than rebinding.
+    ws2 = _CaptureWS()
+    gw._clients["c-2"] = ws2
+    await gw._handle_client_message(
+        "c-2", {"type": "hello", "agent_id": "a1", "session_id": sid, "since": 0}
+    )
+    hello2 = await ws2.next_frame()
+    assert hello2["type"] == "hello_ok"
+    assert hello2["resumed"] is False
+    replacement = gw.get_session(sid)
+    assert replacement is not None and replacement is not original
+    assert replacement._event_cursor == 0
+
+    # Release the old turn and verify it does not leak frames into or close the replacement.
+    agent.release_first_turn.set()
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while original._is_executing:
+        assert asyncio.get_running_loop().time() < deadline
+        await asyncio.sleep(0.01)
+
+    assert gw.get_session(sid) is replacement
+    assert replacement.is_active is True
+    assert replacement._event_cursor == 0
+
+
+@pytest.mark.asyncio
+async def test_transport_disconnect_during_active_turn_keeps_live_session_and_delivers_final_and_next_queued_message():
+    """A transport disconnect (``_release_client_session``) within
+    ``resume_window`` while ``_run_session_queue`` is executing keeps the same
+    live ``GatewaySession``, replays missed stream frames on ``hello``
+    reconnect, delivers the final response, and runs the next queued message
+    and a subsequent idle turn."""
+    agent = _PausingStreamingAgent()
+    gw = WebSocketGateway(
+        config=GatewayConfig(
+            session_config=SessionConfig(persist=False, resume_window=60)
+        )
     )
     gw._agents["a1"] = agent
 
@@ -175,25 +225,24 @@ async def test_transport_disconnect_during_active_turn_keeps_live_session_and_de
 
     await gw._handle_client_message("c-1", {"type": "message", "content": "first turn"})
     await asyncio.wait_for(agent.first_turn_paused.wait(), timeout=2.0)
-    # Wait until the 3 initial streamed tokens have been recorded/sent.
     deadline = asyncio.get_running_loop().time() + 2.0
     while sum(1 for f in ws1.sent if _extract_token(f) is not None) < 3:
         assert asyncio.get_running_loop().time() < deadline
         await asyncio.sleep(0.01)
 
-    # Simulate client having only seen up through tok-1 (cursor 2) when ws1 drops.
     tok1_cursor = next(
         f["cursor"] for f in ws1.sent if _extract_token(f) == "tok-1"
     )
     gw._clients.pop("c-1", None)
     gw._release_client_session("c-1")
 
-    # Transport disconnect deferred eviction while the turn is active.
+    # Transport disconnect deferred eviction within resume_window.
     assert gw.get_session(sid) is original_session
     assert original_session._client_id is None
     assert original_session._close_when_idle is True
+    assert original_session._resume_deadline is not None
 
-    # Reconnect on c-2 requesting replay since tok-1.
+    # Reconnect on c-2 within the window requesting replay since tok-1.
     ws2 = _CaptureWS()
     gw._clients["c-2"] = ws2
     await gw._handle_client_message(
@@ -203,6 +252,7 @@ async def test_transport_disconnect_during_active_turn_keeps_live_session_and_de
     assert gw.get_session(sid) is original_session
     assert original_session._client_id == "c-2"
     assert original_session._close_when_idle is False
+    assert original_session._resume_deadline is None
 
     # Queue turn 2 while turn 1 is still paused, then release turn 1.
     await gw._handle_client_message("c-2", {"type": "message", "content": "second turn"})
@@ -222,7 +272,6 @@ async def test_transport_disconnect_during_active_turn_keeps_live_session_and_de
         if fin is not None:
             finals.append(fin)
 
-    # Wait for queue runner finally block to mark session idle.
     deadline = asyncio.get_running_loop().time() + 2.0
     while original_session._is_executing:
         assert asyncio.get_running_loop().time() < deadline
@@ -249,22 +298,88 @@ async def test_transport_disconnect_during_active_turn_keeps_live_session_and_de
 
 
 @pytest.mark.asyncio
-async def test_active_turn_finishing_while_disconnected_closes_into_cache_replays_final_and_runs_next_message():
-    """If an active turn completes while the client is momentarily disconnected
-    (``_client_id is None``), ``_run_session_queue`` records trailing stream and
-    final frames, marks the session idle, and closes it into ``_closed_sessions``
-    so reconnect replays the final response and accepts the next turn."""
+async def test_resume_window_expiry_while_turn_still_active_evicts_session_and_starts_fresh():
+    """If ``resume_window`` expires while a detached turn is still executing,
+    a reconnecting client must not rebind the expired session: the server
+    evicts it and creates a fresh session, and the finishing old turn must not
+    leak frames into or close the replacement session."""
     agent = _PausingStreamingAgent()
     gw = WebSocketGateway(
-        config=GatewayConfig(session_config=SessionConfig(persist=False))
+        config=GatewayConfig(
+            session_config=SessionConfig(persist=False, resume_window=60)
+        )
     )
     gw._agents["a1"] = agent
 
     ws1 = _CaptureWS()
     gw._clients["c-1"] = ws1
     await gw._handle_client_message("c-1", {"type": "hello", "agent_id": "a1"})
-    hello1 = await ws1.next_frame()
-    sid = hello1["session_id"]
+    sid = (await ws1.next_frame())["session_id"]
+    original = gw.get_session(sid)
+    assert original is not None
+
+    await gw._handle_client_message("c-1", {"type": "message", "content": "first turn"})
+    await asyncio.wait_for(agent.first_turn_paused.wait(), timeout=2.0)
+
+    gw._clients.pop("c-1", None)
+    gw._release_client_session("c-1")
+    assert gw.get_session(sid) is original
+    assert original._resume_deadline is not None
+
+    # Expire the resume window while turn 1 is still active.
+    original._resume_deadline = 0.0
+
+    ws2 = _CaptureWS()
+    gw._clients["c-2"] = ws2
+    await gw._handle_client_message(
+        "c-2", {"type": "hello", "agent_id": "a1", "session_id": sid, "since": 0}
+    )
+    hello2 = await ws2.next_frame()
+    assert hello2["type"] == "hello_ok"
+    assert hello2["resumed"] is False
+    assert hello2["cursor"] == 0
+
+    replacement = gw.get_session(sid)
+    assert replacement is not None and replacement is not original
+    assert original.is_active is False
+    assert replacement._event_cursor == 0
+
+    # Let the expired turn finish; it must not affect the replacement session.
+    agent.release_first_turn.set()
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while original._is_executing:
+        assert asyncio.get_running_loop().time() < deadline
+        await asyncio.sleep(0.01)
+
+    assert gw.get_session(sid) is replacement
+    assert replacement.is_active is True
+    assert replacement._event_cursor == 0
+    assert [_extract_final(f) for f in ws2.sent if _extract_final(f) is not None] == []
+
+
+@pytest.mark.asyncio
+async def test_active_turn_finishing_while_disconnected_persists_final_and_runs_next_message(
+    tmp_path,
+):
+    """With a persistent store and ``resume_window > 0``, if an active turn
+    completes while the client is disconnected within the window,
+    ``_run_session_queue`` records trailing stream and final frames, marks the
+    session idle, and persists it so reconnect replays the final response and
+    runs the next turn."""
+    agent = _PausingStreamingAgent()
+    gw = WebSocketGateway(
+        config=GatewayConfig(
+            session_config=SessionConfig(
+                persist=True, persist_path=str(tmp_path), resume_window=60
+            )
+        )
+    )
+    gw._agents["a1"] = agent
+
+    ws1 = _CaptureWS()
+    gw._clients["c-1"] = ws1
+    await gw._handle_client_message("c-1", {"type": "hello", "agent_id": "a1"})
+    sid = (await ws1.next_frame())["session_id"]
     original_session = gw.get_session(sid)
     assert original_session is not None
 
@@ -286,7 +401,7 @@ async def test_active_turn_finishing_while_disconnected_closes_into_cache_replay
     assert original_session._client_id is None
     assert original_session._close_when_idle is True
 
-    # Let turn 1 finish while no client is attached.
+    # Let turn 1 finish while disconnected within the resume window.
     agent.release_first_turn.set()
     deadline = asyncio.get_running_loop().time() + 2.0
     while gw.get_session(sid) is not None:
@@ -294,8 +409,6 @@ async def test_active_turn_finishing_while_disconnected_closes_into_cache_replay
         await asyncio.sleep(0.01)
 
     assert original_session._is_executing is False
-    assert sid in gw._closed_sessions
-    assert gw._closed_sessions[sid]["is_executing"] is False
 
     # Reconnect on c-2 and verify tok-4 + final response replay, then run turn 2.
     ws2 = _CaptureWS()
@@ -331,13 +444,56 @@ async def test_active_turn_finishing_while_disconnected_closes_into_cache_replay
 
 
 @pytest.mark.asyncio
+async def test_active_turn_finishing_after_resume_window_expiry_closes_without_persisting(
+    tmp_path,
+):
+    """If a detached turn finishes after ``resume_window`` has already expired,
+    ``_run_session_queue`` closes the session with ``persist=False`` instead of
+    writing a fresh resume TTL."""
+    agent = _PausingStreamingAgent()
+    gw = WebSocketGateway(
+        config=GatewayConfig(
+            session_config=SessionConfig(
+                persist=True, persist_path=str(tmp_path), resume_window=60
+            )
+        )
+    )
+    gw._agents["a1"] = agent
+
+    ws1 = _CaptureWS()
+    gw._clients["c-1"] = ws1
+    await gw._handle_client_message("c-1", {"type": "hello", "agent_id": "a1"})
+    sid = (await ws1.next_frame())["session_id"]
+    original = gw.get_session(sid)
+    assert original is not None
+
+    await gw._handle_client_message("c-1", {"type": "message", "content": "first turn"})
+    await asyncio.wait_for(agent.first_turn_paused.wait(), timeout=2.0)
+
+    gw._clients.pop("c-1", None)
+    gw._release_client_session("c-1")
+    original._resume_deadline = 0.0
+
+    agent.release_first_turn.set()
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while gw.get_session(sid) is not None:
+        assert asyncio.get_running_loop().time() < deadline
+        await asyncio.sleep(0.01)
+
+    assert original._is_executing is False
+    assert sid not in gw._session_ttls
+
+
+@pytest.mark.asyncio
 async def test_join_reconnect_during_active_turn_does_not_spawn_duplicate_queue_runner():
     """Reconnecting via legacy ``join`` to a live executing session (even when
     ``_was_resumed`` is ``True``) keeps one queue runner instead of starting a
     duplicate ``_run_session_queue`` task."""
     agent = _PausingStreamingAgent()
     gw = WebSocketGateway(
-        config=GatewayConfig(session_config=SessionConfig(persist=False))
+        config=GatewayConfig(
+            session_config=SessionConfig(persist=False, resume_window=60)
+        )
     )
     gw._agents["a1"] = agent
 
@@ -390,7 +546,9 @@ async def test_late_disconnect_of_previous_client_does_not_close_rebound_session
     """A delayed disconnect of ``c-1`` after ``c-2`` has rebound the session
     must neither close nor detach ``c-2``'s session."""
     gw = WebSocketGateway(
-        config=GatewayConfig(session_config=SessionConfig(persist=False))
+        config=GatewayConfig(
+            session_config=SessionConfig(persist=False, resume_window=60)
+        )
     )
     gw._agents["a1"] = object()
 
@@ -407,7 +565,6 @@ async def test_late_disconnect_of_previous_client_does_not_close_rebound_session
     session = gw.get_session(sid)
     assert session is not None and session._client_id == "c-2"
 
-    # Delayed cleanup of c-1 arrives after c-2 already owns the session.
     gw._clients.pop("c-1", None)
     gw._release_client_session("c-1")
 
@@ -417,94 +574,13 @@ async def test_late_disconnect_of_previous_client_does_not_close_rebound_session
 
 
 @pytest.mark.asyncio
-async def test_in_memory_closed_session_cache_preserves_state_expiry_isolation_and_periodic_cleanup():
-    """When ``persist=False`` and ``resume_window > 0``, closing an idle session
-    retains a bounded, TTL-checked snapshot in ``_closed_sessions`` that:
-    - preserves state, messages, and replay events across reconnect,
-    - rejects cross-agent resume without evicting the owner's snapshot, and
-    - is purged by ``_prune_expired_sessions()`` once expired."""
-    gw = WebSocketGateway(
-        config=GatewayConfig(
-            session_config=SessionConfig(persist=False, resume_window=60)
-        )
-    )
-    gw._agents["finance"] = object()
-    gw._agents["support"] = object()
-    assert gw._session_store is None
-
-    session = gw.create_session("finance", client_id="c-owner")
-    sid = session.session_id
-    gw._client_sessions["c-owner"] = sid
-    session.set_state("topic", "billing")
-    session.add_message(
-        GatewayMessage(
-            content="secret",
-            sender_id="agent-1",
-            session_id=sid,
-            message_id="m1",
-        )
-    )
-    session.add_event(_make_message_event("m1", "secret"))
-    session.add_event(_make_message_event("m2", "secret-2"))
-
-    # Owner disconnects through the production handler.
-    gw._release_client_session("c-owner")
-    assert gw.get_session(sid) is None
-    assert sid in gw._closed_sessions
-
-    # Another agent cannot resume or evict the cached session.
-    intruder = _CaptureWS()
-    gw._clients["c-intruder"] = intruder
-    await gw._handle_client_message(
-        "c-intruder",
-        {"type": "hello", "agent_id": "support", "session_id": sid, "since": 0},
-    )
-    reply = await intruder.next_frame()
-    assert reply["type"] == "hello_error"
-    assert sid in gw._closed_sessions
-
-    # Legitimate agent still resumes with state, messages, and missed events.
-    owner2 = _CaptureWS()
-    gw._clients["c-owner-2"] = owner2
-    await gw._handle_client_message(
-        "c-owner-2",
-        {"type": "hello", "agent_id": "finance", "session_id": sid, "since": 1},
-    )
-    hello_ok = await owner2.next_frame()
-    replayed = await owner2.next_frame()
-    assert hello_ok["type"] == "hello_ok"
-    assert hello_ok["resumed"] is True
-    assert replayed["type"] == "replay"
-    assert replayed["event"]["data"]["message_id"] == "m2"
-
-    resumed = gw.get_session(sid)
-    assert resumed is not None
-    assert resumed.get_state()["topic"] == "billing"
-    assert [m.message_id for m in resumed.get_messages()] == ["m1"]
-
-    # Closing again and expiring the TTL lets periodic cleanup purge it cleanly.
-    gw._release_client_session("c-owner-2")
-    assert sid in gw._closed_sessions
-    gw._session_ttls[sid] = 0.0
-    assert gw._prune_expired_sessions() == 1
-    assert sid not in gw._closed_sessions
-    assert sid not in gw._session_ttls
-
-    fresh, replay_events = gw.resume_or_create_session(
-        session_id=sid, agent_id="finance", client_id="c-owner-3", since_cursor=0
-    )
-    assert replay_events == []
-    assert fresh._event_cursor == 0
-
-
-@pytest.mark.asyncio
 async def test_slow_owner_eviction_does_not_reorder_observer_stream_chunks():
     """When the owner's bounded outbound queue fills and triggers slow-consumer
     eviction, healthy observers still receive stream chunks in strict order
     without waiting for the owner's eviction to finish."""
     gw = WebSocketGateway(
         config=GatewayConfig(
-            session_config=SessionConfig(persist=False),
+            session_config=SessionConfig(persist=False, resume_window=60),
             max_queued_frames=1,
         )
     )
@@ -538,10 +614,9 @@ async def test_slow_owner_eviction_does_not_reorder_observer_stream_chunks():
         session.mark_executing(True)
         gw.attach(session.session_id, "viewer", role="viewer")
 
-        # Fill owner's 1-frame outbound queue (1 in flight in send_json + 1 queued).
         owner_conn = gw._client_conns["owner"]
         assert owner_conn.offer({"type": "status", "message": "in-flight"}) is True
-        await asyncio.sleep(0)  # writer task pulls in-flight frame and blocks on send_gate
+        await asyncio.sleep(0)
         assert owner_conn.offer({"type": "status", "message": "queued-full"}) is True
 
         ev1 = GatewayEvent(
@@ -557,15 +632,12 @@ async def test_slow_owner_eviction_does_not_reorder_observer_stream_chunks():
             target="owner",
         )
 
-        # First chunk overflows owner's queue and blocks inside owner_ws.close().
         t1 = asyncio.create_task(gw._deliver_stream_event(session, "owner", ev1))
         await asyncio.wait_for(eviction_close_started.wait(), timeout=2.0)
 
-        # Second chunk arrives while owner eviction is still pending.
         t2 = asyncio.create_task(gw._deliver_stream_event(session, "owner", ev2))
         await asyncio.wait_for(t2, timeout=2.0)
 
-        # Viewer must receive tok-1 strictly before tok-2, even while owner eviction is blocked.
         f1 = await observer_ws.next_frame()
         f2 = await observer_ws.next_frame()
         assert [_extract_token(f1), _extract_token(f2)] == ["tok-1", "tok-2"]

@@ -609,6 +609,7 @@ class GatewaySession:
     _is_executing: bool = False
     _queue_running: bool = False
     _close_when_idle: bool = False
+    _resume_deadline: Optional[float] = None
     # Issue #5129: monotonic counter bumped by a SESSION-scoped stop. The queue
     # worker snapshots it right after dequeuing a message and re-checks it after
     # admission/executor placement; a mismatch means a session stop landed in the
@@ -1363,10 +1364,6 @@ class WebSocketGateway:
         
         # Track session TTLs for cleanup
         self._session_ttls: Dict[str, float] = {}  # session_id -> expiry timestamp
-        # Bounded in-memory snapshots of closed sessions when no persistent
-        # session store is configured so disconnects (including gap-triggered
-        # resync) can still resume and replay within ``resume_window``.
-        self._closed_sessions: Dict[str, Dict[str, Any]] = {}
         
         self._event_handlers: Dict[str, List[Callable]] = {}
         self._message_queue: asyncio.Queue = asyncio.Queue()
@@ -4175,14 +4172,6 @@ class WebSocketGateway:
         # Issue #2798/#3911: stop the connection-liveness heartbeat/reaper.
         await self._cancel_liveness_task()
 
-        if self._cleanup_task:
-            self._cleanup_task.cancel()
-            try:
-                await self._cleanup_task
-            except (asyncio.CancelledError, Exception):
-                pass
-            self._cleanup_task = None
-
         # Issue #4603: this is the graceful-stop path, so stamp a clean exit in
         # the durable lifecycle sentinel before we go. Only the process that
         # wrote the boot marker can do so (ownership-checked in the ledger), so
@@ -4399,6 +4388,8 @@ class WebSocketGateway:
             pre_handshake_cursor = session._event_cursor
             if hasattr(session, '_close_when_idle'):
                 session._close_when_idle = False
+            if hasattr(session, '_resume_deadline'):
+                session._resume_deadline = None
             if hasattr(session, '_client_id') and was_executing:
                 session._client_id = None
             elif hasattr(session, '_client_id'):
@@ -4530,8 +4521,15 @@ class WebSocketGateway:
                     session._client_id = client_id
                     if hasattr(session, '_close_when_idle'):
                         session._close_when_idle = False
-                elif getattr(session, '_is_executing', False):
+                    if hasattr(session, '_resume_deadline'):
+                        session._resume_deadline = None
+                elif (
+                    getattr(session, '_is_executing', False)
+                    and self._resume_window() > 0
+                    and not getattr(self, '_draining', False)
+                ):
                     session._close_when_idle = True
+                    session._resume_deadline = time.time() + self._resume_window()
                 else:
                     self.close_session(session.session_id)
 
@@ -4661,6 +4659,8 @@ class WebSocketGateway:
                 pre_handshake_cursor = session._event_cursor
                 if hasattr(session, '_close_when_idle'):
                     session._close_when_idle = False
+                if hasattr(session, '_resume_deadline'):
+                    session._resume_deadline = None
                 if hasattr(session, '_client_id') and was_executing:
                     session._client_id = None
                 elif hasattr(session, '_client_id'):
@@ -4746,8 +4746,15 @@ class WebSocketGateway:
                         session._client_id = client_id
                         if hasattr(session, '_close_when_idle'):
                             session._close_when_idle = False
-                    elif getattr(session, '_is_executing', False):
+                        if hasattr(session, '_resume_deadline'):
+                            session._resume_deadline = None
+                    elif (
+                        getattr(session, '_is_executing', False)
+                        and self._resume_window() > 0
+                        and not getattr(self, '_draining', False)
+                    ):
                         session._close_when_idle = True
+                        session._resume_deadline = time.time() + self._resume_window()
                     else:
                         self.close_session(session.session_id)
 
@@ -5523,9 +5530,15 @@ class WebSocketGateway:
             session._queue_running = False
             session.mark_executing(False)
             session._inflight_unstarted = False
-            if getattr(session, "_close_when_idle", False) and session._client_id is None:
+            if (
+                getattr(session, "_close_when_idle", False)
+                and session._client_id is None
+                and self._sessions.get(session.session_id) is session
+            ):
+                expired = self._is_live_resume_expired(session)
                 session._close_when_idle = False
-                self.close_session(session.session_id)
+                session._resume_deadline = None
+                self.close_session(session.session_id, persist=not expired)
 
     async def _deliver_session_frame(
         self,
@@ -5541,6 +5554,8 @@ class WebSocketGateway:
         cannot stall observer delivery or allow a later chunk to overtake this
         one.
         """
+        if self._sessions.get(session.session_id) is not session:
+            return
         observers = self._session_observers.get(session.session_id, {})
         owner_client = session.client_id or (
             None if fallback_client_id in observers else fallback_client_id
@@ -7114,32 +7129,6 @@ class WebSocketGateway:
             if session.is_active:
                 logger.info(f"Session already active in memory: {sid}")
                 return session
-
-        # Try to rehydrate from bounded in-memory resume cache when no store is configured
-        closed_sessions = getattr(self, "_closed_sessions", None)
-        if session_id and not self._session_store and closed_sessions and session_id in closed_sessions:
-            expiry = self._session_ttls.get(session_id, 0.0)
-            cached_data = closed_sessions.get(session_id)
-            if cached_data is not None and expiry >= time.time():
-                cached_agent = cached_data.get("agent_id")
-                if cached_agent and cached_agent != agent_id:
-                    raise _UnknownSessionAgent("Session does not belong to the requested agent")
-                principal = self._client_principals.get(client_id) if client_id else None
-                cached_owner = cached_data.get("owner")
-                if principal is not None and cached_owner not in (None, principal):
-                    raise _SessionNotOwned("Session belongs to another operator")
-                closed_sessions.pop(session_id, None)
-                self._session_ttls.pop(session_id, None)
-                session = GatewaySession.from_dict(
-                    cached_data, self.config.session_config.max_messages
-                )
-                session._is_active = True
-                session._client_id = client_id
-                self._sessions[sid] = session
-                logger.info(f"Session resumed from in-memory cache: {sid} for agent {agent_id}")
-                return session
-            closed_sessions.pop(session_id, None)
-            self._session_ttls.pop(session_id, None)
         
         # Try to rehydrate from persistent store
         if session_id and self._session_store and self._session_store.session_exists(session_id):
@@ -7261,35 +7250,12 @@ class WebSocketGateway:
             except Exception as e:
                 logger.warning(f"Failed to persist session state on close: {e}")
                 return False
-        elif persist and not self._session_store:
-            resume_window = self.config.session_config.resume_window
-            closed_sessions = getattr(self, "_closed_sessions", None)
-            if resume_window > 0 and closed_sessions is not None:
-                now = time.time()
-                for stale_sid in [
-                    s for s, exp in list(self._session_ttls.items())
-                    if exp < now and s in closed_sessions
-                ]:
-                    closed_sessions.pop(stale_sid, None)
-                    self._session_ttls.pop(stale_sid, None)
-                snapshot = session.to_dict()
-                snapshot["is_active"] = False
-                closed_sessions.pop(session_id, None)
-                closed_sessions[session_id] = snapshot
-                self._session_ttls[session_id] = now + resume_window
-                max_cached = max(getattr(self.config, "max_connections", 0) or 0, 256)
-                while len(closed_sessions) > max_cached:
-                    evicted_sid = next(iter(closed_sessions))
-                    closed_sessions.pop(evicted_sid, None)
-                    self._session_ttls.pop(evicted_sid, None)
-        elif not persist:
-            closed_sessions = getattr(self, "_closed_sessions", None)
-            if closed_sessions is not None:
-                closed_sessions.pop(session_id, None)
         
         # Remove from active sessions
         if hasattr(session, "_close_when_idle"):
             session._close_when_idle = False
+        if hasattr(session, "_resume_deadline"):
+            session._resume_deadline = None
         session.close()
         self._sessions.pop(session_id, None)
         self._drop_session_observers(session_id)
@@ -7409,6 +7375,24 @@ class WebSocketGateway:
             if self._client_sessions.get(cid) == session_id:
                 self._client_sessions.pop(cid, None)
 
+    def _resume_window(self) -> float:
+        """Configured session resume window in seconds (<= 0 disables resume)."""
+        return float(
+            getattr(getattr(self.config, "session_config", None), "resume_window", 0)
+            or 0
+        )
+
+    @staticmethod
+    def _is_live_resume_expired(
+        session: "GatewaySession", now: Optional[float] = None
+    ) -> bool:
+        """Whether a detached executing session has passed its resume deadline."""
+        deadline = getattr(session, "_resume_deadline", None)
+        if not getattr(session, "_close_when_idle", False) or deadline is None:
+            return False
+        current = time.time() if now is None else now
+        return current > deadline
+
     def _release_client_session(self, client_id: str) -> Optional[str]:
         """Unbind a departing client; close its session only if it owns it.
 
@@ -7424,20 +7408,25 @@ class WebSocketGateway:
         if session_id:
             active = self._sessions.get(session_id)
             if active is None or active._client_id in (None, client_id):
+                resume_window = self._resume_window()
                 if (
                     active is not None
                     and active._is_executing
+                    and resume_window > 0
                     and not getattr(self, "_draining", False)
                 ):
                     # Keep a live executing session registered across a
-                    # transport disconnect so reconnect rebinds the same
-                    # instance (and its inbox/execution state) instead of
-                    # rehydrating a stale snapshot. Once idle,
-                    # ``_run_session_queue`` closes it if nobody reconnected.
+                    # transport disconnect within ``resume_window`` so
+                    # reconnect rebinds the same instance (and its inbox /
+                    # execution state) instead of rehydrating a stale snapshot.
+                    # Once idle, ``_run_session_queue`` closes it if nobody
+                    # reconnected.
                     active._client_id = None
                     active._close_when_idle = True
+                    active._resume_deadline = time.time() + resume_window
                     logger.info(
-                        f"Session {session_id} has an active turn; deferring close until idle"
+                        f"Session {session_id} has an active turn; deferring close until idle "
+                        f"(resume_window={resume_window}s)"
                     )
                 else:
                     self.close_session(session_id)
@@ -7479,20 +7468,22 @@ class WebSocketGateway:
         # Try to resume existing session
         if session_id:
             session = self.get_session(session_id)
-            if not session:
-                has_persisted = bool(
-                    self._session_store and self._session_store.session_exists(session_id)
-                )
-                closed_sessions = getattr(self, "_closed_sessions", None)
-                has_cached = bool(
-                    not self._session_store
-                    and closed_sessions
-                    and session_id in closed_sessions
-                    and self._session_ttls.get(session_id, 0.0) >= time.time()
-                )
-                if has_persisted or has_cached:
-                    # Rehydrate from persistent store or in-memory resume cache
-                    session = self.create_session(agent_id, client_id, session_id)
+            if session is not None and self._is_live_resume_expired(session):
+                # The resume window expired while the detached turn was still
+                # active: evict the stale live session (and any stored record)
+                # so the caller gets a fresh session instead of rebinding past
+                # the configured window.
+                self.close_session(session_id, persist=False)
+                self._session_ttls.pop(session_id, None)
+                if self._session_store:
+                    try:
+                        self._session_store.delete_session(session_id)
+                    except Exception:
+                        pass
+                session = None
+            elif not session and self._session_store and self._session_store.session_exists(session_id):
+                # Rehydrate from persistent store
+                session = self.create_session(agent_id, client_id, session_id)
             
             if session:
                 # A session resumes only for the credential that created it;
@@ -8619,50 +8610,42 @@ class WebSocketGateway:
         self._scheduler_task = asyncio.create_task(_run())
         logger.info("Scheduler tick started (interval=%ss)", interval)
     
-    def _prune_expired_sessions(self, now: Optional[float] = None) -> int:
-        """Drop expired TTL entries from the in-memory resume cache and store."""
-        current_time = time.time() if now is None else now
-        expired_sessions = [
-            sid for sid, expiry in list(self._session_ttls.items())
-            if expiry < current_time
-        ]
-        closed_sessions = getattr(self, "_closed_sessions", None)
-        removed = 0
-        for sid in expired_sessions:
-            try:
-                self._session_ttls.pop(sid, None)
-                if closed_sessions is not None:
-                    closed_sessions.pop(sid, None)
-                if self._session_store:
-                    self._session_store.delete_session(sid)
-                    logger.info(f"Expired session removed from store: {sid}")
-                removed += 1
-            except Exception as e:
-                logger.warning(f"Failed to cleanup expired session {sid}: {e}")
-        return removed
-
     async def _start_session_cleanup(self) -> None:
         """Start periodic cleanup of expired sessions."""
-        resume_window = getattr(
-            getattr(self.config, "session_config", None), "resume_window", 0
-        )
-        if not self._session_store and resume_window <= 0:
-            return  # No cleanup needed without persistence or in-memory resume cache
-
-        interval = 3600 if self._session_store else max(min(resume_window, 3600), 1)
-
+        if not self._session_store:
+            return  # No cleanup needed without persistence
+        
         async def _cleanup():
             while self._is_running:
                 try:
-                    await asyncio.sleep(interval)
-                    self._prune_expired_sessions()
+                    await asyncio.sleep(3600)  # Check hourly
+                    
+                    # Clean up expired session TTLs
+                    current_time = time.time()
+                    expired_sessions = [
+                        sid for sid, expiry in self._session_ttls.items()
+                        if expiry < current_time
+                    ]
+                    
+                    for sid in expired_sessions:
+                        try:
+                            # Remove from TTL tracking
+                            self._session_ttls.pop(sid, None)
+                            
+                            # Delete from persistent store
+                            if self._session_store:
+                                self._session_store.delete_session(sid)
+                                logger.info(f"Expired session removed from store: {sid}")
+                        except Exception as e:
+                            logger.warning(f"Failed to cleanup expired session {sid}: {e}")
+                            
                 except asyncio.CancelledError:
                     break
                 except Exception as e:
                     logger.error(f"Session cleanup error: {e}")
-
+        
         self._cleanup_task = asyncio.create_task(_cleanup())
-        logger.info(f"Session cleanup task started (interval={interval}s)")
+        logger.info("Session cleanup task started (interval=1h)")
 
     # ── Restart continuation (Issue #3379) ───────────────────────────
 
