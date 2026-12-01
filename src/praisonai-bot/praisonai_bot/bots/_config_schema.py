@@ -1788,6 +1788,10 @@ def gateway_config_json_schema() -> Dict[str, Any]:
     defs["HookSchema"] = hook_schema
 
     props = base.get("properties", {})
+    # Pydantic may order these equivalent union variants differently across
+    # versions. Keep the published schema stable for exact artifact checks.
+    access_group_values = props["access_groups"]["anyOf"][0]["additionalProperties"]["anyOf"]
+    access_group_values.sort(key=lambda value: value.get("type") != "string")
     if "gateway" in props:
         props["gateway"] = {
             "anyOf": [{"$ref": "#/$defs/GatewayServerSchema"}, {"type": "null"}],

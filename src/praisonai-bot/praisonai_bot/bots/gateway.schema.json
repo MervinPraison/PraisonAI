@@ -2153,13 +2153,13 @@
           "additionalProperties": {
             "anyOf": [
               {
+                "type": "string"
+              },
+              {
                 "items": {
                   "type": "string"
                 },
                 "type": "array"
-              },
-              {
-                "type": "string"
               }
             ]
           },
