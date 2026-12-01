@@ -367,6 +367,8 @@ class DraftStreamer:
         # State
         self._message_id: Optional[str] = None
         self._content_buffer = ""
+        self._todo_lines: list[str] = []
+        self._todo_dirty = False
         self._last_edit_time = 0.0
         self._last_content_length = 0
         self._current_tool: Optional[str] = None
@@ -549,7 +551,20 @@ class DraftStreamer:
         if event.type == StreamEventType.DELTA_TEXT and getattr(event, "is_reasoning", False):
             return
 
-        if event.type == StreamEventType.DELTA_TEXT and event.content:
+        if event.type == StreamEventType.TODO_UPDATED:
+            if self._config.activity_phrases:
+                return
+            icons = {"pending": "◻️", "in_progress": "⏳", "completed": "✅", "cancelled": "✕"}
+            todos = (event.metadata or {}).get("todos", [])
+            self._todo_lines = [
+                f"{icons.get(todo.get('status'), '◻️')} {todo.get('task', '')}"
+                for todo in todos
+                if isinstance(todo, dict) and todo.get('task')
+            ]
+            self._todo_dirty = True
+            await self._schedule_update()
+
+        elif event.type == StreamEventType.DELTA_TEXT and event.content:
             self._content_buffer += event.content
             await self._schedule_update()
             
@@ -602,7 +617,7 @@ class DraftStreamer:
         should_update = (
             elapsed >= self._current_min_interval and
             content_delta >= self._config.min_delta
-        ) or (
+        ) or self._todo_dirty or (
             # Bypass throttling for progress mode only when the display actually
             # advanced: a new tool label (line style) or an unrendered feed change
             # (feed style). Without the dirty gate, every later text token would
@@ -628,9 +643,11 @@ class DraftStreamer:
                 await asyncio.sleep(delay)
             await self._perform_update()
             self._pending_update = False
+            if self._todo_dirty and self._fail_streak == 0:
+                await self._schedule_update()
         
         # Cancel existing update task if any
-        if self._update_task and not self._update_task.done():
+        if self._update_task and self._update_task is not asyncio.current_task() and not self._update_task.done():
             self._update_task.cancel()
         
         # Schedule new update task
@@ -691,6 +708,9 @@ class DraftStreamer:
         else:
             return None  # Should not happen
         
+        if self._todo_lines:
+            content = "\n".join(self._todo_lines) + "\n\n" + content
+
         # Scrub secrets/credential-shaped tokens from the streamed draft before
         # it is edited into the live message (Issue #5055). Runs before the text
         # limit so a mask cannot be split across the truncation boundary. Passes
@@ -711,6 +731,7 @@ class DraftStreamer:
         content = self._render_content()
         if content is None:
             return
+        rendered_todos = self._todo_lines
 
         try:
             if self._status_text_only:
@@ -729,6 +750,7 @@ class DraftStreamer:
             self._last_edit_time = time.monotonic()
             self._last_content_length = len(self._content_buffer)
             self._progress_dirty = False
+            self._todo_dirty = self._todo_lines != rendered_todos
             
             logger.debug(
                 "DraftStreamer updated message %s, content_length=%d", 
@@ -736,6 +758,7 @@ class DraftStreamer:
             )
             
         except Exception as e:  # noqa: BLE001 - adapter boundary; classify & back off
+            self._todo_dirty = False
             self._handle_edit_failure(e)
     
     def _handle_edit_failure(self, err: Exception) -> None:
