@@ -10,10 +10,11 @@ from praisonaiagents.tools import read_file, write_file, list_files
 content = read_file("example.txt")
 """
 
-import difflib
 import os
 import json
 import hashlib
+from itertools import islice
+from os import scandir
 from typing import List, Dict, Union, Optional
 from pathlib import Path
 import shutil
@@ -32,7 +33,8 @@ DEFAULT_MAX_LINES = 2000
 # cannot dominate the window.
 DEFAULT_MAX_LINE_CHARS = 2000
 
-# Directory entries listed in a "file not found" hint.
+# Bound both the candidate scan and the directory listing in a missing-file hint.
+_NOT_FOUND_SCAN_LIMIT = 256
 _NOT_FOUND_MAX_ENTRIES = 10
 
 # Default byte cap for ``download_file`` so an endless or oversized response
@@ -132,6 +134,7 @@ class FileTools:
         empty string when there is nothing useful to say.
         """
         try:
+            self._require_workspace_access(write=False)
             if self._workspace is not None:
                 root = Path(self._workspace.root).resolve()
             else:
@@ -144,28 +147,31 @@ class FileTools:
                 parent = parent.parent
             if parent != root and root not in parent.parents:
                 return ""
-            entries = sorted(os.listdir(parent))
+            with scandir(parent) as candidates:
+                entries = [entry.name for entry in islice(candidates, _NOT_FOUND_SCAN_LIMIT + 1)]
         except (OSError, ValueError):
             return ""
 
-        def rel(path: Path) -> str:
-            relative = os.path.relpath(path, root)
-            return "." if relative == "." else relative
+        if len(entries) > _NOT_FOUND_SCAN_LIMIT:
+            return ""
+        entries.sort()
 
         hints = []
         if parent == target.parent:
+            from difflib import get_close_matches
+
             matches = [e for e in entries if e.lower() == target.name.lower()]
-            for close in difflib.get_close_matches(target.name, entries, n=3, cutoff=0.6):
+            for close in get_close_matches(target.name, entries, n=3, cutoff=0.6):
                 if close not in matches:
                     matches.append(close)
             if matches:
                 hints.append("Did you mean: " + ", ".join(
-                    rel(parent / m) for m in matches[:3]) + "?")
+                    (parent / m).relative_to(root).as_posix() for m in matches[:3]) + "?")
         shown = ", ".join(entries[:_NOT_FOUND_MAX_ENTRIES])
         if len(entries) > _NOT_FOUND_MAX_ENTRIES:
             shown += ", ..."
         hints.append(
-            f"Nearest existing directory: {rel(parent)}/ (contains: {shown or 'nothing'})")
+            f"Nearest existing directory: {parent.relative_to(root).as_posix()}/ (contains: {shown or 'nothing'})")
         return " ".join(hints)
 
     @staticmethod
@@ -279,11 +285,9 @@ class FileTools:
             return body
         except FileNotFoundError:
             error_msg = f"Error reading file {filepath}: File not found."
-            hint = self._not_found_hint(safe_path) if safe_path else ""
-            if hint:
-                error_msg += f" {hint}"
             logger.error(error_msg)
-            return error_msg
+            hint = self._not_found_hint(safe_path) if safe_path else ""
+            return f"{error_msg} {hint}" if hint else error_msg
         except Exception as e:
             error_msg = f"Error reading file {filepath}: {str(e)}"
             logger.error(error_msg)

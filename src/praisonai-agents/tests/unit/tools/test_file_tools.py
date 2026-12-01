@@ -287,15 +287,15 @@ def _workspace_tools(tmpdir):
     return FileTools(workspace=Workspace(root=Path(tmpdir)))
 
 
-def test_read_file_missing_suggests_case_look_alike():
+def test_missing_path_hint_suggests_case_look_alike():
     with tempfile.TemporaryDirectory() as tmpdir:
         (Path(tmpdir) / "src").mkdir()
         (Path(tmpdir) / "src" / "utils.py").write_text("x", encoding="utf-8")
         tools = _workspace_tools(tmpdir)
 
-        result = tools.read_file("src/Utils.py")
+        # Test case scoring directly so this also runs on case-insensitive filesystems.
+        result = tools._not_found_hint(str(Path(tmpdir).resolve() / "src" / "Utils.py"))
 
-        assert result.startswith("Error reading file src/Utils.py: File not found.")
         assert "Did you mean: src/utils.py?" in result
         assert "Nearest existing directory: src/ (contains: utils.py)" in result
 
@@ -341,9 +341,9 @@ def test_get_file_info_missing_includes_hint():
         (Path(tmpdir) / "sample.txt").write_text("hello", encoding="utf-8")
         tools = _workspace_tools(tmpdir)
 
-        info = tools.get_file_info("Sample.txt")
+        info = tools.get_file_info("Sampel.txt")
 
-        assert info["error"].startswith("File not found: Sample.txt. ")
+        assert info["error"].startswith("File not found: Sampel.txt. ")
         assert "Did you mean: sample.txt?" in info["error"]
 
 
@@ -354,6 +354,27 @@ def test_read_file_missing_hint_without_workspace(monkeypatch):
         (Path(tmpdir) / "notes.md").write_text("n", encoding="utf-8")
         monkeypatch.chdir(tmpdir)
 
-        result = FileTools().read_file("Notes.md")
+        result = FileTools().read_file("Nots.md")
 
         assert "Did you mean: notes.md?" in result
+
+
+def test_missing_file_hint_stops_scanning_large_directory(monkeypatch, tmp_path):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from praisonaiagents.tools import file_tools as file_tools_module
+
+    def entries():
+        for i in range(4):
+            yield SimpleNamespace(name=f"file-{i}.txt")
+        raise AssertionError("the directory scan should stop after four entries")
+
+    @contextmanager
+    def scan(path):
+        assert path == tmp_path.resolve()
+        yield entries()
+
+    monkeypatch.setattr(file_tools_module, "_NOT_FOUND_SCAN_LIMIT", 3)
+    monkeypatch.setattr(file_tools_module, "scandir", scan)
+    result = _workspace_tools(tmp_path).read_file("missing.txt")
+    assert result == "Error reading file missing.txt: File not found."
