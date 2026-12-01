@@ -482,6 +482,224 @@ async def test_active_turn_finishing_after_resume_window_expiry_closes_without_p
 
     assert original._is_executing is False
     assert sid not in gw._session_ttls
+    assert gw._session_store is not None
+    assert gw._session_store.session_exists(sid) is False
+
+    # A later reconnect must start fresh rather than restoring the stale initial snapshot.
+    ws2 = _CaptureWS()
+    gw._clients["c-2"] = ws2
+    await gw._handle_client_message(
+        "c-2", {"type": "hello", "agent_id": "a1", "session_id": sid, "since": 0}
+    )
+    hello2 = await ws2.next_frame()
+    assert hello2["type"] == "hello_ok"
+    assert hello2["resumed"] is False
+    assert hello2["cursor"] == 0
+
+
+@pytest.mark.asyncio
+async def test_expired_live_session_rejects_unauthorized_operator_and_wrong_agent_without_deleting(
+    tmp_path,
+):
+    """An unauthorized operator or wrong agent attempting to resume an expired
+    live session must be rejected without closing the live session or deleting
+    its stored record."""
+    agent = _PausingStreamingAgent()
+    gw = WebSocketGateway(
+        config=GatewayConfig(
+            session_config=SessionConfig(
+                persist=True, persist_path=str(tmp_path), resume_window=60
+            )
+        )
+    )
+    gw._agents["finance"] = agent
+    gw._agents["support"] = object()
+
+    ws_owner = _CaptureWS()
+    gw._clients["c-owner"] = ws_owner
+    gw._client_principals["c-owner"] = "op-a"
+    await gw._handle_client_message("c-owner", {"type": "hello", "agent_id": "finance"})
+    sid = (await ws_owner.next_frame())["session_id"]
+    original = gw.get_session(sid)
+    assert original is not None and original._owner == "op-a"
+    assert gw._session_store is not None and gw._session_store.session_exists(sid)
+
+    await gw._handle_client_message("c-owner", {"type": "message", "content": "first turn"})
+    await asyncio.wait_for(agent.first_turn_paused.wait(), timeout=2.0)
+
+    gw._clients.pop("c-owner", None)
+    gw._release_client_session("c-owner")
+    original._resume_deadline = 0.0
+
+    # Different operator cannot evict or hijack the expired session.
+    ws_other_op = _CaptureWS()
+    gw._clients["c-other-op"] = ws_other_op
+    gw._client_principals["c-other-op"] = "op-b"
+    await gw._handle_client_message(
+        "c-other-op",
+        {"type": "hello", "agent_id": "finance", "session_id": sid, "since": 0},
+    )
+    err1 = await ws_other_op.next_frame()
+    assert err1["type"] == "hello_error"
+    assert gw.get_session(sid) is original
+    assert gw._session_store.session_exists(sid) is True
+
+    # Same operator with wrong agent cannot evict the expired session either.
+    ws_wrong_agent = _CaptureWS()
+    gw._clients["c-wrong-agent"] = ws_wrong_agent
+    gw._client_principals["c-wrong-agent"] = "op-a"
+    await gw._handle_client_message(
+        "c-wrong-agent",
+        {"type": "hello", "agent_id": "support", "session_id": sid, "since": 0},
+    )
+    err2 = await ws_wrong_agent.next_frame()
+    assert err2["type"] == "hello_error"
+    assert gw.get_session(sid) is original
+    assert gw._session_store.session_exists(sid) is True
+
+    # Legitimate owner + agent gets a clean eviction and fresh session.
+    ws_owner2 = _CaptureWS()
+    gw._clients["c-owner-2"] = ws_owner2
+    gw._client_principals["c-owner-2"] = "op-a"
+    await gw._handle_client_message(
+        "c-owner-2",
+        {"type": "hello", "agent_id": "finance", "session_id": sid, "since": 0},
+    )
+    hello2 = await ws_owner2.next_frame()
+    assert hello2["type"] == "hello_ok"
+    assert hello2["resumed"] is False
+    replacement = gw.get_session(sid)
+    assert replacement is not None and replacement is not original
+
+    agent.release_first_turn.set()
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while original._is_executing:
+        assert asyncio.get_running_loop().time() < deadline
+        await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+async def test_explicit_leave_closes_executing_session_immediately():
+    """An explicit ``leave`` frame closes an owned executing session
+    immediately instead of deferring like a transport drop."""
+    agent = _PausingStreamingAgent()
+    gw = WebSocketGateway(
+        config=GatewayConfig(
+            session_config=SessionConfig(persist=False, resume_window=60)
+        )
+    )
+    gw._agents["a1"] = agent
+
+    ws1 = _CaptureWS()
+    gw._clients["c-1"] = ws1
+    await gw._handle_client_message("c-1", {"type": "hello", "agent_id": "a1"})
+    sid = (await ws1.next_frame())["session_id"]
+    original = gw.get_session(sid)
+    assert original is not None
+
+    await gw._handle_client_message("c-1", {"type": "message", "content": "first turn"})
+    await asyncio.wait_for(agent.first_turn_paused.wait(), timeout=2.0)
+
+    await gw._handle_client_message("c-1", {"type": "leave"})
+    assert gw.get_session(sid) is None
+    assert original.is_active is False
+    assert any(f.get("type") == "left" and f.get("session_id") == sid for f in ws1.sent)
+
+    agent.release_first_turn.set()
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while original._is_executing:
+        assert asyncio.get_running_loop().time() < deadline
+        await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+async def test_detached_turn_does_not_leak_frames_to_client_bound_to_different_session():
+    """If the original client detaches mid-turn and binds to a different
+    session on the same client ID, the detached runner must record into the
+    old session without leaking frames to that client."""
+    agent = _PausingStreamingAgent()
+    gw = WebSocketGateway(
+        config=GatewayConfig(
+            session_config=SessionConfig(persist=False, resume_window=60)
+        )
+    )
+    gw._agents["a1"] = agent
+
+    ws = _CaptureWS()
+    gw._clients["c-1"] = ws
+    await gw._handle_client_message("c-1", {"type": "hello", "agent_id": "a1"})
+    sid1 = (await ws.next_frame())["session_id"]
+    session1 = gw.get_session(sid1)
+    assert session1 is not None
+
+    await gw._handle_client_message("c-1", {"type": "message", "content": "first turn"})
+    await asyncio.wait_for(agent.first_turn_paused.wait(), timeout=2.0)
+
+    # Detach c-1 from session1, then bind the same client_id to a brand new session2.
+    gw._release_client_session("c-1")
+    assert session1._client_id is None
+    await gw._handle_client_message("c-1", {"type": "hello", "agent_id": "a1"})
+    sid2 = gw._client_sessions["c-1"]
+    assert sid2 != sid1
+    ws.sent.clear()
+
+    # Finish turn 1 on session1; c-1 must receive nothing from session1.
+    agent.release_first_turn.set()
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while session1._is_executing:
+        assert asyncio.get_running_loop().time() < deadline
+        await asyncio.sleep(0.01)
+
+    assert ws.sent == []
+    assert any(
+        ev.type == "response" and ev.data.get("status") == "final"
+        for ev in session1._events
+    )
+
+
+@pytest.mark.asyncio
+async def test_concurrent_join_on_restored_session_starts_single_queue_runner():
+    """Two concurrent ``join`` frames for a restored session with pending work
+    must reserve ``_queue_running`` synchronously so only one runner starts."""
+    agent = _PausingStreamingAgent()
+    gw = WebSocketGateway(
+        config=GatewayConfig(
+            session_config=SessionConfig(persist=False, resume_window=60)
+        )
+    )
+    gw._agents["a1"] = agent
+
+    session = gw.create_session("a1", client_id=None)
+    sid = session.session_id
+    session._was_resumed = True
+    await session.queue_message("first turn")
+    await session.queue_message("second turn")
+
+    ws1 = _CaptureWS()
+    ws2 = _CaptureWS()
+    gw._clients["c-1"] = ws1
+    gw._clients["c-2"] = ws2
+
+    await asyncio.gather(
+        gw._handle_client_message(
+            "c-1", {"type": "join", "agent_id": "a1", "session_id": sid}
+        ),
+        gw._handle_client_message(
+            "c-2", {"type": "join", "agent_id": "a1", "session_id": sid}
+        ),
+    )
+
+    await asyncio.wait_for(agent.first_turn_paused.wait(), timeout=2.0)
+    # Only turn 1 should have started while paused; turn 2 stays queued until turn 1 finishes.
+    assert agent.calls == ["first turn"]
+
+    agent.release_first_turn.set()
+    deadline = asyncio.get_running_loop().time() + 3.0
+    while session._is_executing:
+        assert asyncio.get_running_loop().time() < deadline
+        await asyncio.sleep(0.01)
+
+    assert agent.calls == ["first turn", "second turn"]
 
 
 @pytest.mark.asyncio

@@ -4772,19 +4772,26 @@ class WebSocketGateway:
                 ):
                     agent = self._agents.get(agent_id)
                     if agent:
-                        logger.info(f"Resuming processing for session {session.session_id} with {session._inbox.qsize()} pending messages")
-                        # Notify client that we're resuming processing
-                        await self._send_to_client(client_id, {
-                            "type": "status",
-                            "source": session.agent_id,
-                            "message": f"Resuming processing ({session._inbox.qsize()} pending messages)...",
-                        })
-                        # CRITICAL FIX: Mark executing BEFORE creating the task to prevent race condition
-                        # where a new message arrives before the task starts and spawns a duplicate task
+                        # Reserve the runner slot synchronously before any await
+                        # so concurrent ``join`` frames cannot spawn duplicate
+                        # queue runners for the same session.
+                        session._queue_running = True
                         if not session._is_executing:
                             session.mark_executing(True)
-                        # Restart the queue processor
-                        asyncio.create_task(self._run_session_queue(session, agent, client_id))
+                        try:
+                            logger.info(f"Resuming processing for session {session.session_id} with {session._inbox.qsize()} pending messages")
+                            # Notify client that we're resuming processing
+                            await self._send_to_client(client_id, {
+                                "type": "status",
+                                "source": session.agent_id,
+                                "message": f"Resuming processing ({session._inbox.qsize()} pending messages)...",
+                            })
+                            # Restart the queue processor
+                            asyncio.create_task(self._run_session_queue(session, agent, client_id))
+                        except BaseException:
+                            session._queue_running = False
+                            session.mark_executing(False)
+                            raise
             else:
                 await self._send_to_client(client_id, {
                     "type": "error",
@@ -5024,9 +5031,11 @@ class WebSocketGateway:
             })
 
         elif msg_type == "leave":
-            # Close an owned session (kept persisted for resumption); an
-            # attached observer only detaches from the shared session.
-            session_id = self._release_client_session(client_id)
+            # Close an owned session immediately (explicit leave, not a
+            # transport drop); an attached observer only detaches.
+            session_id = self._release_client_session(
+                client_id, defer_if_executing=False
+            )
             if session_id:
                 await self._send_to_client(client_id, {
                     "type": "left",
@@ -5067,10 +5076,15 @@ class WebSocketGateway:
             return "Message queued."
             
         session.mark_executing(True)
-        await session.queue_message(content)
-        
-        # Start background task to process the queue
-        asyncio.create_task(self._run_session_queue(session, agent, client_id))
+        session._queue_running = True
+        try:
+            await session.queue_message(content)
+            # Start background task to process the queue
+            asyncio.create_task(self._run_session_queue(session, agent, client_id))
+        except BaseException:
+            session._queue_running = False
+            session.mark_executing(False)
+            raise
         return "Started processing."
 
     @staticmethod
@@ -5538,7 +5552,10 @@ class WebSocketGateway:
                 expired = self._is_live_resume_expired(session)
                 session._close_when_idle = False
                 session._resume_deadline = None
-                self.close_session(session.session_id, persist=not expired)
+                if expired:
+                    self._evict_expired_live_session(session)
+                else:
+                    self.close_session(session.session_id)
 
     async def _deliver_session_frame(
         self,
@@ -5557,9 +5574,14 @@ class WebSocketGateway:
         if self._sessions.get(session.session_id) is not session:
             return
         observers = self._session_observers.get(session.session_id, {})
-        owner_client = session.client_id or (
-            None if fallback_client_id in observers else fallback_client_id
-        )
+        owner_client = session.client_id
+        if (
+            owner_client is None
+            and fallback_client_id
+            and fallback_client_id not in observers
+            and self._client_sessions.get(fallback_client_id) == session.session_id
+        ):
+            owner_client = fallback_client_id
         observer_ids = self._observer_targets(
             session.session_id,
             observer_scope,
@@ -7380,12 +7402,28 @@ class WebSocketGateway:
         current = time.time() if now is None else now
         return current > deadline
 
-    def _release_client_session(self, client_id: str) -> Optional[str]:
+    def _evict_expired_live_session(self, session: "GatewaySession") -> None:
+        """Close an expired live session and remove any stored snapshot for it."""
+        sid = session.session_id
+        self.close_session(sid, persist=False)
+        self._session_ttls.pop(sid, None)
+        if self._session_store:
+            try:
+                self._session_store.delete_session(sid)
+            except Exception as e:
+                logger.warning(f"Failed to delete expired session {sid} from store: {e}")
+
+    def _release_client_session(
+        self, client_id: str, *, defer_if_executing: bool = True
+    ) -> Optional[str]:
         """Unbind a departing client; close its session only if it owns it.
 
         Detaches the client from every shared session it observes, so a
         member or viewer leaving never tears down someone else's session.
-        Returns the session the client was bound to (if any).
+        When ``defer_if_executing`` is ``True`` (transport disconnect), an
+        actively executing session stays live within ``resume_window`` so
+        reconnect can rebind it; explicit ``leave`` passes ``False`` to close
+        immediately. Returns the session the client was bound to (if any).
         """
         bound = self._client_sessions.get(client_id)
         self._client_principals.pop(client_id, None)
@@ -7397,7 +7435,8 @@ class WebSocketGateway:
             if active is None or active._client_id in (None, client_id):
                 resume_window = self._resume_window()
                 if (
-                    active is not None
+                    defer_if_executing
+                    and active is not None
                     and active._is_executing
                     and resume_window > 0
                     and not getattr(self, "_draining", False)
@@ -7456,17 +7495,14 @@ class WebSocketGateway:
         if session_id:
             session = self.get_session(session_id)
             if session is not None and self._is_live_resume_expired(session):
-                # The resume window expired while the detached turn was still
-                # active: evict the stale live session (and any stored record)
-                # so the caller gets a fresh session instead of rebinding past
-                # the configured window.
-                self.close_session(session_id, persist=False)
-                self._session_ttls.pop(session_id, None)
-                if self._session_store:
-                    try:
-                        self._session_store.delete_session(session_id)
-                    except Exception:
-                        pass
+                # Enforce operator and agent isolation BEFORE evicting an
+                # expired live session so an unauthorized caller cannot delete
+                # or replace another owner's/agent's session.
+                if principal is not None and session._owner not in (None, principal):
+                    raise _SessionNotOwned("Session belongs to another operator")
+                if hasattr(session, "agent_id") and session.agent_id != agent_id:
+                    return session, []
+                self._evict_expired_live_session(session)
                 session = None
             elif not session and self._session_store and self._session_store.session_exists(session_id):
                 # Rehydrate from persistent store
