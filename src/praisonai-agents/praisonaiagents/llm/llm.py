@@ -772,7 +772,7 @@ Respond with ONLY a valid JSON tool call in this format:
                 )
 
         self.model = model
-        self._stream_usage_by_model: Dict[str, bool] = {}
+        self._stream_usage_by_model: Dict[tuple[str, Optional[str]], bool] = {}
         self.timeout = _DEFAULT_LLM_TIMEOUT_S if timeout is _TIMEOUT_UNSET else timeout
         self.temperature = temperature
         self.top_p = top_p
@@ -2091,20 +2091,22 @@ Respond with ONLY a valid JSON tool call in this format:
     def _completion_with_stream_usage(self, complete, /, **params):
         """Request usage for the model selected for this attempt, after failover."""
         if (params.get("stream") and "stream_options" not in params
-                and self._stream_usage_supported(params.get("model", self.model))):
+                and self._stream_usage_supported(params.get("model", self.model), params.get("custom_llm_provider"))):
             params["stream_options"] = {"include_usage": True}
         return complete(**params)
 
-    def _stream_usage_supported(self, model: str) -> bool:
-        """Whether litellm sends ``stream_options`` for this model (cached)."""
-        supported = self._stream_usage_by_model.get(model)
+    def _stream_usage_supported(self, model: str, provider: Optional[str]) -> bool:
+        """Whether LiteLLM sends ``stream_options`` for this model and provider."""
+        key = (model, provider)
+        supported = self._stream_usage_by_model.get(key)
         if supported is None:
             try:
                 import litellm
-                supported = "stream_options" in (litellm.get_supported_openai_params(model=model) or [])
+                options = {"custom_llm_provider": provider} if provider else {}
+                supported = "stream_options" in (litellm.get_supported_openai_params(model=model, **options) or [])
             except Exception:  # noqa: BLE001 - unknown model: do not send it
                 supported = False
-            self._stream_usage_by_model[model] = supported
+            self._stream_usage_by_model[key] = supported
         return supported
 
     def _track_stream_usage(self, stream):

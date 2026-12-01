@@ -544,3 +544,38 @@ async def test_async_completion_stream_options_follow_failover_target(monkeypatc
         assert "stream_options" not in attempts[1]
     else:
         assert [attempt["stream_options"] for attempt in attempts] == [stream_options, stream_options]
+
+
+@pytest.mark.asyncio
+async def test_async_completion_stream_options_follow_explicit_provider(monkeypatch):
+    import litellm
+
+    model = "production-deployment"
+    lookups = []
+    requests = []
+
+    def supported_params(model, custom_llm_provider=None):
+        lookups.append((model, custom_llm_provider))
+        return ["stream_options"] if custom_llm_provider == "azure" else []
+
+    async def fake_acompletion(**kwargs):
+        requests.append(kwargs)
+
+        async def chunks():
+            yield SimpleNamespace(usage=None)
+
+        return chunks()
+
+    monkeypatch.setattr(litellm, "get_supported_openai_params", supported_params)
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+    llm = LLM(model=model, api_key="test")
+    for provider in ("custom", "azure", "azure"):
+        stream = await llm._acompletion_with_retry(
+            model=model, stream=True, custom_llm_provider=provider,
+        )
+        await stream.aclose()
+
+    assert lookups == [(model, "custom"), (model, "azure")]
+    assert [request.get("stream_options") for request in requests] == [
+        None, {"include_usage": True}, {"include_usage": True},
+    ]
