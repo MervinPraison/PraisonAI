@@ -10,6 +10,7 @@ TDD tests for the new execution API:
 import pytest
 import sys
 from unittest.mock import patch
+from uuid import UUID
 
 
 class TestAgentStartMethod:
@@ -194,6 +195,34 @@ class TestAgentIterStreamMethod:
 
 class TestAsyncMethods:
     """Tests for async versions: arun(), astart()"""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method, kwargs", [("arun", {}), ("astart", {}), ("astart", {"return_outcome": True})])
+    async def test_async_prompt_variables_reach_the_model(self, method, kwargs):
+        pytest.importorskip("litellm")
+        from praisonaiagents import Agent
+        from praisonaiagents.model_harness import ScriptedModel
+
+        model = ScriptedModel(["done"])
+        agent = Agent(instructions="Answer", model=model, rules=False, output="silent")
+
+        await getattr(agent, method)("Request ID {{uuid}}", **kwargs)
+
+        request = model.requests[0].last_user_message
+        assert request.startswith("Request ID ")
+        assert UUID(request.removeprefix("Request ID ")).version == 4
+
+    @pytest.mark.asyncio
+    async def test_astart_uses_instructions_without_a_prompt(self):
+        pytest.importorskip("litellm")
+        from praisonaiagents import Agent
+        from praisonaiagents.model_harness import ScriptedModel
+
+        model = ScriptedModel(["done"])
+        agent = Agent(instructions="Summarize the notes", model=model, rules=False, output="silent")
+
+        assert await agent.astart() == "done"
+        assert model.requests[0].last_user_message == "Summarize the notes"
     
     @pytest.mark.asyncio
     async def test_arun_does_not_stream_by_default(self):
