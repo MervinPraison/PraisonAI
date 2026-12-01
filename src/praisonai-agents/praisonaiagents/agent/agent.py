@@ -5095,6 +5095,9 @@ Summary:"""
         Returns:
             RulesManager instance or None if not available
         """
+        # rules=False means no discovery at all, not just no injection.
+        if not getattr(self, "_rules_enabled", True):
+            return None
         if not self._rules_manager_initialized:
             self._init_rules_manager()
         return self._rules_manager
@@ -5137,10 +5140,18 @@ Summary:"""
             if stats["total_rules"] > 0:
                 # Only rules injected without a file/@mention; warn once per set so
                 # the notice is visible under default logging without repeating per agent.
-                names = ", ".join(sorted({r.name for r in self._rules_manager.get_active_rules()}))
+                active = self._rules_manager.get_active_rules()
+                names = ", ".join(sorted({r.name for r in active}))
                 if names and names not in _RULES_NOTICE_SEEN:
                     _RULES_NOTICE_SEEN.add(names)
-                    logger.warning(f"Applied rules: {names} (pass rules=False to turn off)")
+                    # Name the files and what they cost: they are added to the
+                    # system prompt of every call this agent makes.
+                    files = ", ".join(sorted({r.file_path or r.name for r in active}))
+                    tokens = len(self.get_rules_context()) // 4
+                    logger.warning(
+                        f"Applied rules: {names} from {files}, ~{tokens:,} tokens "
+                        "added to every call (pass rules=False to turn off)"
+                    )
             elif not extra_files:
                 self._rules_manager = None
         except ImportError:
