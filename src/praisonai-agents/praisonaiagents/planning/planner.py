@@ -187,7 +187,16 @@ Provide a concise analysis that will help in creating an implementation plan.'''
         Returns:
             Agent instance if tools are provided, None otherwise
         """
-        if not self.tools:
+        tools = self.tools
+        if self.read_only:
+            tools = [
+                tool for tool in tools
+                if self.is_tool_allowed(
+                    tool if isinstance(tool, str)
+                    else getattr(tool, "name", None) or getattr(tool, "__name__", "")
+                )
+            ]
+        if not tools:
             return None
             
         if self._agent is None:
@@ -197,7 +206,7 @@ Provide a concise analysis that will help in creating an implementation plan.'''
                 role="Research and Planning Specialist",
                 goal="Research information and create detailed implementation plans",
                 llm=self.llm_model,
-                tools=self.tools,
+                tools=tools,
                 output="verbose" if self.verbose > 0 else "silent"
             )
         return self._agent

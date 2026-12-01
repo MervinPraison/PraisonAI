@@ -735,6 +735,7 @@ class ExecutionMixin:
             from ..planning import PlanningAgent
             self._planning_agent = PlanningAgent(
                 llm=self.llm if hasattr(self, 'llm') else (self.llm_instance.model if hasattr(self, 'llm_instance') else "gpt-4o-mini"),
+                read_only=self.plan_mode,
                 tools=self.planning_tools,
                 reasoning=self.planning_reasoning,
                 verbose=1 if self.verbose else 0
@@ -790,6 +791,10 @@ class ExecutionMixin:
         check_cancelled()
         if not allowed:
             return failed(planning_prompt, "The planning input was blocked by a guardrail")
+        allowed, planning_prompt = await self._aprepare_before_agent_prompt(planning_prompt, kwargs.get("tools"))
+        check_cancelled()
+        if not allowed:
+            return failed(None, "The planning input was blocked by a BEFORE_AGENT hook")
         planning_kwargs = {"cancel_token": cancel} if cancel is not None else {}
         try:
             plan = await self._get_planning_agent().create_plan(

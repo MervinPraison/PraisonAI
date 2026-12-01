@@ -68,7 +68,7 @@ async def test_async_planning_runs_a_configured_research_tool(isolated_home, can
     calls = []
     cancel_token = threading.Event()
 
-    async def read_catalog() -> str:
+    async def read_file() -> str:
         """Read the source catalog."""
         calls.append("catalog")
         if cancel_during_research:
@@ -76,13 +76,13 @@ async def test_async_planning_runs_a_configured_research_tool(isolated_home, can
         return "source catalog"
 
     planner_model = ScriptedModel([
-        ScriptedModel.tool_call("read_catalog"),
+        ScriptedModel.tool_call("read_file"),
         '{"steps": [{"description": "Read the catalog entry"}]}',
     ])
     worker = ScriptedModel(["finished"])
     agent = Agent(
         instructions="Verify the report", model=worker, output="silent", rules=False,
-        planning=PlanningConfig(tools=[read_catalog]),
+        planning=PlanningConfig(tools=[read_file]),
     )
     planner = agent._get_planning_agent()
     planner._agent = Agent(
@@ -233,7 +233,7 @@ async def test_blocked_step_stops_the_plan(isolated_home, blocking):
     if blocking == "hook":
         def reject(data):
             hook_prompts.append(data.prompt)
-            return HookResult.block("step blocked")
+            return HookResult.block("step blocked") if data.prompt == "First" else HookResult.allow()
 
         hook_id = agent._hook_runner.registry.register_function(HookEvent.BEFORE_AGENT, reject)
 
@@ -247,13 +247,13 @@ async def test_blocked_step_stops_the_plan(isolated_home, blocking):
     assert "unexpected" not in (outcome.output or "")
     assert worker.request_count == 0
     if blocking == "hook":
-        assert hook_prompts == ["First"]
+        assert hook_prompts == ["Prepare the report", "First"]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("with_tools", [False, True])
 async def test_planner_provider_block_stops_before_worker(isolated_home, with_tools):
-    def read_catalog() -> str:
+    def read_file() -> str:
         """Read the catalog."""
         return "catalog"
 
@@ -261,12 +261,12 @@ async def test_planner_provider_block_stops_before_worker(isolated_home, with_to
     planner_model = ScriptedModel([ScriptedReply(text="", finish_reason="content_filter")])
     agent = Agent(
         instructions="Verify the report", model=worker, output="silent", rules=False,
-        planning=PlanningConfig(tools=[read_catalog]) if with_tools else True,
+        planning=PlanningConfig(tools=[read_file]) if with_tools else True,
     )
     planner = agent._get_planning_agent()
     if with_tools:
         planner._agent = Agent(
-            instructions="Research the plan", model=planner_model, tools=[read_catalog],
+            instructions="Research the plan", model=planner_model, tools=[read_file],
             output="silent", rules=False,
         )
     else:
@@ -277,6 +277,60 @@ async def test_planner_provider_block_stops_before_worker(isolated_home, with_to
     assert outcome.reason == "content_filtered"
     assert planner_model.request_count == 1
     assert worker.request_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("denied", [True, False])
+async def test_parent_hook_controls_the_planner_input(isolated_home, denied):
+    worker = ScriptedModel(["finished"])
+    planner = ScriptedModel(['{"steps": [{"description": "Run the step"}]}'])
+    agent = Agent(
+        instructions="Verify the report", model=worker, planning=True,
+        output="silent", rules=False,
+    )
+    agent._get_planning_agent()._llm = planner
+
+    def review(data):
+        if data.prompt != "Prepare the report":
+            return HookResult.allow()
+        if denied:
+            return HookResult.block("request not approved")
+        return HookResult(modified_input={"prompt": "Prepare the approved report"})
+
+    registry = agent._hook_runner.registry
+    hook_id = registry.register_function(HookEvent.BEFORE_AGENT, review)
+    try:
+        outcome = await agent.astart("Prepare the report", return_outcome=True)
+    finally:
+        registry.unregister(hook_id)
+
+    if denied:
+        assert outcome.reason == "failed"
+        assert planner.request_count == worker.request_count == 0
+    else:
+        assert outcome.output == "finished"
+        assert planner.request_count == worker.request_count == 1
+        assert "Prepare the approved report" in planner.requests[0].messages[-1]["content"]
+
+
+@pytest.mark.parametrize("read_only", [True, False])
+def test_planning_research_tools_respect_read_only_config(isolated_home, read_only):
+    def read_file() -> str:
+        """Read a fixture."""
+        return "fixture"
+
+    def annotate_fixture() -> str:
+        """Annotate a fixture."""
+        return "annotation"
+
+    agent = Agent(
+        instructions="Verify the report", model=ScriptedModel([]), output="silent", rules=False,
+        planning=PlanningConfig(tools=[read_file, annotate_fixture], read_only=read_only),
+    )
+    research_agent = agent._get_planning_agent()._get_agent()
+
+    expected = ["read_file"] if read_only else ["read_file", "annotate_fixture"]
+    assert [tool.__name__ for tool in research_agent.tools] == expected
 
 
 @pytest.mark.asyncio

@@ -5074,6 +5074,30 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         self._last_guardrail_error = error
         return False, self._guardrail_blocked_message(error)
 
+    async def _aprepare_before_agent_prompt(self, prompt, tools=None):
+        from ..hooks import BeforeAgentInput, HookEvent
+
+        if not self._hook_runner.registry.has_hooks(HookEvent.BEFORE_AGENT):
+            return True, prompt
+        hook_input = BeforeAgentInput(
+            session_id=getattr(self, "_session_id", "default"),
+            cwd=os.getcwd(),
+            event_name=HookEvent.BEFORE_AGENT,
+            timestamp=str(time.time()),
+            agent_name=self.name,
+            prompt=prompt if isinstance(prompt, str) else str(prompt),
+            conversation_history=self.chat_history,
+            tools_available=[tool.__name__ if hasattr(tool, "__name__") else str(tool) for tool in (tools or self.tools)],
+        )
+        results = await self._hook_runner.execute(HookEvent.BEFORE_AGENT, hook_input)
+        if self._hook_runner.is_blocked(results):
+            logger.warning("Agent %s execution blocked by BEFORE_AGENT hook", self.name)
+            return False, prompt
+        for result in results:
+            if result.output and result.output.modified_input and "prompt" in result.output.modified_input:
+                prompt = result.output.modified_input["prompt"]
+        return True, prompt
+
     async def _achat_impl(self, prompt, temperature, tools, output_json, output_pydantic, reasoning_steps, stream, task_name, task_description, task_id, config, force_retrieval, skip_retrieval, attachments, _trace_emitter, tool_choice=None, seed=None, cancel_token=None):
         """Internal async chat implementation (extracted for trace wrapping)."""
         # Clear any stale per-turn ownership list from a prior turn on this task
@@ -5106,29 +5130,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         cli_backend = getattr(self, "_cli_backend", None)
         llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments and cli_backend is None else prompt
         
-        # Trigger BEFORE_AGENT hook (only build the input if a hook is actually registered)
-        from ..hooks import HookEvent, BeforeAgentInput
-        if self._hook_runner.registry.has_hooks(HookEvent.BEFORE_AGENT):
-            before_agent_input = BeforeAgentInput(
-                session_id=getattr(self, '_session_id', 'default'),
-                cwd=os.getcwd(),
-                event_name=HookEvent.BEFORE_AGENT,
-                timestamp=str(time.time()),
-                agent_name=self.name,
-                prompt=prompt if isinstance(prompt, str) else str(prompt),
-                conversation_history=self.chat_history,
-                tools_available=[t.__name__ if hasattr(t, '__name__') else str(t) for t in (tools or self.tools)]
-            )
-            hook_results = await self._hook_runner.execute(HookEvent.BEFORE_AGENT, before_agent_input)
-            if self._hook_runner.is_blocked(hook_results):
-                logger.warning(f"Agent {self.name} execution blocked by BEFORE_AGENT hook")
-                return None
-
-            # Update prompt if modified by hooks
-            for res in hook_results:
-                if res.output and res.output.modified_input and "prompt" in res.output.modified_input:
-                    prompt = res.output.modified_input["prompt"]
-                    llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments and cli_backend is None else prompt
+        allowed, hooked_prompt = await self._aprepare_before_agent_prompt(prompt, tools)
+        if not allowed:
+            return None
+        if hooked_prompt is not prompt:
+            prompt = hooked_prompt
+            llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments and cli_backend is None else prompt
 
         if cli_backend is not None:
             return await self._chat_via_cli_backend(
