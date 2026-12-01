@@ -9,6 +9,7 @@ for maintainability.
 import sys
 import os
 import dataclasses
+import functools
 import typing
 import time
 import json
@@ -119,6 +120,14 @@ def _int_cast_exact(value, coerced):
     return value == coerced
 
 
+@functools.lru_cache(maxsize=None)
+def _scalar_types():
+    """Types the LLM sends as strings or numbers: Enum, date/time, UUID, Decimal, Path."""
+    import datetime, decimal, enum, pathlib, uuid  # lazy: keep import time flat
+    return (enum.Enum, datetime.date, datetime.time, datetime.timedelta,
+            uuid.UUID, decimal.Decimal, pathlib.PurePath)
+
+
 def _coerce_value(value, annotation):
     """Best-effort cast of an LLM-supplied value to ``annotation``.
 
@@ -159,6 +168,10 @@ def _coerce_value(value, annotation):
             return float(value)
         if annotation is bool and isinstance(value, str):
             return value.lower() in ('true', '1', 'yes', 'on')
+        if isinstance(annotation, type) and issubclass(annotation, _scalar_types()) \
+                and not isinstance(value, annotation):
+            from pydantic import TypeAdapter
+            return TypeAdapter(annotation).validate_python(value)
         container = origin or annotation
         if not isinstance(container, type):
             return value
