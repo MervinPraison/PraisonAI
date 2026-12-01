@@ -344,7 +344,7 @@ class AppendTodoStreamer:
         self._latest: list[str] = []
         self._task: Optional[asyncio.Task] = None
         self._closed = False
-        self._last_send = 0.0
+        self._last_send: Optional[float] = None
 
     async def on_event(self, event: "StreamEvent") -> None:
         from praisonaiagents.streaming.events import StreamEventType
@@ -358,7 +358,7 @@ class AppendTodoStreamer:
 
     async def _flush(self) -> None:
         while not self._closed:
-            delay = self._config.min_interval - (time.monotonic() - self._last_send)
+            delay = 0.0 if self._last_send is None else self._config.min_interval - (time.monotonic() - self._last_send)
             if delay > 0:
                 await asyncio.sleep(delay)
             snapshot = self._latest

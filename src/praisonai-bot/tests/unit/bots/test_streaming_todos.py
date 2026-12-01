@@ -57,6 +57,20 @@ async def test_append_only_coalesces_and_respects_privacy():
         send.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+async def test_append_only_first_update_does_not_wait_for_system_uptime(monkeypatch):
+    import praisonai_bot.bots._streaming as streaming
+
+    monkeypatch.setattr(streaming, "time", SimpleNamespace(monotonic=lambda: 1.0))
+    send = AsyncMock()
+    streamer = AppendTodoStreamer(Adapter(), send, StreamingConfig(mode=StreamingMode.PROGRESS, min_interval=60))
+    await streamer.on_event(StreamEvent(type=StreamEventType.TODO_UPDATED, metadata={
+        "todos": [{"task": "first", "status": "pending"}],
+    }))
+    await asyncio.wait_for(streamer._task, 1)
+    send.assert_awaited_once_with("◻️ first")
+
+
 def test_todo_snapshots_replace_previous_list_and_keep_reply():
     streamer = DraftStreamer(
         Adapter(), "channel", StreamingConfig(mode=StreamingMode.DRAFT)
@@ -238,12 +252,32 @@ async def test_append_only_abort_discards_pending_update():
     assert streamer._task.done()
 
 
+@pytest.mark.asyncio
+async def test_append_only_abort_cancels_inflight_send():
+    entered = asyncio.Event()
+    delivered = []
+
+    async def send(text):
+        entered.set()
+        await asyncio.sleep(60)
+        delivered.append(text)
+
+    streamer = AppendTodoStreamer(Adapter(), send, StreamingConfig(mode=StreamingMode.PROGRESS, min_interval=0))
+    await streamer.on_event(StreamEvent(type=StreamEventType.TODO_UPDATED, metadata={
+        "todos": [{"task": "pending", "status": "pending"}],
+    }))
+    await entered.wait()
+    await streamer.abort()
+    assert streamer._task.done()
+    assert delivered == []
+
+
 def test_long_todo_list_keeps_streamed_answer_within_utf16_limit():
     adapter = Adapter()
     adapter.capabilities = {"live_edit": True, "text_limit": 40}
     adapter.platform_capabilities = SimpleNamespace(length_unit="utf16")
     streamer = DraftStreamer(adapter, "channel", StreamingConfig(mode=StreamingMode.DRAFT))
-    streamer._todo_lines = ["✅ " + "long task " * 20]
+    streamer._todo_lines = ["🧭 " + "long task 😀 " * 20]
     streamer._content_buffer = "The answer is here"
     rendered = streamer._render_content()
     assert "The answer" in rendered
