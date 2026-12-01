@@ -5,9 +5,29 @@ from unittest.mock import AsyncMock
 import pytest
 
 from praisonaiagents.streaming.events import StreamEvent, StreamEventType
-
 from praisonai_bot.bots._streaming import DraftStreamer, StreamingConfig, StreamingMode
 
+
+def test_show_todos_can_be_disabled_in_yaml_and_python():
+    from praisonai_bot.bots._config_schema import StreamingConfigSchema
+
+    data = StreamingConfigSchema(mode="draft", show_todos=False).model_dump()
+    assert StreamingConfig.from_dict(data).show_todos is False
+    assert StreamingConfig(show_todos=False).show_todos is False
+
+    streamer = DraftStreamer(
+        Adapter(), "channel", StreamingConfig(mode=StreamingMode.DRAFT, show_todos=False)
+    )
+    streamer._message_id = "message"
+    asyncio.run(
+        streamer.on_event(
+            StreamEvent(
+                type=StreamEventType.TODO_UPDATED,
+                metadata={"todos": [{"task": "hidden", "status": "pending"}]},
+            )
+        )
+    )
+    assert not streamer._todo_lines
 
 class Adapter:
     capabilities = {"live_edit": True}

@@ -225,6 +225,7 @@ class StreamingConfig:
     """Configuration for streaming bot replies."""
     
     mode: StreamingMode = StreamingMode.OFF
+    show_todos: bool = True  # Show agent-maintained todo snapshots during a turn
     min_interval: float = 1.5      # Minimum seconds between edits
     min_delta: int = 120           # Minimum characters before triggering edit
     placeholder_text: str = "🤔 Thinking..."
@@ -272,6 +273,7 @@ class StreamingConfig:
         
         return cls(
             mode=mode,
+            show_todos=data.get("show_todos", True),
             min_interval=data.get("min_interval", 1.5),
             min_delta=data.get("min_delta", 120),
             placeholder_text=data.get("placeholder_text", "🤔 Thinking..."),
@@ -552,7 +554,7 @@ class DraftStreamer:
             return
 
         if event.type == StreamEventType.TODO_UPDATED:
-            if self._config.activity_phrases:
+            if not self._config.show_todos or self._config.activity_phrases:
                 return
             icons = {"pending": "◻️", "in_progress": "⏳", "completed": "✅", "cancelled": "✕"}
             todos = (event.metadata or {}).get("todos", [])
