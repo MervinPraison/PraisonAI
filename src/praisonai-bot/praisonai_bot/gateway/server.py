@@ -10866,6 +10866,7 @@ class WebSocketGateway:
                 "account": getattr(bot.config, "account", "default"),
             }
 
+            streamer = None
             try:
                 # The eligibility gate lives in the bot's debounce module, which
                 # binds the core predicate when the installed core has it and a
@@ -10940,6 +10941,17 @@ class WebSocketGateway:
                             agent,
                         )
 
+                    from praisonai_bot.bots._streaming import DraftStreamer, StreamingMode
+
+                    stream_config = bot._streaming_config
+                    streamer = None
+                    if stream_config and stream_config.mode != StreamingMode.OFF:
+                        streamer = DraftStreamer(bot, str(chat_id), stream_config,
+                                                 rate_limiter=bot._rate_limiter,
+                                                 platform="telegram")
+                        await streamer.start()
+                        _session_ids["stream_callback"] = streamer.on_event
+
                     # Show typing indicator with renewal during long operation
                     if bot.config.typing_indicator:
                         from praisonai_bot.bots._typing_indicator import with_typing_renewal
@@ -10959,6 +10971,21 @@ class WebSocketGateway:
                             agent, user_id, message_text, tool_policy=tool_policy,
                             **_session_ids,
                         )
+                if streamer is not None:
+                    from praisonai_bot.bots.media import split_media_from_output
+
+                    send_result = bot.fire_message_sending(
+                        str(chat_id), str(response), reply_to=str(update.message.message_id)
+                    )
+                    if send_result["cancel"]:
+                        await streamer.abort()
+                        return
+                    response = send_result["content"]
+                    text = split_media_from_output(response)["text"]
+                    if text:
+                        await streamer.finalize(text)
+                    else:
+                        await streamer.abort()
                 if hasattr(bot, '_send_response_with_media'):
                     # Issue #3623: this handler serves VOICE|AUDIO as well as
                     # TEXT (handle_voice delegates here), so thread whether the
@@ -10972,9 +10999,12 @@ class WebSocketGateway:
                         inbound_was_voice=bool(
                             update.message.voice or update.message.audio
                         ),
+                        **({"text_already_delivered": bool(text)} if streamer is not None else {}),
                     )
                 else:
                     await update.message.reply_text(str(response))
+                if streamer is not None:
+                    bot.fire_message_sent(str(chat_id), response)
                 # Done reaction
                 if ack_ctx:
                     await bot._ack.done(ack_ctx, react_fn=_tg_react, unreact_fn=_tg_unreact)
@@ -10982,6 +11012,9 @@ class WebSocketGateway:
                 logger.error(f"Agent error in {name}: {safe_log_message(e)}")
                 user_error = extract_root_cause_from_error(str(e))
                 await update.message.reply_text(f"Error: {safe_error_message(user_error)}")
+            finally:
+                if streamer is not None and streamer.is_streaming:
+                    await streamer.abort()
 
         async def handle_voice(update: Update, context: Any):
             await handle_message(update, context)

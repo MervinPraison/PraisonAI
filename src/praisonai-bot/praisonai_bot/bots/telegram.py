@@ -1966,6 +1966,7 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
         reply_to: Optional[int] = None,
         inbound_was_voice: bool = False,
         footer_line: str = "",
+        text_already_delivered: bool = False,
     ) -> None:
         """Send response, extracting and sending any MEDIA: files.
 
@@ -1982,7 +1983,7 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
         
         # Send text first if present. The footer attaches to the final text
         # reply only; the pre-footer ``text`` is what feeds voice synthesis.
-        if text:
+        if text and not text_already_delivered:
             await self._send_long_message(
                 chat_id, append_footer(text, footer_line), reply_to=reply_to
             )

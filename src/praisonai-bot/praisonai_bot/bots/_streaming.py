@@ -844,6 +844,20 @@ class DraftStreamer:
         else:
             logger.warning("DraftStreamer update failed (non-recoverable): %s", err)
     
+    async def abort(self) -> None:
+        """Stop pending updates and remove the placeholder without a final reply."""
+        self._is_finalized = True
+        if self._update_task and not self._update_task.done():
+            self._update_task.cancel()
+            try:
+                await self._update_task
+            except asyncio.CancelledError:
+                pass
+        if self._message_id and not self._status_text_only:
+            await self._adapter.delete_message(self._channel_id, self._message_id)
+        elif self._status_text_only and self._last_status_text:
+            await self._adapter.set_status_text(self._channel_id, "")
+
     async def finalize(self, final_content: str) -> None:
         """Finalize with the complete response content."""
         if self._is_finalized or not self._active:

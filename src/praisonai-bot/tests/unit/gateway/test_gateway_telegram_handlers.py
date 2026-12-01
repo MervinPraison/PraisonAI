@@ -213,6 +213,155 @@ def test_gateway_session_chat_receives_chat_and_message_ids(fake_ptb, monkeypatc
     assert kwargs["account"] == getattr(bot.config, "account", "default")
 
 
+def test_gateway_telegram_streams_and_sends_final_text_once(fake_ptb, monkeypatch):
+    import praisonai_bot.bots.telegram as tg_mod
+    from praisonai_bot.bots._streaming import StreamingConfig, StreamingMode
+    from praisonaiagents.streaming.events import StreamEvent, StreamEventType
+
+    inbound = SimpleNamespace(sender=SimpleNamespace(user_id="777"), content="hello", thread_id=None)
+    monkeypatch.setattr(tg_mod, "process_inbound_telegram_message", AsyncMock(return_value=inbound))
+
+    async def run():
+        bot = TelegramBot(token="123:abc", config=BotConfig(token="123:abc", typing_indicator=False))
+        bot.configure_streaming(StreamingConfig(mode=StreamingMode.DRAFT, min_interval=0, show_todos=True))
+        bot.send_message = AsyncMock(return_value=SimpleNamespace(message_id="draft"))
+        bot.edit_message = AsyncMock()
+        bot._rate_limiter = None
+        bot._session = MagicMock()
+
+        async def chat(*args, stream_callback, **kwargs):
+            await stream_callback(StreamEvent(type=StreamEventType.TODO_UPDATED,
+                metadata={"todos": [{"task": "Plan", "status": "pending"}]}))
+            await asyncio.sleep(1.1)
+            return "Answer"
+
+        bot._session.chat = AsyncMock(side_effect=chat)
+        bot._ack = SimpleNamespace(enabled=False)
+        bot._send_response_with_media = AsyncMock()
+        bot._agent = object()
+        task = await _start(bot)
+        try:
+            handler = next(h for h in fake_ptb.handlers if isinstance(h, MessageHandler)
+                           and h.callback.__name__ == "handle_message")
+            message = MagicMock(voice=None, audio=None, chat_id=4242, message_id=7)
+            message.chat.type = "private"
+            message.chat.id = 4242
+            await handler.callback(SimpleNamespace(message=message), None)
+        finally:
+            await _stop(task)
+        return bot
+
+    bot = asyncio.run(run())
+    assert any("Plan" in call.args[2] for call in bot.edit_message.await_args_list)
+    assert bot.edit_message.await_args_list[-1].args[2] == "Answer"
+    assert bot._send_response_with_media.await_args.kwargs["text_already_delivered"] is True
+
+
+def test_gateway_telegram_stream_error_removes_placeholder(fake_ptb, monkeypatch):
+    import praisonai_bot.bots.telegram as tg_mod
+    from praisonai_bot.bots._streaming import StreamingConfig, StreamingMode
+
+    inbound = SimpleNamespace(sender=SimpleNamespace(user_id="777"), content="hello", thread_id=None)
+    monkeypatch.setattr(tg_mod, "process_inbound_telegram_message", AsyncMock(return_value=inbound))
+
+    async def run():
+        bot = TelegramBot(token="123:abc", config=BotConfig(token="123:abc", typing_indicator=False))
+        bot.configure_streaming(StreamingConfig(mode=StreamingMode.DRAFT))
+        bot.send_message = AsyncMock(return_value=SimpleNamespace(message_id="draft"))
+        bot.delete_message = AsyncMock()
+        bot._rate_limiter = None
+        bot._session = MagicMock()
+        bot._session.chat = AsyncMock(side_effect=RuntimeError("failed"))
+        bot._ack = SimpleNamespace(enabled=False)
+        bot._agent = object()
+        task = await _start(bot)
+        try:
+            handler = next(h for h in fake_ptb.handlers if isinstance(h, MessageHandler)
+                           and h.callback.__name__ == "handle_message")
+            message = MagicMock(voice=None, audio=None, chat_id=4242, message_id=7)
+            message.chat.type = "private"
+            message.chat.id = 4242
+            message.reply_text = AsyncMock()
+            await handler.callback(SimpleNamespace(message=message), None)
+        finally:
+            await _stop(task)
+        return bot, message
+
+    bot, message = asyncio.run(run())
+    bot.delete_message.assert_awaited_once_with("4242", "draft")
+    message.reply_text.assert_awaited_once()
+
+
+@pytest.mark.parametrize("outcome", ["cancelled", "hook_cancel", "media"])
+def test_gateway_stream_cleanup_and_media(fake_ptb, monkeypatch, tmp_path, outcome):
+    import praisonai_bot.bots.telegram as tg_mod
+    import praisonai_bot.bots.media as media_mod
+    from praisonai_bot.bots._streaming import StreamingConfig, StreamingMode
+
+    inbound = SimpleNamespace(sender=SimpleNamespace(user_id="777"), content="hello", thread_id=None)
+    monkeypatch.setattr(tg_mod, "process_inbound_telegram_message", AsyncMock(return_value=inbound))
+    audio_file = tmp_path / "reply.wav"
+    audio_file.write_bytes(b"audio")
+    def parse(response):
+        return {"text": "Answer", "media_urls": [str(audio_file)], "audio_as_voice": False}
+    monkeypatch.setattr(media_mod, "split_media_from_output", parse)
+    monkeypatch.setattr(tg_mod, "split_media_from_output", parse)
+
+    async def run():
+        bot = TelegramBot(token="123:abc", config=BotConfig(token="123:abc", typing_indicator=False))
+        bot.configure_streaming(StreamingConfig(mode=StreamingMode.DRAFT))
+        bot.send_message = AsyncMock(return_value=SimpleNamespace(message_id="draft"))
+        bot.edit_message = AsyncMock()
+        bot.delete_message = AsyncMock()
+        bot._rate_limiter = None
+        bot._session = MagicMock()
+        entered = asyncio.Event()
+
+        async def chat(*args, **kwargs):
+            entered.set()
+            if outcome == "cancelled":
+                await asyncio.Future()
+            return "Answer with media"
+
+        bot._session.chat = AsyncMock(side_effect=chat)
+        bot._ack = SimpleNamespace(enabled=False)
+        bot._agent = object()
+        bot._send_long_message = AsyncMock()
+        bot._maybe_send_voice_reply = AsyncMock()
+        if outcome == "hook_cancel":
+            bot.fire_message_sending = MagicMock(return_value={"cancel": True})
+        task = await _start(bot)
+        fake_ptb.bot.send_audio = AsyncMock()
+        try:
+            handler = next(h for h in fake_ptb.handlers if isinstance(h, MessageHandler)
+                           and h.callback.__name__ == "handle_message")
+            message = MagicMock(voice=None, audio=None, chat_id=4242, message_id=7)
+            message.chat.type = "private"
+            message.chat.id = 4242
+            turn = asyncio.create_task(handler.callback(SimpleNamespace(message=message), None))
+            await entered.wait()
+            if outcome == "cancelled":
+                turn.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await turn
+            else:
+                await turn
+        finally:
+            await _stop(task)
+        return bot
+
+    bot = asyncio.run(run())
+    if outcome in ("cancelled", "hook_cancel"):
+        bot.delete_message.assert_awaited_once_with("4242", "draft")
+        bot.edit_message.assert_not_awaited()
+        bot._maybe_send_voice_reply.assert_not_awaited()
+    else:
+        bot.edit_message.assert_awaited_once_with("4242", "draft", "Answer")
+        bot._send_long_message.assert_not_awaited()
+        bot._maybe_send_voice_reply.assert_awaited_once_with(4242, "Answer", inbound_was_voice=False)
+        fake_ptb.bot.send_audio.assert_awaited_once()
+
+
 @pytest.mark.parametrize(
     "content,should_buffer",
     [
