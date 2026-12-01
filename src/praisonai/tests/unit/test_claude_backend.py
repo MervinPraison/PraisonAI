@@ -88,7 +88,8 @@ async def test_wrapped_agent_clone_uses_claude_default(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     execute = AsyncMock(return_value="from-claude")
     monkeypatch.setattr(ClaudeCodeBackend, "_execute_subprocess", execute)
-    agent = Agent(model=None, cli_backend="claude-code", rules=False, output="silent")
+    agent = Agent(instructions="Answer briefly", cli_backend="claude-code",
+                  rules=False, output="silent")
     assert await agent.clone_for_channel().achat("hello") == "from-claude"
     assert "--model" not in execute.await_args.args[0]
 
