@@ -5565,19 +5565,6 @@ class WebSocketGateway:
             observer_scope,
             exclude=owner_client,
         )
-        if "_send_to_client" in self.__dict__:
-            coros = []
-            if owner_client:
-                coros.append(self._send_to_client(owner_client, payload))
-            else:
-                self._record_session_event("", payload)
-            for observer_id in observer_ids:
-                coros.append(self._send_to_client(observer_id, dict(payload)))
-            if len(coros) == 1:
-                await coros[0]
-            elif coros:
-                await asyncio.gather(*coros, return_exceptions=True)
-            return
 
         try:
             self._record_session_event(owner_client or "", payload)
