@@ -50,13 +50,34 @@ def test_sqlite_knowledge_search_matches_natural_language(sqlite_knowledge):
 def test_sqlite_knowledge_search_keeps_exact_phrase_first(sqlite_knowledge):
     scope = {"agent_id": "support"}
     exact = "Read the refund policy here."
+    assert sqlite_knowledge.store("Ask support for a refund.", **scope).success
     assert sqlite_knowledge.store("A refund is available under this policy.", **scope).success
     assert sqlite_knowledge.store(exact, **scope).success
 
-    results = sqlite_knowledge.search("refund policy", **scope)
+    results = sqlite_knowledge.search("refund policy", **scope, limit=2)
 
     assert [item.text for item in results.results] == [exact, "A refund is available under this policy."]
     assert sqlite_knowledge.search("where is it?", **scope).results == []
+
+
+def test_sqlite_knowledge_search_skips_keyword_query_when_phrase_fills_limit(sqlite_knowledge):
+    scope = {"agent_id": "support"}
+    exact = "Read the refund policy here."
+    assert sqlite_knowledge.store("A refund is available under this policy.", **scope).success
+    assert sqlite_knowledge.store(exact, **scope).success
+
+    statements = []
+    conn = sqlite_knowledge.memory._get_conn()
+    conn.set_trace_callback(statements.append)
+    try:
+        results = sqlite_knowledge.search("refund policy", **scope, limit=1)
+    finally:
+        conn.set_trace_callback(None)
+
+    assert [item.text for item in results.results] == [exact]
+    searches = [statement for statement in statements if statement.lstrip().startswith("SELECT id, content, metadata")]
+    assert len(searches) == 1
+    assert searches[0].count("content LIKE") == 1
 
 
 class TestMem0AdapterLazyLoading:

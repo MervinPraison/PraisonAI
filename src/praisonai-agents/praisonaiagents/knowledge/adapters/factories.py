@@ -530,10 +530,8 @@ class SQLiteKnowledgeAdapter:
         
         conn = self._get_conn()
         
-        patterns = _keyword_like_patterns(query)
-        match = " OR ".join(["content LIKE ?"] * len(patterns))
-        sql = f"SELECT id, content, metadata FROM knowledge WHERE ({match})"
-        params = list(patterns)
+        sql = "SELECT id, content, metadata FROM knowledge WHERE 1=1"
+        params = []
         
         if user_id:
             sql += " AND user_id = ?"
@@ -558,16 +556,24 @@ class SQLiteKnowledgeAdapter:
                 params.append(f'$."{escaped_key}"')
                 params.append(value)
         
-        sql += " ORDER BY (content LIKE ?) DESC"
-        if len(patterns) > 1:
-            score = " + ".join(["(content LIKE ?)"] * (len(patterns) - 1))
-            sql += f", ({score}) DESC"
-        sql += ", rowid LIMIT ?"
-        params.extend(patterns)
-        params.append(limit)
-        
-        cursor = conn.execute(sql, params)
-        rows = cursor.fetchall()
+        phrase = f"%{query}%"
+        # Keep both reads on the same snapshot if another connection updates a
+        # document between the phrase lookup and the keyword fallback.
+        conn.execute("SAVEPOINT knowledge_search")
+        try:
+            rows = conn.execute(f"{sql} AND content LIKE ? ORDER BY rowid LIMIT ?", [*params, phrase, limit]).fetchall()
+            remaining = limit if limit < 0 else limit - len(rows)
+            if remaining:
+                keywords = _keyword_like_patterns(query)[1:]
+                if keywords:
+                    match = " OR ".join(["content LIKE ?"] * len(keywords))
+                    score = " + ".join(["(content LIKE ?)"] * len(keywords))
+                    rows.extend(conn.execute(
+                        f"{sql} AND content NOT LIKE ? AND ({match}) ORDER BY ({score}) DESC, rowid LIMIT ?",
+                        [*params, phrase, *keywords, *keywords, remaining],
+                    ).fetchall())
+        finally:
+            conn.execute("RELEASE knowledge_search")
         
         items = []
         for row in rows:
