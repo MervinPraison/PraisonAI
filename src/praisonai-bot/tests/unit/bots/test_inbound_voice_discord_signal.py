@@ -127,3 +127,33 @@ def test_stt_disabled_skips_download():
     bot._http_session = SimpleNamespace(get=_get)
     data_msg = {"attachments": [{"id": "abc", "contentType": "audio/aac"}]}
     assert _run(bot._transcribe_audio(data_msg)) == DEFAULT_VOICE_PLACEHOLDER
+
+
+def test_signal_group_streams_todos_before_final_reply():
+    from unittest.mock import AsyncMock
+    from praisonai_bot.bots.signal import SignalBot
+    from praisonai_bot.bots._streaming import StreamingConfig, StreamingMode
+    from praisonaiagents.streaming.events import StreamEvent, StreamEventType
+
+    bot = SignalBot(account="+15550000000")
+    bot.set_agent(object())
+    bot.send_message = AsyncMock()
+    bot.configure_streaming(StreamingConfig(mode=StreamingMode.PROGRESS, min_interval=0))
+
+    async def chat(agent, user_id, content, **kwargs):
+        await kwargs["stream_callback"](StreamEvent(
+            type=StreamEventType.TODO_UPDATED,
+            metadata={"todos": [{"task": "Gather", "status": "pending"}]},
+        ))
+        return "final reply"
+
+    bot._session.chat = chat
+    _run(bot._handle_envelope({"envelope": {
+        "source": "+15559999999",
+        "dataMessage": {"message": "hello", "groupInfo": {"groupId": "group"}},
+    }}))
+    calls = bot.send_message.await_args_list
+    assert len(calls) == 2
+    assert "Gather" in calls[0].args[1]
+    assert calls[1].args[1] == "final reply"
+    assert all(call.kwargs["group"] is True for call in calls)

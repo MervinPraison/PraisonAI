@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from praisonaiagents.streaming.events import StreamEvent, StreamEventType
-from praisonai_bot.bots._streaming import DraftStreamer, StreamingConfig, StreamingMode
+from praisonai_bot.bots._streaming import AppendTodoStreamer, DraftStreamer, StreamingConfig, StreamingMode
 
 
 def test_show_todos_can_be_disabled_in_yaml_and_python():
@@ -31,6 +31,30 @@ def test_show_todos_can_be_disabled_in_yaml_and_python():
 
 class Adapter:
     capabilities = {"live_edit": True}
+
+
+@pytest.mark.asyncio
+async def test_append_only_coalesces_and_respects_privacy():
+    send = AsyncMock()
+    streamer = AppendTodoStreamer(Adapter(), send, StreamingConfig(mode=StreamingMode.PROGRESS, min_interval=0))
+    for status in ("pending", "completed"):
+        await streamer.on_event(StreamEvent(type=StreamEventType.TODO_UPDATED, metadata={
+            "todos": [{"task": "Gather", "status": status}],
+        }))
+    await streamer.close()
+    send.assert_awaited_once_with("✅ Gather")
+
+    for config in (
+        StreamingConfig(show_todos=False),
+        StreamingConfig(activity_phrases={"default": "Working"}),
+    ):
+        send.reset_mock()
+        streamer = AppendTodoStreamer(Adapter(), send, config)
+        await streamer.on_event(StreamEvent(type=StreamEventType.TODO_UPDATED, metadata={
+            "todos": [{"task": "private", "status": "pending"}],
+        }))
+        await streamer.close()
+        send.assert_not_awaited()
 
 
 def test_todo_snapshots_replace_previous_list_and_keep_reply():

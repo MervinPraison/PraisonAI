@@ -10506,8 +10506,12 @@ class WebSocketGateway:
                 continue
             init_kwargs[key] = value
 
+        streaming = init_kwargs.pop("streaming", None) if callable(getattr(adapter_cls, "configure_streaming", None)) else None
         try:
             adapter = adapter_cls(**init_kwargs)
+            if streaming is not None:
+                from praisonai_bot.bots._streaming import StreamingConfig
+                adapter.configure_streaming(StreamingConfig.from_dict(streaming))
             # Enforce the capability contract on the gateway construction path
             # too (parity with ``Bot._build_adapter``): a declared-but-unbacked
             # ``supports_*`` flag must fail here — recorded as a degraded

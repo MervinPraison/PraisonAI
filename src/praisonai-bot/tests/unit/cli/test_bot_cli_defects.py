@@ -139,6 +139,40 @@ class TestDeclaredPlatformWins:
 
         assert dispatched == ["telegram"]
 
+    def test_bot_yaml_preserves_streaming_options_at_dispatch(self, clean_env, tmp_path):
+        clean_env.setenv("TELEGRAM_BOT_TOKEN", "test-token")
+        config_file = tmp_path / "bot.yaml"
+        config_file.write_text(
+            "channels:\n  telegram:\n    platform: telegram\n"
+            "    streaming:\n      mode: progress\n      show_todos: false\n"
+            "      activity_phrases:\n        default: Working\n",
+            encoding="utf-8",
+        )
+        captured = {}
+        clean_env.setattr(BotHandler, "start_telegram", lambda self, **kw: captured.update(kw))
+        BotHandler().start_from_config(str(config_file))
+        options = captured["capabilities"].streaming_options
+        assert options["mode"] == "progress"
+        assert options["show_todos"] is False
+        assert options["activity_phrases"] == {"default": "Working"}
+
+    def test_cli_constructs_telegram_with_complete_streaming_config(self, clean_env):
+        from praisonai_bot.cli.features.bots_cli import BotCapabilities
+        from praisonai_bot.bots._streaming import StreamingMode
+
+        captured = []
+        clean_env.setattr("praisonai_bot.cli.features.bots_cli._run_bot", captured.append)
+        clean_env.setattr(BotHandler, "_load_agent", lambda *args, **kwargs: None)
+        capabilities = BotCapabilities(streaming_options={
+            "mode": "progress", "show_todos": False,
+            "activity_phrases": {"default": "Working"},
+        })
+        BotHandler().start_telegram(token="test-token", capabilities=capabilities)
+        config = captured[0]._streaming_config
+        assert config.mode == StreamingMode.PROGRESS
+        assert config.show_todos is False
+        assert config.activity_phrases == {"default": "Working"}
+
     def test_explicit_channels_block_still_autofills(self, clean_env):
         """No regression: a gateway config without ``platform:`` keeps autofill."""
         clean_env.setenv("DISCORD_BOT_TOKEN", "discord-token")

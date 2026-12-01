@@ -78,6 +78,30 @@ def test_local_turn_loop_and_eof(monkeypatch):
     assert bot.is_running is False
 
 
+def test_local_turn_streams_todos_before_final_reply():
+    from praisonai_bot.bots._streaming import StreamingConfig, StreamingMode
+    from praisonaiagents.streaming.events import StreamEvent, StreamEventType
+
+    out = io.StringIO()
+    bot = LocalBot(stdout=out)
+    bot.set_agent(_Agent())
+    bot.configure_streaming(StreamingConfig(mode=StreamingMode.PROGRESS, min_interval=0))
+
+    async def chat(agent, user_id, content, **kwargs):
+        await kwargs["stream_callback"](
+            StreamEvent(type=StreamEventType.TODO_UPDATED, metadata={"todos": [
+                {"task": "Gather", "status": "completed"},
+            ]})
+        )
+        return "final reply"
+
+    bot._session.chat = chat
+    asyncio.run(bot._handle_line("hello"))
+    assert "Gather" in out.getvalue()
+    assert out.getvalue().count("final reply") == 1
+    assert out.getvalue().index("Gather") < out.getvalue().index("final reply")
+
+
 def test_deliver_local_routes_through_router(monkeypatch):
     """``deliver="local:local"`` resolves and writes to stdout via the router."""
     from praisonai_bot.bots import BotOS

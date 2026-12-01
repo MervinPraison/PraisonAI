@@ -325,6 +325,60 @@ class BotAdapter(Protocol):
         ...
 
 
+def _todo_snapshot(event: "StreamEvent") -> list[str]:
+    icons = {"pending": "◻️", "in_progress": "⏳", "completed": "✅", "cancelled": "✕"}
+    return [
+        f"{icons.get(todo.get('status'), '◻️')} {todo.get('task', '')}"
+        for todo in (event.metadata or {}).get("todos", [])
+        if isinstance(todo, dict) and todo.get("task")
+    ]
+
+
+class AppendTodoStreamer:
+    """Coalesce todo snapshots for channels without edits or status text."""
+
+    def __init__(self, adapter: Any, send: Any, config: StreamingConfig):
+        self._adapter = adapter
+        self._send = send
+        self._config = config
+        self._latest: list[str] = []
+        self._task: Optional[asyncio.Task] = None
+        self._closed = False
+        self._last_send = 0.0
+
+    async def on_event(self, event: "StreamEvent") -> None:
+        from praisonaiagents.streaming.events import StreamEventType
+
+        if (self._closed or not self._config.show_todos or self._config.activity_phrases
+                or event.type != StreamEventType.TODO_UPDATED):
+            return
+        self._latest = _todo_snapshot(event)
+        if self._task is None or self._task.done():
+            self._task = asyncio.create_task(self._flush())
+
+    async def _flush(self) -> None:
+        while not self._closed:
+            delay = self._config.min_interval - (time.monotonic() - self._last_send)
+            if delay > 0:
+                await asyncio.sleep(delay)
+            snapshot = self._latest
+            if snapshot:
+                try:
+                    await self._send(redact_outbound_text("\n".join(snapshot), self._adapter))
+                except Exception as exc:  # noqa: BLE001 - progress must not suppress the answer
+                    logger.warning("Todo progress delivery failed: %s", exc)
+                    return
+                self._last_send = time.monotonic()
+            if snapshot == self._latest:
+                return
+
+    async def close(self) -> None:
+        """Drain any queued snapshot before the final reply is sent."""
+        if self._task is not None:
+            await self._task
+        self._closed = True
+
+
 class DraftStreamer:
     """
     Manages live draft updates for streaming bot replies.
@@ -556,13 +610,7 @@ class DraftStreamer:
         if event.type == StreamEventType.TODO_UPDATED:
             if not self._config.show_todos or self._config.activity_phrases:
                 return
-            icons = {"pending": "◻️", "in_progress": "⏳", "completed": "✅", "cancelled": "✕"}
-            todos = (event.metadata or {}).get("todos", [])
-            self._todo_lines = [
-                f"{icons.get(todo.get('status'), '◻️')} {todo.get('task', '')}"
-                for todo in todos
-                if isinstance(todo, dict) and todo.get('task')
-            ]
+            self._todo_lines = _todo_snapshot(event)
             self._todo_dirty = True
             await self._schedule_update()
 

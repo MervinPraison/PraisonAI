@@ -121,6 +121,8 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         ).rstrip("/")
         self._agent = agent
         self.config = config or BotConfig(token="", mode="polling")
+        from ._streaming import build_streaming_config
+        self._streaming_config = build_streaming_config(self.config)
         self._allow_silence = getattr(self.config, "allow_silence", False)
         self._poll_interval = max(0.2, float(poll_interval))
 
@@ -369,6 +371,10 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             data, self.config, filename=audio.get("filename")
         )
 
+    def configure_streaming(self, config: Any) -> None:
+        """Configure streamed progress for subsequent turns."""
+        self._streaming_config = config
+
     async def _handle_envelope(self, item: Dict[str, Any]) -> None:
         """Parse one signal-cli envelope and route it to the agent."""
         envelope = item.get("envelope", item) if isinstance(item, dict) else {}
@@ -453,13 +459,24 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
 
         if self._agent and content:
             try:
-                response = await self._session.chat(
-                    self._agent, source, content,
-                    chat_id=chat_id,
-                    user_name=source_name or "",
-                    message_id=bot_message.message_id,
-                    account=getattr(self.config, "account", "default"),
-                )
+                from ._streaming import AppendTodoStreamer, StreamingMode
+
+                streaming = self._streaming_config
+                progress = AppendTodoStreamer(
+                    self, lambda text: self.send_message(chat_id, text, group=is_group), streaming
+                ) if streaming and streaming.mode != StreamingMode.OFF else None
+                try:
+                    response = await self._session.chat(
+                        self._agent, source, content,
+                        chat_id=chat_id,
+                        user_name=source_name or "",
+                        message_id=bot_message.message_id,
+                        account=getattr(self.config, "account", "default"),
+                        stream_callback=progress.on_event if progress else None,
+                    )
+                finally:
+                    if progress:
+                        await progress.close()
                 if response:
                     send_result = self.fire_message_sending(chat_id, str(response))
                     if not send_result["cancel"]:
