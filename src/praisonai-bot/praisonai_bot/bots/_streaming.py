@@ -316,7 +316,7 @@ class BotAdapter(Protocol):
         """Get channel capabilities."""
         ...
     
-    async def send_message(self, channel_id: str, content: str) -> Any:
+    async def send_message(self, channel_id: str, content: str, **kwargs: Any) -> Any:
         """Send a new message and return message info."""
         ...
     
@@ -387,6 +387,18 @@ class AppendTodoStreamer:
                 await self._task
             except asyncio.CancelledError:
                 pass
+
+
+@dataclass(frozen=True)
+class FinalDeliveryResult:
+    """Report final text delivery without conflating partial and full sends."""
+
+    delivered_chunks: int
+    total_chunks: int
+
+    @property
+    def complete(self) -> bool:
+        return self.total_chunks > 0 and self.delivered_chunks == self.total_chunks
 
 
 class DraftStreamer:
@@ -888,10 +900,10 @@ class DraftStreamer:
         elif self._status_text_only and self._last_status_text:
             await self._adapter.set_status_text(self._channel_id, "")
 
-    async def finalize(self, final_content: str) -> None:
+    async def finalize(self, final_content: str) -> FinalDeliveryResult:
         """Finalize with the complete response content."""
         if self._is_finalized or not self._active:
-            return
+            return FinalDeliveryResult(0, 0)
         
         self._is_finalized = True
         
@@ -952,6 +964,7 @@ class DraftStreamer:
                     "DraftStreamer final send fallback also failed: %s", send_exc
                 )
 
+        delivered_chunks = int(delivered)
         # Follow-on chunks: adapters' send_message already retries and parks
         # exhausted sends in the DLQ, so do NOT wrap it again (a second retry
         # layer would re-send a chunk that is already parked -> duplicates).
@@ -960,6 +973,7 @@ class DraftStreamer:
                 await self._rate_limiter.acquire(self._channel_id)
             try:
                 await self._send_message(chunk)
+                delivered_chunks += 1
             except Exception as chunk_exc:  # noqa: BLE001 - keep delivering remaining chunks
                 delivered = False
                 logger.warning("DraftStreamer follow-on chunk send failed: %s", chunk_exc)
@@ -977,6 +991,7 @@ class DraftStreamer:
             "DraftStreamer finalized message %s, final_length=%d, progressive=%s, delivered=%s",
             self._message_id, len(final_content), self._progressive, delivered
         )
+        return FinalDeliveryResult(delivered_chunks, len(chunks))
     
     @property
     def is_streaming(self) -> bool:

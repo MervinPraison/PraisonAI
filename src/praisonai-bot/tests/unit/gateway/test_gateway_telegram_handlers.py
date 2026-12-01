@@ -277,6 +277,55 @@ def test_telegram_stream_sends_all_chunks_to_original_topic(fake_ptb):
     assert all(call.kwargs["message_thread_id"] == 99 for call in calls)
 
 
+@pytest.mark.parametrize("failure", ["startup", "final", "partial"])
+def test_gateway_stream_delivery_failures_are_not_reported_as_sent(fake_ptb, monkeypatch, failure):
+    import praisonai_bot.bots.telegram as tg_mod
+    from praisonai_bot.bots._streaming import StreamingConfig, StreamingMode
+
+    inbound = SimpleNamespace(sender=SimpleNamespace(user_id="777"), content="hello", thread_id=None)
+    monkeypatch.setattr(tg_mod, "process_inbound_telegram_message", AsyncMock(return_value=inbound))
+
+    async def run():
+        bot = TelegramBot(token="123:abc", config=BotConfig(token="123:abc", typing_indicator=False))
+        bot.configure_streaming(StreamingConfig(mode=StreamingMode.DRAFT))
+        bot._rate_limiter = None
+        bot._session = MagicMock()
+        bot._session.chat = AsyncMock(return_value="x" * (5000 if failure == "partial" else 6))
+        bot._ack = SimpleNamespace(enabled=False)
+        bot._agent = object()
+        bot.fire_message_sent = MagicMock()
+        bot._send_response_with_media = AsyncMock()
+        if failure == "startup":
+            bot.send_message = AsyncMock(side_effect=RuntimeError("placeholder failed"))
+        else:
+            bot.send_message = AsyncMock(side_effect=[SimpleNamespace(message_id="draft"), RuntimeError("send failed")])
+        bot.edit_message = AsyncMock(side_effect=RuntimeError("edit failed") if failure == "final" else None)
+        task = await _start(bot)
+        try:
+            handler = next(h for h in fake_ptb.handlers if isinstance(h, MessageHandler)
+                           and h.callback.__name__ == "handle_message")
+            message = MagicMock(voice=None, audio=None, chat_id=4242, message_id=7, message_thread_id=None)
+            message.chat.type = "private"
+            message.chat.id = 4242
+            message.reply_text = AsyncMock()
+            await handler.callback(SimpleNamespace(message=message), None)
+        finally:
+            await _stop(task)
+        return bot, message
+
+    bot, message = asyncio.run(run())
+    bot._session.chat.assert_awaited_once()
+    if failure == "startup":
+        assert "stream_callback" not in bot._session.chat.await_args.kwargs
+        bot._send_response_with_media.assert_awaited_once()
+    else:
+        bot._send_response_with_media.assert_not_awaited()
+        bot.fire_message_sent.assert_not_called()
+        message.reply_text.assert_awaited_once()
+        assert ("0/1" if failure == "final" else "1/2") in message.reply_text.await_args.args[0]
+        assert bot.send_message.await_count == 2
+
+
 def test_gateway_telegram_stream_error_removes_placeholder(fake_ptb, monkeypatch):
     import praisonai_bot.bots.telegram as tg_mod
     from praisonai_bot.bots._streaming import StreamingConfig, StreamingMode
