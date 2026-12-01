@@ -143,9 +143,11 @@ class HookEvent(str, Enum):
     KANBAN_TASK_FAILED = "kanban_task_failed"
 
     # Claude Code parity events.
-    # Emitted when a subagent spawned via ``spawn_subagent`` reaches a terminal
-    # state -- synchronous, background, success or failure
-    # (see ``tools/subagent_tool.py``; payload: ``SubagentStopInput``).
+    # Emitted when a subagent spawned via ``spawn_subagent`` starts or reaches a
+    # terminal state -- synchronous, background, success or failure
+    # (see ``tools/subagent_tool.py``; payloads: ``SubagentStartInput`` /
+    # ``SubagentStopInput``).
+    SUBAGENT_START = "subagent_start"
     SUBAGENT_STOP = "subagent_stop"
     #
     # USER_PROMPT_SUBMIT / NOTIFICATION / SETUP used to be declared here. They

@@ -611,6 +611,29 @@ class PluginLifecycleInput(HookInput):
 
 
 @dataclass
+class SubagentStartInput(HookInput):
+    """Input for SUBAGENT_START hooks (a subagent was spawned via ``spawn_subagent``)."""
+    task: str = ""
+    job_id: Optional[str] = None
+    background: bool = False
+    llm: Optional[str] = None
+    permission_mode: Optional[str] = None
+    depth: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        base = super().to_dict()
+        base.update({
+            "task": self.task,
+            "job_id": self.job_id,
+            "background": self.background,
+            "llm": self.llm,
+            "permission_mode": self.permission_mode,
+            "depth": self.depth,
+        })
+        return base
+
+
+@dataclass
 class SubagentStopInput(HookInput):
     """Input for SUBAGENT_STOP hooks (a spawned subagent reached a terminal state).
 
@@ -630,6 +653,8 @@ class SubagentStopInput(HookInput):
     permission_mode: Optional[str] = None
     depth: int = 0
     duration_ms: float = 0.0
+    job_id: Optional[str] = None
+    background: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         base = super().to_dict()
@@ -642,5 +667,7 @@ class SubagentStopInput(HookInput):
             "permission_mode": self.permission_mode,
             "depth": self.depth,
             "duration_ms": self.duration_ms,
+            "job_id": self.job_id,
+            "background": self.background,
         })
         return base
