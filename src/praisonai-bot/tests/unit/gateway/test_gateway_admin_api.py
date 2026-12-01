@@ -1,6 +1,7 @@
 """Tests for the importable gateway admin API (Issue #3985)."""
 
 import os
+from pathlib import Path
 
 import pytest
 
@@ -92,7 +93,7 @@ def test_provision_writes_config_and_env(tmp_path, monkeypatch):
     )
 
     assert path == config
-    content = config.read_text()
+    content = config.read_text(encoding="utf-8")
     assert "channels:" in content
     assert "telegram" in content
     assert "${TELEGRAM_BOT_TOKEN}" in content
@@ -105,6 +106,27 @@ def test_provision_defaults_to_home(tmp_path, monkeypatch):
     path = provision_gateway_config(platform="telegram", token="t")
     assert path == tmp_path / "bot.yaml"
     assert path.exists()
+
+
+def test_provision_writes_utf8_on_legacy_locale(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    config = tmp_path / "bot.yaml"
+    write_text = Path.write_text
+
+    def write_with_legacy_locale(path, content, **kwargs):
+        if path == config and kwargs.get("encoding") is None:
+            kwargs["encoding"] = "cp1252"
+        return write_text(path, content, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", write_with_legacy_locale)
+    agent_name = "assistant-\u5206\u6790"
+    provision_gateway_config(platform="telegram", token="test", agents=[agent_name], config_path=config)
+
+    import yaml
+
+    parsed = yaml.safe_load(config.read_text(encoding="utf-8"))
+    assert agent_name in parsed["agents"]
+    assert parsed["channels"]["telegram"]["routes"]["default"] == agent_name
 
 
 def test_provision_declares_all_requested_agents(tmp_path, monkeypatch):
@@ -120,7 +142,7 @@ def test_provision_declares_all_requested_agents(tmp_path, monkeypatch):
 
     import yaml
 
-    parsed = yaml.safe_load(config.read_text())
+    parsed = yaml.safe_load(config.read_text(encoding="utf-8"))
     assert set(parsed["agents"]) == {"assistant", "researcher", "writer"}
     assert parsed["channels"]["telegram"]["routes"]["default"] == "assistant"
 
