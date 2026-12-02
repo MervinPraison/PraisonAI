@@ -197,10 +197,48 @@ def test_explicit_default_budget_overrides_task_execution_config(tmp_path, monke
     assert task.to_dict()["max_retries"] == 3
 
 
+def test_task_execution_config_preserves_public_serialized_integer_default():
+    from dataclasses import asdict
+    from praisonaiagents.workflows.workflow_configs import TaskExecutionConfig
+
+    config = TaskExecutionConfig(async_exec=True)
+    assert type(config.max_retries) is int
+    assert config.max_retries == 3
+    assert config.to_dict()["max_retries"] == 3
+    assert asdict(config)["max_retries"] == 3
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("value,want_calls", [(None, 1), (3, 4), (0, 1)])
+def test_mutating_execution_config_budget_tracks_omission(
+    tmp_path, monkeypatch, mode, value, want_calls
+):
+    from praisonaiagents.workflows.workflow_configs import TaskExecutionConfig
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    config = TaskExecutionConfig(async_exec=True, max_retries=8)
+    config.max_retries = value
+    assert config.max_retries == (3 if value is None else value)
+    assert config.to_dict()["max_retries"] == config.max_retries
+    calls = []
+    task = Task(name="work", handler=lambda context: calls.append(1) or "", execution=config)
+    task.retry_delay = 0
+    team = AgentTeam(agents=[], tasks=[task], output="silent",
+                     execution=MultiAgentExecutionConfig(max_retries=0))
+    if mode == "sync":
+        team.start()
+    else:
+        asyncio.run(team.astart())
+    assert len(calls) == want_calls
+
+
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("config_budget,as_dict,team_budget,want_calls", [
     (None, False, 0, 1),
     (None, True, 0, 1),
+    (3, True, 0, 4),
+    (None, "serialized", 0, 4),
     (0, False, 5, 1),
     (3, False, 0, 4),
 ])
@@ -215,7 +253,8 @@ def test_unrelated_task_execution_config_preserves_inheritance(
     config = TaskExecutionConfig(async_exec=True, **kwargs)
     calls = []
     task = Task(name="work", handler=lambda context: calls.append(1) or "",
-                execution=config.to_dict() if as_dict else config)
+                execution=(config.to_dict() if as_dict == "serialized" else
+                           {"async_exec": True, **kwargs} if as_dict else config))
     task.retry_delay = 0
     team = AgentTeam(agents=[], tasks=[task], output="silent",
                      execution=MultiAgentExecutionConfig(max_retries=team_budget))

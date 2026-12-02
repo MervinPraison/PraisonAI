@@ -214,10 +214,18 @@ class TaskExecutionConfig:
     async_exec: bool = False
     quality_check: bool = True
     rerun: bool = True
-    # None leaves the task budget unset: inherit its team, or use Task's 3.
+    # None is an internal constructor/reset marker; readers still see integer 3.
     max_retries: Optional[int] = None
     on_error: str = "stop"  # "stop", "continue", "retry"
-    
+
+    def __setattr__(self, name, value):
+        if name == "max_retries":
+            # Keep omission separate from the public/serialized default, including
+            # assignments after construction. Explicit 3 must still override a team.
+            object.__setattr__(self, "_inherit_team_retries", value is None)
+            value = 3 if value is None else value
+        object.__setattr__(self, name, value)
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "async_exec": self.async_exec,

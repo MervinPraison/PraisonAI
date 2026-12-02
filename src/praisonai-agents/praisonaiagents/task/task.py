@@ -301,7 +301,8 @@ class Task:
             # An omitted budget inherits; explicit values override the config.
             config_retries = (execution.get('max_retries') if isinstance(execution, dict)
                               else getattr(execution, 'max_retries', None))
-            if max_retries is None and config_retries is not None:
+            if (max_retries is None and config_retries is not None
+                    and not getattr(execution, "_inherit_team_retries", False)):
                 self.max_retries = config_retries
             # Resolve rerun
             # rerun default is False, so if it's False, use config value
