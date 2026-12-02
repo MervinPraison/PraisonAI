@@ -6284,7 +6284,12 @@ class WebSocketGateway:
                     if isinstance(seq, int):
                         last_replayed_cursor = seq
 
-            if (was_executing or getattr(session, "_is_executing", False)) and replay_ok:
+            if replay_ok and (
+                was_executing
+                or getattr(session, "_is_executing", False)
+                or getattr(session, "_event_cursor", pre_handshake_cursor)
+                > pre_handshake_cursor
+            ):
                 replay_ok = await self._flush_active_turn_tail(
                     client_id,
                     session,

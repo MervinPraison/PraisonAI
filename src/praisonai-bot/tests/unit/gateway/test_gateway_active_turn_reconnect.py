@@ -1865,3 +1865,103 @@ async def test_turn_finishing_during_failed_replay_evicts_expired_persisted_sess
     assert ack["resumed"] is False
     assert gw.get_session(sid) is not session
     assert ack["cursor"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("handshake_type", ["hello", "join"])
+async def test_turn_starting_and_finishing_during_idle_replay_flushes_tail(
+    handshake_type: str,
+):
+    """If a turn starts and finishes completely while an idle session's reconnect
+    replay is paused (e.g., submitted from the previous socket), the reconnecting
+    client must still receive the recorded tail/final response before handoff
+    completes for both ``hello`` and ``join``."""
+
+    class _FastAgent:
+        async def arun(self, content: str, **_kwargs: Any) -> str:
+            return f"answer:{content}"
+
+    gw = WebSocketGateway(
+        config=GatewayConfig(
+            session_config=SessionConfig(persist=False, resume_window=60)
+        )
+    )
+    gw._agents["a1"] = _FastAgent()
+
+    ws_orig = _CaptureWS()
+    gw._clients["c-orig"] = ws_orig
+    gw._client_principals["c-orig"] = "op-a"
+    await gw._handle_client_message("c-orig", {"type": "hello", "agent_id": "a1"})
+    sid = (await ws_orig.next_frame())["session_id"]
+    session = gw.get_session(sid)
+    assert session is not None
+    for idx in range(1, 4):
+        session.add_event(
+            GatewayEvent(
+                type=EventType.TOKEN_STREAM,
+                data={"content": f"chunk-{idx}", "session_id": sid},
+                source="a1",
+                target="c-orig",
+            )
+        )
+    assert session._is_executing is False
+
+    replay_paused = asyncio.Event()
+    release_replay = asyncio.Event()
+
+    class _PausingReplayWS(_CaptureWS):
+        async def send_json(self, data: Dict[str, Any]) -> None:
+            if data.get("type") == "replay" and not replay_paused.is_set():
+                replay_paused.set()
+                await release_replay.wait()
+            await super().send_json(data)
+
+    ws_new = _PausingReplayWS()
+    gw._clients["c-new"] = ws_new
+    gw._client_principals["c-new"] = "op-a"
+    reconnect_task = asyncio.create_task(
+        gw._handle_client_message(
+            "c-new",
+            {
+                "type": handshake_type,
+                "agent_id": "a1",
+                "session_id": sid,
+                "since": 1,
+            },
+        )
+    )
+    await asyncio.wait_for(replay_paused.wait(), timeout=2.0)
+
+    # Previous socket submits a turn that starts and completes entirely while
+    # c-new is paused in replay; both was_executing and _is_executing are False
+    # when replay resumes.
+    await gw._handle_client_message(
+        "c-orig", {"type": "message", "content": "mid-replay turn"}
+    )
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while (
+        session._is_executing
+        or not any(
+            e.data.get("type") == "response"
+            and e.data.get("status") == "final"
+            and e.data.get("content") == "answer:mid-replay turn"
+            for e in session._events
+        )
+    ):
+        assert asyncio.get_running_loop().time() < deadline
+        await asyncio.sleep(0.01)
+
+    assert session._is_executing is False
+
+    release_replay.set()
+    await asyncio.wait_for(reconnect_task, timeout=2.0)
+
+    replayed_finals = [
+        fin
+        for f in ws_new.sent
+        if f.get("type") == "replay" and (fin := _extract_final(f)) is not None
+    ]
+    assert replayed_finals == ["answer:mid-replay turn"]
+    assert session._client_id == "c-new"
+    assert session._pending_client_id is None
+    assert session._pending_handoff is None
