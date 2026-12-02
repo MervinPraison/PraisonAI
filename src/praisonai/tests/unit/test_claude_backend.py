@@ -76,7 +76,22 @@ def test_build_command_with_model():
     assert "--model" in cmd
     model_idx = cmd.index("--model")
     # Should use alias
-    assert cmd[model_idx + 1] == "claude-opus-4-5"
+    assert cmd[model_idx + 1] == "opus"  # the Claude CLI resolves it
+
+
+@pytest.mark.asyncio
+async def test_wrapped_agent_clone_uses_claude_default(monkeypatch, tmp_path):
+    from praisonai import Agent
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    execute = AsyncMock(return_value="from-claude")
+    monkeypatch.setattr(ClaudeCodeBackend, "_execute_subprocess", execute)
+    agent = Agent(instructions="Answer briefly", cli_backend="claude-code",
+                  rules=False, output="silent")
+    assert await agent.clone_for_channel().achat("hello") == "from-claude"
+    assert "--model" not in execute.await_args.args[0]
 
 
 def test_build_command_with_images():
@@ -193,7 +208,7 @@ def test_model_aliases():
     # Test opus alias
     cmd = backend._build_command("test", model="opus")
     model_idx = cmd.index("--model")
-    assert cmd[model_idx + 1] == "claude-opus-4-5"
+    assert cmd[model_idx + 1] == "opus"  # the Claude CLI resolves it
     
     # Test direct model name (no alias)
     cmd = backend._build_command("test", model="gpt-4")
