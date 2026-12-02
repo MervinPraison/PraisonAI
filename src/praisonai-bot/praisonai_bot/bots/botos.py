@@ -733,6 +733,18 @@ class BotOS:
             atomic_claim,
         )
 
+        pending: set[asyncio.Task] = set()
+        try:
+            await self._poll_due_schedules(runner, owner_id, atomic_claim, pending)
+        finally:
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
+    async def _poll_due_schedules(
+        self, runner, owner_id: str, atomic_claim: bool, pending: set[asyncio.Task],
+    ) -> None:
         while True:
             try:
                 # Skip if the UI scheduler is already running (avoids double-fire)
@@ -750,8 +762,8 @@ class BotOS:
                 # process won are returned (competitors get an empty list and
                 # skip silently). Falls back to non-atomic get_due_jobs.
                 due = runner.claim_due_jobs(owner_id, lease_seconds=300)
-                followups: List[_ScheduleFollowup] = []
                 for job in due:
+                    followups: List[_ScheduleFollowup] = []
                     import time as _time
                     _start = _time.time()
                     _status = "succeeded"
@@ -803,14 +815,12 @@ class BotOS:
                         duration=_duration,
                         delivered=_delivered,
                     )
-                # Record every send before waiting on an attended turn's lock.
-                if followups:
-                    await asyncio.wait_for(
-                        asyncio.gather(*(followup() for followup in followups)),
-                        timeout=30,
-                    )
-            except asyncio.TimeoutError:
-                logger.warning("BotOS: scheduled delivery history updates timed out")
+                    # Keep the append pending without holding the run's lease
+                    # or waiting for unrelated jobs in the same tick.
+                    for followup in followups:
+                        task = asyncio.create_task(followup())
+                        pending.add(task)
+                        task.add_done_callback(pending.discard)
             except Exception as e:
                 logger.debug(f"BotOS: schedule tick error: {e}")
             await asyncio.sleep(30)

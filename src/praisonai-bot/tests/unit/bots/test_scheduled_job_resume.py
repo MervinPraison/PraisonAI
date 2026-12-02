@@ -265,12 +265,23 @@ async def test_scheduler_records_delivery_while_the_destination_is_busy(monkeypa
 
     session = BotSessionManager(platform="telegram", session_scope="per_chat")
     os_like, _ = _bind(session)
-    os_like._execute_schedule_job = BotOS._execute_schedule_job.__get__(os_like, BotOS)
+    os_like._poll_due_schedules = BotOS._poll_due_schedules.__get__(os_like, BotOS)
     os_like._apply_schedule_quota_hold = lambda *args, **kwargs: None
     job = _job()
     job.id = "daily-job"
+    other = _job()
+    other.id = "unrelated-job"
     completed = []
     recorded = asyncio.Event()
+    other_started = asyncio.Event()
+
+    async def execute(job, **kwargs):
+        if job is other:
+            other_started.set()
+            await asyncio.Future()
+        return await BotOS._execute_schedule_job(os_like, job, **kwargs)
+
+    os_like._execute_schedule_job = execute
 
     def mark_run(job, **result):
         assert completed == [job.id]
@@ -279,7 +290,7 @@ async def test_scheduler_records_delivery_while_the_destination_is_busy(monkeypa
 
     runner = SimpleNamespace(
         supports_atomic_claim=lambda: True,
-        claim_due_jobs=lambda *args, **kwargs: [job],
+        claim_due_jobs=lambda *args, **kwargs: [job, other],
         complete_run=lambda job_id, owner: completed.append(job_id),
         mark_run=mark_run,
     )
@@ -295,6 +306,7 @@ async def test_scheduler_records_delivery_while_the_destination_is_busy(monkeypa
     try:
         async with lock:
             await asyncio.wait_for(recorded.wait(), timeout=2)
+            await asyncio.wait_for(other_started.wait(), timeout=2)
             assert session.export_history(key) == []
         await asyncio.wait_for(wait_for_history(), timeout=2)
         assert session.export_history(key)[-1]["content"] == "delivered report"
