@@ -198,9 +198,12 @@ class ContextCompactor:
         if isinstance(content, str):
             total += self.estimate_tokens(content)
         elif isinstance(content, list):
-            # Handle multi-part content
+            from ..context.tokens import _INLINE_IMAGE_TOKEN_ESTIMATE, _INLINE_IMAGE_TYPES
+
             for part in content:
-                if isinstance(part, dict):
+                if isinstance(part, dict) and part.get("type") in _INLINE_IMAGE_TYPES:
+                    total += _INLINE_IMAGE_TOKEN_ESTIMATE
+                elif isinstance(part, dict):
                     total += self.estimate_tokens(str(part.get("text", "")))
                 else:
                     total += self.estimate_tokens(str(part))

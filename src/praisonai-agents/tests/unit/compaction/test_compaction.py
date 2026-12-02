@@ -370,6 +370,22 @@ class TestContextCompactor:
         
         assert tokens > 0
     
+    @pytest.mark.parametrize("image", [
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,example"}},
+        {"type": "image", "source": {"type": "base64", "data": "example"}},
+    ])
+    def test_compactor_counts_inline_images_against_budget(self, image):
+        from praisonaiagents.context.tokens import estimate_message_tokens
+
+        compactor = ContextCompactor(max_tokens=120, preserve_recent=1)
+        text_only = {"role": "user", "content": [{"type": "text", "text": "Screenshot"}]}
+        with_image = {"role": "user", "content": [*text_only["content"], image]}
+        context_image_tokens = estimate_message_tokens(with_image) - estimate_message_tokens(text_only)
+        compacted_image_tokens = compactor.count_message_tokens(with_image) - compactor.count_message_tokens(text_only)
+        assert compacted_image_tokens == context_image_tokens > 0
+        assert not compactor.needs_compaction([with_image])
+        assert compactor.needs_compaction([with_image, with_image])
+
     def test_compactor_llm_summarize_sync_no_function(self):
         """Test LLM_SUMMARIZE strategy without LLM function (sync fallback)."""
         compactor = ContextCompactor(max_tokens=10, preserve_recent=1)
