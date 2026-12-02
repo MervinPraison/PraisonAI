@@ -878,9 +878,124 @@ class BotOS:
                 delivered = await self._deliver_job_text(target, result_str, origin)
                 if not delivered:
                     logger.warning("BotOS: schedule job '%s' delivery failed", job.name)
+                else:
+                    # A continuable delivery is a conversation opener: seed
+                    # the destination so the user's next reply resumes this
+                    # exchange instead of starting a fresh transcript.
+                    # Best-effort side effect: never break delivery when a
+                    # lightweight BotOS stand-in has no session support.
+                    seed = getattr(
+                        self, "_seed_continuable_schedule_session", None
+                    )
+                    if callable(seed):
+                        _seeded = seed(origin, job, result_str)
+                        # The production hook now waits for the inbound
+                        # turn lock; keep sync stand-ins working.
+                        if hasattr(_seeded, "__await__"):
+                            await _seeded
 
         logger.info(f"BotOS: executed schedule job '{job.name}'")
         return (result_str, delivered)
+
+    async def _seed_continuable_schedule_session(
+        self, origin: Optional[SessionSource], job: Any, result_str: Optional[str]
+    ) -> bool:
+        """Seed a resumable session after a successful continuable delivery.
+
+        ``DeliveryTarget.continuable`` (default ``True``) declares a delivered
+        result a *conversation opener*: the user's reply in the same chat must
+        resume the job's exchange with full context. The model layer only
+        declares that contract; the gateway layer fulfils it here.
+
+        Reuses the handoff mirroring primitives (``_find_session_manager`` +
+        ``seed_history``) but resolves the storage key through the session
+        manager's own ``_storage_key`` - i.e. the *same* key an inbound reply
+        computes in ``BotSessionManager.chat``. In particular, ``per_chat``
+        sessions are namespaced by chat/thread AND by the bot's gateway
+        account, which the simplified ``"platform:channel:thread"`` handoff
+        key does not carry.
+
+        ``seed_history`` REPLACES the transcript, so any existing history is
+        exported first and the scheduled exchange appended: a result landed
+        in an active conversation must continue it, not erase it.
+
+        Best-effort: a missing store/manager or any error is logged and never
+        breaks delivery. Returns True only when a session was actually seeded.
+        """
+        delivery = getattr(job, "delivery", None)
+        if delivery is None or not getattr(delivery, "continuable", True):
+            return False
+        if origin is None or not result_str:
+            return False
+        platform = getattr(origin, "platform", "") or ""
+        channel_id = getattr(origin, "channel_id", "") or ""
+        if not platform or not channel_id:
+            return False
+        get_bot = getattr(self, "get_bot", None)
+        if not callable(get_bot):
+            return False
+        try:
+            bot = get_bot(platform)
+            if bot is None:
+                return False
+            session = self._find_session_manager(bot)
+            if session is None or not hasattr(session, "seed_history"):
+                return False
+            # Inbound adapters call chat(..., account=bot.config.account,
+            # chat_id=..., thread_id=...). Mirror all of those arguments so the
+            # seeded key is the one the reply actually resolves to.
+            bot_config = getattr(bot, "config", None)
+            account = getattr(bot_config, "account", "") or ""
+            storage_key = session._storage_key(
+                getattr(origin, "user_id", "") or channel_id,
+                account=account,
+                chat_id=channel_id,
+                thread_id=getattr(origin, "thread_id", "") or "",
+            )
+            # ``seed_history`` REPLACES the transcript, so writing while an
+            # inbound ``chat()`` turn holds its per-conversation lock lets
+            # that turn's later save erase the scheduled exchange (maintainer
+            # review on PR #6942). Acquire the manager's own storage-keyed
+            # lock with the exact route inbound uses: the seed then either
+            # precedes the turn's history load or follows its save.
+            user_id = getattr(origin, "user_id", "") or channel_id
+            route = {
+                "account": account,
+                "chat_id": channel_id,
+                "thread_id": getattr(origin, "thread_id", "") or "",
+            }
+            lock = None
+            get_lock = getattr(session, "_get_lock", None)
+            if callable(get_lock):
+                try:
+                    lock = get_lock(user_id, **route)
+                except Exception:  # pragma: no cover - defensive fallback
+                    lock = None
+            async with (lock if lock is not None else asyncio.Lock()):
+                history = []
+                export_history = getattr(session, "export_history", None)
+                if callable(export_history):
+                    try:
+                        history = list(export_history(storage_key) or [])
+                    except Exception:  # pragma: no cover - defensive read
+                        history = []
+                history.extend(
+                    [
+                        {"role": "user", "content": str(getattr(job, "message", "") or "")},
+                        {"role": "assistant", "content": str(result_str)},
+                    ]
+                )
+                session.seed_history(storage_key, history)
+            logger.info(
+                "BotOS: seeded continuable session %s for schedule job '%s'",
+                storage_key, getattr(job, "name", ""),
+            )
+            return True
+        except Exception as e:  # pragma: no cover - defensive, never break delivery
+            logger.warning(
+                "BotOS: continuable session seed failed (non-fatal): %s", e
+            )
+            return False
 
     @staticmethod
     def _apply_schedule_quota_hold(
