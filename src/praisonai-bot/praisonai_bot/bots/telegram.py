@@ -654,7 +654,7 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
     @property
     def capabilities(self) -> Dict[str, Any]:
         """Return capabilities for existing channel consumers."""
-        reactions = self.platform_capabilities.supports_reactions
+        reactions = getattr(self.platform_capabilities, "supports_reactions", None)
         return {
             "live_edit": True,
             "reactions": True if reactions is None else reactions,
@@ -677,7 +677,6 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
             length_unit="utf16",  # Telegram uses UTF-16 for length calculation
             supports_edit=True,  # Telegram supports message editing
             supports_delete=True,  # Telegram supports deleting bot messages
-            supports_reactions=True,
             supports_typing=True,
             markdown_dialect="telegram_markdown_v2",
             needs_rate_limit=True,

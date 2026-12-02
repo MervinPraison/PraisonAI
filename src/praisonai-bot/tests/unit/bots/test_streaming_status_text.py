@@ -180,3 +180,26 @@ def test_telegram_status_reactions_follow_platform_capabilities(monkeypatch, dec
         add_reaction.assert_awaited_once_with("chat", "42", "done")
     else:
         add_reaction.assert_not_awaited()
+
+
+def test_telegram_status_reactions_work_with_legacy_platform_descriptor(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from praisonaiagents.bots import BotConfig
+    from praisonai_bot.bots import telegram
+    from praisonai_bot.bots._status import StatusConfig, StatusReactions
+
+    def legacy_capabilities(**kwargs):
+        assert "supports_reactions" not in kwargs
+        return SimpleNamespace(**kwargs)
+
+    monkeypatch.setattr(telegram, "PlatformCapabilities", legacy_capabilities)
+    bot = telegram.TelegramBot(token="test_token", config=BotConfig(token="test_token"))
+    add_reaction = AsyncMock(return_value=True)
+    monkeypatch.setattr(bot, "add_reaction", add_reaction)
+    status = StatusReactions(bot, "chat", "42", config=StatusConfig(done_emoji="done"))
+
+    asyncio.run(status.set("done"))
+
+    add_reaction.assert_awaited_once_with("chat", "42", "done")
