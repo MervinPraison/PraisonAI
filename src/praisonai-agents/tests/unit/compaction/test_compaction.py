@@ -576,7 +576,7 @@ class TestCompactionSummaryDurability:
             assert working[-1]["content"] == "new turn"
 
     @pytest.mark.parametrize("method", ["chat", "achat"])
-    @pytest.mark.parametrize("history_limit", [None, 10])
+    @pytest.mark.parametrize("history_limit", [None, 32])
     def test_resumed_agent_sees_retained_turns(self, tmp_path, monkeypatch, method, history_limit):
         from openai.types.chat import ChatCompletion
 
@@ -646,6 +646,43 @@ class TestCompactionSummaryDurability:
         assert working_input(requests[1]) == compacted + [
             {"role": "assistant", "content": "answer"}, {"role": "user", "content": "next turn"},
         ]
+
+    @pytest.mark.parametrize("method", ["chat", "achat"])
+    def test_repeated_compactions_advance_one_bounded_checkpoint(self, tmp_path, monkeypatch, method):
+        from praisonaiagents import Agent, MemoryConfig
+        from praisonaiagents.compaction.recap import RECAP_MAX_CHARS
+        from praisonaiagents.context.policy import ContextCompactionPolicy
+        from praisonaiagents.session import store
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+        monkeypatch.setattr(store, "_default_store", None)
+        transcript = store.get_default_session_store()
+        transcript.add_user_message("conversation", "First task fact")
+        prior = "Project A. " + "Earlier activity. " * 9 + "Critical budget decision."
+        transcript.append_compaction_checkpoint("conversation", prior)
+        for i in range(6):
+            transcript.add_user_message("conversation", f"Fact {i}: " + "first activity " * 200)
+
+        policy = ContextCompactionPolicy(strategy="summarise", trigger_at=.6,
+                                         target_utilization=.35, preserve_last_n_turns=1)
+        agent = Agent(name="reader", instructions="A test agent.", llm="openai/gpt-4",
+                      api_key="test", output="silent", memory=MemoryConfig(session_id="conversation"),
+                      execution=ExecutionConfig(context_compaction=policy, max_context_tokens=750))
+        monkeypatch.setattr(agent.llm_instance, "get_response", Mock(return_value="answer"))
+        monkeypatch.setattr(agent.llm_instance, "get_response_async", AsyncMock(return_value="answer"))
+
+        cursors = [1]
+        for i in range(6):
+            answer = getattr(agent, method)(f"Next fact {i}: " + "new activity " * 400, stream=False)
+            assert (asyncio.run(answer) if method == "achat" else answer) == "answer"
+            checkpoint = transcript.get_session("conversation").last_compaction
+            cursors.append(checkpoint.message_index)
+            assert prior in checkpoint.summary
+            assert len(checkpoint.summary) <= RECAP_MAX_CHARS
+
+        assert all(next_cursor > cursor for cursor, next_cursor in zip(cursors, cursors[1:])), cursors
+        assert len(transcript.get_working_history("conversation")) < 5
 
     def test_custom_store_keeps_its_original_append_signature(self, tmp_path):
         from types import SimpleNamespace

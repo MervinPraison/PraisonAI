@@ -247,7 +247,7 @@ class CompactionCheckpoint:
     timestamp: float = field(default_factory=time.time)
     metadata: Dict[str, Any] = field(default_factory=dict)
     # References to durable system turns retained before an automatic summary.
-    system_refs: List[str] = field(default_factory=list)
+    _system_refs: List[str] = field(default_factory=list, init=False, repr=False)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -258,12 +258,12 @@ class CompactionCheckpoint:
             "tokens_after": self.tokens_after,
             "timestamp": self.timestamp,
             "metadata": self.metadata,
-            **({"system_refs": self.system_refs} if self.system_refs else {}),
+            **({"system_refs": self._system_refs} if self._system_refs else {}),
         }
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "CompactionCheckpoint":
-        return cls(
+        checkpoint = cls(
             summary=data.get("summary", ""),
             message_index=data.get("message_index", 0),
             role=data.get("role", "system"),
@@ -271,21 +271,29 @@ class CompactionCheckpoint:
             tokens_after=data.get("tokens_after", 0),
             timestamp=data.get("timestamp", time.time()),
             metadata=data.get("metadata", {}),
-            system_refs=data.get("system_refs") or [],
         )
+        checkpoint._system_refs = data.get("system_refs") or []
+        return checkpoint
 
     def _retained_systems(self, messages: List[SessionMessage]) -> List[SessionMessage]:
-        if not self.system_refs:
+        if not self._system_refs:
             return []
         by_key = {}
         for row in messages[:self.message_index]:
             if row.role == "system":
                 by_key.setdefault(row._checkpoint_key(), []).append(row)
-        return [by_key[key].pop() for key in self.system_refs if by_key.get(key)]
+        return [by_key[key].pop() for key in self._system_refs if by_key.get(key)]
 
     def as_message(self) -> Dict[str, str]:
         """Render this checkpoint's summary as an LLM-compatible message."""
         return {"role": self.role, "content": self.summary}
+
+
+@dataclass(frozen=True)
+class _CompactionView:
+    start: int
+    first_row: Optional[SessionMessage]
+    checkpoint: Optional[CompactionCheckpoint]
 
 
 @dataclass
@@ -1961,8 +1969,6 @@ class DefaultSessionStore:
         session_id: str,
         summary: str,
         *,
-        summarized_messages: Optional[List[Dict[str, Any]]] = None,
-        source_window: Optional[tuple[int, List[SessionMessage], Optional[CompactionCheckpoint]]] = None,
         role: str = "system",
         tokens_before: int = 0,
         tokens_after: int = 0,
@@ -1970,10 +1976,7 @@ class DefaultSessionStore:
     ) -> bool:
         """Persist a compaction checkpoint so resume is cheap (Issue #2741).
 
-        An automatic summary covers only the supplied sequence of transcript
-        messages. Later messages remain in the working history, including turns
-        retained during compaction. A caller supplying only a summary covers
-        the entire transcript as before.
+        A caller supplying a summary covers the entire current transcript.
 
         Backward compatible: sessions without a checkpoint resume from raw
         messages exactly as before.
@@ -1982,76 +1985,92 @@ class DefaultSessionStore:
         replay an empty ``{"role": "system", "content": ""}`` message into the
         LLM context on resume.
         """
-        summary = summary or ""
-        if not summary.strip():
+        checkpoint = CompactionCheckpoint(
+            summary=summary or "", role=role, tokens_before=tokens_before,
+            tokens_after=tokens_after, metadata=metadata or {},
+        )
+        return self._write_compaction_checkpoint(session_id, checkpoint)
+
+    def _write_compaction_checkpoint(
+        self, session_id, checkpoint, summarized_messages=None, view=None, expected_checkpoint=None,
+    ) -> bool:
+        if not checkpoint.summary.strip():
             return False
 
         def _apply(session: SessionData) -> Optional[bool]:
-            message_index = len(session.messages)
-            checkpoint_summary = summary
-            retained_systems = []
-            if summarized_messages is not None:
-                previous = session.last_compaction
-                systems = [m for m in summarized_messages if m.get("role") == "system"]
-                covered = iter(m for m in summarized_messages if m.get("role") != "system")
-                expected = next(covered, None)
-                start = 0
-                if previous and previous.role == "system" and previous.as_message() in systems:
-                    if summary == previous.summary:
-                        return False
-                    start = previous.message_index
-                    checkpoint_summary = previous.summary + "\n\n" + summary
-                    retained_systems = [r for r in previous._retained_systems(session.messages) if r.to_llm_message() in systems]
-                if source_window is not None:
-                    offset, rows, loaded_checkpoint = source_window
-                    # A legacy non-system summary is itself summarized on the
-                    # next pass. It came from the checkpoint, not a raw turn.
-                    if previous and previous == loaded_checkpoint and expected == previous.as_message():
-                        start = previous.message_index
-                        expected = next(covered, None)
-                    if rows:
-                        # Appends leave the window intact. Retention can shift
-                        # it left; a different or expired view cannot be used.
-                        if session.messages[offset:offset + len(rows)] != rows:
-                            try:
-                                offset = session.messages.index(rows[0])
-                            except ValueError:
-                                return False
-                            if session.messages[offset:offset + len(rows)] != rows:
-                                return False
-                        start = max(start, offset)
-                if expected is None:
-                    return False
-                message_index = start
-                for row in session.messages[start:]:
-                    message = row.to_llm_message()
-                    if row.role == "system" and message in systems:
-                        systems.remove(message)
-                        retained_systems.append(row)
-                    elif expected is None:
-                        break
-                    elif message == expected:
-                        expected = next(covered, None)
-                    else:
-                        return False
-                    message_index += 1
-                if expected is not None:
-                    return False
-                if previous and message_index <= previous.message_index:
-                    return False
-            session.last_compaction = CompactionCheckpoint(
-                summary=checkpoint_summary,
-                message_index=message_index,
-                role=role,
-                tokens_before=tokens_before,
-                tokens_after=tokens_after,
-                metadata=metadata or {},
-                system_refs=[r._checkpoint_key() for r in retained_systems],
-            )
+            if summarized_messages is None:
+                checkpoint.message_index = len(session.messages)
+            elif not self._anchor_compaction_checkpoint(
+                session, checkpoint, summarized_messages, view, expected_checkpoint,
+            ):
+                return False
+            session.last_compaction = checkpoint
 
         return self._modify_session_locked(
             session_id, _apply, error_label="append compaction checkpoint"
         )
+
+    @staticmethod
+    def _anchor_compaction_checkpoint(session, checkpoint, messages, view, expected_checkpoint):
+        """Advance only across a contiguous prefix of the actual compaction input."""
+        previous = session.last_compaction
+        if view is None or previous != expected_checkpoint:
+            return False
+        start = view.checkpoint.message_index if view.checkpoint else 0
+        if view.start != start or (
+            view.first_row is not None and session.messages[start:start + 1] != [view.first_row]
+        ):
+            return False  # bounded or no longer the same transcript
+
+        systems = [m for m in messages if m.get("role") == "system"]
+        turns = [m for m in messages if m.get("role") != "system"]
+        # Async custom LLMs commit the compacted view in memory. Sync paths
+        # may still supply the original prefix even after writing a checkpoint.
+        restored = view.checkpoint
+        if previous and previous.as_message() in systems:
+            restored = previous
+            start = previous.message_index
+        retained = restored._retained_systems(session.messages) if restored else []
+        if restored and restored.role == "system":
+            if restored.as_message() not in systems:
+                return False
+            systems.remove(restored.as_message())
+        elif restored:
+            if not turns or turns.pop(0) != restored.as_message():
+                return False
+        for row in retained:
+            message = row.to_llm_message()
+            if message in systems:
+                systems.remove(message)
+        if not turns:
+            return False
+
+        end = start
+        matched = 0
+        for row in session.messages[start:]:
+            message = row.to_llm_message()
+            if row.role == "system" and message in systems:
+                systems.remove(message)
+                retained.append(row)
+            elif matched == len(turns):
+                break
+            elif message != turns[matched]:
+                return False
+            else:
+                matched += 1
+            end += 1
+        if matched != len(turns) or (previous and end <= previous.message_index):
+            return False
+
+        if restored and restored.role == "system":
+            from ..compaction.recap import RECAP_MAX_CHARS
+
+            current = checkpoint.summary[:RECAP_MAX_CHARS // 2]
+            prior = restored.summary[:RECAP_MAX_CHARS - len(current) - 2]
+            checkpoint.summary = f"{prior}\n\n{current}"
+        checkpoint.message_index = end
+        checkpoint._system_refs = [row._checkpoint_key() for row in retained]
+        return True
 
     def get_working_history(
         self,
@@ -2064,18 +2083,15 @@ class DefaultSessionStore:
         tail); otherwise falls back to raw chat history for backward
         compatibility.
         """
-        history, _ = self._working_history_view(session_id, max_messages)
-        return history
+        session = self._read_session_fresh(session_id)
+        return session.get_working_history(max_messages or self.max_messages)
 
     def _working_history_view(self, session_id, max_messages=None):
         session = self._read_session_fresh(session_id)
         history, start = session._working_history_with_start(max_messages or self.max_messages)
         checkpoint = session.last_compaction
-        # A history limit (including tool-safe trimming) can hide part of the
-        # durable prefix. Keep that exact view in memory until checkpointing.
-        floor = checkpoint.message_index if checkpoint else 0
-        rows = session.messages[start:] if floor < start < len(session.messages) else []
-        return history, (start, rows, checkpoint) if rows or checkpoint else None
+        first_row = session.messages[start] if start < len(session.messages) else None
+        return history, _CompactionView(start, first_row, checkpoint)
 
     def update_session_metadata(self, session_id: str, **fields: Any) -> bool:
         """Merge run stats / metadata fields into a persisted session."""

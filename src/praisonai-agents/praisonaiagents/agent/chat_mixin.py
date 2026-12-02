@@ -1272,7 +1272,7 @@ Your Role: {self.role}"""
         read = getattr(store, "get_working_history", None)
         if isinstance(store, DefaultSessionStore) and getattr(read, "__func__", None) is DefaultSessionStore.get_working_history:
             history, window = store._working_history_view(session_id, **kwargs)
-            self._compaction_view = (session_id, window)
+            self._compaction_view = (session_id, window, window.checkpoint)
             return history
         return (read or store.get_chat_history)(session_id, **kwargs)
 
@@ -1968,6 +1968,7 @@ Your Role: {self.role}"""
         self._run_pre_compaction_memory_flush(messages, compactor)
         
         # Perform compaction (protected: interrupt busy-mode queues instead)
+        captured = getattr(self, "_compaction_view", None)
         with protect_turn(getattr(self, 'interrupt_controller', None)):
             compacted_msgs, result = compactor.compact(messages)
         
@@ -1980,7 +1981,7 @@ Your Role: {self.role}"""
         # session so `--continue`/resume reconstructs the compacted context
         # instead of replaying the raw transcript. Guarded so it only fires
         # when a session store + session_id are bound and a summary exists.
-        self._persist_compaction_checkpoint(result, messages, compacted_msgs)
+        self._persist_compaction_checkpoint(result, messages, compacted_msgs, captured)
         
         try:
             self._hook_runner.execute_sync(_HookEvent.AFTER_COMPACTION, result)
@@ -1992,7 +1993,7 @@ Your Role: {self.role}"""
         from ..context.policy import CompactionRoute
         return CompactionRoute.COMPACT_NEEDED, compacted_msgs
 
-    def _persist_compaction_checkpoint(self, result, messages=None, compacted=None) -> None:
+    def _persist_compaction_checkpoint(self, result, messages=None, compacted=None, captured=None) -> None:
         """Persist a compaction summary into the bound session (Issue #2741).
 
         No-op unless a JSON session store and session_id are bound and the
@@ -2016,28 +2017,43 @@ Your Role: {self.role}"""
         if not hasattr(store, "append_compaction_checkpoint"):
             return
         try:
-            from ..session.store import DefaultSessionStore
+            from ..session.store import CompactionCheckpoint, DefaultSessionStore
 
-            checkpoint_args = {}
             append = store.append_compaction_checkpoint
+            usage = dict(
+                tokens_before=getattr(result, "original_tokens", 0) or 0,
+                tokens_after=getattr(result, "compacted_tokens", 0) or 0,
+            )
             if (messages is not None and isinstance(store, DefaultSessionStore)
                     and getattr(append, "__func__", None) is DefaultSessionStore.append_compaction_checkpoint):
+                if captured is None or captured[0] != session_id:
+                    return
                 # Both summarizing strategies retain a suffix, extending it if
                 # necessary to keep a tool call with its results. System prompts
                 # and the summary itself are outside that boundary.
                 turns = [i for i, msg in enumerate(messages) if msg.get("role") != "system"]
                 kept = sum(msg.get("role") != "system" for msg in compacted)
-                checkpoint_args["summarized_messages"] = messages[:turns[-kept]] if kept else messages
-                owner, window = getattr(self, "_compaction_view", (None, None))
-                if owner == session_id:
-                    checkpoint_args["source_window"] = window
-            append(
-                session_id,
-                summary,
-                tokens_before=getattr(result, "original_tokens", 0) or 0,
-                tokens_after=getattr(result, "compacted_tokens", 0) or 0,
-                **checkpoint_args,
-            )
+                if kept >= len(turns):
+                    return
+                summarized = messages[:turns[-kept]] if kept else messages
+                checkpoint = CompactionCheckpoint(summary=summary, **usage)
+                _, view, expected = captured
+                if store._write_compaction_checkpoint(session_id, checkpoint, summarized, view, expected):
+                    if self._compaction_view is captured:
+                        self._compaction_view = (session_id, view, checkpoint)
+                    if checkpoint.summary != summary:
+                        # Reuse the same recap if this path replaces its in-memory history.
+                        for older in (expected, view.checkpoint):
+                            if older and older.as_message() in compacted:
+                                compacted.remove(older.as_message())
+                                break
+                        for i in range(len(compacted) - 1, -1, -1):
+                            message = compacted[i]
+                            if message.get("role") == "system" and message.get("content") == summary:
+                                compacted[i] = checkpoint.as_message()
+                                break
+            else:
+                append(session_id, summary, **usage)
         except Exception as e:
             logger.debug(f"Failed to persist compaction checkpoint: {e}")
 
@@ -2173,6 +2189,7 @@ Your Role: {self.role}"""
         await self._arun_pre_compaction_memory_flush(messages, compactor)
         
         # Perform compaction (protected: interrupt busy-mode queues instead)
+        captured = getattr(self, "_compaction_view", None)
         with protect_turn(getattr(self, 'interrupt_controller', None)):
             compacted_msgs, result = compactor.compact(messages)
         
@@ -2188,7 +2205,7 @@ Your Role: {self.role}"""
         # disk, so offload it to a worker thread to avoid stalling the event
         # loop (streaming, tool calls, other agents) during the file I/O.
         try:
-            await asyncio.to_thread(self._persist_compaction_checkpoint, result, messages, compacted_msgs)
+            await asyncio.to_thread(self._persist_compaction_checkpoint, result, messages, compacted_msgs, captured)
         except Exception as e:
             logger.debug(f"Failed to persist compaction checkpoint (async): {e}")
 
@@ -5263,12 +5280,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     logger.debug(f"[proactive-context-async] fallback: {_ce}")
                     effective_history = self.chat_history
                     
-                # --- Context compaction (async custom LLM path) ---
-                from ..hooks import HookEvent as _HE
-                compacted = await self._apply_context_compaction_async(self.chat_history, _HE)
-                if compacted:
-                    # Use the modified chat_history after compaction
-                    pass
+                # The fallback mutates history in place. Run it only when
+                # proactive handling did not already build the model's context.
+                if effective_history is self.chat_history:
+                    from ..hooks import HookEvent as _HE
+                    await self._apply_context_compaction_async(self.chat_history, _HE)
 
                 durable_context = self._get_durable_run_context()
                 if durable_context is not None:
