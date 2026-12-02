@@ -128,3 +128,65 @@ class TestPluginManagerCleanupAndRequires:
         assert not mgr.is_enabled("mid_cap")
         assert not mgr.is_enabled("leaf_cap")
         assert mid_disposed == [True]
+
+        # Re-enabling base_cap automatically re-activates waiting dependents.
+        mgr.enable("base_cap")
+        assert mgr.is_enabled("base_cap")
+        assert mgr.is_enabled("mid_cap")
+        assert mgr.is_enabled("leaf_cap")
+
+    def test_on_init_receives_scope_and_rolls_back_on_failure(self):
+        from praisonaiagents.bus import EventBus
+        from praisonaiagents.plugins import Plugin, PluginInfo, PluginManager
+
+        bus = EventBus()
+
+        class _GoodPlugin(Plugin):
+            @property
+            def info(self) -> PluginInfo:
+                return PluginInfo(name="good_scoped")
+
+            def on_init(self, context):
+                assert context["manager"] is mgr
+                context["scope"].subscribe(bus, lambda ev: None)
+
+        class _FailingPlugin(Plugin):
+            @property
+            def info(self) -> PluginInfo:
+                return PluginInfo(name="bad_scoped")
+
+            def on_init(self, context):
+                context["scope"].subscribe(bus, lambda ev: None)
+                raise RuntimeError("boom during init")
+
+        mgr = PluginManager()
+        assert mgr.register(_GoodPlugin()) is True
+        assert bus.subscriber_count == 1
+
+        # Failing on_init rolls back its EventBus subscription cleanly!
+        assert mgr.register(_FailingPlugin()) is False
+        assert bus.subscriber_count == 1
+
+        mgr.unregister("good_scoped")
+        assert bus.subscriber_count == 0
+
+    def test_out_of_order_registration_activates_when_dependency_arrives(self):
+        from praisonaiagents.plugins import Plugin, PluginInfo, PluginManager
+
+        class _Dependent(Plugin):
+            @property
+            def info(self) -> PluginInfo:
+                return PluginInfo(name="dep_first", requires=["base_later"])
+
+        class _Base(Plugin):
+            @property
+            def info(self) -> PluginInfo:
+                return PluginInfo(name="base_later")
+
+        mgr = PluginManager()
+        assert mgr.register(_Dependent()) is True
+        assert mgr.is_enabled("dep_first") is False
+
+        assert mgr.register(_Base()) is True
+        assert mgr.is_enabled("base_later") is True
+        assert mgr.is_enabled("dep_first") is True

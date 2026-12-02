@@ -254,6 +254,7 @@ class PluginManager:
         self._registration_allow_list: Optional[frozenset] = None
         self._root_scope = PluginScope("root")
         self._scopes: Dict[str, PluginScope] = {}
+        self._waiting_requires: set = set()
 
     def get_scope(self, name: str) -> PluginScope:
         """Return (creating if needed) the :class:`PluginScope` owned by plugin *name*."""
@@ -270,6 +271,31 @@ class PluginManager:
         if scope is not None:
             scope.dispose()
 
+    def _missing_requires(self, plugin: Plugin) -> List[str]:
+        reqs = getattr(plugin.info, "requires", None) or ()
+        return [r for r in reqs if not self._enabled.get(r, False)]
+
+    def _cascade_enable_dependents(self, provider_name: str, _visited: Optional[set] = None) -> None:
+        """Activate waiting plugins whose ``requires`` are now all enabled."""
+        visited = _visited if _visited is not None else {provider_name}
+        with self._lock:
+            ready = [
+                pname
+                for pname, plug in self._plugins.items()
+                if pname not in visited
+                and pname in self._waiting_requires
+                and not self._enabled.get(pname, False)
+                and provider_name in (getattr(plug.info, "requires", None) or ())
+                and not self._missing_requires(plug)
+            ]
+            for pname in ready:
+                self._waiting_requires.discard(pname)
+                self._enabled[pname] = True
+                visited.add(pname)
+        for pname in ready:
+            logger.info("Auto-enabling plugin '%s' now that required plugins are active", pname)
+            self._cascade_enable_dependents(pname, visited)
+
     def _cascade_disable_dependents(self, dependency_name: str, _visited: Optional[set] = None) -> None:
         """Disable any enabled plugins whose ``info.requires`` lists *dependency_name*."""
         visited = _visited if _visited is not None else {dependency_name}
@@ -284,6 +310,7 @@ class PluginManager:
         for dep in dependents:
             visited.add(dep)
             logger.info("Disabling plugin '%s' because required plugin '%s' is inactive", dep, dependency_name)
+            self._waiting_requires.add(dep)
             self._disable_single(dep, visited)
 
     def set_registration_allow_list(
@@ -428,17 +455,34 @@ class PluginManager:
 
         # Initialize outside the lock: an ``async def on_init`` may run on
         # another thread and call back into this manager.
+        scope = self.get_scope(info.name)
         try:
-            _ResolvingPlugin(plugin).on_init({})
+            _ResolvingPlugin(plugin).on_init({"manager": self, "scope": scope})
 
+            activated = False
             with self._lock:
                 if self._plugins.get(info.name) is not plugin:
                     logger.warning(f"Plugin '{info.name}' was unregistered during on_init")
+                    self._dispose_scope(info.name)
                     return False
                 # Publish; an explicit enable()/disable() made during on_init is kept.
                 if info.name in self._initializing:
                     self._initializing.discard(info.name)
-                    self._enabled[info.name] = default_enabled
+                    missing = self._missing_requires(plugin) if default_enabled else []
+                    if missing:
+                        logger.info(
+                            "Plugin '%s' registered inactive; waiting on required plugins: %s",
+                            info.name,
+                            missing,
+                        )
+                        self._enabled[info.name] = False
+                        self._waiting_requires.add(info.name)
+                    else:
+                        self._enabled[info.name] = default_enabled
+                        activated = bool(default_enabled)
+
+            if activated:
+                self._cascade_enable_dependents(info.name)
 
             # Make the initialization observable to the hook system
             # too. ``plugin.on_init`` is the plugin's *own* callback;
@@ -451,12 +495,14 @@ class PluginManager:
             return True
         except Exception as e:
             logger.error(f"Failed to register plugin: {e}")
-            # Roll back so a failed plugin is not left half-registered.
+            # Roll back so a failed plugin is not left half-registered or leaking scope resources.
+            self._dispose_scope(info.name)
             with self._lock:
                 if self._plugins.get(info.name) is plugin:
                     del self._plugins[info.name]
                     self._enabled.pop(info.name, None)
                     self._initializing.discard(info.name)
+                    self._waiting_requires.discard(info.name)
             return False
 
     def unregister(self, name: str) -> bool:
@@ -477,6 +523,7 @@ class PluginManager:
             del self._plugins[name]
             self._enabled.pop(name, None)
             self._initializing.discard(name)
+            self._waiting_requires.discard(name)
 
         try:
             self._unwire_plugin(plugin, name)
@@ -499,13 +546,15 @@ class PluginManager:
         return True
     
     def enable(self, name: str) -> bool:
-        """Enable a plugin."""
+        """Enable a plugin and auto-enable dependents waiting on it."""
         with self._lock:
-            if name in self._enabled:
-                self._enabled[name] = True
-                self._initializing.discard(name)
-                return True
-        return False
+            if name not in self._enabled:
+                return False
+            self._enabled[name] = True
+            self._initializing.discard(name)
+            self._waiting_requires.discard(name)
+        self._cascade_enable_dependents(name)
+        return True
     
     def _disable_single(self, name: str, visited: set) -> bool:
         with self._lock:
