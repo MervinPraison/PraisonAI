@@ -1786,3 +1786,64 @@ class TestCLIToolsDoctor:
 # Run tests
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+
+def test_tool_override_extract_callables_delegates_to_canonical_walk():
+    """_extract_callables keeps public non-class callables via the canonical walk (#6862)."""
+    import types
+    from unittest.mock import patch
+
+    from praisonai.templates.tool_override import ToolOverrideLoader
+
+    mod = types.ModuleType("override_tools")
+
+    def search(q):
+        return q
+
+    def _private():
+        return None
+
+    class Tool:
+        pass
+
+    mod.search = search
+    mod._private = _private
+    mod.Tool = Tool
+
+    assert set(ToolOverrideLoader._extract_callables(mod)) == {"search"}
+
+    with patch(
+        "praisonai_code.tool_resolver.extract_functions_from_loaded_module",
+        return_value={"x": search},
+    ) as walk:
+        assert ToolOverrideLoader._extract_callables(mod) == {"x": search}
+    walk.assert_called_once_with(mod, skip_private=True, exclude_classes=True)
+
+
+def test_tool_override_extract_callables_older_praisonai_code(tmp_path):
+    """A praisonai-code walk without exclude_classes (0.2.4) still loads tools (#6862)."""
+    import inspect as _inspect
+
+    from praisonai.templates.tool_override import ToolOverrideLoader
+
+    def walk_024(module, *, functions_only=False, skip_private=False):
+        return {
+            name: obj for name, obj in _inspect.getmembers(module)
+            if not (skip_private and name.startswith("_")) and callable(obj)
+        }
+
+    tools_file = tmp_path / "tools.py"
+    tools_file.write_text(
+        "def search(q):\n    return q\n\n"
+        "class Tool:\n    pass\n\n"
+        "def __getattr__(name):\n"
+        "    if name == '_lazy':\n"
+        "        raise RuntimeError('private member resolved')\n"
+        "    raise AttributeError(name)\n\n"
+        "def __dir__():\n"
+        "    return ['search', 'Tool', '_lazy']\n"
+    )
+    with patch("praisonai_code.tool_resolver.extract_functions_from_loaded_module", walk_024):
+        assert set(ToolOverrideLoader().load_from_file(str(tools_file))) == {"search"}
+    assert set(ToolOverrideLoader().load_from_file(str(tools_file))) == {"search"}

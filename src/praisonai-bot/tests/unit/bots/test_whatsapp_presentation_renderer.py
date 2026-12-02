@@ -80,13 +80,15 @@ class TestWhatsAppRenderer:
             )
             for i in range(5)
         ]
+        body = "Choose " + "a" * 1200
         presentation = MessagePresentation(blocks=[
-            PresentationBlock.make_text("Choose"),
+            PresentationBlock.make_text(body),
             PresentationBlock.make_buttons(buttons),
         ])
         rendered = WhatsAppPresentationRenderer.render(presentation)
         interactive = rendered["interactive"]
         assert interactive["type"] == "list"
+        assert interactive["body"]["text"] == body[:1024]
         rows = interactive["action"]["sections"][0]["rows"]
         assert len(rows) == 5
 
@@ -95,8 +97,9 @@ class TestWhatsAppRenderer:
             WhatsAppPresentationRenderer,
         )
 
+        body = "Pick a plan " + "a" * 1200
         presentation = MessagePresentation(blocks=[
-            PresentationBlock.make_text("Pick a plan"),
+            PresentationBlock.make_text(body),
             PresentationBlock.make_select(
                 [
                     SelectOption(label="Free", value="free"),
@@ -108,6 +111,7 @@ class TestWhatsAppRenderer:
         rendered = WhatsAppPresentationRenderer.render(presentation)
         interactive = rendered["interactive"]
         assert interactive["type"] == "list"
+        assert interactive["body"]["text"] == body[:1024]
         rows = interactive["action"]["sections"][0]["rows"]
         assert {r["id"] for r in rows} == {"free", "pro"}
 

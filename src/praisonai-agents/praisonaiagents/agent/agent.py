@@ -2671,6 +2671,8 @@ Your Role: {self.role}
         # plugin tool as a caller-declared tool and disabling the plugin could
         # leave the clone with an executable stale capability.
         clone = self.__class__(**{k: v for k, v in clone_kwargs.items() if v is not None})
+        # The clone receives the resolved model even when it was an SDK default.
+        clone._llm_explicit = self._llm_explicit
         plugin_owners = getattr(self, "_plugin_tool_owners", None)
         if plugin_owners:
             inherited_owners = {
@@ -6789,12 +6791,24 @@ Answer:"""
                 if not images:
                     images = None
             
+            # Leave the CLI's own model default in place unless explicitly set.
+            exec_kwargs = {}
+            model = getattr(self, 'llm', None)
+            if getattr(self, '_llm_explicit', False) and isinstance(model, str) and model:
+                exec_kwargs['model'] = model
+
+            cancel_token = kwargs.get("cancel_token")
+            if cancel_token is not None and cancel_token.is_set():
+                reason = getattr(cancel_token, "reason", None) or "cancelled before backend call"
+                raise InterruptedError(f"Agent chat cancelled: {reason}")
+
             # Execute CLI backend
             result = await backend.execute(
                 prompt=prompt,
                 session=session_binding,
                 images=images,
-                system_prompt=system_prompt
+                system_prompt=system_prompt,
+                **exec_kwargs,
             )
 
             # Check for CLI backend errors BEFORE the (cancellable) hook and
@@ -6819,6 +6833,15 @@ Answer:"""
             session_lock.release()
             lock_held = False
 
+            content = result.content
+            if self._guardrail_fn and content:
+                accepted, content, error = await asyncio.to_thread(
+                    self._validate_with_guardrail, content
+                )
+                if not accepted:
+                    self._last_guardrail_error = error
+                    return self._guardrail_blocked_message(error)
+
             # The external command has completed at this point. Hook emission
             # and history bookkeeping failures are contained here so they are
             # never reported as backend-execution failures — that mislabel
@@ -6836,10 +6859,10 @@ Answer:"""
                         "role": "user",
                         "content": prompt
                     })
-                    if result.content:
+                    if content:
                         self._append_to_chat_history({
                             "role": "assistant",
-                            "content": result.content
+                            "content": content
                         })
             except Exception as post_exc:
                 logger.warning(
@@ -6848,11 +6871,10 @@ Answer:"""
                     f"session_id={session_id!r}): {post_exc}"
                 )
 
-            return result.content
+            return self._coerce_structured_output(content, kwargs.get("output_pydantic"))
 
-        except asyncio.CancelledError:
-            # Cancellation is BaseException: it bypasses ``except Exception``,
-            # so release here or later turns on this session block forever.
+        except (asyncio.CancelledError, InterruptedError):
+            # Release the session lock on either form of cancellation.
             # ``lock_held`` guards against releasing a lock a concurrent turn
             # has since acquired; names may be unbound if cancellation preceded
             # their assignment.

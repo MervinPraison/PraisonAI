@@ -225,6 +225,29 @@ class TestCapabilityGating:
         assert rec.labels == ["using a tool…"]
         assert rec.reactions == []
 
+    @pytest.mark.parametrize("with_label", [False, True])
+    @pytest.mark.parametrize("as_mapping", [False, True])
+    def test_platform_reaction_opt_out_is_honoured(self, with_label, as_mapping):
+        rec = Recorder()
+        caps = PlatformCapabilities.from_dict({"supports_reactions": False})
+        controller = RunStatusController(
+            caps={**caps.to_dict(), "reactions": True} if as_mapping else caps,
+            enabled=True,
+            set_status_reaction=rec.react,
+            edit_status_label=rec.label if with_label else None,
+        )
+
+        _run(controller.on_phase(RunPhase.TOOL))
+
+        assert rec.reactions == []
+        assert rec.labels == (["using a tool…"] if with_label else [])
+
+    @pytest.mark.parametrize("explicit", [True, False])
+    def test_platform_reaction_declaration_round_trips(self, explicit):
+        caps = PlatformCapabilities.from_dict({"supports_reactions": explicit})
+        assert caps.to_dict()["supports_reactions"] is explicit
+        assert "supports_reactions" not in PlatformCapabilities().to_dict()
+
     def test_dict_caps_reactions_field_gates(self):
         # ChannelCapabilities is a dict with a ``reactions`` key.
         rec = Recorder()

@@ -220,7 +220,7 @@ TS-only members: `previousResult`?, `onToken`?, `signal`?, `onEvent`?, `options`
 
 ### `Agent.chat`
 
-- Python: `src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:4015`
+- Python: `src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:4039`
 - TypeScript: `src/praisonai-ts/src/agent/simple.ts:3592`
 - Counts: 17 python params: 7 exact, 9 camelCase, 1 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 2 TS-only of 19
 
@@ -306,7 +306,7 @@ TS-only members: `condition`?, `contextPolicy`?, `maxContextTokens`?, `maxContex
 | `events` | positional | [] | `List[Any]` | exact | `events` | [] | `LLMEventListener[]` | ok |
 | `web_search` | positional | null | `Optional[Union[bool, Dict[str, Any]]]` | camelCase | `webSearch` | undefined | `boolean \| Record<string, unknown>` | ok |
 | `web_fetch` | positional | null | `Optional[Union[bool, Dict[str, Any]]]` | camelCase | `webFetch` | undefined | `boolean \| Record<string, unknown>` | ok |
-| `prompt_caching` | positional | null | `Optional[bool]` | camelCase | `promptCaching` | undefined | `boolean` | ok |
+| `prompt_caching` | positional | null | `Optional[Union[bool, Literal['1h']]]` | camelCase | `promptCaching` | undefined | `boolean` | ok (type differs) |
 | `claude_memory` | positional | null | `Optional[Union[bool, Any]]` | camelCase | `claudeMemory` | undefined | `boolean \| ClaudeMemoryBackend` | ok |
 | `failover_manager` | positional | null | `Optional[FailoverManagerProtocol]` | camelCase | `failoverManager` | undefined | `LLMFailoverManager` | ok |
 | `auth` | positional | null | `Optional[str]` | exact | `auth` | undefined | `LLMAuthSource` | ok (type differs) |

@@ -14,9 +14,11 @@ and only runs when a server actually challenges for OAuth, so servers without
 auth — or with pre-supplied client info/tokens — behave exactly as before.
 """
 
+import hmac
 import sys
 import time
 import webbrowser
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Lock, Thread
 from typing import Any, Dict, Optional
@@ -33,6 +35,7 @@ from .mcp_oauth_callback import (
     generate_code_verifier,
     generate_code_challenge,
     get_redirect_url,
+    render_callback_html,
 )
 
 logger = get_logger("mcp-oauth-provider")
@@ -40,6 +43,18 @@ logger = get_logger("mcp-oauth-provider")
 
 class InteractiveAuthRequired(RuntimeError, PraisonAIError):
     """Raised when interactive OAuth is needed but not possible (headless/CI)."""
+
+
+@dataclass(frozen=True)
+class OAuthPending:
+    """State carried between ``begin_auth`` and ``finish_auth``."""
+
+    auth_url: str
+    state: str
+    code_verifier: str
+    redirect_uri: str
+    metadata: Dict[str, Any]
+    client_info: Dict[str, Any]
 
 
 def _make_callback_server(handler: OAuthCallbackHandler, port: int) -> HTTPServer:
@@ -55,13 +70,20 @@ def _make_callback_server(handler: OAuthCallbackHandler, port: int) -> HTTPServe
             params = parse_qs(parsed.query)
             state = (params.get("state") or [""])[0]
             code = (params.get("code") or [""])[0]
-            if state and code:
+            error = (params.get("error") or [""])[0]
+            error_desc = (params.get("error_description") or [""])[0]
+            if error:
+                if state:
+                    handler.receive_error(state, error, error_desc)
+                detail = f"{error}: {error_desc}" if error_desc else error
+                status, body = 400, render_callback_html(False, detail)
+            elif state and code:
                 handler.receive_callback(state, code)
-                body = b"Authentication complete. You can close this window."
+                status, body = 200, render_callback_html(True)
             else:
-                body = b"Authentication failed: missing code or state."
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain")
+                status, body = 400, render_callback_html(False, "Missing code or state.")
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
             self.wfile.write(body)
 
@@ -121,10 +143,14 @@ class MCPOAuthProvider:
         server_url: str,
         storage: Optional[Any] = None,
         open_browser: bool = True,
+        redirect_uri: Optional[str] = None,
+        client_metadata_url: Optional[str] = None,
     ):
         self.mcp_name = mcp_name
         self.server_url = server_url
         self.open_browser = open_browser
+        self.redirect_uri = redirect_uri
+        self.client_metadata_url = client_metadata_url
         if storage is None:
             from .mcp_auth_storage import MCPAuthStorage
             storage = MCPAuthStorage()
@@ -151,10 +177,85 @@ class MCPOAuthProvider:
         refreshed = self.storage.get_for_url(self.mcp_name, self.server_url) or {}
         return (refreshed.get("tokens") or {}).get("access_token")
 
+    def begin_auth(
+        self,
+        *,
+        www_authenticate: Optional[str] = None,
+        redirect_uri: Optional[str] = None,
+        timeout: float = 10.0,
+    ) -> OAuthPending:
+        """Start an OAuth 2.1 PKCE flow and return the authorization URL + pending state.
+
+        Designed for web UIs (such as PraisonAIUI) and manual paste-code CLI flows
+        that drive browser consent separately from token exchange.
+        """
+        from .oauth_discovery import discover_oauth_metadata
+
+        metadata = discover_oauth_metadata(
+            self.server_url,
+            www_authenticate=www_authenticate,
+            timeout=timeout,
+        )
+        if not metadata:
+            raise RuntimeError(
+                f"Could not discover OAuth metadata for {self.server_url}. "
+                "The server may not advertise standard authorization-server "
+                "metadata; supply client credentials manually."
+            )
+
+        effective_redirect = redirect_uri or self.redirect_uri or get_redirect_url()
+        client_info = self._ensure_client(
+            metadata, timeout=timeout, redirect_uri=effective_redirect
+        )
+
+        scope = None
+        scopes = metadata.get("scopes_supported")
+        if scopes:
+            scope = " ".join(scopes)
+
+        return self._build_pending(metadata, client_info, scope, effective_redirect)
+
+    def finish_auth(
+        self,
+        pending: OAuthPending,
+        code: str,
+        state: Optional[str] = None,
+        *,
+        timeout: float = 10.0,
+    ) -> str:
+        """Complete an OAuth flow started by ``begin_auth`` and persist tokens."""
+        if state is not None and not hmac.compare_digest(state, pending.state):
+            raise ValueError("OAuth state mismatch.")
+        if not code:
+            raise ValueError("Missing authorization code.")
+
+        if pending.redirect_uri == get_redirect_url():
+            tokens = self._exchange_code(
+                pending.metadata,
+                pending.client_info,
+                code,
+                pending.code_verifier,
+                timeout=timeout,
+            )
+        else:
+            tokens = self._exchange_code(
+                pending.metadata,
+                pending.client_info,
+                code,
+                pending.code_verifier,
+                timeout=timeout,
+                redirect_uri=pending.redirect_uri,
+            )
+        self.storage.set_tokens(
+            self.mcp_name, tokens, server_url=self.server_url
+        )
+        return tokens["access_token"]
+
     def ensure_authenticated(
         self,
         www_authenticate: Optional[str] = None,
         timeout: float = 10.0,
+        callback_timeout: Optional[float] = None,
     ) -> str:
         """
         Ensure a valid access token exists, running the full flow if needed.
@@ -184,27 +285,47 @@ class MCPOAuthProvider:
                 "metadata; supply client credentials manually."
             )
 
-        client_info = self._ensure_client(metadata, timeout=timeout)
+        effective_redirect = self.redirect_uri or get_redirect_url()
+        client_info = self._ensure_client(
+            metadata, timeout=timeout, redirect_uri=effective_redirect
+        )
 
         scope = None
         scopes = metadata.get("scopes_supported")
         if scopes:
             scope = " ".join(scopes)
 
-        return self._run_pkce_flow(metadata, client_info, scope, timeout=timeout)
+        return self._run_pkce_flow(
+            metadata,
+            client_info,
+            scope,
+            timeout=timeout,
+            callback_timeout=callback_timeout,
+        )
 
     def _ensure_client(
         self,
         metadata: Dict[str, Any],
         timeout: float,
+        redirect_uri: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Return stored client info or perform dynamic client registration."""
+        """Return stored client info, use CIMD if configured, or run DCR."""
+        target_redirect = redirect_uri or self.redirect_uri or get_redirect_url()
         entry = self.storage.get_for_url(self.mcp_name, self.server_url)
-        if entry and entry.get("client_info", {}).get("client_id"):
-            return entry["client_info"]
+        stored_client = (entry or {}).get("client_info") or {}
+        if stored_client.get("client_id"):
+            stored_redirects = stored_client.get("redirect_uris")
+            if (
+                not stored_redirects
+                or target_redirect in stored_redirects
+                or not metadata.get("registration_endpoint")
+            ):
+                return stored_client
 
         registration_endpoint = metadata.get("registration_endpoint")
         if not registration_endpoint:
+            if self.client_metadata_url and self.client_metadata_url.startswith("https://"):
+                return {"client_id": self.client_metadata_url}
             raise RuntimeError(
                 f"No client is registered for {self.server_url} and the "
                 "authorization server does not support dynamic client "
@@ -218,33 +339,27 @@ class MCPOAuthProvider:
         if scopes:
             scope = " ".join(scopes)
 
-        client_info = register_client(
-            registration_endpoint,
-            redirect_uris=[get_redirect_url()],
-            scope=scope,
-            timeout=timeout,
+        client_info = dict(
+            register_client(
+                registration_endpoint,
+                redirect_uris=[target_redirect],
+                scope=scope,
+                timeout=timeout,
+            )
         )
+        client_info.setdefault("redirect_uris", [target_redirect])
         self.storage.set_client_info(
             self.mcp_name, client_info, server_url=self.server_url
         )
         return client_info
 
-    def _run_pkce_flow(
-        self,
+    @staticmethod
+    def _build_pending(
         metadata: Dict[str, Any],
         client_info: Dict[str, Any],
         scope: Optional[str],
-        timeout: float,
-    ) -> str:
-        """Run the interactive PKCE authorization-code flow and store tokens."""
-        if not self.open_browser:
-            raise InteractiveAuthRequired(
-                f"Interactive OAuth is required to authenticate with "
-                f"{self.server_url}. Run `praisonai mcp auth {self.mcp_name}` "
-                f"from a terminal on this host (works headless/over SSH), or "
-                f"pre-supply tokens, to complete authentication."
-            )
-
+        redirect_uri: str,
+    ) -> OAuthPending:
         state = generate_state()
         code_verifier = generate_code_verifier()
         code_challenge = generate_code_challenge(code_verifier)
@@ -252,7 +367,7 @@ class MCPOAuthProvider:
         params = {
             "response_type": "code",
             "client_id": client_info["client_id"],
-            "redirect_uri": get_redirect_url(),
+            "redirect_uri": redirect_uri,
             "state": state,
             "code_challenge": code_challenge,
             "code_challenge_method": "S256",
@@ -263,12 +378,43 @@ class MCPOAuthProvider:
             params["resource"] = metadata["resource"]
 
         auth_url = f"{metadata['authorization_endpoint']}?{urlencode(params)}"
+        return OAuthPending(
+            auth_url=auth_url,
+            state=state,
+            code_verifier=code_verifier,
+            redirect_uri=redirect_uri,
+            metadata=metadata,
+            client_info=client_info,
+        )
+
+    def _run_pkce_flow(
+        self,
+        metadata: Dict[str, Any],
+        client_info: Dict[str, Any],
+        scope: Optional[str],
+        timeout: float,
+        callback_timeout: Optional[float] = None,
+    ) -> str:
+        """Run the interactive PKCE authorization-code flow and store tokens."""
+        if not self.open_browser:
+            raise InteractiveAuthRequired(
+                f"Interactive OAuth is required to authenticate with "
+                f"{self.server_url}. Run `praisonai mcp auth {self.mcp_name}` "
+                f"from a terminal on this host (works headless/over SSH), or "
+                f"pre-supply tokens, to complete authentication."
+            )
+
+        effective_redirect = self.redirect_uri or get_redirect_url()
+        pending = self._build_pending(
+            metadata, client_info, scope, effective_redirect
+        )
+        wait_timeout = callback_timeout if callback_timeout is not None else 300.0
 
         callback = _acquire_callback()
         try:
-            logger.debug(f"Opening browser for OAuth authorization: {auth_url}")
+            logger.debug(f"Opening browser for OAuth authorization: {pending.auth_url}")
             try:
-                opened = webbrowser.open(auth_url)
+                opened = webbrowser.open(pending.auth_url)
             except Exception:  # noqa: BLE001 - no usable browser
                 opened = False
             if not opened:
@@ -276,26 +422,22 @@ class MCPOAuthProvider:
                 # No stdin reading: a library must not consume the host's input.
                 print(
                     f"Open this URL on any device to authorise "
-                    f"{self.mcp_name}:\n  {auth_url}\n"
+                    f"{self.mcp_name}:\n  {pending.auth_url}\n"
                     f"After consenting, the browser is redirected to "
-                    f"{get_redirect_url()}. On another device either forward "
+                    f"{effective_redirect}. On another device either forward "
                     f"that port (ssh -L {OAUTH_CALLBACK_PORT}:127.0.0.1:"
                     f"{OAUTH_CALLBACK_PORT} <host>) or copy the redirect URL "
                     f"and run `curl '<redirect URL>'` on this host.",
                     file=sys.stderr,
                 )
-            code = callback.wait_for_callback(state, timeout=300.0)
+            code = callback.wait_for_callback(pending.state, timeout=wait_timeout)
         finally:
-            callback.clear_state(state)
+            callback.clear_state(pending.state)
             _release_callback()
 
-        tokens = self._exchange_code(
-            metadata, client_info, code, code_verifier, timeout=timeout
+        return self.finish_auth(
+            pending, code, state=pending.state, timeout=timeout
         )
-        self.storage.set_tokens(
-            self.mcp_name, tokens, server_url=self.server_url
-        )
-        return tokens["access_token"]
 
     def _exchange_code(
         self,
@@ -304,6 +446,7 @@ class MCPOAuthProvider:
         code: str,
         code_verifier: str,
         timeout: float,
+        redirect_uri: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Exchange an authorization code for tokens at the token endpoint."""
         from .oauth_discovery import _require_success, _send
@@ -311,7 +454,7 @@ class MCPOAuthProvider:
         data = {
             "grant_type": "authorization_code",
             "code": code,
-            "redirect_uri": get_redirect_url(),
+            "redirect_uri": redirect_uri or self.redirect_uri or get_redirect_url(),
             "client_id": client_info["client_id"],
             "code_verifier": code_verifier,
         }
