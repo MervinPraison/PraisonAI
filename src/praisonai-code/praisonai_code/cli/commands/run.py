@@ -3116,13 +3116,12 @@ def _wire_subagent_delegation(
             return {"success": False, "job_id": job_id, "error": "Job not found"}
         return result_tool["function"](job_id=job_id, wait=wait)
 
-    agent_config["tools"] = existing_tools + [
-        FunctionTool(
-            spawn_subagent,
-            description=tool["description"] + "\nSet background=true to receive a job ID for subagent_result.",
-        ),
-        FunctionTool(subagent_result, description=result_tool["description"]),
-    ]
+    # Agent uses the first docstring paragraph in its provider schema.
+    description_lines = [line for line in tool["description"].splitlines() if line.strip()]
+    description_lines.append("Set background=true to receive a job ID for subagent_result.")
+    spawn_subagent.__doc__ = "\n".join(description_lines)
+    subagent_result.__doc__ = result_tool["description"]
+    agent_config["tools"] = existing_tools + [FunctionTool(spawn_subagent), FunctionTool(subagent_result)]
 
 
 def _wire_subtree_context_hook(

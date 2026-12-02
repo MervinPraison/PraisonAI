@@ -37,6 +37,9 @@ def test_named_subagent_tools_execute_and_collect_their_own_jobs(monkeypatch, tm
         specs = {tool["function"]["name"]: tool["function"] for tool in agent._format_tools_for_completion()}
         assert set(specs) == {"spawn_subagent", "subagent_result"}
         assert "agent_name" in specs["spawn_subagent"]["parameters"]["required"]
+        assert "reviewer: Reviews diffs" in specs["spawn_subagent"]["description"]
+        assert "background=true to receive a job ID for subagent_result" in specs["spawn_subagent"]["description"]
+        assert "job_id returned by spawn_subagent" in specs["subagent_result"]["description"]
         arguments = {"agent_name": "reviewer", "task": "Check the patch", "background": True}
         denied = parent(approval=ApprovalConfig(permissions={"spawn_subagent": "deny"}))
         assert all(tool["function"]["name"] != "spawn_subagent" for tool in denied._format_tools_for_completion())
