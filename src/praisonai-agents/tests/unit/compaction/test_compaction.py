@@ -665,7 +665,9 @@ class TestCompactionSummaryDurability:
 
         policy = ContextCompactionPolicy(strategy="summarise", trigger_at=.18,
                                          target_utilization=.15, preserve_last_n_turns=1)
-        compactor = ContextCompactor(max_tokens=750)
+        # The full recap and recent turn fit with either token counter, while
+        # the pre-compaction history still exceeds this limit on each turn.
+        compactor = ContextCompactor(max_tokens=900)
         agent = Agent(name="reader", instructions="A test agent.", llm="openai/gpt-4",
                       api_key="test", output="silent", memory=MemoryConfig(session_id="conversation"),
                       execution=ExecutionConfig(context_compaction=policy, max_context_tokens=compactor.max_tokens))
@@ -679,7 +681,8 @@ class TestCompactionSummaryDurability:
             checkpoint = transcript.get_session("conversation").last_compaction
             cursors.append(checkpoint.message_index)
             assert prior in checkpoint.summary
-            assert compactor.estimate_tokens(checkpoint.summary) <= compactor.max_tokens
+            resumed = transcript.get_working_history("conversation")
+            assert compactor.count_total_tokens(resumed) <= compactor.max_tokens
 
         assert all(next_cursor > cursor for cursor, next_cursor in zip(cursors, cursors[1:])), cursors
         assert len(transcript.get_working_history("conversation")) < 5
