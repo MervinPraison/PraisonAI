@@ -27,6 +27,7 @@ def test_team_attempt_limit(
     monkeypatch, entry, max_retries, accepts, attempts, expected_delays,
 ):
     clock = Mock(wraps=team_runner.time)
+    clock.sleep = Mock()
     event_loop = Mock(wraps=team_runner.asyncio)
     event_loop.sleep = AsyncMock()
     monkeypatch.setattr(team_runner, "time", clock)
