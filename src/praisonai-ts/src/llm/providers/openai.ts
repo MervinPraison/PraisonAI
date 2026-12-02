@@ -90,7 +90,7 @@ export class OpenAIProvider extends BaseProvider {
           stop: options.stop,
           stream: true,
           // OpenAI-compatible endpoints may reject this optional field.
-          stream_options: self.client.baseURL.replace(/\/+$/, '') === 'https://api.openai.com/v1'
+          stream_options: self.client.baseURL?.replace(/\/+$/, '') === 'https://api.openai.com/v1'
             ? { include_usage: true }
             : undefined,
         }, { signal: options.signal });
