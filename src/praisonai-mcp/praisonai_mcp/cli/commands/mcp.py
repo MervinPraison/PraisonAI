@@ -679,7 +679,12 @@ def mcp_run(
 @app.command("auth")
 def mcp_auth(
     name: str = typer.Argument(..., help="Server name to authenticate"),
-    timeout: float = typer.Option(300.0, "--timeout", "-t", help="Timeout for OAuth flow in seconds"),
+    timeout: float = typer.Option(
+        300.0,
+        "--timeout",
+        "-t",
+        help="Timeout in seconds for authorization requests and the browser callback wait",
+    ),
     manual: bool = typer.Option(
         False,
         "--manual",
@@ -699,6 +704,7 @@ def mcp_auth(
     By default this opens your browser and waits on the local loopback
     callback. Pass ``--manual`` (or a hosted ``--redirect-uri``) on headless
     or remote machines to paste the authorization code or callback URL directly.
+    The paste prompt waits for input without a deadline.
     
     Examples:
         praisonai mcp auth github
@@ -799,13 +805,19 @@ def mcp_auth(
         if use_manual:
             token = provider.get_valid_token()
             if not token:
-                pending = provider.begin_auth(redirect_uri=resolved_redirect)
+                pending = provider.begin_auth(
+                    redirect_uri=resolved_redirect, timeout=resolved_timeout,
+                )
                 output.print(f"\nOpen this URL to authorize {name}:\n  {pending.auth_url}\n")
                 raw = typer.prompt("Paste the authorization code or callback URL")
                 code = parse_manual_callback(raw, expected_state=pending.state)
-                token = provider.finish_auth(pending, code, state=pending.state)
+                token = provider.finish_auth(
+                    pending, code, state=pending.state, timeout=resolved_timeout,
+                )
         else:
-            token = provider.ensure_authenticated(callback_timeout=resolved_timeout)
+            token = provider.ensure_authenticated(
+                timeout=resolved_timeout, callback_timeout=resolved_timeout,
+            )
 
         if not token:
             output.print_error(f"Authentication with {name} returned no token")
