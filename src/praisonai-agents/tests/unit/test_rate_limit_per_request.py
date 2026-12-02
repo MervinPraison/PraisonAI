@@ -101,6 +101,36 @@ def test_native_tool_rounds_take_one_token_per_provider_request(entry, sync_only
     assert all(internal.isdisjoint(call.kwargs) for call in create.await_args_list)
 
 
+@pytest.mark.asyncio
+async def test_native_history_summary_does_not_dispatch_after_limiter_cancellation():
+    cancel = Event()
+    limiter = _Limiter(cancel)
+    create = AsyncMock(return_value=_response())
+    agent = Agent(
+        model="gpt-4o-mini", instructions="Check status", output="silent",
+        execution=ExecutionConfig(
+            rate_limiter=limiter, context_compaction=True, max_context_tokens=50,
+            compaction_strategy=CompactionStrategy.LLM_SUMMARIZE,
+        ),
+    )
+    for _ in range(6):
+        agent.chat_history.extend([
+            {"role": "user", "content": "previous question " * 40},
+            {"role": "assistant", "content": "previous answer " * 40},
+        ])
+    with (
+        patch.object(OpenAIClient, "_use_responses_api", return_value=False),
+        patch.object(OpenAIClient, "async_client", new_callable=PropertyMock, return_value=_provider(create)),
+    ):
+        try:
+            await agent.achat("Check status", stream=False, cancel_token=cancel)
+        except InterruptedError:
+            pass
+
+    assert limiter.acquires == 1
+    create.assert_not_awaited()
+
+
 @pytest.mark.parametrize("overflow", [False, True])
 def test_sync_chat_compaction_uses_sync_rate_limiter(overflow):
     replies = [_response(), _response()]

@@ -7102,8 +7102,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     {"role": "user", "content": prompt}
                 ]
                 
+                turn = _active_turn_cancel.get()
+                cancel_token = (
+                    turn[1] if turn is not None and turn[0] is self and not self._using_custom_llm else None
+                )
                 response = await self._execute_unified_achat_completion(
                     messages=summary_messages,
+                    cancel_token=cancel_token,
                     temperature=0.3,  # Lower temperature for more consistent summaries
                     tools=None,  # No tools for summarization
                     stream=False,  # No streaming for internal summarization
