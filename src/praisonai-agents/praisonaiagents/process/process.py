@@ -6,6 +6,7 @@ import json
 from typing import Dict, Optional, List, Any, AsyncGenerator
 from pydantic import BaseModel, ConfigDict
 from ..agent.agent import Agent
+from ..errors import BudgetExceededError
 from ..task.task import Task
 from ..main import display_error
 from ..run_outcome import AgentRunOutcome, RunStatus, validate_decision_string
@@ -546,6 +547,8 @@ class Process:
             # First try structured output (OpenAI compatible)
             logger.info("Attempting structured output...")
             return await self._get_structured_response_async(manager_task, manager_prompt, ManagerInstructions)
+        except (BudgetExceededError, InterruptedError):
+            raise
         except Exception as e:
             logger.info(f"Structured output failed: {e}, falling back to JSON mode...")
             # Fallback to regular JSON mode
@@ -565,6 +568,8 @@ class Process:
                     enhanced_prompt = manager_prompt + "\n\nIMPORTANT: Respond with valid JSON only, using this exact structure: {\"task_id\": <int>, \"agent_name\": \"<string>\", \"action\": \"<execute or stop>\"}"
                 
                 return await self._get_json_response_async(manager_task, enhanced_prompt, ManagerInstructions)
+            except (BudgetExceededError, InterruptedError):
+                raise
             except Exception as fallback_error:
                 error_msg = f"Both structured output and JSON fallback failed: {fallback_error}"
                 logger.error(error_msg, exc_info=True)
@@ -587,6 +592,8 @@ class Process:
             # Parse the response and validate with Pydantic
             return self._parse_manager_instructions(response, ManagerInstructions)
                 
+        except (BudgetExceededError, InterruptedError):
+            raise
         except Exception as e:
             logger.info(f"Structured output failed: {e}, falling back to JSON mode...")
             # Fallback to regular JSON mode with explicit JSON instructions
@@ -613,6 +620,8 @@ class Process:
                 
                 # Parse JSON and validate with Pydantic
                 return self._parse_manager_instructions(response, ManagerInstructions)
+            except (BudgetExceededError, InterruptedError):
+                raise
             except Exception as fallback_error:
                 error_msg = f"Both structured output and JSON fallback failed: {fallback_error}"
                 logger.error(error_msg, exc_info=True)
@@ -1220,6 +1229,9 @@ Provide a JSON with the structure:
                         )
                     logger.info(f"Manager instructions: {parsed_instructions}")
                     break  # Success, exit retry loop
+                except (BudgetExceededError, InterruptedError):
+                    manager_task.status = "failed"
+                    raise
                 except Exception as e:
                     if manager_attempt < MAX_MANAGER_RETRIES - 1:
                         # Not the last attempt, wait with exponential backoff
@@ -1897,6 +1909,9 @@ Provide a JSON with the structure:
                     manager_task, manager_prompt, ManagerInstructions
                 )
                 logger.info(f"Manager instructions: {parsed_instructions}")
+            except (BudgetExceededError, InterruptedError):
+                manager_task.status = "failed"
+                raise
             except Exception as e:
                 display_error(f"Manager parse error: {e}")
                 logger.error(f"Manager parse error: {str(e)}", exc_info=True)
