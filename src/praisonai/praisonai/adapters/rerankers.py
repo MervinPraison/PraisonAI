@@ -377,7 +377,7 @@ class AssetFeedReranker:
             "documents": documents,
             "top_n": min(top_k, len(documents)) if top_k else len(documents),
         }
-        # Cloudflare in front of the API rejects the default Python-urllib User-Agent.
+        # The API rejects the default Python-urllib User-Agent.
         request = urllib.request.Request(
             self.API_URL,
             data=json.dumps(payload).encode("utf-8"),
