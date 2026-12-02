@@ -1085,3 +1085,194 @@ async def test_reconnect_replay_still_evicts_stalled_slow_consumer():
     finally:
         stalled_ws.gate.set()
         await gw._teardown_client_conn("c-stalled")
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_ping_during_paced_replay_does_not_evict_healthy_client():
+    """A liveness ``PING`` sent via ``_send_to_client`` while a healthy client's
+    bounded queue is full during paced replay must not evict the client."""
+    gw = WebSocketGateway(
+        config=GatewayConfig(
+            session_config=SessionConfig(persist=False, resume_window=60),
+            max_queued_frames=2,
+        )
+    )
+    gw._agents["a1"] = object()
+
+    session = gw.create_session("a1", client_id="c-1")
+    sid = session.session_id
+    gw._client_sessions["c-1"] = sid
+    for idx in range(1, 7):
+        session.add_event(
+            GatewayEvent(
+                type=EventType.TOKEN_STREAM,
+                data={"content": f"chunk-{idx}", "session_id": sid},
+                source="a1",
+                target="c-1",
+            )
+        )
+
+    first_send_paused = asyncio.Event()
+    release_first_send = asyncio.Event()
+
+    class _PausingFirstSendWS(_CaptureWS):
+        def __init__(self) -> None:
+            super().__init__()
+            self.closed = False
+            self._paused_once = False
+
+        async def send_json(self, data: Dict[str, Any]) -> None:
+            if not self._paused_once:
+                self._paused_once = True
+                first_send_paused.set()
+                await release_first_send.wait()
+            await super().send_json(data)
+
+        async def close(self, code: int | None = None, reason: str | None = None) -> None:
+            self.closed = True
+
+    ws2 = _PausingFirstSendWS()
+    gw._clients["c-2"] = ws2
+    gw._register_client_conn("c-2", ws2)
+    try:
+        replay_task = asyncio.create_task(
+            gw._handle_client_message(
+                "c-2",
+                {"type": "hello", "agent_id": "a1", "session_id": sid, "since": 0},
+            )
+        )
+        await asyncio.wait_for(first_send_paused.wait(), timeout=2.0)
+        # Wait until offer_paced has filled the 2-frame queue and is pacing.
+        conn = gw._client_conns["c-2"]
+        deadline = asyncio.get_running_loop().time() + 2.0
+        while not conn._replaying:
+            assert asyncio.get_running_loop().time() < deadline
+            await asyncio.sleep(0.01)
+
+        # Simulate _liveness_loop sending PING while replay occupies the queue.
+        await gw._send_to_client("c-2", {"type": EventType.PING.value})
+        assert "c-2" in gw._clients
+        assert ws2.closed is False
+
+        release_first_send.set()
+        await asyncio.wait_for(replay_task, timeout=2.0)
+
+        deadline = asyncio.get_running_loop().time() + 2.0
+        while len(ws2.sent) < 7:
+            assert asyncio.get_running_loop().time() < deadline
+            await asyncio.sleep(0.01)
+
+        assert "c-2" in gw._clients
+        assert ws2.closed is False
+        replayed = [
+            _extract_token(f) for f in ws2.sent if f.get("type") == "replay"
+        ]
+        assert replayed == [f"chunk-{idx}" for idx in range(1, 7)]
+    finally:
+        release_first_send.set()
+        await gw._teardown_client_conn("c-2")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("handshake_type", ["hello", "join"])
+async def test_late_old_client_disconnect_during_paced_replay_does_not_close_resumed_session(
+    handshake_type: str,
+):
+    """If the previous client's delayed disconnect arrives while the new
+    client's active-turn handshake is suspended in replay, and the turn
+    completes before replay finishes, the session stays live, replays the final
+    answer to the new client, and executes subsequent messages."""
+    agent = _PausingStreamingAgent()
+    gw = WebSocketGateway(
+        config=GatewayConfig(
+            session_config=SessionConfig(persist=False, resume_window=60),
+            max_queued_frames=2,
+        )
+    )
+    gw._agents["a1"] = agent
+
+    ws1 = _CaptureWS()
+    gw._clients["c-1"] = ws1
+    await gw._handle_client_message(
+        "c-1", {"type": handshake_type, "agent_id": "a1"}
+    )
+    sid = (await ws1.next_frame())["session_id"]
+    session = gw.get_session(sid)
+    assert session is not None
+
+    await gw._handle_client_message("c-1", {"type": "message", "content": "first turn"})
+    await asyncio.wait_for(agent.first_turn_paused.wait(), timeout=2.0)
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while sum(1 for f in ws1.sent if _extract_token(f) is not None) < 3:
+        assert asyncio.get_running_loop().time() < deadline
+        await asyncio.sleep(0.01)
+
+    tok1_cursor = next(
+        f["cursor"] for f in ws1.sent if _extract_token(f) == "tok-1"
+    )
+
+    replay_paused = asyncio.Event()
+    release_replay = asyncio.Event()
+
+    class _PausingReplayWS(_CaptureWS):
+        async def send_json(self, data: Dict[str, Any]) -> None:
+            if data.get("type") == "replay" and not replay_paused.is_set():
+                replay_paused.set()
+                await release_replay.wait()
+            await super().send_json(data)
+
+    # Note: c-1 has NOT run _release_client_session yet when c-2 starts reconnecting.
+    ws2 = _PausingReplayWS()
+    gw._clients["c-2"] = ws2
+    handshake_task = asyncio.create_task(
+        gw._handle_client_message(
+            "c-2",
+            {
+                "type": handshake_type,
+                "agent_id": "a1",
+                "session_id": sid,
+                "since": tok1_cursor,
+            },
+        )
+    )
+    await asyncio.wait_for(replay_paused.wait(), timeout=2.0)
+    assert session._pending_client_id == "c-2"
+    assert session._client_id is None
+
+    # Delayed old-client cleanup arrives while c-2's handshake is suspended.
+    gw._clients.pop("c-1", None)
+    gw._release_client_session("c-1")
+    assert session._close_when_idle is False
+    assert session._pending_client_id == "c-2"
+
+    # Turn 1 completes completely before c-2 resumes replay.
+    agent.release_first_turn.set()
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while session._is_executing:
+        assert asyncio.get_running_loop().time() < deadline
+        await asyncio.sleep(0.01)
+
+    # Session must still be live in gw._sessions for c-2!
+    assert gw.get_session(sid) is session
+
+    release_replay.set()
+    await asyncio.wait_for(handshake_task, timeout=2.0)
+
+    assert gw.get_session(sid) is session
+    assert session._client_id == "c-2"
+    assert session._pending_client_id is None
+    assert [
+        fin for f in ws2.sent if (fin := _extract_final(f)) is not None
+    ] == ["answer:first turn"]
+
+    # Next message on c-2 runs cleanly on the live session.
+    await gw._handle_client_message("c-2", {"type": "message", "content": "second turn"})
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while True:
+        remaining = deadline - asyncio.get_running_loop().time()
+        assert remaining > 0
+        frame = await ws2.next_frame(timeout=remaining)
+        if _extract_final(frame) == "answer:second turn":
+            break
+
+    assert agent.calls == ["first turn", "second turn"]
