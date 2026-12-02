@@ -10,6 +10,8 @@ Brings the gateway/bot config surface to parity with ``agents.yaml``:
 """
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -45,6 +47,31 @@ def test_committed_artefact_matches_model():
         "`praisonai gateway schema -o "
         "src/praisonai-bot/praisonai_bot/bots/gateway.schema.json`"
     )
+
+
+def test_access_group_schema_keeps_order_with_a_warm_typing_cache(tmp_path, monkeypatch):
+    # Import in a fresh process after caching the opposite union order.
+    script = """
+import json
+from typing import Dict, List, Union
+
+Dict[str, Union[List[str], str]]
+
+from praisonai_bot.bots._config_schema import gateway_config_json_schema
+
+print(json.dumps(gateway_config_json_schema()["properties"]["access_groups"]))
+"""
+    package_root = Path(__file__).resolve().parents[3]
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "praisonai"))
+    monkeypatch.setenv("PYTHONPATH", str(package_root))
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", script], cwd=tmp_path,
+        capture_output=True, text=True, check=True, timeout=20,
+    )
+    artefact = package_root / "praisonai_bot" / "bots" / "gateway.schema.json"
+    committed = json.loads(artefact.read_text(encoding="utf-8"))
+    assert json.loads(result.stdout) == committed["properties"]["access_groups"]
 
 
 def test_schema_header_points_at_published_url():
