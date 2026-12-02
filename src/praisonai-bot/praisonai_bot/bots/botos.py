@@ -856,29 +856,28 @@ class BotOS:
                 _restore_pin()
         result_str = str(result) if result else None
 
-        # Deliver using the new delivery router
         delivered = False
         delivery = job.delivery
-        if delivery:
-            # Build origin context if available
+        if delivery and result_str:
+            target = (getattr(delivery, "deliver", None) or "").strip()
             origin = None
-            if delivery.channel and delivery.channel_id:
-                origin = SessionSource(
-                    platform=delivery.channel,
-                    channel_id=delivery.channel_id
-                )
-            
-            # Determine target - use explicit target if set, otherwise "origin"
-            target = getattr(delivery, 'target', None)
-            if not target and origin:
-                target = "origin"
-            
-            if target and result_str:
-                delivered = await self._delivery_router.deliver(
-                    target=target,
-                    text=result_str,
-                    origin=origin
-                )
+            if not target or target == "origin":
+                # Legacy jobs store a direct destination in the delivery fields.
+                source = getattr(job, "origin", None) if target else None
+                if not (source and source.channel and source.channel_id):
+                    source = delivery
+                if source.channel and source.channel_id:
+                    origin = SessionSource(
+                        platform=source.channel,
+                        channel_id=source.channel_id,
+                        thread_id=getattr(source, "thread_id", None) or None,
+                    )
+                    target = "origin"
+
+            if target:
+                delivered = await self._deliver_job_text(target, result_str, origin)
+                if not delivered:
+                    logger.warning("BotOS: schedule job '%s' delivery failed", job.name)
 
         logger.info(f"BotOS: executed schedule job '{job.name}'")
         return (result_str, delivered)
