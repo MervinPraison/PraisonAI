@@ -14,6 +14,11 @@ from typing import Any, Callable, Dict, List, Optional
 logger = get_logger(__name__)
 
 
+def _get_parent_session_id(parent: Any) -> Optional[str]:
+    session_id = getattr(parent, "session_id", None)
+    return session_id() if callable(session_id) else None
+
+
 def _emit_subagent_stop(
     result: Dict[str, Any],
     task: str,
@@ -366,8 +371,7 @@ def create_subagent_tool(
         from praisonaiagents.agent.tool_execution import _active_turn_cancel
 
         parent = (_active_turn_cancel.get() or (None,))[0]
-        parent_session_id = getattr(parent, "session_id", None)
-        hook_session_id = session_id or (parent_session_id() if callable(parent_session_id) else None)
+        hook_session_id = session_id or _get_parent_session_id(parent)
 
         if background:
             # Enqueue on the existing background job runner. Depth and

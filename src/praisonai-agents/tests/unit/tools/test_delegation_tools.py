@@ -2,6 +2,7 @@
 
 import json
 import os
+from types import SimpleNamespace
 
 import pytest
 
@@ -74,6 +75,41 @@ def test_delegate_task_no_stub_message(monkeypatch):
     )
     raw = DelegationTools().delegate_task("Anything")
     assert "no sub-agent runtime is wired up" not in raw
+
+
+def test_delegate_task_keeps_parent_session_in_timeout_worker(monkeypatch):
+    from praisonaiagents.agent import agent
+    from praisonaiagents.agent.tool_execution import _active_turn_cancel
+    from praisonaiagents.hooks.registry import HookRegistry, get_default_registry, set_default_registry
+    from praisonaiagents.hooks.types import HookEvent, HookResult
+
+    seen = []
+
+    class Child:
+        def __init__(self, **kwargs):
+            pass
+
+        def chat(self, prompt):
+            return "done"
+
+    monkeypatch.setattr(agent, "Agent", Child)
+    registry = HookRegistry()
+    registry.register_function(
+        event=HookEvent.SUBAGENT_STOP,
+        func=lambda data: (seen.append(data), HookResult.allow())[1],
+    )
+    previous_registry = get_default_registry()
+    set_default_registry(registry)
+    parent = SimpleNamespace(session_id=lambda: "parent-session")
+    token = _active_turn_cancel.set((parent, None))
+    try:
+        result = json.loads(delegate_task("Check report"))
+    finally:
+        _active_turn_cancel.reset(token)
+        set_default_registry(previous_registry)
+
+    assert result["success"]
+    assert [event.session_id for event in seen] == ["parent-session"]
 
 
 def test_delegate_task_timeout(monkeypatch):
