@@ -15,9 +15,9 @@ import logging
 import os
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, Optional, Tuple, TYPE_CHECKING
+from typing import Any, Callable, Dict, Optional, Tuple, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .botos import BotOS
@@ -170,9 +170,6 @@ class SessionSource:
     # The inbound message being handled, so ``react("origin", ...)`` can target
     # it without the agent having to know a platform message id (Issue #3917).
     message_id: Optional[str] = None
-
-
-_DeliveryCallback = Callable[[Any, SessionSource, str], Awaitable[None]]
 
 
 class ChannelDirectory:
@@ -764,7 +761,7 @@ class DeliveryRouter:
         idempotency_key: Optional[str] = None,
         category: Optional[str] = None,
         identity: Optional[str] = None,
-        _on_delivered: Optional[_DeliveryCallback] = None,
+        _on_delivered: Optional[Callable[[Any, SessionSource, str], None]] = None,
     ) -> bool:
         """
         Deliver a message to a target.
@@ -1012,14 +1009,11 @@ class DeliveryRouter:
             # failed send stays retryable while a re-fired job is deduplicated.
             self._remember_key(idempotency_key)
 
-            if _on_delivered is not None:
-                destination = SessionSource(
-                    platform, channel_id,
-                    user_id=getattr(origin, "user_id", None) if target == "origin" else None,
-                    thread_id=thread_id,
-                )
+            if _on_delivered is not None and origin is not None and target == "origin":
                 try:
-                    await _on_delivered(bot, destination, text)
+                    _on_delivered(
+                        bot, replace(origin, platform=platform, channel_id=channel_id, thread_id=thread_id), text,
+                    )
                 except Exception:
                     logger.warning("Delivery follow-up failed", exc_info=True)
 

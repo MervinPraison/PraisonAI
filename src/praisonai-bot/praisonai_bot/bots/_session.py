@@ -897,6 +897,11 @@ class BotSessionManager:
     def _save_history(
         self, user_id: str, history: List[Dict[str, Any]], **route: str
     ) -> None:
+        self._save_history_for_key(self._storage_key(user_id, **route), history)
+
+    def _save_history_for_key(
+        self, storage_key: str, history: List[Dict[str, Any]],
+    ) -> None:
         """Save user history to store (if available) and in-memory cache.
 
         When a compactor is configured, older turns are summarised (keeping a
@@ -943,7 +948,6 @@ class BotSessionManager:
             history = history[-self._max_history:]
 
         # Always update in-memory cache (keyed by storage key)
-        storage_key = self._storage_key(user_id, **route)
         self._histories[storage_key] = history
 
         if self._store is not None:
@@ -951,7 +955,7 @@ class BotSessionManager:
             # below fully succeeds; drop the flush marker so a concurrent
             # pressure sweep cannot evict this (now sole) current copy.
             self._flushed.discard(storage_key)
-            key = self._session_key(user_id, **route)
+            key = self._persist_key(storage_key)
             try:
                 if hasattr(self._store, "set_chat_history"):
                     if self._store.set_chat_history(key, history) is False:
@@ -2488,17 +2492,16 @@ class BotSessionManager:
         return list(self._histories.get(storage_key, []))
 
     async def _append_delivered_exchange(
-        self, user_id: str, prompt: str, result: str, **route: str,
+        self, key: str, prompt: str, result: str,
     ) -> None:
-        async with self._get_lock(user_id, **route):
-            key = self._storage_key(user_id, **route)
+        async with self._locks.get(key):
             # Let a failed read abort the append rather than replace history.
             history = self._read_exported_history(key)
             history.extend((
                 {"role": "user", "content": prompt},
                 {"role": "assistant", "content": result},
             ))
-            self._save_history(user_id, history, **route)
+            self._save_history_for_key(key, history)
             self._last_active[key] = time.monotonic()
 
     def seed_history(

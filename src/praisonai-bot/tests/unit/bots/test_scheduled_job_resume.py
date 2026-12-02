@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from praisonai_bot.bots.bot import Bot
 from praisonai_bot.bots.botos import BotOS
 from praisonai_bot.bots._session import BotSessionManager
 from praisonai_bot.bots.delivery import DeliveryRouter, SessionSource
@@ -51,17 +52,16 @@ class _SessionBot:
             redact=lambda text: text.replace("raw report", "delivered report"),
         )
 
-    async def send_message(self, channel_id, text, thread_id=None):
+    async def send_message(self, channel_id, text, *, reply_to=None, thread_id=None):
         self.sent.append((channel_id, text, thread_id))
 
 
 def _bind(session: BotSessionManager):
     bot = _SessionBot(session)
-    os_like = SimpleNamespace(get_bot=lambda platform: bot if platform == "telegram" else None)
-    os_like._find_session_manager = BotOS._find_session_manager
-    os_like._seed_continuable_schedule_session = (
-        BotOS._seed_continuable_schedule_session.__get__(os_like, BotOS)
-    )
+    wrapper = Bot("telegram", token="123:synthetic")
+    wrapper._adapter = bot
+    wrapper._outbound_redactor = bot._outbound_redactor
+    os_like = SimpleNamespace(get_bot=lambda platform: wrapper if platform == "telegram" else None)
     os_like._bots = {"agent-1": SimpleNamespace(get_agent=lambda: SimpleNamespace(
         name="agent-1", chat=lambda message: "raw report",
     ))}
@@ -105,9 +105,8 @@ class _BlockingAgent(_RecordingAgent):
 
 
 async def _seed(session: BotSessionManager, job) -> None:
-    os_like, bot = _bind(session)
-    await os_like._seed_continuable_schedule_session(
-        bot, SessionSource("telegram", CHAT, user_id=SENDER, thread_id=THREAD),
+    await BotOS._seed_continuable_schedule_session(
+        _SessionBot(session), SessionSource("telegram", CHAT, user_id=SENDER, thread_id=THREAD),
         "the report is ready", prompt=job.message,
     )
 
@@ -194,12 +193,9 @@ def test_concurrent_inbound_turn_keeps_both_messages():
     ("token", "continuable", "accepted", "chat_id", "thread"),
     [
         ("origin", True, True, CHAT, THREAD),
+        ("origin", False, True, CHAT, THREAD),
+        ("origin", True, False, CHAT, THREAD),
         (f"telegram:{CHAT}:{THREAD}", True, True, CHAT, THREAD),
-        (f"telegram:{SENDER}", True, True, SENDER, None),
-        ("telegram", True, True, CHAT, None),
-        ("all", True, True, CHAT, None),
-        (f"telegram:{CHAT}:{THREAD}", False, True, CHAT, THREAD),
-        (f"telegram:{CHAT}:{THREAD}", True, False, CHAT, THREAD),
     ],
 )
 async def test_scheduled_reply_receives_only_the_delivered_result(
@@ -209,8 +205,8 @@ async def test_scheduled_reply_receives_only_the_delivered_result(
     os_like, bot = _bind(session)
     real_send = bot.send_message
 
-    async def send_message(channel_id, text, thread_id=None):
-        await real_send(channel_id, text, thread_id)
+    async def send_message(channel_id, text, reply_to=None, thread_id=None):
+        await real_send(channel_id, text, reply_to=reply_to, thread_id=thread_id)
         return accepted
 
     bot.send_message = send_message
@@ -228,7 +224,7 @@ async def test_scheduled_reply_receives_only_the_delivered_result(
         chat_id=chat_id, thread_id=thread or "",
     )
     history = [entry["content"] for entry in agent.seen_history[-1]]
-    assert ("delivered report" in history) == (continuable and accepted)
+    assert ("delivered report" in history) == (token == "origin" and continuable and accepted)
     assert "raw report" not in history
 
 
@@ -248,3 +244,60 @@ async def test_a_failed_history_read_does_not_overwrite_the_transcript():
     assert await BotOS._execute_schedule_job(os_like, _job()) == ("raw report", True)
     assert bot.sent == [(CHAT, "delivered report", THREAD)]
     assert session.active_sessions == 0
+
+
+@pytest.mark.asyncio
+async def test_an_origin_delivery_continues_the_scheduling_users_session():
+    session = BotSessionManager(platform="telegram", session_scope="per_user")
+    os_like, _ = _bind(session)
+    job = _job()
+    job.principal = session._storage_key(SENDER)
+    await BotOS._execute_schedule_job(os_like, job)
+
+    assert session.export_history(job.principal)[-1]["content"] == "delivered report"
+    assert session.export_history(session._storage_key("someone-else")) == []
+
+
+@pytest.mark.asyncio
+async def test_scheduler_records_delivery_while_the_destination_is_busy(monkeypatch):
+    from praisonaiagents import scheduler
+    from praisonaiagents.tools import schedule_tools
+
+    session = BotSessionManager(platform="telegram", session_scope="per_chat")
+    os_like, _ = _bind(session)
+    os_like._execute_schedule_job = BotOS._execute_schedule_job.__get__(os_like, BotOS)
+    os_like._apply_schedule_quota_hold = lambda *args, **kwargs: None
+    job = _job()
+    job.id = "daily-job"
+    completed = []
+    recorded = asyncio.Event()
+
+    def mark_run(job, **result):
+        assert completed == [job.id]
+        assert result["delivered"] is True
+        recorded.set()
+
+    runner = SimpleNamespace(
+        supports_atomic_claim=lambda: True,
+        claim_due_jobs=lambda *args, **kwargs: [job],
+        complete_run=lambda job_id, owner: completed.append(job_id),
+        mark_run=mark_run,
+    )
+    monkeypatch.setattr(scheduler, "ScheduleRunner", lambda store: runner)
+    monkeypatch.setattr(schedule_tools, "_get_store", lambda: None)
+    lock = session._get_lock(SENDER, account=ACCOUNT, chat_id=CHAT, thread_id=THREAD)
+    key = session._storage_key(SENDER, account=ACCOUNT, chat_id=CHAT, thread_id=THREAD)
+    async def wait_for_history():
+        while not session.export_history(key):
+            await asyncio.sleep(0)
+
+    task = asyncio.create_task(BotOS._run_schedule_loop(os_like))
+    try:
+        async with lock:
+            await asyncio.wait_for(recorded.wait(), timeout=2)
+            assert session.export_history(key) == []
+        await asyncio.wait_for(wait_for_history(), timeout=2)
+        assert session.export_history(key)[-1]["content"] == "delivered report"
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
