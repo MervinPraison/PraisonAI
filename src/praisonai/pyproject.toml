@@ -12,14 +12,14 @@ dependencies = [
     "rich>=13.7",
     "markdown>=3.5",
     "pyparsing>=3.0.0",
-    "praisonaiagents>=1.8.5",
-    "praisonai-code>=0.2.4",
-    "praisonai-bot>=0.2.4",
-    "praisonai-train>=0.2.4",
-    "praisonai-browser>=0.2.4",
-    "praisonai-mcp>=0.2.4",
-    "praisonai-sandbox>=0.2.4",
-    "praisonai-deploy>=0.2.4",
+    "praisonaiagents>=1.8.7",
+    "praisonai-code>=0.2.5",
+    "praisonai-bot>=0.2.5",
+    "praisonai-train>=0.2.5",
+    "praisonai-browser>=0.2.5",
+    "praisonai-mcp>=0.2.5",
+    "praisonai-sandbox>=0.2.5",
+    "praisonai-deploy>=0.2.5",
     "python-dotenv>=0.19.0",
     "litellm>=1.83.14,<1.106",  # 1.106 imports mcp.types.CacheableResult (mcp>=2.2); we pin mcp<2
     "PyYAML>=6.0",
@@ -58,6 +58,7 @@ openai-compat = "praisonai.endpoints.providers.openai_compat:OpenAICompatProvide
 ui = [
     "aiui>=0.3.194,<0.4",
 ]
+diagram = ["aidiagram>=0.2.5,<0.3"]
 gradio = ["gradio>=4.26.0"]
 api = [
     "flask>=3.0.0",

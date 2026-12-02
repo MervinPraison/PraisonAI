@@ -4091,7 +4091,7 @@ Your Role: {self.role}"""
                 'tool_choice': tool_choice
             }
             return self._delegate_to_backend(prompt, **delegation_kwargs)
-        
+
         # Emit context trace event (zero overhead when not set)
         from ..trace.context_events import get_context_emitter
         _trace_emitter = get_context_emitter()
@@ -4197,7 +4197,8 @@ Your Role: {self.role}"""
         
         # Process ephemeral attachments (DRY - builds multimodal prompt)
         # IMPORTANT: Original text 'prompt' is stored in history, attachments are NOT
-        llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments else prompt
+        cli_backend = getattr(self, "_cli_backend", None)
+        llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments and cli_backend is None else prompt
         
         # Apply response template if configured (DRY: TemplateConfig.response is canonical,
         # OutputConfig.template is fallback for backward compatibility)
@@ -4246,7 +4247,17 @@ Your Role: {self.role}"""
             for res in hook_results:
                 if res.output and res.output.modified_input and "prompt" in res.output.modified_input:
                     prompt = res.output.modified_input["prompt"]
-                    llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments else prompt
+                    llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments and cli_backend is None else prompt
+
+        if cli_backend is not None:
+            from ..utils.async_bridge import run_coroutine_from_any_context
+            # The CLI backend enforces its configured execution timeout.
+            return run_coroutine_from_any_context(
+                self._chat_via_cli_backend(
+                    prompt, attachments=attachments, cancel_token=cancel_token,
+                    output_pydantic=output_pydantic,
+                ), timeout=None,
+            )
 
         # Track execution via telemetry
         if hasattr(self, '_telemetry') and self._telemetry:
@@ -4976,6 +4987,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         self._active_turn_token = _cancel
         _cancel_ctx = _enter_turn(self, _cancel)
         try:
+            if _cancel is not None and _cancel.is_set():
+                reason = _cancel.reason or "cancelled before LLM call"
+                raise InterruptedError(f"Agent chat cancelled: {reason}")
             if getattr(getattr(self, "execution", None), "durable", False):
                 from .durable import abegin_durable_run
 
@@ -5081,7 +5095,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             stream = self.stream
         # Process ephemeral attachments (DRY - builds multimodal prompt)
         # IMPORTANT: Original text 'prompt' is stored in history, attachments are NOT
-        llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments else prompt
+        cli_backend = getattr(self, "_cli_backend", None)
+        llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments and cli_backend is None else prompt
         
         # Trigger BEFORE_AGENT hook (only build the input if a hook is actually registered)
         from ..hooks import HookEvent, BeforeAgentInput
@@ -5105,7 +5120,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             for res in hook_results:
                 if res.output and res.output.modified_input and "prompt" in res.output.modified_input:
                     prompt = res.output.modified_input["prompt"]
-                    llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments else prompt
+                    llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments and cli_backend is None else prompt
+
+        if cli_backend is not None:
+            return await self._chat_via_cli_backend(
+                prompt, attachments=attachments, cancel_token=_cancel,
+                output_pydantic=output_pydantic,
+            )
         
         # Track execution via telemetry
         if hasattr(self, '_telemetry') and self._telemetry:

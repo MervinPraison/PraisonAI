@@ -288,3 +288,48 @@ def test_user_task_named_manager_task_is_still_delegable_sync():
     yielded, _ = _drive_sync(process, add_task, seq)
     # The user task at id 0 must run even though it shares the synthetic name.
     assert yielded == [0]
+
+
+@pytest.mark.parametrize("async_manager", [False, True])
+def test_manager_model_config_keeps_its_endpoint(async_manager, monkeypatch, tmp_path):
+    """Both manager paths use the configured model and endpoint (issue #6916)."""
+    from praisonaiagents.llm import LLM
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://default.example.test/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-default-key")
+    manager_config = {
+        "model": "openai/manager",
+        "base_url": "https://manager.example.test/v1",
+        "api_key": "test-manager-key",
+        "temperature": 0.2,
+    }
+    process, _, _ = _build_process()
+    manager = Process(tasks=process.tasks, agents=process.agents, manager_llm=manager_config)
+    manager_task = next(iter(manager.tasks.values()))
+
+    def respond(llm, **_kwargs):
+        assert llm.model == "openai/manager"
+        assert llm.base_url == "https://manager.example.test/v1"
+        assert llm.api_key == "test-manager-key"
+        assert llm.temperature == 0.2
+        return '{"task_id": 0, "agent_name": "Worker", "action": "execute"}'
+
+    async def respond_async(llm, **kwargs):
+        return respond(llm, **kwargs)
+
+    monkeypatch.setattr(LLM, "get_response", respond)
+    monkeypatch.setattr(LLM, "get_response_async", respond_async)
+    if async_manager:
+        instructions = asyncio.run(
+            manager._get_structured_response_async(manager_task, "choose task", ManagerInstructions)
+        )
+    else:
+        instructions = manager._get_manager_instructions_with_fallback(
+            manager_task, "choose task", ManagerInstructions
+        )
+
+    assert instructions.task_id == 0
+    assert instructions.action == "execute"
+    assert manager_config["temperature"] == 0.2

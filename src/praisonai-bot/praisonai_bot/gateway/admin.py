@@ -701,5 +701,5 @@ def provision_gateway_config(
     else:
         target = _praison_home() / "bot.yaml"
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(yaml_content)
+    target.write_text(yaml_content, encoding="utf-8")
     return target

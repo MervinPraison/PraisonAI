@@ -913,8 +913,8 @@ class AgentTeam(SpawnAnnounceProtocol):
             process: Execution process type ("sequential", "workflow", "hierarchical").
                 For parallel fan-out, set async_execution=True on individual Task
                 objects within a "workflow" or "sequential" process.
-            manager_llm: Model for the hierarchical manager agent. Unrelated to
-                model=/llm=; it never touches the members.
+            manager_llm: Model name or LLM configuration dictionary for the hierarchical
+                manager only. Member model settings are controlled by model=/llm=.
             manager_model: Same as manager_llm=. Passing both raises TypeError.
             llm: Deprecated alias for model=. Passing both raises TypeError.
             model: Default model for members that did not name one themselves.
@@ -1269,7 +1269,10 @@ class AgentTeam(SpawnAnnounceProtocol):
         get_logger('httpcore').setLevel(_logging.WARNING)
 
         if self.verbose:
-            logger.info(f"Using model {self.manager_llm} for manager")
+            manager_model_name = (
+                self.manager_llm.get("model") if isinstance(self.manager_llm, dict) else self.manager_llm
+            )
+            logger.info("Using model %s for manager", manager_model_name)
         
         # If no tasks provided, generate them from agents
         if tasks is None:

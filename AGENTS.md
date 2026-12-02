@@ -44,7 +44,7 @@ For TS/JS issues and PRs, always read the TypeScript SDK guide. Implement fixes 
 - Report actionable findings with file and line references. List which tests ran, their results and any unavailable checks. A green shard establishes coverage only for the tests it collects.
 - Grade SDK value as **Strong** for a material, evidenced user or framework benefit in the owning package, **Marginal** for a limited or weakly evidenced benefit, or **Insufficient** for duplicate behavior, unjustified API surface, or work in the wrong package. Report merge readiness separately from SDK value.
 - Keep review-only requests read-only. Apply or push fixes only when asked.
-- **Claude Assistant** automatically triages newly opened issues from human reporters using the root and package guides from `main`. Results appear in the Actions run summary. The owner can replay an open issue by applying the `claude` label or manually dispatching `triage-issue`.
+- **Claude Assistant** automatically triages newly opened issues from human reporters using the root and package guides from `main`. An issue comment links to the Actions run summary. The owner can replay an open issue by applying the `claude` label or manually dispatching `triage-issue`.
 - The owner can dispatch `review-pr` from `main` for an advisory SDK value grade on a specific PR commit and `fix-issue` to open a draft PR. Supply a `validation` command to run the affected package tests before publication. When the command is omitted, the draft records that package tests are pending.
 
 ## Before you build
