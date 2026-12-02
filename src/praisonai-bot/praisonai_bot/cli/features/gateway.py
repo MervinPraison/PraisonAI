@@ -741,6 +741,7 @@ class GatewayHandler:
         import signal
         import time
         import os
+        from praisonai_bot.gateway.port_utils import is_process_running
 
         # Grace window: honour the caller's drain timeout with a small buffer so
         # the process can flush after finishing turns; never below 10s so the
@@ -757,14 +758,9 @@ class GatewayHandler:
 
             # Wait for graceful shutdown up to the grace window.
             for _ in range(iterations):
-                try:
-                    os.kill(pid, 0)  # Check if process exists
-                    time.sleep(0.1)
-                except PermissionError:
-                    # Exists but owned by another user - still running.
-                    time.sleep(0.1)
-                except (OSError, ProcessLookupError):
+                if not is_process_running(pid):
                     return True  # Process has stopped
+                time.sleep(0.1)
 
             print(f"Process {pid} did not stop gracefully, forcing...")
             return self._force_kill_process(pid)
@@ -792,6 +788,7 @@ class GatewayHandler:
         import os
         import sys
         import time
+        from praisonai_bot.gateway.port_utils import is_process_running
 
         try:
             print(f"Force killing PID {pid}...")
@@ -809,15 +806,9 @@ class GatewayHandler:
         # actually gone before the caller releases the PID lock; otherwise a new
         # gateway could start while the old one still owns the resources (#4192).
         for _ in range(50):  # up to ~5s
-            try:
-                os.kill(pid, 0)
-                time.sleep(0.1)
-            except PermissionError:
-                # Reaped and PID reused by another user - or still ours but now
-                # cross-uid. Cannot confirm exit; treat as still running.
-                return False
-            except (ProcessLookupError, OSError):
+            if not is_process_running(pid):
                 return True
+            time.sleep(0.1)
 
         print(f"Process {pid} still present after force kill; lock retained.")
         return False
