@@ -89,7 +89,10 @@ export class OpenAIProvider extends BaseProvider {
           tool_choice: options.toolChoice as any,
           stop: options.stop,
           stream: true,
-          stream_options: { include_usage: true },
+          // OpenAI-compatible endpoints may reject this optional field.
+          stream_options: self.client.baseURL.replace(/\/+$/, '') === 'https://api.openai.com/v1'
+            ? { include_usage: true }
+            : undefined,
         }, { signal: options.signal });
 
         let toolCalls: ToolCall[] = [];
@@ -122,28 +125,23 @@ export class OpenAIProvider extends BaseProvider {
             }
           }
           
-          if (chunk.choices[0]?.finish_reason) {
+          const finishReason = chunk.choices[0]?.finish_reason;
+          const usage = !usageSent && chunk.usage && (finishReason || chunk.choices.length === 0) ? {
+            promptTokens: chunk.usage.prompt_tokens,
+            completionTokens: chunk.usage.completion_tokens,
+            totalTokens: chunk.usage.total_tokens,
+          } : undefined;
+          if (usage) usageSent = true;
+          if (finishReason) {
             yield {
-              finishReason: chunk.choices[0].finish_reason,
+              finishReason,
               toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
-              usage: chunk.usage ? {
-                promptTokens: chunk.usage.prompt_tokens,
-                completionTokens: chunk.usage.completion_tokens,
-                totalTokens: chunk.usage.total_tokens,
-              } : undefined,
+              usage,
             };
-            if (chunk.usage) usageSent = true;
-          } else if (chunk.usage && !usageSent) {
+          } else if (usage) {
             // With include_usage the API sends usage in a final chunk whose
             // `choices` is empty, after the finish_reason chunk.
-            usageSent = true;
-            yield {
-              usage: {
-                promptTokens: chunk.usage.prompt_tokens,
-                completionTokens: chunk.usage.completion_tokens,
-                totalTokens: chunk.usage.total_tokens,
-              },
-            };
+            yield { usage };
           }
         }
       },
