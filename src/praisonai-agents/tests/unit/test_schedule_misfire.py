@@ -16,6 +16,7 @@ Tests:
 import os
 import tempfile
 import time
+from datetime import datetime, timezone
 
 import pytest
 
@@ -23,6 +24,9 @@ from praisonaiagents.scheduler.models import Schedule, ScheduleJob
 from praisonaiagents.scheduler.store import FileScheduleStore
 from praisonaiagents.scheduler.config_store import ConfigYamlScheduleStore
 from praisonaiagents.scheduler.due import scheduled_instant, is_misfire
+
+
+_AFTER_CRON_GRACE = datetime(2026, 1, 5, 12, tzinfo=timezone.utc).timestamp()
 
 
 def _interval_job(name="job", every=60, grace=None, last_run_at=None):
@@ -176,10 +180,11 @@ class TestClaimMisfire:
                 schedule=Schedule(kind="cron", cron_expr="0 7 * * *", tz="UTC"),
                 message="brief",
                 misfire_grace_seconds=600,  # 10 min grace
+                created_at=_AFTER_CRON_GRACE - 4 * 86400,
+                last_run_at=_AFTER_CRON_GRACE - 3 * 86400,
             )
-            job.last_run_at = time.time() - 3 * 86400
             store.add(job)
-            claimed = store.claim_due(time.time(), owner_id="A")
+            claimed = store.claim_due(_AFTER_CRON_GRACE, owner_id="A")
             assert claimed == []
             history = store.get_history(job_id=job.id)
             assert len(history) == 1
@@ -202,10 +207,10 @@ class TestClaimMisfire:
                 misfire_grace_seconds=600,
                 # created far in the past so the first 07:00 slot is already
                 # due; last_run_at left None → never run.
-                created_at=time.time() - 3 * 86400,
+                created_at=_AFTER_CRON_GRACE - 3 * 86400,
             )
             store.add(job)
-            claimed = store.claim_due(time.time(), owner_id="A")
+            claimed = store.claim_due(_AFTER_CRON_GRACE, owner_id="A")
             assert len(claimed) == 1
             # No missed record for a first run.
             assert store.get_history(job_id=job.id) == []
