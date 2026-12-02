@@ -4566,10 +4566,12 @@
           },
           "ts_members": null,
           "ts_name": "promptCaching",
-          "type_class": "boolean",
-          "type_text": "Optional[bool]",
+          "type_class": "union",
+          "type_text": "Optional[Union[bool, Literal['1h']]]",
           "waived": null,
-          "warnings": []
+          "warnings": [
+            "type differs: python union (Optional[Union[bool, Literal['1h']]]) vs typescript boolean (boolean)"
+          ]
         },
         {
           "canonical": "claudeMemory",
