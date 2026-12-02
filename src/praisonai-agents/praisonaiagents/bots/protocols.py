@@ -128,6 +128,8 @@ class PlatformCapabilities:
             adapter SHOULD implement ``async set_status_text(channel_id, text)``
             (an empty ``text`` clears the line when the turn ends); streaming ``auto``/``progress`` on a non-edit channel then routes the
             curated activity line there instead of degrading to ``off``.
+        supports_reactions: Whether the adapter supports adding message reactions.
+            ``None`` keeps the legacy reaction callback behavior.
     """
     
     max_message_length: int = 4096
@@ -150,10 +152,11 @@ class PlatformCapabilities:
     # constructor contract for external callers (do not reorder above).
     supports_delete: bool = False
     supports_status_text: bool = False
+    supports_reactions: Optional[bool] = None
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary."""
-        return {
+        result = {
             "max_message_length": self.max_message_length,
             "length_unit": self.length_unit,
             "supports_edit": self.supports_edit,
@@ -173,6 +176,9 @@ class PlatformCapabilities:
             "supports_threads": self.supports_threads,
             "supports_status_text": self.supports_status_text,
         }
+        if self.supports_reactions is not None:
+            result["supports_reactions"] = self.supports_reactions
+        return result
     
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "PlatformCapabilities":
@@ -196,6 +202,7 @@ class PlatformCapabilities:
             supports_media=data.get("supports_media", False),
             supports_threads=data.get("supports_threads", False),
             supports_status_text=data.get("supports_status_text", False),
+            supports_reactions=data.get("supports_reactions"),
         )
 
 

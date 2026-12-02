@@ -145,6 +145,9 @@ export class AnthropicProvider extends BaseProvider {
         let buffer = '';
         const toolCalls: ToolCall[] = [];
         let currentToolCall: Partial<ToolCall> | null = null;
+        let inputTokens = 0;
+        let outputTokens: number | undefined;
+        let stopReason: string | null = null;
 
         while (true) {
           const { done, value } = await reader.read();
@@ -162,7 +165,10 @@ export class AnthropicProvider extends BaseProvider {
             try {
               const event = JSON.parse(data);
               
-              if (event.type === 'content_block_delta') {
+              if (event.type === 'message_start') {
+                inputTokens = event.message?.usage?.input_tokens ?? 0;
+                outputTokens = event.message?.usage?.output_tokens;
+              } else if (event.type === 'content_block_delta') {
                 if (event.delta?.type === 'text_delta') {
                   const text = event.delta.text;
                   if (options.onToken) options.onToken(text);
@@ -189,13 +195,18 @@ export class AnthropicProvider extends BaseProvider {
                   currentToolCall = null;
                 }
               } else if (event.type === 'message_delta') {
+                // These counts are cumulative across message_delta events.
+                inputTokens = event.usage?.input_tokens ?? inputTokens;
+                outputTokens = event.usage?.output_tokens ?? outputTokens;
+                stopReason = event.delta?.stop_reason ?? stopReason;
+              } else if (event.type === 'message_stop') {
                 yield {
-                  finishReason: self.mapStopReason(event.delta?.stop_reason),
+                  finishReason: self.mapStopReason(stopReason),
                   toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
-                  usage: event.usage ? {
-                    promptTokens: 0,
-                    completionTokens: event.usage.output_tokens,
-                    totalTokens: event.usage.output_tokens,
+                  usage: outputTokens !== undefined ? {
+                    promptTokens: inputTokens,
+                    completionTokens: outputTokens,
+                    totalTokens: inputTokens + outputTokens,
                   } : undefined,
                 };
               }
