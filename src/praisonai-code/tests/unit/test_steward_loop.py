@@ -143,6 +143,13 @@ def test_steward_is_registered_in_cli_app_and_cli_options(monkeypatch):
     res = CliRunner().invoke(steward_cmd.app, ["42", "--once", "--model", "ollama/llama3.2"])
     assert res.exit_code == 0
     assert seen["pr"] == "42" and seen["once"] is True and seen["llm"] == "ollama/llama3.2"
+    assert seen["allowed_authors"] is None
+
+    res = CliRunner().invoke(
+        steward_cmd.app, ["42", "--once", "--observe", "--allow-author", "Alice,Bob", "--allow-author", "@Cara"]
+    )
+    assert res.exit_code == 0
+    assert seen["observe"] is True and seen["allowed_authors"] == ["Alice,Bob", "@Cara"]
 
 
 def test_steward_cli_exits_1_when_disabled(monkeypatch):

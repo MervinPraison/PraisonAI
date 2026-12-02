@@ -1,7 +1,7 @@
 """``praisonai steward``: watch a PR and fix checks, conflicts, and review threads."""
 
 import subprocess
-from typing import Annotated, Optional
+from typing import Annotated, List, Optional
 
 import typer
 
@@ -18,6 +18,10 @@ def steward_main(
     observe: Annotated[
         bool, typer.Option("--observe", help="Preview actions without changing the PR or calling a model")
     ] = False,
+    allow_author: Annotated[
+        Optional[List[str]],
+        typer.Option("--allow-author", help="Allowed logins for review threads and directives. Repeat or use commas."),
+    ] = None,
     model: Optional[str] = typer.Option(None, "--model", "-m", help="Model name (e.g. gpt-4o-mini, ollama/llama3.2)"),
 ):
     """Watch a pull request and fix failing checks, conflicts, and review threads. Never merges."""
@@ -25,8 +29,10 @@ def steward_main(
     from praisonai_code.ship.steward_loop import watch_pr
 
     try:
-        watch_pr(pr, interval=interval, max_days=max_days, max_attempts=max_attempts,
-                 once=once, observe=observe, llm=model, on_event=typer.echo)
+        watch_pr(
+            pr, interval=interval, max_days=max_days, max_attempts=max_attempts,
+            once=once, observe=observe, allowed_authors=allow_author, llm=model, on_event=typer.echo,
+        )
     except (ShipRefused, ValueError, subprocess.CalledProcessError) as exc:
         msg = (exc.stderr or exc.stdout or str(exc)).strip() if isinstance(exc, subprocess.CalledProcessError) else str(exc)
         typer.echo(f"steward: {msg}", err=True)

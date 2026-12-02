@@ -3,7 +3,7 @@
 import subprocess
 import time
 from dataclasses import dataclass, field
-from typing import Callable, Dict, Optional
+from typing import Callable, Dict, Iterable, Optional
 
 from praisonai_code.ship import is_ship_disabled
 from praisonai_code.ship.flow import ShipRefused
@@ -27,12 +27,14 @@ def _current_branch(run: Callable) -> Optional[str]:
 def watch_pr(
     pr: Optional[str] = None, *, interval: float = 60.0, max_days: float = 7.0,
     max_attempts: int = 3, once: bool = False, observe: bool = False, llm: Optional[str] = None, agent=None,
+    allowed_authors: Optional[Iterable[str]] = None,
     run: Callable = subprocess.run, sleep: Callable[[float], None] = time.sleep,
     monotonic: Callable[[], float] = time.monotonic, on_event: Optional[Callable[[str], None]] = None,
 ) -> StewardSummary:
     """Poll a PR until merged/closed, branch switch, Ctrl+C, ``once``, or ``max_days``.
 
     With ``observe=True``, report proposed actions through ``on_event`` without performing them.
+    Provide ``allowed_authors`` to restrict review threads and comment directives to those logins.
     """
     if reason := is_ship_disabled():
         raise ShipRefused(reason)
@@ -41,12 +43,15 @@ def watch_pr(
     pr = pr.lstrip("#") if pr and pr.startswith("#") else pr
     emit, start_branch = on_event or (lambda _msg: None), (_current_branch(run) if pr is None else None)
     attempts, cycles, turns, deadline = {}, 0, 0, monotonic() + max_days * 86400.0
+    read_options = {"run": run}
+    if allowed_authors is not None:
+        read_options["allowed_authors"] = (allowed_authors,) if isinstance(allowed_authors, str) else tuple(allowed_authors)
     while monotonic() < deadline:
         if start_branch is not None and (cur := _current_branch(run)) and cur != start_branch:
             emit(f"steward: branch switched ({start_branch} -> {cur}); stopping")
             return StewardSummary("branch switched", cycles, turns, attempts)
         cycles += 1
-        state = read_pr_state(pr, run=run)
+        state = read_pr_state(pr, **read_options)
         for key, count in getattr(state, "prior_attempts", {}).items():
             if count > attempts.get(key, 0):
                 attempts[key] = count
