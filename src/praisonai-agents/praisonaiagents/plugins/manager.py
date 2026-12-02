@@ -587,15 +587,17 @@ class PluginManager:
             del self._plugins[name]
             del self._enabled[name]
 
-        self._dispose_scopes(scopes)
         if initializing_scope is not None:
-            initializing_scope.dispose()
-        if should_shutdown:
-            try:
-                _ResolvingPlugin(plugin).on_shutdown()
-            except Exception as error:
-                logger.warning("Error during plugin shutdown: %s", error)
-            _emit_plugin_shutdown(plugin)
+            scopes.insert(0, (name, initializing_scope))
+        try:
+            self._dispose_scopes(scopes)
+        finally:
+            if should_shutdown:
+                try:
+                    _ResolvingPlugin(plugin).on_shutdown()
+                except Exception as error:
+                    logger.warning("Error during plugin shutdown: %s", error)
+                _emit_plugin_shutdown(plugin)
         self._activate_pending()
         logger.info("Unregistered plugin: %s", name)
         return True

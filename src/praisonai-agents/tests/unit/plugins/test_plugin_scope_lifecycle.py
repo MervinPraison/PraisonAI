@@ -348,7 +348,8 @@ def test_self_required_plugin_is_rejected_and_does_not_block_shutdown():
     assert manager.list_plugins() == []
 
 
-def test_interrupted_cleanup_finishes_callbacks_and_allows_reenable():
+@pytest.mark.parametrize("remove_provider", [False, True])
+def test_interrupted_cleanup_finishes_callbacks_and_allows_reenable(remove_provider):
     from praisonaiagents.plugins import Plugin, PluginInfo, PluginManager
 
     manager = PluginManager()
@@ -370,12 +371,20 @@ def test_interrupted_cleanup_finishes_callbacks_and_allows_reenable():
         def on_init(self, context):
             context["scope"].on_dispose(lambda: events.append("provider"))
 
+        def on_shutdown(self):
+            events.append("shutdown")
+
     assert manager.register(Consumer())
     assert manager.register(Provider())
+    stop_provider = manager.unregister if remove_provider else manager.disable
     with pytest.raises(KeyboardInterrupt):
-        manager.disable("provider")
-    assert events == ["consumer", "provider"]
-    assert manager.enable("provider")
+        stop_provider("provider")
+    if remove_provider:
+        assert events == ["consumer", "provider", "shutdown"]
+        assert manager.register(Provider())
+    else:
+        assert events == ["consumer", "provider"]
+        assert manager.enable("provider")
     assert manager.is_enabled("consumer")
 
 
