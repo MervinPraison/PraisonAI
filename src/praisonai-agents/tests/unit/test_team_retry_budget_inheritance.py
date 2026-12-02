@@ -377,3 +377,44 @@ def test_default_valued_team_config_preserves_count_and_explicit_dict_disambigua
     else:
         asyncio.run(team.astart())
     assert len(calls) == want
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("preset,want", [("fast", 2), ("balanced", 5), ("thorough", 5), ("unlimited", 10)])
+@pytest.mark.parametrize("override", [None, {"max_iter": 25}, {"max_retries": 2}])
+def test_named_team_presets_preserve_their_retry_budget(tmp_path, monkeypatch, mode, preset, want, override):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    calls = []
+    task = Task(name="work", handler=lambda context: calls.append(1) or "",
+                async_execution=(mode == "async"))
+    task.retry_delay = 0
+    execution = preset if override is None else [preset, override]
+    team = AgentTeam(agents=[], tasks=[task], output="silent", execution=execution)
+    if mode == "sync":
+        team.start()
+    else:
+        asyncio.run(team.astart())
+    expected = override.get("max_retries", want) if override else want
+    assert len(calls) == expected
+    assert task.max_retries == 3  # Inheritance must not rewrite the public Task default.
+    assert task.status == "failed"
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("preset", ["balanced", "thorough"])
+@pytest.mark.parametrize("budget", [0, 2, 3])
+def test_explicit_task_budget_still_overrides_named_team_preset(tmp_path, monkeypatch, mode, preset, budget):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    calls = []
+    task = Task(name="work", handler=lambda context: calls.append(1) or "",
+                max_retries=budget, async_execution=(mode == "async"))
+    task.retry_delay = 0
+    team = AgentTeam(agents=[], tasks=[task], output="silent", execution=preset)
+    if mode == "sync":
+        team.start()
+    else:
+        asyncio.run(team.astart())
+    assert len(calls) == max(1, budget)
+    assert task.max_retries == budget

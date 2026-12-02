@@ -1204,13 +1204,13 @@ class AgentTeam(SpawnAnnounceProtocol):
         # The public team-config default is 5, but untouched tasks historically
         # execute at most 3 attempts. A max_iter-only config must not add calls.
         # Default-valued dataclasses have no constructor provenance; preserve
-        # their legacy count. An explicit dictionary key disambiguates budget 5.
-        retry_key_supplied = (
-            isinstance(execution, dict) and "max_retries" in execution
-        ) or (
-            isinstance(execution, list) and any(
-                isinstance(part, dict) and "max_retries" in part for part in execution
-            )
+        # their legacy count. A dictionary key or named preset explicitly
+        # selects a budget, including a preset-plus-override list.
+        execution_parts = execution if isinstance(execution, list) else [execution]
+        retry_key_supplied = any(
+            (isinstance(part, dict) and "max_retries" in part)
+            or (isinstance(part, str) and "max_retries" in MULTI_AGENT_EXECUTION_PRESETS.get(part, {}))
+            for part in execution_parts
         )
         published_default = MultiAgentExecutionConfig.max_retries if MultiAgentExecutionConfig else 5
         self._inherited_task_retry_limit = (
