@@ -8,7 +8,9 @@ from pathlib import Path
 from praisonaiagents.workspace.adapters.git_worktree import GitWorktreeAdapter
 
 
-def test_git_worktree_marks_parent_no_spotlight_and_keeps_worktree_clean(tmp_path: Path):
+def test_git_worktree_marks_parent_no_spotlight_and_keeps_worktree_clean(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     repo = tmp_path / "repo"
     repo.mkdir()
     subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
