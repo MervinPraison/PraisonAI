@@ -146,6 +146,8 @@ export class AnthropicProvider extends BaseProvider {
         const toolCalls: ToolCall[] = [];
         let currentToolCall: Partial<ToolCall> | null = null;
         let inputTokens = 0;
+        let outputTokens: number | undefined;
+        let stopReason: string | null = null;
 
         while (true) {
           const { done, value } = await reader.read();
@@ -164,7 +166,8 @@ export class AnthropicProvider extends BaseProvider {
               const event = JSON.parse(data);
               
               if (event.type === 'message_start') {
-                inputTokens = event.message?.usage?.input_tokens || 0;
+                inputTokens = event.message?.usage?.input_tokens ?? 0;
+                outputTokens = event.message?.usage?.output_tokens;
               } else if (event.type === 'content_block_delta') {
                 if (event.delta?.type === 'text_delta') {
                   const text = event.delta.text;
@@ -192,13 +195,18 @@ export class AnthropicProvider extends BaseProvider {
                   currentToolCall = null;
                 }
               } else if (event.type === 'message_delta') {
+                // These counts are cumulative across message_delta events.
+                inputTokens = event.usage?.input_tokens ?? inputTokens;
+                outputTokens = event.usage?.output_tokens ?? outputTokens;
+                stopReason = event.delta?.stop_reason ?? stopReason;
+              } else if (event.type === 'message_stop') {
                 yield {
-                  finishReason: self.mapStopReason(event.delta?.stop_reason),
+                  finishReason: self.mapStopReason(stopReason),
                   toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
-                  usage: event.usage ? {
+                  usage: outputTokens !== undefined ? {
                     promptTokens: inputTokens,
-                    completionTokens: event.usage.output_tokens,
-                    totalTokens: inputTokens + event.usage.output_tokens,
+                    completionTokens: outputTokens,
+                    totalTokens: inputTokens + outputTokens,
                   } : undefined,
                 };
               }
