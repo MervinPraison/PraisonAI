@@ -93,6 +93,61 @@ async def test_retry_keeps_handlers_and_stop_works(polling, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_topic_reply_uses_the_scheduled_results_session(polling, monkeypatch):
+    from praisonaiagents.bots import BotConfig, BotMessage, BotUser
+    from praisonai_bot.bots import telegram as module
+    from praisonai_bot.bots._session import BotSessionManager
+
+    token = "123:synthetic"
+    account = "work"
+    chat_id = -1001234567890
+    class ReportAgent:
+        chat_history = ()
+
+        def chat(self, prompt):
+            assert prompt.endswith("What did it say?")
+            assert any(
+                turn["content"] == "The scheduled report is ready."
+                for turn in self.chat_history
+            )
+            return "The report is ready."
+
+    bot = TelegramBot(
+        token=token,
+        agent=ReportAgent(),
+        config=BotConfig(token=token, typing_indicator=False, streaming=False),
+    )
+    bot.config.account = account
+    session = BotSessionManager(platform="telegram", session_scope="per_chat")
+    bot._session = session
+    key = session._storage_key("24", account=account, chat_id=str(chat_id), thread_id="42")
+    session.seed_history(key, [{"role": "assistant", "content": "The scheduled report is ready."}])
+
+    message = BotMessage(
+        content="What did it say?", sender=BotUser(user_id="24"), thread_id="42",
+    )
+    monkeypatch.setattr(module, "process_inbound_telegram_message", AsyncMock(return_value=message))
+    monkeypatch.setattr(bot, "_cache_inbound_telegram_media", AsyncMock(return_value=[]))
+    sent = AsyncMock()
+    monkeypatch.setattr(bot, "_send_response_with_media", sent)
+    update = SimpleNamespace(message=SimpleNamespace(
+        chat_id=chat_id, message_id=8, from_user=None, voice=None, audio=None,
+        reply_text=AsyncMock(),
+    ))
+    task = asyncio.create_task(bot.start())
+    try:
+        await asyncio.wait_for(polling.ready.wait(), 2)
+        handler = next(h for h in bot._application.handlers
+                       if isinstance(h, MessageHandler) and h.callback.__name__ == "handle_message")
+        await handler.callback(update, None)
+        assert sent.await_count == 1
+        assert sent.await_args.args[:2] == (chat_id, "The report is ready.")
+    finally:
+        await bot.stop()
+        await asyncio.wait_for(task, 2)
+
+
+@pytest.mark.asyncio
 async def test_give_up_raises_instead_of_clean_return(polling):
     """A fatal startup failure must reach the existing supervisor contract."""
     polling.errors = [ValueError("synthetic fatal startup")]

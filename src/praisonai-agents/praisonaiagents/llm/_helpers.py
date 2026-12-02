@@ -3,12 +3,17 @@
 Each had its own copy (G-30); this keeps one. Stdlib only, so importing it is free.
 """
 
+from asyncio import CancelledError
 from contextlib import contextmanager
 from contextvars import ContextVar
 import logging
 from typing import Any, Callable, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
+
+
+class _RequestLimitCancelled(CancelledError):
+    """Cancellation while waiting for a model request permit."""
 
 
 _captured_tool_turns = ContextVar("praisonai_captured_tool_turns", default=None)

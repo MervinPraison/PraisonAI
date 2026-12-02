@@ -18,7 +18,7 @@ import logging
 import warnings
 from praisonaiagents._logging import get_logger
 from ..errors import BudgetExceededError, ToolExecutionError
-from ..llm._helpers import _capture_tool_turns, _tool_turns_for_response
+from ..llm._helpers import _RequestLimitCancelled, _capture_tool_turns, _tool_turns_for_response
 from .tool_execution import _active_turn_cancel
 from .interrupt import protect_turn
 from .turn_lock import serial_aturn, serial_stream_turn, serial_turn
@@ -2648,7 +2648,7 @@ Your Role: {self.role}"""
             error_message=str(exc), operation=operation, delay_seconds=delay, attempt=retry_depth,
         )
 
-    def _loop_usage_kwargs(self):
+    def _loop_usage_kwargs(self, *, sync_rate_limit=False):
         """OpenAI-client route: have the tool loop report each earlier call (F-07).
 
         The loop makes one billed request per tool round; the agent records the
@@ -2657,7 +2657,14 @@ Your Role: {self.role}"""
         """
         if getattr(self, "_using_custom_llm", False):
             return {}
-        return {"usage_callback": lambda response: self._record_llm_usage(*self._extract_llm_usage(response))}
+        kwargs = {"usage_callback": lambda response: self._record_llm_usage(*self._extract_llm_usage(response))}
+        # The native loop accounts for each OpenAI request, including fallbacks.
+        rate_limiter = getattr(self, "_rate_limiter", None)
+        if rate_limiter is not None:
+            kwargs["rate_limiter"] = rate_limiter
+            if sync_rate_limit:
+                kwargs["_use_sync_rate_limiter"] = True
+        return kwargs
 
     def _extract_llm_usage(self, response, model=None):
         """Return ``(prompt_tokens, completion_tokens, cost_usd)`` for one LLM response priced as ``model``."""
@@ -2873,7 +2880,7 @@ Your Role: {self.role}"""
                     stream = False  # Set for the main execution below
                 else:
                     raise  # Re-raise if it's a different ValueError
-            except ToolExecutionError:
+            except (ToolExecutionError, InterruptedError):
                 # A tool failed during the streaming attempt. Re-raise so it is
                 # not relabelled as an LLM error and so the tool is not executed
                 # a second time by the non-streaming fallback below.
@@ -2973,7 +2980,7 @@ Your Role: {self.role}"""
             
             return final_response
 
-        except BudgetExceededError:
+        except (BudgetExceededError, InterruptedError):
             raise
         except ToolExecutionError:
             raise
@@ -3038,6 +3045,8 @@ Your Role: {self.role}"""
                             _fallback_index=_fallback_index,
                             cancel_token=cancel_token
                         )
+                except InterruptedError:
+                    raise
                 except Exception as compression_error:
                     logger.error(f"[{self.name}] Context compression failed: {compression_error}")
             
@@ -3171,6 +3180,7 @@ Your Role: {self.role}"""
         _retry_depth=0,
         _fallback_index=0,
         cancel_token=None,
+        _sync_rate_limit=False,
     ):
         """
         Handle LLM errors in async context using structured classification.
@@ -3225,14 +3235,20 @@ Your Role: {self.role}"""
                             truncated_messages, temperature, tools, stream, 
                             reasoning_steps, task_name, task_description, task_id, response_format,
                             stream_callback, emit_events, cancel_token=cancel_token,
+                            _sync_rate_limit=_sync_rate_limit,
                         )
+                    except InterruptedError:
+                        raise
                     except Exception as retry_error:
                         return await self._handle_async_llm_error(
                             retry_error, truncated_messages, temperature, tools, stream,
                             reasoning_steps, task_name, task_description, task_id, response_format,
                             stream_callback, emit_events, _retry_depth + 1, _fallback_index,
                             cancel_token=cancel_token,
+                            _sync_rate_limit=_sync_rate_limit,
                         )
+            except InterruptedError:
+                raise
             except Exception as compression_error:
                 logger.error(f"[{self.name}] Context compression failed: {compression_error}")
         
@@ -3283,13 +3299,17 @@ Your Role: {self.role}"""
                         stream_callback, emit_events,
                         _dispatcher=_fallback_dispatcher,
                         cancel_token=cancel_token,
+                        _sync_rate_limit=_sync_rate_limit,
                     )
+                except InterruptedError:
+                    raise
                 except Exception as retry_error:
                     return await self._handle_async_llm_error(
                         retry_error, messages, temperature, tools, stream,
                         reasoning_steps, task_name, task_description, task_id, response_format,
                         stream_callback, emit_events, _retry_depth + 1, _fallback_index + 1,
                         cancel_token=cancel_token,
+                        _sync_rate_limit=_sync_rate_limit,
                     )
             else:
                 logger.warning(f"[{self.name}] {classification.user_message} (no more fallback models available)")
@@ -3441,6 +3461,8 @@ Your Role: {self.role}"""
                     stream = False  # Set for the main execution below
                 else:
                     raise  # Re-raise if it's a different ValueError
+            except InterruptedError:
+                raise
             except Exception as e:
                 # Never replay a tool turn after a post-dispatch failure (#3860)
                 self._raise_if_stream_replay_unsafe(e, tools)
@@ -3518,6 +3540,7 @@ Your Role: {self.role}"""
         emit_events=True,
         _dispatcher=None,
         cancel_token=None,
+        _sync_rate_limit=False,
     ):
         """
         Execute unified async chat completion using composition instead of runtime class mutation.
@@ -3611,7 +3634,7 @@ Your Role: {self.role}"""
             if stream_callback is None and hasattr(self, 'stream_emitter'):
                 stream_callback = getattr(self.stream_emitter, 'emit', None)
             final_response = await dispatcher.achat_completion(
-                **self._loop_usage_kwargs(),
+                **self._loop_usage_kwargs(sync_rate_limit=_sync_rate_limit),
                 cancel_token=cancel_token,
                 messages=messages,
                 tools=tools,
@@ -3676,7 +3699,7 @@ Your Role: {self.role}"""
 
             return final_response
 
-        except BudgetExceededError:
+        except (BudgetExceededError, InterruptedError):
             raise
         except ToolExecutionError:
             # Sync parity: a tool failure is not an LLM error — do not relabel
@@ -3689,6 +3712,7 @@ Your Role: {self.role}"""
                 e, messages, temperature, tools, stream, reasoning_steps,
                 task_name, task_description, task_id, response_format, stream_callback, emit_events,
                 cancel_token=cancel_token,
+                _sync_rate_limit=_sync_rate_limit,
             )
 
     def _execute_callback_and_display(self, prompt: str, response: str, generation_time: float, task_name=None, task_description=None, task_id=None):
@@ -4191,13 +4215,12 @@ Your Role: {self.role}"""
         _reset_loop_guard_for_turn(self)
         self._last_stop_reason = "completed"
         self._last_error = None
-        # Apply rate limiter if configured (before any LLM call)
-        if self._rate_limiter is not None:
+        cli_backend = getattr(self, "_cli_backend", None)
+        if self._rate_limiter is not None and (self._using_custom_llm or cli_backend is not None):
             self._rate_limiter.acquire()
         
         # Process ephemeral attachments (DRY - builds multimodal prompt)
         # IMPORTANT: Original text 'prompt' is stored in history, attachments are NOT
-        cli_backend = getattr(self, "_cli_backend", None)
         llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments and cli_backend is None else prompt
         
         # Apply response template if configured (DRY: TemplateConfig.response is canonical,
@@ -4857,6 +4880,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     except Exception:
                         # Catch any exception from the inner try block and re-raise to outer handler
                         raise
+            except InterruptedError:
+                self._rollback_chat_history_to(chat_history_length)
+                raise
             except (ToolExecutionError, BudgetExceededError):
                 # Parity with the custom-LLM and async paths: a budget stop must
                 # reach the caller, not turn into a ``None`` reply.
@@ -5079,10 +5105,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         _reset_loop_guard_for_turn(self)
         self._last_stop_reason = "completed"
         self._last_error = None
-        # Apply rate limiter if configured (before any LLM call) - async parity
-        # with the sync path in _chat_impl; without this, async bursts (astart,
-        # async_execution=True) would fire with zero throttling.
-        if self._rate_limiter is not None:
+        cli_backend = getattr(self, "_cli_backend", None)
+        if self._rate_limiter is not None and (
+            self._using_custom_llm
+            or cli_backend is not None
+            or not getattr(self, "_use_unified_llm_dispatch", True)
+        ):
             await self._rate_limiter.acquire_async()
         # C2 - cooperative cancellation: abort early if a pre-set token is given
         _cancel = cancel_token if cancel_token is not None else getattr(self, "interrupt_controller", None)
@@ -5095,7 +5123,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             stream = self.stream
         # Process ephemeral attachments (DRY - builds multimodal prompt)
         # IMPORTANT: Original text 'prompt' is stored in history, attachments are NOT
-        cli_backend = getattr(self, "_cli_backend", None)
         llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments and cli_backend is None else prompt
         
         # Trigger BEFORE_AGENT hook (only build the input if a hook is actually registered)
@@ -5152,6 +5179,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         
         start_time = time.time()
         reasoning_steps = reasoning_steps or self.reasoning_steps
+        chat_history_length = None
         try:
             # Async adapters are awaited (sync adapters are offloaded by
             # AsyncMemoryMixin), so turn-start retrieval never blocks the loop.
@@ -5805,7 +5833,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             # Rollback chat history on guardrail failure
                             self._rollback_chat_history_to(chat_history_length)
                             return self._guardrail_blocked_message(e)
-                except ToolExecutionError:
+                except (ToolExecutionError, InterruptedError):
                     raise
                 except Exception as e:
                     self._last_stop_reason = "error"
@@ -5820,6 +5848,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     if _is_fatal_model_error(e):
                         raise
                     return self._none_after_failed_turn(e)
+        except (InterruptedError, _RequestLimitCancelled):
+            if chat_history_length is not None:
+                self._rollback_chat_history_to(chat_history_length)
+            raise
         except ToolExecutionError:
             raise
         except Exception as e:
@@ -5833,7 +5865,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 logger.debug(f"Agent.achat failed in {total_time:.2f} seconds: {str(e)}")
             # Rollback chat history so a failed async turn does not leave a
             # dangling, unanswered user message (mirrors the sync path).
-            self._rollback_chat_history_to(chat_history_length)
+            if chat_history_length is not None:
+                self._rollback_chat_history_to(chat_history_length)
             if _is_fatal_model_error(e):
                 raise
             return self._none_after_failed_turn(e)
@@ -7055,7 +7088,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         finally:
             _stream_traced_agent.reset(_traced)
 
-    def _create_llm_summarize_function(self):
+    def _create_llm_summarize_function(self, *, sync_rate_limit=False):
         """
         Create an async LLM summarization function for context compaction.
         
@@ -7069,12 +7102,18 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     {"role": "user", "content": prompt}
                 ]
                 
+                turn = _active_turn_cancel.get()
+                cancel_token = (
+                    turn[1] if turn is not None and turn[0] is self and not self._using_custom_llm else None
+                )
                 response = await self._execute_unified_achat_completion(
                     messages=summary_messages,
+                    cancel_token=cancel_token,
                     temperature=0.3,  # Lower temperature for more consistent summaries
                     tools=None,  # No tools for summarization
                     stream=False,  # No streaming for internal summarization
                     emit_events=False,  # Don't emit events for internal calls
+                    _sync_rate_limit=sync_rate_limit,
                 )
                 
                 # Extract the content from response using existing method
@@ -7137,7 +7176,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             _llm_fn = None
             if _strategy == CompactionStrategy.LLM_SUMMARIZE:
                 try:
-                    _llm_fn = self._create_llm_summarize_function()
+                    _llm_fn = self._create_llm_summarize_function(sync_rate_limit=True)
                 except Exception as e:
                     logger.warning(f"Failed to create LLM summarize function: {e}")
             

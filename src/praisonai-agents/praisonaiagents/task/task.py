@@ -56,8 +56,9 @@ class Task:
     ``loop_state`` are set by the framework while the task runs. They are
     accepted for backward compatibility; leave them at their defaults.
 
-    In an AgentTeam, ``max_retries=N`` allows one initial attempt plus N
-    retries. An omitted/None budget inherits the team's; zero still runs once.
+    In an AgentTeam, a positive ``max_retries=N`` retains its legacy cap of N
+    attempts; zero still runs once. Omitted budgets inherit explicitly configured
+    team caps; untouched settings retain the legacy 3 attempts.
     The public ``max_retries`` attribute is the task-level value (3 when
     omitted), not the effective inherited budget used by an AgentTeam.
     """
@@ -301,8 +302,7 @@ class Task:
             # An omitted budget inherits; explicit values override the config.
             config_retries = (execution.get('max_retries') if isinstance(execution, dict)
                               else getattr(execution, 'max_retries', None))
-            if (max_retries is None and config_retries is not None
-                    and not getattr(execution, "_inherit_team_retries", False)):
+            if max_retries is None and config_retries is not None:
                 self.max_retries = config_retries
             # Resolve rerun
             # rerun default is False, so if it's False, use config value

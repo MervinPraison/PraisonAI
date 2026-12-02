@@ -1582,7 +1582,7 @@ class MultiAgentExecutionConfig:
     max_iter: int = 10
     
     # Maximum retries on failure
-    max_retries: int = 3
+    max_retries: int = 5
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary."""

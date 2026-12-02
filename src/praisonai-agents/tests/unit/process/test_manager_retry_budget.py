@@ -14,7 +14,7 @@ def build_process(monkeypatch, tmp_path, fail_count):
     monkeypatch.chdir(tmp_path)
     worker = Agent(name="Worker", instructions="Return DONE")
     task = Task(name="work", description="Return DONE", agent=worker)
-    process = Process(tasks={0: task}, agents=[worker], max_retries=1)
+    process = Process(tasks={0: task}, agents=[worker], max_retries=2)
     calls = []
     delays = []
 
@@ -82,7 +82,7 @@ def test_async_manager_retries_and_surfaces_exhaustion(monkeypatch, tmp_path, ex
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
-@pytest.mark.parametrize("budget", [0, 1])
+@pytest.mark.parametrize("budget", [0, 2])
 def test_team_entry_passes_budget_to_manager(monkeypatch, tmp_path, mode, budget):
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
     monkeypatch.chdir(tmp_path)
@@ -121,7 +121,7 @@ def test_team_entry_passes_budget_to_manager(monkeypatch, tmp_path, mode, budget
         run()
         assert task.status == "completed"
         assert task.result.raw == "DONE"
-    assert len(calls) == budget + 1
+    assert len(calls) == max(1, budget)
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
@@ -150,8 +150,8 @@ def test_large_manager_budget_caps_each_backoff(monkeypatch, tmp_path, mode):
             finally:
                 await gen.aclose()
         asyncio.run(run())
-    assert len(calls) == 14
-    assert delays == [min(2 ** attempt, 300) for attempt in range(13)]
+    assert len(calls) == 13
+    assert delays == [min(2 ** attempt, 300) for attempt in range(12)]
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
@@ -191,7 +191,7 @@ def test_hierarchical_reselection_cannot_restart_exhausted_budget(
         team.start()
     else:
         asyncio.run(team.astart())
-    assert worker_calls.count("Failer") == effective + 1
+    assert worker_calls.count("Failer") == max(1, effective)
     assert worker_calls.count("Other") == 1
     assert first.status == "failed"
     assert second.status == "completed"

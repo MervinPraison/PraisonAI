@@ -7,6 +7,7 @@ Supports runtime tool registration with context manager pattern.
 
 import ast
 import importlib
+import inspect
 import logging
 import os
 from collections import OrderedDict
@@ -126,11 +127,28 @@ class ToolOverrideLoader:
     def _extract_callables(module) -> Dict[str, Callable]:
         """Extract public callable members (tools) from a loaded module.
 
-        Single owner of the "which members count as a tool" rule: skip
-        underscore-prefixed names and accept callables that are not classes.
-        Shared by ``load_from_file`` and ``load_from_module`` so the filter
-        cannot silently diverge between the two load paths.
+        Delegates to the canonical walk,
+        ``praisonai_code.tool_resolver.extract_functions_from_loaded_module``,
+        so the "which members count as a tool" rule has one owner. The
+        override path keeps its own filter as options of that walk: names
+        starting with ``_`` are skipped, and so are classes.
+
+        A ``praisonai-code`` release without the ``exclude_classes`` option
+        (0.2.4 and earlier) gets the same filter here instead, so the
+        declared ``praisonai-code>=0.2.4`` pairing keeps working.
         """
+        from praisonai._bootstrap import ensure_praisonai_code
+
+        ensure_praisonai_code()
+        from praisonai_code.tool_resolver import extract_functions_from_loaded_module
+
+        params = inspect.signature(extract_functions_from_loaded_module).parameters
+        if "exclude_classes" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        ):
+            return extract_functions_from_loaded_module(
+                module, skip_private=True, exclude_classes=True
+            )
         tools = {}
         for name in dir(module):
             if name.startswith("_"):

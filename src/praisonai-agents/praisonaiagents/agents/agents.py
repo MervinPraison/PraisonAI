@@ -252,7 +252,7 @@ def _build_handler_context(agents_instance, task):
 def _task_retry_limit(team, task):
     """An omitted task budget inherits the team's; explicit zero stays zero."""
     if getattr(task, "_inherit_team_retries", False):
-        return getattr(team, "max_retries", 3)
+        return getattr(team, "_inherited_task_retry_limit", getattr(team, "max_retries", 3))
     return getattr(task, "max_retries", getattr(team, "max_retries", 3))
 
 
@@ -813,7 +813,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         any settings that have no team-level counterpart. A shared field is only
         carried when the caller actually changed it, so the team keeps its own
         defaults for anything left untouched (``ExecutionConfig.max_retry_limit``
-        defaults to 2, but the team default ``max_retries`` is 3 — an
+        defaults to 2, but the team default ``max_retries`` is 5 — an
         ``ExecutionConfig(max_iter=99)`` must not silently drop team retries).
         """
         if execution is None or multi_agent_cls is None:
@@ -1049,7 +1049,7 @@ class AgentTeam(SpawnAnnounceProtocol):
             _max_retries = _exec_config.max_retries
         else:
             _max_iter = 10
-            _max_retries = 3
+            _max_retries = 5
         
         # ─────────────────────────────────────────────────────────────────────
         # Resolve HOOKS param using canonical resolver
@@ -1201,6 +1201,21 @@ class AgentTeam(SpawnAnnounceProtocol):
         self._state_lock = threading.Lock()  # Thread-safe state mutations
         self.verbose = _verbose
         self.max_retries = _max_retries
+        # The public team-config default is 5, but untouched tasks historically
+        # execute at most 3 attempts. A max_iter-only config must not add calls.
+        # Default-valued dataclasses have no constructor provenance; preserve
+        # their legacy count. An explicit dictionary key disambiguates budget 5.
+        retry_key_supplied = (
+            isinstance(execution, dict) and "max_retries" in execution
+        ) or (
+            isinstance(execution, list) and any(
+                isinstance(part, dict) and "max_retries" in part for part in execution
+            )
+        )
+        published_default = MultiAgentExecutionConfig.max_retries if MultiAgentExecutionConfig else 5
+        self._inherited_task_retry_limit = (
+            _max_retries if retry_key_supplied or _max_retries != published_default else 3
+        )
         _VALID_PROCESSES = {"workflow", "sequential", "hierarchical"}
         if process not in _VALID_PROCESSES:
             raise ValueError(
@@ -1662,7 +1677,6 @@ class AgentTeam(SpawnAnnounceProtocol):
 
         if getattr(decision, "approved", False):
             return task_output, False
-
         reason = getattr(decision, "reason", None) or "a reviewer rejected this output"
         if task.retry_count >= _task_retry_limit(self, task):
             task.status = "failed"
@@ -1893,10 +1907,11 @@ class AgentTeam(SpawnAnnounceProtocol):
             _record_skipped_task(self, task)
             return "skipped"
 
-        # Use per-task max_retries if available
+        # A zero-retry task still gets its initial attempt.
         task_max = _task_retry_limit(self, task)
+        attempt_limit = 1 if task_max == 0 else task_max
         retries = 0
-        while task.status != "completed" and retries <= task_max:
+        while task.status != "completed" and retries < attempt_limit:
             logger.debug(f"Attempt {retries+1} for task {task_id}")
             if task.status in ["not started", "in progress"]:
                 task_output = await self.aexecute_task(task_id)
@@ -1935,14 +1950,12 @@ class AgentTeam(SpawnAnnounceProtocol):
                         logger.info(f"Task {task_id} completed successfully.")
                 else:
                     task.status = "in progress"
-                    if self.verbose >= 1:
-                        logger.info(f"Task {task_id} not completed, retrying")
-                    # Wait only when another attempt remains in the budget.
-                    if retries < task_max:
+                    if retries + 1 < attempt_limit:
+                        if self.verbose >= 1:
+                            logger.info(f"Task {task_id} not completed, retrying")
                         delay = getattr(task, 'retry_delay', 1)
-                        max_delay = getattr(task, 'max_retry_delay', 300)  # 5 min cap
-                        actual_delay = min(delay * (2 ** retries), max_delay)
-                        await asyncio.sleep(actual_delay)
+                        max_delay = getattr(task, 'max_retry_delay', 300)
+                        await asyncio.sleep(min(delay * (2 ** retries), max_delay))
                     retries += 1
             else:
                 if task.status == "failed":
@@ -1952,9 +1965,9 @@ class AgentTeam(SpawnAnnounceProtocol):
                     logger.info("Invalid Task status")
                     break
 
-        if retries > task_max and task.status != "completed":
+        if retries == attempt_limit and task.status != "completed":
             task.status = "failed"  # Set failed status to match sync behavior
-            logger.info(f"Task {task_id} failed after {task_max} retries.")
+            logger.info(f"Task {task_id} failed after {retries} attempts.")
 
     @staticmethod
     async def _gather_with_isolation(coros):
@@ -2107,7 +2120,7 @@ class AgentTeam(SpawnAnnounceProtocol):
             manager_llm=self.manager_llm,
             verbose=self.verbose,
             max_iter=self.max_iter,
-            max_retries=self.max_retries,
+            max_retries=self._inherited_task_retry_limit,
         )
         
         if self.process == "workflow":
@@ -2547,10 +2560,11 @@ class AgentTeam(SpawnAnnounceProtocol):
             _record_skipped_task(self, task)
             return "skipped"
 
-        # Use per-task max_retries if available
+        # A zero-retry task still gets its initial attempt.
         task_max = _task_retry_limit(self, task)
+        attempt_limit = 1 if task_max == 0 else task_max
         retries = 0
-        while task.status != "completed" and retries <= task_max:
+        while task.status != "completed" and retries < attempt_limit:
             logger.debug(f"Attempt {retries+1} for task {task_id}")
             if task.status in ["not started", "in progress"]:
                 task_output = self.execute_task(task_id)
@@ -2591,14 +2605,12 @@ class AgentTeam(SpawnAnnounceProtocol):
                         logger.info(f"Task {task_id} completed successfully.")
                 else:
                     task.status = "in progress"
-                    if self.verbose >= 1:
-                        logger.info(f"Task {task_id} not completed, retrying")
-                    # Wait only when another attempt remains in the budget.
-                    if retries < task_max:
+                    if retries + 1 < attempt_limit:
+                        if self.verbose >= 1:
+                            logger.info(f"Task {task_id} not completed, retrying")
                         delay = getattr(task, 'retry_delay', 1)
-                        max_delay = getattr(task, 'max_retry_delay', 300)  # 5 min cap
-                        actual_delay = min(delay * (2 ** retries), max_delay)
-                        time.sleep(actual_delay)
+                        max_delay = getattr(task, 'max_retry_delay', 300)
+                        time.sleep(min(delay * (2 ** retries), max_delay))
                     retries += 1
             else:
                 if task.status == "failed":
@@ -2608,9 +2620,9 @@ class AgentTeam(SpawnAnnounceProtocol):
                     logger.info("Invalid Task status")
                     break
 
-        if retries > task_max and task.status != "completed":
+        if retries == attempt_limit and task.status != "completed":
             task.status = "failed"  # Set failed status
-            logger.info(f"Task {task_id} failed after {task_max} retries.")
+            logger.info(f"Task {task_id} failed after {retries} attempts.")
 
     def run_all_tasks(self):
         """Synchronous version of run_all_tasks method"""
@@ -2634,7 +2646,7 @@ class AgentTeam(SpawnAnnounceProtocol):
             manager_llm=self.manager_llm,
             verbose=self.verbose,
             max_iter=self.max_iter,
-            max_retries=self.max_retries,
+            max_retries=self._inherited_task_retry_limit,
         )
         
         if self.process == "workflow":

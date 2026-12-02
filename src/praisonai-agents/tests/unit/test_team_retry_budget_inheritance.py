@@ -40,7 +40,7 @@ def test_validation_exhaustion_marks_failed_but_final_success_completes(
 
     task = Task(name="work", description="Return a draft",
                 agent=agent if execution == "agent" else None,
-                handler=work if execution == "handler" else None, max_retries=1,
+                handler=work if execution == "handler" else None, max_retries=2 if recover else 0,
                 async_execution=(mode == "async"), human_input=(validation == "human"),
                 guardrail=None if validation == "human" else accepts)
     if validation == "processing_error":
@@ -72,8 +72,8 @@ def test_validation_exhaustion_marks_failed_but_final_success_completes(
         with pytest.raises(Exception, match="rejected|guardrail"):
             run()
         assert task.status == "failed"
-    assert len(attempts) == 2
-    assert task.retry_count == 1
+    assert len(attempts) == (2 if recover else 1)
+    assert task.retry_count == (1 if recover else 0)
     assert set(observed_states) == {"in progress" if execution == "agent" else "completed"}
 
 
@@ -101,8 +101,8 @@ def test_retry_delay_only_between_scheduled_attempts(tmp_path, monkeypatch, mode
     else:
         asyncio.run(team.astart())
 
-    assert len(attempts) == budget + 1
-    expected = [20 * (2 ** attempt) for attempt in range(budget)]
+    assert len(attempts) == max(1, budget)
+    expected = [20 * (2 ** attempt) for attempt in range(max(0, budget - 1))]
     assert sync_waits == (expected if mode == "sync" else [])
     assert async_waits == (expected if mode == "async" else [])
     assert task.status == "failed"
@@ -112,11 +112,11 @@ def test_retry_delay_only_between_scheduled_attempts(tmp_path, monkeypatch, mode
 @pytest.mark.parametrize("task_budget,team_budget,output,want_calls", [
     (0, 2, "DONE", 1),
     (None, 0, "", 1),
-    (None, 4, "", 5),
-    (2, 8, "", 3),
-    (3, 10, "", 4),
+    (None, 4, "", 4),
+    (2, 8, "", 2),
+    (3, 10, "", 3),
 ])
-def test_retry_budget_counts_retries_after_the_first_attempt(
+def test_retry_budget_preserves_positive_attempt_caps(
     tmp_path, monkeypatch, mode, task_budget, team_budget, output, want_calls
 ):
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
@@ -143,7 +143,7 @@ def test_retry_budget_counts_retries_after_the_first_attempt(
     assert task.status == ("completed" if output else "failed")
 
 
-@pytest.mark.parametrize("budget,want_calls", [(0, 1), (2, 3), (3, 4)])
+@pytest.mark.parametrize("budget,want_calls", [(0, 1), (2, 2), (3, 3)])
 def test_mutating_task_budget_overrides_team_budget(tmp_path, monkeypatch, budget, want_calls):
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
     monkeypatch.chdir(tmp_path)
@@ -180,7 +180,7 @@ def test_serialized_omitted_budget_preserves_legacy_default(tmp_path, monkeypatc
     task.retry_delay = 0
     AgentTeam(agents=[], tasks=[task], output="silent",
               execution=MultiAgentExecutionConfig(max_retries=4)).start()
-    assert len(calls) == 4
+    assert len(calls) == 3
 
 
 def test_explicit_default_budget_overrides_task_execution_config(tmp_path, monkeypatch):
@@ -209,7 +209,7 @@ def test_task_execution_config_preserves_public_serialized_integer_default():
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
-@pytest.mark.parametrize("value,want_calls", [(None, 1), (3, 4), (0, 1)])
+@pytest.mark.parametrize("value,want_calls", [(None, 1), (3, 3), (0, 1)])
 def test_mutating_execution_config_budget_tracks_omission(
     tmp_path, monkeypatch, mode, value, want_calls
 ):
@@ -219,7 +219,7 @@ def test_mutating_execution_config_budget_tracks_omission(
     monkeypatch.chdir(tmp_path)
     config = TaskExecutionConfig(async_exec=True, max_retries=8)
     config.max_retries = value
-    assert config.max_retries == (3 if value is None else value)
+    assert config.max_retries == value
     assert config.to_dict()["max_retries"] == config.max_retries
     calls = []
     task = Task(name="work", handler=lambda context: calls.append(1) or "", execution=config)
@@ -235,12 +235,12 @@ def test_mutating_execution_config_budget_tracks_omission(
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("config_budget,as_dict,team_budget,want_calls", [
-    (None, False, 0, 1),
+    (None, False, 0, 3),
     (None, True, 0, 1),
-    (3, True, 0, 4),
-    (None, "serialized", 0, 4),
+    (3, True, 0, 3),
+    (None, "serialized", 0, 3),
     (0, False, 5, 1),
-    (3, False, 0, 4),
+    (3, False, 0, 3),
 ])
 def test_unrelated_task_execution_config_preserves_inheritance(
     tmp_path, monkeypatch, mode, config_budget, as_dict, team_budget, want_calls
@@ -310,4 +310,70 @@ def test_dictionary_execution_retry_budget_is_explicit(tmp_path, monkeypatch, mo
         team.start()
     else:
         asyncio.run(team.astart())
-    assert len(calls) == budget + 1
+    assert len(calls) == max(1, budget)
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("settings", ["plain", "max_iter_dict", "max_iter_config"])
+def test_unconfigured_retry_counts_match_main(tmp_path, monkeypatch, mode, settings):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    calls = []
+    config = MultiAgentExecutionConfig()
+    assert config.max_retries == config.to_dict()["max_retries"] == 5
+    kwargs = ({} if settings == "plain" else
+              {"execution": {"max_iter": 9}} if settings == "max_iter_dict" else
+              {"execution": MultiAgentExecutionConfig(max_iter=9)})
+    task = Task(name="work", handler=lambda context: calls.append(1) or "",
+                async_execution=(mode == "async"))
+    task.retry_delay = 0
+    team = AgentTeam(agents=[], tasks=[task], output="silent", **kwargs)
+    if mode == "sync":
+        team.start()
+    else:
+        asyncio.run(team.astart())
+    assert len(calls) == 3  # Actual original-main baseline, including max_iter-only configs.
+    assert task.status == "failed"
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("copied", [False, True])
+def test_materialized_execution_config_survives_dataclass_copy(tmp_path, monkeypatch, mode, copied):
+    from dataclasses import replace, asdict
+    from praisonaiagents.workflows.workflow_configs import TaskExecutionConfig
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    config = TaskExecutionConfig(async_exec=True)
+    if copied:
+        config = replace(config, quality_check=False)
+    assert config.max_retries == config.to_dict()["max_retries"] == asdict(config)["max_retries"] == 3
+    calls = []
+    task = Task(name="work", handler=lambda context: calls.append(1) or "", execution=config)
+    task.retry_delay = 0
+    team = AgentTeam(agents=[], tasks=[task], output="silent",
+                     execution=MultiAgentExecutionConfig(max_retries=4))
+    if mode == "sync":
+        team.start()
+    else:
+        asyncio.run(team.astart())
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("execution,want", [(MultiAgentExecutionConfig(max_retries=5), 3),
+                                          ({"max_retries": 5}, 5)])
+def test_default_valued_team_config_preserves_count_and_explicit_dict_disambiguates(
+    tmp_path, monkeypatch, mode, execution, want
+):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    calls = []
+    task = Task(name="work", handler=lambda context: calls.append(1) or "",
+                async_execution=(mode == "async"))
+    task.retry_delay = 0
+    team = AgentTeam(agents=[], tasks=[task], output="silent", execution=execution)
+    if mode == "sync":
+        team.start()
+    else:
+        asyncio.run(team.astart())
+    assert len(calls) == want

@@ -510,7 +510,7 @@ class Process:
             if hasattr(task, '_execution_context'):
                 task._execution_context = None
         
-        while fallback_attempts <= self.max_retries and not temp_current_task:
+        while fallback_attempts < max(1, self.max_retries) and not temp_current_task:
             fallback_attempts += 1
             logger.debug(f"Fallback attempt {fallback_attempts}: Trying to find next 'not started' task.")
             for task_candidate in self.tasks.values():
@@ -528,7 +528,7 @@ class Process:
                     # Fix TOCTOU bug: Move the entire check-and-increment inside the lock
                     with self._state_lock_init:
                         current_count = self.task_retry_counter.get(task_candidate.id, 0)
-                        if current_count <= self.max_retries:
+                        if current_count < max(1, self.max_retries):
                             self.task_retry_counter[task_candidate.id] = current_count + 1
                             temp_current_task = task_candidate
                             logger.debug(f"Fallback attempt {fallback_attempts}: Found 'not started' task: {temp_current_task.name}, retry count: {self.task_retry_counter[temp_current_task.id]}")
@@ -1197,7 +1197,7 @@ Provide a JSON with the structure:
 """ + error_context
 
             # Retry logic for manager instruction failures
-            MAX_MANAGER_RETRIES = self.max_retries + 1
+            MAX_MANAGER_RETRIES = max(1, self.max_retries)
             parsed_instructions = None
             
             for manager_attempt in range(MAX_MANAGER_RETRIES):
@@ -1877,7 +1877,8 @@ Provide a JSON with the structure:
 }}
 """ + error_context
 
-            for manager_attempt in range(self.max_retries + 1):
+            manager_attempt_limit = max(1, self.max_retries)
+            for manager_attempt in range(manager_attempt_limit):
                 try:
                     parsed_instructions = self._get_manager_instructions_with_fallback(
                         manager_task, manager_prompt, ManagerInstructions
@@ -1885,7 +1886,7 @@ Provide a JSON with the structure:
                     logger.info(f"Manager instructions: {parsed_instructions}")
                     break
                 except Exception as e:
-                    if manager_attempt == self.max_retries:
+                    if manager_attempt + 1 == manager_attempt_limit:
                         display_error(f"Manager parse error: {e}")
                         logger.error(f"Manager parse error: {str(e)}", exc_info=True)
                         manager_task.status = "failed"
