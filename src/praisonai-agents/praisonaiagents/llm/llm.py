@@ -748,7 +748,7 @@ Respond with ONLY a valid JSON tool call in this format:
         events: List[Any] = [],
         web_search: Optional[Union[bool, Dict[str, Any]]] = None,
         web_fetch: Optional[Union[bool, Dict[str, Any]]] = None,
-        prompt_caching: Optional[bool] = None,
+        prompt_caching: Optional[Union[bool, Literal["1h"]]] = None,
         claude_memory: Optional[Union[bool, Any]] = None,
         failover_manager: Optional[FailoverManagerProtocol] = None,
         auth: Optional[str] = None,           # NEW: "claude-code", "codex", "gemini-cli", "qwen-cli"
@@ -3134,35 +3134,53 @@ Respond with ONLY a valid JSON tool call in this format:
             and self._is_anthropic_model()
         )
 
+    def _automatic_cache_control(self, prompt, chat_history, tools) -> Optional[dict]:
+        """Use one-hour breakpoints when the caller leaves placement to the SDK."""
+        if not self._explicit_cache_breakpoints():
+            return None
+        if self.prompt_caching != "1h":
+            return {"type": "ephemeral"}
+        # Existing markers own the request's ordering and four-breakpoint budget.
+        if self._count_cache_markers(chat_history or ()) or self._count_cache_markers([{"content": prompt}]):
+            return None
+        for tool in tools or ():
+            if isinstance(tool, dict):
+                function = tool.get("function")
+                if "cache_control" in tool or (isinstance(function, dict) and "cache_control" in function):
+                    return None
+        return {"type": "ephemeral", "ttl": "1h"}
+
     @staticmethod
-    def _make_cached_system_message(system_prompt: str) -> dict:
+    def _make_cached_system_message(system_prompt: str, cache_control: Optional[dict] = None) -> dict:
         """Build a system message carrying an ephemeral cache breakpoint."""
+        cc = dict(cache_control) if cache_control is not None else {"type": "ephemeral"}
         return {
             "role": "system",
             "content": [
                 {
                     "type": "text",
                     "text": system_prompt,
-                    "cache_control": {"type": "ephemeral"},
+                    "cache_control": cc,
                 }
             ],
         }
 
     @staticmethod
-    def _mark_message_cache_control(message: dict) -> bool:
+    def _mark_message_cache_control(message: dict, cache_control: Optional[dict] = None) -> bool:
         """Attach an ephemeral ``cache_control`` marker to a chat message.
 
         Converts string content into Anthropic's content-array form. Returns
         ``True`` if a marker was applied, ``False`` if the message shape is
         unsupported (already marked or non-text content).
         """
+        cc = dict(cache_control) if cache_control is not None else {"type": "ephemeral"}
         content = message.get("content")
         if isinstance(content, str):
             message["content"] = [
                 {
                     "type": "text",
                     "text": content,
-                    "cache_control": {"type": "ephemeral"},
+                    "cache_control": cc,
                 }
             ]
             return True
@@ -3172,7 +3190,7 @@ Respond with ONLY a valid JSON tool call in this format:
                     if "cache_control" in block:
                         # Already marked: no new breakpoint was applied.
                         return False
-                    block["cache_control"] = {"type": "ephemeral"}
+                    block["cache_control"] = cc
                     return True
         return False
 
@@ -3181,14 +3199,20 @@ Respond with ONLY a valid JSON tool call in this format:
         """Count existing ``cache_control`` markers across message content."""
         count = 0
         for message in messages:
-            content = message.get("content") if isinstance(message, dict) else None
+            if not isinstance(message, dict):
+                continue
+            if "cache_control" in message:
+                count += 1
+            content = message.get("content")
             if isinstance(content, list):
                 for block in content:
                     if isinstance(block, dict) and "cache_control" in block:
                         count += 1
         return count
 
-    def _mark_history_prefix(self, messages: list, history_start: int, preserve_recent: int = 2) -> None:
+    def _mark_history_prefix(
+        self, messages: list, history_start: int, cache_control: dict, preserve_recent: int = 2
+    ) -> None:
         """Mark the end of the stable history prefix with a cache breakpoint.
 
         Leaves the most recent ``preserve_recent`` messages (the volatile tail)
@@ -3196,7 +3220,7 @@ Respond with ONLY a valid JSON tool call in this format:
         Respects the provider 4-breakpoint budget by counting markers already
         present (e.g. the system block, or markers in caller-supplied history)
         before adding a new one. To avoid mutating caller-owned history dicts,
-        the boundary message is replaced with a shallow copy before marking.
+        the boundary message is copied before marking.
         """
         history_len = len(messages) - history_start
         if history_len <= preserve_recent:
@@ -3212,7 +3236,7 @@ Respond with ONLY a valid JSON tool call in this format:
         # history, which may be reused for OpenAI/Gemini (which reject
         # Anthropic cache metadata).
         boundary = copy.deepcopy(messages[boundary_index])
-        if self._mark_message_cache_control(boundary):
+        if self._mark_message_cache_control(boundary, cache_control):
             messages[boundary_index] = boundary
 
     def _build_messages(self, prompt, system_prompt=None, chat_history=None, output_json=None, output_pydantic=None, tools=None):
@@ -3230,7 +3254,8 @@ Respond with ONLY a valid JSON tool call in this format:
             tuple: (messages list, original prompt)
         """
         messages = []
-        
+        cache_control = self._automatic_cache_control(prompt, chat_history, tools) if system_prompt or chat_history else None
+
         # Check if this is a Gemini model that supports native structured outputs
         is_gemini_with_structured_output = False
         if output_json or output_pydantic:
@@ -3256,9 +3281,9 @@ Respond with ONLY a valid JSON tool call in this format:
             # Skip system messages for legacy o1 models as they don't support them
             if not self._needs_system_message_skip():
                 # Apply prompt caching for Anthropic models if enabled
-                if self._explicit_cache_breakpoints():
+                if cache_control is not None:
                     # Anthropic requires cache_control in content array format
-                    messages.append(self._make_cached_system_message(system_prompt))
+                    messages.append(self._make_cached_system_message(system_prompt, cache_control))
                 else:
                     messages.append({"role": "system", "content": system_prompt})
         
@@ -3269,8 +3294,8 @@ Respond with ONLY a valid JSON tool call in this format:
             # Place a cache breakpoint at the end of the stable history prefix
             # (all but the most recent messages), keeping the request prefix
             # byte-stable across turns so cached reads are reused.
-            if self._explicit_cache_breakpoints():
-                self._mark_history_prefix(messages, history_start)
+            if cache_control is not None:
+                self._mark_history_prefix(messages, history_start, cache_control)
         
         # Handle prompt modifications for JSON output
         original_prompt = prompt
@@ -3688,7 +3713,8 @@ Respond with ONLY a valid JSON tool call in this format:
                 system_prompt=system_prompt,
                 chat_history=chat_history,
                 output_json=output_json,
-                output_pydantic=output_pydantic
+                output_pydantic=output_pydantic,
+                tools=formatted_tools,
             )
 
             start_time = time.time()
@@ -5272,17 +5298,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         try:
             import litellm
             
+            formatted_tools = self._format_tools_for_litellm(tools)
             # Build messages using existing logic
             messages, original_prompt = self._build_messages(
                 prompt=prompt,
                 system_prompt=system_prompt,
                 chat_history=chat_history,
                 output_json=output_json,
-                output_pydantic=output_pydantic
+                output_pydantic=output_pydantic,
+                tools=formatted_tools,
             )
-            
-            # Format tools for litellm
-            formatted_tools = self._format_tools_for_litellm(tools)
             
             # Determine if we should use streaming based on tool support
             use_streaming = True
@@ -6161,22 +6186,21 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             reasoning_steps = kwargs.pop('reasoning_steps', self.reasoning_steps)
             litellm.set_verbose = False
 
+            formatted_tools = self._format_tools_for_litellm(tools)
             # Build messages list using shared helper
             messages, original_prompt = self._build_messages(
                 prompt=prompt,
                 system_prompt=system_prompt,
                 chat_history=chat_history,
                 output_json=output_json,
-                output_pydantic=output_pydantic
+                output_pydantic=output_pydantic,
+                tools=formatted_tools,
             )
 
             start_time = time.time()
             reflection_count = 0
             callback_executed = False  # Track if callback has been executed for this interaction
             interaction_displayed = False  # Track if interaction has been displayed
-
-            # Format tools for LiteLLM using the shared helper
-            formatted_tools = self._format_tools_for_litellm(tools)
 
             # Initialize variables for iteration loop
             max_iterations = kwargs.pop("max_iterations", self.max_iter)

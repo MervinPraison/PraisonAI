@@ -6,6 +6,7 @@ import json
 from typing import Dict, Optional, List, Any, AsyncGenerator
 from pydantic import BaseModel, ConfigDict
 from ..agent.agent import Agent
+from ..errors import BudgetExceededError
 from ..task.task import Task
 from ..main import display_error
 from ..run_outcome import AgentRunOutcome, RunStatus, validate_decision_string
@@ -510,7 +511,7 @@ class Process:
             if hasattr(task, '_execution_context'):
                 task._execution_context = None
         
-        while fallback_attempts < max(1, self.max_retries) and not temp_current_task:
+        while fallback_attempts < self.max_retries and not temp_current_task:
             fallback_attempts += 1
             logger.debug(f"Fallback attempt {fallback_attempts}: Trying to find next 'not started' task.")
             for task_candidate in self.tasks.values():
@@ -528,7 +529,7 @@ class Process:
                     # Fix TOCTOU bug: Move the entire check-and-increment inside the lock
                     with self._state_lock_init:
                         current_count = self.task_retry_counter.get(task_candidate.id, 0)
-                        if current_count < max(1, self.max_retries):
+                        if current_count < self.max_retries:
                             self.task_retry_counter[task_candidate.id] = current_count + 1
                             temp_current_task = task_candidate
                             logger.debug(f"Fallback attempt {fallback_attempts}: Found 'not started' task: {temp_current_task.name}, retry count: {self.task_retry_counter[temp_current_task.id]}")
@@ -546,6 +547,8 @@ class Process:
             # First try structured output (OpenAI compatible)
             logger.info("Attempting structured output...")
             return await self._get_structured_response_async(manager_task, manager_prompt, ManagerInstructions)
+        except (BudgetExceededError, InterruptedError):
+            raise
         except Exception as e:
             logger.info(f"Structured output failed: {e}, falling back to JSON mode...")
             # Fallback to regular JSON mode
@@ -565,6 +568,8 @@ class Process:
                     enhanced_prompt = manager_prompt + "\n\nIMPORTANT: Respond with valid JSON only, using this exact structure: {\"task_id\": <int>, \"agent_name\": \"<string>\", \"action\": \"<execute or stop>\"}"
                 
                 return await self._get_json_response_async(manager_task, enhanced_prompt, ManagerInstructions)
+            except (BudgetExceededError, InterruptedError):
+                raise
             except Exception as fallback_error:
                 error_msg = f"Both structured output and JSON fallback failed: {fallback_error}"
                 logger.error(error_msg, exc_info=True)
@@ -587,6 +592,8 @@ class Process:
             # Parse the response and validate with Pydantic
             return self._parse_manager_instructions(response, ManagerInstructions)
                 
+        except (BudgetExceededError, InterruptedError):
+            raise
         except Exception as e:
             logger.info(f"Structured output failed: {e}, falling back to JSON mode...")
             # Fallback to regular JSON mode with explicit JSON instructions
@@ -613,6 +620,8 @@ class Process:
                 
                 # Parse JSON and validate with Pydantic
                 return self._parse_manager_instructions(response, ManagerInstructions)
+            except (BudgetExceededError, InterruptedError):
+                raise
             except Exception as fallback_error:
                 error_msg = f"Both structured output and JSON fallback failed: {fallback_error}"
                 logger.error(error_msg, exc_info=True)
@@ -1160,8 +1169,12 @@ Workflow Finished: {self.workflow_finished} # ADDED: Workflow Finished Status
         MAX_INVALID_SELECTIONS = 3
         error_context = ""
 
-        # Bound manager decisions; a worker's exhausted budget stays terminal
-        # within this run. An explicit new run may retry a previously failed task.
+        # Bound the manager-directed delegation loop. Without this a task that
+        # ends in status "failed" (a valid id that is never "completed") is
+        # re-selectable forever, so the loop can run indefinitely. Mirror the
+        # max_iter ceiling workflow() already enforces, plus a per-task cap so a
+        # repeatedly-failing task becomes terminal instead of being retried
+        # without bound.
         current_iter = 0
         delegated_task_ids = set()
 
@@ -1197,7 +1210,7 @@ Provide a JSON with the structure:
 """ + error_context
 
             # Retry logic for manager instruction failures
-            MAX_MANAGER_RETRIES = max(1, self.max_retries)
+            MAX_MANAGER_RETRIES = 3
             parsed_instructions = None
             
             for manager_attempt in range(MAX_MANAGER_RETRIES):
@@ -1215,10 +1228,13 @@ Provide a JSON with the structure:
                         )
                     logger.info(f"Manager instructions: {parsed_instructions}")
                     break  # Success, exit retry loop
+                except (BudgetExceededError, InterruptedError):
+                    manager_task.status = "failed"
+                    raise
                 except Exception as e:
                     if manager_attempt < MAX_MANAGER_RETRIES - 1:
                         # Not the last attempt, wait with exponential backoff
-                        delay = min(2 ** manager_attempt, 300)
+                        delay = 2 ** manager_attempt
                         logger.warning(
                             f"Manager parse error (attempt {manager_attempt + 1}/{MAX_MANAGER_RETRIES}), "
                             f"retrying in {delay}s: {e}"
@@ -1229,8 +1245,6 @@ Provide a JSON with the structure:
                         # Final attempt failed
                         display_error(f"Manager failed after {MAX_MANAGER_RETRIES} attempts: {e}")
                         logger.error(f"Manager parse error: {str(e)}", exc_info=True)
-                        manager_task.status = "failed"
-                        raise
             
             # If all retries failed, break out of the main loop
             if parsed_instructions is None:
@@ -1286,10 +1300,9 @@ Provide a JSON with the structure:
                     logger.info(f"Changed agent for task {selected_task_id} from {original_agent} to {selected_agent_name}")
                     break
 
-            # AgentTeam has exhausted this task's own budget. Re-dispatching
-            # would restart its local attempt counter and repeat side effects.
+            # An already-delegated worker exhausted its own task budget. Keep
+            # that budget terminal within this run, independent of manager policy.
             if self.tasks[selected_task_id].status == "failed" and selected_task_id in delegated_task_ids:
-                logger.warning(f"Ignoring exhausted task {selected_task_id}; excluding from further delegation.")
                 excluded_task_ids.add(selected_task_id)
                 if selected_task_id not in counted_task_ids:
                     counted_task_ids.add(selected_task_id)
@@ -1841,8 +1854,12 @@ Workflow Finished: {self.workflow_finished} # ADDED: Workflow Finished Status
         MAX_INVALID_SELECTIONS = 3
         error_context = ""
 
-        # Bound manager decisions; a worker's exhausted budget stays terminal
-        # within this run. An explicit new run may retry a previously failed task.
+        # Bound the manager-directed delegation loop. Without this a task that
+        # ends in status "failed" (a valid id that is never "completed") is
+        # re-selectable forever, so the loop can run indefinitely. Mirror the
+        # max_iter ceiling workflow() already enforces, plus a per-task cap so a
+        # repeatedly-failing task becomes terminal instead of being retried
+        # without bound.
         current_iter = 0
         delegated_task_ids = set()
 
@@ -1877,23 +1894,19 @@ Provide a JSON with the structure:
 }}
 """ + error_context
 
-            manager_attempt_limit = max(1, self.max_retries)
-            for manager_attempt in range(manager_attempt_limit):
-                try:
-                    parsed_instructions = self._get_manager_instructions_with_fallback(
-                        manager_task, manager_prompt, ManagerInstructions
-                    )
-                    logger.info(f"Manager instructions: {parsed_instructions}")
-                    break
-                except Exception as e:
-                    if manager_attempt + 1 == manager_attempt_limit:
-                        display_error(f"Manager parse error: {e}")
-                        logger.error(f"Manager parse error: {str(e)}", exc_info=True)
-                        manager_task.status = "failed"
-                        raise
-                    delay = min(2 ** manager_attempt, 300)
-                    logger.warning(f"Manager parse error; retrying in {delay}s: {e}")
-                    time.sleep(delay)
+            try:
+                logger.info("Requesting manager instructions...")
+                parsed_instructions = self._get_manager_instructions_with_fallback(
+                    manager_task, manager_prompt, ManagerInstructions
+                )
+                logger.info(f"Manager instructions: {parsed_instructions}")
+            except (BudgetExceededError, InterruptedError):
+                manager_task.status = "failed"
+                raise
+            except Exception as e:
+                display_error(f"Manager parse error: {e}")
+                logger.error(f"Manager parse error: {str(e)}", exc_info=True)
+                break
 
             selected_task_id = parsed_instructions.task_id
             selected_agent_name = parsed_instructions.agent_name
@@ -1945,10 +1958,9 @@ Provide a JSON with the structure:
                     logger.info(f"Changed agent for task {selected_task_id} from {original_agent} to {selected_agent_name}")
                     break
 
-            # AgentTeam has exhausted this task's own budget. Re-dispatching
-            # would restart its local attempt counter and repeat side effects.
+            # An already-delegated worker exhausted its own task budget. Keep
+            # that budget terminal within this run, independent of manager policy.
             if self.tasks[selected_task_id].status == "failed" and selected_task_id in delegated_task_ids:
-                logger.warning(f"Ignoring exhausted task {selected_task_id}; excluding from further delegation.")
                 excluded_task_ids.add(selected_task_id)
                 if selected_task_id not in counted_task_ids:
                     counted_task_ids.add(selected_task_id)

@@ -2120,7 +2120,6 @@ class AgentTeam(SpawnAnnounceProtocol):
             manager_llm=self.manager_llm,
             verbose=self.verbose,
             max_iter=self.max_iter,
-            max_retries=self._inherited_task_retry_limit,
         )
         
         if self.process == "workflow":
@@ -2646,7 +2645,6 @@ class AgentTeam(SpawnAnnounceProtocol):
             manager_llm=self.manager_llm,
             verbose=self.verbose,
             max_iter=self.max_iter,
-            max_retries=self._inherited_task_retry_limit,
         )
         
         if self.process == "workflow":

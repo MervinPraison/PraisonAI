@@ -184,13 +184,18 @@ class MCPToolRegistry:
         if input_schema is None:
             input_schema = self._generate_input_schema(handler)
         
+        hints = dict(annotations) if annotations is not None else {}
         self._tools[name] = MCPToolDefinition(
             name=name,
             description=description,
             handler=handler,
             input_schema=input_schema,
             output_schema=output_schema,
-            annotations=annotations,
+            annotations=hints if annotations is not None else None,
+            read_only_hint=hints.get("readOnlyHint") is True,
+            destructive_hint=hints.get("destructiveHint") is not False,
+            idempotent_hint=hints.get("idempotentHint") is True,
+            open_world_hint=hints.get("openWorldHint") is not False,
         )
         logger.debug(f"Registered MCP tool: {name}")
     

@@ -132,6 +132,8 @@ class TestConnectorsCli:
             patch.object(mod, "mcp_list") as p_list,
             patch.object(mod, "mcp_remove") as p_remove,
             patch.object(mod, "mcp_test") as p_test,
+            patch.object(mod, "mcp_auth") as p_auth,
+            patch.object(mod, "mcp_logout") as p_logout,
         ):
             r1 = runner.invoke(mod.app, ["list", "--json"])
             assert r1.exit_code == 0, r1.output
@@ -144,6 +146,39 @@ class TestConnectorsCli:
             r3 = runner.invoke(mod.app, ["test", "linear", "--timeout", "5"])
             assert r3.exit_code == 0, r3.output
             p_test.assert_called_once_with(name="linear", timeout=5.0)
+
+            r4 = runner.invoke(
+                mod.app,
+                ["auth", "linear", "--timeout", "45", "--manual", "--redirect-uri", "https://praison.ai/oauth-callback"],
+            )
+            assert r4.exit_code == 0, r4.output
+            p_auth.assert_called_once_with(
+                name="linear",
+                timeout=45.0,
+                manual=True,
+                redirect_uri="https://praison.ai/oauth-callback",
+            )
+
+            r5 = runner.invoke(mod.app, ["logout", "linear", "--yes"])
+            assert r5.exit_code == 0, r5.output
+            p_logout.assert_called_once_with(name="linear", confirm=True)
+
+    def test_add_with_auth_flag_triggers_mcp_auth(self, tmp_path, monkeypatch):
+        from praisonai_code.cli.configuration import loader as cfg_loader
+        from praisonai_mcp.cli.commands import connectors as mod
+
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("PRAISONAI_HOME", str(home / ".praisonai"))
+        monkeypatch.setattr(cfg_loader, "_config_loader", None, raising=False)
+
+        with patch.object(mod, "mcp_auth") as p_auth:
+            res = runner.invoke(mod.app, ["add", "linear", "--auth", "--manual"])
+            assert res.exit_code == 0, res.output
+            p_auth.assert_called_once_with(
+                name="linear", timeout=300.0, manual=True, redirect_uri=None
+            )
 
     def test_cli_entrypoints_connectors_help_and_distinction_from_connect(self, tmp_path):
         repo = Path(__file__).resolve().parents[4]

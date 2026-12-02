@@ -14,9 +14,12 @@ browser-based authorization.
 import asyncio
 import base64
 import hashlib
+import hmac
+import html
 import secrets
 import threading
 from typing import Dict, Optional
+from urllib.parse import parse_qs, urlparse
 
 
 # Default callback configuration (same as OpenCode for consistency)
@@ -117,6 +120,7 @@ class OAuthCallbackHandler:
     def __init__(self):
         """Initialize the callback handler."""
         self._callbacks: Dict[str, str] = {}  # state -> code
+        self._errors: Dict[str, str] = {}  # state -> error message
         self._events: Dict[str, threading.Event] = {}  # state -> event
         self._lock = threading.Lock()
     
@@ -134,6 +138,19 @@ class OAuthCallbackHandler:
             self._callbacks[state] = code
             if state in self._events:
                 self._events[state].set()
+
+    def receive_error(self, state: str, error: str, description: str = "") -> None:
+        """Record an OAuth authorization error and wake any waiter immediately."""
+        msg = f"{error}: {description}" if description else error
+        with self._lock:
+            self._errors[state] = msg
+            if state in self._events:
+                self._events[state].set()
+
+    def get_error(self, state: str) -> Optional[str]:
+        """Return any recorded authorization error for *state*, else None."""
+        with self._lock:
+            return self._errors.get(state)
     
     def get_code(self, state: str) -> Optional[str]:
         """
@@ -147,7 +164,13 @@ class OAuthCallbackHandler:
         """
         with self._lock:
             return self._callbacks.get(state)
-    
+
+    def _register_waiter(self, state: str) -> threading.Event:
+        with self._lock:
+            if state not in self._events:
+                self._events[state] = threading.Event()
+            return self._events[state]
+
     def wait_for_callback(self, state: str, timeout: float = 300.0) -> str:
         """
         Wait for an OAuth callback with the given state.
@@ -163,23 +186,28 @@ class OAuthCallbackHandler:
             
         Raises:
             TimeoutError: If callback not received within timeout
+            RuntimeError: If the authorization server returned an OAuth error
             ValueError: If state doesn't match
         """
+        # Register before reading stored results so a callback can always wake us.
+        event = self._register_waiter(state)
+        err = self.get_error(state)
+        if err:
+            raise RuntimeError(f"OAuth authorization failed: {err}")
+
         # Check if already received
         code = self.get_code(state)
         if code:
             return code
         
-        # Create event for this state
-        with self._lock:
-            if state not in self._events:
-                self._events[state] = threading.Event()
-            event = self._events[state]
-        
         # Wait for callback
         if not event.wait(timeout=timeout):
             raise TimeoutError(f"OAuth callback not received within {timeout} seconds")
         
+        err = self.get_error(state)
+        if err:
+            raise RuntimeError(f"OAuth authorization failed: {err}")
+
         # Get the code
         code = self.get_code(state)
         if not code:
@@ -208,18 +236,18 @@ class OAuthCallbackHandler:
             
         Raises:
             asyncio.TimeoutError: If callback not received within timeout
+            RuntimeError: If the authorization server returned an OAuth error
             ValueError: If state doesn't match
         """
+        event = self._register_waiter(state)
+        err = self.get_error(state)
+        if err:
+            raise RuntimeError(f"OAuth authorization failed: {err}")
+
         # Check if already received
         code = self.get_code(state)
         if code:
             return code
-        
-        # Create event for this state
-        with self._lock:
-            if state not in self._events:
-                self._events[state] = threading.Event()
-            event = self._events[state]
         
         # Poll for callback with async sleep
         start_time = asyncio.get_event_loop().time()
@@ -235,6 +263,10 @@ class OAuthCallbackHandler:
             
             await asyncio.sleep(0.05)  # 50ms poll interval
         
+        err = self.get_error(state)
+        if err:
+            raise RuntimeError(f"OAuth authorization failed: {err}")
+
         # Get the code
         code = self.get_code(state)
         if not code:
@@ -253,4 +285,61 @@ class OAuthCallbackHandler:
         """
         with self._lock:
             self._callbacks.pop(state, None)
+            self._errors.pop(state, None)
             self._events.pop(state, None)
+
+
+def parse_manual_callback(raw: str, expected_state: Optional[str] = None) -> str:
+    """Extract an OAuth authorization code from a bare code or pasted callback URL.
+
+    Supports both:
+    - A bare authorization code copied from a hosted callback page
+    - A full redirected callback URL (e.g. ``http://127.0.0.1:19876/mcp/oauth/callback?code=...&state=...``)
+    """
+    value = (raw or "").strip().strip("'\"")
+    if not value:
+        raise ValueError("Empty authorization code or callback URL.")
+
+    if value.startswith(("http://", "https://")) or (
+        "?" in value and ("code=" in value or "error=" in value)
+    ):
+        query = urlparse(value).query if "://" in value else value.split("?", 1)[-1]
+        params = parse_qs(query)
+        error = (params.get("error") or [""])[0].strip()
+        if error:
+            desc = (params.get("error_description") or [""])[0].strip()
+            msg = f"{error}: {desc}" if desc else error
+            raise RuntimeError(f"OAuth authorization failed: {msg}")
+        state = (params.get("state") or [""])[0].strip()
+        if state and expected_state is not None and not hmac.compare_digest(state, expected_state):
+            raise ValueError("OAuth state mismatch.")
+        code = (params.get("code") or [""])[0].strip()
+        if not code:
+            raise ValueError("Callback URL does not contain an authorization code.")
+        return code
+
+    return value
+
+
+def render_callback_html(success: bool, detail: str = "") -> bytes:
+    """Render a minimal, escaped HTML response for the loopback OAuth callback."""
+    title = "Authentication complete" if success else "Authentication failed"
+    body_text = (
+        detail
+        if detail
+        else ("You can close this tab and return to PraisonAI." if success else "Please return to PraisonAI and try again.")
+    )
+    accent = "#16a34a" if success else "#dc2626"
+    doc = (
+        "<!doctype html><html><head><meta charset='utf-8'>"
+        f"<title>PraisonAI — {html.escape(title)}</title>"
+        "<style>body{font-family:system-ui,-apple-system,sans-serif;display:flex;"
+        "align-items:center;justify-content:center;min-height:100vh;margin:0;"
+        "background:#0a0a0a;color:#f5f5f5}.card{max-width:420px;padding:32px;"
+        "border-radius:12px;border:1px solid #262626;background:#141414;"
+        f"text-align:center}}h1{{margin:0 0 12px;font-size:20px;color:{accent}}}"
+        "p{margin:0;font-size:14px;color:#a3a3a3;line-height:1.5}</style></head>"
+        f"<body><div class='card'><h1>{html.escape(title)}</h1>"
+        f"<p>{html.escape(body_text)}</p></div></body></html>"
+    )
+    return doc.encode("utf-8")

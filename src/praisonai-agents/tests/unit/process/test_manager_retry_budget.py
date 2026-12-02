@@ -1,157 +1,91 @@
-"""Manager parsing honors the same retry budget in both public generators."""
+"""Task budget isolation from the existing hierarchical manager policy."""
 import asyncio
 
 import pytest
 
 from praisonaiagents import Agent, AgentTeam, Task
 from praisonaiagents.config.feature_configs import MultiAgentExecutionConfig
+from praisonaiagents.errors import BudgetExceededError
 from praisonaiagents.process.process import Process
 from praisonaiagents.process.manager_schema import ManagerInstructions
 
 
-def build_process(monkeypatch, tmp_path, fail_count):
-    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+@pytest.mark.parametrize("mode", ["sync", "threaded", "async"])
+@pytest.mark.parametrize("task_budget", [0, 2, 5])
+@pytest.mark.parametrize("scenario", ["structured_budget", "json_budget", "structured_interrupt", "json_interrupt", "fallback_success", "all_invalid"])
+def test_task_budget_keeps_real_manager_fallback_policy(
+    monkeypatch, tmp_path, mode, task_budget, scenario
+):
     monkeypatch.chdir(tmp_path)
-    worker = Agent(name="Worker", instructions="Return DONE")
-    task = Task(name="work", description="Return DONE", agent=worker)
-    process = Process(tasks={0: task}, agents=[worker], max_retries=2)
-    calls = []
-    delays = []
-
-    def instructions(*args):
-        calls.append(1)
-        if len(calls) <= fail_count:
-            raise ValueError("invalid manager JSON")
-        return ManagerInstructions(task_id=0, agent_name="Worker", action="execute")
-
-    async def async_instructions(*args):
-        return instructions(*args)
-
-    async def sleep(delay):
-        delays.append(delay)
-
-    monkeypatch.setattr(process, "_get_manager_instructions_with_fallback", instructions)
-    monkeypatch.setattr(process, "_get_manager_instructions_with_fallback_async", async_instructions)
-    monkeypatch.setattr("praisonaiagents.process.process.time.sleep", delays.append)
-    monkeypatch.setattr("praisonaiagents.process.process.asyncio.sleep", sleep)
-    return process, calls, delays
-
-
-@pytest.mark.parametrize("exhausted", [False, True])
-def test_sync_manager_retries_and_surfaces_exhaustion(monkeypatch, tmp_path, exhausted):
-    process, calls, delays = build_process(monkeypatch, tmp_path, 5 if exhausted else 1)
-    gen = process.hierarchical()
-    manager = next(gen)
-    manager.id = 1
-    process.tasks[1] = manager
-    try:
-        if exhausted:
-            with pytest.raises(ValueError, match="invalid manager JSON"):
-                gen.send(1)
-            assert manager.status == "failed"
-        else:
-            assert gen.send(1) == 0
-        assert len(calls) == 2
-        assert delays == [1]
-    finally:
-        gen.close()
-
-
-@pytest.mark.parametrize("exhausted", [False, True])
-def test_async_manager_retries_and_surfaces_exhaustion(monkeypatch, tmp_path, exhausted):
-    process, calls, delays = build_process(monkeypatch, tmp_path, 5 if exhausted else 1)
-
-    async def run():
-        gen = process.ahierarchical()
-        manager = await anext(gen)
-        manager.id = 1
-        process.tasks[1] = manager
-        try:
-            if exhausted:
-                with pytest.raises(ValueError, match="invalid manager JSON"):
-                    await gen.asend(1)
-                assert manager.status == "failed"
-            else:
-                assert await gen.asend(1) == 0
-            assert len(calls) == 2
-            assert delays == [1]
-        finally:
-            await gen.aclose()
-
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize("mode", ["sync", "async"])
-@pytest.mark.parametrize("budget", [0, 2])
-def test_team_entry_passes_budget_to_manager(monkeypatch, tmp_path, mode, budget):
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
-    monkeypatch.chdir(tmp_path)
-    worker = Agent(name="Worker", instructions="Return DONE")
-    task = Task(name="work", description="Return DONE", agent=worker)
+    worker = Agent(name="Worker", instructions="work", output="silent")
+    task = Task(name="work", description="work", agent=worker)
+    team = AgentTeam(agents=[worker], tasks=[task], process="hierarchical",
+                     manager_llm="gpt-4o-mini", output="silent",
+                     execution=MultiAgentExecutionConfig(max_retries=task_budget))
     calls = []
+    waits = []
+    if scenario.endswith("budget"):
+        error = BudgetExceededError("manager budget exhausted")
+    elif scenario.endswith("interrupt"):
+        error = InterruptedError("manager cancelled")
+    else:
+        error = None
+    error_stage = scenario.split("_")[0] if error is not None else None
 
-    def instructions(*args):
-        calls.append(1)
-        if len(calls) == 1:
-            raise ValueError("invalid manager JSON")
-        return ManagerInstructions(task_id=0, agent_name="Worker", action="execute")
+    def respond(*, output_json=False, **kwargs):
+        stage = "json" if output_json else "structured"
+        calls.append(stage)
+        if stage == error_stage:
+            raise error
+        if scenario == "all_invalid":
+            raise ValueError("invalid manager instructions")
+        if stage == "structured":
+            return "malformed response"
+        return '{"task_id": 0, "agent_name": "Worker", "action": "stop"}'
 
-    async def achat(*args, **kwargs):
-        return "DONE"
+    class ManagerLLM:
+        def get_response(self, **kwargs):
+            assert mode != "async"
+            return respond(**kwargs)
 
-    async def sleep(delay):
-        pass
+        async def get_response_async(self, **kwargs):
+            assert mode == "async"
+            return respond(**kwargs)
 
-    monkeypatch.setattr(Agent, "chat", lambda *args, **kwargs: "DONE")
-    monkeypatch.setattr(Agent, "achat", achat)
-    monkeypatch.setattr(Process, "_get_manager_instructions_with_fallback", instructions)
-    monkeypatch.setattr("praisonaiagents.process.process.time.sleep", lambda delay: None)
-    monkeypatch.setattr("praisonaiagents.process.process.asyncio.sleep", sleep)
-    team = AgentTeam(agents=[worker], tasks=[task], process="hierarchical", output="silent",
-                     execution=MultiAgentExecutionConfig(max_retries=budget))
+    monkeypatch.setattr(Process, "_create_llm_instance", lambda self: ManagerLLM())
+
+    def complete_manager(task_id):
+        manager = team.tasks[task_id]
+        assert manager.name == "manager_task"
+        manager.status = "completed"
+        manager.async_execution = mode == "async"
+
+    async def async_sleep(delay):
+        waits.append(delay)
+
+    monkeypatch.setattr(team, "run_task", complete_manager)
+    monkeypatch.setattr("praisonaiagents.process.process.time.sleep", waits.append)
+    monkeypatch.setattr("praisonaiagents.process.process.asyncio.sleep", async_sleep)
 
     def run():
         return team.start() if mode == "sync" else asyncio.run(team.astart())
 
-    if budget == 0:
-        with pytest.raises(ValueError, match="invalid manager JSON"):
+    if error is not None:
+        with pytest.raises(type(error)) as caught:
             run()
-        assert task.status == "not started"
+        assert caught.value is error
+        assert [t.status for t in team.tasks.values() if t.name == "manager_task"] == ["failed"]
     else:
         run()
-        assert task.status == "completed"
-        assert task.result.raw == "DONE"
-    assert len(calls) == max(1, budget)
-
-
-@pytest.mark.parametrize("mode", ["sync", "async"])
-def test_large_manager_budget_caps_each_backoff(monkeypatch, tmp_path, mode):
-    process, calls, delays = build_process(monkeypatch, tmp_path, fail_count=100)
-    process.max_retries = 13
-    if mode == "sync":
-        gen = process.hierarchical()
-        manager = next(gen)
-        manager.id = 1
-        process.tasks[1] = manager
-        try:
-            with pytest.raises(ValueError, match="invalid manager JSON"):
-                gen.send(1)
-        finally:
-            gen.close()
+    if scenario == "all_invalid":
+        # These are main's existing policies, independent of worker retry caps.
+        assert calls == ["structured", "json"] * (1 if mode == "sync" else 3)
+        assert waits == ([] if mode == "sync" else [1, 2])
     else:
-        async def run():
-            gen = process.ahierarchical()
-            manager = await anext(gen)
-            manager.id = 1
-            process.tasks[1] = manager
-            try:
-                with pytest.raises(ValueError, match="invalid manager JSON"):
-                    await gen.asend(1)
-            finally:
-                await gen.aclose()
-        asyncio.run(run())
-    assert len(calls) == 13
-    assert delays == [min(2 ** attempt, 300) for attempt in range(12)]
+        assert calls == (["structured"] if error_stage == "structured" else ["structured", "json"])
+        assert waits == []
+    assert task.status == "not started"
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
