@@ -1,16 +1,8 @@
-"""max_tokens is per call; auto-continuation (documented default) must say so.
-
-Repro: model={"model": ..., "max_tokens": 20} made 4 calls (1 + 3
-continuations) and ~80 output tokens with no sign that max_tokens is not a
-ceiling. The default stays (it is documented), but the first continuation now
-warns and names the switch that makes max_tokens a hard ceiling.
-"""
+"""The output-continuation warning describes the per-call token cap."""
 import warnings
 from unittest.mock import patch
 
 import pytest
-
-from praisonaiagents.llm._continuation import OutputContinuation
 
 
 @pytest.fixture(autouse=True)
@@ -43,9 +35,15 @@ def _run(**kw):
     return out, calls
 
 
-def test_default_continues_and_warns_once_per_location():
-    with pytest.warns(UserWarning, match=r"output_continuation=False"):
+def test_default_continues_and_warns_once():
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", UserWarning)
         out, calls = _run()
+    notices = [str(w.message) for w in caught if "output_continuation=False" in str(w.message)]
+    assert len(notices) == 1
+    assert "max_tokens limits each call" in notices[0]
+    assert "up to 3" in notices[0]
+    assert out == "part1 part2 part3 part4"
     assert len(calls) == 4  # documented default: up to 3 continuations
     assert all(c.get("max_tokens") == 20 for c in calls)
 
@@ -54,10 +52,5 @@ def test_opt_out_makes_max_tokens_a_ceiling():
     with warnings.catch_warnings():
         warnings.simplefilter("error", UserWarning)
         out, calls = _run(output_continuation=False)
-    assert len(calls) == 1
-
-
-def test_take_warning_names_cap():
-    c = OutputContinuation(True)
-    with pytest.warns(UserWarning, match=r"up to 3"):
-        c.take([], "partial", True)
+    assert [c["max_tokens"] for c in calls] == [20]
+    assert out == "part1"

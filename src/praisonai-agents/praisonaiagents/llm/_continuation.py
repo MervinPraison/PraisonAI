@@ -5,9 +5,8 @@ When a final (no tool calls) assistant message stops with
 and stitches the pieces into one message, up to a small cap. Past the cap the
 existing ``length_truncated`` outcome is surfaced unchanged.
 
-``max_tokens`` therefore limits each call, not the whole answer. Set
-``ExecutionConfig(output_continuation=False)`` (or ``output_continuation=False``
-on ``LLM.get_response``) to make it a hard ceiling.
+``max_tokens`` limits each call. Disable continuation with
+``ExecutionConfig(output_continuation=False)``.
 """
 
 import warnings
@@ -46,14 +45,10 @@ class OutputContinuation:
         if not truncated or not partial or self.remaining <= 0:
             return False
         if not self.text:
-            # Python shows this once per location, so a long-form writer that
-            # relies on continuation is told once, not on every turn.
             warnings.warn(
                 "Answer cut off by the output-token limit; auto-continuing "
-                f"(up to {self.remaining} more calls). max_tokens limits each call, "
-                "not the whole answer. Set ExecutionConfig(output_continuation=False) "
-                "to make it a hard ceiling.",
-                UserWarning,
+                f"(up to {self.remaining} more calls). max_tokens limits each call. "
+                "Set ExecutionConfig(output_continuation=False) to disable continuation.",
                 stacklevel=2,
             )
         self.remaining -= 1
