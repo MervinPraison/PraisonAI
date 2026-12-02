@@ -370,19 +370,29 @@ class TestContextCompactor:
         
         assert tokens > 0
     
-    @pytest.mark.parametrize("image", [
-        {"type": "image_url", "image_url": {"url": "data:image/png;base64,example"}},
-        {"type": "image", "source": {"type": "base64", "data": "example"}},
-    ])
-    def test_compactor_counts_inline_images_against_budget(self, image):
+    @pytest.mark.parametrize("image_type", ["image_url", "image"])
+    @pytest.mark.parametrize("payload", ["AAAA", "AAAA" * 10_000])
+    def test_compactor_counts_inline_images_against_budget(self, image_type, payload):
+        from praisonaiagents.context.store import ContextStoreImpl
         from praisonaiagents.context.tokens import estimate_message_tokens
 
+        image = (
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{payload}"}}
+            if image_type == "image_url"
+            else {"type": "image", "source": {"type": "base64", "data": payload}}
+        )
         compactor = ContextCompactor(max_tokens=120, preserve_recent=1)
         text_only = {"role": "user", "content": [{"type": "text", "text": "Screenshot"}]}
         with_image = {"role": "user", "content": [*text_only["content"], image]}
         context_image_tokens = estimate_message_tokens(with_image) - estimate_message_tokens(text_only)
         compacted_image_tokens = compactor.count_message_tokens(with_image) - compactor.count_message_tokens(text_only)
-        assert compacted_image_tokens == context_image_tokens > 0
+        store = ContextStoreImpl()
+        for agent_id, message in (("text", text_only), ("image", with_image)):
+            mutator = store.get_mutator(agent_id)
+            mutator.append(message)
+            mutator.commit()
+        store_image_tokens = store.get_view("image").get_token_count() - store.get_view("text").get_token_count()
+        assert compacted_image_tokens == context_image_tokens == store_image_tokens == 85
         assert not compactor.needs_compaction([with_image])
         assert compactor.needs_compaction([with_image, with_image])
 
