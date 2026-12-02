@@ -164,7 +164,13 @@ class OAuthCallbackHandler:
         """
         with self._lock:
             return self._callbacks.get(state)
-    
+
+    def _register_waiter(self, state: str) -> threading.Event:
+        with self._lock:
+            if state not in self._events:
+                self._events[state] = threading.Event()
+            return self._events[state]
+
     def wait_for_callback(self, state: str, timeout: float = 300.0) -> str:
         """
         Wait for an OAuth callback with the given state.
@@ -183,6 +189,8 @@ class OAuthCallbackHandler:
             RuntimeError: If the authorization server returned an OAuth error
             ValueError: If state doesn't match
         """
+        # Register before reading stored results so a callback can always wake us.
+        event = self._register_waiter(state)
         err = self.get_error(state)
         if err:
             raise RuntimeError(f"OAuth authorization failed: {err}")
@@ -191,12 +199,6 @@ class OAuthCallbackHandler:
         code = self.get_code(state)
         if code:
             return code
-        
-        # Create event for this state
-        with self._lock:
-            if state not in self._events:
-                self._events[state] = threading.Event()
-            event = self._events[state]
         
         # Wait for callback
         if not event.wait(timeout=timeout):
@@ -237,6 +239,7 @@ class OAuthCallbackHandler:
             RuntimeError: If the authorization server returned an OAuth error
             ValueError: If state doesn't match
         """
+        event = self._register_waiter(state)
         err = self.get_error(state)
         if err:
             raise RuntimeError(f"OAuth authorization failed: {err}")
@@ -245,12 +248,6 @@ class OAuthCallbackHandler:
         code = self.get_code(state)
         if code:
             return code
-        
-        # Create event for this state
-        with self._lock:
-            if state not in self._events:
-                self._events[state] = threading.Event()
-            event = self._events[state]
         
         # Poll for callback with async sleep
         start_time = asyncio.get_event_loop().time()

@@ -79,31 +79,27 @@ def _check_key(check: dict) -> Optional[str]:
     return f"{workflow}/{name}" if workflow else name
 
 
-def _normalize_allowed_authors(allowed_authors: Optional[Iterable[str]]) -> Optional[frozenset]:
-    """Normalize an author allowlist (lowercased, leading '@' stripped), or None when unrestricted."""
-    if allowed_authors is None:
+def _login(value: str) -> str:
+    return value.strip().removeprefix("@").strip().lower()
+
+
+def _normalize_allowed_authors(values: Optional[Iterable[str]]) -> Optional[frozenset[str]]:
+    if values is None:
         return None
-    normalized = frozenset(
-        a.strip().lstrip("@").lower()
-        for raw in allowed_authors
-        for a in str(raw).split(",")
-        if a.strip().lstrip("@")
-    )
-    return normalized
+    if isinstance(values, str):
+        values = (values,)
+    return frozenset(login for value in values for part in value.split(",") if (login := _login(part)))
 
 
 def _comment_author(item: dict) -> str:
     author = item.get("author")
-    if isinstance(author, dict):
-        return (author.get("login") or "").strip().lower()
-    if isinstance(author, str):
-        return author.strip().lstrip("@").lower()
-    return ""
+    return _login(author.get("login") or "") if isinstance(author, dict) else ""
 
 
 def _parse_pr_comments(
     comments: list,
-    allowed_authors: Optional[frozenset] = None,
+    allowed_authors: Optional[frozenset[str]],
+    attempt_authors: frozenset[str],
 ) -> Tuple[bool, str, Dict[str, int], List[Tuple[str, str]]]:
     """Extract stop state, stateless CI attempt counts, and pending @praisonai directives."""
     stopped, stop_reason = False, ""
@@ -115,7 +111,8 @@ def _parse_pr_comments(
         body = (item.get("body") or "").strip()
         if not body:
             continue
-        for match in _ATTEMPT_RE.finditer(body):
+        author = _comment_author(item)
+        if author in attempt_authors and (match := _ATTEMPT_RE.match(body.split("\n", 1)[0])):
             key = match.group("key").strip()
             attempts[key] = attempts.get(key, 0) + 1
         # Ignore our own steward status comments when scanning for @praisonai commands
@@ -124,7 +121,7 @@ def _parse_pr_comments(
         mention = _MENTION_RE.search(body)
         if not mention:
             continue
-        if allowed_authors is not None and _comment_author(item) not in allowed_authors:
+        if allowed_authors is not None and author not in allowed_authors:
             continue
         cmd = mention.group(1).strip()
         first = (cmd.split(None, 1)[0].lower() if cmd else "")
@@ -173,14 +170,6 @@ def read_pr_state(
         for lb in (view.get("labels") or [])
         if isinstance(lb, dict) and lb.get("name")
     }
-    stopped, stop_reason, prior_attempts, directives = _parse_pr_comments(
-        view.get("comments") or [],
-        allowed_authors=allowed,
-    )
-    if hit := (labels & _STOP_LABELS):
-        stopped = True
-        stop_reason = f"stopped by '{sorted(hit)[0]}' label"
-
     # owner/name from the PR's own URL, not gh's {owner}/{repo} (the cwd repo), so a PR URL from another repo works.
     owner, name = view["url"].split("/")[3:5]
     gql_args = ("api", "graphql", "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"number={view['number']}")
@@ -193,8 +182,16 @@ def read_pr_state(
     if data is None:
         # Installation tokens (GitHub Actions GITHUB_TOKEN) cannot query `viewer`; retry without `viewer`.
         data = _gh(run, "api", "graphql", "-f", f"query={_THREADS_QUERY_NO_VIEWER}", *gql_args[2:])["data"]
-    viewer_login = ((data.get("viewer") or {}).get("login") or "").strip()
-    skip_authors = ({viewer_login} if viewer_login else set(_BOT_LOGINS))
+    viewer_login = _login((data.get("viewer") or {}).get("login") or "")
+    skip_authors = {viewer_login} if viewer_login else _BOT_LOGINS
+    attempt_authors = _BOT_LOGINS | ({viewer_login} if viewer_login else set())
+    stopped, stop_reason, prior_attempts, directives = _parse_pr_comments(
+        view.get("comments") or [], allowed, attempt_authors,
+    )
+    if hit := labels & _STOP_LABELS:
+        stopped = True
+        stop_reason = f"stopped by '{sorted(hit)[0]}' label"
+
     threads = []
     for node in data["repository"]["pullRequest"]["reviewThreads"]["nodes"]:
         if not node["comments"]["nodes"]:
@@ -202,9 +199,10 @@ def read_pr_state(
         last = node["comments"]["nodes"][-1]
         author = (last.get("author") or {}).get("login", "")
         last_body = (last.get("body") or "").strip()
-        if allowed is not None and author.strip().lower() not in allowed:
+        login = _login(author)
+        if allowed is not None and login not in allowed:
             continue
-        if not node["isResolved"] and not node["isOutdated"] and author not in skip_authors and not last_body.startswith("Steward "):
+        if not node["isResolved"] and not node["isOutdated"] and login not in skip_authors and not last_body.startswith("Steward "):
             threads.append(Thread(node["id"], node["path"], node.get("line"), author, last.get("body", "")))
     return PRState(
         view["number"],

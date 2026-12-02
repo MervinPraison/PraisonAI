@@ -10,6 +10,7 @@ from typing import List, Optional
 from ..registry import register_tool
 
 logger = logging.getLogger(__name__)
+_READ_ONLY = {"readOnlyHint": True, "destructiveHint": False}
 
 
 def _cap(name: str):
@@ -21,7 +22,7 @@ def register_capability_tools() -> None:
     """Register all capability-based MCP tools."""
     
     # Audio tools
-    @register_tool("praisonai.audio.transcribe", read_only_hint=True, destructive_hint=False, idempotent_hint=True)
+    @register_tool("praisonai.audio.transcribe", annotations=_READ_ONLY)
     def audio_transcribe(
         file_path: str,
         model: str = "whisper-1",
@@ -62,7 +63,7 @@ def register_capability_tools() -> None:
         return str(result)
     
     # Embedding tools
-    @register_tool("praisonai.embed.create", read_only_hint=True, destructive_hint=False, idempotent_hint=True)
+    @register_tool("praisonai.embed.create", annotations=_READ_ONLY)
     def embed_create(
         text: str,
         model: str = "text-embedding-3-small",
@@ -75,7 +76,7 @@ def register_capability_tools() -> None:
         return str(result)
     
     # Moderation tools
-    @register_tool("praisonai.moderate.check", read_only_hint=True, destructive_hint=False, idempotent_hint=True)
+    @register_tool("praisonai.moderate.check", annotations=_READ_ONLY)
     def moderate_check(text: str) -> str:
         """Check content for policy violations."""
         moderate = _cap("moderate")
@@ -86,7 +87,7 @@ def register_capability_tools() -> None:
         return str(result)
     
     # Chat completion
-    @register_tool("praisonai.chat.completion", read_only_hint=True, destructive_hint=False)
+    @register_tool("praisonai.chat.completion", annotations=_READ_ONLY)
     def chat_completion(
         message: str,
         model: str = "gpt-4o-mini",
@@ -104,7 +105,7 @@ def register_capability_tools() -> None:
         return str(result)
     
     # Rerank
-    @register_tool("praisonai.rerank", read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
+    @register_tool("praisonai.rerank", annotations=_READ_ONLY)
     def rerank_documents(
         query: str,
         documents: List[str],
@@ -117,7 +118,7 @@ def register_capability_tools() -> None:
         return str(result)
     
     # RAG
-    @register_tool("praisonai.rag.query", read_only_hint=True, destructive_hint=False, idempotent_hint=True)
+    @register_tool("praisonai.rag.query", annotations=_READ_ONLY)
     def rag_query(
         query: str,
         collection: str = "default",
@@ -128,7 +129,7 @@ def register_capability_tools() -> None:
         return str(result)
     
     # Search
-    @register_tool("praisonai.search", read_only_hint=True, destructive_hint=False, idempotent_hint=True)
+    @register_tool("praisonai.search", annotations=_READ_ONLY)
     def search_web(query: str) -> str:
         """Search the web."""
         search = _cap("search")
@@ -136,7 +137,7 @@ def register_capability_tools() -> None:
         return str(result)
     
     # Guardrails
-    @register_tool("praisonai.guardrails.check", read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
+    @register_tool("praisonai.guardrails.check", annotations=_READ_ONLY)
     def guardrails_check(
         text: str,
         guardrail_name: str = "default",

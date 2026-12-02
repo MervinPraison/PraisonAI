@@ -164,7 +164,7 @@ class TestLegacyCredentialPurge:
         _run_auth(self._remote(), storage, provider, None)
 
         # The provider ran a real exchange...
-        provider.ensure_authenticated.assert_called_once()
+        provider.ensure_authenticated.assert_called_once_with(timeout=1.0, callback_timeout=1.0)
         # ...and the fabricated entry was cleared before delegation.
         entry = storage.get("srv")
         if entry:
@@ -273,9 +273,11 @@ class TestManualPasteCodeFlow:
             )
 
         provider.begin_auth.assert_called_once_with(
-            redirect_uri="https://praison.ai/oauth-callback"
+            redirect_uri="https://praison.ai/oauth-callback", timeout=30.0,
         )
-        provider.finish_auth.assert_called_once_with(pending, "code-77", state="st-99")
+        provider.finish_auth.assert_called_once_with(
+            pending, "code-77", state="st-99", timeout=30.0,
+        )
         provider.ensure_authenticated.assert_not_called()
 
 

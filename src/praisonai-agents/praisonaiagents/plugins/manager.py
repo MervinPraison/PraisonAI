@@ -340,7 +340,7 @@ class PluginManager:
 
     def unregister(self, name: str) -> bool:
         """
-        Unregister a plugin.
+        Unregister a plugin and remove its runtime hooks.
         
         Args:
             name: The plugin name
@@ -352,6 +352,10 @@ class PluginManager:
             plugin = self._plugins.get(name)
             if plugin is None:
                 return False
+            try:
+                self.unwire_from_hook_registry(name)
+            except Exception:
+                logger.debug("Failed to unwire plugin %r during unregister", name, exc_info=True)
             del self._plugins[name]
             self._enabled.pop(name, None)
             self._initializing.discard(name)

@@ -1,58 +1,61 @@
-"""Unit tests for MCP 2025-11-25 annotation hints on register_tool and capability tools."""
-
-from __future__ import annotations
-
-
-def test_register_tool_forwards_behavior_hints():
-    from praisonai_mcp.mcp_server.registry import MCPToolRegistry
-
-    reg = MCPToolRegistry()
-
-    def _fn(x: str) -> str:
-        """Read-only lookup."""
-        return x
-
-    reg.register(
-        name="custom.read",
-        handler=_fn,
-        read_only_hint=True,
-        destructive_hint=False,
-        idempotent_hint=True,
-        open_world_hint=False,
-    )
-    schema = reg.get("custom.read").to_mcp_schema()
-    ann = schema["annotations"]
-    assert ann["readOnlyHint"] is True
-    assert ann["destructiveHint"] is False
-    assert ann["idempotentHint"] is True
-    assert ann["openWorldHint"] is False
-
-    # Default remains fail-closed (destructive=True, readOnly=False).
-    reg.register(name="custom.default", handler=_fn)
-    ann_default = reg.get("custom.default").to_mcp_schema()["annotations"]
-    assert ann_default["readOnlyHint"] is False
-    assert ann_default["destructiveHint"] is True
+from praisonai_mcp.mcp_server import registry
+from praisonai_mcp.mcp_server.adapters.capabilities import register_capability_tools
 
 
-def test_read_only_capability_tools_expose_accurate_annotations():
-    from praisonai_mcp.mcp_server.adapters.capabilities import register_capability_tools
-    from praisonai_mcp.mcp_server.registry import get_tool_registry
+def test_registration_honors_boolean_annotations_and_preserves_other_metadata():
+    tools = registry.MCPToolRegistry()
+    hints = {
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+        "custom": "metadata",
+    }
+    tools.register("custom.lookup", lambda: None, annotations=hints)
+    tools.register("custom.default", lambda: None)
+    tools.register("custom.invalid", lambda: None, annotations={
+        "readOnlyHint": "false",
+        "destructiveHint": 0,
+        "idempotentHint": 1,
+        "openWorldHint": None,
+    })
 
+    assert tools.get("custom.lookup").to_mcp_schema()["annotations"] == hints
+    defaults = {
+        "readOnlyHint": False,
+        "destructiveHint": True,
+        "idempotentHint": False,
+        "openWorldHint": True,
+    }
+    for name in ("custom.default", "custom.invalid"):
+        assert tools.get(name).to_mcp_schema()["annotations"] == defaults
+    matches, _, _ = tools.search(read_only=True)
+    assert [tool["name"] for tool in matches] == ["custom.lookup"]
+
+
+def test_capability_registration_marks_provider_backed_reads(monkeypatch):
+    tools = registry.MCPToolRegistry()
+    monkeypatch.setattr(registry, "_tool_registry", tools)
     register_capability_tools()
-    reg = get_tool_registry()
 
-    for name in (
+    reads = {
+        "praisonai.audio.transcribe",
+        "praisonai.embed.create",
+        "praisonai.moderate.check",
+        "praisonai.chat.completion",
+        "praisonai.rerank",
         "praisonai.rag.query",
         "praisonai.search",
         "praisonai.guardrails.check",
-        "praisonai.rerank",
-        "praisonai.moderate.check",
-        "praisonai.embed.create",
-        "praisonai.audio.transcribe",
-        "praisonai.chat.completion",
-    ):
-        tool = reg.get(name)
-        assert tool is not None, f"missing capability tool {name}"
-        ann = tool.to_mcp_schema()["annotations"]
-        assert ann["readOnlyHint"] is True, f"{name} should be readOnlyHint=True"
-        assert ann["destructiveHint"] is False, f"{name} should be destructiveHint=False"
+    }
+    matches, _, _ = tools.search(read_only=True)
+    assert {tool["name"] for tool in matches} == reads
+    for tool in matches:
+        annotations = tool["annotations"]
+        assert annotations["readOnlyHint"] is True
+        assert annotations["destructiveHint"] is False
+        assert annotations["openWorldHint"] is True
+
+    image_hints = tools.get("praisonai.images.generate").to_mcp_schema()["annotations"]
+    assert image_hints["readOnlyHint"] is False
+    assert image_hints["destructiveHint"] is True

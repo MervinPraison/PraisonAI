@@ -174,10 +174,6 @@ class MCPToolRegistry:
         input_schema: Optional[Dict[str, Any]] = None,
         output_schema: Optional[Dict[str, Any]] = None,
         annotations: Optional[Dict[str, Any]] = None,
-        read_only_hint: bool = False,
-        destructive_hint: bool = True,
-        idempotent_hint: bool = False,
-        open_world_hint: bool = True,
     ) -> None:
         """Register a tool."""
         if description is None:
@@ -188,17 +184,18 @@ class MCPToolRegistry:
         if input_schema is None:
             input_schema = self._generate_input_schema(handler)
         
+        hints = dict(annotations) if annotations is not None else {}
         self._tools[name] = MCPToolDefinition(
             name=name,
             description=description,
             handler=handler,
             input_schema=input_schema,
             output_schema=output_schema,
-            annotations=annotations,
-            read_only_hint=read_only_hint,
-            destructive_hint=destructive_hint,
-            idempotent_hint=idempotent_hint,
-            open_world_hint=open_world_hint,
+            annotations=hints if annotations is not None else None,
+            read_only_hint=hints.get("readOnlyHint") is True,
+            destructive_hint=hints.get("destructiveHint") is not False,
+            idempotent_hint=hints.get("idempotentHint") is True,
+            open_world_hint=hints.get("openWorldHint") is not False,
         )
         logger.debug(f"Registered MCP tool: {name}")
     
@@ -668,10 +665,6 @@ def register_tool(
     input_schema: Optional[Dict[str, Any]] = None,
     output_schema: Optional[Dict[str, Any]] = None,
     annotations: Optional[Dict[str, Any]] = None,
-    read_only_hint: bool = False,
-    destructive_hint: bool = True,
-    idempotent_hint: bool = False,
-    open_world_hint: bool = True,
 ) -> Union[Callable, None]:
     """
     Register a tool with the global registry.
@@ -695,10 +688,6 @@ def register_tool(
             input_schema=input_schema,
             output_schema=output_schema,
             annotations=annotations,
-            read_only_hint=read_only_hint,
-            destructive_hint=destructive_hint,
-            idempotent_hint=idempotent_hint,
-            open_world_hint=open_world_hint,
         )
         return fn
     

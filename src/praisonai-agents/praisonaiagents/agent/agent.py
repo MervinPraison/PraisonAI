@@ -54,7 +54,7 @@ _lazy_import_lock = threading.Lock()
 # mode wins.
 _output_mode_lock = threading.Lock()
 _llm_module = None
-_RULES_NOTICE_SEEN: set = set()  # rule-name sets already announced (issue #6257)
+_RULES_NOTICE_SEEN: set[tuple[tuple[str, ...], int]] = set()
 _hooks_module = None
 _stream_emitter_class = None
 
@@ -5097,6 +5097,9 @@ Summary:"""
         Returns:
             RulesManager instance or None if not available
         """
+        # rules=False means no discovery at all, not just no injection.
+        if not getattr(self, "_rules_enabled", True):
+            return None
         if not self._rules_manager_initialized:
             self._init_rules_manager()
         return self._rules_manager
@@ -5136,14 +5139,7 @@ Summary:"""
             # Keep explicit registrations so an initially empty glob can gain
             # matches on reload. Zero-config runs still avoid injection cost.
             stats = self._rules_manager.get_stats()
-            if stats["total_rules"] > 0:
-                # Only rules injected without a file/@mention; warn once per set so
-                # the notice is visible under default logging without repeating per agent.
-                names = ", ".join(sorted({r.name for r in self._rules_manager.get_active_rules()}))
-                if names and names not in _RULES_NOTICE_SEEN:
-                    _RULES_NOTICE_SEEN.add(names)
-                    logger.warning(f"Applied rules: {names} (pass rules=False to turn off)")
-            elif not extra_files:
+            if stats["total_rules"] == 0 and not extra_files:
                 self._rules_manager = None
         except ImportError:
             logger.debug("RulesManager not available")
@@ -5163,7 +5159,8 @@ Summary:"""
         Returns:
             Formatted rules context string
         """
-        if not self.rules_manager:
+        manager = self.rules_manager
+        if manager is None:
             return ""
         
         # Honour char budget from RulesConfig if provided
@@ -5171,7 +5168,21 @@ Summary:"""
         kwargs = {"file_path": file_path, "include_manual": include_manual}
         if char_budget is not None:
             kwargs["max_chars"] = char_budget
-        return self.rules_manager.build_rules_context(**kwargs)
+        context, sources = manager._build_rules_context(**kwargs)
+        if sources and file_path is None and not include_manual:
+            from ..context.tokens import estimate_tokens_heuristic
+
+            files = tuple(sorted(set(sources)))
+            tokens = estimate_tokens_heuristic(context)
+            notice_key = (files, tokens)
+            if notice_key not in _RULES_NOTICE_SEEN:
+                _RULES_NOTICE_SEEN.add(notice_key)
+                logger.warning(
+                    "Applied rules: %s (~%s tokens of default prompt context, "
+                    "pass rules=False to turn off)",
+                    ", ".join(files), f"{tokens:,}",
+                )
+        return context
     
     def _init_memory(self, memory, user_id: Optional[str] = None):
         """
