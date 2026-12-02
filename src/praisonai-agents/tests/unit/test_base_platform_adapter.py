@@ -210,6 +210,20 @@ class TestCapabilityContract:
         assert any("supports_edit" in v for v in violations)
         assert any("supports_delete" in v for v in violations)
 
+    def test_explicit_reaction_support_requires_a_backing_method(self):
+        from praisonaiagents.bots import verify_capability_contract
+
+        class Unbacked(RecordingBot):
+            capabilities = PlatformCapabilities.from_dict({"supports_reactions": True})
+
+        class Backed(Unbacked):
+            async def add_reaction(self, channel_id, message_id, emoji):
+                return True
+
+        violations = verify_capability_contract(Unbacked())
+        assert any("supports_reactions" in v and "add_reaction" in v for v in violations)
+        assert verify_capability_contract(Backed()) == []
+
     def test_enforce_raises_capability_contract_error(self):
         from praisonaiagents.bots import (
             CapabilityContractError,

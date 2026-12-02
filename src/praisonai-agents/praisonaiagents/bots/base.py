@@ -87,17 +87,16 @@ class CapabilityContractError(RuntimeError, PraisonAIError):
     """
 
 
-#: Maps each verifiable ``PlatformCapabilities`` flag to the adapter method that
-#: must be overridden (i.e. not left as the ``BasePlatformAdapter`` default) to
-#: back it. A flag set ``True`` with its backing method still inherited from the
-#: base is a broken promise and fails :func:`verify_capability_contract`.
+#: Maps each verifiable ``PlatformCapabilities`` flag to its adapter method.
+#: Setting a flag to ``True`` requires a callable implementation for that method
+#: beyond any ``BasePlatformAdapter`` default.
 #:
-#: Only flags whose backing is a concrete, default-implemented base method are
-#: listed here; purely informational descriptors (e.g.
-#: ``supports_idempotency_token``) carry no method obligation and are omitted.
+#: Purely informational descriptors (e.g. ``supports_idempotency_token``) carry
+#: no method obligation.
 CAPABILITY_BACKING: Dict[str, str] = {
     "supports_edit": "edit_message",
     "supports_delete": "delete_message",
+    "supports_reactions": "add_reaction",
 }
 
 

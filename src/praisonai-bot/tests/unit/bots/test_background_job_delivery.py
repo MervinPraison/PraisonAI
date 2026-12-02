@@ -1,17 +1,20 @@
-"""Issue #2537 — completed background job delivery routing.
-
-Exercises ``BotOS.on_background_job_complete`` / ``_deliver_job_text`` against a
-real ``DeliveryRouter`` over a fake BotOS, verifying the reviewer-flagged
-behaviours: the ``deliver="all"`` broadcast token fans out to every home
-channel and a threaded origin preserves its ``thread_id``.
-"""
+"""Background and scheduled jobs deliver results through the real router."""
 
 from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 from praisonai_bot.bots.botos import BotOS
 from praisonai_bot.bots.delivery import DeliveryRouter
+from praisonaiagents.scheduler.models import DeliveryTarget
+
+
+@pytest.fixture(autouse=True)
+def isolated_delivery_directory(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "praisonai"))
 
 
 def _make_router(homes):
@@ -22,8 +25,8 @@ def _make_router(homes):
         def __init__(self, platform):
             self._platform = platform
 
-        async def send_message(self, channel_id, text):
-            sent.append((self._platform, channel_id, text))
+        async def send_message(self, channel_id, text, thread_id=None):
+            sent.append((self._platform, channel_id, text, thread_id))
 
     bots = {p: FakeBot(p) for p in homes}
 
@@ -35,9 +38,6 @@ def _make_router(homes):
             return list(bots)
 
     router = DeliveryRouter(FakeBotOS())
-    router.directory._home_channels = {}
-    router.directory._aliases = {}
-    router.directory._observed = {}
     for platform, channel in homes.items():
         router.directory.set_home_channel(platform, channel)
     return router, sent
@@ -100,7 +100,7 @@ def test_deliver_origin_delivers_to_origin_channel():
     )
 
     assert delivered is True
-    assert sent == [("telegram", "123", "hi")]
+    assert sent == [("telegram", "123", "hi", "t-9")]
 
 
 def test_no_deliver_target_is_pull_only():
@@ -133,3 +133,47 @@ def test_job_completed_hook_receives_origin_session_id():
 
     assert captured.get("session_id") == "sess-42"
     assert captured.get("thread_id") == "t-9"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("delivery", "origin", "destinations"),
+    [
+        (DeliveryTarget.parse("all"), None, [("slack", "222", None), ("telegram", "111", None)]),
+        (DeliveryTarget.parse("telegram"), None, [("telegram", "111", None)]),
+        (
+            DeliveryTarget(channel="telegram", channel_id="555", deliver="origin"),
+            DeliveryTarget.parse("telegram:999:origin-thread"),
+            [("telegram", "999", "origin-thread")],
+        ),
+        (
+            DeliveryTarget.parse("telegram:555:t-9"),
+            DeliveryTarget.parse("telegram:999:origin-thread"),
+            [("telegram", "555", "t-9")],
+        ),
+        (
+            DeliveryTarget(channel="telegram", channel_id="555", thread_id="legacy"),
+            DeliveryTarget.parse("telegram:999:origin-thread"),
+            [("telegram", "555", "legacy")],
+        ),
+        (None, None, []),
+    ],
+    ids=["all", "platform", "origin", "explicit", "legacy", "pull-only"],
+)
+async def test_scheduled_job_delivers_to_resolved_destination(delivery, origin, destinations):
+    router, sent = _make_router({"telegram": "111", "slack": "222"})
+    os_like = _bind_botos(router)
+    agent = SimpleNamespace(name="fixture", chat=lambda message: "report ready")
+    os_like._bots = {"fixture": SimpleNamespace(get_agent=lambda: agent)}
+    os_like._enforce_pinned_model = lambda job, agent: None
+    job = SimpleNamespace(
+        name="daily", message="Build report", agent_id="fixture", delivery=delivery, origin=origin,
+    )
+
+    result, delivered = await BotOS._execute_schedule_job(os_like, job)
+
+    assert result == "report ready"
+    assert delivered is bool(destinations)
+    assert sorted(sent) == [
+        (platform, channel, result, thread) for platform, channel, thread in destinations
+    ]

@@ -40,7 +40,8 @@ class SqlitePushStore:
     guarantee survives a gateway restart without any external service. Each
     row records the recipient ``client_id`` alongside the event so pending
     deliveries can be reconstructed on startup; each is evicted on ack or once
-    older than ``message_ttl``.
+    older than ``message_ttl``. Exhausted deliveries are marked terminal and
+    retained until the existing TTL cleanup.
     """
 
     def __init__(self, path: Union[str, Path] = _DEFAULT_SQLITE_PATH) -> None:
@@ -61,12 +62,14 @@ class SqlitePushStore:
 
     def _init_schema(self) -> None:
         with self._lock, closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS push_delivery (
                     event_id TEXT PRIMARY KEY,
                     client_id TEXT,
                     ts REAL NOT NULL,
-                    payload TEXT NOT NULL
+                    payload TEXT NOT NULL,
+                    dead_lettered_at REAL
                 )
             """)
             conn.execute("CREATE INDEX IF NOT EXISTS idx_push_ts ON push_delivery(ts)")
@@ -78,6 +81,8 @@ class SqlitePushStore:
             }
             if "client_id" not in cols:
                 conn.execute("ALTER TABLE push_delivery ADD COLUMN client_id TEXT")
+            if "dead_lettered_at" not in cols:
+                conn.execute("ALTER TABLE push_delivery ADD COLUMN dead_lettered_at REAL")
             conn.commit()
 
     def put(
@@ -104,6 +109,16 @@ class SqlitePushStore:
             )
             conn.commit()
 
+    def mark_dead_letter(self, event_id: str, client_id: str) -> None:
+        """Persist a terminal state for the stored recipient of this event."""
+        with self._lock, closing(self._connect()) as conn:
+            conn.execute(
+                "UPDATE push_delivery SET dead_lettered_at = ? "
+                "WHERE event_id = ? AND client_id = ? AND dead_lettered_at IS NULL",
+                (time.time(), event_id, client_id),
+            )
+            conn.commit()
+
     def evict_expired(self, cutoff: float, keep: Optional[set] = None) -> int:
         """Delete events older than ``cutoff`` (unless still in ``keep``)."""
         with self._lock, closing(self._connect()) as conn:
@@ -122,14 +137,15 @@ class SqlitePushStore:
             return purged
 
     def load_all(self) -> List[tuple]:
-        """Return all persisted ``(client_id, GatewayEvent)`` (for crash replay).
+        """Return the live persisted ``(client_id, GatewayEvent)`` for crash replay.
 
         ``client_id`` is ``None`` for rows persisted without a recipient (e.g.
         via ``store_message`` outside a tracked delivery, or legacy rows).
         """
         with self._lock, closing(self._connect()) as conn:
             rows = conn.execute(
-                "SELECT client_id, payload FROM push_delivery ORDER BY ts ASC"
+                "SELECT client_id, payload FROM push_delivery "
+                "WHERE dead_lettered_at IS NULL ORDER BY ts ASC"
             ).fetchall()
         events: List[tuple] = []
         for client_id, payload in rows:
@@ -421,6 +437,27 @@ class DeliveryGuaranteeManager:
     # Internal
     # ------------------------------------------------------------------
 
+    async def _mark_dead_letter(self, client_id: str, event_id: str, pending: PendingDelivery) -> None:
+        with self._lock:
+            if self._pending_acks.get(client_id, {}).get(event_id) is not pending:
+                return
+
+        if self._sqlite_store is not None:
+            await asyncio.to_thread(self._sqlite_store.mark_dead_letter, event_id, client_id)
+
+        with self._lock:
+            client_pending = self._pending_acks.get(client_id)
+            if client_pending is None or client_pending.get(event_id) is not pending:
+                return
+            del client_pending[event_id]
+            if not client_pending:
+                del self._pending_acks[client_id]
+
+        logger.warning(
+            "Dead letter: event %s for client %s after %d retries",
+            event_id, client_id, pending.retry_count,
+        )
+
     async def _run_sweeper(self) -> None:
         """Background task that retries unacknowledged messages."""
         while True:
@@ -437,7 +474,7 @@ class DeliveryGuaranteeManager:
                             if now < pending.next_retry_at:
                                 continue
                             if pending.retry_count >= self._config.max_retries:
-                                dead_letters.append((cid, eid))
+                                dead_letters.append((cid, eid, pending))
                             else:
                                 retry_targets.append((cid, eid, pending))
 
@@ -461,16 +498,8 @@ class DeliveryGuaranteeManager:
                     )
 
                 # Process dead letters
-                for cid, eid in dead_letters:
-                    with self._lock:
-                        client_pending = self._pending_acks.get(cid, {})
-                        client_pending.pop(eid, None)
-                        if not client_pending and cid in self._pending_acks:
-                            del self._pending_acks[cid]
-                    logger.warning(
-                        "Dead letter: event %s for client %s after %d retries",
-                        eid, cid, self._config.max_retries,
-                    )
+                for cid, eid, pending in dead_letters:
+                    await self._mark_dead_letter(cid, eid, pending)
 
                 # Periodic purge of old acknowledged messages
                 await self.purge_acknowledged(self._config.message_ttl)
