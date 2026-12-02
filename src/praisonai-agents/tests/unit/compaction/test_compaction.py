@@ -650,7 +650,6 @@ class TestCompactionSummaryDurability:
     @pytest.mark.parametrize("method", ["chat", "achat"])
     def test_repeated_compactions_advance_one_bounded_checkpoint(self, tmp_path, monkeypatch, method):
         from praisonaiagents import Agent, MemoryConfig
-        from praisonaiagents.compaction.recap import RECAP_MAX_CHARS
         from praisonaiagents.context.policy import ContextCompactionPolicy
         from praisonaiagents.session import store
 
@@ -664,22 +663,23 @@ class TestCompactionSummaryDurability:
         for i in range(6):
             transcript.add_user_message("conversation", f"Fact {i}: " + "first activity " * 200)
 
-        policy = ContextCompactionPolicy(strategy="summarise", trigger_at=.6,
-                                         target_utilization=.35, preserve_last_n_turns=1)
+        policy = ContextCompactionPolicy(strategy="summarise", trigger_at=.18,
+                                         target_utilization=.15, preserve_last_n_turns=1)
+        compactor = ContextCompactor(max_tokens=750)
         agent = Agent(name="reader", instructions="A test agent.", llm="openai/gpt-4",
                       api_key="test", output="silent", memory=MemoryConfig(session_id="conversation"),
-                      execution=ExecutionConfig(context_compaction=policy, max_context_tokens=750))
+                      execution=ExecutionConfig(context_compaction=policy, max_context_tokens=compactor.max_tokens))
         monkeypatch.setattr(agent.llm_instance, "get_response", Mock(return_value="answer"))
         monkeypatch.setattr(agent.llm_instance, "get_response_async", AsyncMock(return_value="answer"))
 
         cursors = [1]
         for i in range(6):
-            answer = getattr(agent, method)(f"Next fact {i}: " + "new activity " * 400, stream=False)
+            answer = getattr(agent, method)(f"Next fact {i}:" + " abc" * 400, stream=False)
             assert (asyncio.run(answer) if method == "achat" else answer) == "answer"
             checkpoint = transcript.get_session("conversation").last_compaction
             cursors.append(checkpoint.message_index)
             assert prior in checkpoint.summary
-            assert len(checkpoint.summary) <= RECAP_MAX_CHARS
+            assert compactor.estimate_tokens(checkpoint.summary) <= compactor.max_tokens
 
         assert all(next_cursor > cursor for cursor, next_cursor in zip(cursors, cursors[1:])), cursors
         assert len(transcript.get_working_history("conversation")) < 5
@@ -716,6 +716,28 @@ class TestCompactionSummaryDurability:
         compacted, result = ContextCompactor(max_tokens=40, preserve_recent=1).compact(messages)
         assert len(compacted) < len(messages)
         ChatMixin._persist_compaction_checkpoint(owner, result, messages, compacted, captured)
+        assert store.get_working_history("s") == messages
+
+    def test_checkpoint_keeps_previous_recap_and_tail_when_over_budget(self, tmp_path):
+        from types import SimpleNamespace
+
+        from praisonaiagents.agent.chat_mixin import ChatMixin
+        from praisonaiagents.session.store import DefaultSessionStore
+
+        store = DefaultSessionStore(session_dir=str(tmp_path))
+        store.add_user_message("s", "first turn")
+        store.append_compaction_checkpoint("s", "Old detail. " * 40 + "Prior deadline is Friday.")
+        store.add_user_message("s", "New detail. " * 70 + "Retain this pending decision.")
+        store.add_assistant_message("s", "latest")
+        before = store.get_session("s").to_dict()
+        messages, view = store._working_history_view("s")
+        captured = ("s", view, view.checkpoint)
+        owner = SimpleNamespace(_session_store=store, _session_id="s", _compaction_view=captured)
+        compactor = ContextCompactor(max_tokens=100, preserve_recent=1, strategy=CompactionStrategy.SUMMARIZE)
+        compacted, result = compactor.compact(messages)
+        assert result.summary and result.compacted_tokens > compactor.max_tokens
+        ChatMixin._persist_compaction_checkpoint(owner, result, messages, compacted, captured, compactor)
+        assert store.get_session("s").to_dict() == before
         assert store.get_working_history("s") == messages
 
     def test_disabled_is_noop(self):

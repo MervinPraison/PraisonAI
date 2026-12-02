@@ -1995,6 +1995,7 @@ class DefaultSessionStore:
 
     def _write_compaction_checkpoint(
         self, session_id, checkpoint, summarized_messages=None, view=None, expected_checkpoint=None,
+        *, summary_fits=None,
     ) -> bool:
         if not checkpoint.summary.strip():
             return False
@@ -2003,7 +2004,7 @@ class DefaultSessionStore:
             if summarized_messages is None:
                 checkpoint.message_index = len(session.messages)
             elif not self._anchor_compaction_checkpoint(
-                session, checkpoint, summarized_messages, view, expected_checkpoint,
+                session, checkpoint, summarized_messages, view, expected_checkpoint, summary_fits,
             ):
                 return False
             session.last_compaction = checkpoint
@@ -2013,7 +2014,7 @@ class DefaultSessionStore:
         )
 
     @staticmethod
-    def _anchor_compaction_checkpoint(session, checkpoint, messages, view, expected_checkpoint):
+    def _anchor_compaction_checkpoint(session, checkpoint, messages, view, expected_checkpoint, summary_fits):
         """Advance only across a contiguous prefix of the actual compaction input."""
         previous = session.last_compaction
         if view is None or previous != expected_checkpoint:
@@ -2064,12 +2065,11 @@ class DefaultSessionStore:
         if matched != len(turns) or (previous and end <= previous.message_index):
             return False
 
-        if restored and restored.role == "system":
-            from ..compaction.recap import RECAP_MAX_CHARS
-
-            current = checkpoint.summary[:RECAP_MAX_CHARS // 2]
-            prior = restored.summary[:RECAP_MAX_CHARS - len(current) - 2]
-            checkpoint.summary = f"{prior}\n\n{current}"
+        prior = restored.summary if restored and restored.role == "system" else ""
+        combined = f"{prior}\n\n{checkpoint.summary}" if prior else checkpoint.summary
+        if summary_fits is not None and not summary_fits(combined, prior):
+            return False  # keep the previous checkpoint and the unrepresented transcript
+        checkpoint.summary = combined
         checkpoint.message_index = end
         checkpoint._system_refs = [row._checkpoint_key() for row in retained]
         return True

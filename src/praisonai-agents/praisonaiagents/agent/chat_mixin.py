@@ -1981,7 +1981,7 @@ Your Role: {self.role}"""
         # session so `--continue`/resume reconstructs the compacted context
         # instead of replaying the raw transcript. Guarded so it only fires
         # when a session store + session_id are bound and a summary exists.
-        self._persist_compaction_checkpoint(result, messages, compacted_msgs, captured)
+        self._persist_compaction_checkpoint(result, messages, compacted_msgs, captured, compactor)
         
         try:
             self._hook_runner.execute_sync(_HookEvent.AFTER_COMPACTION, result)
@@ -1993,7 +1993,7 @@ Your Role: {self.role}"""
         from ..context.policy import CompactionRoute
         return CompactionRoute.COMPACT_NEEDED, compacted_msgs
 
-    def _persist_compaction_checkpoint(self, result, messages=None, compacted=None, captured=None) -> None:
+    def _persist_compaction_checkpoint(self, result, messages=None, compacted=None, captured=None, compactor=None) -> None:
         """Persist a compaction summary into the bound session (Issue #2741).
 
         No-op unless a JSON session store and session_id are bound and the
@@ -2046,7 +2046,18 @@ Your Role: {self.role}"""
                 summarized = messages[:turns[-kept]] if kept else messages
                 checkpoint = CompactionCheckpoint(summary=summary, **usage)
                 _, view, expected = captured
-                if store._write_compaction_checkpoint(session_id, checkpoint, summarized, view, expected):
+
+                def summary_fits(combined, prior):
+                    # The token count already includes the recent turns and each
+                    # summary separately. Adjust for replacing them with one.
+                    tokens = (result.compacted_tokens + compactor.estimate_tokens(combined)
+                              - compactor.estimate_tokens(summary) - compactor.estimate_tokens(prior))
+                    return tokens <= compactor.max_tokens
+
+                if store._write_compaction_checkpoint(
+                    session_id, checkpoint, summarized, view, expected,
+                    summary_fits=summary_fits if compactor is not None else None,
+                ):
                     if self._compaction_view is captured:
                         self._compaction_view = (session_id, view, checkpoint)
                     if checkpoint.summary != summary:
@@ -2209,7 +2220,9 @@ Your Role: {self.role}"""
         # disk, so offload it to a worker thread to avoid stalling the event
         # loop (streaming, tool calls, other agents) during the file I/O.
         try:
-            await asyncio.to_thread(self._persist_compaction_checkpoint, result, messages, compacted_msgs, captured)
+            await asyncio.to_thread(
+                self._persist_compaction_checkpoint, result, messages, compacted_msgs, captured, compactor,
+            )
         except Exception as e:
             logger.debug(f"Failed to persist compaction checkpoint (async): {e}")
 

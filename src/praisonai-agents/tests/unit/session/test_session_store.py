@@ -1319,6 +1319,19 @@ class TestCompactionCheckpoint:
         assert "first summary" in resumed[0]["content"]
         assert [m["content"] for m in resumed[1:]] == ["latest", "concurrent append"]
 
+    def test_checkpoint_preserves_both_recaps_verbatim(self, temp_store):
+        temp_store.add_user_message("s1", "previous turn")
+        prior = "Earlier activity. " * 300 + "Prior authorization expires Monday."
+        temp_store.append_compaction_checkpoint("s1", prior)
+        temp_store.add_user_message("s1", "new turn")
+        temp_store.add_assistant_message("s1", "still recent")
+        working = temp_store.get_working_history("s1")
+        current = "New activity. " * 200 + "Replacement key confirmed."
+        assert self._append_prefix(temp_store, current, working[:-1])
+        assert [m["content"] for m in temp_store.get_working_history("s1")] == [
+            f"{prior}\n\n{current}", "still recent",
+        ]
+
     def test_bounded_view_cannot_skip_repeated_turns(self, temp_store):
         for text in ("same", "kept", "same", "kept"):
             temp_store.add_user_message("s1", text)
