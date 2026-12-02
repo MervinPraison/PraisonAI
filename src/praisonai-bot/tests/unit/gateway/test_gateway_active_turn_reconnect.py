@@ -1430,3 +1430,258 @@ async def test_tail_buffer_rollover_during_paused_replay_sends_snapshot_resync(
             break
 
     assert agent.calls == ["first turn", "second turn"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("handshake_type", ["hello", "join"])
+async def test_same_socket_repeat_handshake_delivers_final_once_via_replay_not_live(
+    handshake_type: str,
+):
+    """When the same socket repeats ``hello`` or ``join`` for its own executing
+    session and pauses before admitting the first replay frame while the active
+    turn finishes, no live ``response:final`` may arrive ahead of replay; the
+    terminal output must be delivered exactly once via replay before live
+    delivery resumes."""
+    agent = _PausingStreamingAgent()
+    gw = WebSocketGateway(
+        config=GatewayConfig(
+            session_config=SessionConfig(persist=False, resume_window=60)
+        )
+    )
+    gw._agents["a1"] = agent
+
+    replay_paused = asyncio.Event()
+    release_replay = asyncio.Event()
+
+    class _SameSocketPausingWS(_CaptureWS):
+        def __init__(self) -> None:
+            super().__init__()
+            self.arm_replay_pause = False
+
+        async def send_json(self, data: Dict[str, Any]) -> None:
+            if (
+                self.arm_replay_pause
+                and data.get("type") == "replay"
+                and not replay_paused.is_set()
+            ):
+                replay_paused.set()
+                await release_replay.wait()
+            await super().send_json(data)
+
+    ws = _SameSocketPausingWS()
+    gw._clients["c-1"] = ws
+    await gw._handle_client_message(
+        "c-1", {"type": handshake_type, "agent_id": "a1"}
+    )
+    sid = (await ws.next_frame())["session_id"]
+    session = gw.get_session(sid)
+    assert session is not None
+
+    await gw._handle_client_message("c-1", {"type": "message", "content": "first turn"})
+    await asyncio.wait_for(agent.first_turn_paused.wait(), timeout=2.0)
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while sum(1 for f in ws.sent if _extract_token(f) is not None) < 3:
+        assert asyncio.get_running_loop().time() < deadline
+        await asyncio.sleep(0.01)
+
+    tok1_cursor = next(
+        f["cursor"] for f in ws.sent if _extract_token(f) == "tok-1"
+    )
+    ws.sent.clear()
+    ws.arm_replay_pause = True
+
+    # Repeat hello/join on the same socket c-1 while its own turn is active.
+    repeat_task = asyncio.create_task(
+        gw._handle_client_message(
+            "c-1",
+            {
+                "type": handshake_type,
+                "agent_id": "a1",
+                "session_id": sid,
+                "since": tok1_cursor,
+            },
+        )
+    )
+    await asyncio.wait_for(replay_paused.wait(), timeout=2.0)
+
+    # Let the active turn finish while replay is still paused.
+    agent.release_first_turn.set()
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while session._is_executing:
+        assert asyncio.get_running_loop().time() < deadline
+        await asyncio.sleep(0.01)
+
+    # No live response:final may have arrived while replay was paused!
+    live_finals_while_paused = [
+        f
+        for f in ws.sent
+        if f.get("type") == "response" and f.get("status") == "final"
+    ]
+    assert live_finals_while_paused == []
+
+    # Release replay; terminal output must arrive exactly once via replay.
+    release_replay.set()
+    await asyncio.wait_for(repeat_task, timeout=2.0)
+
+    live_finals = [
+        f
+        for f in ws.sent
+        if f.get("type") == "response" and f.get("status") == "final"
+    ]
+    replayed_finals = [
+        fin
+        for f in ws.sent
+        if f.get("type") == "replay" and (fin := _extract_final(f)) is not None
+    ]
+    assert live_finals == []
+    assert replayed_finals == ["answer:first turn"]
+    assert session._client_id == "c-1"
+    assert session._pending_client_id is None
+
+    # Live delivery resumes cleanly for the next turn.
+    await gw._handle_client_message("c-1", {"type": "message", "content": "second turn"})
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while True:
+        remaining = deadline - asyncio.get_running_loop().time()
+        assert remaining > 0
+        frame = await ws.next_frame(timeout=remaining)
+        if frame.get("type") == "response" and frame.get("status") == "final":
+            assert frame.get("content") == "answer:second turn"
+            break
+
+    assert agent.calls == ["first turn", "second turn"]
+
+
+@pytest.mark.asyncio
+async def test_failed_replay_preserves_original_resume_deadline_without_extending():
+    """If a reconnect stalls and times out during replay, the session keeps its
+    original ``_resume_deadline`` instead of resetting a fresh window, and is
+    evicted if that original deadline has already passed."""
+    agent = _PausingStreamingAgent()
+    gw = WebSocketGateway(
+        config=GatewayConfig(
+            session_config=SessionConfig(persist=False, resume_window=60),
+            max_queued_frames=2,
+        )
+    )
+    gw._replay_pace_timeout = 0.05
+    gw._agents["a1"] = agent
+
+    ws1 = _CaptureWS()
+    gw._clients["c-1"] = ws1
+    await gw._handle_client_message("c-1", {"type": "hello", "agent_id": "a1"})
+    sid = (await ws1.next_frame())["session_id"]
+    session = gw.get_session(sid)
+    assert session is not None
+
+    await gw._handle_client_message("c-1", {"type": "message", "content": "first turn"})
+    await asyncio.wait_for(agent.first_turn_paused.wait(), timeout=2.0)
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while sum(1 for f in ws1.sent if _extract_token(f) is not None) < 3:
+        assert asyncio.get_running_loop().time() < deadline
+        await asyncio.sleep(0.01)
+
+    gw._clients.pop("c-1", None)
+    gw._release_client_session("c-1")
+    original_deadline = session._resume_deadline
+    assert original_deadline is not None
+
+    class _StalledWS:
+        def __init__(self) -> None:
+            self.gate = asyncio.Event()
+            self.closed = False
+
+        async def send_json(self, data: Dict[str, Any]) -> None:
+            await self.gate.wait()
+
+        async def close(self, code: int | None = None, reason: str | None = None) -> None:
+            self.closed = True
+
+    stalled_ws = _StalledWS()
+    gw._clients["c-stalled"] = stalled_ws
+    gw._register_client_conn("c-stalled", stalled_ws)
+    try:
+        await asyncio.wait_for(
+            gw._handle_client_message(
+                "c-stalled",
+                {"type": "hello", "agent_id": "a1", "session_id": sid, "since": 0},
+            ),
+            timeout=2.0,
+        )
+        assert gw.get_session(sid) is session
+        assert session._resume_deadline == original_deadline
+        assert session._close_when_idle is True
+        assert session._pending_client_id is None
+    finally:
+        stalled_ws.gate.set()
+        await gw._teardown_client_conn("c-stalled")
+
+    # If the original deadline passes before another stalled attempt fails, evict it.
+    stalled_ws2 = _StalledWS()
+    gw._clients["c-stalled-2"] = stalled_ws2
+    gw._register_client_conn("c-stalled-2", stalled_ws2)
+    try:
+        # Start reconnect just before expiry, then expire the deadline mid-replay.
+        task = asyncio.create_task(
+            gw._handle_client_message(
+                "c-stalled-2",
+                {"type": "hello", "agent_id": "a1", "session_id": sid, "since": 0},
+            )
+        )
+        await asyncio.sleep(0.01)
+        session._resume_deadline = 0.0
+        await asyncio.wait_for(task, timeout=2.0)
+        assert gw.get_session(sid) is None
+    finally:
+        stalled_ws2.gate.set()
+        await gw._teardown_client_conn("c-stalled-2")
+        agent.release_first_turn.set()
+        deadline = asyncio.get_running_loop().time() + 2.0
+        while session._is_executing:
+            assert asyncio.get_running_loop().time() < deadline
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+async def test_paced_replay_progress_refreshes_liveness_activity_timestamps():
+    """Admitting paced replay frames refreshes both ``_client_last_seen`` and
+    ``session.last_activity`` so ``_liveness_loop`` does not reap a healthy
+    client that is steadily draining a large replay backlog."""
+    gw = WebSocketGateway(
+        config=GatewayConfig(
+            session_config=SessionConfig(persist=False, resume_window=60),
+            max_queued_frames=2,
+        )
+    )
+    gw._agents["a1"] = object()
+
+    session = gw.create_session("a1", client_id="c-1")
+    sid = session.session_id
+    gw._client_sessions["c-1"] = sid
+    for idx in range(1, 7):
+        session.add_event(
+            GatewayEvent(
+                type=EventType.TOKEN_STREAM,
+                data={"content": f"chunk-{idx}", "session_id": sid},
+                source="a1",
+                target="c-1",
+            )
+        )
+
+    ws2 = _CaptureWS()
+    gw._clients["c-2"] = ws2
+    gw._register_client_conn("c-2", ws2)
+    gw._client_last_seen["c-2"] = 1.0
+    session._last_activity = 1.0
+    try:
+        await asyncio.wait_for(
+            gw._handle_client_message(
+                "c-2",
+                {"type": "hello", "agent_id": "a1", "session_id": sid, "since": 0},
+            ),
+            timeout=2.0,
+        )
+        assert gw._client_last_seen["c-2"] > 1.0
+        assert session.last_activity > 1.0
+    finally:
+        await gw._teardown_client_conn("c-2")

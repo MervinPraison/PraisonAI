@@ -4438,8 +4438,6 @@ class WebSocketGateway:
             pre_handshake_cursor = session._event_cursor
             if hasattr(session, '_close_when_idle'):
                 session._close_when_idle = False
-            if hasattr(session, '_resume_deadline'):
-                session._resume_deadline = None
             if hasattr(session, '_client_id') and was_executing:
                 session._client_id = None
                 if hasattr(session, '_pending_client_id'):
@@ -4448,6 +4446,8 @@ class WebSocketGateway:
                 session._client_id = client_id
                 if hasattr(session, '_pending_client_id'):
                     session._pending_client_id = None
+                if hasattr(session, '_resume_deadline'):
+                    session._resume_deadline = None
             
             # Record the negotiated protocol version and the client's advertised
             # capabilities on the session so they survive resume/persistence and
@@ -4595,8 +4595,13 @@ class WebSocketGateway:
                     and self._resume_window() > 0
                     and not getattr(self, '_draining', False)
                 ):
-                    session._close_when_idle = True
-                    session._resume_deadline = time.time() + self._resume_window()
+                    existing_deadline = getattr(session, '_resume_deadline', None)
+                    if existing_deadline is not None and time.time() > existing_deadline:
+                        self._evict_expired_live_session(session)
+                    else:
+                        session._close_when_idle = True
+                        if existing_deadline is None:
+                            session._resume_deadline = time.time() + self._resume_window()
                 elif (
                     still_pending
                     and self._sessions.get(session.session_id) is session
@@ -4731,8 +4736,6 @@ class WebSocketGateway:
                 pre_handshake_cursor = session._event_cursor
                 if hasattr(session, '_close_when_idle'):
                     session._close_when_idle = False
-                if hasattr(session, '_resume_deadline'):
-                    session._resume_deadline = None
                 if hasattr(session, '_client_id') and was_executing:
                     session._client_id = None
                     if hasattr(session, '_pending_client_id'):
@@ -4741,6 +4744,8 @@ class WebSocketGateway:
                     session._client_id = client_id
                     if hasattr(session, '_pending_client_id'):
                         session._pending_client_id = None
+                    if hasattr(session, '_resume_deadline'):
+                        session._resume_deadline = None
 
                 self._client_sessions[client_id] = session.session_id
                 
@@ -4847,8 +4852,13 @@ class WebSocketGateway:
                         and self._resume_window() > 0
                         and not getattr(self, '_draining', False)
                     ):
-                        session._close_when_idle = True
-                        session._resume_deadline = time.time() + self._resume_window()
+                        existing_deadline = getattr(session, '_resume_deadline', None)
+                        if existing_deadline is not None and time.time() > existing_deadline:
+                            self._evict_expired_live_session(session)
+                        else:
+                            session._close_when_idle = True
+                            if existing_deadline is None:
+                                session._resume_deadline = time.time() + self._resume_window()
                     elif (
                         still_pending
                         and self._sessions.get(session.session_id) is session
@@ -5679,6 +5689,7 @@ class WebSocketGateway:
             owner_client is None
             and fallback_client_id
             and fallback_client_id not in observers
+            and getattr(session, "_pending_client_id", None) != fallback_client_id
             and self._client_sessions.get(fallback_client_id) == session.session_id
         ):
             owner_client = fallback_client_id
@@ -6323,6 +6334,17 @@ class WebSocketGateway:
         except Exception as e:
             logger.error(f"Error sending to client {client_id}: {e}")
 
+    def _touch_replay_activity(self, client_id: str) -> None:
+        """Refresh liveness timestamps when reconnect replay makes progress."""
+        now = time.time()
+        if client_id in self._client_last_seen:
+            self._client_last_seen[client_id] = now
+        session_id = self._client_sessions.get(client_id)
+        if session_id:
+            session = self._sessions.get(session_id)
+            if session is not None:
+                session._last_activity = now
+
     async def _send_replay_frame(
         self,
         client_id: str,
@@ -6345,11 +6367,13 @@ class WebSocketGateway:
                 else timeout
             )
             if await conn.offer_paced(dict(data), timeout=pace_timeout):
+                self._touch_replay_activity(client_id)
                 return True
             if client_id in self._clients:
                 await self._evict_slow_consumer(client_id)
             return False
         await self._send_to_client(client_id, data)
+        self._touch_replay_activity(client_id)
         return True
 
     async def _flush_active_turn_tail(
@@ -7649,19 +7673,25 @@ class WebSocketGateway:
                     and resume_window > 0
                     and not getattr(self, "_draining", False)
                 ):
-                    # Keep a live executing session registered across a
-                    # transport disconnect within ``resume_window`` so
-                    # reconnect rebinds the same instance (and its inbox /
-                    # execution state) instead of rehydrating a stale snapshot.
-                    # Once idle, ``_run_session_queue`` closes it if nobody
-                    # reconnected.
-                    active._client_id = None
-                    active._close_when_idle = True
-                    active._resume_deadline = time.time() + resume_window
-                    logger.info(
-                        f"Session {session_id} has an active turn; deferring close until idle "
-                        f"(resume_window={resume_window}s)"
-                    )
+                    existing_deadline = getattr(active, "_resume_deadline", None)
+                    if existing_deadline is not None and time.time() > existing_deadline:
+                        self._evict_expired_live_session(active)
+                    else:
+                        # Keep a live executing session registered across a
+                        # transport disconnect within ``resume_window`` so
+                        # reconnect rebinds the same instance (and its inbox /
+                        # execution state) instead of rehydrating a stale snapshot.
+                        # Preserve any existing deadline when a pending replay
+                        # fails so stalled reconnect attempts cannot extend the
+                        # window indefinitely.
+                        active._client_id = None
+                        active._close_when_idle = True
+                        if existing_deadline is None:
+                            active._resume_deadline = time.time() + resume_window
+                        logger.info(
+                            f"Session {session_id} has an active turn; deferring close until idle "
+                            f"(resume_window={resume_window}s)"
+                        )
                 else:
                     self.close_session(session_id)
         return bound
