@@ -3044,10 +3044,10 @@ def _wire_subagent_delegation(
     agent_config: Dict[str, Any],
     subagents: Optional[str],
 ) -> None:
-    """Attach a `spawn_subagent` tool that can delegate to named agents.
+    """Attach Agent-compatible tools for named delegation and result collection.
 
     Resolves delegatable ``.praisonai/agents/*.md`` definitions into a
-    core ``create_subagent_tool`` resolver and appends the tool to
+    core ``create_subagent_tool`` resolver and appends the tools to
     ``agent_config['tools']``. No-op when there are no delegatable agents so
     the default run is unchanged.
 
@@ -3070,14 +3070,58 @@ def _wire_subagent_delegation(
     if resolver is None:
         return
 
+    existing_tools = list(agent_config.get("tools") or [])
+    existing_names = {
+        tool if isinstance(tool, str) else getattr(tool, "name", None) or getattr(tool, "__name__", None)
+        for tool in existing_tools
+    }
+    # The pair shares job IDs. Keep a user-defined tool with either name.
+    if existing_names.intersection({"spawn_subagent", "subagent_result"}):
+        return
+
+    from inspect import signature
+
+    from praisonaiagents.tools.decorator import FunctionTool
     from praisonaiagents.tools.subagent_tool import create_subagent_tool
+
+    # Older supported SDKs cannot route a call to a named definition.
+    if "agent_resolver" not in signature(create_subagent_tool).parameters:
+        return
 
     tool = create_subagent_tool(
         agent_resolver=resolver,
         allowed_agents=list(descriptions.keys()),
         resolvable_agents=descriptions,
     )
-    agent_config["tools"] = list(agent_config.get("tools") or []) + [tool]
+    result_tool = tool["result_tool"]
+    job_ids: set[str] = set()
+
+    def spawn_subagent(
+        task: str,
+        agent_name: str,
+        context: Optional[str] = None,
+        background: bool = False,
+    ) -> Dict[str, Any]:
+        if not agent_name:
+            return {"success": False, "error": "Choose a named subagent"}
+        result = tool["function"](
+            task=task, agent_name=agent_name, context=context, background=background,
+        )
+        if result.get("job_id"):
+            job_ids.add(result["job_id"])
+        return result
+
+    def subagent_result(job_id: str, wait: bool = False) -> Dict[str, Any]:
+        if job_id not in job_ids:
+            return {"success": False, "job_id": job_id, "error": "Job not found"}
+        return result_tool["function"](job_id=job_id, wait=wait)
+
+    # Agent uses the first docstring paragraph in its provider schema.
+    description_lines = [line for line in tool["description"].splitlines() if line.strip()]
+    description_lines.append("Set background=true to receive a job ID for subagent_result.")
+    spawn_subagent.__doc__ = "\n".join(description_lines)
+    subagent_result.__doc__ = result_tool["description"]
+    agent_config["tools"] = existing_tools + [FunctionTool(spawn_subagent), FunctionTool(subagent_result)]
 
 
 def _wire_subtree_context_hook(

@@ -89,9 +89,15 @@ export class OpenAIProvider extends BaseProvider {
           tool_choice: options.toolChoice as any,
           stop: options.stop,
           stream: true,
+          // OpenAI-compatible endpoints may reject this optional field.
+          stream_options: self.client.baseURL?.replace(/\/+$/, '') === 'https://api.openai.com/v1'
+            ? { include_usage: true }
+            : undefined,
         }, { signal: options.signal });
 
         let toolCalls: ToolCall[] = [];
+        let usageSent = false;
+        let latestUsage: StreamChunk['usage'];
         
         for await (const chunk of stream) {
           const delta = chunk.choices[0]?.delta;
@@ -120,18 +126,30 @@ export class OpenAIProvider extends BaseProvider {
             }
           }
           
-          if (chunk.choices[0]?.finish_reason) {
-            yield {
-              finishReason: chunk.choices[0].finish_reason,
-              toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
-              usage: chunk.usage ? {
-                promptTokens: chunk.usage.prompt_tokens,
-                completionTokens: chunk.usage.completion_tokens,
-                totalTokens: chunk.usage.total_tokens,
-              } : undefined,
+          const finishReason = chunk.choices[0]?.finish_reason;
+          if (!usageSent && chunk.usage) {
+            latestUsage = {
+              promptTokens: chunk.usage.prompt_tokens,
+              completionTokens: chunk.usage.completion_tokens,
+              totalTokens: chunk.usage.total_tokens,
             };
           }
+          const hasTerminalUsage = chunk.usage && (finishReason || chunk.choices.length === 0);
+          const usage = !usageSent && hasTerminalUsage ? latestUsage : undefined;
+          if (usage) usageSent = true;
+          if (finishReason) {
+            yield {
+              finishReason,
+              toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
+              usage,
+            };
+          } else if (usage) {
+            // With include_usage the API sends usage in a final chunk whose
+            // `choices` is empty, after the finish_reason chunk.
+            yield { usage };
+          }
         }
+        if (!usageSent && latestUsage) yield { usage: latestUsage };
       },
     };
   }

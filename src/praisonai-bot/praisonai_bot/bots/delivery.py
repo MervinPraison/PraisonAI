@@ -15,9 +15,9 @@ import logging
 import os
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple, TYPE_CHECKING
+from typing import Any, Callable, Dict, Optional, Tuple, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .botos import BotOS
@@ -761,6 +761,7 @@ class DeliveryRouter:
         idempotency_key: Optional[str] = None,
         category: Optional[str] = None,
         identity: Optional[str] = None,
+        _on_delivered: Optional[Callable[[Any, SessionSource, str], None]] = None,
     ) -> bool:
         """
         Deliver a message to a target.
@@ -900,6 +901,7 @@ class DeliveryRouter:
                 if thread_id is not None and _accepts_thread_id(bot):
                     result = await bot.send_message(channel_id, text, thread_id=thread_id)
                 else:
+                    thread_id = None
                     result = await bot.send_message(channel_id, text)
                 # An adapter that explicitly returns ``False`` is signalling a
                 # failed send without raising. Treat that as a failure so we do
@@ -1006,6 +1008,14 @@ class DeliveryRouter:
             # Record the idempotency key only after a confirmed success so a
             # failed send stays retryable while a re-fired job is deduplicated.
             self._remember_key(idempotency_key)
+
+            if _on_delivered is not None and origin is not None and target == "origin":
+                try:
+                    _on_delivered(
+                        bot, replace(origin, platform=platform, channel_id=channel_id, thread_id=thread_id), text,
+                    )
+                except Exception:
+                    logger.warning("Delivery follow-up failed", exc_info=True)
 
             logger.info(f"DeliveryRouter: delivered to {platform}:{channel_id}")
             return True
