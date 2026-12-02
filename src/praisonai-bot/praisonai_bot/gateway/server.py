@@ -739,6 +739,7 @@ class GatewaySession:
                 "metadata": msg.metadata,
             } for msg in self._messages],
             "event_cursor": self._event_cursor,
+            "sequence": self._sequence,
         }
     
     def to_dict(self) -> Dict[str, Any]:

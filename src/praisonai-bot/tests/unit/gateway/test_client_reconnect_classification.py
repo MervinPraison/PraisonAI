@@ -8,16 +8,26 @@ server-supplied ``retry_after`` as a backoff floor for transient failures.
 
 from __future__ import annotations
 
+import asyncio
 import json
+from contextlib import suppress
 
 import pytest
 
-from praisonaiagents.gateway import ConnectErrorCode, is_recoverable
+from praisonaiagents.gateway import (
+    ConnectErrorCode,
+    GatewayConfig,
+    GatewayEvent,
+    GatewayMessage,
+    SessionConfig,
+    is_recoverable,
+)
 from praisonai_bot.gateway.client import (
     BackoffConfig,
     GatewayClient,
     GatewayConnectError,
 )
+from praisonai_bot.gateway.server import WebSocketGateway
 
 
 # ---------------------------------------------------------------------------
@@ -234,3 +244,52 @@ async def test_connect_clears_stale_retry_after(monkeypatch):
 
     assert client._retry_after is None
     await client.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_legacy_reconnect_projects_snapshot_after_history_is_trimmed():
+    gateway = WebSocketGateway(
+        GatewayConfig(session_config=SessionConfig(persist=False, max_messages=2))
+    )
+    gateway._agents["a1"] = object()
+    session = gateway.create_session("a1")
+    session.add_message(
+        GatewayMessage(content="previous reply", sender_id="a1", session_id=session.session_id)
+    )
+    # Event sequence can outlive the replay cursor in a restored session.
+    session._sequence = 10
+    for _ in range(8):
+        session.add_event(GatewayEvent(type="status", data={}))
+
+    frames = asyncio.Queue()
+
+    class LegacySocket:
+        closed = False
+
+        async def send(self, data):
+            await gateway._handle_client_message("client", json.loads(data))
+
+        async def send_json(self, data):
+            frames.put_nowait(json.dumps(data))
+
+        async def recv(self):
+            return await frames.get()
+
+    socket = LegacySocket()
+    gateway._clients["client"] = socket
+    client = GatewayClient(url="ws://test", agent_id="a1")
+    client._ws = socket
+    await client._legacy_join({"session_id": session.session_id, "since": 0})
+    client._running = True
+    receiver = asyncio.create_task(client._receive_loop())
+    projection = client.project()
+    try:
+        state = await asyncio.wait_for(anext(projection), timeout=2)
+        assert [message.content for message in state.entries] == ["previous reply"]
+        assert client._cursor == session._event_cursor
+        assert client._expected_sequence == session._sequence + 1
+    finally:
+        await projection.aclose()
+        receiver.cancel()
+        with suppress(asyncio.CancelledError):
+            await receiver

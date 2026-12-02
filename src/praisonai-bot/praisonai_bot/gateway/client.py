@@ -618,6 +618,10 @@ class GatewayClient:
                     await self._handle_event(event)
                 
                 else:
+                    if msg_type == "snapshot":
+                        state = data.get("state")
+                        if isinstance(state, dict):
+                            self._adopt_snapshot(state)
                     # Queue other messages as events
                     event = GatewayEvent(
                         type=msg_type or "message",
@@ -631,6 +635,16 @@ class GatewayClient:
             logger.error(f"Receive loop error: {e}")
         finally:
             self._set_state(ConnectionState.DISCONNECTED)
+
+    def _adopt_snapshot(self, state: Dict[str, Any]) -> None:
+        """Re-anchor replay to the server's authoritative snapshot."""
+        cursor = state.get("event_cursor", state.get("cursor"))
+        sequence = state.get("sequence", cursor)
+        if type(cursor) is int:
+            self._cursor = cursor
+        if type(sequence) is int:
+            self._sequence = sequence
+            self._expected_sequence = sequence + 1
 
     async def _safe_send_raw(self, message: Dict[str, Any]) -> None:
         """Best-effort raw send that never raises out of a background loop."""
@@ -887,6 +901,11 @@ class GatewayClient:
         if snapshot is not None:
             yield proj.apply_snapshot(snapshot)
         async for event in self.events():
+            if event.type == "snapshot":
+                state = event.data.get("state")
+                if isinstance(state, dict):
+                    yield proj.apply_snapshot({"cursor": state.get("event_cursor"), **state})
+                    continue
             yield proj.apply(event)
 
     async def resync(self) -> None:
