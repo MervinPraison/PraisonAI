@@ -390,6 +390,20 @@ Provide a concise analysis that will help in creating an implementation plan.'''
             if response is None and isinstance(agent._last_error, BudgetExceededError):
                 raise agent._last_error
             stop_reason = agent.last_stop_reason
+        elif self._llm is None and not hook_owner._using_custom_llm and self.llm_model == hook_owner.llm:
+            await acquire_planning_permit()
+            with hook_owner._track_planned_turn() as turn:
+                completion = await hook_owner._execute_unified_achat_completion(
+                    messages=[{"role": "user", "content": prompt}],
+                    tools=[],
+                    stream=False,
+                    emit_events=False,
+                    cancel_token=cancel_token,
+                )
+            if turn.blocked:
+                raise _PlanningResponseStopped()
+            response = hook_owner._extract_llm_response_content(completion)
+            stop_reason = hook_owner.last_stop_reason
         else:
             request_kwargs, blocked = await hook_owner._aprepare_custom_llm_request({"prompt": prompt})
             if blocked:

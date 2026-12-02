@@ -14,6 +14,7 @@ import os
 import asyncio
 import contextvars
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 
@@ -785,14 +786,19 @@ class ExecutionMixin:
             return state.hook_owner
         return self
 
-    async def _achat_planned_prompt(self, prompt, *, hook_owner=None, **kwargs):
+    @contextmanager
+    def _track_planned_turn(self, hook_owner=None):
         state = _PlannedTurn(self, hook_owner)
         token = _planned_turn_block.set(state)
         try:
-            result = await self.achat(prompt, **kwargs)
-            return result, state.blocked
+            yield state
         finally:
             _planned_turn_block.reset(token)
+
+    async def _achat_planned_prompt(self, prompt, *, hook_owner=None, **kwargs):
+        with self._track_planned_turn(hook_owner) as state:
+            result = await self.achat(prompt, **kwargs)
+        return result, state.blocked
 
     async def _aexecute_plan(self, prompt, cancel, **kwargs):
         from .run_outcome import PROVIDER_BLOCK_REASONS

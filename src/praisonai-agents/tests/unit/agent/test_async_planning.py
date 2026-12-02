@@ -1,8 +1,9 @@
 import asyncio
 import json
+import sys
 import threading
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, PropertyMock, patch
 
 import pytest
 
@@ -62,6 +63,44 @@ async def test_async_run_executes_the_plan(isolated_home, entry_point):
     assert "Read the source" in prompts[0]
     assert any("Step 1 result: verified source" in prompt for prompt in prompts[2])
     assert any("checked result" in prompt and "## Step 2" in prompt for prompt in prompts[3])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry_point", ["arun", "astart"])
+async def test_native_openai_planning_without_litellm(isolated_home, monkeypatch, entry_point):
+    from praisonaiagents.llm.openai_client import OpenAIClient
+
+    monkeypatch.setitem(sys.modules, "litellm", None)
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-key")
+    def completion(content):
+        return SimpleNamespace(choices=[SimpleNamespace(
+            message=SimpleNamespace(content=content, tool_calls=None),
+            finish_reason="stop",
+        )], usage=None)
+
+    create = AsyncMock(side_effect=[
+        completion('{"steps": [{"description": "Check the result"}]}'),
+        completion("checked result"),
+    ])
+    provider = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    acquire = AsyncMock()
+    agent = Agent(
+        model="gpt-4o-mini", instructions="Verify the report", planning=True,
+        output="silent", rules=False,
+        execution=ExecutionConfig(rate_limiter=SimpleNamespace(acquire_async=acquire)),
+    )
+    with (
+        patch.object(OpenAIClient, "_use_responses_api", return_value=False),
+        patch.object(OpenAIClient, "async_client", new_callable=PropertyMock, return_value=provider),
+    ):
+        assert await getattr(agent, entry_point)("Prepare the report", stream=False) == "checked result"
+
+    assert create.await_count == acquire.await_count == 2
+    planning, work = [call.kwargs for call in create.await_args_list]
+    assert planning["model"] == work["model"] == "gpt-4o-mini"
+    assert not planning.get("tools")
+    assert "Prepare the report" in planning["messages"][-1]["content"]
+    assert "Check the result" in work["messages"][-1]["content"]
 
 
 @pytest.mark.asyncio
