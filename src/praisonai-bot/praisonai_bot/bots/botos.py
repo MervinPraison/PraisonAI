@@ -41,7 +41,8 @@ import asyncio
 import logging
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, TYPE_CHECKING
+from functools import partial
+from typing import Any, Awaitable, Callable, Dict, List, Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from praisonaiagents import Agent
@@ -50,9 +51,12 @@ from praisonaiagents.bots.protocols import HealthReason, HealthResult, evaluate_
 from ..gateway.supervisor import ChannelSupervisor
 from ..gateway.health_monitor import ChannelHealthMonitor, HealthMonitorConfig
 from .bot import Bot
-from .delivery import DeliveryRouter, SessionSource
+from .delivery import (
+    DeliveryRouter, SessionSource, _redact_outbound_text, detect_chat_type,
+)
 
 logger = logging.getLogger(__name__)
+_ScheduleFollowup = Callable[[], Awaitable[None]]
 
 
 @dataclass(frozen=True)
@@ -729,6 +733,18 @@ class BotOS:
             atomic_claim,
         )
 
+        pending: set[asyncio.Task] = set()
+        try:
+            await self._poll_due_schedules(runner, owner_id, atomic_claim, pending)
+        finally:
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
+    async def _poll_due_schedules(
+        self, runner, owner_id: str, atomic_claim: bool, pending: set[asyncio.Task],
+    ) -> None:
         while True:
             try:
                 # Skip if the UI scheduler is already running (avoids double-fire)
@@ -747,6 +763,7 @@ class BotOS:
                 # skip silently). Falls back to non-atomic get_due_jobs.
                 due = runner.claim_due_jobs(owner_id, lease_seconds=300)
                 for job in due:
+                    followups: List[_ScheduleFollowup] = []
                     import time as _time
                     _start = _time.time()
                     _status = "succeeded"
@@ -755,7 +772,9 @@ class BotOS:
                     _exc: Optional[Exception] = None
                     _delivered = False
                     try:
-                        _result, _delivered = await self._execute_schedule_job(job)
+                        _result, _delivered = await self._execute_schedule_job(
+                            job, followups=followups
+                        )
                     except Exception as e:
                         _status = "failed"
                         _error = str(e)
@@ -796,11 +815,19 @@ class BotOS:
                         duration=_duration,
                         delivered=_delivered,
                     )
+                    # Keep the append pending without holding the run's lease
+                    # or waiting for unrelated jobs in the same tick.
+                    for followup in followups:
+                        task = asyncio.create_task(followup())
+                        pending.add(task)
+                        task.add_done_callback(pending.discard)
             except Exception as e:
                 logger.debug(f"BotOS: schedule tick error: {e}")
             await asyncio.sleep(30)
 
-    async def _execute_schedule_job(self, job) -> tuple:
+    async def _execute_schedule_job(
+        self, job, *, followups: Optional[List[_ScheduleFollowup]] = None,
+    ) -> tuple:
         """Execute a single due schedule job.
 
         Returns:
@@ -861,26 +888,78 @@ class BotOS:
         if delivery and result_str:
             target = (getattr(delivery, "deliver", None) or "").strip()
             origin = None
+            principal = None
             if not target or target == "origin":
                 # Legacy jobs store a direct destination in the delivery fields.
                 source = getattr(job, "origin", None) if target else None
-                if not (source and source.channel and source.channel_id):
+                if source and source.channel and source.channel_id:
+                    principal = getattr(job, "principal", None)
+                else:
                     source = delivery
                 if source.channel and source.channel_id:
                     origin = SessionSource(
                         platform=source.channel,
                         channel_id=source.channel_id,
+                        user_id=getattr(source, "user_id", None),
                         thread_id=getattr(source, "thread_id", None) or None,
                     )
                     target = "origin"
 
-            if target:
+            if target == "origin" and origin and getattr(delivery, "continuable", True):
+                continuations = [] if followups is None else followups
+
+                def remember_delivery(bot, destination, text):
+                    continuations.append(partial(
+                        BotOS._seed_continuable_schedule_session,
+                        bot, destination, text, prompt=job.message, principal=principal,
+                    ))
+
+                delivered = await self._delivery_router.deliver(
+                    target=target, text=result_str, origin=origin, _on_delivered=remember_delivery,
+                )
+                if followups is None:
+                    for continuation in continuations:
+                        await continuation()
+            elif target:
                 delivered = await self._deliver_job_text(target, result_str, origin)
-                if not delivered:
-                    logger.warning("BotOS: schedule job '%s' delivery failed", job.name)
+            if target and not delivered:
+                logger.warning("BotOS: schedule job '%s' delivery failed", job.name)
 
         logger.info(f"BotOS: executed schedule job '{job.name}'")
         return (result_str, delivered)
+
+    @staticmethod
+    async def _seed_continuable_schedule_session(
+        bot: Bot, destination: SessionSource, result: str, *,
+        prompt: str, principal: Optional[str] = None,
+    ) -> None:
+        try:
+            session = BotOS._find_session_manager(bot)
+            if session is None:
+                return
+            platform, channel_id = destination.platform, destination.channel_id
+            chat_type = detect_chat_type(platform, channel_id)
+            is_shared = session._scope_for(chat_type) == "per_chat"
+            user_id = destination.user_id
+            known_recipient = chat_type == "direct" and (
+                platform in {"telegram", "whatsapp"}
+                or (platform == "slack" and channel_id.startswith("U"))
+            )
+            adapter = getattr(bot, "adapter", None) or bot
+            config = getattr(adapter, "config", None) or getattr(bot, "_config", None)
+            if user_id or is_shared or known_recipient:
+                key = session._storage_key(
+                    user_id or channel_id, account=getattr(config, "account", "") or "",
+                    chat_id=channel_id, thread_id=destination.thread_id or "", chat_type=chat_type,
+                )
+            elif principal:
+                # The scheduler stores the originating turn's canonical session identity.
+                key = principal
+            else:
+                return  # A channel ID cannot identify the sender of a per-user reply.
+            await session._append_delivered_exchange(key, _redact_outbound_text(prompt, bot), result)
+        except Exception:
+            logger.warning("BotOS: scheduled delivery history update failed", exc_info=True)
 
     @staticmethod
     def _apply_schedule_quota_hold(
