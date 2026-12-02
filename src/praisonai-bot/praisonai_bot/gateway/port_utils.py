@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import socket
+import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -82,6 +83,70 @@ def _process_create_time(pid: int) -> Optional[float]:
         # psutil missing, process already exited, or access denied: fall back
         # to a PID-only lock rather than crashing.
         return None
+
+
+def _is_process_running_windows(pid: int) -> bool:
+    """Check whether *pid* is running on Windows without signalling it.
+
+    On Windows ``os.kill(pid, 0)`` calls ``GenerateConsoleCtrlEvent`` with
+    ``CTRL_C_EVENT`` (0), which broadcasts a real Ctrl+C interrupt to console
+    processes instead of performing a POSIX liveness probe.
+    """
+    if pid <= 0 or pid > 0xFFFFFFFF:
+        return False
+
+    import ctypes
+
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    STILL_ACTIVE = 259
+    ERROR_ACCESS_DENIED = 5
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = (ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32)
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.GetExitCodeProcess.argtypes = (
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint32),
+    )
+    kernel32.GetExitCodeProcess.restype = ctypes.c_int
+    kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
+    kernel32.CloseHandle.restype = ctypes.c_int
+
+    ctypes.set_last_error(0)
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return ctypes.get_last_error() == ERROR_ACCESS_DENIED
+    try:
+        exit_code = ctypes.c_uint32()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+            return False
+        return exit_code.value == STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def is_process_running(pid: Optional[int]) -> bool:
+    """Check whether a process with the given PID is running.
+
+    Uses Win32 ``OpenProcess`` + ``GetExitCodeProcess`` on Windows because
+    ``os.kill(pid, 0)`` sends ``CTRL_C_EVENT`` (0) instead of performing a
+    POSIX liveness check.
+    """
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    if sys.platform == "win32":
+        return _is_process_running_windows(pid)
+    try:
+        # Send signal 0 on POSIX to check if process exists.
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        # The process exists and belongs to another user. "I may not signal
+        # it" is not "it is not running" — treating it as dead deletes a live
+        # gateway's lock and admits a second poller for the same bot token.
+        return True
+    except (OSError, ProcessLookupError, SystemError, ValueError):
+        return False
 
 
 class GatewayPIDLock:
@@ -272,19 +337,7 @@ class GatewayPIDLock:
     
     def _is_process_running(self, pid: int) -> bool:
         """Check if a process with given PID is running."""
-        try:
-            # Send signal 0 to check if process exists
-            os.kill(pid, 0)
-            return True
-        except PermissionError:
-            # The process exists and belongs to another user. "I may not signal
-            # it" is not "it is not running" — treating it as dead deletes a live
-            # gateway's lock and admits a second poller for the same bot token.
-            return True
-        except (OSError, ProcessLookupError, SystemError, ValueError):
-            # On Windows, os.kill(pid, 0) can raise SystemError; treat any
-            # other failure as "not running" so status checks never propagate.
-            return False
+        return is_process_running(pid)
     
     def _remove_stale_lock(self) -> None:
         """Remove stale lock file."""
