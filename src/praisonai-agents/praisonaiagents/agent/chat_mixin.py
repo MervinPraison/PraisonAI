@@ -5286,12 +5286,17 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     await self._apersist_message("user", normalized_content)
 
                 # --- Proactive Context Budget Management (async custom LLM path) ---
-                from ..context.policy import CompactionRoute
+                from ..context.policy import CompactionRoute, CompactionStrategy
 
                 source_view = getattr(self, "_compaction_view", None)
                 saved_view = None
                 replace_history = source_view is None
                 try:
+                    if source_view is not None:
+                        policy = self._get_compaction_policy()
+                        if getattr(policy, "strategy", None) != CompactionStrategy.SUMMARISE:
+                            source_view = None
+                            replace_history = True
                     route, compacted_history = await self._compute_context_budget_and_route_async(
                         messages=self.chat_history,
                         tools=tools,
@@ -5316,9 +5321,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 # proactive handling did not already build the model's context.
                 if effective_history is self.chat_history:
                     from ..hooks import HookEvent as _HE
-                    fallback_history = effective_history
-                    if source_view is not None and getattr(self.execution, "context_compaction", False):
-                        fallback_history = list(effective_history)
+                    fallback_history = list(effective_history) if source_view is not None else effective_history
                     if await self._apply_context_compaction_async(fallback_history, _HE):
                         effective_history = fallback_history
 
