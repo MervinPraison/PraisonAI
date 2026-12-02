@@ -99,7 +99,7 @@ def test_windows_process_handle_wait_result_closes_handle(monkeypatch, wait_resu
     kernel.CloseHandle.assert_called_once_with(0x1234)
 
 
-@pytest.mark.parametrize(("error", "running"), [(5, True), (87, False)])
+@pytest.mark.parametrize(("error", "running"), [(5, True), (8, True), (87, False)])
 def test_windows_openprocess_error(monkeypatch, error, running):
     kernel = _patch_windows_kernel32(monkeypatch, handle=0, last_error=error)
     assert is_process_running(4321) is running
@@ -168,25 +168,14 @@ def test_gateway_stop_polls_via_is_process_running_not_signal_zero(monkeypatch):
     assert poll_calls == [54321, 54321]
 
 
-def test_a_recycled_pid_is_not_mistaken_for_the_gateway(tmp_path):
-    """Same PID, wrong start-time fingerprint: the original gateway is gone."""
+@pytest.mark.parametrize(("current_start", "ours"), [(100.0, True), (200.0, False)])
+def test_lock_ownership_checks_the_recorded_fingerprint(monkeypatch, tmp_path, current_start, ours):
+    fingerprint = Mock(return_value=100.0)
+    monkeypatch.setattr(port_utils, "_process_create_time", fingerprint)
     lock = _make_lock(tmp_path)
     assert lock.acquire_lock("127.0.0.1", 18789) is True
-
-    # Rewrite the lock keeping our PID but with a start time that cannot match.
-    content = lock.lock_file.read_text().strip().split("\n")
-    content[0] = str(os.getpid())
-    content[4] = "0.0"  # wrong create_time
-    lock.lock_file.write_text("\n".join(content) + "\n")
-
-    assert lock._lock_is_ours() is False
-
-
-def test_matching_fingerprint_keeps_the_lock_ours(tmp_path):
-    """Our own live process with the recorded fingerprint stays 'ours'."""
-    lock = _make_lock(tmp_path)
-    assert lock.acquire_lock("127.0.0.1", 18789) is True
-    assert lock._lock_is_ours() is True
+    fingerprint.return_value = current_start
+    assert lock._lock_is_ours() is ours
 
 
 def test_port_collision_message_survives_the_installed_psutil():
@@ -204,4 +193,5 @@ def test_port_collision_message_survives_the_installed_psutil():
 
 def test_create_time_helper_returns_float_for_live_process():
     """The fingerprint helper works against the current process."""
+    pytest.importorskip("psutil")
     assert isinstance(_process_create_time(os.getpid()), float)
