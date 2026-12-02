@@ -2044,6 +2044,73 @@ Respond with ONLY a valid JSON tool call in this format:
         messages[:] = shrunk
         return True
 
+    def _tool_limit_params(self, messages, temperature, tools, kwargs, responses):
+        prompt = {"role": "user", "content":
+                  "The tool call limit has been reached. Give your final answer using the tool results above."}
+        extra = {k: v for k, v in kwargs.items() if k not in ("reasoning_steps", "tool_choice", "tools")}
+        if responses:
+            return self._build_responses_params(
+                messages + [prompt], tools=tools, temperature=temperature, tool_choice="none", **extra)
+        # Retain function schemas for the transcript. LiteLLM's Ollama
+        # transport ignores tool_choice, so withhold schemas there.
+        tools = [tool for tool in tools or [] if tool.get("type") == "function"]
+        params = self._build_completion_params(
+            messages=messages + [prompt], temperature=temperature, stream=False, **extra)
+        # The completion builder can inject provider-hosted tools.
+        for key in ("tools", "tool_choice", "mcp_servers", "web_search_options"):
+            params.pop(key, None)
+        if tools and not self._is_ollama_provider():
+            params.update(tools=tools, tool_choice="none")
+        return params
+
+    def _tool_limit_result(self, results, limit, response=None, responses=False):
+        if response is not None:
+            if responses:
+                self._track_token_usage(response, self.model)
+                answer = self._extract_from_responses_output(response)[0]
+            else:
+                # Chat Completions already records usage in the retry wrapper.
+                answer = response["choices"][0]["message"].get("content")
+            if isinstance(answer, str) and answer.strip():
+                return answer, response
+        notice = (f"Tool call limit reached ({limit} calls). Task may be too complex "
+                  "or there may be a broken tool causing repeated calls.")
+        if results:
+            notice += "\n\nTool results gathered so far:\n" + "\n---\n".join(map(str, results))[-8000:]
+        return notice, None
+
+    def _answer_after_tool_limit(self, messages, limit, results, temperature, tools, kwargs, *, responses=False):
+        if results:
+            try:
+                params = self._tool_limit_params(messages, temperature, tools, kwargs, responses)
+                complete = self._call_responses_api if responses else self._completion_with_retry
+                return self._tool_limit_result(results, limit, complete(**params), responses)
+            except BudgetExceededError:
+                raise
+            except Exception as error:
+                logger.warning("Final answer after the tool call limit failed: %s", error)
+        return self._tool_limit_result(results, limit)
+
+    async def _aanswer_after_tool_limit(self, messages, limit, results, temperature, tools, kwargs, *, responses=False):
+        if results:
+            try:
+                params = self._tool_limit_params(messages, temperature, tools, kwargs, responses)
+                complete = self._call_responses_api_async if responses else self._acompletion_with_retry
+                return self._tool_limit_result(results, limit, await complete(**params), responses)
+            except BudgetExceededError:
+                raise
+            except Exception as error:
+                logger.warning("Final answer after the tool call limit failed: %s", error)
+        return self._tool_limit_result(results, limit)
+
+    @staticmethod
+    def _emit_tool_limit_answer(answer, emit_events, stream_callback):
+        if emit_events and stream_callback is not None:
+            from ..streaming.events import StreamEvent, StreamEventType
+            stream_callback(StreamEvent(
+                type=StreamEventType.DELTA_TEXT, timestamp=time.perf_counter(), content=answer,
+            ))
+
     def _completion_with_retry(self, **completion_params):
         """Execute litellm.completion with automatic retry on rate limit errors.
         
@@ -3823,7 +3890,12 @@ Respond with ONLY a valid JSON tool call in this format:
                                 logger.warning(f"Tool call limit reached ({max_tool_calls_per_turn}). Stopping to prevent infinite loop.")
                                 self._last_stop_reason = "max_steps"
                                 if not (final_response_text and final_response_text.strip()):
-                                    final_response_text = f"Tool call limit reached ({max_tool_calls_per_turn} calls). Task may be too complex or there may be a broken tool causing repeated calls."
+                                    final_response_text, final_response = self._answer_after_tool_limit(
+                                        messages, max_tool_calls_per_turn, accumulated_tool_results, temperature, formatted_tools,
+                                        dict(kwargs, output_json=output_json, output_pydantic=output_pydantic), responses=True)
+                                    _final_llm_response = final_response or _final_llm_response
+                                    self._emit_tool_limit_answer(
+                                        final_response_text, emit_events, stream_callback)
                                 break
                             if tool_call_count + len(tool_calls) > max_tool_calls_per_turn:
                                 tool_calls = tool_calls[:max_tool_calls_per_turn - tool_call_count]
@@ -4509,7 +4581,12 @@ Respond with ONLY a valid JSON tool call in this format:
                             logger.warning(f"Tool call limit reached ({max_tool_calls_per_turn}). Stopping to prevent infinite loop.")
                             self._last_stop_reason = "max_steps"
                             if not (final_response_text and final_response_text.strip()):
-                                final_response_text = f"Tool call limit reached ({max_tool_calls_per_turn} calls). Task may be too complex or there may be a broken tool causing repeated calls."
+                                final_response_text, final_response = self._answer_after_tool_limit(
+                                    messages, max_tool_calls_per_turn, accumulated_tool_results, temperature, formatted_tools,
+                                    dict(kwargs, output_json=output_json, output_pydantic=output_pydantic))
+                                _final_llm_response = final_response or _final_llm_response
+                                self._emit_tool_limit_answer(
+                                    final_response_text, emit_events, stream_callback)
                             break
                         elif tool_call_count + len(tool_calls) > max_tool_calls_per_turn:
                             # Limit the batch to stay within the total limit
@@ -5184,6 +5261,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         def _stream_cancel_reason() -> str:
             return getattr(cancel_token, "reason", None) or "user"
 
+        def _answer_at_cap(results):
+            if _stream_is_cancelled():
+                return f"Task interrupted: {_stream_cancel_reason()}"
+            self._last_stop_reason = "max_steps"
+            return self._answer_after_tool_limit(
+                messages, max_tool_calls_per_turn, results, temperature, formatted_tools,
+                dict(kwargs, output_json=output_json, output_pydantic=output_pydantic))[0]
+
         try:
             import litellm
             
@@ -5320,8 +5405,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # Guardrail: Check tool call limit to prevent infinite loops
                         if len(tool_calls) > max_tool_calls_per_turn:
                             logger.warning(f"Tool call limit reached ({max_tool_calls_per_turn}). Stopping to prevent infinite loop.")
-                            error_message = f"Tool call limit reached ({max_tool_calls_per_turn} calls). Task may be too complex or there may be a broken tool causing repeated calls."
-                            yield error_message
+                            yield _answer_at_cap([])
                             return
                         
                         # Add assistant message with tool calls to conversation
@@ -5558,6 +5642,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         "Stopping to prevent infinite loop.")
                                     if follow_content:
                                         yield follow_content
+                                    yield _answer_at_cap([result.result for result in tool_results])
                                     break
                                 total_tool_calls_executed += len(follow_tool_calls)
 
@@ -5659,6 +5744,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                             tool_result.tool_call_id,
                                             tool_result.is_ollama,
                                         ))
+                                tool_results.extend(follow_results)
                                 for _err_msg in follow_parse_errors:
                                     messages.append(_err_msg)
 
@@ -5667,6 +5753,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 logger.warning(
                                     f"Follow-up iteration limit reached ({max_follow_up}) "
                                     "on the streaming path.")
+                        except BudgetExceededError:
+                            raise
                         except Exception as e:
                             import time
                             error_ref = f"followup-{int(time.time() * 1000)}"
@@ -5679,6 +5767,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 f"(ref: {error_ref}). Please retry. If it continues, try reducing prompt size.]"
                             )
                             
+                except BudgetExceededError:
+                    raise
                 except Exception as e:
                     error_msg = str(e).lower()
                     
@@ -5733,6 +5823,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     tool_call_count = 0
                     last_tool_call_fingerprint = None
                     stall_reason = None
+                    tool_results = []
                     max_fallback_iterations = kwargs.pop("max_iterations", self.max_iter)
                     while fallback_iterations < max_fallback_iterations:
                         fallback_iterations += 1
@@ -5798,8 +5889,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             logger.warning(
                                 f"Tool call limit reached ({max_tool_calls_per_turn}). "
                                 "Stopping to prevent infinite loop.")
-                            stall_reason = "tool call limit"
-                            break
+                            yield _answer_at_cap(tool_results)
+                            return
                         if tool_call_count + len(tool_calls) > max_tool_calls_per_turn:
                             remaining_calls = max_tool_calls_per_turn - tool_call_count
                             tool_calls = tool_calls[:remaining_calls]
@@ -5865,6 +5956,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             except Exception as cb_error:  # noqa: BLE001
                                 logger.debug(
                                     f"tool_call callback failed for '{function_name}': {cb_error}")
+                            tool_results.append(tool_result)
                             messages.append(self._create_tool_message(
                                 function_name, tool_result, tool_call_id, is_ollama))
                         # Loop: ask again now the results are in the messages.
@@ -6214,7 +6306,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             logger.warning(f"Tool call limit reached ({max_tool_calls_per_turn}). Stopping to prevent infinite loop.")
                             self._last_stop_reason = "max_steps"
                             if not (final_response_text and final_response_text.strip()):
-                                final_response_text = f"Tool call limit reached ({max_tool_calls_per_turn} calls). Task may be too complex or there may be a broken tool causing repeated calls."
+                                final_response_text, final_response = await self._aanswer_after_tool_limit(
+                                    messages, max_tool_calls_per_turn, accumulated_tool_results, temperature, formatted_tools,
+                                    dict(kwargs, output_json=output_json, output_pydantic=output_pydantic), responses=True)
+                                _final_llm_response = final_response or _final_llm_response
+                                self._emit_tool_limit_answer(
+                                    final_response_text, kwargs.get("emit_events"), kwargs.get("stream_callback"))
                             break
                         elif tool_call_count + len(tool_calls) > max_tool_calls_per_turn:
                             # Limit the batch to stay within the total limit
@@ -6498,7 +6595,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         logger.warning(f"Tool call limit reached ({max_tool_calls_per_turn}). Stopping to prevent infinite loop.")
                         self._last_stop_reason = "max_steps"
                         if not (final_response_text and final_response_text.strip()):
-                            final_response_text = f"Tool call limit reached ({max_tool_calls_per_turn} calls). Task may be too complex or there may be a broken tool causing repeated calls."
+                            final_response_text, final_response = await self._aanswer_after_tool_limit(
+                                messages, max_tool_calls_per_turn, accumulated_tool_results, temperature, formatted_tools,
+                                dict(kwargs, output_json=output_json, output_pydantic=output_pydantic))
+                            _final_llm_response = final_response or _final_llm_response
+                            self._emit_tool_limit_answer(
+                                final_response_text, kwargs.get("emit_events"), kwargs.get("stream_callback"))
                         break
                     elif tool_call_count + len(tool_calls) > max_tool_calls_per_turn:
                         # Limit the batch to stay within the total limit
