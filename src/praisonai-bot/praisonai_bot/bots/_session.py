@@ -2472,16 +2472,34 @@ class BotSessionManager:
         :meth:`warm_sessions` / :meth:`get_user_ids` — no user-id resolution is
         applied here, so the caller controls exactly which session moves.
         """
+        try:
+            return self._read_exported_history(storage_key)
+        except Exception as e:  # pragma: no cover — defensive
+            logger.warning("export_history store read failed: %s", e)
+            return list(self._histories.get(storage_key, []))
+
+    def _read_exported_history(self, storage_key: str) -> List[Dict[str, Any]]:
         if storage_key in self._histories and storage_key not in self._flushed:
             return list(self._histories[storage_key])
         if self._store is not None:
-            try:
-                history = self._store.get_chat_history(self._persist_key(storage_key))
-                if history:
-                    return list(history)
-            except Exception as e:  # pragma: no cover — defensive
-                logger.warning("export_history store read failed: %s", e)
+            history = self._store.get_chat_history(self._persist_key(storage_key))
+            if history:
+                return list(history)
         return list(self._histories.get(storage_key, []))
+
+    async def _append_delivered_exchange(
+        self, user_id: str, prompt: str, result: str, **route: str,
+    ) -> None:
+        async with self._get_lock(user_id, **route):
+            key = self._storage_key(user_id, **route)
+            # Let a failed read abort the append rather than replace history.
+            history = self._read_exported_history(key)
+            history.extend((
+                {"role": "user", "content": prompt},
+                {"role": "assistant", "content": result},
+            ))
+            self._save_history(user_id, history, **route)
+            self._last_active[key] = time.monotonic()
 
     def seed_history(
         self, storage_key: str, history: List[Dict[str, Any]]

@@ -1,11 +1,4 @@
-"""Issue #6938 / PR #6942 iteration 4 - resumable scheduled conversation.
-
-The delivery-token routing portion of this fix was merged upstream in #6977.
-This file covers the remaining contract: a successful continuable delivery
-seeds the session that a REAL inbound BotSessionManager.chat() reply resolves
-to, and the seed is serialised with that turn so neither message is lost when
-delivery races an in-flight reply (maintainer review on PR #6942).
-"""
+"""Scheduled results are available to the next reply on their delivery route."""
 
 from __future__ import annotations
 
@@ -13,14 +6,23 @@ import asyncio
 import threading
 from types import SimpleNamespace
 
+import pytest
+
 from praisonai_bot.bots.botos import BotOS
 from praisonai_bot.bots._session import BotSessionManager
+from praisonai_bot.bots.delivery import DeliveryRouter, SessionSource
 from praisonaiagents.scheduler.models import DeliveryTarget
 
 SENDER = "555000111"
 CHAT = "-1001234567890"
 THREAD = "42"
 ACCOUNT = "acct-work"
+
+
+@pytest.fixture(autouse=True)
+def isolated_home(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "praisonai"))
 
 
 def _job(*, continuable: bool = True) -> SimpleNamespace:
@@ -44,9 +46,13 @@ class _SessionBot:
         self._platform = "telegram"
         self._session = session
         self.config = SimpleNamespace(account=ACCOUNT)
+        self.sent = []
+        self._outbound_redactor = SimpleNamespace(
+            redact=lambda text: text.replace("raw report", "delivered report"),
+        )
 
     async def send_message(self, channel_id, text, thread_id=None):
-        return {"ok": True}
+        self.sent.append((channel_id, text, thread_id))
 
 
 def _bind(session: BotSessionManager):
@@ -56,6 +62,12 @@ def _bind(session: BotSessionManager):
     os_like._seed_continuable_schedule_session = (
         BotOS._seed_continuable_schedule_session.__get__(os_like, BotOS)
     )
+    os_like._bots = {"agent-1": SimpleNamespace(get_agent=lambda: SimpleNamespace(
+        name="agent-1", chat=lambda message: "raw report",
+    ))}
+    os_like._enforce_pinned_model = lambda job, agent: None
+    os_like._delivery_router = DeliveryRouter(os_like)
+    os_like._deliver_job_text = BotOS._deliver_job_text.__get__(os_like, BotOS)
     return os_like, bot
 
 
@@ -92,16 +104,11 @@ class _BlockingAgent(_RecordingAgent):
         return super().chat(prompt)
 
 
-async def _seed(session: BotSessionManager, job, result: str = "the report is ready") -> bool:
-    os_like, _bot = _bind(session)
-    return bool(
-        await os_like._seed_continuable_schedule_session(
-            SimpleNamespace(
-                platform="telegram", channel_id=CHAT, thread_id=THREAD, user_id=SENDER,
-            ),
-            job,
-            result,
-        )
+async def _seed(session: BotSessionManager, job) -> None:
+    os_like, bot = _bind(session)
+    await os_like._seed_continuable_schedule_session(
+        bot, SessionSource("telegram", CHAT, user_id=SENDER, thread_id=THREAD),
+        "the report is ready", prompt=job.message,
     )
 
 
@@ -117,7 +124,7 @@ def test_reply_resumes_scheduled_transcript_with_sender_chat_thread_account():
     )
     session.seed_history(key, prior)
 
-    assert asyncio.run(_seed(session, _job())) is True
+    asyncio.run(_seed(session, _job()))
 
     # Different sender, same chat/thread/account -> same shared transcript.
     agent = _RecordingAgent()
@@ -137,7 +144,7 @@ def test_reply_resumes_scheduled_transcript_with_sender_chat_thread_account():
 def test_seed_key_namespaces_gateway_account():
     """A reply on a different gateway account must not see the seeded turn."""
     session = BotSessionManager(platform="telegram", session_scope="per_chat")
-    assert asyncio.run(_seed(session, _job())) is True
+    asyncio.run(_seed(session, _job()))
 
     agent = _RecordingAgent()
     asyncio.run(session.chat(
@@ -147,20 +154,6 @@ def test_seed_key_namespaces_gateway_account():
     contents = [m.get("content") for m in agent.seen_history[-1]]
     assert "the report is ready" not in contents
     assert "generate the report" not in contents
-
-
-def test_non_continuable_delivery_is_fire_and_forget():
-    """continuable=False leaves no transcript for the next reply."""
-    session = BotSessionManager(platform="telegram", session_scope="per_chat")
-    assert asyncio.run(_seed(session, _job(continuable=False))) is False
-    assert session.active_sessions == 0
-
-    agent = _RecordingAgent()
-    asyncio.run(session.chat(
-        agent, SENDER, "ping", chat_id=CHAT, thread_id=THREAD, account=ACCOUNT,
-    ))
-    contents = [m.get("content") for m in agent.seen_history[-1]]
-    assert "the report is ready" not in contents
 
 
 def test_concurrent_inbound_turn_keeps_both_messages():
@@ -179,14 +172,16 @@ def test_concurrent_inbound_turn_keeps_both_messages():
             agent, SENDER, "inbound reply",
             chat_id=CHAT, thread_id=THREAD, account=ACCOUNT,
         ))
-        await asyncio.wait_for(asyncio.to_thread(agent.entered.wait), 5)
-        seed = asyncio.create_task(_seed(session, _job()))
-        await asyncio.sleep(0.05)
-        # The seed must wait for the turn's per-conversation lock.
-        assert not seed.done()
-        agent.release.set()
+        seed = None
+        try:
+            assert await asyncio.to_thread(agent.entered.wait, 5)
+            seed = asyncio.create_task(_seed(session, _job()))
+            await asyncio.sleep(0)
+            assert not seed.done()
+        finally:
+            agent.release.set()
         assert await asyncio.wait_for(turn, 5) == "reply"
-        assert await asyncio.wait_for(seed, 5) is True
+        await asyncio.wait_for(seed, 5)
         contents = [m.get("content") for m in session.export_history(key)]
         # per_chat turns are attributed, e.g. "[555000111] inbound reply".
         assert any("inbound reply" in (c or "") for c in contents), contents
@@ -194,56 +189,62 @@ def test_concurrent_inbound_turn_keeps_both_messages():
     asyncio.run(scenario())
 
 
-def test_successful_delivery_invokes_seeding():
-    """_execute_schedule_job wires the hook on a successful delivery."""
-    sent = []
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("token", "continuable", "accepted", "chat_id", "thread"),
+    [
+        ("origin", True, True, CHAT, THREAD),
+        (f"telegram:{CHAT}:{THREAD}", True, True, CHAT, THREAD),
+        (f"telegram:{SENDER}", True, True, SENDER, None),
+        ("telegram", True, True, CHAT, None),
+        ("all", True, True, CHAT, None),
+        (f"telegram:{CHAT}:{THREAD}", False, True, CHAT, THREAD),
+        (f"telegram:{CHAT}:{THREAD}", True, False, CHAT, THREAD),
+    ],
+)
+async def test_scheduled_reply_receives_only_the_delivered_result(
+    token, continuable, accepted, chat_id, thread,
+):
+    session = BotSessionManager(platform="telegram", session_scope="per_chat")
+    os_like, bot = _bind(session)
+    real_send = bot.send_message
 
-    class FakeBot:
-        def __init__(self):
-            self._platform = "telegram"
-            self._session = session
-            self.config = SimpleNamespace(account=ACCOUNT)
+    async def send_message(channel_id, text, thread_id=None):
+        await real_send(channel_id, text, thread_id)
+        return accepted
 
-        async def send_message(self, channel_id, text, thread_id=None):
-            sent.append((channel_id, text, thread_id))
+    bot.send_message = send_message
+    os_like._delivery_router.directory.set_home_channel("telegram", CHAT)
+    job = _job(continuable=continuable)
+    job.delivery.deliver = token
+
+    result = await BotOS._execute_schedule_job(os_like, job)
+    assert result == ("raw report", accepted)
+    assert bot.sent == [(chat_id, "delivered report", thread)]
+
+    agent = _RecordingAgent()
+    await session.chat(
+        agent, SENDER, "what did the job say?", account=ACCOUNT,
+        chat_id=chat_id, thread_id=thread or "",
+    )
+    history = [entry["content"] for entry in agent.seen_history[-1]]
+    assert ("delivered report" in history) == (continuable and accepted)
+    assert "raw report" not in history
+
+
+@pytest.mark.asyncio
+async def test_a_failed_history_read_does_not_overwrite_the_transcript():
+    class FailedRead:
+        def get_chat_history(self, key):
+            raise OSError("temporary storage failure")
+
+        def set_chat_history(self, key, history):
+            pytest.fail("a failed read must not be followed by a write")
 
     session = BotSessionManager(platform="telegram", session_scope="per_chat")
-    bot = FakeBot()
+    session._store = FailedRead()
+    os_like, bot = _bind(session)
 
-    class FakeBotOS:
-        def get_bot(self, platform):
-            return bot if platform == "telegram" else None
-
-    os_like = SimpleNamespace()
-
-    async def fake_deliver(target, text, origin):
-        sent.append((target, text, origin))
-        return True
-
-    os_like._deliver_job_text = fake_deliver
-    os_like._find_session_manager = BotOS._find_session_manager
-    os_like._seed_continuable_schedule_session = (
-        BotOS._seed_continuable_schedule_session.__get__(os_like, BotOS)
-    )
-    os_like.get_bot = FakeBotOS().get_bot
-    os_like._bots = {"agent-1": SimpleNamespace(
-        get_agent=lambda: SimpleNamespace(name="agent-1", chat=lambda msg: "the report is ready"),
-    )}
-    os_like._enforce_pinned_model = lambda job, agent: None
-
-    job = _job()
-    job.delivery = DeliveryTarget.from_dict({
-        "deliver": "origin", "continuable": True,
-    })
-    result, delivered = asyncio.run(BotOS._execute_schedule_job(os_like, job))
-    assert delivered is True and result == "the report is ready"
-    assert sent and sent[0][1] == "the report is ready"
-    key = session._storage_key(SENDER, account=ACCOUNT, chat_id=CHAT, thread_id=THREAD)
-    assert any(m.get("content") == "the report is ready"
-               for m in session.export_history(key))
-
-
-if __name__ == "__main__":
-    for fn in sorted(n for n in dir() if n.startswith("test_")):
-        globals()[fn]()
-        print("PASS", fn)
+    assert await BotOS._execute_schedule_job(os_like, _job()) == ("raw report", True)
+    assert bot.sent == [(CHAT, "delivered report", THREAD)]
+    assert session.active_sessions == 0

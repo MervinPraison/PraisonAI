@@ -17,7 +17,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple, TYPE_CHECKING
+from typing import Any, Awaitable, Callable, Dict, Optional, Tuple, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .botos import BotOS
@@ -170,6 +170,9 @@ class SessionSource:
     # The inbound message being handled, so ``react("origin", ...)`` can target
     # it without the agent having to know a platform message id (Issue #3917).
     message_id: Optional[str] = None
+
+
+_DeliveryCallback = Callable[[Any, SessionSource, str], Awaitable[None]]
 
 
 class ChannelDirectory:
@@ -761,6 +764,7 @@ class DeliveryRouter:
         idempotency_key: Optional[str] = None,
         category: Optional[str] = None,
         identity: Optional[str] = None,
+        _on_delivered: Optional[_DeliveryCallback] = None,
     ) -> bool:
         """
         Deliver a message to a target.
@@ -900,6 +904,7 @@ class DeliveryRouter:
                 if thread_id is not None and _accepts_thread_id(bot):
                     result = await bot.send_message(channel_id, text, thread_id=thread_id)
                 else:
+                    thread_id = None
                     result = await bot.send_message(channel_id, text)
                 # An adapter that explicitly returns ``False`` is signalling a
                 # failed send without raising. Treat that as a failure so we do
@@ -1006,6 +1011,17 @@ class DeliveryRouter:
             # Record the idempotency key only after a confirmed success so a
             # failed send stays retryable while a re-fired job is deduplicated.
             self._remember_key(idempotency_key)
+
+            if _on_delivered is not None:
+                destination = SessionSource(
+                    platform, channel_id,
+                    user_id=getattr(origin, "user_id", None) if target == "origin" else None,
+                    thread_id=thread_id,
+                )
+                try:
+                    await _on_delivered(bot, destination, text)
+                except Exception:
+                    logger.warning("Delivery follow-up failed", exc_info=True)
 
             logger.info(f"DeliveryRouter: delivered to {platform}:{channel_id}")
             return True
