@@ -14,16 +14,23 @@ from praisonaiagents.model_harness import ScriptedModel
 
 class _Limiter:
     def __init__(self, cancel=None):
-        self.acquires = 0
+        self.sync_acquires = 0
+        self.async_acquires = 0
         self.cancel = cancel
 
+    @property
+    def acquires(self):
+        return self.sync_acquires + self.async_acquires
+
     def acquire(self):
-        self.acquires += 1
+        self.sync_acquires += 1
         if self.cancel is not None:
             self.cancel.set()
 
     async def acquire_async(self):
-        self.acquire()
+        self.async_acquires += 1
+        if self.cancel is not None:
+            self.cancel.set()
 
 
 @pytest.fixture(autouse=True)
@@ -86,8 +93,11 @@ def test_native_tool_rounds_take_one_token_per_provider_request(entry, sync_only
 
     assert result == "done"
     assert create.await_count == limiter.acquires == 2
-    assert all("rate_limiter" not in call.kwargs and "_before_request" not in call.kwargs
-               for call in create.await_args_list)
+    # chat() bridges onto a thread-local event loop. A shared limiter's
+    # async lock cannot be used by sync callers on different loops.
+    assert limiter.sync_acquires == (2 if entry == "chat" else 0)
+    internal = {"rate_limiter", "_use_sync_rate_limiter", "_before_request"}
+    assert all(internal.isdisjoint(call.kwargs) for call in create.await_args_list)
 
 
 @pytest.mark.parametrize("entry", ["chat", "achat", "achat_legacy"])

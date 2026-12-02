@@ -261,6 +261,8 @@ class OpenAIAdapter:
         # never nests asyncio.run inside a running loop -- and reuses this
         # thread's loop across turns, so the loop-bound AsyncOpenAI client (and
         # its keep-alive pool) is not rebuilt every sync turn.
+        if kwargs.get('rate_limiter') is not None:
+            kwargs['_use_sync_rate_limiter'] = True
         return run_coroutine_on_thread_loop(
             self.achat_completion(messages, **kwargs), timeout=None
         )

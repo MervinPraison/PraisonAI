@@ -2216,6 +2216,7 @@ class OpenAIClient:
         # Agent hook: report each billed call except the final one (F-07).
         usage_callback = kwargs.pop("usage_callback", None)
         rate_limiter = kwargs.pop("rate_limiter", None)
+        use_sync_rate_limiter = kwargs.pop("_use_sync_rate_limiter", False)
 
         # The verbose display streams even when the caller requested a regular
         # response. Keep its options out of the non-streaming fallback.
@@ -2227,7 +2228,11 @@ class OpenAIClient:
             return cancel_token is not None and getattr(cancel_token, "is_set", lambda: False)()
 
         if rate_limiter is not None:
-            acquire_async = getattr(rate_limiter, "acquire_async", None)
+            # Synchronous Agent calls run on per-thread event loops. Keep
+            # shared limiters on their thread-safe synchronous acquisition.
+            acquire_async = None if use_sync_rate_limiter else getattr(
+                rate_limiter, "acquire_async", None
+            )
 
             async def _before_request() -> None:
                 if not _is_cancelled():
