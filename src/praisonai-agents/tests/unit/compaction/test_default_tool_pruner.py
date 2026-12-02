@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from unittest.mock import AsyncMock, Mock
+
 import pytest
 
 
@@ -118,3 +120,75 @@ def test_default_pruner_preserves_recent_tool_pair(strategy, monkeypatch):
     assert compacted[-2:] == [recent_call, recent_answer]
     assert compacted[-1] is recent_answer
     assert result.tool_results_pruned == (1 if strategy == "llm_summarize" else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["compact", "compact_async"])
+@pytest.mark.parametrize(
+    "require_summary",
+    [None, "above-target", "explicit-pruner", "focus-topic", "explicit-formatter"],
+)
+async def test_llm_compactor_keeps_history_when_default_pruning_fits(method, require_summary):
+    from praisonaiagents.compaction import (
+        CompactionConfig,
+        CompactionStrategy,
+        ContextCompactor,
+        DefaultToolResultPruner,
+    )
+
+    summarize = AsyncMock(return_value="Build completed.")
+    formatter = Mock() if require_summary == "explicit-formatter" else None
+    if formatter is not None:
+        formatter.format_for_summary.return_value = "Formatted test results."
+    focus_topic = "Test failures" if require_summary == "focus-topic" else ""
+    compactor = ContextCompactor(
+        config=CompactionConfig(
+            max_tokens=400,
+            target_tokens=1 if require_summary == "above-target" else 300,
+            preserve_recent=1,
+            max_tool_result_size=200,
+            min_savings_pct=99,
+            max_consecutive_low_savings=1,
+        ),
+        strategy=CompactionStrategy.LLM_SUMMARIZE,
+        llm_summarize_fn=summarize,
+        tool_pruner=DefaultToolResultPruner() if require_summary == "explicit-pruner" else None,
+        message_formatter=formatter,
+    )
+    tool_result = "PASS " * 800
+    messages = [
+        {"role": "user", "content": "Run the test suite"},
+        {"role": "assistant", "tool_calls": [
+            {"id": "tests", "type": "function", "function": {"name": "run_tests", "arguments": "{}"}},
+        ]},
+        {"role": "tool", "tool_call_id": "tests", "content": tool_result},
+        {"role": "user", "content": "What failed?"},
+    ]
+
+    if method == "compact_async":
+        compacted, result = await compactor.compact_async(messages, focus_topic)
+    else:
+        compacted, result = compactor.compact(messages, focus_topic)
+
+    assert result.tool_results_pruned == 1
+    if require_summary is not None:
+        summarize.assert_awaited_once()
+        assert result.strategy_used is CompactionStrategy.LLM_SUMMARIZE
+        if focus_topic:
+            assert focus_topic in summarize.await_args.args[0]
+        if formatter is not None:
+            formatter.format_for_summary.assert_called_once()
+        return
+
+    summarize.assert_not_awaited()
+    assert result.strategy_used is CompactionStrategy.PRUNE
+    assert result.messages_removed == 0
+    assert result.messages_kept == len(messages)
+    assert result.summary == ""
+    assert result.compacted_tokens <= compactor.target_tokens < compactor.max_tokens < result.original_tokens
+    assert compacted[:2] == messages[:2]
+    assert compacted[-1] == messages[-1]
+    assert compacted[2]["tool_call_id"] == "tests"
+    assert len(compacted[2]["content"]) <= compactor.config.max_tool_result_size
+    assert messages[2]["content"] == tool_result
+    assert compactor.needs_compaction(messages)

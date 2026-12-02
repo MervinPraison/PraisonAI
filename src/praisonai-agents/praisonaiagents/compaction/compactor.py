@@ -264,10 +264,12 @@ class ContextCompactor:
             return False
         return True
 
-    def _record_savings_outcome(self, savings_pct: float, original_tokens: int) -> None:
+    def _record_savings_outcome(
+        self, savings_pct: float, original_tokens: int, *, reached_budget: bool = False
+    ) -> None:
         """Update anti-thrashing state after a completed compaction pass."""
         self._last_savings_pct = savings_pct
-        if savings_pct >= self.config.min_savings_pct:
+        if reached_budget or savings_pct >= self.config.min_savings_pct:
             self._low_savings_streak = 0
             self._low_savings_tokens = 0
             return
@@ -326,9 +328,11 @@ class ContextCompactor:
             return messages, result
 
         processed_messages, tool_results_pruned = self._prepare_tool_results(messages)
-        
-        # Skip early exit - proceed with full compaction strategy
-        # Anti-thrashing check will be applied after strategy runs
+        prune_result = self._default_prune_result(
+            processed_messages, tool_results_pruned, original_tokens, focus_topic
+        )
+        if prune_result is not None:
+            return processed_messages, prune_result
         
         if self.strategy == CompactionStrategy.TRUNCATE:
             compacted = self._truncate(processed_messages)
@@ -436,6 +440,11 @@ class ContextCompactor:
             return messages, result
 
         processed_messages, tool_results_pruned = self._prepare_tool_results(messages)
+        prune_result = self._default_prune_result(
+            processed_messages, tool_results_pruned, original_tokens, focus_topic
+        )
+        if prune_result is not None:
+            return processed_messages, prune_result
         
         if self.strategy == CompactionStrategy.TRUNCATE:
             compacted = self._truncate(processed_messages)
@@ -502,6 +511,38 @@ class ContextCompactor:
             ):
                 return content
         return ""
+
+    def _default_prune_result(
+        self,
+        messages: List[Dict[str, Any]],
+        tool_results_pruned: int,
+        original_tokens: int,
+        focus_topic: str,
+    ) -> Optional[CompactionResult]:
+        """Short-circuit when built-in LLM summarization preprocessing fits the budget."""
+        if (
+            tool_results_pruned == 0
+            or self.tool_pruner is not self._default_tool_pruner
+            or focus_topic
+            or self.message_formatter is not None
+        ):
+            return None
+
+        compacted_tokens = self.count_total_tokens(messages)
+        if compacted_tokens > min(self.max_tokens, self.target_tokens):
+            return None
+
+        result = CompactionResult(
+            original_tokens=original_tokens,
+            compacted_tokens=compacted_tokens,
+            messages_removed=0,
+            messages_kept=len(messages),
+            strategy_used=CompactionStrategy.PRUNE,
+            tool_results_pruned=tool_results_pruned,
+        )
+        result.calculate_savings_pct()
+        self._record_savings_outcome(result.savings_pct, original_tokens, reached_budget=True)
+        return result
 
     def _prepare_tool_results(self, messages):
         if not self.config.tool_prune_before_summarise or self.tool_pruner is None:
