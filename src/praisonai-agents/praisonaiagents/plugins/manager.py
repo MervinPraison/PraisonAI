@@ -134,6 +134,11 @@ class PluginScope:
         self._children: List["PluginScope"] = []
         self._values: Dict[str, Any] = {}
         self._disposed = False
+        if parent is not None:
+            with parent._lock:
+                if parent._disposed:
+                    raise RuntimeError(f"PluginScope '{parent.name}' is already disposed")
+                parent._children.append(self)
 
     @property
     def disposed(self) -> bool:
@@ -177,12 +182,7 @@ class PluginScope:
 
     def child(self, name: str) -> "PluginScope":
         """Create a child scope inheriting from this scope and tied to its lifetime."""
-        with self._lock:
-            if self._disposed:
-                raise RuntimeError(f"PluginScope '{self.name}' is already disposed")
-            sub = PluginScope(name, parent=self)
-            self._children.append(sub)
-            return sub
+        return PluginScope(name, parent=self)
 
     def dispose(self) -> None:
         """Idempotently dispose children and unwind all registered disposers in LIFO order."""

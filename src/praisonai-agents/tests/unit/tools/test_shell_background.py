@@ -3,6 +3,7 @@
 import platform
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -178,28 +179,45 @@ def test_auto_background_fast_command_returns_foreground():
     assert not tools._background
 
 
-def test_auto_background_slow_command_demotes_and_waits_cleanly():
-    tools = ShellTools()
-    start = time.monotonic()
-    result = _run(
-        tools,
-        f'{sys.executable} -c "import time; print(\'step1\', flush=True); time.sleep(0.8); print(\'step2\', flush=True)"',
-        timeout=10,
-        auto_background_after=0.25,
-    )
-    elapsed = time.monotonic() - start
-    assert elapsed < 0.75
-    assert result["success"] is True
-    assert result["backgrounded"] is True
-    assert result["status"] == "running"
-    assert "process_id" in result
+def test_auto_background_slow_command_demotes_and_waits_cleanly(monkeypatch, tmp_path):
+    from praisonaiagents.tools import shell_tools
 
-    # Bounded wait finishes as soon as the process exits and returns full output.
-    final = tools.get_command_output(result["process_id"], wait=3.0)
-    assert final["status"] == "exited"
-    assert final["exit_code"] == 0
-    assert "step1" in final["output"]
-    assert "step2" in final["output"]
+    clock = 0.0
+    stdout = tmp_path / "stdout.log"
+    stderr = tmp_path / "stderr.log"
+    stdout.write_text("step1\n")
+    stderr.write_text("")
+
+    def sleep(seconds):
+        nonlocal clock
+        clock += seconds
+        if clock >= 1.0:
+            stdout.write_text("step1\nstep2\n")
+
+    tools = ShellTools()
+    process = SimpleNamespace(pid=12345, poll=lambda: 0 if clock >= 1.0 else None)
+    monkeypatch.setattr(shell_tools, "time", SimpleNamespace(monotonic=lambda: clock, sleep=sleep))
+    monkeypatch.setattr(tools, "_spawn_logged_process", lambda *args, **kwargs: (process, str(stdout), str(stderr)))
+
+    result = _run(tools, "echo example", timeout=10, auto_background_after=0.25)
+    try:
+        assert clock == pytest.approx(0.25)
+        assert result["success"] is True
+        assert result["backgrounded"] is True
+        assert result["status"] == "running"
+        assert result["output"] == "step1"
+
+        waiting = tools.get_command_output(result["process_id"], wait=0.25)
+        assert waiting["status"] == "running"
+        assert clock == pytest.approx(0.5)
+
+        final = tools.get_command_output(result["process_id"], wait=3.0)
+        assert final["status"] == "exited"
+        assert final["exit_code"] == 0
+        assert final["output"] == "step1\nstep2"
+        assert clock == pytest.approx(1.0)
+    finally:
+        clock = 1.0
 
 
 def test_auto_background_honors_shorter_timeout():

@@ -204,8 +204,9 @@ class ShellTools:
                 ``stop_command``.
             auto_background_after: Seconds to wait in the foreground before
                 handing off a running command. A timeout at or before the
-                threshold terminates it. After handoff, manage it through
-                ``get_command_output`` and ``stop_command``.
+                threshold terminates it. ``timeout`` applies only in the
+                foreground. After handoff, use ``get_command_output`` and
+                ``stop_command``.
 
         Returns:
             Dictionary with execution results

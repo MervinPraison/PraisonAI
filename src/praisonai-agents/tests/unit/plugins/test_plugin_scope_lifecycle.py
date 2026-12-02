@@ -28,7 +28,8 @@ class TestPluginScope:
         scope.dispose()
         assert order == ["last", "boom", "first"]
 
-    def test_child_scope_inheritance_and_cascading_dispose(self):
+    @pytest.mark.parametrize("direct", [False, True])
+    def test_child_scope_inheritance_and_cascading_dispose(self, direct):
         from praisonaiagents.plugins import PluginScope
 
         events = []
@@ -37,7 +38,7 @@ class TestPluginScope:
         root.set("timeout", 30)
         root.on_dispose(lambda: events.append("root"))
 
-        child = root.child("worker-1")
+        child = PluginScope("worker-1", parent=root) if direct else root.child("worker-1")
         child.set("timeout", 5)  # shadows parent
         child.on_dispose(lambda: events.append("child"))
 
