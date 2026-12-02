@@ -437,6 +437,28 @@ class TestContextCompactor:
         assert "This is a test summary" in summary_msgs[0]["content"]
     
     @pytest.mark.asyncio
+    async def test_compactor_async_summary_omits_image_payloads(self):
+        summarize = AsyncMock(return_value="Screenshot discussed.")
+        compactor = ContextCompactor(
+            max_tokens=120, preserve_recent=1, strategy=CompactionStrategy.LLM_SUMMARIZE,
+            llm_summarize_fn=summarize,
+        )
+        old_image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,older-payload"}}
+        new_image = {"type": "image", "source": {"type": "base64", "data": "newer-payload"}}
+        older = {"role": "user", "content": [{"type": "text", "text": "Compare the headers"}, old_image]}
+        recent = {"role": "user", "content": [new_image]}
+
+        compacted, _ = await compactor.compact_async([older, recent])
+
+        summarize.assert_awaited_once()
+        summary_input = summarize.await_args.args[0]
+        assert "Compare the headers" in summary_input
+        assert "[inline image]" in summary_input
+        assert "older-payload" not in summary_input
+        assert older["content"][-1] is old_image
+        assert compacted[-1] is recent
+
+    @pytest.mark.asyncio
     async def test_compactor_llm_summarize_async_failure_fallback(self):
         """Test LLM_SUMMARIZE strategy with failing LLM function."""
         # Mock LLM function that fails
