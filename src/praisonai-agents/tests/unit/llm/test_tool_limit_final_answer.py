@@ -155,8 +155,13 @@ def test_cap_returns_usage_from_the_answer(monkeypatch, mode):
         return track(response, model)
 
     monkeypatch.setattr(llm, "_track_token_usage", track_usage)
-    answer, usage = _get_response(llm, mode, return_token_usage=True)
+    from praisonaiagents.streaming.events import StreamEventType
+
+    events = []
+    answer, usage = _get_response(llm, mode, return_token_usage=True,
+                                  emit_events=True, stream_callback=events.append)
     assert "fact1" in answer
+    assert [event.content for event in events if event.type == StreamEventType.DELTA_TEXT] == [answer]
     assert tracked == [2, 2, 9]
     assert usage.completion_tokens == 9
     assert len(calls) == 3

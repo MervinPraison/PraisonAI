@@ -2103,6 +2103,14 @@ Respond with ONLY a valid JSON tool call in this format:
                 logger.warning("Final answer after the tool call limit failed: %s", error)
         return self._tool_limit_result(results, limit)
 
+    @staticmethod
+    def _emit_tool_limit_answer(answer, emit_events, stream_callback):
+        if emit_events and stream_callback is not None:
+            from ..streaming.events import StreamEvent, StreamEventType
+            stream_callback(StreamEvent(
+                type=StreamEventType.DELTA_TEXT, timestamp=time.perf_counter(), content=answer,
+            ))
+
     def _completion_with_retry(self, **completion_params):
         """Execute litellm.completion with automatic retry on rate limit errors.
         
@@ -3886,6 +3894,8 @@ Respond with ONLY a valid JSON tool call in this format:
                                         messages, max_tool_calls_per_turn, accumulated_tool_results, temperature, formatted_tools,
                                         dict(kwargs, output_json=output_json, output_pydantic=output_pydantic), responses=True)
                                     _final_llm_response = final_response or _final_llm_response
+                                    self._emit_tool_limit_answer(
+                                        final_response_text, emit_events, stream_callback)
                                 break
                             if tool_call_count + len(tool_calls) > max_tool_calls_per_turn:
                                 tool_calls = tool_calls[:max_tool_calls_per_turn - tool_call_count]
@@ -4575,6 +4585,8 @@ Respond with ONLY a valid JSON tool call in this format:
                                     messages, max_tool_calls_per_turn, accumulated_tool_results, temperature, formatted_tools,
                                     dict(kwargs, output_json=output_json, output_pydantic=output_pydantic))
                                 _final_llm_response = final_response or _final_llm_response
+                                self._emit_tool_limit_answer(
+                                    final_response_text, emit_events, stream_callback)
                             break
                         elif tool_call_count + len(tool_calls) > max_tool_calls_per_turn:
                             # Limit the batch to stay within the total limit
@@ -6298,6 +6310,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     messages, max_tool_calls_per_turn, accumulated_tool_results, temperature, formatted_tools,
                                     dict(kwargs, output_json=output_json, output_pydantic=output_pydantic), responses=True)
                                 _final_llm_response = final_response or _final_llm_response
+                                self._emit_tool_limit_answer(
+                                    final_response_text, kwargs.get("emit_events"), kwargs.get("stream_callback"))
                             break
                         elif tool_call_count + len(tool_calls) > max_tool_calls_per_turn:
                             # Limit the batch to stay within the total limit
@@ -6585,6 +6599,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 messages, max_tool_calls_per_turn, accumulated_tool_results, temperature, formatted_tools,
                                 dict(kwargs, output_json=output_json, output_pydantic=output_pydantic))
                             _final_llm_response = final_response or _final_llm_response
+                            self._emit_tool_limit_answer(
+                                final_response_text, kwargs.get("emit_events"), kwargs.get("stream_callback"))
                         break
                     elif tool_call_count + len(tool_calls) > max_tool_calls_per_turn:
                         # Limit the batch to stay within the total limit
