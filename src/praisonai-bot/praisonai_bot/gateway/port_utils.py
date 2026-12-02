@@ -86,52 +86,35 @@ def _process_create_time(pid: int) -> Optional[float]:
 
 
 def _is_process_running_windows(pid: int) -> bool:
-    """Check whether *pid* is running on Windows without signalling it.
-
-    On Windows ``os.kill(pid, 0)`` calls ``GenerateConsoleCtrlEvent`` with
-    ``CTRL_C_EVENT`` (0), which broadcasts a real Ctrl+C interrupt to console
-    processes instead of performing a POSIX liveness probe.
-    """
-    if pid <= 0 or pid > 0xFFFFFFFF:
+    if pid > 0xFFFFFFFF:
         return False
 
     import ctypes
 
-    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-    STILL_ACTIVE = 259
-    ERROR_ACCESS_DENIED = 5
-
+    SYNCHRONIZE = 0x100000
+    ERROR_INVALID_PARAMETER = 87
+    WAIT_OBJECT_0 = 0
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.OpenProcess.argtypes = (ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32)
     kernel32.OpenProcess.restype = ctypes.c_void_p
-    kernel32.GetExitCodeProcess.argtypes = (
-        ctypes.c_void_p,
-        ctypes.POINTER(ctypes.c_uint32),
-    )
-    kernel32.GetExitCodeProcess.restype = ctypes.c_int
+    kernel32.WaitForSingleObject.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
+    kernel32.WaitForSingleObject.restype = ctypes.c_uint32
     kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
     kernel32.CloseHandle.restype = ctypes.c_int
 
-    ctypes.set_last_error(0)
-    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    handle = kernel32.OpenProcess(SYNCHRONIZE, False, pid)
     if not handle:
-        return ctypes.get_last_error() == ERROR_ACCESS_DENIED
+        return ctypes.get_last_error() != ERROR_INVALID_PARAMETER
     try:
-        exit_code = ctypes.c_uint32()
-        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
-            return False
-        return exit_code.value == STILL_ACTIVE
+        # Keep the lock unless the handle confirms exit. An exit code of 259
+        # alone cannot distinguish a live process from one that exited with it.
+        return kernel32.WaitForSingleObject(handle, 0) != WAIT_OBJECT_0
     finally:
         kernel32.CloseHandle(handle)
 
 
 def is_process_running(pid: Optional[int]) -> bool:
-    """Check whether a process with the given PID is running.
-
-    Uses Win32 ``OpenProcess`` + ``GetExitCodeProcess`` on Windows because
-    ``os.kill(pid, 0)`` sends ``CTRL_C_EVENT`` (0) instead of performing a
-    POSIX liveness check.
-    """
+    """Probe a PID without sending a signal, including on Windows."""
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return False
     if sys.platform == "win32":
@@ -145,7 +128,7 @@ def is_process_running(pid: Optional[int]) -> bool:
         # it" is not "it is not running" — treating it as dead deletes a live
         # gateway's lock and admits a second poller for the same bot token.
         return True
-    except (OSError, ProcessLookupError, SystemError, ValueError):
+    except (OSError, OverflowError, SystemError, ValueError):
         return False
 
 
