@@ -19,7 +19,10 @@ import asyncio
 import logging
 import os
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, NoReturn, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, NoReturn, Optional
+
+if TYPE_CHECKING:
+    from praisonai_bot.bots._streaming import StreamingConfig
 
 logger = logging.getLogger(__name__)
 
@@ -319,6 +322,19 @@ class BotHandler:
             bot_loop_protection=getattr(channel, "bot_loop_protection", None),
         )
         
+        streaming_options = {}
+        if (
+            platform in {"telegram", "discord", "slack"}
+            and channel.streaming
+            and channel.streaming.show_todos
+            and channel.streaming.mode != "off"
+        ):
+            from praisonai_bot.bots._streaming import StreamingConfig
+
+            streaming_options["streaming_config"] = StreamingConfig.from_dict(
+                channel.streaming.model_dump()
+            )
+
         # Start bot based on platform
         if platform == "telegram":
             self.start_telegram(
@@ -326,6 +342,7 @@ class BotHandler:
                 agent_file=None,
                 capabilities=capabilities,
                 agent_config_dict=agent_config_dict,
+                **streaming_options,
             )
         elif platform == "discord":
             self.start_discord(
@@ -333,6 +350,7 @@ class BotHandler:
                 agent_file=None,
                 capabilities=capabilities,
                 agent_config_dict=agent_config_dict,
+                **streaming_options,
             )
         elif platform == "slack":
             self.start_slack(
@@ -341,6 +359,7 @@ class BotHandler:
                 agent_file=None,
                 capabilities=capabilities,
                 agent_config_dict=agent_config_dict,
+                **streaming_options,
             )
         elif platform == "whatsapp":
             self.start_whatsapp(
@@ -496,6 +515,8 @@ class BotHandler:
         agent_file: Optional[str] = None,
         capabilities: Optional[BotCapabilities] = None,
         agent_config_dict: Optional[Dict[str, Any]] = None,
+        *,
+        streaming_config: Optional[StreamingConfig] = None,
     ) -> None:
         """Start a Telegram bot.
         
@@ -504,6 +525,7 @@ class BotHandler:
             agent_file: Optional path to agent configuration file
             capabilities: Optional capabilities configuration
             agent_config_dict: Optional agent config dict from bot YAML
+            streaming_config: Optional streaming configuration from bot YAML
         """
         self._load_dotenv()
         token = token or os.environ.get("TELEGRAM_BOT_TOKEN")
@@ -542,6 +564,9 @@ class BotHandler:
         
         bot = TelegramBot(token=token, agent=agent, config=bot_config)
         
+        if streaming_config is not None:
+            bot.configure_streaming(streaming_config)
+
         self._print_startup_info("Telegram", capabilities, policy_applied=True)
         
         _run_bot(bot)
@@ -552,6 +577,8 @@ class BotHandler:
         agent_file: Optional[str] = None,
         capabilities: Optional[BotCapabilities] = None,
         agent_config_dict: Optional[Dict[str, Any]] = None,
+        *,
+        streaming_config: Optional[StreamingConfig] = None,
     ) -> None:
         """Start a Discord bot.
         
@@ -559,6 +586,7 @@ class BotHandler:
             token: Discord bot token (or use DISCORD_BOT_TOKEN env var)
             agent_file: Optional path to agent configuration file
             capabilities: Optional capabilities configuration
+            streaming_config: Optional streaming configuration from bot YAML
         """
         self._load_dotenv()
         token = token or os.environ.get("DISCORD_BOT_TOKEN")
@@ -595,6 +623,9 @@ class BotHandler:
         
         bot = DiscordBot(token=token, agent=agent, config=bot_config)
         
+        if streaming_config is not None:
+            bot.configure_streaming(streaming_config)
+
         self._print_startup_info("Discord", capabilities, policy_applied=True)
         
         _run_bot(bot)
@@ -606,6 +637,8 @@ class BotHandler:
         agent_file: Optional[str] = None,
         capabilities: Optional[BotCapabilities] = None,
         agent_config_dict: Optional[Dict[str, Any]] = None,
+        *,
+        streaming_config: Optional[StreamingConfig] = None,
     ) -> None:
         """Start a Slack bot.
         
@@ -615,6 +648,7 @@ class BotHandler:
             agent_file: Optional path to agent configuration file
             capabilities: Optional capabilities configuration
             agent_config_dict: Optional agent config dict from bot YAML
+            streaming_config: Optional streaming configuration from bot YAML
         """
         self._load_dotenv()
         token = token or os.environ.get("SLACK_BOT_TOKEN")
@@ -673,6 +707,9 @@ class BotHandler:
         
         bot = SlackBot(token=token, app_token=app_token, agent=agent, config=bot_config)
         
+        if streaming_config is not None:
+            bot.configure_streaming(streaming_config)
+
         self._print_startup_info("Slack", capabilities, policy_applied=True)
         
         _run_bot(bot)

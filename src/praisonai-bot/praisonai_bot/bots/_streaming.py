@@ -245,6 +245,7 @@ class StreamingConfig:
     # Empty/None => today's behaviour (renders "Running <tool>..."). Phrases are
     # the ONLY text surfaced; tool args/commands/URLs are never interpolated.
     activity_phrases: Optional[Dict[str, str]] = None
+    show_todos: bool = False  # Show task text in transient replies when opted in.
     
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "StreamingConfig":
@@ -284,6 +285,7 @@ class StreamingConfig:
             max_interval=data.get("max_interval", 30.0),
             strip_reasoning_tags=data.get("strip_reasoning_tags", True),
             activity_phrases=activity_phrases,
+            show_todos=data.get("show_todos") is True,
         )
 
 
@@ -552,17 +554,19 @@ class DraftStreamer:
             return
 
         if event.type == StreamEventType.TODO_UPDATED:
-            if self._config.activity_phrases:
+            if not self._config.show_todos or self._config.activity_phrases:
                 return
             icons = {"pending": "◻️", "in_progress": "⏳", "completed": "✅", "cancelled": "✕"}
             todos = (event.metadata or {}).get("todos", [])
-            self._todo_lines = [
-                f"{icons.get(todo.get('status'), '◻️')} {todo.get('task', '')}"
+            lines = [
+                f"{icons.get(str(todo.get('status')), '◻️')} {todo['task']}"
                 for todo in todos
-                if isinstance(todo, dict) and todo.get('task')
-            ]
-            self._todo_dirty = True
-            await self._schedule_update()
+                if isinstance(todo, dict) and isinstance(todo.get("task"), str) and todo["task"]
+            ] if isinstance(todos, list) else []
+            if lines != self._todo_lines:
+                self._todo_lines = lines
+                self._todo_dirty = True
+                await self._schedule_update()
 
         elif event.type == StreamEventType.DELTA_TEXT and event.content:
             self._content_buffer += event.content
@@ -643,12 +647,8 @@ class DraftStreamer:
                 await asyncio.sleep(delay)
             await self._perform_update()
             self._pending_update = False
-            if self._todo_dirty and self._fail_streak == 0:
+            if self._todo_dirty:
                 await self._schedule_update()
-        
-        # Cancel existing update task if any
-        if self._update_task and self._update_task is not asyncio.current_task() and not self._update_task.done():
-            self._update_task.cancel()
         
         # Schedule new update task
         self._update_task = asyncio.create_task(_delayed_update())
@@ -708,15 +708,19 @@ class DraftStreamer:
         else:
             return None  # Should not happen
         
-        if self._todo_lines:
-            content = "\n".join(self._todo_lines) + "\n\n" + content
-
         # Scrub secrets/credential-shaped tokens from the streamed draft before
         # it is edited into the live message (Issue #5055). Runs before the text
         # limit so a mask cannot be split across the truncation boundary. Passes
         # the adapter so an injected redactor / opt-out governs this seam too.
         content = redact_outbound_text(content, self._adapter)
-        
+        if self._todo_lines:
+            todos = redact_outbound_text("\n".join(self._todo_lines), self._adapter)
+            if self._text_limit > 0:
+                # Keep most of the message budget available for the answer.
+                todos = _fit_prefix(todos, max(0, self._text_limit // 2 - 2), self._length_unit)
+            if todos:
+                content = f"{todos}\n\n{content}"
+
         # Apply text limit if configured
         if self._text_limit > 0 and _calculate_length(content, self._length_unit) > self._text_limit:
             content = _fit_prefix(content, max(1, self._text_limit - 3), self._length_unit) + "..."
@@ -750,7 +754,6 @@ class DraftStreamer:
             self._last_edit_time = time.monotonic()
             self._last_content_length = len(self._content_buffer)
             self._progress_dirty = False
-            self._todo_dirty = self._todo_lines != rendered_todos
             
             logger.debug(
                 "DraftStreamer updated message %s, content_length=%d", 
@@ -758,8 +761,9 @@ class DraftStreamer:
             )
             
         except Exception as e:  # noqa: BLE001 - adapter boundary; classify & back off
-            self._todo_dirty = False
             self._handle_edit_failure(e)
+        finally:
+            self._todo_dirty = self._todo_lines != rendered_todos
     
     def _handle_edit_failure(self, err: Exception) -> None:
         """Adaptively back off on recoverable edit failures.
