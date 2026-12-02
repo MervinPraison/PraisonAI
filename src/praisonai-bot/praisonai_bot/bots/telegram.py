@@ -653,10 +653,11 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
     
     @property
     def capabilities(self) -> Dict[str, Any]:
-        """Telegram supports all features."""
+        """Return capabilities for existing channel consumers."""
+        reactions = getattr(self.platform_capabilities, "supports_reactions", None)
         return {
             "live_edit": True,
-            "reactions": True,
+            "reactions": True if reactions is None else reactions,
             "typing": True,
             "text_limit": 4096,
             "edit_rate_limit": 1.0,
