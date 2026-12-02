@@ -1270,7 +1270,10 @@ Your Role: {self.role}"""
 
         store = self._session_store
         read = getattr(store, "get_working_history", None)
-        if isinstance(store, DefaultSessionStore) and getattr(read, "__func__", None) is DefaultSessionStore.get_working_history:
+        append = getattr(store, "append_compaction_checkpoint", None)
+        if (isinstance(store, DefaultSessionStore)
+                and getattr(read, "__func__", None) is DefaultSessionStore.get_working_history
+                and getattr(append, "__func__", None) is DefaultSessionStore.append_compaction_checkpoint):
             history, window = store._working_history_view(session_id, **kwargs)
             self._compaction_view = (session_id, window, window.checkpoint)
             return history
@@ -5283,6 +5286,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     await self._apersist_message("user", normalized_content)
 
                 # --- Proactive Context Budget Management (async custom LLM path) ---
+                from ..context.policy import CompactionRoute
+
+                source_view = getattr(self, "_compaction_view", None)
+                saved_view = None
+                replace_history = source_view is None
                 try:
                     route, compacted_history = await self._compute_context_budget_and_route_async(
                         messages=self.chat_history,
@@ -5291,6 +5299,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     )
                     # Keep compacted history local until success - don't mutate shared state yet
                     effective_history = compacted_history
+                    if source_view is not None and route is CompactionRoute.COMPACT_NEEDED:
+                        saved_view = self._compaction_view
+                        # Only replace the source if this recap is durably covered.
+                        replace_history = (
+                            saved_view is not source_view and saved_view[1] is source_view[1]
+                            and saved_view[2].as_message() in compacted_history
+                        )
                 except Exception as _ce:
                     if getattr(self, '_strict_hooks', False):
                         raise
@@ -5301,7 +5316,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 # proactive handling did not already build the model's context.
                 if effective_history is self.chat_history:
                     from ..hooks import HookEvent as _HE
-                    await self._apply_context_compaction_async(self.chat_history, _HE)
+                    fallback_history = effective_history
+                    if source_view is not None and getattr(self.execution, "context_compaction", False):
+                        fallback_history = list(effective_history)
+                    if await self._apply_context_compaction_async(fallback_history, _HE):
+                        effective_history = fallback_history
 
                 durable_context = self._get_durable_run_context()
                 if durable_context is not None:
@@ -5367,8 +5386,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                     response_text = await self._custom_llm_get_response_async(llm_kwargs)
 
-                    # LLM call succeeded - now it's safe to commit any compacted history
-                    if effective_history is not self.chat_history:
+                    # Retain native session turns after a declined checkpoint so
+                    # a later compaction can still summarize the whole prefix.
+                    if (replace_history and effective_history is not self.chat_history
+                            and (source_view is None or self._compaction_view is saved_view)):
                         self._replace_chat_history(effective_history)
 
                     if get_logger().getEffectiveLevel() == logging.DEBUG:

@@ -684,6 +684,41 @@ class TestCompactionSummaryDurability:
         assert all(next_cursor > cursor for cursor, next_cursor in zip(cursors, cursors[1:])), cursors
         assert len(transcript.get_working_history("conversation")) < 5
 
+    @pytest.mark.asyncio
+    async def test_async_agent_retries_a_checkpoint_after_over_budget(self, tmp_path, monkeypatch):
+        from praisonaiagents import Agent, MemoryConfig
+        from praisonaiagents.context.policy import ContextCompactionPolicy
+        from praisonaiagents.session import store
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+        monkeypatch.setattr(store, "_default_store", None)
+        transcript = store.get_default_session_store()
+        transcript.add_user_message("conversation", "First task fact")
+        transcript.append_compaction_checkpoint("conversation", "Prior deadline is Friday.")
+        source = "Retain this decision. " + "first activity " * 500
+        transcript.add_user_message("conversation", source)
+        prior = transcript.get_session("conversation").last_compaction
+        policy = ContextCompactionPolicy(strategy="summarise", trigger_at=.18,
+                                         target_utilization=.15, preserve_last_n_turns=1)
+        agent = Agent(name="reader", instructions="A test agent.", llm="openai/gpt-4",
+                      api_key="test", output="silent", memory=MemoryConfig(session_id="conversation"),
+                      execution=ExecutionConfig(context_compaction=policy, max_context_tokens=750))
+        respond = AsyncMock(return_value="answer")
+        monkeypatch.setattr(agent.llm_instance, "get_response_async", respond)
+
+        assert await agent.achat("Oversized request: " + " abc" * 1200, stream=False) == "answer"
+        assert transcript.get_session("conversation").last_compaction == prior
+        assert source not in [row["content"] for row in respond.await_args.kwargs["chat_history"]]
+        assert source in [row["content"] for row in agent.chat_history]
+
+        assert await agent.achat("A short follow up?", stream=False) == "answer"
+        checkpoint = transcript.get_session("conversation").last_compaction
+        assert checkpoint.message_index > prior.message_index
+        assert "Prior deadline is Friday." in checkpoint.summary
+        assert "Retain this decision." in checkpoint.summary
+        assert source not in [row["content"] for row in agent.chat_history]
+
     def test_custom_store_keeps_its_original_append_signature(self, tmp_path):
         from types import SimpleNamespace
         from praisonaiagents.agent.chat_mixin import ChatMixin
