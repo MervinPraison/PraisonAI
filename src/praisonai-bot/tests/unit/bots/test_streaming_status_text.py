@@ -153,3 +153,30 @@ def test_status_text_uses_rate_limiter_and_stops_after_flood_failures():
     assert s._current_min_interval > 0.01  # backoff widened the interval
     assert _Limiter.acquired >= 2  # status pushes go through the shared limiter
     assert adapter.sent == ["done"]  # final delivery unaffected
+
+
+@pytest.mark.parametrize(("declared", "emits_reaction"), [(None, True), (True, True), (False, False)])
+def test_telegram_status_reactions_follow_platform_capabilities(monkeypatch, declared, emits_reaction):
+    from dataclasses import replace
+    from unittest.mock import AsyncMock
+
+    from praisonaiagents.bots import BotConfig
+    from praisonai_bot.bots._status import StatusConfig, StatusReactions
+    from praisonai_bot.bots.telegram import TelegramBot
+
+    class TelegramAdapter(TelegramBot):
+        @classmethod
+        def default_capabilities(cls):
+            return replace(super().default_capabilities(), supports_reactions=declared)
+
+    bot = TelegramAdapter(token="test_token", config=BotConfig(token="test_token"))
+    add_reaction = AsyncMock(return_value=True)
+    monkeypatch.setattr(bot, "add_reaction", add_reaction)
+    status = StatusReactions(bot, "chat", "42", config=StatusConfig(done_emoji="done"))
+
+    asyncio.run(status.set("done"))
+
+    if emits_reaction:
+        add_reaction.assert_awaited_once_with("chat", "42", "done")
+    else:
+        add_reaction.assert_not_awaited()
