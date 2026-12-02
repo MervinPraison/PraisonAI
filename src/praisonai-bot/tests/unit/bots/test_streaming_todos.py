@@ -91,3 +91,24 @@ async def test_status_only_channel_receives_todo_update():
     await streamer.on_event(todo_event("Gather", "in_progress"))
     await asyncio.wait_for(streamer._update_task, timeout=1)
     assert "⏳ Gather" in str(adapter.set_status_text.await_args)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stopped", ["inactive", "finalized", "off"])
+async def test_pending_todos_do_not_reschedule_after_stream_stops(stopped):
+    adapter = SimpleNamespace(capabilities={"live_edit": True}, edit_message=AsyncMock())
+    config = StreamingConfig(StreamingMode.DRAFT, 0, show_todos=True)
+    streamer = DraftStreamer(adapter, "channel", config)
+    streamer._message_id = "message"
+    await streamer.on_event(todo_event("Gather"))
+    scheduled = streamer._update_task
+    if stopped == "inactive":
+        streamer._message_id = None
+    elif stopped == "finalized":
+        streamer._is_finalized = True
+    else:
+        config.mode = StreamingMode.OFF
+
+    await asyncio.wait_for(scheduled, timeout=1)
+    assert streamer._update_task is scheduled
+    adapter.edit_message.assert_not_awaited()

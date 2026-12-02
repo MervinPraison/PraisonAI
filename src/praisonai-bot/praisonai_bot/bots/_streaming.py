@@ -608,8 +608,13 @@ class DraftStreamer:
     
     async def _schedule_update(self) -> None:
         """Schedule a throttled update if conditions are met."""
-        if not self._progressive:
-            return  # Progressive edits disabled after repeated flood failures
+        if (
+            self._is_finalized
+            or not self._active
+            or not self._progressive
+            or self._config.mode == StreamingMode.OFF
+        ):
+            return
         if self._pending_update:
             return  # Update already scheduled
             

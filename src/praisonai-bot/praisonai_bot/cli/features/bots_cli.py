@@ -19,10 +19,9 @@ import asyncio
 import logging
 import os
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Dict, List, NoReturn, Optional
+from typing import Any, Dict, List, NoReturn, Optional
 
-if TYPE_CHECKING:
-    from praisonai_bot.bots._streaming import StreamingConfig
+from praisonai_bot.bots._streaming import StreamingConfig
 
 logger = logging.getLogger(__name__)
 
@@ -329,8 +328,6 @@ class BotHandler:
             and channel.streaming.show_todos
             and channel.streaming.mode != "off"
         ):
-            from praisonai_bot.bots._streaming import StreamingConfig
-
             streaming_options["streaming_config"] = StreamingConfig.from_dict(
                 channel.streaming.model_dump()
             )
