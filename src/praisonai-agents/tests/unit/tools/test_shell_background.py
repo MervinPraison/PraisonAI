@@ -1,8 +1,11 @@
 """Tests for non-blocking background commands in shell_tools (issue #5799)."""
 
 import platform
+import subprocess
 import sys
 import time
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -162,3 +165,164 @@ def test_kill_tree_windows_without_psutil_still_kills_when_taskkill_fails(monkey
 
     shell_tools.subprocess.run.assert_called_once()
     process.kill.assert_called_once()
+
+
+def test_auto_background_fast_command_returns_foreground(monkeypatch, tmp_path):
+    from praisonaiagents.streaming.events import tool_progress_channel
+
+    tools = ShellTools()
+    stdout, stderr = tmp_path / "stdout.log", tmp_path / "stderr.log"
+    stdout.write_text("fast-ok" * 1000 + "\n")
+    stderr.write_text("")
+    process = SimpleNamespace(pid=12345, poll=lambda: 0, returncode=0)
+    monkeypatch.setattr(tools, "_spawn_logged_process", lambda *a, **kw: (process, str(stdout), str(stderr)))
+    progress = []
+    with tool_progress_channel(progress.append):
+        result = _run(tools, "echo example", auto_background_after=5.0)
+    assert result["success"] is True
+    assert result["exit_code"] == 0
+    assert result["stdout"] == "fast-ok" * 1000 + "\n"
+    assert "".join(event.content for event in progress) == result["stdout"]
+    assert not result.get("backgrounded")
+    assert not tools._background
+
+
+@pytest.mark.parametrize("mode", [{"run_in_background": True}, {"auto_background_after": 2}])
+def test_background_capable_commands_close_stdin(monkeypatch, mode):
+    tools = ShellTools()
+    spawn = Mock(return_value=SimpleNamespace(pid=12345, poll=lambda: 0, returncode=0))
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+
+    assert _run(tools, "echo example", **mode)["success"] is True
+    assert spawn.call_args.kwargs.get("stdin") == subprocess.DEVNULL
+
+
+def test_auto_background_slow_command_demotes_and_waits_cleanly(monkeypatch, tmp_path):
+    from praisonaiagents.streaming.events import tool_progress_channel
+    from praisonaiagents.tools import shell_tools
+
+    clock = 0.0
+    stdout = tmp_path / "stdout.log"
+    stderr = tmp_path / "stderr.log"
+    stdout.write_text("step1\n")
+    stderr.write_text("warning\n")
+
+    def sleep(seconds):
+        nonlocal clock
+        clock += seconds
+        if clock >= 1.0:
+            stdout.write_text("step1\nstep2\n")
+
+    tools = ShellTools()
+    process = SimpleNamespace(pid=12345, poll=lambda: 0 if clock >= 1.0 else None)
+    monkeypatch.setattr(shell_tools, "time", SimpleNamespace(monotonic=lambda: clock, sleep=sleep))
+    monkeypatch.setattr(tools, "_spawn_logged_process", lambda *args, **kwargs: (process, str(stdout), str(stderr)))
+
+    progress = []
+    with tool_progress_channel(progress.append):
+        result = _run(tools, "echo example", timeout=10, auto_background_after=0.25)
+    try:
+        assert clock == pytest.approx(0.25)
+        assert result["success"] is True
+        assert result["backgrounded"] is True
+        assert result["status"] == "running"
+        assert result["output"] == "step1\nwarning\n"
+        assert [(event.metadata["stream"], event.content) for event in progress] == [
+            ("stdout", "step1\n"),
+            ("stderr", "warning\n"),
+        ]
+
+        waiting = tools.get_command_output(result["process_id"], wait=0.25)
+        assert waiting["status"] == "running"
+        assert clock == pytest.approx(0.5)
+
+        stderr.write_text("warning 1\nwarning 2\nwarning 3\n")
+        final = tools.get_command_output(result["process_id"], wait=3.0)
+        assert final["status"] == "exited"
+        assert final["exit_code"] == 0
+        assert final["output"] == "step1\nstep2\nwarning 1\nwarning 2\nwarning 3"
+        assert tools.get_command_output(result["process_id"], tail=2)["output"] == "step2\nwarning 3"
+        assert clock == pytest.approx(1.0)
+    finally:
+        clock = 1.0
+
+
+def test_auto_background_honors_shorter_timeout():
+    tools = ShellTools()
+    result = _run(
+        tools,
+        f'{sys.executable} -c "import time; time.sleep(5)"',
+        timeout=1,
+        auto_background_after=5.0,
+    )
+    assert result["success"] is False
+    assert result.get("timed_out") is True
+    assert not tools._background
+
+
+def test_auto_background_honors_cancel_event(monkeypatch):
+    import threading
+
+    tools = ShellTools()
+    cancel = threading.Event()
+    monkeypatch.setattr(tools, "_current_cancel_event", lambda: cancel)
+
+    def fire_cancel():
+        time.sleep(0.15)
+        cancel.set()
+
+    t = threading.Thread(target=fire_cancel)
+    t.start()
+    result = _run(
+        tools,
+        f'{sys.executable} -c "import time; time.sleep(10)"',
+        timeout=10,
+        auto_background_after=5.0,
+    )
+    t.join(timeout=2)
+    assert result["success"] is False
+    assert result.get("interrupted") is True
+    assert not tools._background
+
+
+def test_auto_background_foreground_retains_stderr():
+    tools = ShellTools()
+    result = _run(
+        tools,
+        f'{sys.executable} -c "import sys; print(123); print(456, file=sys.stderr)"',
+        timeout=5,
+        auto_background_after=2,
+    )
+    assert result["success"] is True
+    assert result["stdout"].strip() == "123"
+    assert result["stderr"].strip() == "456"
+
+
+def test_auto_background_cancellation_terminates_group_after_leader_exit(monkeypatch, tmp_path):
+    tools = ShellTools()
+    output = tmp_path / "captured.log"
+    output.write_text("")
+    process = SimpleNamespace(pid=12345, poll=lambda: 0, returncode=0)
+    terminate = Mock()
+    monkeypatch.setattr(tools, "_spawn_logged_process", lambda *a, **kw: (process, str(output), str(output)))
+    monkeypatch.setattr(tools, "_wait_for_process", lambda *a: True)
+    monkeypatch.setattr(tools, "_terminate_background", terminate)
+
+    assert _run(tools, "echo example", auto_background_after=2)["interrupted"]
+    terminate.assert_called_once_with(process)
+
+
+def test_auto_background_equal_timeout_terminates_process():
+    tools = ShellTools()
+    result = _run(
+        tools,
+        f'{sys.executable} -c "import time; time.sleep(10)"',
+        timeout=1,
+        auto_background_after=1,
+    )
+    try:
+        assert result.get("timed_out") is True
+        assert not tools._background
+    finally:
+        if result.get("process_id"):
+            tools.stop_command(result["process_id"])

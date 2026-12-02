@@ -122,7 +122,14 @@ class ContextCompactor:
         self.preserve_recent = self.config.preserve_recent
         self.llm_summarize_fn = llm_summarize_fn
         
-        # Protocol implementations (defaults to None - no heavy implementations in core)
+        # Default the tool-result pruner when pruning is enabled and no custom
+        # pruner was injected, so `tool_prune_before_summarise=True` actually
+        # trims oversized tool outputs deterministically before summarization.
+        self._default_tool_pruner = None
+        if tool_pruner is None and self.config.tool_prune_before_summarise:
+            from .pruner import DefaultToolResultPruner
+
+            tool_pruner = self._default_tool_pruner = DefaultToolResultPruner()
         self.tool_pruner = tool_pruner
         self.message_formatter = message_formatter
         # Default the structured summary builder when the config asks for the
@@ -318,14 +325,7 @@ class ContextCompactor:
             result.calculate_savings_pct()
             return messages, result
 
-        # Apply tool result deduplication pre-pass if enabled
-        processed_messages = messages
-        tool_results_pruned = 0
-        if self.config.tool_prune_before_summarise and self.tool_pruner:
-            processed_messages, tool_results_pruned = self.tool_pruner.prune(
-                messages, 
-                self.config.max_tool_result_size
-            )
+        processed_messages, tool_results_pruned = self._prepare_tool_results(messages)
         
         # Skip early exit - proceed with full compaction strategy
         # Anti-thrashing check will be applied after strategy runs
@@ -435,14 +435,7 @@ class ContextCompactor:
             result.calculate_savings_pct()
             return messages, result
 
-        # Apply tool result deduplication pre-pass if enabled
-        processed_messages = messages
-        tool_results_pruned = 0
-        if self.config.tool_prune_before_summarise and self.tool_pruner:
-            processed_messages, tool_results_pruned = self.tool_pruner.prune(
-                messages, 
-                self.config.max_tool_result_size
-            )
+        processed_messages, tool_results_pruned = self._prepare_tool_results(messages)
         
         if self.strategy == CompactionStrategy.TRUNCATE:
             compacted = self._truncate(processed_messages)
@@ -509,6 +502,27 @@ class ContextCompactor:
             ):
                 return content
         return ""
+
+    def _prepare_tool_results(self, messages):
+        if not self.config.tool_prune_before_summarise or self.tool_pruner is None:
+            return messages, 0
+        if self.tool_pruner is not self._default_tool_pruner:
+            return self._prune_tool_results(messages)
+        if self.strategy != CompactionStrategy.LLM_SUMMARIZE:
+            return messages, 0
+
+        # Only shorten inputs to the summarizer. The recent transcript and the
+        # adjacent assistant tool-call messages remain intact.
+        indices = [index for index, message in enumerate(messages) if message.get("role") != "system"]
+        other = [messages[index] for index in indices]
+        cut = self._snap_to_pair_boundary(other, max(0, len(other) - self.preserve_recent))
+        pruned, count = self._prune_tool_results(other[:cut])
+        if count == 0:
+            return messages, 0
+        result = list(messages)
+        for index, message in zip(indices, pruned):
+            result[index] = message
+        return result, count
 
     def _prune_tool_results(self, messages: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], int]:
         """
