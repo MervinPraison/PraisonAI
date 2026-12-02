@@ -15,7 +15,7 @@ import time
 import json
 import asyncio
 import threading
-from typing import Any, Dict, List, Optional, Union, AsyncIterator, Iterator, Callable, Tuple, TYPE_CHECKING
+from typing import Any, Dict, List, Optional, Union, AsyncIterator, Iterator, Callable, Tuple, NoReturn, TYPE_CHECKING
 from pydantic import BaseModel
 from dataclasses import dataclass
 import inspect
@@ -2227,17 +2227,17 @@ class OpenAIClient:
         def _is_cancelled() -> bool:
             return cancel_token is not None and getattr(cancel_token, "is_set", lambda: False)()
 
-        def _flush_pending_usage() -> None:
-            """Report a billed request whose usage was held back for the final call.
-
-            Usage is reported one request behind so the last completion is not
-            counted twice. A cancellation that escapes the loop would otherwise
-            drop the previous request's usage from the agent's totals.
-            """
-            nonlocal _unreported_usage
+        def _cancel_with_pending_usage(error: BaseException) -> NoReturn:
+            # The agent accounts for the final response. When cancellation
+            # prevents returning one, report the last billed response here.
+            # A usage callback can raise (for example on a budget breach).
+            # Keep cancellation as the turn outcome and retain the cause.
             if usage_callback is not None and _unreported_usage is not None:
-                usage_callback(_unreported_usage)
-            _unreported_usage = None
+                try:
+                    usage_callback(_unreported_usage)
+                except Exception as usage_error:
+                    raise error from usage_error
+            raise error
 
         if rate_limiter is not None:
             # Synchronous Agent calls run on per-thread event loops. Keep
@@ -2254,16 +2254,11 @@ class OpenAIClient:
                         else:
                             await acquire_async()
                     except asyncio.CancelledError as cancelled:
-                        _flush_pending_usage()
-                        raise _RequestLimitCancelled(*cancelled.args) from cancelled
+                        _cancel_with_pending_usage(_RequestLimitCancelled(*cancelled.args))
                 if _is_cancelled():
                     self._last_stop_reason = "cancelled"
-                    # The wait can outlast the turn; a request billed before it
-                    # must still reach the agent's totals even though this turn
-                    # raises instead of returning its final response.
-                    _flush_pending_usage()
                     reason = getattr(cancel_token, "reason", None) or "cancelled"
-                    raise InterruptedError(f"OpenAI request cancelled: {reason}")
+                    _cancel_with_pending_usage(InterruptedError(f"OpenAI request cancelled: {reason}"))
 
             kwargs["_before_request"] = _before_request
 
