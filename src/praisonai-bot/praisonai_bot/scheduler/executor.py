@@ -41,6 +41,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass
+from functools import partial
 from typing import (
     Any,
     AsyncIterator,
@@ -560,10 +561,8 @@ class ScheduledAgentExecutor:
                     chat_kwargs["session_id"] = f"cron_{job.id}"
 
             chat = agent.chat
-            if session_target == "main" and callable(
-                getattr(type(agent), "_chat_for_scheduled_wake", None)
-            ):
-                chat = agent._chat_for_scheduled_wake
+            if session_target == "main" and callable(getattr(type(agent), "_fork_history", None)):
+                chat = partial(self._chat_shared_wake, agent)
             result = await asyncio.to_thread(chat, message, **chat_kwargs)
             result_str = str(result)
         except Exception as e:
@@ -683,6 +682,80 @@ class ScheduledAgentExecutor:
         return job_result
 
     # ── command-action helpers ───────────────────────────────────────
+
+    @staticmethod
+    def _chat_shared_wake(agent, message, **kwargs):
+        """Stage a wake in a history fork until its reply is known."""
+        from praisonaiagents.agent.memory_mixin import _active_turn_owned
+        from praisonaiagents.bots.silence import is_intentional_silence_response
+
+        agent._init_db_session()
+        store = agent._session_store
+        session_id = agent._history_session_id or agent._session_id
+        snapshot = getattr(store, "_snapshot_for_compaction", None)
+        transcript = snapshot(session_id) if snapshot is not None and session_id is not None else None
+        fork = agent._fork_history()
+        owned = []
+        writes = []
+        compaction = None
+        end_turn = fork._end_turn_tracking
+
+        def collect_turn(token):
+            owned.extend(_active_turn_owned.get() or ())
+            end_turn(token)
+
+        def defer(write, *args, **kwargs):
+            if not fork._is_ephemeral():
+                writes.append(partial(write, *args, **kwargs))
+
+        def checkpoint(result):
+            nonlocal compaction
+            if not fork._is_ephemeral() and (getattr(result, "summary", "") or "").strip():
+                compaction = result
+
+        def finalize(content):
+            if content:
+                defer(agent._persist_message, "assistant", content)
+
+        def noop(*args, **kwargs):
+            return None
+
+        fork._end_turn_tracking = collect_turn
+        fork._persist_message = partial(defer, agent._persist_message)
+        fork._persist_compaction_checkpoint = checkpoint
+        fork._persist_assistant_delta = noop
+        fork._discard_partial_assistant_turn = noop
+        fork._finalize_assistant_turn = finalize
+        fork._auto_save_session = noop
+        fork._persist_memory_turn = partial(defer, agent._persist_memory_turn)
+
+        reply = fork.chat(message, **kwargs)
+        if is_intentional_silence_response(str(reply)):
+            return reply
+
+        owned_ids = {id(item) for item in owned}
+        messages = [item for item in fork.chat_history if id(item) in owned_ids]
+        with agent._auto_save_lock:
+            if compaction is not None:
+                if transcript is None:
+                    agent._persist_compaction_checkpoint(compaction)
+                else:
+                    try:
+                        store.append_compaction_checkpoint(
+                            session_id,
+                            compaction.summary,
+                            tokens_before=getattr(compaction, "original_tokens", 0) or 0,
+                            tokens_after=getattr(compaction, "compacted_tokens", 0) or 0,
+                            transcript_snapshot=transcript,
+                        )
+                    except Exception as exc:
+                        logger.debug("Failed to persist wake compaction checkpoint: %s", exc)
+            for write in writes:
+                write()
+            with agent._history_lock:
+                agent.chat_history.extend(messages)
+        agent._auto_save_session()
+        return reply
 
     async def _execute_backend(
         self, job: "ScheduleJob", backend_id: str, message: str, started: float,

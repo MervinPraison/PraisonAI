@@ -2734,13 +2734,11 @@ Your Role: {self.role}
             if owned is not None:
                 owned.append(message)
     
-    def _replace_chat_history(self, new_history: List[Dict[str, Any]], *, compacted=False):
+    def _replace_chat_history(self, new_history: List[Dict[str, Any]]):
         """Thread-safe replacement of entire chat history using proper locking."""
         # Share _auto_save_session's lock so a save cannot interleave with the
         # rewrite and the cursor update below (#6217).
         with self._auto_save_lock, self._history_lock.lock():
-            if compacted and self._compaction_overlaps_scheduled_wake():
-                return
             history = self._history_lock.value
             # Re-sync the positional auto-save cursor (#6217): resume at the
             # first unsaved survivor, or right after the last survivor so

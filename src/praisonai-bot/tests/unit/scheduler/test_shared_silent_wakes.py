@@ -147,17 +147,39 @@ async def test_silent_wake_preserves_an_attended_turn(scenario, monkeypatch, sam
 
 
 @pytest.mark.asyncio
-async def test_wake_checkpoint_keeps_later_attended_messages_on_resume(scenario, monkeypatch):
-    agent, worker, executor, delivered, _ = scenario(["wake update", "attended answer"])
+@pytest.mark.parametrize(("wake_reply", "attended_compaction"), [
+    ("wake update", False), ("NO_REPLY", False), ("wake update", True),
+])
+async def test_wake_checkpoint_keeps_later_attended_messages_on_resume(
+    scenario, monkeypatch, wake_reply, attended_compaction,
+):
+    from praisonaiagents.context.policy import CompactionRoute
+
+    agent, _, executor, delivered, _ = scenario([wake_reply, "attended answer"])
     store = agent._session_store
     assert store.append_compaction_checkpoint("shared", "Earlier checkpoint")
     entered = Event()
     release = Event()
+    def compact_wake(fork, messages, **kwargs):
+        fork._persist_compaction_checkpoint(SimpleNamespace(summary="Summary before attended turn"))
+        return CompactionRoute.COMPACT_NEEDED, messages
+
+    monkeypatch.setattr(Agent, "_compute_context_budget_and_route", compact_wake)
+
+    async def compact_attended(messages, **kwargs):
+        await asyncio.to_thread(
+            agent._persist_compaction_checkpoint, SimpleNamespace(summary="Attended checkpoint"),
+        )
+        return CompactionRoute.COMPACT_NEEDED, messages
+
+    if attended_compaction:
+        monkeypatch.setattr(agent, "_compute_context_budget_and_route_async", compact_attended)
+
+    worker = agent.llm_instance
     original = worker._completion_with_retry
 
     def pause_wake(**kwargs):
         result = original(**kwargs)
-        agent._persist_compaction_checkpoint(SimpleNamespace(summary="Summary before attended turn"))
         entered.set()
         assert release.wait(timeout=10)
         return result
@@ -173,11 +195,20 @@ async def test_wake_checkpoint_keeps_later_attended_messages_on_resume(scenario,
         await wake
 
     assert wake.result().status == "succeeded"
-    assert delivered == ["wake update"]
     messages = [m["content"] for m in store.get_working_history("shared")]
-    assert messages[0] == "Earlier checkpoint"
-    assert messages.count("attended question") == messages.count("attended answer") == 1
-    assert messages.count(job.message) == messages.count("wake update") == 1
+    if wake_reply == "NO_REPLY":
+        assert delivered == []
+        assert messages == ["Earlier checkpoint", "attended question", "attended answer"]
+    elif attended_compaction:
+        assert delivered == [wake_reply]
+        assert messages[0] == "Attended checkpoint"
+        assert messages[-3:] == ["attended answer", job.message, wake_reply]
+    else:
+        assert delivered == [wake_reply]
+        assert messages == [
+            "Summary before attended turn", "attended question", "attended answer",
+            job.message, wake_reply,
+        ]
 
 
 @pytest.mark.asyncio
@@ -222,11 +253,11 @@ async def test_attended_checkpoint_excludes_provisional_wake_history(
         release.set()
         await wake
 
-    assert job.message in summarized
+    assert job.message not in summarized
     assert delivered == []
-    assert [m["content"] for m in store.get_working_history("shared")] == [
-        "Earlier checkpoint", "attended question", "attended answer",
-    ]
+    resumed = [m["content"] for m in store.get_working_history("shared")]
+    assert resumed[0] == " | ".join(summarized)
+    assert resumed[-1] == "attended answer"
     assert all(job.message not in m["content"] for m in agent.chat_history)
 
 

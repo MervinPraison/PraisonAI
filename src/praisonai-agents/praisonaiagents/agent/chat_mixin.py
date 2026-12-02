@@ -2010,10 +2010,6 @@ Your Role: {self.role}"""
             return
         if not hasattr(store, "append_compaction_checkpoint"):
             return
-        if self._compaction_overlaps_scheduled_wake():
-            # The summary may contain provisional history, even when the
-            # scheduled turn has finished since the context was collected.
-            return
         try:
             store.append_compaction_checkpoint(
                 session_id,
@@ -4133,8 +4129,7 @@ Your Role: {self.role}"""
                 self._start_run(prompt if isinstance(prompt, str) else str(prompt))
             _scope_token = self._enter_turn_tool_scope(tools)
             try:
-                with self._track_compaction_wake_overlap():
-                    result = self._chat_impl(prompt, temperature, tools, output_json, output_pydantic, reasoning_steps, stream, task_name, task_description, task_id, config, force_retrieval, skip_retrieval, attachments, _trace_emitter, tool_choice, seed=seed, cancel_token=_cancel)
+                result = self._chat_impl(prompt, temperature, tools, output_json, output_pydantic, reasoning_steps, stream, task_name, task_description, task_id, config, force_retrieval, skip_retrieval, attachments, _trace_emitter, tool_choice, seed=seed, cancel_token=_cancel)
             finally:
                 self._exit_turn_tool_scope(_scope_token)
             db_output = str(result) if result is not None else None
@@ -4185,16 +4180,6 @@ Your Role: {self.role}"""
                     if getattr(_cancel, "timed_out", False):
                         self._last_stop_reason = "timeout"
                     _cancel.close()
-
-    @serial_turn
-    def _chat_for_scheduled_wake(self, prompt, **kwargs):
-        """Drop a shared-session wake's transcript on intentional silence."""
-        from ..bots.silence import is_intentional_silence_response
-
-        with self._capture_scheduled_transcript() as pending:
-            response = self.chat(prompt, **kwargs)
-            pending.silent = is_intentional_silence_response(str(response))
-        return response
 
     def _chat_impl(self, prompt, temperature, tools, output_json, output_pydantic, reasoning_steps, stream, task_name, task_description, task_id, config, force_retrieval, skip_retrieval, attachments, _trace_emitter, tool_choice=None, seed=None, cancel_token=None):
         """Internal chat implementation (extracted for trace wrapping)."""
@@ -5020,16 +5005,15 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 await asyncio.to_thread(self._init_session_store)
             _scope_token = self._enter_turn_tool_scope(tools)
             try:
-                with self._track_compaction_wake_overlap():
-                    result = await self._achat_impl(
-                        prompt=prompt, temperature=temperature, tools=tools,
-                        output_json=output_json, output_pydantic=output_pydantic,
-                        reasoning_steps=reasoning_steps, stream=stream,
-                        task_name=task_name, task_description=task_description, task_id=task_id,
-                        config=config, force_retrieval=force_retrieval, skip_retrieval=skip_retrieval,
-                        attachments=attachments, _trace_emitter=_trace_emitter, tool_choice=tool_choice,
-                        seed=seed, cancel_token=_cancel
-                    )
+                result = await self._achat_impl(
+                    prompt=prompt, temperature=temperature, tools=tools,
+                    output_json=output_json, output_pydantic=output_pydantic,
+                    reasoning_steps=reasoning_steps, stream=stream,
+                    task_name=task_name, task_description=task_description, task_id=task_id,
+                    config=config, force_retrieval=force_retrieval, skip_retrieval=skip_retrieval,
+                    attachments=attachments, _trace_emitter=_trace_emitter, tool_choice=tool_choice,
+                    seed=seed, cancel_token=_cancel
+                )
             finally:
                 self._exit_turn_tool_scope(_scope_token)
             db_output = str(result) if result is not None else None
@@ -5303,7 +5287,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                     # LLM call succeeded - now it's safe to commit any compacted history
                     if effective_history is not self.chat_history:
-                        self._replace_chat_history(effective_history, compacted=True)
+                        self._replace_chat_history(effective_history)
 
                     if get_logger().getEffectiveLevel() == logging.DEBUG:
                         total_time = time.time() - start_time
@@ -7198,10 +7182,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 else:
                     compacted_msgs, _cr = _compactor.compact(messages)
             
-            if messages is self.chat_history:
-                self._replace_chat_history(compacted_msgs, compacted=True)
-            else:
-                messages[:] = compacted_msgs
+            messages[:] = compacted_msgs  # in-place update so callers see the change
             logger.info(
                 f"[compaction] {self.name}: {_cr.original_tokens}→{_cr.compacted_tokens} tokens "
                 f"({_cr.messages_removed} messages removed, strategy={_cr.strategy_used.value})"
@@ -7284,7 +7265,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             # If messages is the same object as chat_history, replace chat history
             # Otherwise, update the passed messages list in-place
             if messages is self.chat_history:
-                self._replace_chat_history(compacted_msgs, compacted=True)
+                self._replace_chat_history(compacted_msgs)
             else:
                 messages[:] = compacted_msgs
             logger.info(

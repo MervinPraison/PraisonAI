@@ -1937,6 +1937,10 @@ class DefaultSessionStore:
             self._mirror_append(session_id, built)
         return ok
 
+    def _snapshot_for_compaction(self, session_id: str) -> SessionData:
+        """Read the stored message identities for a deferred checkpoint."""
+        return self._read_session_fresh(session_id)
+
     def append_compaction_checkpoint(
         self,
         session_id: str,
@@ -1946,6 +1950,7 @@ class DefaultSessionStore:
         tokens_before: int = 0,
         tokens_after: int = 0,
         metadata: Optional[Dict[str, Any]] = None,
+        transcript_snapshot: Optional[SessionData] = None,
     ) -> bool:
         """Persist a compaction checkpoint so resume is cheap (Issue #2741).
 
@@ -1954,8 +1959,9 @@ class DefaultSessionStore:
         :meth:`get_working_history` replays this summary followed by any
         messages appended afterward, instead of the full raw log.
 
-        Backward compatible: sessions without a checkpoint resume from raw
-        messages exactly as before.
+        A deferred write can use a transcript snapshot to leave later
+        messages in the replay tail. The existing checkpoint takes precedence
+        if it has advanced since the snapshot or the covered messages are gone.
 
         A blank/whitespace-only summary is treated as a no-op so we never
         replay an empty ``{"role": "system", "content": ""}`` message into the
@@ -1966,9 +1972,32 @@ class DefaultSessionStore:
             return False
 
         def _apply(session: SessionData) -> None:
+            message_index = len(session.messages)
+            if transcript_snapshot is not None:
+                message_index = 0
+                prefix = transcript_snapshot.messages
+                if prefix and prefix[-1].metadata.get("partial"):
+                    prefix = prefix[:-1]
+                if prefix:
+                    anchor = prefix[-1]
+                    for index in range(len(session.messages) - 1, -1, -1):
+                        if session.messages[index] == anchor:
+                            message_index = index + 1
+                            break
+                    else:
+                        return
+                current = session.last_compaction
+                if current is not None and (
+                    current.message_index > message_index
+                    or (
+                        current.message_index == message_index
+                        and current != transcript_snapshot.last_compaction
+                    )
+                ):
+                    return
             session.last_compaction = CompactionCheckpoint(
                 summary=summary,
-                message_index=len(session.messages),
+                message_index=message_index,
                 role=role,
                 tokens_before=tokens_before,
                 tokens_after=tokens_after,
