@@ -200,8 +200,18 @@ class TestRateLimiterAgentIntegration:
         from praisonaiagents.llm import RateLimiter
 
         # No request is made (the model call is patched); the key only lets the
-        # agent build its client.
+        # agent build its client. Isolate model resolution from the developer's
+        # environment: a provider-prefixed OPENAI_MODEL_NAME (or any provider
+        # credential in the default-model scan) would send the agent down the
+        # custom-LLM path, where _loop_usage_kwargs() carries no limiter and the
+        # assertion below fails for a reason unrelated to this behaviour.
         monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+        monkeypatch.delenv("OPENAI_MODEL_NAME", raising=False)
+        for _credential in ("ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",
+                            "GROQ_API_KEY", "COHERE_API_KEY", "OLLAMA_HOST"):
+            monkeypatch.delenv(_credential, raising=False)
+        # The resolved default model is cached on the class across tests.
+        monkeypatch.setattr(Agent, "_default_model_checked", False)
 
         limiter = RateLimiter(requests_per_minute=60)
         acquire_count = [0]
