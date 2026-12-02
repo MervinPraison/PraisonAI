@@ -1,6 +1,7 @@
 """Tests for AssetFeedReranker (no network: urllib is mocked)."""
 
 import io
+import urllib.error
 import json
 from unittest.mock import patch
 
@@ -41,3 +42,11 @@ def test_documents_clamped_to_100(monkeypatch):
         AssetFeedReranker().rerank("q", docs, top_k=500)
     body = json.loads(urlopen.call_args[0][0].data)
     assert len(body["documents"]) == 100 and body["top_n"] == 100
+
+
+def test_http_errors_are_mapped(monkeypatch):
+    monkeypatch.setenv("ASSETFEED_API_KEY", "k")
+    err = urllib.error.HTTPError("u", 402, "Payment Required", {}, None)
+    with patch("urllib.request.urlopen", side_effect=err):
+        with pytest.raises(RuntimeError, match="402"):
+            AssetFeedReranker().rerank("q", ["a"])

@@ -358,6 +358,7 @@ class AssetFeedReranker:
     ) -> List[Any]:
         """Rerank documents using the AssetFeed API."""
         import json
+        import urllib.error
         import urllib.request
         from praisonaiagents.knowledge.rerankers import RerankResult
 
@@ -388,8 +389,16 @@ class AssetFeedReranker:
             },
             method="POST",
         )
-        with urllib.request.urlopen(request, timeout=self.timeout) as response:
-            body = json.loads(response.read().decode("utf-8"))
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                body = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            hint = {
+                401: "invalid or missing API key (https://assetfeed.com/api-keys)",
+                402: "not enough credits (https://assetfeed.com/pricing)",
+                429: "rate limit exceeded, retry later",
+            }.get(e.code, e.reason)
+            raise RuntimeError(f"AssetFeed rerank failed (HTTP {e.code}): {hint}") from e
 
         return [
             RerankResult(
