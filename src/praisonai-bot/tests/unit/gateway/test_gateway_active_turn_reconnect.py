@@ -1720,3 +1720,490 @@ async def test_turn_starting_and_finishing_during_idle_replay_flushes_tail(
     assert session._client_id == "c-new"
     assert session._pending_client_id is None
     assert session._pending_handoff is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("handshake_type", ["hello", "join"])
+async def test_initial_retained_history_gap_sends_snapshot_resync_before_taking_ownership(
+    handshake_type: str,
+):
+    """When an active turn emits more events while disconnected than the
+    session's bounded event buffer retains (e.g. ``max_messages=2`` with 10
+    chunks), resuming from cursor 0 via either ``hello`` or ``join`` must
+    signal ``resync_required=True`` and send a ``snapshot`` instead of
+    replaying the truncated tail as though it were complete."""
+
+    class _DisconnectedBurstAgent:
+        def __init__(self) -> None:
+            from praisonaiagents.streaming.events import StreamEventEmitter
+
+            self.stream_emitter = StreamEventEmitter()
+            self.turn_started = asyncio.Event()
+            self.start_burst = asyncio.Event()
+            self.burst_done = asyncio.Event()
+            self.release_finish = asyncio.Event()
+            self.calls: List[str] = []
+
+        async def achat(self, content: str) -> str:
+            from praisonaiagents.streaming.events import StreamEvent, StreamEventType
+
+            self.calls.append(content)
+            if len(self.calls) == 1:
+                self.turn_started.set()
+                await self.start_burst.wait()
+                for idx in range(1, 11):
+                    self.stream_emitter.emit(
+                        StreamEvent(
+                            type=StreamEventType.DELTA_TEXT,
+                            content=f"chunk-{idx}",
+                        )
+                    )
+                    await asyncio.sleep(0)
+                self.burst_done.set()
+                await self.release_finish.wait()
+                self.stream_emitter.emit(
+                    StreamEvent(type=StreamEventType.DELTA_TEXT, content="post-tok")
+                )
+                await asyncio.sleep(0)
+            return f"answer:{content}"
+
+    agent = _DisconnectedBurstAgent()
+    gw = WebSocketGateway(
+        config=GatewayConfig(
+            session_config=SessionConfig(
+                persist=False, max_messages=2, resume_window=60
+            )
+        )
+    )
+    gw._agents["a1"] = agent
+
+    ws1 = _CaptureWS()
+    gw._clients["c-1"] = ws1
+    await gw._handle_client_message(
+        "c-1", {"type": handshake_type, "agent_id": "a1"}
+    )
+    sid = (await ws1.next_frame())["session_id"]
+    session = gw.get_session(sid)
+    assert session is not None
+
+    await gw._handle_client_message("c-1", {"type": "message", "content": "first turn"})
+    await asyncio.wait_for(agent.turn_started.wait(), timeout=2.0)
+
+    # Disconnect before the 10-chunk burst rolls over max_messages=2.
+    gw._clients.pop("c-1", None)
+    gw._release_client_session("c-1")
+
+    agent.start_burst.set()
+    await asyncio.wait_for(agent.burst_done.wait(), timeout=2.0)
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while session._event_cursor < 10:
+        assert asyncio.get_running_loop().time() < deadline
+        await asyncio.sleep(0.01)
+    assert session.get_oldest_cursor() > 1
+    expected_cursor = session._event_cursor
+
+    # Resume from cursor 0: must signal resync_required and send snapshot (no truncated replay).
+    ws2 = _CaptureWS()
+    gw._clients["c-2"] = ws2
+    await gw._handle_client_message(
+        "c-2",
+        {"type": handshake_type, "agent_id": "a1", "session_id": sid, "since": 0},
+    )
+
+    expected_ack = "hello_ok" if handshake_type == "hello" else "joined"
+    ack = ws2.sent[0]
+    assert ack["type"] == expected_ack
+    assert ack["session_id"] == sid
+    assert ack["resync_required"] is True
+    assert ack["oldest_cursor"] == session.get_oldest_cursor()
+    assert ack["cursor"] == expected_cursor
+    assert ack["sequence"] == expected_cursor
+
+    assert len(ws2.sent) == 2
+    assert ws2.sent[1]["type"] == "snapshot"
+    assert ws2.sent[1]["state"]["event_cursor"] == expected_cursor
+    assert [f for f in ws2.sent if f.get("type") == "replay"] == []
+    assert gw.get_session(sid) is session
+    assert session._client_id == "c-2"
+
+    # Active turn finishes live after snapshot resync, and next turn works.
+    agent.release_finish.set()
+    seen_post_tok = False
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while True:
+        remaining = deadline - asyncio.get_running_loop().time()
+        assert remaining > 0
+        frame = await ws2.next_frame(timeout=remaining)
+        if _extract_token(frame) == "post-tok":
+            seen_post_tok = True
+        if _extract_final(frame) == "answer:first turn":
+            break
+    assert seen_post_tok is True
+
+    await gw._handle_client_message("c-2", {"type": "message", "content": "second turn"})
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while True:
+        remaining = deadline - asyncio.get_running_loop().time()
+        assert remaining > 0
+        frame = await ws2.next_frame(timeout=remaining)
+        if _extract_final(frame) == "answer:second turn":
+            break
+    assert agent.calls == ["first turn", "second turn"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("handshake_type", ["hello", "join"])
+async def test_initial_history_gap_and_mid_handshake_tail_rollover_both_resync(
+    handshake_type: str,
+):
+    """When BOTH an initial retained-history gap AND a mid-handshake tail
+    rollover happen on the same reconnect (active turn emits 10 chunks while
+    disconnected with ``max_messages=2``, then emits 10 more chunks + final
+    while the initial ``snapshot`` send is paused), both ``hello`` and ``join``
+    send the initial snapshot resync, detect the tail gap without sending
+    truncated replay frames, send an updated authoritative snapshot containing
+    the final answer, and cleanly hand over ownership for subsequent turns."""
+
+    class _DoubleBurstAgent:
+        def __init__(self) -> None:
+            from praisonaiagents.streaming.events import StreamEventEmitter
+
+            self.stream_emitter = StreamEventEmitter()
+            self.turn_started = asyncio.Event()
+            self.start_first_burst = asyncio.Event()
+            self.first_burst_done = asyncio.Event()
+            self.start_second_burst = asyncio.Event()
+            self.calls: List[str] = []
+
+        async def achat(self, content: str) -> str:
+            from praisonaiagents.streaming.events import StreamEvent, StreamEventType
+
+            self.calls.append(content)
+            if len(self.calls) == 1:
+                self.turn_started.set()
+                await self.start_first_burst.wait()
+                for idx in range(1, 11):
+                    self.stream_emitter.emit(
+                        StreamEvent(
+                            type=StreamEventType.DELTA_TEXT,
+                            content=f"first-{idx}",
+                        )
+                    )
+                    await asyncio.sleep(0)
+                self.first_burst_done.set()
+                await self.start_second_burst.wait()
+                for idx in range(1, 11):
+                    self.stream_emitter.emit(
+                        StreamEvent(
+                            type=StreamEventType.DELTA_TEXT,
+                            content=f"second-{idx}",
+                        )
+                    )
+                    await asyncio.sleep(0)
+            return f"answer:{content}"
+
+    agent = _DoubleBurstAgent()
+    gw = WebSocketGateway(
+        config=GatewayConfig(
+            session_config=SessionConfig(
+                persist=False, max_messages=2, resume_window=60
+            )
+        )
+    )
+    gw._agents["a1"] = agent
+
+    ws1 = _CaptureWS()
+    gw._clients["c-1"] = ws1
+    await gw._handle_client_message(
+        "c-1", {"type": handshake_type, "agent_id": "a1"}
+    )
+    sid = (await ws1.next_frame())["session_id"]
+    session = gw.get_session(sid)
+    assert session is not None
+
+    await gw._handle_client_message("c-1", {"type": "message", "content": "first turn"})
+    await asyncio.wait_for(agent.turn_started.wait(), timeout=2.0)
+
+    # Disconnect and let 10 chunks roll over max_messages=2.
+    gw._clients.pop("c-1", None)
+    gw._release_client_session("c-1")
+    agent.start_first_burst.set()
+    await asyncio.wait_for(agent.first_burst_done.wait(), timeout=2.0)
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while session._event_cursor < 10:
+        assert asyncio.get_running_loop().time() < deadline
+        await asyncio.sleep(0.01)
+    first_cursor = session._event_cursor
+
+    snapshot_paused = asyncio.Event()
+    release_snapshot = asyncio.Event()
+
+    class _PausingFirstSnapshotWS(_CaptureWS):
+        async def send_json(self, data: Dict[str, Any]) -> None:
+            if data.get("type") == "snapshot" and not snapshot_paused.is_set():
+                snapshot_paused.set()
+                await release_snapshot.wait()
+            await super().send_json(data)
+
+    ws2 = _PausingFirstSnapshotWS()
+    gw._clients["c-2"] = ws2
+    handshake_task = asyncio.create_task(
+        gw._handle_client_message(
+            "c-2",
+            {"type": handshake_type, "agent_id": "a1", "session_id": sid, "since": 0},
+        )
+    )
+    await asyncio.wait_for(snapshot_paused.wait(), timeout=2.0)
+
+    # While the initial snapshot send is paused, emit 10 more chunks + final to
+    # roll over max_messages=2 a second time before tail flush runs.
+    agent.start_second_burst.set()
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while session._is_executing:
+        assert asyncio.get_running_loop().time() < deadline
+        await asyncio.sleep(0.01)
+
+    release_snapshot.set()
+    await asyncio.wait_for(handshake_task, timeout=2.0)
+
+    expected_ack = "hello_ok" if handshake_type == "hello" else "joined"
+    assert ws2.sent[0]["type"] == expected_ack
+    assert ws2.sent[0]["resync_required"] is True
+    assert ws2.sent[0]["cursor"] == first_cursor
+    assert [f for f in ws2.sent if f.get("type") == "replay"] == []
+
+    snapshots = [f for f in ws2.sent if f.get("type") == "snapshot"]
+    assert len(snapshots) == 2
+    assert snapshots[0]["state"]["event_cursor"] == first_cursor
+    assert snapshots[1]["state"]["event_cursor"] == session._event_cursor
+    assert any(
+        m.get("content") == "answer:first turn"
+        for m in snapshots[1]["state"]["messages"]
+    )
+    assert session._client_id == "c-2"
+
+    # Subsequent turn executes cleanly after both resync snapshots.
+    await gw._handle_client_message("c-2", {"type": "message", "content": "second turn"})
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while True:
+        remaining = deadline - asyncio.get_running_loop().time()
+        assert remaining > 0
+        frame = await ws2.next_frame(timeout=remaining)
+        if _extract_final(frame) == "answer:second turn":
+            break
+    assert agent.calls == ["first turn", "second turn"]
+
+
+@pytest.mark.asyncio
+async def test_existing_gateway_client_receives_snapshot_and_live_final_on_initial_history_gap(
+    monkeypatch,
+):
+    """Exercise the existing ``GatewayClient`` handshake/receive contract when
+    ``hello`` resumes across a truncated initial event history: the client
+    adopts the ``hello_ok`` sequence/cursor, receives the ``snapshot`` event on
+    its event queue, reconciles it with ``SessionProjection``, receives a
+    contiguous tail ``replay`` event through ``GatewayClient._handle_event``
+    without spurious sequence gaps, and receives the rest of the active turn."""
+    import json
+    import praisonai_bot.gateway.client as client_mod
+    from praisonai_bot.gateway.client import GatewayClient
+    from praisonaiagents.gateway import SessionProjection
+
+    class _ClientGapAgent:
+        def __init__(self) -> None:
+            from praisonaiagents.streaming.events import StreamEventEmitter
+
+            self.stream_emitter = StreamEventEmitter()
+            self.initial_sent = asyncio.Event()
+            self.start_burst = asyncio.Event()
+            self.burst_done = asyncio.Event()
+            self.emit_tail_chunk = asyncio.Event()
+            self.tail_chunk_emitted = asyncio.Event()
+            self.release_finish = asyncio.Event()
+
+        async def achat(self, content: str) -> str:
+            from praisonaiagents.streaming.events import StreamEvent, StreamEventType
+
+            self.stream_emitter.emit(
+                StreamEvent(type=StreamEventType.DELTA_TEXT, content="tok-0")
+            )
+            await asyncio.sleep(0)
+            self.initial_sent.set()
+            await self.start_burst.wait()
+            for idx in range(1, 11):
+                self.stream_emitter.emit(
+                    StreamEvent(
+                        type=StreamEventType.DELTA_TEXT,
+                        content=f"chunk-{idx}",
+                    )
+                )
+                await asyncio.sleep(0)
+            self.burst_done.set()
+            await self.emit_tail_chunk.wait()
+            self.stream_emitter.emit(
+                StreamEvent(type=StreamEventType.DELTA_TEXT, content="tail-tok")
+            )
+            await asyncio.sleep(0)
+            self.tail_chunk_emitted.set()
+            await self.release_finish.wait()
+            self.stream_emitter.emit(
+                StreamEvent(type=StreamEventType.DELTA_TEXT, content="post-tok")
+            )
+            await asyncio.sleep(0)
+            return f"answer:{content}"
+
+    snapshot_paused = asyncio.Event()
+    release_snapshot = asyncio.Event()
+
+    class _InMemoryClientWS:
+        def __init__(self, gateway: WebSocketGateway, cid: str) -> None:
+            self._gateway = gateway
+            self._cid = cid
+            self._inbox: asyncio.Queue[str] = asyncio.Queue()
+            self.closed = False
+            self._tasks: List[asyncio.Task] = []
+
+        async def send_json(self, data: Dict[str, Any]) -> None:
+            if data.get("type") == "snapshot" and not snapshot_paused.is_set():
+                snapshot_paused.set()
+                await release_snapshot.wait()
+            if not self.closed:
+                await self._inbox.put(json.dumps(data))
+
+        async def send(self, raw: str) -> None:
+            payload = json.loads(raw)
+            task = asyncio.create_task(
+                self._gateway._handle_client_message(self._cid, payload)
+            )
+            self._tasks.append(task)
+
+        async def recv(self) -> str:
+            return await self._inbox.get()
+
+        async def close(self) -> None:
+            self.closed = True
+
+    agent = _ClientGapAgent()
+    gw = WebSocketGateway(
+        config=GatewayConfig(
+            session_config=SessionConfig(
+                persist=False, max_messages=2, resume_window=60
+            )
+        )
+    )
+    gw._agents["a1"] = agent
+
+    # Initial connection creates the session and receives the first chunk (cursor 1).
+    ws1 = _CaptureWS()
+    gw._clients["c-1"] = ws1
+    await gw._handle_client_message("c-1", {"type": "hello", "agent_id": "a1"})
+    sid = (await ws1.next_frame())["session_id"]
+    session = gw.get_session(sid)
+    assert session is not None
+
+    await gw._handle_client_message("c-1", {"type": "message", "content": "first turn"})
+    await asyncio.wait_for(agent.initial_sent.wait(), timeout=2.0)
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while True:
+        remaining = deadline - asyncio.get_running_loop().time()
+        assert remaining > 0
+        frame = await ws1.next_frame(timeout=remaining)
+        if _extract_token(frame) == "tok-0":
+            initial_cursor = frame["cursor"]
+            break
+    assert initial_cursor >= 1
+
+    # Disconnect while the active turn emits 10 more chunks and rolls over max_messages=2.
+    gw._clients.pop("c-1", None)
+    gw._release_client_session("c-1")
+    agent.start_burst.set()
+    await asyncio.wait_for(agent.burst_done.wait(), timeout=2.0)
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while session._event_cursor < initial_cursor + 10:
+        assert asyncio.get_running_loop().time() < deadline
+        await asyncio.sleep(0.01)
+    assert session.get_oldest_cursor() > initial_cursor + 1
+    expected_cursor = session._event_cursor
+
+    # Reconnect using the real GatewayClient with since=initial_cursor.
+    gaps: List[tuple[int, int]] = []
+    client = GatewayClient(url="ws://localhost:8765", agent_id="a1")
+    client.on_gap = lambda expected, got: gaps.append((expected, got))
+    client._session_id = sid
+    client._cursor = initial_cursor
+    pipe = _InMemoryClientWS(gw, "c-client")
+    gw._clients["c-client"] = pipe
+
+    async def _fake_connect(url, *args, **kwargs):
+        return pipe
+
+    monkeypatch.setattr(client_mod.websockets, "connect", _fake_connect)
+
+    await asyncio.wait_for(client._connect_once(), timeout=2.0)
+    assert client._session_id == sid
+    assert client._cursor == expected_cursor
+    assert client._expected_sequence == expected_cursor + 1
+
+    # Pause on initial snapshot so a contiguous tail event is emitted and sent
+    # as a sequenced ``replay`` frame through GatewayClient._handle_event().
+    await asyncio.wait_for(snapshot_paused.wait(), timeout=2.0)
+    agent.emit_tail_chunk.set()
+    await asyncio.wait_for(agent.tail_chunk_emitted.wait(), timeout=2.0)
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while session._event_cursor < expected_cursor + 1:
+        assert asyncio.get_running_loop().time() < deadline
+        await asyncio.sleep(0.01)
+    release_snapshot.set()
+
+    recv_task = asyncio.create_task(client._receive_loop())
+    try:
+        first_event = await asyncio.wait_for(client._event_queue.get(), timeout=2.0)
+        assert first_event.type == "snapshot"
+        snap_state = first_event.data["state"]
+        assert snap_state["event_cursor"] == expected_cursor
+        proj = SessionProjection()
+        proj_state = proj.apply_snapshot(
+            {
+                "messages": snap_state["messages"],
+                "cursor": snap_state["event_cursor"],
+            }
+        )
+        assert proj_state.has_transport_gap is False
+        assert any(m.content == "first turn" for m in proj_state.entries)
+
+        # Next queued event is the contiguous tail replay; both GatewayClient
+        # and SessionProjection accept it with zero sequence gaps.
+        tail_event = await asyncio.wait_for(client._event_queue.get(), timeout=2.0)
+        assert tail_event.sequence == expected_cursor + 1
+        assert _extract_token(tail_event.data) == "tail-tok"
+        proj_state = proj.apply(tail_event)
+        assert proj_state.has_transport_gap is False
+        assert gaps == []
+        assert client._cursor == expected_cursor + 1
+        assert client._expected_sequence == expected_cursor + 2
+
+        # Let the active turn emit post-tok and complete; no spurious gaps occur.
+        agent.release_finish.set()
+        seen_post = False
+        seen_final = False
+        deadline = asyncio.get_running_loop().time() + 2.0
+        while not (seen_post and seen_final):
+            remaining = deadline - asyncio.get_running_loop().time()
+            assert remaining > 0
+            ev = await asyncio.wait_for(client._event_queue.get(), timeout=remaining)
+            if _extract_token(ev.data) == "post-tok":
+                seen_post = True
+            if _extract_final(ev.data) == "answer:first turn":
+                seen_final = True
+
+        assert gaps == []
+        assert session._client_id == "c-client"
+    finally:
+        pipe.closed = True
+        recv_task.cancel()
+        try:
+            await recv_task
+        except asyncio.CancelledError:
+            pass
+        if pipe._tasks:
+            await asyncio.gather(*pipe._tasks, return_exceptions=True)

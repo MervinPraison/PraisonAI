@@ -4454,6 +4454,22 @@ class WebSocketGateway:
             if attachments is not None and hasattr(attachments, 'to_policy'):
                 policy.update(attachments.to_policy())
             
+            resync_required = self._has_replay_gap(
+                since_cursor, replay_events, handoff[2]
+            )
+            oldest_cursor = (
+                session.get_oldest_cursor()
+                if hasattr(session, "get_oldest_cursor")
+                else handoff[2]
+            )
+            hello_sequence = getattr(session, "_sequence", 0)
+            if (
+                not resync_required
+                and replay_events
+                and replay_events[0].sequence is not None
+            ):
+                hello_sequence = replay_events[0].sequence - 1
+
             # Send successful handshake response
             result = HelloResult(
                 protocol=negotiated_version,
@@ -4476,9 +4492,13 @@ class WebSocketGateway:
                     "session_id": result.session_id,
                     "resumed": result.resumed,
                     "cursor": result.cursor,
+                    "oldest_cursor": oldest_cursor,
+                    "resync_required": resync_required,
+                    "sequence": hello_sequence,
                 },
                 replay_events=replay_events,
                 since_cursor=since_cursor,
+                resync_required=resync_required,
                 include_seq=False,
             )
             if not committed:
@@ -4605,7 +4625,9 @@ class WebSocketGateway:
                 handoff = self._begin_session_handoff(session, client_id)
                 
                 # Check if resync is required
-                resync_required = session.check_resync_required(since_cursor)
+                resync_required = session.check_resync_required(
+                    since_cursor
+                ) or self._has_replay_gap(since_cursor, replay_events, handoff[2])
                 oldest_cursor = session.get_oldest_cursor()
                 
                 # Build presence snapshot
@@ -4618,7 +4640,11 @@ class WebSocketGateway:
                 
                 # Calculate correct sequence for replay
                 joined_sequence = session._sequence
-                if replay_events and replay_events[0].sequence is not None:
+                if (
+                    not resync_required
+                    and replay_events
+                    and replay_events[0].sequence is not None
+                ):
                     joined_sequence = replay_events[0].sequence - 1
                 
                 committed = await self._complete_session_handoff(
@@ -6106,6 +6132,25 @@ class WebSocketGateway:
         except Exception as e:
             logger.error(f"Error sending to client {client_id}: {e}")
 
+    @staticmethod
+    def _has_replay_gap(
+        since_cursor: Optional[int],
+        replay_events: List[GatewayEvent],
+        head_cursor: int,
+    ) -> bool:
+        """Whether ``replay_events`` leaves a gap after ``since_cursor``."""
+        if since_cursor is None:
+            return False
+        if replay_events:
+            first = replay_events[0]
+            first_seq = (
+                first.sequence
+                if first.sequence is not None
+                else first.data.get("cursor")
+            )
+            return isinstance(first_seq, int) and first_seq > since_cursor + 1
+        return isinstance(head_cursor, int) and since_cursor < head_cursor
+
     def _begin_session_handoff(
         self, session: "GatewaySession", client_id: str
     ) -> Tuple[bool, bool, int, object]:
@@ -6149,13 +6194,21 @@ class WebSocketGateway:
         or ``False`` if it was superseded, disconnected, or the session closed.
         """
         client_was_connected, was_executing, pre_handshake_cursor, token = handoff
+        needs_snapshot = resync_required or self._has_replay_gap(
+            since_cursor, replay_events, pre_handshake_cursor
+        )
+        initial_snapshot = session.get_snapshot() if needs_snapshot else None
         replay_ok = True
         try:
             await self._send_to_client(client_id, ack_frame)
             if client_was_connected and client_id not in self._clients:
                 replay_ok = False
-            elif resync_required:
-                snapshot = session.get_snapshot()
+            elif needs_snapshot:
+                snapshot = (
+                    initial_snapshot
+                    if initial_snapshot is not None
+                    else session.get_snapshot()
+                )
                 last_replayed_cursor = snapshot.get(
                     "event_cursor", pre_handshake_cursor
                 )
@@ -6266,21 +6319,15 @@ class WebSocketGateway:
         cursor = last_replayed_cursor
         while True:
             tail_events = session.get_events_since(cursor)
-            if not tail_events:
-                return True
-            first_tail = tail_events[0]
-            first_seq = (
-                first_tail.sequence
-                if first_tail.sequence is not None
-                else first_tail.data.get("cursor")
-            )
-            if (
-                isinstance(cursor, int)
-                and isinstance(first_seq, int)
-                and first_seq > cursor + 1
-            ):
+            head_cursor = getattr(session, "_event_cursor", cursor)
+            if self._has_replay_gap(cursor, tail_events, head_cursor):
                 snapshot = session.get_snapshot()
-                cursor = snapshot.get("event_cursor", cursor)
+                snap_cursor = snapshot.get("event_cursor", head_cursor)
+                cursor = (
+                    max(snap_cursor, head_cursor)
+                    if isinstance(snap_cursor, int) and isinstance(head_cursor, int)
+                    else head_cursor
+                )
                 await self._send_to_client(client_id, {
                     "type": "snapshot",
                     "state": snapshot,
@@ -6288,6 +6335,8 @@ class WebSocketGateway:
                 if client_was_connected and client_id not in self._clients:
                     return False
                 continue
+            if not tail_events:
+                return True
             for event in tail_events:
                 frame: Dict[str, Any] = {
                     "type": "replay",
