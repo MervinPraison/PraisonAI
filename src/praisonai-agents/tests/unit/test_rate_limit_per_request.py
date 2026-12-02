@@ -101,8 +101,12 @@ def test_native_tool_rounds_take_one_token_per_provider_request(entry, sync_only
     assert all(internal.isdisjoint(call.kwargs) for call in create.await_args_list)
 
 
-def test_sync_chat_compaction_uses_sync_rate_limiter():
-    create = AsyncMock(return_value=_response())
+@pytest.mark.parametrize("overflow", [False, True])
+def test_sync_chat_compaction_uses_sync_rate_limiter(overflow):
+    replies = [_response(), _response()]
+    if overflow:
+        replies.insert(0, ValueError("This model's maximum context length is 8192 tokens"))
+    create = AsyncMock(side_effect=replies)
     limiter = _Limiter()
     agent = Agent(
         model="gpt-4o-mini", instructions="Check status", output="silent",
@@ -124,7 +128,7 @@ def test_sync_chat_compaction_uses_sync_rate_limiter():
     ):
         assert agent.chat("Check status", stream=False) == "done"
 
-    assert create.await_count == limiter.sync_acquires == 2
+    assert create.await_count == limiter.sync_acquires == len(replies)
     assert limiter.async_acquires == 0
 
 
@@ -192,3 +196,36 @@ def test_native_cancellation_during_limiter_wait_skips_provider(entry, stream):
     assert limiter.acquires == 1
     create.assert_not_awaited()
     assert not agent.chat_history
+
+
+@pytest.mark.asyncio
+async def test_task_cancellation_during_limiter_wait_preserves_existing_history():
+    waiting = asyncio.Event()
+    create = AsyncMock(return_value=_response())
+
+    class WaitingLimiter:
+        async def acquire_async(self):
+            waiting.set()
+            await asyncio.Future()
+
+    agent = Agent(
+        model="gpt-4o-mini", instructions="Check status", output="silent",
+        execution=ExecutionConfig(rate_limiter=WaitingLimiter()),
+    )
+    earlier_turn = [{"role": "assistant", "content": "An earlier reply"}]
+    agent.chat_history.extend(earlier_turn)
+
+    with patch.object(
+        OpenAIClient, "async_client", new_callable=PropertyMock,
+        return_value=_provider(create, responses=create),
+    ):
+        chat = asyncio.create_task(agent.achat("Check status", stream=False))
+        try:
+            await asyncio.wait_for(waiting.wait(), timeout=2)
+        finally:
+            chat.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await chat
+
+    create.assert_not_awaited()
+    assert agent.chat_history == earlier_turn

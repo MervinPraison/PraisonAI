@@ -3045,6 +3045,8 @@ Your Role: {self.role}"""
                             _fallback_index=_fallback_index,
                             cancel_token=cancel_token
                         )
+                except InterruptedError:
+                    raise
                 except Exception as compression_error:
                     logger.error(f"[{self.name}] Context compression failed: {compression_error}")
             
@@ -3178,6 +3180,7 @@ Your Role: {self.role}"""
         _retry_depth=0,
         _fallback_index=0,
         cancel_token=None,
+        _sync_rate_limit=False,
     ):
         """
         Handle LLM errors in async context using structured classification.
@@ -3232,14 +3235,20 @@ Your Role: {self.role}"""
                             truncated_messages, temperature, tools, stream, 
                             reasoning_steps, task_name, task_description, task_id, response_format,
                             stream_callback, emit_events, cancel_token=cancel_token,
+                            _sync_rate_limit=_sync_rate_limit,
                         )
+                    except InterruptedError:
+                        raise
                     except Exception as retry_error:
                         return await self._handle_async_llm_error(
                             retry_error, truncated_messages, temperature, tools, stream,
                             reasoning_steps, task_name, task_description, task_id, response_format,
                             stream_callback, emit_events, _retry_depth + 1, _fallback_index,
                             cancel_token=cancel_token,
+                            _sync_rate_limit=_sync_rate_limit,
                         )
+            except InterruptedError:
+                raise
             except Exception as compression_error:
                 logger.error(f"[{self.name}] Context compression failed: {compression_error}")
         
@@ -3290,13 +3299,17 @@ Your Role: {self.role}"""
                         stream_callback, emit_events,
                         _dispatcher=_fallback_dispatcher,
                         cancel_token=cancel_token,
+                        _sync_rate_limit=_sync_rate_limit,
                     )
+                except InterruptedError:
+                    raise
                 except Exception as retry_error:
                     return await self._handle_async_llm_error(
                         retry_error, messages, temperature, tools, stream,
                         reasoning_steps, task_name, task_description, task_id, response_format,
                         stream_callback, emit_events, _retry_depth + 1, _fallback_index + 1,
                         cancel_token=cancel_token,
+                        _sync_rate_limit=_sync_rate_limit,
                     )
             else:
                 logger.warning(f"[{self.name}] {classification.user_message} (no more fallback models available)")
@@ -3699,6 +3712,7 @@ Your Role: {self.role}"""
                 e, messages, temperature, tools, stream, reasoning_steps,
                 task_name, task_description, task_id, response_format, stream_callback, emit_events,
                 cancel_token=cancel_token,
+                _sync_rate_limit=_sync_rate_limit,
             )
 
     def _execute_callback_and_display(self, prompt: str, response: str, generation_time: float, task_name=None, task_description=None, task_id=None):
@@ -5163,6 +5177,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         
         start_time = time.time()
         reasoning_steps = reasoning_steps or self.reasoning_steps
+        chat_history_length = None
         try:
             # Async adapters are awaited (sync adapters are offloaded by
             # AsyncMemoryMixin), so turn-start retrieval never blocks the loop.
@@ -5831,8 +5846,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     if _is_fatal_model_error(e):
                         raise
                     return self._none_after_failed_turn(e)
-        except InterruptedError:
-            self._rollback_chat_history_to(chat_history_length)
+        except (InterruptedError, asyncio.CancelledError):
+            if chat_history_length is not None:
+                self._rollback_chat_history_to(chat_history_length)
             raise
         except ToolExecutionError:
             raise
@@ -5847,7 +5863,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 logger.debug(f"Agent.achat failed in {total_time:.2f} seconds: {str(e)}")
             # Rollback chat history so a failed async turn does not leave a
             # dangling, unanswered user message (mirrors the sync path).
-            self._rollback_chat_history_to(chat_history_length)
+            if chat_history_length is not None:
+                self._rollback_chat_history_to(chat_history_length)
             if _is_fatal_model_error(e):
                 raise
             return self._none_after_failed_turn(e)
