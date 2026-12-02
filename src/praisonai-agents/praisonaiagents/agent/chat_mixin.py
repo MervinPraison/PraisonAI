@@ -18,7 +18,7 @@ import logging
 import warnings
 from praisonaiagents._logging import get_logger
 from ..errors import BudgetExceededError, ToolExecutionError
-from ..llm._helpers import _capture_tool_turns, _tool_turns_for_response
+from ..llm._helpers import _RequestLimitCancelled, _capture_tool_turns, _tool_turns_for_response
 from .tool_execution import _active_turn_cancel
 from .interrupt import protect_turn
 from .turn_lock import serial_aturn, serial_stream_turn, serial_turn
@@ -4215,12 +4215,12 @@ Your Role: {self.role}"""
         _reset_loop_guard_for_turn(self)
         self._last_stop_reason = "completed"
         self._last_error = None
-        if self._using_custom_llm and self._rate_limiter is not None:
+        cli_backend = getattr(self, "_cli_backend", None)
+        if self._rate_limiter is not None and (self._using_custom_llm or cli_backend is not None):
             self._rate_limiter.acquire()
         
         # Process ephemeral attachments (DRY - builds multimodal prompt)
         # IMPORTANT: Original text 'prompt' is stored in history, attachments are NOT
-        cli_backend = getattr(self, "_cli_backend", None)
         llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments and cli_backend is None else prompt
         
         # Apply response template if configured (DRY: TemplateConfig.response is canonical,
@@ -5105,8 +5105,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         _reset_loop_guard_for_turn(self)
         self._last_stop_reason = "completed"
         self._last_error = None
+        cli_backend = getattr(self, "_cli_backend", None)
         if self._rate_limiter is not None and (
-            self._using_custom_llm or not getattr(self, "_use_unified_llm_dispatch", True)
+            self._using_custom_llm
+            or cli_backend is not None
+            or not getattr(self, "_use_unified_llm_dispatch", True)
         ):
             await self._rate_limiter.acquire_async()
         # C2 - cooperative cancellation: abort early if a pre-set token is given
@@ -5120,7 +5123,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             stream = self.stream
         # Process ephemeral attachments (DRY - builds multimodal prompt)
         # IMPORTANT: Original text 'prompt' is stored in history, attachments are NOT
-        cli_backend = getattr(self, "_cli_backend", None)
         llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments and cli_backend is None else prompt
         
         # Trigger BEFORE_AGENT hook (only build the input if a hook is actually registered)
@@ -5846,7 +5848,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     if _is_fatal_model_error(e):
                         raise
                     return self._none_after_failed_turn(e)
-        except (InterruptedError, asyncio.CancelledError):
+        except (InterruptedError, _RequestLimitCancelled):
             if chat_history_length is not None:
                 self._rollback_chat_history_to(chat_history_length)
             raise

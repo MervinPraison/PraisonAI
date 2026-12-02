@@ -10,7 +10,7 @@ import base64
 import logging
 import mimetypes
 from praisonaiagents._logging import get_logger
-from ._helpers import _captured_tool_turns, inject_steering, usage_detail, usage_value
+from ._helpers import _RequestLimitCancelled, _captured_tool_turns, inject_steering, usage_detail, usage_value
 import time
 import json
 import asyncio
@@ -2236,10 +2236,13 @@ class OpenAIClient:
 
             async def _before_request() -> None:
                 if not _is_cancelled():
-                    if acquire_async is None:
-                        await asyncio.to_thread(rate_limiter.acquire)
-                    else:
-                        await acquire_async()
+                    try:
+                        if acquire_async is None:
+                            await asyncio.to_thread(rate_limiter.acquire)
+                        else:
+                            await acquire_async()
+                    except asyncio.CancelledError as cancelled:
+                        raise _RequestLimitCancelled(*cancelled.args) from cancelled
                 if _is_cancelled():
                     self._last_stop_reason = "cancelled"
                     reason = getattr(cancel_token, "reason", None) or "cancelled"
