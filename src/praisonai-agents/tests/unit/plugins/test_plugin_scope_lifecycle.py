@@ -252,3 +252,133 @@ def test_failed_init_preserves_replacement_scope():
     assert manager.get_plugin("example") is replacement
     assert manager.is_enabled("example")
     assert bus.subscriber_count == 1
+
+
+def test_deferred_plugin_gets_options_and_hook_when_provider_arrives():
+    from praisonaiagents.hooks.registry import HookRegistry
+    from praisonaiagents.plugins import Plugin, PluginHook, PluginInfo, PluginManager
+
+    calls = []
+    manager = PluginManager()
+    registry = HookRegistry()
+
+    class Consumer(Plugin):
+        info = PluginInfo(name="consumer", requires=["provider"], hooks=[PluginHook.BEFORE_TOOL])
+
+        def on_config(self, options):
+            calls.append(options)
+
+        def before_tool(self, tool_name, args):
+            return args
+
+    class Provider(Plugin):
+        info = PluginInfo(name="provider")
+
+    manager.set_plugin_options({"consumer": {"limit": 10}})
+    assert manager.register(Consumer())
+    assert manager.apply_plugin_options() == 0
+    assert manager.wire_into_hook_registry(registry) == 0
+
+    assert manager.register(Provider())
+    assert calls == [{"limit": 10}]
+    assert registry.get_hooks(PluginHook.BEFORE_TOOL)
+    assert manager.disable("provider")
+    assert not registry.get_hooks(PluginHook.BEFORE_TOOL)
+    assert manager.enable("provider")
+    assert registry.get_hooks(PluginHook.BEFORE_TOOL)
+
+
+def test_deactivation_cleans_overlapping_dependencies_in_order():
+    from praisonaiagents.plugins import Plugin, PluginInfo, PluginManager
+
+    order = []
+    manager = PluginManager()
+
+    class Scoped(Plugin):
+        def __init__(self, name, requires=()):
+            self._info = PluginInfo(name=name, requires=list(requires))
+
+        @property
+        def info(self):
+            return self._info
+
+        def on_init(self, context):
+            context["scope"].on_dispose(lambda: order.append(self.info.name))
+
+    assert manager.register(Scoped("leaf", ("root", "middle")))
+    assert manager.register(Scoped("middle", ("root",)))
+    assert manager.register(Scoped("root"))
+    assert manager.disable("root")
+    assert order == ["leaf", "middle", "root"]
+
+
+def test_deferred_plugin_can_unregister_without_initializing():
+    from praisonaiagents.plugins import Plugin, PluginInfo, PluginManager
+
+    events = []
+    manager = PluginManager()
+
+    class Consumer(Plugin):
+        info = PluginInfo(name="consumer", requires=["missing"])
+
+        def on_shutdown(self):
+            events.append("shutdown")
+
+    with pytest.raises(KeyError, match="unknown"):
+        manager.get_scope("unknown")
+    assert manager.register(Consumer())
+    manager.get_scope("consumer").on_dispose(lambda: events.append("dispose"))
+    assert manager.unregister("consumer")
+    assert events == ["dispose"]
+
+
+def test_interrupted_cleanup_finishes_callbacks_and_allows_reenable():
+    from praisonaiagents.plugins import Plugin, PluginInfo, PluginManager
+
+    manager = PluginManager()
+    events = []
+
+    def interrupt():
+        raise KeyboardInterrupt
+
+    class Consumer(Plugin):
+        info = PluginInfo(name="consumer", requires=["provider"])
+
+        def on_init(self, context):
+            context["scope"].on_dispose(lambda: events.append("consumer"))
+            context["scope"].on_dispose(interrupt)
+
+    class Provider(Plugin):
+        info = PluginInfo(name="provider")
+
+        def on_init(self, context):
+            context["scope"].on_dispose(lambda: events.append("provider"))
+
+    assert manager.register(Consumer())
+    assert manager.register(Provider())
+    with pytest.raises(KeyboardInterrupt):
+        manager.disable("provider")
+    assert events == ["consumer", "provider"]
+    assert manager.enable("provider")
+    assert manager.is_enabled("consumer")
+
+
+def test_init_event_precedes_shutdown_triggered_by_disposer(monkeypatch):
+    from praisonaiagents.plugins import Plugin, PluginInfo, PluginManager
+    from praisonaiagents.plugins import manager as manager_module
+
+    events = []
+    manager = PluginManager()
+    monkeypatch.setattr(manager_module, "_emit_plugin_init", lambda _: events.append("init"))
+    monkeypatch.setattr(manager_module, "_emit_plugin_shutdown", lambda _: events.append("shutdown"))
+
+    class PluginWithDisposer(Plugin):
+        info = PluginInfo(name="example")
+
+        def on_init(self, context):
+            context["scope"].on_dispose(lambda: manager.unregister("example"))
+            manager.disable("example")
+
+    assert manager.register(PluginWithDisposer())
+    assert events == ["init", "shutdown"]
+    assert manager.get_plugin("example") is None

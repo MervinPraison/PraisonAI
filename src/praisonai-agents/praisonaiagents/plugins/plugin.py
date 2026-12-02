@@ -206,7 +206,12 @@ class Plugin(ABC):
         pass
     
     def on_init(self, context: Dict[str, Any]) -> None:
-        """Called when plugin is initialized."""
+        """Initialize this plugin and bind restartable resources to ``context['scope']``.
+
+        A plugin with scope-owned resources is initialized again when enabled
+        after disposal. Register cleanup for everything that must restart, or
+        make initialization of resources that outlive the scope idempotent.
+        """
         pass
     
     def on_shutdown(self) -> None:

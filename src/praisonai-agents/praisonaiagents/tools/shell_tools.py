@@ -515,7 +515,7 @@ class ShellTools:
                     "execution_time": time.monotonic() - started,
                 }
 
-            if running:
+            if running or cancelled:
                 self._terminate_background(process)
             result = {
                 "success": not running and not cancelled and process.returncode == 0,

@@ -290,6 +290,20 @@ def test_auto_background_foreground_retains_stderr():
     assert result["stderr"].strip() == "456"
 
 
+def test_auto_background_cancellation_terminates_group_after_leader_exit(monkeypatch, tmp_path):
+    tools = ShellTools()
+    output = tmp_path / "captured.log"
+    output.write_text("")
+    process = SimpleNamespace(pid=12345, poll=lambda: 0, returncode=0)
+    terminate = Mock()
+    monkeypatch.setattr(tools, "_spawn_logged_process", lambda *a, **kw: (process, str(output), str(output)))
+    monkeypatch.setattr(tools, "_wait_for_process", lambda *a: True)
+    monkeypatch.setattr(tools, "_terminate_background", terminate)
+
+    assert _run(tools, "echo example", auto_background_after=2)["interrupted"]
+    terminate.assert_called_once_with(process)
+
+
 def test_auto_background_equal_timeout_terminates_process():
     tools = ShellTools()
     result = _run(
