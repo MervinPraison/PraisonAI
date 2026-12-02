@@ -5137,21 +5137,7 @@ Summary:"""
             # Keep explicit registrations so an initially empty glob can gain
             # matches on reload. Zero-config runs still avoid injection cost.
             stats = self._rules_manager.get_stats()
-            if stats["total_rules"] > 0:
-                # Only rules injected without a file/@mention; warn once per set so
-                # the notice is visible under default logging without repeating per agent.
-                active = self._rules_manager.get_active_rules()
-                files = tuple(sorted({r.file_path or r.name for r in active}))
-                if files and files not in _RULES_NOTICE_SEEN:
-                    context = self.get_rules_context()
-                    if context:
-                        _RULES_NOTICE_SEEN.add(files)
-                        logger.warning(
-                            "Applied rules: %s (~%s tokens of default prompt context, "
-                            "pass rules=False to turn off)",
-                            ", ".join(files), f"{len(context) // 4:,}",
-                        )
-            elif not extra_files:
+            if stats["total_rules"] == 0 and not extra_files:
                 self._rules_manager = None
         except ImportError:
             logger.debug("RulesManager not available")
@@ -5171,7 +5157,8 @@ Summary:"""
         Returns:
             Formatted rules context string
         """
-        if not self.rules_manager:
+        manager = self.rules_manager
+        if manager is None:
             return ""
         
         # Honour char budget from RulesConfig if provided
@@ -5179,7 +5166,17 @@ Summary:"""
         kwargs = {"file_path": file_path, "include_manual": include_manual}
         if char_budget is not None:
             kwargs["max_chars"] = char_budget
-        return self.rules_manager.build_rules_context(**kwargs)
+        context, sources = manager._build_rules_context(**kwargs)
+        if sources and file_path is None and not include_manual:
+            files = tuple(sorted(set(sources)))
+            if files not in _RULES_NOTICE_SEEN:
+                _RULES_NOTICE_SEEN.add(files)
+                logger.warning(
+                    "Applied rules: %s (~%s tokens of default prompt context, "
+                    "pass rules=False to turn off)",
+                    ", ".join(files), f"{len(context) // 4:,}",
+                )
+        return context
     
     def _init_memory(self, memory, user_id: Optional[str] = None):
         """
