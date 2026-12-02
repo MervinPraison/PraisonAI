@@ -719,8 +719,9 @@ class TestCompactionSummaryDurability:
         assert "Retain this decision." in checkpoint.summary
         assert source not in [row["content"] for row in agent.chat_history]
 
+    @pytest.mark.parametrize("case", ["fits", "declined", "declined_existing"])
     @pytest.mark.asyncio
-    async def test_async_agent_keeps_replayed_tools_when_history_fits(self, tmp_path, monkeypatch):
+    async def test_async_agent_keeps_replayed_tools(self, tmp_path, monkeypatch, case):
         from praisonaiagents import Agent, MemoryConfig
         from praisonaiagents.agent.durable import DurableRunContext
         from praisonaiagents.context.policy import ContextCompactionPolicy
@@ -731,29 +732,49 @@ class TestCompactionSummaryDurability:
         monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
         monkeypatch.setattr(store, "_default_store", None)
         transcript = store.get_default_session_store()
-        transcript.add_user_message("conversation", "Earlier question")
+        over_budget = case != "fits"
+        source = "Earlier question" + (" first activity" * 500 if over_budget else "")
+        transcript.add_user_message("conversation", source)
+        transcript.add_assistant_message("conversation", "First answer")
+        if over_budget:
+            transcript.add_user_message("conversation", "An old detail")
+            transcript.add_assistant_message("conversation", "Another old detail")
+        result = {"role": "tool", "tool_call_id": "call-1", "content": '"found it"'}
+        if case == "declined_existing":
+            call = {"id": "call-1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+            transcript.add_message("conversation", "assistant", "", tool_calls=[call])
+            transcript.add_message("conversation", "tool", result["content"], tool_call_id="call-1")
+        prompt = "Resume the lookup" + (" abc" * 1200 if over_budget else "")
         path = str(tmp_path / "journal.db")
         journal = RunJournal(path)
-        journal.open_run("run-1", task="Resume the lookup")
+        journal.open_run("run-1", task=prompt)
         original = DurableRunContext(journal, "run-1", replaying=False)
         original.wrap_sync(Mock(return_value="found it"))("lookup", {}, tool_call_id="call-1")
         journal.close()
+        policy = ContextCompactionPolicy(strategy="summarise", trigger_at=.18,
+                                         target_utilization=.15, preserve_last_n_turns=3)
         agent = Agent(name="reader", instructions="A test agent.", llm="openai/gpt-4",
                       api_key="test", output="silent", memory=MemoryConfig(session_id="conversation"),
-                      execution=ExecutionConfig(context_compaction=ContextCompactionPolicy(strategy="summarise"),
-                                                max_context_tokens=750, durable=True,
+                      execution=ExecutionConfig(context_compaction=policy, max_context_tokens=750, durable=True,
                                                 journal_path=path, resume_run_id="run-1"))
         respond = AsyncMock(return_value="answer")
         monkeypatch.setattr(agent.llm_instance, "get_response_async", respond)
 
-        result = {"role": "tool", "tool_call_id": "call-1", "content": '"found it"'}
-        assert await agent.achat("Resume the lookup", stream=False) == "answer"
-        assert result in respond.await_args.kwargs["chat_history"]
-        assert await agent.achat("What did you find?", stream=False) == "answer"
+        assert await agent.achat(prompt, stream=False) == "answer"
         history = respond.await_args.kwargs["chat_history"]
         assert history.count(result) == 1
-        assert sum(call["id"] == "call-1" for row in history for call in row.get("tool_calls", [])) == 1
         assert transcript.get_session("conversation").last_compaction is None
+        if over_budget:
+            assert source not in [row["content"] for row in history]
+            assert source in [row["content"] for row in agent.chat_history]
+            assert transcript.get_working_history("conversation").count(result) == 1
+
+        assert await agent.achat("What did you find?", stream=False) == "answer"
+        history = respond.await_args.kwargs["chat_history"]
+        if case == "declined_existing":
+            history = [row.to_llm_message() for row in transcript.get_session("conversation").messages]
+        assert history.count(result) == 1
+        assert sum(call["id"] == "call-1" for row in history for call in row.get("tool_calls", [])) == 1
 
     @pytest.mark.parametrize("strategy", ["truncate", "sliding_window"])
     @pytest.mark.asyncio

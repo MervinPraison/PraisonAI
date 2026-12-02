@@ -5324,10 +5324,17 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 # Durable replay can extend unchanged history without covering a new prefix.
                 needs_checkpoint = source_view is not None and effective_history is not self.chat_history
                 durable_context = self._get_durable_run_context()
+                replayed_turns = None
                 if durable_context is not None:
-                    effective_history = await durable_context.arestore_messages(
-                        list(effective_history)
-                    )
+                    if needs_checkpoint and saved_view is None and durable_context.replaying:
+                        # Restore against the raw source to avoid re-adding an existing pair.
+                        raw_history = list(self.chat_history)
+                        raw_length = len(raw_history)
+                        restored = await durable_context.arestore_messages(raw_history)
+                        replayed_turns = restored[raw_length:]
+                        effective_history = effective_history + replayed_turns
+                    else:
+                        effective_history = await durable_context.arestore_messages(list(effective_history))
 
                 try:
                     _custom_system_prompt = self._build_system_prompt(
@@ -5402,7 +5409,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     try:
                         validated_response = await self._aapply_guardrail_with_retry(response_text, prompt, temperature, tools, task_name, task_description, task_id, messages=[{"role": "system", "content": _custom_system_prompt}] + list(effective_history) if _custom_system_prompt else effective_history)
                         # Commit + persist only the approved reply (matches sync chat()).
-                        await self._acommit_assistant_reply(validated_response)
+                        await self._acommit_assistant_reply(validated_response, tool_turns=replayed_turns)
                         # Coerce into the requested Pydantic model so callers
                         # get a validated instance, not a raw JSON string.
                         # output_json intentionally stays a string (backward compat).
