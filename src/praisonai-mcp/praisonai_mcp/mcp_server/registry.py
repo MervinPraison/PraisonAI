@@ -174,6 +174,10 @@ class MCPToolRegistry:
         input_schema: Optional[Dict[str, Any]] = None,
         output_schema: Optional[Dict[str, Any]] = None,
         annotations: Optional[Dict[str, Any]] = None,
+        read_only_hint: bool = False,
+        destructive_hint: bool = True,
+        idempotent_hint: bool = False,
+        open_world_hint: bool = True,
     ) -> None:
         """Register a tool."""
         if description is None:
@@ -191,6 +195,10 @@ class MCPToolRegistry:
             input_schema=input_schema,
             output_schema=output_schema,
             annotations=annotations,
+            read_only_hint=read_only_hint,
+            destructive_hint=destructive_hint,
+            idempotent_hint=idempotent_hint,
+            open_world_hint=open_world_hint,
         )
         logger.debug(f"Registered MCP tool: {name}")
     
@@ -660,6 +668,10 @@ def register_tool(
     input_schema: Optional[Dict[str, Any]] = None,
     output_schema: Optional[Dict[str, Any]] = None,
     annotations: Optional[Dict[str, Any]] = None,
+    read_only_hint: bool = False,
+    destructive_hint: bool = True,
+    idempotent_hint: bool = False,
+    open_world_hint: bool = True,
 ) -> Union[Callable, None]:
     """
     Register a tool with the global registry.
@@ -683,6 +695,10 @@ def register_tool(
             input_schema=input_schema,
             output_schema=output_schema,
             annotations=annotations,
+            read_only_hint=read_only_hint,
+            destructive_hint=destructive_hint,
+            idempotent_hint=idempotent_hint,
+            open_world_hint=open_world_hint,
         )
         return fn
     

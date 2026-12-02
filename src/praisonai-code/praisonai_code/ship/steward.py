@@ -11,7 +11,7 @@ import json
 import re
 import subprocess
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 _FAILED = {"FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR"}
 _STOP_LABELS = frozenset({"openship-stop", "steward-stop"})
@@ -79,7 +79,32 @@ def _check_key(check: dict) -> Optional[str]:
     return f"{workflow}/{name}" if workflow else name
 
 
-def _parse_pr_comments(comments: list) -> Tuple[bool, str, Dict[str, int], List[Tuple[str, str]]]:
+def _normalize_allowed_authors(allowed_authors: Optional[Iterable[str]]) -> Optional[frozenset]:
+    """Normalize an author allowlist (lowercased, leading '@' stripped), or None when unrestricted."""
+    if allowed_authors is None:
+        return None
+    normalized = frozenset(
+        a.strip().lstrip("@").lower()
+        for raw in allowed_authors
+        for a in str(raw).split(",")
+        if a.strip().lstrip("@")
+    )
+    return normalized
+
+
+def _comment_author(item: dict) -> str:
+    author = item.get("author")
+    if isinstance(author, dict):
+        return (author.get("login") or "").strip().lower()
+    if isinstance(author, str):
+        return author.strip().lstrip("@").lower()
+    return ""
+
+
+def _parse_pr_comments(
+    comments: list,
+    allowed_authors: Optional[frozenset] = None,
+) -> Tuple[bool, str, Dict[str, int], List[Tuple[str, str]]]:
     """Extract stop state, stateless CI attempt counts, and pending @praisonai directives."""
     stopped, stop_reason = False, ""
     attempts: Dict[str, int] = {}
@@ -99,6 +124,8 @@ def _parse_pr_comments(comments: list) -> Tuple[bool, str, Dict[str, int], List[
         mention = _MENTION_RE.search(body)
         if not mention:
             continue
+        if allowed_authors is not None and _comment_author(item) not in allowed_authors:
+            continue
         cmd = mention.group(1).strip()
         first = (cmd.split(None, 1)[0].lower() if cmd else "")
         if first in ("stop", "pause", "halt"):
@@ -116,8 +143,13 @@ def _parse_pr_comments(comments: list) -> Tuple[bool, str, Dict[str, int], List[
     return stopped, stop_reason, attempts, pending
 
 
-def read_pr_state(pr: Optional[str] = None, run: Callable = subprocess.run) -> PRState:
+def read_pr_state(
+    pr: Optional[str] = None,
+    run: Callable = subprocess.run,
+    allowed_authors: Optional[Iterable[str]] = None,
+) -> PRState:
     """Read the PR (the current branch's when ``pr`` is None) with ``gh``. Never writes."""
+    allowed = _normalize_allowed_authors(allowed_authors)
     view = _gh(
         run,
         "pr",
@@ -141,7 +173,10 @@ def read_pr_state(pr: Optional[str] = None, run: Callable = subprocess.run) -> P
         for lb in (view.get("labels") or [])
         if isinstance(lb, dict) and lb.get("name")
     }
-    stopped, stop_reason, prior_attempts, directives = _parse_pr_comments(view.get("comments") or [])
+    stopped, stop_reason, prior_attempts, directives = _parse_pr_comments(
+        view.get("comments") or [],
+        allowed_authors=allowed,
+    )
     if hit := (labels & _STOP_LABELS):
         stopped = True
         stop_reason = f"stopped by '{sorted(hit)[0]}' label"
@@ -167,6 +202,8 @@ def read_pr_state(pr: Optional[str] = None, run: Callable = subprocess.run) -> P
         last = node["comments"]["nodes"][-1]
         author = (last.get("author") or {}).get("login", "")
         last_body = (last.get("body") or "").strip()
+        if allowed is not None and author.strip().lower() not in allowed:
+            continue
         if not node["isResolved"] and not node["isOutdated"] and author not in skip_authors and not last_body.startswith("Steward "):
             threads.append(Thread(node["id"], node["path"], node.get("line"), author, last.get("body", "")))
     return PRState(

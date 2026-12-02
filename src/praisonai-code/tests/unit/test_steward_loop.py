@@ -190,3 +190,99 @@ def test_steward_cli_exits_1_cleanly_on_called_process_error(monkeypatch):
     assert res.exit_code == 1
     assert "no pull requests found" in res.output
     assert res.exception is None or isinstance(res.exception, SystemExit)
+
+
+def test_observe_mode_records_action_without_running_turn(monkeypatch):
+    events, ran = [], []
+    monkeypatch.setattr(
+        "praisonai_code.ship.steward_loop.read_pr_state",
+        lambda pr, run=None: _state(failing=["CI/test"]),
+    )
+    monkeypatch.setattr(
+        "praisonai_code.ship.steward_loop.run_steward_turn",
+        lambda *a, **kw: ran.append(a),
+    )
+
+    summary = watch_pr("7", once=True, observe=True, on_event=events.append)
+    assert ran == []
+    assert summary.turns == 0
+    assert summary.observed == ["fix_check:check:CI/test"]
+    assert any("[observe] would fix_check" in e for e in events)
+
+
+def test_allowed_authors_filters_directives_and_review_threads():
+    import json
+    from praisonai_code.ship.steward import read_pr_state
+
+    pr_payload = {
+        "number": 7,
+        "url": "https://github.com/o/r/pull/7",
+        "state": "OPEN",
+        "mergeable": "MERGEABLE",
+        "headRefName": "feat/x",
+        "baseRefName": "main",
+        "statusCheckRollup": [],
+        "labels": [],
+        "comments": [
+            {"id": "c1", "author": {"login": "stranger"}, "body": "@praisonai run evil"},
+            {"id": "c2", "author": {"login": "MervinPraison"}, "body": "@praisonai fix typo"},
+        ],
+    }
+    threads_payload = {
+        "data": {
+            "viewer": {"login": "bot"},
+            "repository": {
+                "pullRequest": {
+                    "reviewThreads": {
+                        "nodes": [
+                            {
+                                "id": "t1",
+                                "isResolved": False,
+                                "isOutdated": False,
+                                "path": "a.py",
+                                "line": 10,
+                                "comments": {"nodes": [{"author": {"login": "stranger"}, "body": "change it"}]},
+                            },
+                            {
+                                "id": "t2",
+                                "isResolved": False,
+                                "isOutdated": False,
+                                "path": "b.py",
+                                "line": 20,
+                                "comments": {"nodes": [{"author": {"login": "alice"}, "body": "nit"}]},
+                            },
+                        ]
+                    }
+                }
+            },
+        }
+    }
+
+    def fake_run(cmd, **kw):
+        if cmd[:3] == ["gh", "pr", "view"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(pr_payload), stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(threads_payload), stderr="")
+
+    state = read_pr_state("7", run=fake_run, allowed_authors=["@mervinpraison,alice"])
+    assert state.directives == [("c2", "fix typo")]
+    assert [t.id for t in state.threads] == ["t2"]
+
+
+def test_steward_cli_forwards_observe_and_allow_author(monkeypatch):
+    from praisonai_code.cli.commands import steward as steward_cmd
+    from praisonai_code.ship import steward_loop
+
+    captured = {}
+
+    def fake_watch(*a, **kw):
+        captured.update(kw)
+        return StewardSummary("once", cycles=1)
+
+    monkeypatch.setattr(steward_loop, "watch_pr", fake_watch)
+    res = CliRunner().invoke(
+        steward_cmd.app,
+        ["7", "--once", "--observe", "--allow-author", "@MervinPraison", "--allow-author", "alice"],
+    )
+    assert res.exit_code == 0, res.output
+    assert captured["observe"] is True
+    assert captured["allowed_authors"] == ["@MervinPraison", "alice"]
