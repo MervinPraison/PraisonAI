@@ -436,11 +436,6 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
                 failover_manager = getattr(self, "_failover_manager", None)
                 if failover_manager is not None:
                     params["failover_manager"] = failover_manager
-                # The LiteLLM route acquires the limiter once per request; without
-                # it here a tool loop went over the configured RPM (#6931).
-                rate_limiter = getattr(self, "_rate_limiter", None)
-                if rate_limiter is not None:
-                    params["rate_limiter"] = rate_limiter
                 self._llm_instance = LLM(**params)
             except ImportError as e:
                 raise ImportError(

@@ -2658,9 +2658,7 @@ Your Role: {self.role}"""
         if getattr(self, "_using_custom_llm", False):
             return {}
         kwargs = {"usage_callback": lambda response: self._record_llm_usage(*self._extract_llm_usage(response))}
-        # The OpenAI-native tool loop acquires the limiter once per billed
-        # request; the LiteLLM route owns the same limiter on its LLM instance
-        # and drops this key. The turn itself no longer holds a token (#6931).
+        # The native loop accounts for each OpenAI request, including fallbacks.
         rate_limiter = getattr(self, "_rate_limiter", None)
         if rate_limiter is not None:
             kwargs["rate_limiter"] = rate_limiter
@@ -2880,7 +2878,7 @@ Your Role: {self.role}"""
                     stream = False  # Set for the main execution below
                 else:
                     raise  # Re-raise if it's a different ValueError
-            except ToolExecutionError:
+            except (ToolExecutionError, InterruptedError):
                 # A tool failed during the streaming attempt. Re-raise so it is
                 # not relabelled as an LLM error and so the tool is not executed
                 # a second time by the non-streaming fallback below.
@@ -2980,7 +2978,7 @@ Your Role: {self.role}"""
             
             return final_response
 
-        except BudgetExceededError:
+        except (BudgetExceededError, InterruptedError):
             raise
         except ToolExecutionError:
             raise
@@ -3448,6 +3446,8 @@ Your Role: {self.role}"""
                     stream = False  # Set for the main execution below
                 else:
                     raise  # Re-raise if it's a different ValueError
+            except InterruptedError:
+                raise
             except Exception as e:
                 # Never replay a tool turn after a post-dispatch failure (#3860)
                 self._raise_if_stream_replay_unsafe(e, tools)
@@ -3683,7 +3683,7 @@ Your Role: {self.role}"""
 
             return final_response
 
-        except BudgetExceededError:
+        except (BudgetExceededError, InterruptedError):
             raise
         except ToolExecutionError:
             # Sync parity: a tool failure is not an LLM error — do not relabel
@@ -4198,6 +4198,8 @@ Your Role: {self.role}"""
         _reset_loop_guard_for_turn(self)
         self._last_stop_reason = "completed"
         self._last_error = None
+        if self._using_custom_llm and self._rate_limiter is not None:
+            self._rate_limiter.acquire()
         
         # Process ephemeral attachments (DRY - builds multimodal prompt)
         # IMPORTANT: Original text 'prompt' is stored in history, attachments are NOT
@@ -4861,6 +4863,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     except Exception:
                         # Catch any exception from the inner try block and re-raise to outer handler
                         raise
+            except InterruptedError:
+                self._rollback_chat_history_to(chat_history_length)
+                raise
             except (ToolExecutionError, BudgetExceededError):
                 # Parity with the custom-LLM and async paths: a budget stop must
                 # reach the caller, not turn into a ``None`` reply.
@@ -5083,6 +5088,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         _reset_loop_guard_for_turn(self)
         self._last_stop_reason = "completed"
         self._last_error = None
+        if self._rate_limiter is not None and (
+            self._using_custom_llm or not getattr(self, "_use_unified_llm_dispatch", True)
+        ):
+            await self._rate_limiter.acquire_async()
         # C2 - cooperative cancellation: abort early if a pre-set token is given
         _cancel = cancel_token if cancel_token is not None else getattr(self, "interrupt_controller", None)
         if _cancel is not None and getattr(_cancel, "is_set", lambda: False)():
@@ -5804,7 +5813,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             # Rollback chat history on guardrail failure
                             self._rollback_chat_history_to(chat_history_length)
                             return self._guardrail_blocked_message(e)
-                except ToolExecutionError:
+                except (ToolExecutionError, InterruptedError):
                     raise
                 except Exception as e:
                     self._last_stop_reason = "error"
@@ -5819,6 +5828,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     if _is_fatal_model_error(e):
                         raise
                     return self._none_after_failed_turn(e)
+        except InterruptedError:
+            self._rollback_chat_history_to(chat_history_length)
+            raise
         except ToolExecutionError:
             raise
         except Exception as e:

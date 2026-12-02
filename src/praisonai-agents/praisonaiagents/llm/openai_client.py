@@ -1664,6 +1664,7 @@ class OpenAIClient:
         Returns:
             ChatCompletion object or None if error
         """
+        before_request = kwargs.pop("_before_request", None)
         raw = None
         # Lazy import StreamEvent types only when needed
         _emit = emit_events and stream_callback is not None
@@ -1696,6 +1697,8 @@ class OpenAIClient:
                     resp_params = self._build_responses_input(
                         messages, model, temperature, tools, **kwargs
                     )
+                    if before_request is not None:
+                        await before_request()
                     raw = await self.async_client.responses.create(**resp_params)
                     final_response = self._responses_to_chat_completion(raw)
                     
@@ -1730,7 +1733,7 @@ class OpenAIClient:
                         ))
                     
                     return final_response
-                except (FileNotFoundError, ValueError):
+                except (FileNotFoundError, InterruptedError, ValueError):
                     raise
                 except Exception as e:
                     status = raw.get("status") if isinstance(raw, dict) else getattr(raw, "status", None)
@@ -1746,6 +1749,8 @@ class OpenAIClient:
             # stream_options so we never clobber an explicit choice.
             stream_options = kwargs.pop("stream_options", {"include_usage": True})
             # Create the response stream
+            if before_request is not None:
+                await before_request()
             response_stream = await self.async_client.chat.completions.create(**_normalize_chat_params(dict(
                 model=model,
                 messages=messages,
@@ -1907,6 +1912,8 @@ class OpenAIClient:
             final_response = process_stream_chunks(chunks)
             return final_response
             
+        except InterruptedError:
+            raise
         except Exception as e:
             status = raw.get("status") if isinstance(raw, dict) else getattr(raw, "status", None)
             from .error_classifier import _is_fatal_model_error
@@ -2064,6 +2071,7 @@ class OpenAIClient:
         Returns:
             ChatCompletion object or async stream iterator
         """
+        before_request = kwargs.pop("_before_request", None)
         # ── Responses API path (non-streaming only) ────────────────────
         if not stream and self._use_responses_api(model):
             raw = None
@@ -2072,9 +2080,11 @@ class OpenAIClient:
                     messages, model, temperature, tools,
                     tool_choice=tool_choice, **kwargs
                 )
+                if before_request is not None:
+                    await before_request()
                 raw = await self.async_client.responses.create(**resp_params)
                 return self._responses_to_chat_completion(raw)
-            except (FileNotFoundError, ValueError):
+            except (FileNotFoundError, InterruptedError, ValueError):
                 raise
             except Exception as e:
                 status = raw.get("status") if isinstance(raw, dict) else getattr(raw, "status", None)
@@ -2102,7 +2112,11 @@ class OpenAIClient:
                 params["tool_choice"] = tool_choice
         
         try:
+            if before_request is not None:
+                await before_request()
             return await self.async_client.chat.completions.create(**_normalize_chat_params(params))
+        except InterruptedError:
+            raise
         except Exception as e:
             self.logger.error(f"Error creating async completion: {e}")
             raise
@@ -2201,9 +2215,6 @@ class OpenAIClient:
         parallel_tool_calls = bool(kwargs.pop("parallel_tool_calls", False))
         # Agent hook: report each billed call except the final one (F-07).
         usage_callback = kwargs.pop("usage_callback", None)
-        # Per-request throttle: a turn that calls a tool asks the model once per
-        # round, and each round is a billed request. The limiter is acquired per
-        # request here, never once per turn (issue #6931).
         rate_limiter = kwargs.pop("rate_limiter", None)
 
         # The verbose display streams even when the caller requested a regular
@@ -2214,6 +2225,22 @@ class OpenAIClient:
 
         def _is_cancelled() -> bool:
             return cancel_token is not None and getattr(cancel_token, "is_set", lambda: False)()
+
+        if rate_limiter is not None:
+            acquire_async = getattr(rate_limiter, "acquire_async", None)
+
+            async def _before_request() -> None:
+                if not _is_cancelled():
+                    if acquire_async is None:
+                        await asyncio.to_thread(rate_limiter.acquire)
+                    else:
+                        await acquire_async()
+                if _is_cancelled():
+                    self._last_stop_reason = "cancelled"
+                    reason = getattr(cancel_token, "reason", None) or "cancelled"
+                    raise InterruptedError(f"OpenAI request cancelled: {reason}")
+
+            kwargs["_before_request"] = _before_request
 
         def _inject_steering(msgs) -> None:
             inject_steering(msgs, steering_drain)
@@ -2247,9 +2274,6 @@ class OpenAIClient:
                     # Return every truncated piece gathered so far, not just the last.
                     final_response.choices[0].message.content = _continuation.text
                 break
-            # One limiter token per billed request (see the pop above).
-            if rate_limiter is not None:
-                await rate_limiter.acquire_async()
             # G2: Mid-run steering - inject pending steering notes before next call.
             _inject_steering(messages)
             # Trigger LLM callback for status/trace output (mirrors the sync
@@ -2317,6 +2341,8 @@ class OpenAIClient:
                         
                         # Clear the last generating display with a blank line
                         console.print()
+                    except InterruptedError:
+                        raise
                     except Exception as e:
                         self.logger.error(f"Error in Live display for async non-streaming: {e}")
                         # Fallback to regular completion without display
@@ -2611,8 +2637,6 @@ class OpenAIClient:
         """
         # Durable sink for deferred tool re-injection (see sync counterpart).
         deferred_history_sink = kwargs.pop("deferred_history_sink", None)
-        # Per-request throttle; mirrors the async tool loop (issue #6931).
-        rate_limiter = kwargs.pop("rate_limiter", None)
         # Format tools for OpenAI API
         formatted_tools = self.format_tools(tools)
         
@@ -2631,9 +2655,6 @@ class OpenAIClient:
         _first_token_emitted = False
         
         while iteration_count < max_iterations:
-            # One limiter token per billed request (see the pop above).
-            if rate_limiter is not None:
-                rate_limiter.acquire()
             try:
                 # Create streaming response
                 response_stream = self.sync_client.chat.completions.create(**_normalize_chat_params(dict(
