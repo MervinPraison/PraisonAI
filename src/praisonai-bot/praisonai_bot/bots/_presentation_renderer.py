@@ -584,6 +584,8 @@ class WhatsAppPresentationRenderer:
     _MAX_LIST_ROWS = 10
     # Reply-button id / list-row id cap (Cloud API rejects ids > 256 chars).
     _MAX_ID_LEN = 256
+    _MAX_INTERACTIVE_BODY = 1024
+    _MAX_TEXT_BODY = 4096
 
     @staticmethod
     def get_limits() -> "PresentationLimits":
@@ -592,29 +594,22 @@ class WhatsAppPresentationRenderer:
         return PresentationLimits.whatsapp()
 
     @staticmethod
-    def _body_limit(presentation: MessagePresentation) -> int:
-        """The body cap of the message shape ``render`` picks for ``presentation``.
+    def _is_url_button(button: PresentationButton) -> bool:
+        action = button.action
+        return bool(button.url or (action and action.type == "url" and action.url))
 
-        Reply-button messages (1 to 3 tappable buttons, no select) cap the body
-        at 1024 characters; text and list messages at 4096.
-        """
-        has_select = False
-        tappable = 0
+    @staticmethod
+    def _body_limit(presentation: MessagePresentation) -> int:
+        """Both WhatsApp interactive message types share the same body limit."""
         for block in presentation.blocks:
-            btype = block.type.value if hasattr(block.type, "value") else block.type
-            if btype == "select" and block.options:
-                has_select = True
-            elif btype == "buttons" and block.buttons:
-                for b in block.buttons:
-                    action = b.action
-                    atype = None
-                    if action is not None:
-                        atype = action.type.value if hasattr(action.type, "value") else action.type
-                    if not b.url and not (atype == "url" and action.url):
-                        tappable += 1
-        if not has_select and 0 < tappable <= WhatsAppPresentationRenderer._MAX_REPLY_BUTTONS:
-            return 1024
-        return 4096
+            if block.type == "select" and block.options:
+                return WhatsAppPresentationRenderer._MAX_INTERACTIVE_BODY
+            if block.type == "buttons" and any(
+                not WhatsAppPresentationRenderer._is_url_button(button)
+                for button in block.buttons or ()
+            ):
+                return WhatsAppPresentationRenderer._MAX_INTERACTIVE_BODY
+        return WhatsAppPresentationRenderer._MAX_TEXT_BODY
 
     @staticmethod
     def _button_id(button: "PresentationButton") -> str:
@@ -656,21 +651,13 @@ class WhatsAppPresentationRenderer:
             _whatsapp_text_parts,
         )
 
-        text_parts: List[str] = []
+        text_parts = _whatsapp_text_parts(presentation.blocks)
         buttons: List["PresentationButton"] = []
         select_block: Optional["PresentationBlock"] = None
 
         for block in presentation.blocks:
             btype = block.type.value if hasattr(block.type, "value") else block.type
-            if btype in (BlockType.TEXT, "text"):
-                if block.text:
-                    text_parts.append(block.text)
-            elif btype in (BlockType.CONTEXT, "context"):
-                if block.text:
-                    text_parts.append(block.text)
-            elif btype in (BlockType.DIVIDER, "divider"):
-                text_parts.append("—" * 20)
-            elif btype in (BlockType.BUTTONS, "buttons"):
+            if btype in (BlockType.BUTTONS, "buttons"):
                 if block.buttons:
                     buttons.extend(block.buttons)
             elif btype in (BlockType.SELECT, "select"):
@@ -679,26 +666,17 @@ class WhatsAppPresentationRenderer:
                 if block.options and select_block is None:
                     select_block = block
 
-        # Full body for text/list paths (WhatsApp allows up to 4096 chars for
-        # text and list-message bodies). Reply-button messages have a tighter
-        # 1024-char body cap, applied separately in that branch below.
-        body = ("\n\n".join(p for p in text_parts if p) or "\u200b")[:4096]
+        text_limit = WhatsAppPresentationRenderer._MAX_TEXT_BODY
+        interactive_limit = WhatsAppPresentationRenderer._MAX_INTERACTIVE_BODY
+        body = (_BODY_SEPARATOR.join(text_parts) or "\u200b")[:text_limit]
         if note:
-            body = _clip_keeping_note(text_parts, 4096, note)
+            body = _clip_keeping_note(text_parts, text_limit, note)
 
         # Link buttons (url actions) cannot be reply buttons; keep them as text
         # links appended to the body so the URL is still reachable.
         url_lines: List[str] = []
 
-        def _is_url_button(btn: "PresentationButton") -> bool:
-            if btn.url:
-                return True
-            action = btn.action
-            if action is not None:
-                atype = action.type.value if hasattr(action.type, "value") else action.type
-                return atype == "url" and bool(action.url)
-            return False
-
+        _is_url_button = WhatsAppPresentationRenderer._is_url_button
         tappable = [b for b in buttons if not _is_url_button(b)]
         for b in buttons:
             if _is_url_button(b):
@@ -721,10 +699,14 @@ class WhatsAppPresentationRenderer:
             # non-URL tappable buttons that accompany the select would otherwise
             # be dropped. Inline their labels into the body so they remain
             # visible (URL buttons are already carried in the footer below).
-            list_body = body
-            if tappable:
-                tappable_lines = "\n".join(f"• {b.label}" for b in tappable)
-                list_body = (body + "\n\n" + tappable_lines)[:4096]
+            tappable_lines = "\n".join(f"• {b.label}" for b in tappable)
+            if note:
+                list_body = _clip_keeping_note([*text_parts, tappable_lines], interactive_limit, note)
+            else:
+                list_body = body
+                if tappable_lines:
+                    list_body = body + _BODY_SEPARATOR + tappable_lines
+                list_body = list_body[:interactive_limit]
             interactive = {
                 "type": "list",
                 "body": {"text": list_body},
@@ -739,6 +721,10 @@ class WhatsAppPresentationRenderer:
             return result
 
         if tappable:
+            if note:
+                interactive_body = _clip_keeping_note(text_parts, interactive_limit, note)
+            else:
+                interactive_body = body[:interactive_limit]
             if len(tappable) <= WhatsAppPresentationRenderer._MAX_REPLY_BUTTONS:
                 reply_buttons = [
                     {
@@ -752,13 +738,7 @@ class WhatsAppPresentationRenderer:
                 ]
                 interactive = {
                     "type": "button",
-                    # Reply-button messages cap the body at 1024 chars (tighter
-                    # than the 4096 allowed for text/list bodies).
-                    "body": {
-                        "text": _clip_keeping_note(text_parts, 1024, note)
-                        if note
-                        else body[:1024]
-                    },
+                    "body": {"text": interactive_body},
                     "action": {"buttons": reply_buttons},
                 }
             else:
@@ -771,7 +751,7 @@ class WhatsAppPresentationRenderer:
                     })
                 interactive = {
                     "type": "list",
-                    "body": {"text": body},
+                    "body": {"text": interactive_body},
                     "action": {
                         "button": "Choose",
                         "sections": [{"title": "Options", "rows": rows}],
@@ -784,7 +764,7 @@ class WhatsAppPresentationRenderer:
 
         # No interactive content: plain text (append any url links).
         if url_lines:
-            body = (body + "\n\n" + "\n".join(url_lines))[:4096]
+            body = (body + _BODY_SEPARATOR + "\n".join(url_lines))[:text_limit]
         return {"text": body}
 
 
