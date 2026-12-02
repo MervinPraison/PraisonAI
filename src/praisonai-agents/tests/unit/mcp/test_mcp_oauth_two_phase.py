@@ -27,6 +27,27 @@ METADATA_NO_DCR = {
 
 
 class TestCallbackErrorAndManualParsing:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("async_wait", [False, True], ids=["sync", "async"])
+    async def test_denial_during_initial_code_lookup_is_delivered(self, monkeypatch, async_wait):
+        from praisonaiagents.mcp.mcp_oauth_callback import OAuthCallbackHandler
+
+        handler = OAuthCallbackHandler()
+        get_code = handler.get_code
+
+        def receive_denial_after_lookup(state):
+            code = get_code(state)
+            handler.receive_error(state, "access_denied")
+            return code
+
+        monkeypatch.setattr(handler, "get_code", receive_denial_after_lookup)
+
+        with pytest.raises(RuntimeError, match="access_denied"):
+            if async_wait:
+                await handler.async_wait_for_callback("st-early", timeout=0)
+            else:
+                handler.wait_for_callback("st-early", timeout=0)
+
     def test_receive_error_wakes_wait_immediately(self):
         from praisonaiagents.mcp.mcp_oauth_callback import OAuthCallbackHandler
 
