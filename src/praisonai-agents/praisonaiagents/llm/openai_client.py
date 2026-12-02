@@ -2201,6 +2201,10 @@ class OpenAIClient:
         parallel_tool_calls = bool(kwargs.pop("parallel_tool_calls", False))
         # Agent hook: report each billed call except the final one (F-07).
         usage_callback = kwargs.pop("usage_callback", None)
+        # Per-request throttle: a turn that calls a tool asks the model once per
+        # round, and each round is a billed request. The limiter is acquired per
+        # request here, never once per turn (issue #6931).
+        rate_limiter = kwargs.pop("rate_limiter", None)
 
         # The verbose display streams even when the caller requested a regular
         # response. Keep its options out of the non-streaming fallback.
@@ -2243,6 +2247,9 @@ class OpenAIClient:
                     # Return every truncated piece gathered so far, not just the last.
                     final_response.choices[0].message.content = _continuation.text
                 break
+            # One limiter token per billed request (see the pop above).
+            if rate_limiter is not None:
+                await rate_limiter.acquire_async()
             # G2: Mid-run steering - inject pending steering notes before next call.
             _inject_steering(messages)
             # Trigger LLM callback for status/trace output (mirrors the sync
@@ -2604,6 +2611,8 @@ class OpenAIClient:
         """
         # Durable sink for deferred tool re-injection (see sync counterpart).
         deferred_history_sink = kwargs.pop("deferred_history_sink", None)
+        # Per-request throttle; mirrors the async tool loop (issue #6931).
+        rate_limiter = kwargs.pop("rate_limiter", None)
         # Format tools for OpenAI API
         formatted_tools = self.format_tools(tools)
         
@@ -2622,6 +2631,9 @@ class OpenAIClient:
         _first_token_emitted = False
         
         while iteration_count < max_iterations:
+            # One limiter token per billed request (see the pop above).
+            if rate_limiter is not None:
+                rate_limiter.acquire()
             try:
                 # Create streaming response
                 response_stream = self.sync_client.chat.completions.create(**_normalize_chat_params(dict(

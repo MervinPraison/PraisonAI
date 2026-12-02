@@ -2657,7 +2657,14 @@ Your Role: {self.role}"""
         """
         if getattr(self, "_using_custom_llm", False):
             return {}
-        return {"usage_callback": lambda response: self._record_llm_usage(*self._extract_llm_usage(response))}
+        kwargs = {"usage_callback": lambda response: self._record_llm_usage(*self._extract_llm_usage(response))}
+        # The OpenAI-native tool loop acquires the limiter once per billed
+        # request; the LiteLLM route owns the same limiter on its LLM instance
+        # and drops this key. The turn itself no longer holds a token (#6931).
+        rate_limiter = getattr(self, "_rate_limiter", None)
+        if rate_limiter is not None:
+            kwargs["rate_limiter"] = rate_limiter
+        return kwargs
 
     def _extract_llm_usage(self, response, model=None):
         """Return ``(prompt_tokens, completion_tokens, cost_usd)`` for one LLM response priced as ``model``."""
@@ -4191,9 +4198,6 @@ Your Role: {self.role}"""
         _reset_loop_guard_for_turn(self)
         self._last_stop_reason = "completed"
         self._last_error = None
-        # Apply rate limiter if configured (before any LLM call)
-        if self._rate_limiter is not None:
-            self._rate_limiter.acquire()
         
         # Process ephemeral attachments (DRY - builds multimodal prompt)
         # IMPORTANT: Original text 'prompt' is stored in history, attachments are NOT
@@ -5079,11 +5083,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         _reset_loop_guard_for_turn(self)
         self._last_stop_reason = "completed"
         self._last_error = None
-        # Apply rate limiter if configured (before any LLM call) - async parity
-        # with the sync path in _chat_impl; without this, async bursts (astart,
-        # async_execution=True) would fire with zero throttling.
-        if self._rate_limiter is not None:
-            await self._rate_limiter.acquire_async()
         # C2 - cooperative cancellation: abort early if a pre-set token is given
         _cancel = cancel_token if cancel_token is not None else getattr(self, "interrupt_controller", None)
         if _cancel is not None and getattr(_cancel, "is_set", lambda: False)():

@@ -189,37 +189,43 @@ class TestRateLimiterAgentIntegration:
         assert getattr(agent, '_rate_limiter', None) is limiter or \
                getattr(agent, 'rate_limiter', None) is limiter
     
-    def test_agent_rate_limiter_applied_to_llm_calls(self):
-        """Rate limiter should be applied before LLM calls."""
-        import os
+    def test_agent_rate_limiter_reaches_the_model_call_path(self, monkeypatch):
+        """The agent hands its limiter to the request path, not to the turn.
+
+        A turn may make several billed requests (one per tool round), so the
+        token is taken per request inside the loop rather than once at the top
+        of the turn (issue #6931).
+        """
         from praisonaiagents import Agent
         from praisonaiagents.llm import RateLimiter
-        
-        # Skip if no API key - this test requires mocking at a deeper level
-        if not os.environ.get("OPENAI_API_KEY"):
-            pytest.skip("OPENAI_API_KEY not set")
-        
+
+        # No request is made (the model call is patched); the key only lets the
+        # agent build its client.
+        monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+
         limiter = RateLimiter(requests_per_minute=60)
         acquire_count = [0]
         original_acquire = limiter.acquire
-        
+
         def counting_acquire():
             acquire_count[0] += 1
             return original_acquire()
-        
+
         limiter.acquire = counting_acquire
-        
+
         agent = Agent(
             name="Test",
             instructions="Test agent",
             rate_limiter=limiter
         )
-        
+
         with patch.object(agent, '_chat_completion', return_value="mocked"):
             agent.chat("Hello")
-        
-        # Rate limiter should have been called
-        assert acquire_count[0] >= 1
+
+        # The mocked turn makes no model request, so it takes no token...
+        assert acquire_count[0] == 0
+        # ...and the limiter is carried to the loop that does.
+        assert agent._loop_usage_kwargs()["rate_limiter"] is limiter
 
 
 class TestRateLimiterZeroOverhead:

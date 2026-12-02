@@ -64,6 +64,9 @@ class LiteLLMAdapter:
         # Extract verbose before passing kwargs to avoid duplicate parameter
         verbose = kwargs.pop('verbose', False)
         max_tokens = kwargs.pop('max_tokens', None)
+        # The limiter belongs to the LLM instance (acquired per request there),
+        # so it is never an API parameter.
+        kwargs.pop('rate_limiter', None)
         
         # Call existing async method
         response = await self.llm.get_response_async(
@@ -118,6 +121,8 @@ class LiteLLMAdapter:
         stream = kwargs.get('stream', False)
         verbose = kwargs.pop('verbose', False) if 'verbose' in kwargs else False
         max_tokens = kwargs.pop('max_tokens', None) if 'max_tokens' in kwargs else None
+        # Acquired per request inside LLM; see achat_completion above.
+        kwargs.pop('rate_limiter', None)
         
         # For streaming, explicitly disallow as it violates protocol sync contract
         if stream:
