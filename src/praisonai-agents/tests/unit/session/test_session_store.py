@@ -1244,6 +1244,89 @@ class TestCompactionCheckpoint:
         assert session.last_compaction.summary == "SUMMARY"
         assert session.last_compaction.message_index == 2
 
+    def test_retained_system_rows_after_recompaction_trim_and_rewind(self, temp_store):
+        for role, text in [("system", "first rule"), ("user", "old"), ("system", "second rule"),
+                           ("user", "older"), ("assistant", "recent"), ("user", "last")]:
+            temp_store.add_message("s1", role, text)
+        original = temp_store.get_chat_history("s1")
+        assert temp_store.append_compaction_checkpoint("s1", "first", summarized_messages=original[:4])
+        working = temp_store.get_working_history("s1")
+        assert temp_store.append_compaction_checkpoint("s1", "second", summarized_messages=working[:-1])
+        assert [m["content"] for m in temp_store.get_working_history("s1")] == [
+            "first rule", "second rule", "first\n\nsecond", "last"
+        ]
+
+        # An unreadable covered row shifts both the summary anchor and a
+        # referenced system row. Recent turns and instructions still align.
+        data = temp_store.get_session("s1").to_dict()
+        data["messages"][1] = None
+        restored = SessionData.from_dict(data)
+        assert [m["content"] for m in restored.get_working_history(3)] == [
+            "second rule", "first\n\nsecond", "last"
+        ]
+        restored.trim_messages(3)
+        assert [m["content"] for m in restored.get_working_history()] == ["first\n\nsecond", "last"]
+        restored._truncate_messages(1)
+        assert restored.last_compaction is None
+        assert [m["content"] for m in restored.get_working_history()] == ["older"]
+
+    def test_legacy_assistant_summary_is_an_input_not_a_raw_turn(self, temp_store):
+        temp_store.add_user_message("s1", "original")
+        temp_store.append_compaction_checkpoint("s1", "old recap", role="assistant")
+        temp_store.add_assistant_message("s1", "old recap")  # same content, actually persisted
+        temp_store.add_user_message("s1", "latest")
+        history, window = temp_store._working_history_view("s1")
+        assert temp_store.append_compaction_checkpoint(
+            "s1", "new recap", summarized_messages=history[:-1], source_window=window
+        )
+        assert [m["content"] for m in temp_store.get_working_history("s1")] == ["new recap", "latest"]
+
+    def test_summarized_prefix_starts_at_previous_checkpoint(self, temp_store):
+        for text in ("same", "same", "same", "same", "latest"):
+            temp_store.add_user_message("s1", text)
+        first_two = temp_store.get_chat_history("s1")[:2]
+        assert temp_store.append_compaction_checkpoint("s1", "first summary", summarized_messages=first_two)
+        working = temp_store.get_working_history("s1")
+        assert [m["content"] for m in working] == ["first summary", "same", "same", "latest"]
+
+        # A separate writer appends after the second compactor reads its input.
+        temp_store.add_assistant_message("s1", "concurrent append")
+        assert temp_store.append_compaction_checkpoint("s1", "next summary", summarized_messages=working[:3])
+        reopened = DefaultSessionStore(session_dir=temp_store.session_dir)
+        assert [m["content"] for m in reopened.get_working_history("s1")] == [
+            "first summary\n\nnext summary", "latest", "concurrent append",
+        ]
+
+    def test_bounded_view_disambiguates_repeated_turns_across_an_append(self, temp_store):
+        for text in ("same", "kept", "same", "kept"):
+            temp_store.add_user_message("s1", text)
+        history, window = temp_store._working_history_view("s1", max_messages=2)
+        temp_store.add_user_message("s1", "new")
+        assert temp_store.append_compaction_checkpoint(
+            "s1", "bounded summary", summarized_messages=history[:1], source_window=window
+        )
+        assert [m["content"] for m in temp_store.get_working_history("s1")] == ["bounded summary", "kept", "new"]
+        assert [m["content"] for m in temp_store.get_chat_history("s1")] == ["same", "kept", "same", "kept", "new"]
+
+    @pytest.mark.parametrize("backend", ["json", "hierarchy", "sqlite_transcript", "sqlite_index"])
+    def test_limited_history_cannot_cover_a_gap(self, tmp_path, backend):
+        from praisonaiagents.session.hierarchy import HierarchicalSessionStore
+        from praisonaiagents.session.sqlite_store import SqliteSessionStore
+        from praisonaiagents.session.sqlite_transcript_store import SqliteTranscriptStore
+
+        store_type = {"json": DefaultSessionStore, "hierarchy": HierarchicalSessionStore,
+                      "sqlite_transcript": SqliteTranscriptStore, "sqlite_index": SqliteSessionStore}[backend]
+        temp_store = store_type(session_dir=str(tmp_path))
+        for text in ("older", "gap", "visible", "latest"):
+            temp_store.add_user_message("s1", text)
+        older = temp_store.get_chat_history("s1")[:1]
+        assert temp_store.append_compaction_checkpoint("s1", "previous", summarized_messages=older)
+        before = temp_store.get_session("s1").to_dict()
+        limited = temp_store.get_working_history("s1", max_messages=3)
+        assert [m["content"] for m in limited] == ["previous", "visible", "latest"]
+        assert not temp_store.append_compaction_checkpoint("s1", "limited", summarized_messages=limited[:2])
+        assert temp_store.get_session("s1").to_dict() == before
+
     def test_working_history_uses_checkpoint(self, temp_store):
         """Resume reconstructs summary + tail, not the raw transcript."""
         temp_store.add_user_message("s1", "old-1")

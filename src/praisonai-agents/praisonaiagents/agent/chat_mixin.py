@@ -1264,6 +1264,18 @@ Your Role: {self.role}"""
             )
             return False
 
+    def _read_session_view(self, session_id, **kwargs):
+        """Remember where a bounded view starts when reading the built-in store."""
+        from ..session.store import DefaultSessionStore
+
+        store = self._session_store
+        read = getattr(store, "get_working_history", None)
+        if isinstance(store, DefaultSessionStore) and getattr(read, "__func__", None) is DefaultSessionStore.get_working_history:
+            history, window = store._working_history_view(session_id, **kwargs)
+            self._compaction_view = (session_id, window)
+            return history
+        return (read or store.get_chat_history)(session_id, **kwargs)
+
     def _load_session_history(self):
         """Persisted session history for this agent, or [] when unavailable.
 
@@ -1282,16 +1294,9 @@ Your Role: {self.role}"""
             # Prefer compacted working history (summary + tail) on resume when a
             # compaction checkpoint exists (Issue #2741); falls back to raw chat
             # history for backward compatibility.
-            if hasattr(self._session_store, "get_working_history"):
-                session_history = self._session_store.get_working_history(
-                    self._history_session_id,
-                    max_messages=self._history_limit
-                )
-            else:
-                session_history = self._session_store.get_chat_history(
-                    self._history_session_id,
-                    max_messages=self._history_limit
-                )
+            session_history = self._read_session_view(
+                self._history_session_id, max_messages=self._history_limit
+            )
             return list(session_history) if session_history else []
         except Exception as e:
             logger.debug(f"Failed to load session history: {e}")
@@ -1975,7 +1980,7 @@ Your Role: {self.role}"""
         # session so `--continue`/resume reconstructs the compacted context
         # instead of replaying the raw transcript. Guarded so it only fires
         # when a session store + session_id are bound and a summary exists.
-        self._persist_compaction_checkpoint(result)
+        self._persist_compaction_checkpoint(result, messages, compacted_msgs)
         
         try:
             self._hook_runner.execute_sync(_HookEvent.AFTER_COMPACTION, result)
@@ -1987,7 +1992,7 @@ Your Role: {self.role}"""
         from ..context.policy import CompactionRoute
         return CompactionRoute.COMPACT_NEEDED, compacted_msgs
 
-    def _persist_compaction_checkpoint(self, result) -> None:
+    def _persist_compaction_checkpoint(self, result, messages=None, compacted=None) -> None:
         """Persist a compaction summary into the bound session (Issue #2741).
 
         No-op unless a JSON session store and session_id are bound and the
@@ -2011,11 +2016,27 @@ Your Role: {self.role}"""
         if not hasattr(store, "append_compaction_checkpoint"):
             return
         try:
-            store.append_compaction_checkpoint(
+            from ..session.store import DefaultSessionStore
+
+            checkpoint_args = {}
+            append = store.append_compaction_checkpoint
+            if (messages is not None and isinstance(store, DefaultSessionStore)
+                    and getattr(append, "__func__", None) is DefaultSessionStore.append_compaction_checkpoint):
+                # Both summarizing strategies retain a suffix, extending it if
+                # necessary to keep a tool call with its results. System prompts
+                # and the summary itself are outside that boundary.
+                turns = [i for i, msg in enumerate(messages) if msg.get("role") != "system"]
+                kept = sum(msg.get("role") != "system" for msg in compacted)
+                checkpoint_args["summarized_messages"] = messages[:turns[-kept]] if kept else messages
+                owner, window = getattr(self, "_compaction_view", (None, None))
+                if owner == session_id:
+                    checkpoint_args["source_window"] = window
+            append(
                 session_id,
                 summary,
                 tokens_before=getattr(result, "original_tokens", 0) or 0,
                 tokens_after=getattr(result, "compacted_tokens", 0) or 0,
+                **checkpoint_args,
             )
         except Exception as e:
             logger.debug(f"Failed to persist compaction checkpoint: {e}")
@@ -2167,7 +2188,7 @@ Your Role: {self.role}"""
         # disk, so offload it to a worker thread to avoid stalling the event
         # loop (streaming, tool calls, other agents) during the file I/O.
         try:
-            await asyncio.to_thread(self._persist_compaction_checkpoint, result)
+            await asyncio.to_thread(self._persist_compaction_checkpoint, result, messages, compacted_msgs)
         except Exception as e:
             logger.debug(f"Failed to persist compaction checkpoint (async): {e}")
 

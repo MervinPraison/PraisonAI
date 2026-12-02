@@ -575,6 +575,92 @@ class TestCompactionSummaryDurability:
             assert working[0]["content"] == result.summary
             assert working[-1]["content"] == "new turn"
 
+    @pytest.mark.parametrize("method", ["chat", "achat"])
+    @pytest.mark.parametrize("history_limit", [None, 10])
+    def test_resumed_agent_sees_retained_turns(self, tmp_path, monkeypatch, method, history_limit):
+        from openai.types.chat import ChatCompletion
+
+        from praisonaiagents import Agent, MemoryConfig
+        from praisonaiagents.context.policy import ContextCompactionPolicy
+        from praisonaiagents.session import store
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+        monkeypatch.setattr(store, "_default_store", None)
+        transcript = store.get_default_session_store()
+        for i in range(10):
+            # One older turn exceeds the 2,500-token budget even in the limited
+            # view. The retained tool exchange and the next request stay short.
+            text = f"user {i}" + (" red" * 3200 if i == 8 else "")
+            transcript.add_user_message("conversation", text)
+            if i == 8:
+                transcript.add_message("conversation", "system", "Keep citing source A.")
+            transcript.add_assistant_message("conversation", f"assistant {i}")
+
+        transcript.add_user_message("conversation", "use the tool")
+        call = {"id": "c1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+        transcript.add_message("conversation", "assistant", "", tool_calls=[call])
+        transcript.add_message("conversation", "tool", "tool output", tool_call_id="c1")
+        transcript.add_assistant_message("conversation", "found it")
+        requests = []
+
+        def complete(**kwargs):
+            requests.append(kwargs["messages"])
+            return ChatCompletion(
+                id="fixture", created=1, model="gpt-4", object="chat.completion",
+                choices=[{"index": 0, "message": {"role": "assistant", "content": "answer"},
+                          "finish_reason": "stop"}],
+            )
+
+        responses = "openai.resources.chat.completions"
+        monkeypatch.setattr(f"{responses}.Completions.create", Mock(side_effect=complete))
+        monkeypatch.setattr(f"{responses}.AsyncCompletions.create", AsyncMock(side_effect=complete))
+        policy = ContextCompactionPolicy(strategy="summarise", trigger_at=.6,
+                                         target_utilization=.35, preserve_last_n_turns=3)
+        for prompt in ("compact this turn", "next turn"):
+            monkeypatch.setattr(store, "_default_store", None)  # reopen the persisted session
+            agent = Agent(name="reader", instructions="Runtime prompt only.", model="gpt-4", api_key="test", output="silent",
+                          memory=MemoryConfig(session_id="conversation", history=bool(history_limit), history_limit=history_limit),
+                          execution=ExecutionConfig(context_compaction=policy, max_context_tokens=2500))
+            answer = getattr(agent, method)(prompt, stream=False)
+            assert (asyncio.run(answer) if method == "achat" else answer) == "answer"
+
+        def working_input(messages):
+            start = next(i for i, m in enumerate(messages) if m["role"] == "system"
+                         and m["content"].startswith("[Previous conversation summary]"))
+            return messages[start:]
+
+        instruction = {"role": "system", "content": "Keep citing source A."}
+        for messages in requests:
+            assert messages.count(instruction) == 1
+            assert messages.index(instruction) < messages.index(working_input(messages)[0])
+        stored = store.get_default_session_store().get_working_history("conversation")
+        assert stored[0] == instruction
+        assert not any("Runtime prompt only." in (m.get("content") or "") for m in stored)
+        compacted = working_input(requests[0])
+        # The nominal three-message tail starts with a tool result. The compactor
+        # also kept its originating assistant call, and resume must keep both.
+        assert [m["role"] for m in compacted] == ["system", "assistant", "tool", "assistant", "user"]
+        assert compacted[1]["tool_calls"] == [call]
+        assert compacted[2]["tool_call_id"] == "c1"
+        assert working_input(requests[1]) == compacted + [
+            {"role": "assistant", "content": "answer"}, {"role": "user", "content": "next turn"},
+        ]
+
+    def test_custom_store_keeps_its_original_append_signature(self, tmp_path):
+        from types import SimpleNamespace
+        from praisonaiagents.agent.chat_mixin import ChatMixin
+        from praisonaiagents.session.store import DefaultSessionStore
+
+        class CustomStore(DefaultSessionStore):
+            def append_compaction_checkpoint(self, session_id, summary, *, tokens_before, tokens_after):
+                self.saved = session_id, summary
+
+        store = CustomStore(session_dir=str(tmp_path))
+        owner = SimpleNamespace(_session_store=store, _session_id="s")
+        ChatMixin._persist_compaction_checkpoint(owner, SimpleNamespace(summary="recap"), [], [])
+        assert store.saved == ("s", "recap")
+
     def test_disabled_is_noop(self):
         """No session store bound -> nothing persisted, behaviour unchanged."""
         import tempfile

@@ -403,7 +403,9 @@ class SqliteTranscriptStore(DefaultSessionStore):
                     if data is not None
                     else SessionData(session_id=session_id)
                 )
-                mutator(session)
+                if mutator(session) is False:
+                    conn.execute("ROLLBACK")
+                    return False
                 session.updated_at = datetime.now(timezone.utc).isoformat()
                 self._enforce_window(session)
                 if not self._write_row(session, conn=conn):
