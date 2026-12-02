@@ -231,6 +231,37 @@ def test_ollama_fallback_returns_current_turn_result(monkeypatch, mode):
     assert len(calls) == 3
 
 
+@pytest.mark.parametrize("mode", ["sync", "async", "stream-fallback"])
+def test_cancel_at_tool_limit_skips_final_request(monkeypatch, mode):
+    from threading import Event
+
+    from praisonaiagents.llm.llm import LLM, _bind_agent_request_limiter
+
+    calls = _install(monkeypatch)
+    cancel = Event()
+
+    class Limiter:
+        def acquire(self):
+            if len(calls) == 2:
+                cancel.set()
+
+        async def acquire_async(self):
+            self.acquire()
+
+    llm = LLM(model="ollama_chat/llama3.2", max_retries=0)
+    with _bind_agent_request_limiter(llm, Limiter(), cancel):
+        if mode == "stream-fallback":
+            result = "".join(llm.get_response_stream(
+                "go", tools=[_lookup], max_tool_calls_per_turn=1,
+                execute_tool_fn=_execute_lookup, cancel_token=cancel))
+        else:
+            result = _get_response(llm, mode, cancel_token=cancel)
+    assert cancel.is_set()
+    assert len(calls) == 2
+    assert result.endswith("Task interrupted: user")
+    assert "Tool call limit reached" not in result
+
+
 def test_stream_follow_up_answers_at_cap(monkeypatch):
     from praisonaiagents.llm.llm import LLM
     calls = _install(monkeypatch)
