@@ -55,7 +55,7 @@ def test_rules_notice_lists_only_active_rules_once(tmp_path, monkeypatch, caplog
     with caplog.at_level(logging.WARNING):
         for _ in range(2):
             a = Agent(instructions="test", llm="gpt-4o-mini")
-            a._init_rules_manager()
+            a.get_rules_context()
 
     notices = [r.getMessage() for r in caplog.records if "Applied rules" in r.getMessage()]
     assert len(notices) == 1
