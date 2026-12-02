@@ -160,6 +160,15 @@ waivers:
     reason: 'Both sides mint a UUID at construction; Python''s `str(uuid.uuid4()) if id is None else str(id)`
       is NOT lazy. NOTE (verified): an EXPLICIT id is coerced to str by Python but kept as a number by
       TS, so `Task(id=5).id` is "5" in Python and 5 in TypeScript.'
+  Task.__init__.max_retries:
+    owner: praisonai-ts
+    issue: https://github.com/MervinPraison/PraisonAI/issues/6903
+    reason: 'Python now uses None to distinguish an omitted team-inheriting budget from an explicit
+      value, but still exposes the integer 3 on a newly constructed Task. Constructed the actual
+      Python Task and the checked TypeScript agent/types.ts Task with omitted, zero and three:
+      both expose 3, 0 and 3 respectively. This waives only the constructor default spelling;
+      TypeScript still materializes 3 and does not gain Python''s new team-budget inheritance.
+      Porting team retry behavior is outside the Python-only part 3 repair in issue #6903.'
   Task.__init__.routing:
     owner: praisonai-ts
     reason: 'TS routing falls back to condition, as Python does, and a plain-dict routing value lands

@@ -55,6 +55,12 @@ class Task:
     Runtime state: ``status``, ``result``, ``id``, ``retry_count`` and
     ``loop_state`` are set by the framework while the task runs. They are
     accepted for backward compatibility; leave them at their defaults.
+
+    In an AgentTeam, a positive ``max_retries=N`` retains its legacy cap of N
+    attempts; zero still runs once. Omitted budgets inherit explicitly configured
+    team caps; untouched settings retain the legacy 3 attempts.
+    The public ``max_retries`` attribute is the task-level value (3 when
+    omitted), not the effective inherited budget used by an AgentTeam.
     """
     def __init__(
         self,
@@ -91,7 +97,7 @@ class Task:
         retain_full_context: bool = False,
         guardrail: Optional[Union[Callable[[TaskOutput], Tuple[bool, Any]], str]] = None,
         guardrails: Optional[Union[Callable[[TaskOutput], Tuple[bool, Any]], str]] = None,
-        max_retries: int = 3,
+        max_retries: Optional[int] = None,
         retry_count: int = 0,
         agent_config: Optional[Dict[str, Any]] = None,
         variables: Optional[Dict[str, Any]] = None,
@@ -293,10 +299,11 @@ class Task:
                 if quality_check:  # direct param is True (default)
                     self.quality_check = execution.quality_check
             # Resolve max_retries
-            # max_retries default is 3, so if it's 3, use config value
-            if hasattr(execution, 'max_retries'):
-                if max_retries == 3:  # direct param is 3 (default)
-                    self.max_retries = execution.max_retries
+            # An omitted budget inherits; explicit values override the config.
+            config_retries = (execution.get('max_retries') if isinstance(execution, dict)
+                              else getattr(execution, 'max_retries', None))
+            if max_retries is None and config_retries is not None:
+                self.max_retries = config_retries
             # Resolve rerun
             # rerun default is False, so if it's False, use config value
             if hasattr(execution, 'rerun'):
@@ -553,6 +560,15 @@ class Task:
 
     def __str__(self):
         return f"Task(name='{self.name if self.name else 'None'}', description='{self.description}', agent='{self.agent.name if self.agent else 'None'}', status='{self.status}')"
+
+    @property
+    def max_retries(self):
+        return getattr(self, "_max_retries", self.__dict__.get("max_retries", 3))
+
+    @max_retries.setter
+    def max_retries(self, value):
+        self._max_retries = 3 if value is None else value
+        self._inherit_team_retries = value is None
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize the Task to a dictionary.
