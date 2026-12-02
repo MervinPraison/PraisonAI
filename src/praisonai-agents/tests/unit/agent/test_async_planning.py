@@ -143,6 +143,58 @@ async def test_async_planning_runs_a_configured_research_tool(isolated_home, can
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["bare", "research"])
+@pytest.mark.parametrize("cancel_during_plan_wait", [False, True])
+async def test_async_planning_and_execution_share_agent_rate_limiter(
+    isolated_home, route, cancel_during_plan_wait,
+):
+    events = []
+    cancel = threading.Event()
+
+    def read_file() -> str:
+        """Read the source catalog."""
+        return "source"
+
+    def plan_reply(_request):
+        events.append("plan")
+        return '{"steps": [{"description": "Run the step"}]}'
+
+    def worker_reply(_request):
+        events.append("worker")
+        return "finished"
+
+    async def acquire():
+        events.append("permit")
+        if cancel_during_plan_wait:
+            cancel.set()
+
+    tools = [read_file] if route == "research" else []
+    planning_model = ScriptedModel([plan_reply])
+    worker = ScriptedModel([worker_reply])
+    agent = Agent(
+        instructions="Verify the report", model=worker, output="silent", rules=False,
+        planning=PlanningConfig(tools=tools),
+        execution=ExecutionConfig(rate_limiter=SimpleNamespace(acquire_async=acquire), context_compaction=False),
+    )
+    planner = agent._get_planning_agent()
+    if route == "research":
+        planner._agent = Agent(
+            instructions="Research the plan", model=planning_model, tools=tools,
+            output="silent", rules=False,
+        )
+    else:
+        planner._llm = planning_model
+
+    outcome = await agent.astart("Prepare the report", stream=False, return_outcome=True, cancel_token=cancel)
+    if cancel_during_plan_wait:
+        assert outcome.reason == "cancelled"
+        assert events == ["permit"]
+    else:
+        assert outcome.output == "finished"
+        assert events == ["permit", "plan", "permit", "worker"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("override", ["empty", "unrelated", "allowed"])
 async def test_run_tools_restrict_configured_research(isolated_home, override):
     calls = []

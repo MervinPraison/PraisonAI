@@ -360,6 +360,14 @@ Provide a concise analysis that will help in creating an implementation plan.'''
         from ..agent.run_outcome import PROVIDER_BLOCK_REASONS
         from ..errors import BudgetExceededError
 
+        limiter = hook_owner._rate_limiter
+
+        async def acquire_planning_permit():
+            if limiter is not None:
+                await limiter.acquire_async()
+            if cancel_token is not None:
+                cancel_token.check()
+
         prompt = self._format_planning_prompt(request, [hook_owner], None, None)
         agent = self._get_agent() if tools is None or tools else None
         kwargs = {"cancel_token": cancel_token} if cancel_token is not None else {}
@@ -374,6 +382,8 @@ Provide a concise analysis that will help in creating an implementation plan.'''
             else:
                 agent = None
         if agent is not None:
+            if agent._rate_limiter is not limiter:
+                await acquire_planning_permit()
             response, blocked = await agent._achat_planned_prompt(prompt, hook_owner=hook_owner, **kwargs)
             if blocked:
                 raise _PlanningResponseStopped()
@@ -391,6 +401,7 @@ Provide a concise analysis that will help in creating an implementation plan.'''
                 hook_owner._custom_llm_hook_messages(llm_request),
                 getattr(llm, "max_tokens", None),
             )
+            await acquire_planning_permit()
             with hook_owner._llm_usage_sink(llm, model=self.llm_model):
                 response = await llm.get_response_async(**llm_request)
             stop_reason = getattr(llm, "_last_stop_reason", None)
