@@ -198,9 +198,12 @@ class ContextCompactor:
         if isinstance(content, str):
             total += self.estimate_tokens(content)
         elif isinstance(content, list):
-            # Handle multi-part content
+            from ..context.tokens import _INLINE_IMAGE_TOKEN_ESTIMATE, _INLINE_IMAGE_TYPES
+
             for part in content:
-                if isinstance(part, dict):
+                if isinstance(part, dict) and part.get("type") in _INLINE_IMAGE_TYPES:
+                    total += _INLINE_IMAGE_TOKEN_ESTIMATE
+                elif isinstance(part, dict):
                     total += self.estimate_tokens(str(part.get("text", "")))
                 else:
                     total += self.estimate_tokens(str(part))
@@ -1168,8 +1171,21 @@ class ContextCompactor:
                 if self.message_formatter:
                     history_text = self.message_formatter.format_for_summary(older)
                 else:
-                    # Fallback to basic formatting if no protocol implementation
-                    history_text = str(older)
+                    from ..context.tokens import _INLINE_IMAGE_TYPES
+
+                    summary_messages = []
+                    for message in older:
+                        content = message.get("content")
+                        if isinstance(content, list):
+                            content = [
+                                {"type": "text", "text": "[inline image]"}
+                                if isinstance(part, dict) and part.get("type") in _INLINE_IMAGE_TYPES
+                                else part
+                                for part in content
+                            ]
+                            message = {**message, "content": content}
+                        summary_messages.append(message)
+                    history_text = str(summary_messages)
                 
                 # Create summarization prompt that preserves important information
                 focus_hint = f" Focus especially on: {focus_topic}." if focus_topic else ""

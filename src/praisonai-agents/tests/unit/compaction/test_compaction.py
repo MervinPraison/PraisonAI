@@ -370,6 +370,32 @@ class TestContextCompactor:
         
         assert tokens > 0
     
+    @pytest.mark.parametrize("image_type", ["image_url", "image"])
+    @pytest.mark.parametrize("payload", ["AAAA", "AAAA" * 10_000])
+    def test_compactor_counts_inline_images_against_budget(self, image_type, payload):
+        from praisonaiagents.context.store import ContextStoreImpl
+        from praisonaiagents.context.tokens import estimate_message_tokens
+
+        image = (
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{payload}"}}
+            if image_type == "image_url"
+            else {"type": "image", "source": {"type": "base64", "data": payload}}
+        )
+        compactor = ContextCompactor(max_tokens=120, preserve_recent=1)
+        text_only = {"role": "user", "content": [{"type": "text", "text": "Screenshot"}]}
+        with_image = {"role": "user", "content": [*text_only["content"], image]}
+        context_image_tokens = estimate_message_tokens(with_image) - estimate_message_tokens(text_only)
+        compacted_image_tokens = compactor.count_message_tokens(with_image) - compactor.count_message_tokens(text_only)
+        store = ContextStoreImpl()
+        for agent_id, message in (("text", text_only), ("image", with_image)):
+            mutator = store.get_mutator(agent_id)
+            mutator.append(message)
+            mutator.commit()
+        store_image_tokens = store.get_view("image").get_token_count() - store.get_view("text").get_token_count()
+        assert compacted_image_tokens == context_image_tokens == store_image_tokens == 85
+        assert not compactor.needs_compaction([with_image])
+        assert compactor.needs_compaction([with_image, with_image])
+
     def test_compactor_llm_summarize_sync_no_function(self):
         """Test LLM_SUMMARIZE strategy without LLM function (sync fallback)."""
         compactor = ContextCompactor(max_tokens=10, preserve_recent=1)
@@ -420,6 +446,28 @@ class TestContextCompactor:
         assert len(summary_msgs) == 1
         assert "This is a test summary" in summary_msgs[0]["content"]
     
+    @pytest.mark.asyncio
+    async def test_compactor_async_summary_omits_image_payloads(self):
+        summarize = AsyncMock(return_value="Screenshot discussed.")
+        compactor = ContextCompactor(
+            max_tokens=120, preserve_recent=1, strategy=CompactionStrategy.LLM_SUMMARIZE,
+            llm_summarize_fn=summarize,
+        )
+        old_image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,older-payload"}}
+        new_image = {"type": "image", "source": {"type": "base64", "data": "newer-payload"}}
+        older = {"role": "user", "content": [{"type": "text", "text": "Compare the headers"}, old_image]}
+        recent = {"role": "user", "content": [new_image]}
+
+        compacted, _ = await compactor.compact_async([older, recent])
+
+        summarize.assert_awaited_once()
+        summary_input = summarize.await_args.args[0]
+        assert "Compare the headers" in summary_input
+        assert "[inline image]" in summary_input
+        assert "older-payload" not in summary_input
+        assert older["content"][-1] is old_image
+        assert compacted[-1] is recent
+
     @pytest.mark.asyncio
     async def test_compactor_llm_summarize_async_failure_fallback(self):
         """Test LLM_SUMMARIZE strategy with failing LLM function."""
