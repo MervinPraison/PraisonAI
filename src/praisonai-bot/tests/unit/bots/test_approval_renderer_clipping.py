@@ -1,13 +1,15 @@
 """Approval cards stay deny-only when a renderer clips the body (#6923).
 
 ``adapt_presentation`` checks each text block against the channel limit. The
-Discord and WhatsApp renderers then join the blocks and clip the result to
-their own body caps (Discord 2000, WhatsApp reply buttons 1024), so these
-tests check the final payloads the connectors send.
+Discord, Telegram, and WhatsApp limit the joined body. These tests check
+the final payloads the connectors send.
 """
+
+import pytest
 
 from praisonai_bot.bots._presentation_renderer import (
     DiscordPresentationRenderer,
+    TelegramPresentationRenderer,
     WhatsAppPresentationRenderer,
 )
 from praisonaiagents.bots.presentation import (
@@ -36,6 +38,22 @@ def _whatsapp_commands(payload):
 
 def _grants(commands):
     return [c for c in commands if c.startswith("/approve") and not c.endswith(" deny")]
+
+
+@pytest.mark.parametrize(("prompt_length", "context_length"), [(4200, 0), (3500, 700)])
+def test_telegram_fits_long_card_and_notice(prompt_length, context_length):
+    card = MessagePresentation.approval(
+        "Review " + "x" * prompt_length,
+        "a1",
+        context="y" * context_length or None,
+    )
+    payload = TelegramPresentationRenderer.render(card)
+
+    assert len(payload["text"]) <= 4096
+    assert payload["text"].endswith(f"_{APPROVAL_TRUNCATED_NOTE}_")
+    assert payload["reply_markup"]["inline_keyboard"] == [
+        [{"text": "Deny", "callback_data": "cmd:/approve a1 deny"}]
+    ]
 
 
 class TestDiscord:

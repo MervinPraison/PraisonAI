@@ -99,28 +99,19 @@ class TelegramPresentationRenderer:
             adapt_presentation,
         )
         
+        limits = PresentationLimits.telegram()
         presentation = adapt_presentation(
             presentation,
-            PresentationLimits.telegram(),
+            limits,
             callback_store=callback_store,
         )
-        
-        text_parts = []
+        presentation, text_parts, note = _guard_clipped_approval(
+            presentation, limits.max_text_length, "_"
+        )
         inline_keyboard = []
         
         for block in presentation.blocks:
-            if block.type == BlockType.TEXT or block.type == "text":
-                if block.text:
-                    text_parts.append(block.text)
-            
-            elif block.type == BlockType.CONTEXT or block.type == "context":
-                if block.text:
-                    text_parts.append(f"_{block.text}_")
-            
-            elif block.type == BlockType.DIVIDER or block.type == "divider":
-                text_parts.append("—" * 20)
-            
-            elif block.type == BlockType.BUTTONS or block.type == "buttons":
+            if block.type == BlockType.BUTTONS or block.type == "buttons":
                 if block.buttons:
                     # Telegram allows multiple buttons per row
                     # We'll put up to 3 buttons per row for better layout
@@ -172,7 +163,11 @@ class TelegramPresentationRenderer:
             # before this loop runs (Telegram has supports_select=False), so no
             # separate SELECT branch is needed here.
         
-        result = {"text": "\n\n".join(text_parts) if text_parts else "\u200B"}  # Zero-width space if no text
+        if note:
+            text = _clip_keeping_note(text_parts, limits.max_text_length, f"_{note}_")
+        else:
+            text = _BODY_SEPARATOR.join(text_parts) or "\u200B"
+        result = {"text": text}
         
         if inline_keyboard:
             result["reply_markup"] = {"inline_keyboard": inline_keyboard}
@@ -319,8 +314,8 @@ _BODY_SEPARATOR = "\n\n"
 def _guard_clipped_approval(
     presentation: MessagePresentation,
     limit: int,
-    text_parts_of: Any,
-) -> tuple[MessagePresentation, str | None]:
+    context_marker: str = "",
+) -> tuple[MessagePresentation, list[str], str | None]:
     """Keep an approval card deny-only when the renderer clips its body.
 
     ``adapt_presentation`` checks each text block against the channel limit,
@@ -329,14 +324,14 @@ def _guard_clipped_approval(
     lose the end of the action text, so the granting ``/approve`` buttons must
     go there too.
 
-    ``text_parts_of(blocks)`` returns the body parts the renderer builds from
-    ``blocks``. When the joined body would exceed ``limit`` and the card has a
-    grant button, or already carries the approval-disabled note, the grant
-    buttons and the note block are removed from the returned presentation and
-    the note text is returned, for :func:`_clip_keeping_note` to put back at the
-    end of the clipped body. Otherwise the presentation is returned unchanged
-    with ``None``.
+    When the joined body exceeds ``limit``, removes granting buttons and an
+    existing approval notice. The renderer can reserve room for that notice
+    using :func:`_clip_keeping_note`.
     """
+    text_parts = _body_text_parts(presentation.blocks, context_marker)
+    if len(_BODY_SEPARATOR.join(text_parts)) <= limit:
+        return presentation, text_parts, None
+
     try:
         from praisonaiagents.bots.presentation import (
             APPROVAL_TRUNCATED_NOTE,
@@ -344,10 +339,7 @@ def _guard_clipped_approval(
             _is_approval_grant_button,
         )
     except ImportError:  # older core without the deny-only downgrade
-        return presentation, None
-
-    if len(_BODY_SEPARATOR.join(text_parts_of(presentation.blocks))) <= limit:
-        return presentation, None
+        return presentation, text_parts, None
 
     def _type(block: PresentationBlock) -> str:
         return block.type.value if hasattr(block.type, "value") else block.type
@@ -362,7 +354,7 @@ def _guard_clipped_approval(
         for b in presentation.blocks
     )
     if not has_grant and not has_note:
-        return presentation, None
+        return presentation, text_parts, None
 
     blocks = []
     for block in presentation.blocks:
@@ -374,7 +366,11 @@ def _guard_clipped_approval(
                 continue
             block = dataclasses.replace(block, buttons=kept)
         blocks.append(block)
-    return dataclasses.replace(presentation, blocks=blocks), APPROVAL_TRUNCATED_NOTE
+    return (
+        dataclasses.replace(presentation, blocks=blocks),
+        _body_text_parts(blocks, context_marker),
+        APPROVAL_TRUNCATED_NOTE,
+    )
 
 
 def _clip_keeping_note(text_parts: list[str], limit: int, note: str) -> str:
@@ -386,28 +382,15 @@ def _clip_keeping_note(text_parts: list[str], limit: int, note: str) -> str:
     return head[:room] + _BODY_SEPARATOR + note
 
 
-def _discord_text_parts(blocks: list[PresentationBlock]) -> list[str]:
-    """The body parts Discord builds from ``blocks`` (see ``render``)."""
+def _body_text_parts(blocks: list[PresentationBlock], context_marker: str = "") -> list[str]:
+    """Build the body used for both the length check and the channel payload."""
     parts: list[str] = []
     for block in blocks:
-        btype = block.type.value if hasattr(block.type, "value") else block.type
-        if btype == "text" and block.text:
+        if block.type == "text" and block.text:
             parts.append(block.text)
-        elif btype == "context" and block.text:
-            parts.append(f"*{block.text}*")
-        elif btype == "divider":
-            parts.append("—" * 20)
-    return parts
-
-
-def _whatsapp_text_parts(blocks: list[PresentationBlock]) -> list[str]:
-    """The body parts WhatsApp builds from ``blocks`` (see ``render``)."""
-    parts: list[str] = []
-    for block in blocks:
-        btype = block.type.value if hasattr(block.type, "value") else block.type
-        if btype in ("text", "context") and block.text:
-            parts.append(block.text)
-        elif btype == "divider":
+        elif block.type == "context" and block.text:
+            parts.append(f"{context_marker}{block.text}{context_marker}")
+        elif block.type == "divider":
             parts.append("—" * 20)
     return parts
 
@@ -441,26 +424,14 @@ class DiscordPresentationRenderer:
         )
         
         presentation = adapt_presentation(presentation, PresentationLimits.discord())
-        presentation, note = _guard_clipped_approval(
-            presentation, DiscordPresentationRenderer._MAX_CONTENT, _discord_text_parts
+        presentation, text_parts, note = _guard_clipped_approval(
+            presentation, DiscordPresentationRenderer._MAX_CONTENT, "*"
         )
         
-        text_parts = []
         components = []
         
         for block in presentation.blocks:
-            if block.type == BlockType.TEXT or block.type == "text":
-                if block.text:
-                    text_parts.append(block.text)
-            
-            elif block.type == BlockType.CONTEXT or block.type == "context":
-                if block.text:
-                    text_parts.append(f"*{block.text}*")
-            
-            elif block.type == BlockType.DIVIDER or block.type == "divider":
-                text_parts.append("—" * 20)
-            
-            elif block.type == BlockType.BUTTONS or block.type == "buttons":
+            if block.type == BlockType.BUTTONS or block.type == "buttons":
                 if block.buttons:
                     # Discord allows up to 5 buttons per row, 5 rows max
                     action_rows = []
@@ -550,7 +521,7 @@ class DiscordPresentationRenderer:
         if note:
             content = _clip_keeping_note(text_parts, limit, f"*{note}*")
         else:
-            content = "\n\n".join(text_parts)[:limit] if text_parts else "\u200B"
+            content = _BODY_SEPARATOR.join(text_parts)[:limit] or "\u200B"
         result = {"content": content}
         
         if components:
@@ -645,13 +616,11 @@ class WhatsAppPresentationRenderer:
         )
 
         presentation = adapt_presentation(presentation, PresentationLimits.whatsapp())
-        presentation, note = _guard_clipped_approval(
+        presentation, text_parts, note = _guard_clipped_approval(
             presentation,
             WhatsAppPresentationRenderer._body_limit(presentation),
-            _whatsapp_text_parts,
         )
 
-        text_parts = _whatsapp_text_parts(presentation.blocks)
         buttons: List["PresentationButton"] = []
         select_block: Optional["PresentationBlock"] = None
 
