@@ -259,3 +259,51 @@ async def test_task_cancellation_during_limiter_wait_preserves_existing_history(
 
     create.assert_not_awaited()
     assert agent.chat_history == earlier_turn
+
+
+@pytest.mark.asyncio
+async def test_cancelled_limiter_wait_reports_the_completed_request_usage():
+    """A billed request whose usage is still pending must be reported on cancel.
+
+    The first tool round completes and is billed, but its usage is held back so
+    the final completion can be reported once. A stop that lands while the
+    limiter waits for round two raises out of the loop, so without reporting
+    here the completed paid request never reaches the agent's totals.
+    """
+    cancel = Event()
+    tool_call = SimpleNamespace(
+        id="call_1", type="function",
+        function=SimpleNamespace(name="_lookup", arguments="{}"),
+    )
+    create = AsyncMock(return_value=_response(tool_call=tool_call))
+    reported = []
+
+    class _CancelOnSecondAcquire(_Limiter):
+        """Stop while waiting for round two, after round one was already billed."""
+
+        async def acquire_async(self):
+            await super().acquire_async()
+            if self.async_acquires == 2:
+                cancel.set()
+
+    limiter = _CancelOnSecondAcquire()
+
+    client = OpenAIClient(api_key="test")
+    with (
+        patch.object(OpenAIClient, "async_client", new_callable=PropertyMock, return_value=_provider(create)),
+        patch.object(client, "_use_responses_api", return_value=False),
+        patch.object(client, "_track_token_usage"),
+        pytest.raises(InterruptedError, match="cancelled"),
+    ):
+        await client.achat_completion_with_tools(
+            messages=[{"role": "user", "content": "hi"}],
+            tools=[_lookup], execute_tool_fn=lambda *a, **k: "ready",
+            verbose=False, stream=False,
+            rate_limiter=limiter, cancel_token=cancel,
+            usage_callback=reported.append,
+        )
+
+    # Round one was billed; its usage must not vanish with the cancelled wait.
+    assert create.await_count == 1
+    assert limiter.acquires == 2
+    assert [r for r in reported] == [create.return_value]

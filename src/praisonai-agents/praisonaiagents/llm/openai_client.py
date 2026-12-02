@@ -2227,6 +2227,18 @@ class OpenAIClient:
         def _is_cancelled() -> bool:
             return cancel_token is not None and getattr(cancel_token, "is_set", lambda: False)()
 
+        def _flush_pending_usage() -> None:
+            """Report a billed request whose usage was held back for the final call.
+
+            Usage is reported one request behind so the last completion is not
+            counted twice. A cancellation that escapes the loop would otherwise
+            drop the previous request's usage from the agent's totals.
+            """
+            nonlocal _unreported_usage
+            if usage_callback is not None and _unreported_usage is not None:
+                usage_callback(_unreported_usage)
+            _unreported_usage = None
+
         if rate_limiter is not None:
             # Synchronous Agent calls run on per-thread event loops. Keep
             # shared limiters on their thread-safe synchronous acquisition.
@@ -2242,9 +2254,14 @@ class OpenAIClient:
                         else:
                             await acquire_async()
                     except asyncio.CancelledError as cancelled:
+                        _flush_pending_usage()
                         raise _RequestLimitCancelled(*cancelled.args) from cancelled
                 if _is_cancelled():
                     self._last_stop_reason = "cancelled"
+                    # The wait can outlast the turn; a request billed before it
+                    # must still reach the agent's totals even though this turn
+                    # raises instead of returning its final response.
+                    _flush_pending_usage()
                     reason = getattr(cancel_token, "reason", None) or "cancelled"
                     raise InterruptedError(f"OpenAI request cancelled: {reason}")
 
