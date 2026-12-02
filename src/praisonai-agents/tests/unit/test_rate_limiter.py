@@ -6,6 +6,7 @@ These tests are written FIRST before implementation.
 
 import pytest
 import time
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 
@@ -211,6 +212,7 @@ class TestRateLimiterAgentIntegration:
                             "GROQ_API_KEY", "COHERE_API_KEY", "OLLAMA_HOST"):
             monkeypatch.delenv(_credential, raising=False)
         # The resolved default model is cached on the class across tests.
+        monkeypatch.setattr(Agent, "_default_model", None)
         monkeypatch.setattr(Agent, "_default_model_checked", False)
 
         limiter = RateLimiter(requests_per_minute=60)
@@ -229,8 +231,9 @@ class TestRateLimiterAgentIntegration:
             rate_limiter=limiter
         )
 
-        with patch.object(agent, '_chat_completion', return_value="mocked"):
-            agent.chat("Hello")
+        response = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="mocked"))])
+        with patch.object(agent, '_chat_completion', return_value=response):
+            assert agent.chat("Hello") == "mocked"
 
         # The mocked turn makes no model request, so it takes no token...
         assert acquire_count[0] == 0
