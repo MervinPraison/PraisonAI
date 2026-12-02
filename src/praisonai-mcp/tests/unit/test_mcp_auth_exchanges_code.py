@@ -223,5 +223,61 @@ class TestConfiguredClientIsCarried:
         assert client_info.get("client_secret") == "s3cr3t"
 
 
+class TestManualPasteCodeFlow:
+    """`praisonai mcp auth --manual` and hosted `--redirect-uri` use begin_auth/finish_auth."""
+
+    def test_manual_mode_parses_pasted_url_and_finishes_auth(self, tmp_path):
+        from praisonai_code.cli.configuration.schema import MCPRemoteConfig
+        from praisonai_mcp.cli.commands import mcp as mcp_cli
+        from praisonaiagents.mcp.mcp_auth_storage import MCPAuthStorage
+        from praisonaiagents.mcp.oauth_provider import OAuthPending
+
+        storage = MCPAuthStorage(filepath=str(tmp_path / "auth.json"))
+        remote = MCPRemoteConfig(url="https://srv.example/mcp")
+        pending = OAuthPending(
+            auth_url="https://auth.example/authorize?state=st-99",
+            state="st-99",
+            code_verifier="verifier-xyz",
+            redirect_uri="https://praison.ai/oauth-callback",
+            metadata={"token_endpoint": "https://auth.example/token"},
+            client_info={"client_id": "cid-1"},
+        )
+        provider = MagicMock()
+        provider.get_valid_token.return_value = None
+        provider.begin_auth.return_value = pending
+        provider.finish_auth.return_value = "real-manual-token"
+
+        loader = MagicMock()
+        config = MagicMock()
+        config.mcp.servers = {"srv": remote}
+        loader.load.return_value = config
+        schema = MagicMock()
+        schema.MCPRemoteConfig = type(remote)
+
+        with patch.object(mcp_cli, "_require_code", lambda: None), \
+             patch.object(mcp_cli, "get_config_loader", return_value=loader), \
+             patch.object(mcp_cli, "get_output_controller", return_value=MagicMock(is_json_mode=False)), \
+             patch.object(mcp_cli, "configuration_schema", return_value=schema), \
+             patch("praisonaiagents.mcp.MCPAuthStorage", return_value=storage), \
+             patch("praisonaiagents.mcp.oauth_provider.MCPOAuthProvider", return_value=provider), \
+             patch.object(
+                 mcp_cli.typer,
+                 "prompt",
+                 return_value="https://praison.ai/oauth-callback?code=code-77&state=st-99",
+             ):
+            mcp_cli.mcp_auth(
+                "srv",
+                timeout=30.0,
+                manual=False,
+                redirect_uri="https://praison.ai/oauth-callback",
+            )
+
+        provider.begin_auth.assert_called_once_with(
+            redirect_uri="https://praison.ai/oauth-callback"
+        )
+        provider.finish_auth.assert_called_once_with(pending, "code-77", state="st-99")
+        provider.ensure_authenticated.assert_not_called()
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
