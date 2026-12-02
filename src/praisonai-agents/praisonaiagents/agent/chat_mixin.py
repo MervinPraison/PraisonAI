@@ -53,6 +53,33 @@ async def _abackoff(agent, seconds, cancel_token):
         cancel_token is not None and getattr(cancel_token, "is_set", lambda: False)()))
 
 
+def _uses_builtin_llm_request_limits(llm, *, asynchronous):
+    """Check whether dispatch and the underlying request path honor per-request limits."""
+    from ..llm.llm import LLM
+
+    if not isinstance(llm, LLM):
+        return False
+
+    # A subclass can inherit get_response and still replace the transport.
+    methods = (
+        ("get_response_async", "_acompletion_with_retry", "_call_with_retry_async",
+         "_call_responses_api_async", "_call_responses_api_async_impl",
+         "_stream_responses_api_async", "_stream_responses_api_async_impl")
+        if asynchronous
+        else ("get_response", "_completion_with_retry", "_call_with_retry",
+              "_call_responses_api", "_call_responses_api_impl",
+              "_stream_responses_api", "_stream_responses_api_impl",
+              "_stream_responses_api_events", "_responses_stream_events")
+    )
+    return all(getattr(getattr(llm, name, None), "__func__", None) is getattr(LLM, name) for name in methods)
+
+
+def _check_chat_cancelled(cancel_token):
+    if cancel_token is not None and getattr(cancel_token, "is_set", lambda: False)():
+        reason = getattr(cancel_token, "reason", None) or "cancelled"
+        raise InterruptedError(f"Agent chat cancelled: {reason}")
+
+
 def _enter_turn(agent, cancel):
     """Mark a ``chat``/``achat`` turn in flight and bind its cancel token to this context."""
     with _turns_lock:
@@ -2399,12 +2426,22 @@ Your Role: {self.role}"""
 
     def _custom_llm_dispatch(self, llm_kwargs, tally=None):
         """Call ``llm_instance.get_response`` walking ``fallback_models`` on outage."""
+        from ..llm.llm import _bind_agent_request_limiter
+
         llm, index, current = self.llm_instance, 0, self.llm
         stream_cb = self.stream_emitter.emit if hasattr(self, 'stream_emitter') else None
         llm_kwargs, tools_ran = self._track_tool_runs(llm_kwargs)
+        limiter = self._rate_limiter
+        cancel_token = llm_kwargs.get("cancel_token")
         while True:
             try:
-                with self._llm_usage_sink(llm, tally):
+                request_limiter = (
+                    limiter if limiter is not None and _uses_builtin_llm_request_limits(llm, asynchronous=False) else None
+                )
+                with self._llm_usage_sink(llm, tally), _bind_agent_request_limiter(llm, request_limiter, cancel_token):
+                    if limiter is not None and request_limiter is None:
+                        limiter.acquire()
+                        _check_chat_cancelled(cancel_token)
                     return llm.get_response(**llm_kwargs)
             except (ToolExecutionError, BudgetExceededError, InterruptedError):
                 raise
@@ -2419,12 +2456,22 @@ Your Role: {self.role}"""
 
     async def _custom_llm_dispatch_async(self, llm_kwargs, tally=None):
         """Async twin of :meth:`_custom_llm_dispatch`."""
+        from ..llm.llm import _bind_agent_request_limiter
+
         llm, index, current = self.llm_instance, 0, self.llm
         stream_cb = self.stream_emitter.emit if hasattr(self, 'stream_emitter') else None
         llm_kwargs, tools_ran = self._track_tool_runs(llm_kwargs)
+        limiter = self._rate_limiter
+        cancel_token = llm_kwargs.get("cancel_token")
         while True:
             try:
-                with self._llm_usage_sink(llm, tally):
+                request_limiter = (
+                    limiter if limiter is not None and _uses_builtin_llm_request_limits(llm, asynchronous=True) else None
+                )
+                with self._llm_usage_sink(llm, tally), _bind_agent_request_limiter(llm, request_limiter, cancel_token):
+                    if limiter is not None and request_limiter is None:
+                        await limiter.acquire_async()
+                        _check_chat_cancelled(cancel_token)
                     return await llm.get_response_async(**llm_kwargs)
             except (ToolExecutionError, BudgetExceededError, InterruptedError):
                 raise
@@ -4216,7 +4263,7 @@ Your Role: {self.role}"""
         self._last_stop_reason = "completed"
         self._last_error = None
         cli_backend = getattr(self, "_cli_backend", None)
-        if self._rate_limiter is not None and (self._using_custom_llm or cli_backend is not None):
+        if self._rate_limiter is not None and cli_backend is not None:
             self._rate_limiter.acquire()
         
         # Process ephemeral attachments (DRY - builds multimodal prompt)
@@ -4523,9 +4570,7 @@ Your Role: {self.role}"""
                         llm_kwargs['seed'] = seed
 
                     # C2 - last-chance cancel check before handing to the LLM
-                    if cancel_token is not None and getattr(cancel_token, 'is_set', lambda: False)():
-                        reason = getattr(cancel_token, 'reason', None) or 'cancelled'
-                        raise InterruptedError(f"Agent chat cancelled: {reason}")
+                    _check_chat_cancelled(cancel_token)
 
                     # G2 - thread cancel token into the LLM tool loop so /stop halts
                     # mid-flight runs between tool iterations on every provider
@@ -5107,9 +5152,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         self._last_error = None
         cli_backend = getattr(self, "_cli_backend", None)
         if self._rate_limiter is not None and (
-            self._using_custom_llm
-            or cli_backend is not None
-            or not getattr(self, "_use_unified_llm_dispatch", True)
+            cli_backend is not None
+            or (not self._using_custom_llm and not getattr(self, "_use_unified_llm_dispatch", True))
         ):
             await self._rate_limiter.acquire_async()
         # C2 - cooperative cancellation: abort early if a pre-set token is given
@@ -5297,9 +5341,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         llm_kwargs['seed'] = seed
                     
                     # C2 - last-chance cancel check before handing to the LLM
-                    if _cancel is not None and getattr(_cancel, 'is_set', lambda: False)():
-                        reason = getattr(_cancel, 'reason', None) or 'cancelled'
-                        raise InterruptedError(f"Agent chat cancelled: {reason}")
+                    _check_chat_cancelled(_cancel)
 
                     # G2 - thread cancel token into the LLM tool loop so /stop halts
                     # mid-flight runs between tool iterations on every provider
@@ -7101,21 +7143,35 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 summary_messages = [
                     {"role": "user", "content": prompt}
                 ]
-                
                 turn = _active_turn_cancel.get()
-                cancel_token = (
-                    turn[1] if turn is not None and turn[0] is self and not self._using_custom_llm else None
-                )
-                response = await self._execute_unified_achat_completion(
-                    messages=summary_messages,
-                    cancel_token=cancel_token,
-                    temperature=0.3,  # Lower temperature for more consistent summaries
-                    tools=None,  # No tools for summarization
-                    stream=False,  # No streaming for internal summarization
-                    emit_events=False,  # Don't emit events for internal calls
-                    _sync_rate_limit=sync_rate_limit,
-                )
-                
+                cancel_token = turn[1] if turn is not None and turn[0] is self else None
+                request_limit = contextlib.nullcontext()
+                limiter = self._rate_limiter
+                if limiter is not None and self._using_custom_llm:
+                    from ..llm.llm import _bind_agent_request_limiter
+
+                    llm = self.llm_instance
+                    if _uses_builtin_llm_request_limits(llm, asynchronous=True):
+                        request_limit = _bind_agent_request_limiter(llm, limiter, cancel_token)
+                    else:
+                        if sync_rate_limit:
+                            await asyncio.to_thread(limiter.acquire)
+                        else:
+                            await limiter.acquire_async()
+                        _check_chat_cancelled(cancel_token)
+
+                with request_limit:
+                    response = await self._execute_unified_achat_completion(
+                        messages=summary_messages,
+                        cancel_token=cancel_token if not self._using_custom_llm else None,
+                        temperature=0.3,
+                        tools=None,
+                        stream=False,
+                        emit_events=False,
+                        _sync_rate_limit=sync_rate_limit,
+                    )
+                _check_chat_cancelled(cancel_token)
+
                 # Extract the content from response using existing method
                 extracted = self._extract_llm_response_content(response)
                 if not extracted or not str(extracted).strip():
