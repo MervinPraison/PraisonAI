@@ -1,9 +1,11 @@
 """Tests for non-blocking background commands in shell_tools (issue #5799)."""
 
 import platform
+import subprocess
 import sys
 import time
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -179,14 +181,25 @@ def test_auto_background_fast_command_returns_foreground():
     assert not tools._background
 
 
+@pytest.mark.parametrize("mode", [{"run_in_background": True}, {"auto_background_after": 2}])
+def test_background_capable_commands_close_stdin(monkeypatch, mode):
+    tools = ShellTools()
+    spawn = Mock(return_value=SimpleNamespace(pid=12345, poll=lambda: 0, returncode=0))
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+
+    assert _run(tools, "echo example", **mode)["success"] is True
+    assert spawn.call_args.kwargs.get("stdin") == subprocess.DEVNULL
+
+
 def test_auto_background_slow_command_demotes_and_waits_cleanly(monkeypatch, tmp_path):
+    from praisonaiagents.streaming.events import tool_progress_channel
     from praisonaiagents.tools import shell_tools
 
     clock = 0.0
     stdout = tmp_path / "stdout.log"
     stderr = tmp_path / "stderr.log"
     stdout.write_text("step1\n")
-    stderr.write_text("")
+    stderr.write_text("warning\n")
 
     def sleep(seconds):
         nonlocal clock
@@ -199,13 +212,19 @@ def test_auto_background_slow_command_demotes_and_waits_cleanly(monkeypatch, tmp
     monkeypatch.setattr(shell_tools, "time", SimpleNamespace(monotonic=lambda: clock, sleep=sleep))
     monkeypatch.setattr(tools, "_spawn_logged_process", lambda *args, **kwargs: (process, str(stdout), str(stderr)))
 
-    result = _run(tools, "echo example", timeout=10, auto_background_after=0.25)
+    progress = []
+    with tool_progress_channel(progress.append):
+        result = _run(tools, "echo example", timeout=10, auto_background_after=0.25)
     try:
         assert clock == pytest.approx(0.25)
         assert result["success"] is True
         assert result["backgrounded"] is True
         assert result["status"] == "running"
-        assert result["output"] == "step1"
+        assert result["output"] == "step1\nwarning\n"
+        assert [(event.metadata["stream"], event.content) for event in progress] == [
+            ("stdout", "step1\n"),
+            ("stderr", "warning\n"),
+        ]
 
         waiting = tools.get_command_output(result["process_id"], wait=0.25)
         assert waiting["status"] == "running"
@@ -214,7 +233,7 @@ def test_auto_background_slow_command_demotes_and_waits_cleanly(monkeypatch, tmp
         final = tools.get_command_output(result["process_id"], wait=3.0)
         assert final["status"] == "exited"
         assert final["exit_code"] == 0
-        assert final["output"] == "step1\nstep2"
+        assert final["output"] == "step1\nstep2\nwarning"
         assert clock == pytest.approx(1.0)
     finally:
         clock = 1.0

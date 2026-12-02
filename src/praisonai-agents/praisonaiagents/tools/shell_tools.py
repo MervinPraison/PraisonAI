@@ -206,7 +206,7 @@ class ShellTools:
                 handing off a running command. A timeout at or before the
                 threshold terminates it. ``timeout`` applies only in the
                 foreground. After handoff, use ``get_command_output`` and
-                ``stop_command``.
+                ``stop_command``. The command runs with closed stdin.
 
         Returns:
             Dictionary with execution results
@@ -429,7 +429,8 @@ class ShellTools:
                     stderr = files.enter_context(NamedTemporaryFile(prefix="praisonai-bg-stderr-", suffix=".log", delete=False))
                     paths.append(stderr.name)
                 process = subprocess.Popen(
-                    command, stdout=stdout, stderr=stderr, cwd=cwd, shell=False, env=process_env,
+                    command, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
+                    cwd=cwd, shell=False, env=process_env,
                     start_new_session=platform.system() != "Windows",
                 )
         except BaseException:
@@ -474,6 +475,8 @@ class ShellTools:
         spill_dir: Optional[str],
     ) -> Dict[str, Union[str, int, bool]]:
         """Run *command* synchronously up to *auto_background_after* seconds, else demote to background."""
+        from ..streaming.events import _tool_progress_sink, emit_tool_progress
+
         started = time.monotonic()
         process, log_path, stderr_path = self._spawn_logged_process(
             command, cwd, process_env, separate_stderr=True
@@ -481,7 +484,21 @@ class ShellTools:
         handed_off = False
         try:
             foreground_limit = auto_background_after if timeout is None else min(auto_background_after, timeout)
-            cancelled = self._wait_for_process(process, started + foreground_limit, self._current_cancel_event())
+            deadline = started + foreground_limit
+            cancel_event = self._current_cancel_event()
+            if _tool_progress_sink.get() is None:
+                cancelled = self._wait_for_process(process, deadline, cancel_event)
+            else:
+                with (
+                    open(log_path, encoding="utf-8", errors="replace") as stdout,
+                    open(stderr_path, encoding="utf-8", errors="replace") as stderr,
+                ):
+                    def report_output():
+                        for name, stream in (("stdout", stdout), ("stderr", stderr)):
+                            if chunk := stream.read(4096):
+                                emit_tool_progress(chunk, metadata={"stream": name})
+
+                    cancelled = self._wait_for_process(process, deadline, cancel_event, report_output)
             running = process.poll() is None
             if running and not cancelled and (timeout is None or auto_background_after < timeout):
                 process_id = self._register_background(process, log_path, stderr_path)
@@ -527,16 +544,19 @@ class ShellTools:
                     self._unlink_quietly(stderr_path)
 
     @staticmethod
-    def _wait_for_process(process, deadline, cancel_event):
+    def _wait_for_process(process, deadline, cancel_event, on_poll=None):
         """Wait for exit, the deadline, or cancellation. Return whether cancelled."""
-        while process.poll() is None:
+        while True:
+            if on_poll is not None:
+                on_poll()
+            if process.poll() is not None:
+                return False
             if cancel_event is not None and cancel_event.is_set():
                 return True
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                break
+                return False
             time.sleep(min(0.05, remaining))
-        return False
 
     def _background_output(self, log_path, stderr_path, max_bytes):
         if stderr_path is None:
