@@ -7,6 +7,11 @@ import pytest
 from praisonaiagents.llm.llm import LLM
 
 
+@pytest.fixture(autouse=True)
+def isolate_litellm_logging(monkeypatch):
+    monkeypatch.setattr(LLM, "_logging_configured", True)
+
+
 def _history():
     return [{"role": role, "content": f"turn {index}"} for index, role in enumerate(
         ["user", "assistant", "user", "assistant", "user", "assistant"]
