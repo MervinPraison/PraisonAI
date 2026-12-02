@@ -2872,7 +2872,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:2722",
+        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:2725",
         "resolved_class": "AgentTeam"
       },
       "ts_only": [

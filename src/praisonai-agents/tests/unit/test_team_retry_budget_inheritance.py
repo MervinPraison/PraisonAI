@@ -8,6 +8,76 @@ from praisonaiagents.config.feature_configs import MultiAgentExecutionConfig
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("validation", ["guardrail", "processing_error", "human"])
+@pytest.mark.parametrize("execution", ["agent", "handler"])
+@pytest.mark.parametrize("recover", [False, True])
+def test_validation_exhaustion_marks_failed_but_final_success_completes(
+    tmp_path, monkeypatch, mode, validation, execution, recover
+):
+    from types import SimpleNamespace
+    from praisonaiagents import Agent
+    from praisonaiagents.approval import ApprovalDecision, get_approval_registry
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    attempts = []
+    observed_states = []
+
+    def work(*args, **kwargs):
+        attempts.append(1)
+        return "draft"
+
+    async def async_work(*args, **kwargs):
+        return work()
+
+    agent = Agent(name="fixture", instructions="Return a draft", llm="gpt-4o-mini")
+    monkeypatch.setattr(agent, "chat", work)
+    monkeypatch.setattr(agent, "achat", async_work)
+
+    def accepts(output):
+        observed_states.append(task.status)
+        return (True, output) if recover and len(attempts) == 2 else (False, "rejected")
+
+    task = Task(name="work", description="Return a draft",
+                agent=agent if execution == "agent" else None,
+                handler=work if execution == "handler" else None, max_retries=1,
+                async_execution=(mode == "async"), human_input=(validation == "human"),
+                guardrail=None if validation == "human" else accepts)
+    if validation == "processing_error":
+        original = task._process_guardrail
+
+        def process(output):
+            observed_states.append(task.status)
+            if not recover or len(attempts) == 1:
+                raise ValueError("guardrail processing failed")
+            return original(output)
+
+        monkeypatch.setattr(task, "_process_guardrail", process)
+    if validation == "human":
+        def decide(request):
+            observed_states.append(task.status)
+            return ApprovalDecision(approved=recover and len(attempts) == 2, reason="rejected")
+
+        backend = SimpleNamespace(request_approval_sync=decide)
+        monkeypatch.setattr(get_approval_registry(), "_global_backend", backend)
+    team = AgentTeam(agents=[agent] if execution == "agent" else [], tasks=[task], output="silent")
+
+    def run():
+        return team.start() if mode == "sync" else asyncio.run(team.astart())
+
+    if recover:
+        run()
+        assert task.status == "completed"
+    else:
+        with pytest.raises(Exception, match="rejected|guardrail"):
+            run()
+        assert task.status == "failed"
+    assert len(attempts) == 2
+    assert task.retry_count == 1
+    assert set(observed_states) == {"in progress" if execution == "agent" else "completed"}
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("budget", [0, 1, 2])
 def test_retry_delay_only_between_scheduled_attempts(tmp_path, monkeypatch, mode, budget):
     import praisonaiagents.agents.agents as agents_module
@@ -15,15 +85,16 @@ def test_retry_delay_only_between_scheduled_attempts(tmp_path, monkeypatch, mode
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
     monkeypatch.chdir(tmp_path)
     attempts = []
-    waits = []
+    sync_waits = []
+    async_waits = []
 
     async def async_wait(delay):
-        waits.append(delay)
+        async_waits.append(delay)
 
-    monkeypatch.setattr(agents_module.time, "sleep", waits.append)
+    monkeypatch.setattr(agents_module.time, "sleep", sync_waits.append)
     monkeypatch.setattr(agents_module.asyncio, "sleep", async_wait)
     task = Task(name="work", handler=lambda context: attempts.append(1) or "",
-                max_retries=budget, retry_delay=20)
+                max_retries=budget, retry_delay=20, async_execution=(mode == "async"))
     team = AgentTeam(agents=[], tasks=[task], output="silent")
     if mode == "sync":
         team.start()
@@ -31,7 +102,9 @@ def test_retry_delay_only_between_scheduled_attempts(tmp_path, monkeypatch, mode
         asyncio.run(team.astart())
 
     assert len(attempts) == budget + 1
-    assert waits == [20 * (2 ** attempt) for attempt in range(budget)]
+    expected = [20 * (2 ** attempt) for attempt in range(budget)]
+    assert sync_waits == (expected if mode == "sync" else [])
+    assert async_waits == (expected if mode == "async" else [])
     assert task.status == "failed"
 
 

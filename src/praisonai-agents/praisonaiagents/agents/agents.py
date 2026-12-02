@@ -1662,6 +1662,7 @@ class AgentTeam(SpawnAnnounceProtocol):
 
         reason = getattr(decision, "reason", None) or "a reviewer rejected this output"
         if task.retry_count >= _task_retry_limit(self, task):
+            task.status = "failed"
             raise Exception(
                 f"Task {task_id} was rejected by a reviewer after "
                 f"{_task_retry_limit(self, task)} retries. Last reason: {reason}"
@@ -1696,6 +1697,7 @@ class AgentTeam(SpawnAnnounceProtocol):
             guardrail_result = task._process_guardrail(task_output)
             if not guardrail_result.success:
                 if task.retry_count >= _task_retry_limit(self, task):
+                    task.status = "failed"
                     raise Exception(
                         f"Task failed guardrail validation after {_task_retry_limit(self, task)} retries. "
                         f"Last error: {guardrail_result.error}"
@@ -1738,6 +1740,7 @@ class AgentTeam(SpawnAnnounceProtocol):
             logger.error(f"Task {task_id}: Error in guardrail processing: {e}")
             # Handle guardrail failure with retry logic
             if task.retry_count >= _task_retry_limit(self, task):
+                task.status = "failed"
                 raise Exception(
                     f"Task failed due to guardrail processing error after {_task_retry_limit(self, task)} retries. "
                     f"Last error: {e}"
