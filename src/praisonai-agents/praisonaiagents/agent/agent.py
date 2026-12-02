@@ -5172,11 +5172,13 @@ Summary:"""
         if sources and file_path is None and not include_manual:
             files = tuple(sorted(set(sources)))
             if files not in _RULES_NOTICE_SEEN:
+                from ..context.tokens import estimate_tokens_heuristic
+
                 _RULES_NOTICE_SEEN.add(files)
                 logger.warning(
                     "Applied rules: %s (~%s tokens of default prompt context, "
                     "pass rules=False to turn off)",
-                    ", ".join(files), f"{len(context) // 4:,}",
+                    ", ".join(files), f"{estimate_tokens_heuristic(context):,}",
                 )
         return context
     
