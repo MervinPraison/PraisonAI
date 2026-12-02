@@ -6330,22 +6330,10 @@ class WebSocketGateway:
                 session._resume_deadline = None
             return True
         if (
-            getattr(session, "_is_executing", False)
-            and self._resume_window() > 0
-            and not getattr(self, "_draining", False)
-        ):
-            existing_deadline = getattr(session, "_resume_deadline", None)
-            if existing_deadline is not None and time.time() > existing_deadline:
-                self._evict_expired_live_session(session)
-            else:
-                session._close_when_idle = True
-                if existing_deadline is None:
-                    session._resume_deadline = time.time() + self._resume_window()
-        elif (
             session._client_id is None
             and getattr(session, "_pending_client_id", None) is None
         ):
-            self.close_session(session.session_id)
+            self._detach_or_close_session(session, defer_if_executing=True)
         return False
 
     async def _flush_active_turn_tail(
@@ -7609,6 +7597,42 @@ class WebSocketGateway:
             except Exception as e:
                 logger.warning(f"Failed to delete expired session {sid} from store: {e}")
 
+    def _detach_or_close_session(
+        self, session: "GatewaySession", *, defer_if_executing: bool = True
+    ) -> None:
+        """Evict an expired detached session, defer close while executing, or close."""
+        existing_deadline = getattr(session, "_resume_deadline", None)
+        if (
+            defer_if_executing
+            and existing_deadline is not None
+            and time.time() > existing_deadline
+        ):
+            self._evict_expired_live_session(session)
+            return
+        resume_window = self._resume_window()
+        if (
+            defer_if_executing
+            and getattr(session, "_is_executing", False)
+            and resume_window > 0
+            and not getattr(self, "_draining", False)
+        ):
+            # Keep a live executing session registered across a transport
+            # disconnect within ``resume_window`` so reconnect rebinds the same
+            # instance (and its inbox / execution state) instead of rehydrating
+            # a stale snapshot. Preserve any existing deadline when a pending
+            # replay fails so stalled reconnect attempts cannot extend the
+            # window indefinitely.
+            session._client_id = None
+            session._close_when_idle = True
+            if existing_deadline is None:
+                session._resume_deadline = time.time() + resume_window
+            logger.info(
+                f"Session {session.session_id} has an active turn; deferring close until idle "
+                f"(resume_window={resume_window}s)"
+            )
+            return
+        self.close_session(session.session_id)
+
     def _release_client_session(
         self, client_id: str, *, defer_if_executing: bool = True
     ) -> Optional[str]:
@@ -7641,35 +7665,12 @@ class WebSocketGateway:
                     active._pending_client_id = None
                     if hasattr(active, "_pending_handoff"):
                         active._pending_handoff = None
-                resume_window = self._resume_window()
-                if (
-                    defer_if_executing
-                    and active is not None
-                    and active._is_executing
-                    and resume_window > 0
-                    and not getattr(self, "_draining", False)
-                ):
-                    existing_deadline = getattr(active, "_resume_deadline", None)
-                    if existing_deadline is not None and time.time() > existing_deadline:
-                        self._evict_expired_live_session(active)
-                    else:
-                        # Keep a live executing session registered across a
-                        # transport disconnect within ``resume_window`` so
-                        # reconnect rebinds the same instance (and its inbox /
-                        # execution state) instead of rehydrating a stale snapshot.
-                        # Preserve any existing deadline when a pending replay
-                        # fails so stalled reconnect attempts cannot extend the
-                        # window indefinitely.
-                        active._client_id = None
-                        active._close_when_idle = True
-                        if existing_deadline is None:
-                            active._resume_deadline = time.time() + resume_window
-                        logger.info(
-                            f"Session {session_id} has an active turn; deferring close until idle "
-                            f"(resume_window={resume_window}s)"
-                        )
-                else:
+                if active is None:
                     self.close_session(session_id)
+                else:
+                    self._detach_or_close_session(
+                        active, defer_if_executing=defer_if_executing
+                    )
         return bound
 
     def list_sessions(self, agent_id: Optional[str] = None) -> List[str]:

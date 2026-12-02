@@ -1764,3 +1764,104 @@ async def test_overlapping_idle_reconnects_keep_newer_binding(handshake_type: st
     assert session._client_id == "c-newer"
     assert session._pending_client_id is None
     assert session._pending_handoff is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("handshake_type", ["hello", "join"])
+async def test_turn_finishing_during_failed_replay_evicts_expired_persisted_session(
+    tmp_path, handshake_type: str
+):
+    """If an executing turn finishes while a reconnect replay is stalled and the
+    replay then fails after the original ``resume_window`` deadline, the expired
+    session must be evicted (no fresh persisted snapshot or TTL)."""
+    agent = _PausingStreamingAgent()
+    gw = WebSocketGateway(
+        config=GatewayConfig(
+            session_config=SessionConfig(
+                persist=True, persist_path=str(tmp_path), resume_window=60
+            ),
+            max_queued_frames=1,
+        )
+    )
+    gw._replay_pace_timeout = 0.15
+    gw._agents["a1"] = agent
+
+    ws1 = _CaptureWS()
+    gw._clients["c-1"] = ws1
+    await gw._handle_client_message("c-1", {"type": "hello", "agent_id": "a1"})
+    sid = (await ws1.next_frame())["session_id"]
+    session = gw.get_session(sid)
+    assert session is not None
+    assert gw._session_store is not None and gw._session_store.session_exists(sid)
+
+    await gw._handle_client_message("c-1", {"type": "message", "content": "first turn"})
+    await asyncio.wait_for(agent.first_turn_paused.wait(), timeout=2.0)
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while sum(1 for f in ws1.sent if _extract_token(f) is not None) < 3:
+        assert asyncio.get_running_loop().time() < deadline
+        await asyncio.sleep(0.01)
+
+    gw._clients.pop("c-1", None)
+    gw._release_client_session("c-1")
+    assert session._resume_deadline is not None
+
+    send_started = asyncio.Event()
+
+    class _StalledWS:
+        def __init__(self) -> None:
+            self.gate = asyncio.Event()
+            self.closed = False
+
+        async def send_json(self, data: Dict[str, Any]) -> None:
+            send_started.set()
+            await self.gate.wait()
+
+        async def close(self, code: int | None = None, reason: str | None = None) -> None:
+            self.closed = True
+
+    stalled_ws = _StalledWS()
+    gw._clients["c-stalled"] = stalled_ws
+    gw._register_client_conn("c-stalled", stalled_ws)
+    try:
+        task = asyncio.create_task(
+            gw._handle_client_message(
+                "c-stalled",
+                {
+                    "type": handshake_type,
+                    "agent_id": "a1",
+                    "session_id": sid,
+                    "since": 1,
+                },
+            )
+        )
+        await asyncio.wait_for(send_started.wait(), timeout=2.0)
+
+        # Turn finishes while replay is stalled, and original deadline expires
+        # before replay times out and evicts the stalled client.
+        agent.release_first_turn.set()
+        deadline = asyncio.get_running_loop().time() + 2.0
+        while session._is_executing:
+            assert asyncio.get_running_loop().time() < deadline
+            await asyncio.sleep(0.01)
+        session._resume_deadline = 0.0
+
+        await asyncio.wait_for(task, timeout=2.0)
+    finally:
+        stalled_ws.gate.set()
+        await gw._teardown_client_conn("c-stalled")
+
+    assert gw.get_session(sid) is None
+    assert sid not in gw._session_ttls
+    assert gw._session_store.session_exists(sid) is False
+
+    # A later reconnect must start a fresh session rather than resurrecting the expired one.
+    ws2 = _CaptureWS()
+    gw._clients["c-2"] = ws2
+    await gw._handle_client_message(
+        "c-2",
+        {"type": handshake_type, "agent_id": "a1", "session_id": sid, "since": 0},
+    )
+    ack = await ws2.next_frame()
+    assert ack["resumed"] is False
+    assert gw.get_session(sid) is not session
+    assert ack["cursor"] == 0
