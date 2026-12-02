@@ -89,9 +89,11 @@ export class OpenAIProvider extends BaseProvider {
           tool_choice: options.toolChoice as any,
           stop: options.stop,
           stream: true,
+          stream_options: { include_usage: true },
         }, { signal: options.signal });
 
         let toolCalls: ToolCall[] = [];
+        let usageSent = false;
         
         for await (const chunk of stream) {
           const delta = chunk.choices[0]?.delta;
@@ -129,6 +131,18 @@ export class OpenAIProvider extends BaseProvider {
                 completionTokens: chunk.usage.completion_tokens,
                 totalTokens: chunk.usage.total_tokens,
               } : undefined,
+            };
+            if (chunk.usage) usageSent = true;
+          } else if (chunk.usage && !usageSent) {
+            // With include_usage the API sends usage in a final chunk whose
+            // `choices` is empty, after the finish_reason chunk.
+            usageSent = true;
+            yield {
+              usage: {
+                promptTokens: chunk.usage.prompt_tokens,
+                completionTokens: chunk.usage.completion_tokens,
+                totalTokens: chunk.usage.total_tokens,
+              },
             };
           }
         }
