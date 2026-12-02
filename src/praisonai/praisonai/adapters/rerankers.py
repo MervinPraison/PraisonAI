@@ -5,6 +5,7 @@ Provides concrete implementations of RerankerProtocol:
 - LLMReranker: Uses LLM to rerank documents
 - CrossEncoderReranker: Uses sentence-transformers cross-encoder
 - CohereReranker: Uses Cohere rerank API
+- AssetFeedReranker: Uses the AssetFeed rerank API (no extra dependency)
 """
 
 import asyncio
@@ -319,6 +320,99 @@ class CohereReranker:
         )
 
 
+class AssetFeedReranker:
+    """
+    AssetFeed reranker using the AssetFeed rerank API (https://assetfeed.com/models/reranker).
+
+    Uses only the standard library. The API accepts up to 100 documents per
+    request; extra documents are not scored and are left out of the results.
+    """
+
+    name: str = "assetfeed"
+
+    API_URL = "https://api.assetfeed.com/api/v1/models/rerank"
+    MAX_DOCUMENTS = 100
+
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        model: str = "assetfeed/assetfeed-rerank-v1",
+        timeout: float = 60.0,
+        **kwargs
+    ):
+        import os
+
+        self.api_key = api_key or os.environ.get("ASSETFEED_API_KEY")
+        if not self.api_key:
+            raise ValueError("ASSETFEED_API_KEY environment variable or api_key parameter required")
+
+        self.model = model
+        self.timeout = timeout
+
+    def rerank(
+        self,
+        query: str,
+        documents: List[str],
+        top_k: Optional[int] = None,
+        **kwargs
+    ) -> List[Any]:
+        """Rerank documents using the AssetFeed API."""
+        import json
+        import urllib.request
+        from praisonaiagents.knowledge.rerankers import RerankResult
+
+        if not documents:
+            return []
+        if len(documents) > self.MAX_DOCUMENTS:
+            logger.warning(
+                "AssetFeed rerank accepts up to %d documents; ignoring the remaining %d",
+                self.MAX_DOCUMENTS, len(documents) - self.MAX_DOCUMENTS,
+            )
+            documents = documents[:self.MAX_DOCUMENTS]
+
+        payload = {
+            "model": self.model,
+            "query": query,
+            "documents": documents,
+            "top_n": min(top_k, len(documents)) if top_k else len(documents),
+        }
+        # Cloudflare in front of the API rejects the default Python-urllib User-Agent.
+        request = urllib.request.Request(
+            self.API_URL,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": "praisonai-assetfeed-reranker",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            body = json.loads(response.read().decode("utf-8"))
+
+        return [
+            RerankResult(
+                text=documents[r["index"]],
+                score=r["relevance_score"],
+                original_index=r["index"],
+            )
+            for r in body["results"]
+        ]
+
+    async def arerank(
+        self,
+        query: str,
+        documents: List[str],
+        top_k: Optional[int] = None,
+        **kwargs
+    ) -> List[Any]:
+        """Async rerank, run in a worker thread so the event loop is not blocked."""
+        return await asyncio.to_thread(
+            self.rerank, query, documents, top_k, **kwargs
+        )
+
+
 def register_default_rerankers():
     """Register all default rerankers with the registry."""
     from praisonaiagents.knowledge.rerankers import get_reranker_registry
@@ -342,6 +436,10 @@ def register_default_rerankers():
     # Cohere if available
     if "cohere" not in existing and _check_cohere():
         registry.register("cohere", CohereReranker)
+
+    # AssetFeed needs no optional dependency
+    if "assetfeed" not in existing:
+        registry.register("assetfeed", AssetFeedReranker)
 
     logger.debug("Registered default rerankers")
 
