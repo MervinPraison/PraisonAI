@@ -2734,12 +2734,17 @@ Your Role: {self.role}
             if owned is not None:
                 owned.append(message)
     
-    def _replace_chat_history(self, new_history: List[Dict[str, Any]]):
-        """Thread-safe replacement of entire chat history using proper locking."""
+    def _replace_chat_history(self, new_history: List[Dict[str, Any]], *, previous_history=None):
+        """Replace history, retaining messages appended since a supplied snapshot."""
         # Share _auto_save_session's lock so a save cannot interleave with the
         # rewrite and the cursor update below (#6217).
         with self._auto_save_lock, self._history_lock.lock():
             history = self._history_lock.value
+            if previous_history is not None:
+                known = {id(message) for message in previous_history}
+                known.update(id(message) for message in new_history)
+                appended = [message for message in history if id(message) not in known]
+                new_history = new_history + appended
             # Re-sync the positional auto-save cursor (#6217): resume at the
             # first unsaved survivor, or right after the last survivor so
             # appended messages (e.g. durable replays) are saved; summaries

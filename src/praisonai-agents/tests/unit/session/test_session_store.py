@@ -1244,6 +1244,21 @@ class TestCompactionCheckpoint:
         assert session.last_compaction.summary == "SUMMARY"
         assert session.last_compaction.message_index == 2
 
+    @pytest.mark.parametrize("newer_checkpoint", [False, True])
+    def test_deferred_checkpoint_keeps_later_messages(self, temp_store, newer_checkpoint):
+        temp_store.add_user_message("s1", "covered")
+        snapshot = temp_store._snapshot_for_compaction("s1")
+        temp_store.add_user_message("s1", "appended")
+        if newer_checkpoint:
+            temp_store.append_compaction_checkpoint("s1", "newer summary")
+        temp_store.add_assistant_message("s1", "latest")
+
+        temp_store.append_compaction_checkpoint("s1", "deferred summary", transcript_snapshot=snapshot)
+
+        history = temp_store.get_working_history("s1")
+        expected = ["newer summary", "latest"] if newer_checkpoint else ["deferred summary", "appended", "latest"]
+        assert [message["content"] for message in history] == expected
+
     def test_working_history_uses_checkpoint(self, temp_store):
         """Resume reconstructs summary + tail, not the raw transcript."""
         temp_store.add_user_message("s1", "old-1")

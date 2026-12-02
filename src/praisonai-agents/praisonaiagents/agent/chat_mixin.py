@@ -5228,6 +5228,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     await self._apersist_message("user", normalized_content)
 
                 # --- Proactive Context Budget Management (async custom LLM path) ---
+                history_snapshot = tuple(self.chat_history)
                 try:
                     route, compacted_history = await self._compute_context_budget_and_route_async(
                         messages=self.chat_history,
@@ -5315,7 +5316,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                     # LLM call succeeded - now it's safe to commit any compacted history
                     if effective_history is not self.chat_history:
-                        self._replace_chat_history(effective_history)
+                        self._replace_chat_history(effective_history, previous_history=history_snapshot)
 
                     if get_logger().getEffectiveLevel() == logging.DEBUG:
                         total_time = time.time() - start_time
@@ -7281,6 +7282,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             
             if not _compactor.needs_compaction(messages):
                 return False
+
+            history_snapshot = tuple(messages) if messages is self.chat_history else None
                 
             # Execute BEFORE_COMPACTION hook
             try:
@@ -7304,7 +7307,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             # If messages is the same object as chat_history, replace chat history
             # Otherwise, update the passed messages list in-place
             if messages is self.chat_history:
-                self._replace_chat_history(compacted_msgs)
+                self._replace_chat_history(compacted_msgs, previous_history=history_snapshot)
             else:
                 messages[:] = compacted_msgs
             logger.info(

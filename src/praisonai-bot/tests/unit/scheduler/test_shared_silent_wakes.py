@@ -6,9 +6,9 @@ from unittest.mock import Mock
 
 import pytest
 
-from praisonaiagents import Agent, MemoryConfig
+from praisonaiagents import Agent, ExecutionConfig, MemoryConfig
 from praisonaiagents.cli_backend.protocols import CliBackendResult
-from praisonaiagents.model_harness.scripted import ScriptedModel
+from praisonaiagents.model_harness.scripted import ScriptedModel, ScriptedReply
 from praisonai_bot.scheduler.executor import ScheduledAgentExecutor
 
 
@@ -45,16 +45,18 @@ def scenario(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
 
-    def make(outputs, tools=None, auto_save=None):
-        worker = ScriptedModel(["prior answer", *outputs])
+    def make(outputs, tools=None, auto_save=None, *, prime=True, execution=None):
+        worker = ScriptedModel(["prior answer", *outputs] if prime else outputs)
         agent = Agent(
             instructions="Check for updates", output="silent", rules=False,
             model=worker, tools=tools,
+            execution=execution,
             memory=MemoryConfig(
                 history=True, session_id="shared", user_id="user", auto_save=auto_save,
             ),
         )
-        assert agent.chat("prior question") == "prior answer"
+        if prime:
+            assert agent.chat("prior question") == "prior answer"
         executor, delivered, runner = scheduler_for(agent)
         return agent, worker, executor, delivered, runner
 
@@ -90,6 +92,100 @@ async def test_scheduled_wake_persistence(scenario, output, target, persists):
     if persists:
         expected += [job.message, output]
     assert_transcript(agent, expected)
+
+
+@pytest.mark.asyncio
+async def test_first_shared_wake_sets_up_the_agent_session_store(scenario):
+    agent, _, executor, delivered, _ = scenario(["first update"], prime=False)
+    assert agent._session_store is None
+    job = Job(delivery=Delivery())
+
+    result = await executor._execute_one(job)
+
+    assert result.status == "succeeded"
+    assert delivered == ["first update"]
+    assert_transcript(agent, [job.message, "first update"])
+
+    model = ScriptedModel(["resumed answer"])
+    resumed = Agent(
+        instructions="Check for updates", output="silent", rules=False,
+        model=model, memory=MemoryConfig(history=True, session_id="shared", user_id="user"),
+    )
+    assert await resumed.achat("Follow up") == "resumed answer"
+    assert any(message.get("content") == "first update" for message in model.requests[0].messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", ["visible update", "NO_REPLY"])
+async def test_shared_wake_counts_usage_on_the_original_agent(scenario, reply):
+    response = ScriptedReply(text=reply, usage={"prompt_tokens": 23, "completion_tokens": 7})
+    agent, _, executor, _, _ = scenario([response], prime=False)
+
+    result = await executor._execute_one(Job(delivery=Delivery()))
+
+    assert result.status == "succeeded"
+    assert agent.cost_summary["llm_calls"] == 1
+    assert agent.cost_summary["tokens_in"] == 23
+    assert agent.cost_summary["tokens_out"] == 7
+
+
+@pytest.mark.asyncio
+async def test_repeated_silent_wakes_share_the_original_agent_budget(scenario, monkeypatch):
+    response = ScriptedReply(text="NO_REPLY", usage={"prompt_tokens": 23, "completion_tokens": 7})
+    agent, worker, executor, delivered, _ = scenario(
+        [response, response, response], prime=False, execution=ExecutionConfig(max_budget=1.0),
+    )
+    monkeypatch.setattr(agent, "_calculate_llm_cost", lambda *args, **kwargs: 0.6)
+    job = Job(delivery=Delivery())
+
+    assert (await executor._execute_one(job)).status == "succeeded"
+    assert agent.total_cost == pytest.approx(0.6)
+    await executor._execute_one(job)
+    assert agent.total_cost == pytest.approx(1.2)
+    stopped = await executor._execute_one(job)
+    assert stopped.status == "failed"
+    assert "exceeded budget" in stopped.error
+    assert worker.request_count == 2
+    assert delivered == []
+
+
+@pytest.mark.asyncio
+async def test_attended_compaction_keeps_a_wake_committed_during_the_model_call(scenario, monkeypatch):
+    from praisonaiagents.context.policy import CompactionRoute
+
+    agent, _, executor, delivered, _ = scenario(["attended answer", "wake update"])
+    paused = asyncio.Event()
+    release = asyncio.Event()
+    original = agent._custom_llm_get_response_async
+
+    async def compact_attended(messages, **kwargs):
+        summary = {"role": "system", "content": "Summary of earlier turns"}
+        return CompactionRoute.COMPACT_NEEDED, [summary, messages[-1]]
+
+    async def pause_attended(llm_kwargs):
+        result = await original(llm_kwargs)
+        paused.set()
+        await asyncio.wait_for(release.wait(), timeout=10)
+        return result
+
+    monkeypatch.setattr(agent, "_compute_context_budget_and_route_async", compact_attended)
+    monkeypatch.setattr(agent, "_custom_llm_get_response_async", pause_attended)
+    attended = asyncio.create_task(agent.achat("attended question"))
+    job = Job(delivery=Delivery())
+    try:
+        await asyncio.wait_for(paused.wait(), timeout=5)
+        assert (await executor._execute_one(job)).status == "succeeded"
+    finally:
+        release.set()
+        assert await attended == "attended answer"
+
+    assert delivered == ["wake update"]
+    assert [m["content"] for m in agent.chat_history] == [
+        "Summary of earlier turns", "attended question", job.message, "wake update", "attended answer",
+    ]
+    assert [m["content"] for m in agent._session_store.get_chat_history("shared")][-4:] == [
+        "attended question", job.message, "wake update", "attended answer",
+    ]
 
 
 @pytest.mark.asyncio

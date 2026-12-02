@@ -686,10 +686,10 @@ class ScheduledAgentExecutor:
     @staticmethod
     def _chat_shared_wake(agent, message, **kwargs):
         """Stage a wake in a history fork until its reply is known."""
-        from praisonaiagents.agent.memory_mixin import _active_turn_owned
         from praisonaiagents.bots.silence import is_intentional_silence_response
 
         agent._init_db_session()
+        agent._init_session_store()
         store = agent._session_store
         session_id = agent._history_session_id or agent._session_id
         snapshot = getattr(store, "_snapshot_for_compaction", None)
@@ -701,8 +701,7 @@ class ScheduledAgentExecutor:
         end_turn = fork._end_turn_tracking
 
         def collect_turn(token):
-            owned.extend(_active_turn_owned.get() or ())
-            end_turn(token)
+            owned.extend(end_turn(token) or ())
 
         def defer(write, *args, **kwargs):
             if not fork._is_ephemeral():
@@ -721,6 +720,7 @@ class ScheduledAgentExecutor:
             return None
 
         fork._end_turn_tracking = collect_turn
+        fork._record_llm_usage = agent._record_llm_usage
         fork._persist_message = partial(defer, agent._persist_message)
         fork._persist_compaction_checkpoint = checkpoint
         fork._persist_assistant_delta = noop

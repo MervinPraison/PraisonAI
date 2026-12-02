@@ -229,12 +229,14 @@ class MemoryMixin:
         return _active_turn_owned.set(owned)
 
     def _end_turn_tracking(self, token):
-        """Stop recording for the current turn and drop its ownership list."""
-        _unregister_live_turn(_active_turn_owned.get())
+        """Stop recording and return the messages owned by the completed turn."""
+        owned = _active_turn_owned.get()
+        _unregister_live_turn(owned)
         try:
             _active_turn_owned.reset(token)
         except (ValueError, LookupError):
             _active_turn_owned.set(None)
+        return owned
 
     def _clear_turn_tracking(self):
         """Drop any per-turn ownership list from a prior turn on this context.
