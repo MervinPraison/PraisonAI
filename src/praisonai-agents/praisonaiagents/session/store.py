@@ -272,7 +272,9 @@ class CompactionCheckpoint:
             timestamp=data.get("timestamp", time.time()),
             metadata=data.get("metadata", {}),
         )
-        checkpoint._system_refs = data.get("system_refs") or []
+        refs = data.get("system_refs")
+        if isinstance(refs, list):
+            checkpoint._system_refs = [ref for ref in refs if isinstance(ref, str)]
         return checkpoint
 
     def _retained_systems(self, messages: List[SessionMessage]) -> List[SessionMessage]:

@@ -698,6 +698,26 @@ class TestCompactionSummaryDurability:
         ChatMixin._persist_compaction_checkpoint(owner, SimpleNamespace(summary="recap"), [], [])
         assert store.saved == ("s", "recap")
 
+    def test_truncation_does_not_advance_a_preserved_checkpoint(self, tmp_path):
+        from types import SimpleNamespace
+
+        from praisonaiagents.agent.chat_mixin import ChatMixin
+        from praisonaiagents.session.store import DefaultSessionStore
+
+        store = DefaultSessionStore(session_dir=str(tmp_path))
+        store.add_user_message("s", "first")
+        prior = "[Previous conversation summary]\nfirst recap"
+        store.append_compaction_checkpoint("s", prior)
+        store.add_user_message("s", "Not summarized yet. " * 100)
+        store.add_assistant_message("s", "latest")
+        messages, view = store._working_history_view("s")
+        captured = ("s", view, view.checkpoint)
+        owner = SimpleNamespace(_session_store=store, _session_id="s", _compaction_view=captured)
+        compacted, result = ContextCompactor(max_tokens=40, preserve_recent=1).compact(messages)
+        assert len(compacted) < len(messages)
+        ChatMixin._persist_compaction_checkpoint(owner, result, messages, compacted, captured)
+        assert store.get_working_history("s") == messages
+
     def test_disabled_is_noop(self):
         """No session store bound -> nothing persisted, behaviour unchanged."""
         import tempfile

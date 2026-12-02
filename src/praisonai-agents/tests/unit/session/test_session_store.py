@@ -1239,6 +1239,15 @@ class TestCompactionCheckpoint:
         assert restored.tokens_after == 200
         assert restored.as_message() == {"role": "system", "content": "condensed history"}
 
+    @pytest.mark.parametrize("system_refs", [5, [[]]])
+    def test_malformed_system_references_do_not_break_resume(self, system_refs):
+        restored = SessionData.from_dict({
+            "session_id": "s1",
+            "messages": [{"role": "user", "content": "old"}, {"role": "user", "content": "recent"}],
+            "last_compaction": {"summary": "recap", "message_index": 1, "system_refs": system_refs},
+        })
+        assert [m["content"] for m in restored.get_working_history()] == ["recap", "recent"]
+
     def test_append_checkpoint_persists(self, temp_store):
         """append_compaction_checkpoint writes a durable checkpoint."""
         temp_store.add_user_message("s1", "m1")

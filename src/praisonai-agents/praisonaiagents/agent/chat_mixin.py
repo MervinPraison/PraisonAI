@@ -2028,6 +2028,14 @@ Your Role: {self.role}"""
                     and getattr(append, "__func__", None) is DefaultSessionStore.append_compaction_checkpoint):
                 if captured is None or captured[0] != session_id:
                     return
+                summary_index = next(
+                    (i for i in range(len(compacted) - 1, -1, -1)
+                     if compacted[i].get("role") == "system" and compacted[i].get("content") == summary),
+                    None,
+                )
+                # A retained recap can be reported as the summary after truncation.
+                if summary_index is None or any(compacted[summary_index] is msg for msg in messages):
+                    return
                 # Both summarizing strategies retain a suffix, extending it if
                 # necessary to keep a tool call with its results. System prompts
                 # and the summary itself are outside that boundary.
@@ -2043,14 +2051,10 @@ Your Role: {self.role}"""
                         self._compaction_view = (session_id, view, checkpoint)
                     if checkpoint.summary != summary:
                         # Reuse the same recap if this path replaces its in-memory history.
+                        compacted[summary_index] = checkpoint.as_message()
                         for older in (expected, view.checkpoint):
                             if older and older.as_message() in compacted:
                                 compacted.remove(older.as_message())
-                                break
-                        for i in range(len(compacted) - 1, -1, -1):
-                            message = compacted[i]
-                            if message.get("role") == "system" and message.get("content") == summary:
-                                compacted[i] = checkpoint.as_message()
                                 break
             else:
                 append(session_id, summary, **usage)
