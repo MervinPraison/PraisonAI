@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import socket
+import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -82,6 +83,53 @@ def _process_create_time(pid: int) -> Optional[float]:
         # psutil missing, process already exited, or access denied: fall back
         # to a PID-only lock rather than crashing.
         return None
+
+
+def _is_process_running_windows(pid: int) -> bool:
+    if pid > 0xFFFFFFFF:
+        return False
+
+    import ctypes
+
+    SYNCHRONIZE = 0x100000
+    ERROR_INVALID_PARAMETER = 87
+    WAIT_OBJECT_0 = 0
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = (ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32)
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.WaitForSingleObject.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
+    kernel32.WaitForSingleObject.restype = ctypes.c_uint32
+    kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
+    kernel32.CloseHandle.restype = ctypes.c_int
+
+    handle = kernel32.OpenProcess(SYNCHRONIZE, False, pid)
+    if not handle:
+        return ctypes.get_last_error() != ERROR_INVALID_PARAMETER
+    try:
+        # Keep the lock unless the handle confirms exit. An exit code of 259
+        # alone cannot distinguish a live process from one that exited with it.
+        return kernel32.WaitForSingleObject(handle, 0) != WAIT_OBJECT_0
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def is_process_running(pid: Optional[int]) -> bool:
+    """Probe a PID without sending a signal, including on Windows."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    if sys.platform == "win32":
+        return _is_process_running_windows(pid)
+    try:
+        # Send signal 0 on POSIX to check if process exists.
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        # The process exists and belongs to another user. "I may not signal
+        # it" is not "it is not running" — treating it as dead deletes a live
+        # gateway's lock and admits a second poller for the same bot token.
+        return True
+    except (OSError, OverflowError, SystemError, ValueError):
+        return False
 
 
 class GatewayPIDLock:
@@ -272,19 +320,7 @@ class GatewayPIDLock:
     
     def _is_process_running(self, pid: int) -> bool:
         """Check if a process with given PID is running."""
-        try:
-            # Send signal 0 to check if process exists
-            os.kill(pid, 0)
-            return True
-        except PermissionError:
-            # The process exists and belongs to another user. "I may not signal
-            # it" is not "it is not running" — treating it as dead deletes a live
-            # gateway's lock and admits a second poller for the same bot token.
-            return True
-        except (OSError, ProcessLookupError, SystemError, ValueError):
-            # On Windows, os.kill(pid, 0) can raise SystemError; treat any
-            # other failure as "not running" so status checks never propagate.
-            return False
+        return is_process_running(pid)
     
     def _remove_stale_lock(self) -> None:
         """Remove stale lock file."""

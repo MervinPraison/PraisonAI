@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Tuple
 def _prune_text(text: str, max_size: int, head_ratio: float = 0.75) -> Tuple[str, bool]:
     """Trim *text* to at most *max_size* characters, preserving head and tail."""
     total = len(text)
-    if total <= max_size or max_size <= 0:
+    if total <= max_size:
         return text, False
 
     marker_template = "\n... [pruned {omitted} chars] ...\n"
@@ -33,12 +33,7 @@ def _prune_text(text: str, max_size: int, head_ratio: float = 0.75) -> Tuple[str
     marker = marker_template.format(omitted=omitted)
     head = text[:head_len]
     tail = text[-tail_len:] if tail_len > 0 else ""
-    pruned = f"{head}{marker}{tail}"
-    if len(pruned) > max_size:
-        # Exact fit if omitted had more digits than estimated (cannot happen,
-        # since omitted < total, but guard anyway).
-        pruned = pruned[:max_size]
-    return pruned, True
+    return f"{head}{marker}{tail}", True
 
 
 class DefaultToolResultPruner:
@@ -90,35 +85,27 @@ class DefaultToolResultPruner:
                     out.append(msg)
                     continue
 
-                # Trim oversized text blocks proportionally to fit max_tool_result_size.
-                remaining = max_tool_result_size
+                # Allocate integer shares from cumulative lengths so rounding
+                # cannot exceed the per-result budget across many tiny blocks.
+                seen = allocated = 0
                 new_blocks: List[Any] = []
-                msg_changed = False
-                text_blocks = [
-                    i
-                    for i, b in enumerate(content)
-                    if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
-                ]
-                for idx, block in enumerate(content):
-                    if idx not in text_blocks:
-                        new_blocks.append(block)
-                        continue
-                    raw = block["text"]
-                    share = max(1, int(max_tool_result_size * (len(raw) / text_total)))
-                    budget = min(remaining, share)
-                    new_text, changed = _prune_text(raw, budget, self.head_ratio)
-                    remaining = max(0, remaining - len(new_text))
-                    if changed:
-                        msg_changed = True
-                        new_blocks.append({**block, "text": new_text})
-                    else:
-                        new_blocks.append(block)
+                for block in content:
+                    if (
+                        isinstance(block, dict)
+                        and block.get("type") == "text"
+                        and isinstance(block.get("text"), str)
+                    ):
+                        raw = block["text"]
+                        seen += len(raw)
+                        total_share = max_tool_result_size * seen // text_total
+                        text, changed = _prune_text(raw, total_share - allocated, self.head_ratio)
+                        allocated = total_share
+                        if changed:
+                            block = {**block, "text": text}
+                    new_blocks.append(block)
 
-                if msg_changed:
-                    pruned_count += 1
-                    out.append({**msg, "content": new_blocks})
-                else:
-                    out.append(msg)
+                pruned_count += 1
+                out.append({**msg, "content": new_blocks})
                 continue
 
             out.append(msg)

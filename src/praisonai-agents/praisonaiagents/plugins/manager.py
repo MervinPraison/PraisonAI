@@ -142,11 +142,15 @@ class PluginScope:
     def on_dispose(self, fn: Callable[[], Any]) -> Callable[[], Any]:
         """Register a cleanup callback to run on :meth:`dispose` (LIFO)."""
         with self._lock:
-            if self._disposed:
-                fn()
+            if not self._disposed:
+                self._disposers.append(fn)
                 return fn
-            self._disposers.append(fn)
-            return fn
+        fn()
+        return fn
+
+    def _owns_resources(self) -> bool:
+        with self._lock:
+            return bool(self._disposers or self._children or self._values)
 
     def subscribe(self, bus: Any, callback: Callable[..., Any], event_types: Any = None) -> str:
         """Subscribe *callback* on *bus* and auto-unsubscribe when this scope disposes."""
@@ -191,6 +195,11 @@ class PluginScope:
             disposers = list(self._disposers)
             self._disposers.clear()
             self._values.clear()
+
+        if self.parent is not None:
+            with self.parent._lock:
+                if self in self.parent._children:
+                    self.parent._children.remove(self)
 
         for child in reversed(children):
             try:
@@ -254,64 +263,118 @@ class PluginManager:
         self._registration_allow_list: Optional[frozenset] = None
         self._root_scope = PluginScope("root")
         self._scopes: Dict[str, PluginScope] = {}
-        self._waiting_requires: set = set()
+        self._requested: set[str] = set()
+        self._needs_init: set[str] = set()
+        self._deactivating: Dict[str, PluginScope] = {}
 
     def get_scope(self, name: str) -> PluginScope:
-        """Return (creating if needed) the :class:`PluginScope` owned by plugin *name*."""
+        """Return the current scope owned by plugin *name*."""
         with self._lock:
             scope = self._scopes.get(name)
-            if scope is None or scope.disposed:
+            if scope is None or (scope.disposed and name not in self._initializing):
                 scope = self._root_scope.child(name)
                 self._scopes[name] = scope
             return scope
 
-    def _dispose_scope(self, name: str) -> None:
-        with self._lock:
-            scope = self._scopes.pop(name, None)
-        if scope is not None:
+    def _missing_requires(self, plugin: Plugin) -> bool:
+        return any(
+            not self._enabled.get(name, False)
+            for name in (getattr(plugin.info, "requires", None) or ())
+        )
+
+    def _activate_pending(self) -> None:
+        """Activate requested plugins once their requirements and cleanup permit."""
+        while True:
+            with self._lock:
+                ready = next((
+                    (name, plugin)
+                    for name, plugin in self._plugins.items()
+                    if name in self._requested
+                    and not self._enabled[name]
+                    and name not in self._initializing
+                    and name not in self._deactivating
+                    and not self._missing_requires(plugin)
+                ), None)
+                if ready is None:
+                    return
+                name, plugin = ready
+                if name not in self._needs_init:
+                    self._enabled[name] = True
+                    continue
+                self._initializing.add(name)
+                scope = self.get_scope(name)
+            self._initialize(name, plugin, scope)
+
+    def _initialize(self, name: str, plugin: Plugin, scope: PluginScope) -> bool:
+        # Async user code may call back into the manager from another thread.
+        try:
+            _ResolvingPlugin(plugin).on_init({"manager": self, "scope": scope})
+        except BaseException as error:
+            if isinstance(error, Exception):
+                logger.exception("Failed to initialize plugin %r", name)
+            with self._lock:
+                if self._scopes.get(name) is scope and self._plugins.get(name) is plugin:
+                    del self._plugins[name]
+                    del self._scopes[name]
+                    self._enabled.pop(name, None)
+                    self._initializing.discard(name)
+                    self._requested.discard(name)
+                    self._needs_init.discard(name)
             scope.dispose()
+            if not isinstance(error, Exception):
+                raise
+            return False
 
-    def _missing_requires(self, plugin: Plugin) -> List[str]:
-        reqs = getattr(plugin.info, "requires", None) or ()
-        return [r for r in reqs if not self._enabled.get(r, False)]
-
-    def _cascade_enable_dependents(self, provider_name: str, _visited: Optional[set] = None) -> None:
-        """Activate waiting plugins whose ``requires`` are now all enabled."""
-        visited = _visited if _visited is not None else {provider_name}
         with self._lock:
-            ready = [
-                pname
-                for pname, plug in self._plugins.items()
-                if pname not in visited
-                and pname in self._waiting_requires
-                and not self._enabled.get(pname, False)
-                and provider_name in (getattr(plug.info, "requires", None) or ())
-                and not self._missing_requires(plug)
-            ]
-            for pname in ready:
-                self._waiting_requires.discard(pname)
-                self._enabled[pname] = True
-                visited.add(pname)
-        for pname in ready:
-            logger.info("Auto-enabling plugin '%s' now that required plugins are active", pname)
-            self._cascade_enable_dependents(pname, visited)
+            if self._scopes.get(name) is not scope or self._plugins.get(name) is not plugin:
+                return False
+            self._initializing.discard(name)
+            self._needs_init.discard(name)
+            self._enabled[name] = name in self._requested and not self._missing_requires(plugin)
+            retire_scope = not self._enabled[name] and scope._owns_resources()
+            if retire_scope:
+                self._scopes.pop(name)
+                self._needs_init.add(name)
+                self._deactivating[name] = scope
 
-    def _cascade_disable_dependents(self, dependency_name: str, _visited: Optional[set] = None) -> None:
-        """Disable any enabled plugins whose ``info.requires`` lists *dependency_name*."""
-        visited = _visited if _visited is not None else {dependency_name}
-        with self._lock:
-            dependents = [
-                pname
-                for pname, plug in self._plugins.items()
-                if pname not in visited
-                and self._enabled.get(pname, False)
-                and dependency_name in (getattr(plug.info, "requires", None) or ())
-            ]
-        for dep in dependents:
-            visited.add(dep)
-            logger.info("Disabling plugin '%s' because required plugin '%s' is inactive", dep, dependency_name)
-            self._waiting_requires.add(dep)
-            self._disable_single(dep, visited)
+        if retire_scope:
+            self._dispose_scopes([(name, scope)])
+        _emit_plugin_init(plugin)
+        return True
+
+    def _deactivate_locked(self, name: str) -> List[Tuple[str, PluginScope]]:
+        """Stop dispatch throughout a dependency chain before running disposers."""
+        names = [name]
+        scopes = []
+        for current in names:
+            self._enabled[current] = False
+            names.extend(
+                dependent
+                for dependent, plugin in self._plugins.items()
+                if self._enabled.get(dependent, False)
+                and dependent not in names
+                and current in (getattr(plugin.info, "requires", None) or ())
+            )
+            try:
+                self.unwire_from_hook_registry(current)
+            except Exception:
+                logger.debug("Failed to unwire plugin %r", current, exc_info=True)
+            if current in self._initializing:
+                continue
+            scope = self._scopes.pop(current, None)
+            if scope is not None:
+                if scope._owns_resources():
+                    self._needs_init.add(current)
+                self._deactivating[current] = scope
+                scopes.append((current, scope))
+        return scopes
+
+    def _dispose_scopes(self, scopes: List[Tuple[str, PluginScope]]) -> None:
+        for name, scope in reversed(scopes):
+            scope.dispose()
+            with self._lock:
+                if self._deactivating.get(name) is scope:
+                    self._deactivating.pop(name)
 
     def set_registration_allow_list(
         self, names: Optional[List[str]]
@@ -423,162 +486,89 @@ class PluginManager:
         return delivered
     
     def register(self, plugin: Plugin) -> bool:
-        """
-        Register a plugin.
-        
-        Args:
-            plugin: The plugin to register
-            
-        Returns:
-            True if registered successfully
-        """
+        """Register a plugin and initialize it when its requirements are met."""
         with self._lock:
             try:
                 info = plugin.info
-                if info.name in self._plugins:
-                    logger.warning(f"Plugin '{info.name}' already registered")
+                name = info.name
+                if name in self._plugins:
+                    logger.warning("Plugin %r already registered", name)
                     return False
-
                 reason = core_incompatibility(info.dependencies)
                 if reason:
-                    logger.warning(f"Plugin '{info.name}' disabled: {reason}")
+                    logger.warning("Plugin %r disabled: %s", name, reason)
                     return False
-
-                # Reserve the name but keep it out of dispatch until on_init succeeds.
-                self._plugins[info.name] = plugin
-                self._enabled[info.name] = False
-                self._initializing.add(info.name)
-                default_enabled = self._default_enabled_for_registration(info.name)
-            except Exception as e:
-                logger.error(f"Failed to register plugin: {e}")
+                wanted = self._default_enabled_for_registration(name)
+                deferred = getattr(info, "requires", ()) and (not wanted or self._missing_requires(plugin))
+                self._plugins[name] = plugin
+                self._enabled[name] = False
+                if wanted:
+                    self._requested.add(name)
+                if deferred:
+                    self._needs_init.add(name)
+                    return True
+                self._initializing.add(name)
+                scope = self.get_scope(name)
+            except Exception:
+                logger.exception("Failed to register plugin")
                 return False
 
-        # Initialize outside the lock: an ``async def on_init`` may run on
-        # another thread and call back into this manager.
-        scope = self.get_scope(info.name)
-        try:
-            _ResolvingPlugin(plugin).on_init({"manager": self, "scope": scope})
-
-            activated = False
-            with self._lock:
-                if self._plugins.get(info.name) is not plugin:
-                    logger.warning(f"Plugin '{info.name}' was unregistered during on_init")
-                    self._dispose_scope(info.name)
-                    return False
-                # Publish; an explicit enable()/disable() made during on_init is kept.
-                if info.name in self._initializing:
-                    self._initializing.discard(info.name)
-                    missing = self._missing_requires(plugin) if default_enabled else []
-                    if missing:
-                        logger.info(
-                            "Plugin '%s' registered inactive; waiting on required plugins: %s",
-                            info.name,
-                            missing,
-                        )
-                        self._enabled[info.name] = False
-                        self._waiting_requires.add(info.name)
-                    else:
-                        self._enabled[info.name] = default_enabled
-                        activated = bool(default_enabled)
-
-            if activated:
-                self._cascade_enable_dependents(info.name)
-
-            # Make the initialization observable to the hook system
-            # too. ``plugin.on_init`` is the plugin's *own* callback;
-            # ON_INIT is the runtime event other listeners
-            # (metrics/audit plugins, gateways) subscribe to. Without
-            # this emit the enum member was declared but never fired.
-            _emit_plugin_init(plugin)
-            
-            logger.info(f"Registered plugin: {info.name} v{info.version}")
-            return True
-        except Exception as e:
-            logger.error(f"Failed to register plugin: {e}")
-            # Roll back so a failed plugin is not left half-registered or leaking scope resources.
-            self._dispose_scope(info.name)
-            with self._lock:
-                if self._plugins.get(info.name) is plugin:
-                    del self._plugins[info.name]
-                    self._enabled.pop(info.name, None)
-                    self._initializing.discard(info.name)
-                    self._waiting_requires.discard(info.name)
+        if not self._initialize(name, plugin, scope):
             return False
+        self._activate_pending()
+        logger.info("Registered plugin: %s v%s", name, info.version)
+        return True
 
     def unregister(self, name: str) -> bool:
-        """
-        Unregister a plugin, unwiring hooks, disposing its scope, and cascading
-        deactivation to dependent plugins.
-        
-        Args:
-            name: The plugin name
-            
-        Returns:
-            True if unregistered successfully
-        """
+        """Unregister a plugin, remove its hooks, and dispose its scope."""
         with self._lock:
             plugin = self._plugins.get(name)
             if plugin is None:
                 return False
-            del self._plugins[name]
-            self._enabled.pop(name, None)
+            scopes = self._deactivate_locked(name)
+            initializing_scope = self._scopes.pop(name, None)
+            self._deactivating.pop(name, None)
             self._initializing.discard(name)
-            self._waiting_requires.discard(name)
+            self._requested.discard(name)
+            self._needs_init.discard(name)
+            del self._plugins[name]
+            del self._enabled[name]
 
-        try:
-            self._unwire_plugin(plugin, name)
-        except Exception as e:
-            logger.debug(f"Failed to unwire plugin '{name}' during unregister: {e}")
-
-        self._dispose_scope(name)
-        self._cascade_disable_dependents(name)
-
+        self._dispose_scopes(scopes)
+        if initializing_scope is not None:
+            initializing_scope.dispose()
         try:
             _ResolvingPlugin(plugin).on_shutdown()
-        except Exception as e:
-            logger.warning(f"Error during plugin shutdown: {e}")
+        except Exception as error:
+            logger.warning("Error during plugin shutdown: %s", error)
 
-        # Counterpart to the ON_INIT emit in register(): the plugin is going
-        # away, and a listener that saw it arrive must be able to see it leave.
         _emit_plugin_shutdown(plugin)
+        self._activate_pending()
+        logger.info("Unregistered plugin: %s", name)
+        return True
 
-        logger.info(f"Unregistered plugin: {name}")
-        return True
-    
     def enable(self, name: str) -> bool:
-        """Enable a plugin and auto-enable dependents waiting on it."""
+        """Request activation, waiting for required plugins if necessary."""
         with self._lock:
-            if name not in self._enabled:
+            if name not in self._plugins:
                 return False
-            self._enabled[name] = True
-            self._initializing.discard(name)
-            self._waiting_requires.discard(name)
-        self._cascade_enable_dependents(name)
-        return True
-    
-    def _disable_single(self, name: str, visited: set) -> bool:
-        with self._lock:
-            if name not in self._enabled:
-                return False
-            self._enabled[name] = False
-            self._initializing.discard(name)
-        try:
-            self.unwire_from_hook_registry(name)
-        except Exception as e:
-            logger.debug(f"Failed to unwire plugin '{name}': {e}")
-        self._dispose_scope(name)
-        self._cascade_disable_dependents(name, visited)
-        return True
+            self._requested.add(name)
+            if name in self._initializing:
+                return not self._missing_requires(self._plugins[name])
+        self._activate_pending()
+        return self.is_enabled(name)
 
     def disable(self, name: str) -> bool:
-        """Disable a plugin.
+        """Disable a plugin and suspend dependent plugins until requirements return."""
+        with self._lock:
+            if name not in self._plugins:
+                return False
+            self._requested.discard(name)
+            scopes = self._deactivate_locked(name)
+        self._dispose_scopes(scopes)
+        self._activate_pending()
+        return True
 
-        Also removes any hooks the plugin previously wired into the runtime
-        hook registry, disposes its :class:`PluginScope`, and disables plugins
-        that declare it in ``requires``.
-        """
-        return self._disable_single(name, {name})
-    
     def is_enabled(self, name: str) -> bool:
         """Check if a plugin is enabled."""
         return self._enabled.get(name, False)
@@ -1140,22 +1130,6 @@ class PluginManager:
                     )
         return count
 
-    @staticmethod
-    def _unwire_plugin(plugin: Plugin, name: str) -> int:
-        registry = getattr(plugin, "_wired_into_registry", None)
-        if registry is None:
-            return 0
-        removed = 0
-        for hook_id in getattr(plugin, "_wired_hook_ids", []) or []:
-            if registry.unregister(hook_id):
-                removed += 1
-        try:
-            plugin._wired_into_registry = None
-            plugin._wired_hook_ids = []
-        except Exception:
-            logger.debug("Could not clear wired-hook record on plugin %r", name, exc_info=True)
-        return removed
-
     def unwire_from_hook_registry(self, name: str) -> int:
         """
         Remove a plugin's previously wired hooks from its hook registry.
@@ -1174,7 +1148,19 @@ class PluginManager:
             plugin = self._plugins.get(name)
             if plugin is None:
                 return 0
-            return self._unwire_plugin(plugin, name)
+            registry = getattr(plugin, "_wired_into_registry", None)
+            if registry is None:
+                return 0
+            removed = 0
+            for hook_id in getattr(plugin, "_wired_hook_ids", []) or []:
+                if registry.unregister(hook_id):
+                    removed += 1
+            try:
+                plugin._wired_into_registry = None
+                plugin._wired_hook_ids = []
+            except Exception:
+                logger.debug("Could not clear wired-hook record on plugin %r", name, exc_info=True)
+            return removed
 
 
 def _emit_plugin_init(plugin: Plugin) -> None:

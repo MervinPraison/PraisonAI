@@ -190,3 +190,64 @@ class TestPluginManagerCleanupAndRequires:
         assert mgr.register(_Base()) is True
         assert mgr.is_enabled("base_later") is True
         assert mgr.is_enabled("dep_first") is True
+
+
+def test_required_plugin_scope_starts_and_resumes_with_dependency():
+    from praisonaiagents.bus import EventBus
+    from praisonaiagents.plugins import Plugin, PluginInfo, PluginManager
+
+    manager = PluginManager()
+    bus = EventBus()
+
+    class Consumer(Plugin):
+        info = PluginInfo(name="consumer", requires=["provider"])
+
+        def on_init(self, context):
+            context["scope"].subscribe(bus, lambda event: None)
+
+    class Provider(Plugin):
+        info = PluginInfo(name="provider")
+
+    assert manager.register(Consumer())
+    assert not manager.enable("consumer")
+    assert bus.subscriber_count == 0
+    assert manager.register(Provider())
+    assert bus.subscriber_count == 1
+    assert manager.disable("provider")
+    assert bus.subscriber_count == 0
+    assert manager.enable("provider")
+    assert bus.subscriber_count == 1
+    assert manager.disable("consumer")
+    assert manager.disable("provider")
+    assert manager.enable("provider")
+    assert not manager.is_enabled("consumer")
+    assert bus.subscriber_count == 0
+
+
+def test_failed_init_preserves_replacement_scope():
+    from praisonaiagents.bus import EventBus
+    from praisonaiagents.plugins import Plugin, PluginInfo, PluginManager
+
+    manager = PluginManager()
+    bus = EventBus()
+
+    class Replacement(Plugin):
+        info = PluginInfo(name="example")
+
+        def on_init(self, context):
+            context["scope"].subscribe(bus, lambda event: None)
+
+    replacement = Replacement()
+
+    class Failing(Plugin):
+        info = PluginInfo(name="example")
+
+        def on_init(self, context):
+            assert manager.unregister("example")
+            assert manager.register(replacement)
+            raise RuntimeError("original plugin failed")
+
+    assert not manager.register(Failing())
+    assert manager.get_plugin("example") is replacement
+    assert manager.is_enabled("example")
+    assert bus.subscriber_count == 1

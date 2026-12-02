@@ -82,3 +82,39 @@ class TestDefaultToolResultPruner:
         pruned, count = default_compactor._prune_tool_results(msgs)
         assert count == 1
         assert len(pruned[0]["content"]) <= default_compactor.config.max_tool_result_size
+
+
+def test_multimodal_text_blocks_share_one_budget():
+    from praisonaiagents.compaction import DefaultToolResultPruner
+
+    blocks = [{"type": "text", "text": "a" * 10} for _ in range(5)]
+    messages = [{"role": "tool", "content": blocks}]
+    pruned, count = DefaultToolResultPruner().prune(messages, 2)
+    assert count == 1
+    assert sum(len(block["text"]) for block in pruned[0]["content"]) == 2
+    assert all(block["text"] == "a" * 10 for block in blocks)
+
+
+@pytest.mark.parametrize("strategy", ["summarize", "llm_summarize", "sliding"])
+def test_default_pruner_preserves_recent_tool_pair(strategy, monkeypatch):
+    from praisonaiagents.compaction import CompactionConfig, ContextCompactor
+
+    compactor = ContextCompactor(
+        config=CompactionConfig(max_tokens=20, target_tokens=10, preserve_recent=1),
+        strategy=strategy,
+    )
+    old_tool = {"role": "tool", "content": "old" * 300}
+    recent_answer = {"role": "tool", "content": "new" * 300, "tool_call_id": "1"}
+    recent_call = {"role": "assistant", "tool_calls": [{"id": "1"}]}
+
+    if strategy == "llm_summarize":
+        def summarize(messages, focus_topic):
+            assert len(messages[0]["content"]) == 500
+            return messages[1:]
+
+        monkeypatch.setattr(compactor, "_llm_summarize", summarize)
+
+    compacted, result = compactor.compact([old_tool, recent_call, recent_answer])
+    assert compacted[-2:] == [recent_call, recent_answer]
+    assert compacted[-1] is recent_answer
+    assert result.tool_results_pruned == (1 if strategy == "llm_summarize" else 0)

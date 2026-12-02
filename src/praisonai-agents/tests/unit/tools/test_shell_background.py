@@ -238,3 +238,32 @@ def test_auto_background_honors_cancel_event(monkeypatch):
     assert result["success"] is False
     assert result.get("interrupted") is True
     assert not tools._background
+
+
+def test_auto_background_foreground_retains_stderr():
+    tools = ShellTools()
+    result = _run(
+        tools,
+        f'{sys.executable} -c "import sys; print(123); print(456, file=sys.stderr)"',
+        timeout=5,
+        auto_background_after=2,
+    )
+    assert result["success"] is True
+    assert result["stdout"].strip() == "123"
+    assert result["stderr"].strip() == "456"
+
+
+def test_auto_background_equal_timeout_terminates_process():
+    tools = ShellTools()
+    result = _run(
+        tools,
+        f'{sys.executable} -c "import time; time.sleep(10)"',
+        timeout=1,
+        auto_background_after=1,
+    )
+    try:
+        assert result.get("timed_out") is True
+        assert not tools._background
+    finally:
+        if result.get("process_id"):
+            tools.stop_command(result["process_id"])
