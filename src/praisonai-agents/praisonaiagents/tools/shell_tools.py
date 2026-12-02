@@ -486,7 +486,10 @@ class ShellTools:
             foreground_limit = auto_background_after if timeout is None else min(auto_background_after, timeout)
             deadline = started + foreground_limit
             cancel_event = self._current_cancel_event()
-            if _tool_progress_sink.get() is None:
+            report_progress = _tool_progress_sink.get() is not None
+            progress_offsets = {}
+            progress_chunk_size = 4096
+            if not report_progress:
                 cancelled = self._wait_for_process(process, deadline, cancel_event)
             else:
                 with (
@@ -495,7 +498,8 @@ class ShellTools:
                 ):
                     def report_output():
                         for name, stream in (("stdout", stdout), ("stderr", stderr)):
-                            if chunk := stream.read(4096):
+                            if chunk := stream.read(progress_chunk_size):
+                                progress_offsets[name] = progress_offsets.get(name, 0) + len(chunk)
                                 emit_tool_progress(chunk, metadata={"stream": name})
 
                     cancelled = self._wait_for_process(process, deadline, cancel_event, report_output)
@@ -524,9 +528,12 @@ class ShellTools:
             }
             for stream, path in (("stdout", log_path), ("stderr", stderr_path)):
                 with open(path, encoding="utf-8", errors="replace") as output:
-                    result[stream], artifact = self._handle_overflow(
-                        output.read(), stream, max_output_size, spill, spill_dir
-                    )
+                    content = output.read()
+                if report_progress and not cancelled and not running:
+                    start = progress_offsets.get(stream, 0)
+                    for offset in range(start, len(content), progress_chunk_size):
+                        emit_tool_progress(content[offset:offset + progress_chunk_size], metadata={"stream": stream})
+                result[stream], artifact = self._handle_overflow(content, stream, max_output_size, spill, spill_dir)
                 if artifact:
                     result[f"{stream}_artifact"] = artifact
             if cancelled or running:
@@ -558,12 +565,20 @@ class ShellTools:
                 return False
             time.sleep(min(0.05, remaining))
 
-    def _background_output(self, log_path, stderr_path, max_bytes):
+    def _background_output(self, log_path, stderr_path, max_bytes, tail=None):
+        if tail is not None and tail <= 0:
+            return ""
         if stderr_path is None:
-            return self._read_log_tail(log_path, max_bytes)
+            stdout = self._read_log_tail(log_path, max_bytes)
+            return stdout if tail is None else "\n".join(stdout.splitlines()[-tail:])
         stdout = self._read_log_tail(log_path, max_bytes // 2)
         stderr = self._read_log_tail(stderr_path, max_bytes - max_bytes // 2)
-        return "\n".join(filter(None, (stdout.rstrip("\n"), stderr)))
+        if tail is None:
+            return "\n".join(filter(None, (stdout.rstrip("\n"), stderr)))
+        stdout_lines, stderr_lines = stdout.splitlines(), stderr.splitlines()
+        stdout_limit = min(len(stdout_lines), max((tail + 1) // 2, tail - len(stderr_lines)))
+        stderr_limit = min(len(stderr_lines), tail - stdout_limit)
+        return "\n".join(stdout_lines[len(stdout_lines) - stdout_limit:] + stderr_lines[len(stderr_lines) - stderr_limit:])
 
     @staticmethod
     def _unlink_quietly(path: str) -> None:
@@ -592,7 +607,8 @@ class ShellTools:
 
         Args:
             process_id: The process_id returned by execute_command
-            tail: Number of most recent output lines to return
+            tail: Maximum output lines to return. Automatically backgrounded
+                commands share the line budget between stdout and stderr.
             wait: Optional bounded wait in seconds (0 = non-blocking poll)
 
         Returns:
@@ -608,15 +624,14 @@ class ShellTools:
             self._wait_for_process(process, time.monotonic() + wait, self._current_cancel_event())
         exit_code = process.poll()
         # Both streams are bounded even when a detached command is chatty.
-        data = self._background_output(entry["log_path"], entry["stderr_path"], 64 * 1024)
-        lines = data.splitlines()[-tail:] if tail > 0 else []
+        output = self._background_output(entry["log_path"], entry["stderr_path"], 64 * 1024, tail=tail)
         return {
             'success': exit_code in (None, 0),
             'process_id': process_id,
             'pid': process.pid,
             'status': 'running' if exit_code is None else 'exited',
             'exit_code': exit_code,
-            'output': "\n".join(lines),
+            'output': output,
             'log_file': entry["log_path"],
             **({"stderr_log_file": entry["stderr_path"]} if entry["stderr_path"] else {}),
         }

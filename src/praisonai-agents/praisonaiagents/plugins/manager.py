@@ -542,6 +542,9 @@ class PluginManager:
                 if name in self._plugins:
                     logger.warning("Plugin %r already registered", name)
                     return False
+                if name in (getattr(info, "requires", None) or ()):
+                    logger.warning("Plugin %r cannot require itself", name)
+                    return False
                 reason = core_incompatibility(info.dependencies)
                 if reason:
                     logger.warning("Plugin %r disabled: %s", name, reason)

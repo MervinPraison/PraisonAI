@@ -167,16 +167,22 @@ def test_kill_tree_windows_without_psutil_still_kills_when_taskkill_fails(monkey
     process.kill.assert_called_once()
 
 
-def test_auto_background_fast_command_returns_foreground():
+def test_auto_background_fast_command_returns_foreground(monkeypatch, tmp_path):
+    from praisonaiagents.streaming.events import tool_progress_channel
+
     tools = ShellTools()
-    result = _run(
-        tools,
-        f'{sys.executable} -c "print(\'fast-ok\')"',
-        auto_background_after=5.0,
-    )
+    stdout, stderr = tmp_path / "stdout.log", tmp_path / "stderr.log"
+    stdout.write_text("fast-ok" * 1000 + "\n")
+    stderr.write_text("")
+    process = SimpleNamespace(pid=12345, poll=lambda: 0, returncode=0)
+    monkeypatch.setattr(tools, "_spawn_logged_process", lambda *a, **kw: (process, str(stdout), str(stderr)))
+    progress = []
+    with tool_progress_channel(progress.append):
+        result = _run(tools, "echo example", auto_background_after=5.0)
     assert result["success"] is True
     assert result["exit_code"] == 0
-    assert "fast-ok" in result["stdout"]
+    assert result["stdout"] == "fast-ok" * 1000 + "\n"
+    assert "".join(event.content for event in progress) == result["stdout"]
     assert not result.get("backgrounded")
     assert not tools._background
 
@@ -230,10 +236,12 @@ def test_auto_background_slow_command_demotes_and_waits_cleanly(monkeypatch, tmp
         assert waiting["status"] == "running"
         assert clock == pytest.approx(0.5)
 
+        stderr.write_text("warning 1\nwarning 2\nwarning 3\n")
         final = tools.get_command_output(result["process_id"], wait=3.0)
         assert final["status"] == "exited"
         assert final["exit_code"] == 0
-        assert final["output"] == "step1\nstep2\nwarning"
+        assert final["output"] == "step1\nstep2\nwarning 1\nwarning 2\nwarning 3"
+        assert tools.get_command_output(result["process_id"], tail=2)["output"] == "step2\nwarning 3"
         assert clock == pytest.approx(1.0)
     finally:
         clock = 1.0

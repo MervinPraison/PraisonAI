@@ -332,6 +332,22 @@ def test_deferred_plugin_can_unregister_without_initializing():
     assert events == ["dispose"]
 
 
+def test_self_required_plugin_is_rejected_and_does_not_block_shutdown():
+    from praisonaiagents.plugins import Plugin, PluginInfo, PluginManager
+
+    class Invalid(Plugin):
+        info = PluginInfo(name="invalid", requires=["invalid"])
+
+    class Valid(Plugin):
+        info = PluginInfo(name="valid")
+
+    manager = PluginManager()
+    assert not manager.register(Invalid())
+    assert manager.register(Valid())
+    manager.shutdown()
+    assert manager.list_plugins() == []
+
+
 def test_interrupted_cleanup_finishes_callbacks_and_allows_reenable():
     from praisonaiagents.plugins import Plugin, PluginInfo, PluginManager
 
