@@ -869,3 +869,219 @@ async def test_slow_owner_eviction_does_not_reorder_observer_stream_chunks():
         owner_ws.send_gate.set()
         for cid in ("owner", "viewer"):
             await gw._teardown_client_conn(cid)
+
+
+@pytest.mark.asyncio
+async def test_join_snapshot_branch_replays_tail_events_recorded_during_paused_snapshot_send():
+    """When legacy ``join`` enters the ``resync_required`` snapshot branch while
+    a turn is active and the turn completes while the snapshot send is paused,
+    the tail flush anchored at ``snapshot['event_cursor']`` replays the final
+    answer before live delivery rebinds."""
+    agent = _PausingStreamingAgent()
+    gw = WebSocketGateway(
+        config=GatewayConfig(
+            session_config=SessionConfig(persist=False, resume_window=60)
+        )
+    )
+    gw._agents["a1"] = agent
+
+    ws1 = _CaptureWS()
+    gw._clients["c-1"] = ws1
+    await gw._handle_client_message("c-1", {"type": "join", "agent_id": "a1"})
+    sid = (await ws1.next_frame())["session_id"]
+    session = gw.get_session(sid)
+    assert session is not None
+
+    await gw._handle_client_message("c-1", {"type": "message", "content": "first turn"})
+    await asyncio.wait_for(agent.first_turn_paused.wait(), timeout=2.0)
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while sum(1 for f in ws1.sent if _extract_token(f) is not None) < 3:
+        assert asyncio.get_running_loop().time() < deadline
+        await asyncio.sleep(0.01)
+
+    # Trim older events so ``since=0`` triggers ``resync_required=True`` on join.
+    session._events = session._events[-1:]
+    assert session.check_resync_required(0) is True
+
+    gw._clients.pop("c-1", None)
+    gw._release_client_session("c-1")
+    assert gw.get_session(sid) is session
+
+    snapshot_send_paused = asyncio.Event()
+    release_snapshot_send = asyncio.Event()
+
+    class _PausingSnapshotWS(_CaptureWS):
+        async def send_json(self, data: Dict[str, Any]) -> None:
+            if data.get("type") == "snapshot":
+                snapshot_send_paused.set()
+                await release_snapshot_send.wait()
+            await super().send_json(data)
+
+    ws2 = _PausingSnapshotWS()
+    gw._clients["c-2"] = ws2
+    join_task = asyncio.create_task(
+        gw._handle_client_message(
+            "c-2", {"type": "join", "agent_id": "a1", "session_id": sid, "since": 0}
+        )
+    )
+    await asyncio.wait_for(snapshot_send_paused.wait(), timeout=2.0)
+
+    # Let the already-running turn complete while the snapshot send is paused.
+    agent.release_first_turn.set()
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while session._is_executing:
+        assert asyncio.get_running_loop().time() < deadline
+        await asyncio.sleep(0.01)
+
+    # Resume snapshot delivery; tail flush must replay tok-4 and the final answer.
+    release_snapshot_send.set()
+    await asyncio.wait_for(join_task, timeout=2.0)
+
+    snapshots = [f for f in ws2.sent if f.get("type") == "snapshot"]
+    assert len(snapshots) == 1
+    assert all(
+        m.get("content") != "answer:first turn"
+        for m in snapshots[0]["state"]["messages"]
+    )
+    replayed_tokens = [
+        tok
+        for f in ws2.sent
+        if f.get("type") == "replay" and (tok := _extract_token(f)) is not None
+    ]
+    replayed_finals = [
+        fin
+        for f in ws2.sent
+        if f.get("type") == "replay" and (fin := _extract_final(f)) is not None
+    ]
+    assert replayed_tokens == ["tok-4"]
+    assert replayed_finals == ["answer:first turn"]
+    assert session._client_id == "c-2"
+
+    # Subsequent queued turn executes cleanly after rebinding.
+    await gw._handle_client_message("c-2", {"type": "message", "content": "second turn"})
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while True:
+        remaining = deadline - asyncio.get_running_loop().time()
+        assert remaining > 0
+        frame = await ws2.next_frame(timeout=remaining)
+        if _extract_final(frame) == "answer:second turn":
+            break
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("handshake_type", ["hello", "join"])
+async def test_reconnect_replay_paces_for_healthy_client_with_small_outbound_queue(
+    handshake_type: str,
+):
+    """A healthy reconnecting client whose bounded outbound queue is smaller
+    than the retained backlog receives every replayed event in order without
+    tripping slow-consumer eviction."""
+    gw = WebSocketGateway(
+        config=GatewayConfig(
+            session_config=SessionConfig(persist=False, resume_window=60),
+            max_queued_frames=2,
+        )
+    )
+    gw._agents["a1"] = object()
+
+    session = gw.create_session("a1", client_id="c-1")
+    sid = session.session_id
+    gw._client_sessions["c-1"] = sid
+    for idx in range(1, 12):
+        session.add_event(
+            GatewayEvent(
+                type=EventType.TOKEN_STREAM,
+                data={"content": f"chunk-{idx}", "session_id": sid},
+                source="a1",
+                target="c-1",
+            )
+        )
+
+    ws2 = _CaptureWS()
+    gw._clients["c-2"] = ws2
+    gw._register_client_conn("c-2", ws2)
+    try:
+        await asyncio.wait_for(
+            gw._handle_client_message(
+                "c-2",
+                {
+                    "type": handshake_type,
+                    "agent_id": "a1",
+                    "session_id": sid,
+                    "since": 1,
+                },
+            ),
+            timeout=3.0,
+        )
+
+        # Wait for the bounded writer task to flush all 11 frames (ack + 10 replays).
+        deadline = asyncio.get_running_loop().time() + 2.0
+        while len(ws2.sent) < 11:
+            assert asyncio.get_running_loop().time() < deadline
+            await asyncio.sleep(0.01)
+
+        assert "c-2" in gw._clients
+        assert session._client_id == "c-2"
+        expected_ack = "hello_ok" if handshake_type == "hello" else "joined"
+        assert ws2.sent[0]["type"] == expected_ack
+        replayed = [
+            _extract_token(f) for f in ws2.sent[1:] if f.get("type") == "replay"
+        ]
+        assert replayed == [f"chunk-{idx}" for idx in range(2, 12)]
+    finally:
+        await gw._teardown_client_conn("c-2")
+
+
+@pytest.mark.asyncio
+async def test_reconnect_replay_still_evicts_stalled_slow_consumer():
+    """Replay pacing stays bounded: a genuinely stalled client whose outbound
+    queue never drains times out and is evicted instead of hanging the server."""
+    gw = WebSocketGateway(
+        config=GatewayConfig(
+            session_config=SessionConfig(persist=False, resume_window=60),
+            max_queued_frames=2,
+        )
+    )
+    gw._replay_pace_timeout = 0.05
+    gw._agents["a1"] = object()
+
+    session = gw.create_session("a1", client_id="c-1")
+    sid = session.session_id
+    gw._client_sessions["c-1"] = sid
+    for idx in range(1, 7):
+        session.add_event(
+            GatewayEvent(
+                type=EventType.TOKEN_STREAM,
+                data={"content": f"chunk-{idx}", "session_id": sid},
+                source="a1",
+                target="c-1",
+            )
+        )
+
+    class _StalledWS:
+        def __init__(self) -> None:
+            self.gate = asyncio.Event()
+            self.closed = False
+
+        async def send_json(self, data: Dict[str, Any]) -> None:
+            await self.gate.wait()
+
+        async def close(self, code: int | None = None, reason: str | None = None) -> None:
+            self.closed = True
+
+    stalled_ws = _StalledWS()
+    gw._clients["c-stalled"] = stalled_ws
+    gw._register_client_conn("c-stalled", stalled_ws)
+    try:
+        await asyncio.wait_for(
+            gw._handle_client_message(
+                "c-stalled",
+                {"type": "hello", "agent_id": "a1", "session_id": sid, "since": 0},
+            ),
+            timeout=2.0,
+        )
+        assert "c-stalled" not in gw._clients
+        assert stalled_ws.closed is True
+    finally:
+        stalled_ws.gate.set()
+        await gw._teardown_client_conn("c-stalled")

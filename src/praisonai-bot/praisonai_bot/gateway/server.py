@@ -463,6 +463,7 @@ class _ClientConn:
         "buffered_bytes",
         "_task",
         "_closed",
+        "_space_event",
     )
 
     def __init__(
@@ -482,6 +483,7 @@ class _ClientConn:
         self.buffered_bytes = 0
         self._task: Optional[asyncio.Task] = None
         self._closed = False
+        self._space_event: Optional[asyncio.Event] = None
 
     @staticmethod
     def _frame_size(data: Any) -> int:
@@ -540,6 +542,43 @@ class _ClientConn:
         self.buffered_bytes += size
         return True
 
+    async def offer_paced(self, data: Any, *, timeout: float = 5.0) -> bool:
+        """Enqueue a replay frame, waiting boundedly for drain space if full.
+
+        Preserves non-blocking ``offer`` semantics for live traffic while
+        allowing a healthy reconnecting client with an outbound queue smaller
+        than its retained replay backlog to drain instead of tripping spurious
+        slow-consumer eviction.
+        """
+        if self.offer(data):
+            return True
+        if self._closed:
+            return False
+        size = self._frame_size(data)
+        if self.max_buffered_bytes > 0 and size > self.max_buffered_bytes:
+            return False
+        deadline = time.monotonic() + timeout
+        while not self._closed:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            event = self._space_event
+            if event is None:
+                event = asyncio.Event()
+                self._space_event = event
+            event.clear()
+            if self.offer(data):
+                return True
+            if self._closed:
+                return False
+            try:
+                await asyncio.wait_for(event.wait(), timeout=remaining)
+            except asyncio.TimeoutError:
+                return self.offer(data)
+            if self.offer(data):
+                return True
+        return False
+
     async def _drain(self) -> None:
         """Drain queued frames to the websocket one at a time."""
         try:
@@ -562,6 +601,8 @@ class _ClientConn:
                     break
                 finally:
                     self.buffered_bytes = max(0, self.buffered_bytes - size)
+                    if self._space_event is not None:
+                        self._space_event.set()
                 self._queue.task_done()
         except asyncio.CancelledError:  # pragma: no cover - shutdown path
             raise
@@ -571,6 +612,8 @@ class _ClientConn:
         if self._closed:
             return
         self._closed = True
+        if self._space_event is not None:
+            self._space_event.set()
         try:
             self._queue.put_nowait((None, 0))
         except Exception:
@@ -4489,32 +4532,39 @@ class WebSocketGateway:
                 "cursor": result.cursor,
             })
             
-            # Replay missed events if any
+            # Replay missed events if any (paced against bounded outbound queue)
             last_replayed_cursor = (
                 since_cursor if since_cursor is not None else pre_handshake_cursor
             )
+            replay_ok = True
             for event in replay_events:
-                await self._send_to_client(client_id, {
+                if not await self._send_replay_frame(client_id, {
                     "type": "replay",
                     "event": event.to_dict(),
-                })
-                if event.sequence is not None:
-                    last_replayed_cursor = event.sequence
+                }):
+                    replay_ok = False
+                    break
+                seq = event.sequence if event.sequence is not None else event.data.get("cursor")
+                if isinstance(seq, int):
+                    last_replayed_cursor = seq
 
             # Flush any events recorded by an active turn while awaiting
             # ``hello_ok``/replay sends before handing live delivery to this client.
-            if was_executing:
-                while True:
+            if was_executing and replay_ok:
+                while replay_ok:
                     tail_events = session.get_events_since(last_replayed_cursor)
                     if not tail_events:
                         break
                     for event in tail_events:
-                        await self._send_to_client(client_id, {
+                        if not await self._send_replay_frame(client_id, {
                             "type": "replay",
                             "event": event.to_dict(),
-                        })
-                        if event.sequence is not None:
-                            last_replayed_cursor = event.sequence
+                        }):
+                            replay_ok = False
+                            break
+                        seq = event.sequence if event.sequence is not None else event.data.get("cursor")
+                        if isinstance(seq, int):
+                            last_replayed_cursor = seq
 
             if hasattr(session, '_client_id'):
                 if not client_was_connected or client_id in self._clients:
@@ -4702,15 +4752,23 @@ class WebSocketGateway:
                     "health": self.health(),  # Health status
                 })
                 
+                replay_ok = True
                 if resync_required:
-                    # Send authoritative snapshot instead of partial replay
+                    # Send authoritative snapshot instead of partial replay,
+                    # anchoring the active-turn tail flush to the snapshot's
+                    # event cursor so events recorded while sending the
+                    # snapshot are still replayed before live delivery rebinds.
                     snapshot = session.get_snapshot()
-                    await self._send_to_client(client_id, {
+                    last_replayed_cursor = snapshot.get(
+                        "event_cursor", pre_handshake_cursor
+                    )
+                    if not await self._send_replay_frame(client_id, {
                         "type": "snapshot",
                         "state": snapshot,
-                    })
+                    }):
+                        replay_ok = False
                 else:
-                    # Replay missed events if any
+                    # Replay missed events if any (paced against bounded outbound queue)
                     last_replayed_cursor = (
                         since_cursor if since_cursor is not None else pre_handshake_cursor
                     )
@@ -4718,28 +4776,35 @@ class WebSocketGateway:
                         event_data = event.to_dict()
                         # Include top-level sequence number from the cursor
                         seq = event.data.get('cursor', 0)
-                        await self._send_to_client(client_id, {
+                        if not await self._send_replay_frame(client_id, {
                             "type": "replay",
                             "event": event_data,
                             "seq": seq,
-                        })
-                        if event.sequence is not None:
-                            last_replayed_cursor = event.sequence
-                    if was_executing:
-                        while True:
-                            tail_events = session.get_events_since(last_replayed_cursor)
-                            if not tail_events:
+                        }):
+                            replay_ok = False
+                            break
+                        cur = event.sequence if event.sequence is not None else event.data.get("cursor")
+                        if isinstance(cur, int):
+                            last_replayed_cursor = cur
+
+                if was_executing and replay_ok:
+                    while replay_ok:
+                        tail_events = session.get_events_since(last_replayed_cursor)
+                        if not tail_events:
+                            break
+                        for event in tail_events:
+                            event_data = event.to_dict()
+                            seq = event.data.get('cursor', 0)
+                            if not await self._send_replay_frame(client_id, {
+                                "type": "replay",
+                                "event": event_data,
+                                "seq": seq,
+                            }):
+                                replay_ok = False
                                 break
-                            for event in tail_events:
-                                event_data = event.to_dict()
-                                seq = event.data.get('cursor', 0)
-                                await self._send_to_client(client_id, {
-                                    "type": "replay",
-                                    "event": event_data,
-                                    "seq": seq,
-                                })
-                                if event.sequence is not None:
-                                    last_replayed_cursor = event.sequence
+                            cur = event.sequence if event.sequence is not None else event.data.get("cursor")
+                            if isinstance(cur, int):
+                                last_replayed_cursor = cur
 
                 if hasattr(session, '_client_id'):
                     if not client_was_connected or client_id in self._clients:
@@ -6213,6 +6278,35 @@ class WebSocketGateway:
             await ws.send_json(data)
         except Exception as e:
             logger.error(f"Error sending to client {client_id}: {e}")
+
+    async def _send_replay_frame(
+        self,
+        client_id: str,
+        data: Dict[str, Any],
+        *,
+        timeout: Optional[float] = None,
+    ) -> bool:
+        """Send a replay/snapshot frame paced against bounded queue capacity.
+
+        Returns ``True`` if admitted or sent, ``False`` if the client is gone
+        or remained full past ``timeout`` and was evicted.
+        """
+        conn = self._client_conns.get(client_id)
+        if conn is not None:
+            if client_id not in self._clients:
+                return False
+            pace_timeout = (
+                float(getattr(self, "_replay_pace_timeout", 5.0))
+                if timeout is None
+                else timeout
+            )
+            if await conn.offer_paced(dict(data), timeout=pace_timeout):
+                return True
+            if client_id in self._clients:
+                await self._evict_slow_consumer(client_id)
+            return False
+        await self._send_to_client(client_id, data)
+        return True
 
     async def _send_to_client(self, client_id: str, data: Dict[str, Any]) -> None:
         """Send data to a specific client through its bounded outbound queue."""
