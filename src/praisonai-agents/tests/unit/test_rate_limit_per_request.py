@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, PropertyMock, patch
 import pytest
 
 from praisonaiagents import Agent, ExecutionConfig
+from praisonaiagents.compaction.strategy import CompactionStrategy
 from praisonaiagents.llm.openai_client import OpenAIClient
 from praisonaiagents.model_harness import ScriptedModel
 
@@ -98,6 +99,33 @@ def test_native_tool_rounds_take_one_token_per_provider_request(entry, sync_only
     assert limiter.sync_acquires == (2 if entry == "chat" else 0)
     internal = {"rate_limiter", "_use_sync_rate_limiter", "_before_request"}
     assert all(internal.isdisjoint(call.kwargs) for call in create.await_args_list)
+
+
+def test_sync_chat_compaction_uses_sync_rate_limiter():
+    create = AsyncMock(return_value=_response())
+    limiter = _Limiter()
+    agent = Agent(
+        model="gpt-4o-mini", instructions="Check status", output="silent",
+        execution=ExecutionConfig(
+            rate_limiter=limiter, context_compaction=True, max_context_tokens=50,
+            compaction_strategy=CompactionStrategy.LLM_SUMMARIZE,
+        ),
+    )
+    for _ in range(6):
+        agent.chat_history.extend([
+            {"role": "user", "content": "previous question " * 40},
+            {"role": "assistant", "content": "previous answer " * 40},
+        ])
+    with (
+        patch.object(OpenAIClient, "_use_responses_api", return_value=False),
+        patch.object(
+            OpenAIClient, "async_client", new_callable=PropertyMock, return_value=_provider(create)
+        ),
+    ):
+        assert agent.chat("Check status", stream=False) == "done"
+
+    assert create.await_count == limiter.sync_acquires == 2
+    assert limiter.async_acquires == 0
 
 
 @pytest.mark.parametrize("entry", ["chat", "achat", "achat_legacy"])

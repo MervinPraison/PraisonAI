@@ -2648,7 +2648,7 @@ Your Role: {self.role}"""
             error_message=str(exc), operation=operation, delay_seconds=delay, attempt=retry_depth,
         )
 
-    def _loop_usage_kwargs(self):
+    def _loop_usage_kwargs(self, *, sync_rate_limit=False):
         """OpenAI-client route: have the tool loop report each earlier call (F-07).
 
         The loop makes one billed request per tool round; the agent records the
@@ -2662,6 +2662,8 @@ Your Role: {self.role}"""
         rate_limiter = getattr(self, "_rate_limiter", None)
         if rate_limiter is not None:
             kwargs["rate_limiter"] = rate_limiter
+            if sync_rate_limit:
+                kwargs["_use_sync_rate_limiter"] = True
         return kwargs
 
     def _extract_llm_usage(self, response, model=None):
@@ -3525,6 +3527,7 @@ Your Role: {self.role}"""
         emit_events=True,
         _dispatcher=None,
         cancel_token=None,
+        _sync_rate_limit=False,
     ):
         """
         Execute unified async chat completion using composition instead of runtime class mutation.
@@ -3618,7 +3621,7 @@ Your Role: {self.role}"""
             if stream_callback is None and hasattr(self, 'stream_emitter'):
                 stream_callback = getattr(self.stream_emitter, 'emit', None)
             final_response = await dispatcher.achat_completion(
-                **self._loop_usage_kwargs(),
+                **self._loop_usage_kwargs(sync_rate_limit=_sync_rate_limit),
                 cancel_token=cancel_token,
                 messages=messages,
                 tools=tools,
@@ -7066,7 +7069,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         finally:
             _stream_traced_agent.reset(_traced)
 
-    def _create_llm_summarize_function(self):
+    def _create_llm_summarize_function(self, *, sync_rate_limit=False):
         """
         Create an async LLM summarization function for context compaction.
         
@@ -7086,6 +7089,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     tools=None,  # No tools for summarization
                     stream=False,  # No streaming for internal summarization
                     emit_events=False,  # Don't emit events for internal calls
+                    _sync_rate_limit=sync_rate_limit,
                 )
                 
                 # Extract the content from response using existing method
@@ -7148,7 +7152,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             _llm_fn = None
             if _strategy == CompactionStrategy.LLM_SUMMARIZE:
                 try:
-                    _llm_fn = self._create_llm_summarize_function()
+                    _llm_fn = self._create_llm_summarize_function(sync_rate_limit=True)
                 except Exception as e:
                     logger.warning(f"Failed to create LLM summarize function: {e}")
             
