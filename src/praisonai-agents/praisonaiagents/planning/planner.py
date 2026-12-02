@@ -326,46 +326,41 @@ Provide a concise analysis that will help in creating an implementation plan.'''
                 steps=[PlanStep(description=response[:500])]
             )
     
+    def _format_planning_prompt(self, request, agents, tasks, context):
+        prompt = self.PLANNING_PROMPT.format(
+            request=request,
+            agents_info=self._format_agents_info(agents),
+            tasks_info=self._format_tasks_info(tasks),
+            context=context or "No additional context provided",
+        )
+        if self.verbose >= 2:
+            logger.info(f"Creating plan for: {request[:100]}...")
+        return prompt
+
+    def _parse_logged_plan(self, response) -> Plan:
+        plan = self._parse_plan_response(response)
+        if self.verbose >= 1:
+            logger.info(f"Created plan '{plan.name}' with {len(plan.steps)} steps")
+        return plan
+
     async def create_plan(
         self,
         request: str,
         agents: List['Agent'],
         tasks: Optional[List['Task']] = None,
         context: Optional[str] = None,
-        *,
-        cancel_token=None,
-        hook_owner=None,
-        tools=None,
     ) -> Plan:
-        """
-        Create an implementation plan for the given request.
-        
-        Args:
-            request: The user's request or goal
-            agents: List of available agents
-            tasks: Optional list of predefined tasks
-            context: Optional additional context
-            cancel_token: Optional cancellation token for model and tool calls
-            hook_owner: Agent whose BEFORE_LLM hooks apply to this request
-            tools: Optional run-level restriction on configured research tools
-            
-        Returns:
-            Plan instance with steps
-        """
+        """Create an implementation plan for the request using the configured model."""
+        llm = self._get_llm()
+        prompt = self._format_planning_prompt(request, agents, tasks, context)
+        return self._parse_logged_plan(await llm.get_response_async(prompt))
+
+    async def _create_plan_for_agent(self, request: str, *, hook_owner, cancel_token=None, tools=None) -> Plan:
+        """Plan a single-Agent run with its hooks, budget, and optional research tools."""
         from ..agent.run_outcome import PROVIDER_BLOCK_REASONS
         from ..errors import BudgetExceededError
 
-        # Format the prompt
-        prompt = self.PLANNING_PROMPT.format(
-            request=request,
-            agents_info=self._format_agents_info(agents),
-            tasks_info=self._format_tasks_info(tasks),
-            context=context or "No additional context provided"
-        )
-        
-        if self.verbose >= 2:
-            logger.info(f"Creating plan for: {request[:100]}...")
-            
+        prompt = self._format_planning_prompt(request, [hook_owner], None, None)
         agent = self._get_agent() if tools is None or tools else None
         kwargs = {"cancel_token": cancel_token} if cancel_token is not None else {}
         if agent is not None and tools is not None:
@@ -379,47 +374,30 @@ Provide a concise analysis that will help in creating an implementation plan.'''
             else:
                 agent = None
         if agent is not None:
-            if hook_owner is None:
-                response = await agent.achat(prompt, **kwargs)
-            else:
-                response, blocked = await agent._achat_planned_prompt(prompt, hook_owner=hook_owner, **kwargs)
-                if blocked:
-                    raise _PlanningResponseStopped()
-                if response is None and isinstance(agent._last_error, BudgetExceededError):
-                    raise agent._last_error
+            response, blocked = await agent._achat_planned_prompt(prompt, hook_owner=hook_owner, **kwargs)
+            if blocked:
+                raise _PlanningResponseStopped()
+            if response is None and isinstance(agent._last_error, BudgetExceededError):
+                raise agent._last_error
             stop_reason = agent.last_stop_reason
         else:
-            if hook_owner is not None:
-                request_kwargs, blocked = await hook_owner._aprepare_custom_llm_request({"prompt": prompt})
-                if blocked:
-                    raise _PlanningResponseStopped()
-                prompt = request_kwargs.pop("prompt")
-                kwargs.update(request_kwargs)
+            request_kwargs, blocked = await hook_owner._aprepare_custom_llm_request({"prompt": prompt})
+            if blocked:
+                raise _PlanningResponseStopped()
             llm = self._get_llm()
-            if hook_owner is None:
-                response = await llm.get_response_async(prompt, **kwargs)
-            else:
-                # Planning needs the complete plan. Use the non-streamed
-                # response so providers report the usage with the result.
-                llm_request = {"prompt": prompt, "stream": False, **kwargs}
-                hook_owner._require_budget_for_messages(
-                    hook_owner._custom_llm_hook_messages(llm_request),
-                    getattr(llm, "max_tokens", None),
-                )
-                with hook_owner._llm_usage_sink(llm, model=self.llm_model):
-                    response = await llm.get_response_async(**llm_request)
+            # Planning needs the complete plan and its usage in one response.
+            llm_request = {"stream": False, **kwargs, **request_kwargs}
+            hook_owner._require_budget_for_messages(
+                hook_owner._custom_llm_hook_messages(llm_request),
+                getattr(llm, "max_tokens", None),
+            )
+            with hook_owner._llm_usage_sink(llm, model=self.llm_model):
+                response = await llm.get_response_async(**llm_request)
             stop_reason = getattr(llm, "_last_stop_reason", None)
         if stop_reason in PROVIDER_BLOCK_REASONS or response is None:
             raise _PlanningResponseStopped(stop_reason)
-        
-        # Parse response into Plan
-        plan = self._parse_plan_response(response)
-        
-        if self.verbose >= 1:
-            logger.info(f"Created plan '{plan.name}' with {len(plan.steps)} steps")
-            
-        return plan
-    
+        return self._parse_logged_plan(response)
+
     def create_plan_sync(
         self,
         request: str,

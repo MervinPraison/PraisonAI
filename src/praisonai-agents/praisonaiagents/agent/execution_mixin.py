@@ -834,8 +834,8 @@ class ExecutionMixin:
         if kwargs.get("tools") is not None:
             planning_kwargs["tools"] = kwargs["tools"]
         try:
-            plan = await self._get_planning_agent().create_plan(
-                request=planning_prompt, agents=[self], hook_owner=self, **planning_kwargs,
+            plan = await self._get_planning_agent()._create_plan_for_agent(
+                request=planning_prompt, hook_owner=self, **planning_kwargs,
             )
         except _PlanningResponseStopped as stopped:
             check_cancelled()

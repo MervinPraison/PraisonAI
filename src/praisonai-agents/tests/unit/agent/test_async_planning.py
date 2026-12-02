@@ -65,6 +65,43 @@ async def test_async_run_executes_the_plan(isolated_home, entry_point):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("entry_point", ["standalone", "team"])
+async def test_shared_async_planner_uses_bare_model_with_tools_configured(isolated_home, entry_point):
+    from praisonaiagents import AgentTeam, Task
+    from praisonaiagents.planning import PlanningAgent
+
+    async def read_file() -> str:
+        """Read the source catalog."""
+        pytest.fail("Standalone and team planning should not run the research tool")
+
+    planner = PlanningAgent(tools=[read_file])
+    response = '{"steps": [{"description": "Use the bare planner"}]}'
+    bare_model = ScriptedModel([response])
+    research_model = ScriptedModel([response])
+    planner._llm = bare_model
+    planner._agent = Agent(
+        instructions="Research the plan", model=research_model, tools=[read_file],
+        output="silent", rules=False,
+    )
+    worker = Agent(instructions="Run the plan", model=ScriptedModel([]), output="silent", rules=False)
+
+    if entry_point == "standalone":
+        plan = await planner.create_plan("Prepare the report", [worker])
+    else:
+        task = Task(description="Prepare the report", expected_output="Report", agent=worker)
+        team = AgentTeam(
+            agents=[worker], tasks=[task], output="silent",
+            planning=PlanningConfig(tools=[read_file]),
+        )
+        team._planning_agent = planner
+        plan = await team._create_plan()
+
+    assert plan.steps[0].description == "Use the bare planner"
+    assert bare_model.request_count == 1
+    assert research_model.request_count == 0
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("cancel_during_research", [False, True])
 async def test_async_planning_runs_a_configured_research_tool(isolated_home, cancel_during_research):
     calls = []
@@ -283,7 +320,7 @@ async def test_pending_interrupt_only_cancels_one_planning_run(isolated_home, mo
         if cancel_when == "idle":
             controller.request("cancel one run")
         else:
-            patch.setattr(planning_agent, "create_plan", request_interrupt)
+            patch.setattr(planning_agent, "_create_plan_for_agent", request_interrupt)
         outcome = await agent.astart("Cancel this run", return_outcome=True)
     assert outcome.reason == "cancelled"
     assert planner.request_count == worker.request_count == 0
@@ -306,7 +343,7 @@ async def test_planning_and_steps_share_one_execution_deadline(isolated_home, mo
         await asyncio.sleep(1.1)
         return parse_plan('{"steps": [{"description": "Run the step"}]}')
 
-    monkeypatch.setattr(planner, "create_plan", slow_plan)
+    monkeypatch.setattr(planner, "_create_plan_for_agent", slow_plan)
     outcome = await agent.astart("Prepare the report", return_outcome=True)
 
     assert outcome.reason == "cancelled"
@@ -637,11 +674,11 @@ async def test_astart_timeout_cancels_planning_before_any_execution(isolated_hom
 
     planner = agent._get_planning_agent()
     create_plan = AsyncMock(side_effect=plan_forever)
-    monkeypatch.setattr(planner, "create_plan", create_plan)
+    monkeypatch.setattr(planner, "_create_plan_for_agent", create_plan)
 
     outcome = await agent.astart("Prepare the report", return_outcome=True, timeout=0.1)
 
     assert outcome.reason == "hard_timeout"
     await asyncio.wait_for(stopped.wait(), timeout=1)
-    create_plan.assert_awaited_once_with(request="Prepare the report", agents=[agent], hook_owner=agent)
+    create_plan.assert_awaited_once_with(request="Prepare the report", hook_owner=agent)
     assert worker.request_count == 0
