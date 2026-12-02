@@ -228,7 +228,7 @@ def _known_poll_tool(tool_name: str) -> bool:
     """Heuristic: tools whose names suggest polling/waiting."""
     _poll_keywords = ("status", "poll", "check", "wait", "ping", "health", "command_status")
     name_lower = tool_name.lower()
-    return any(kw in name_lower for kw in _poll_keywords)
+    return name_lower == "get_command_output" or any(kw in name_lower for kw in _poll_keywords)
 
 def _count_generic_repeat(
     history: List[ToolCallRecord],

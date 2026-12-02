@@ -221,3 +221,35 @@ class TestLoopDetectionPlugin:
         import praisonaiagents.plugins.loop_detection_plugin  # noqa ensure imported
         hooks = get_default_registry().get_hooks(HookEvent.BEFORE_TOOL)
         assert len(hooks) >= 1
+
+
+@pytest.mark.parametrize(
+    "tool_name,changing,detector",
+    [
+        ("get_command_output", True, None),
+        ("get_command_output", False, "poll_no_progress"),
+        ("write_command_output", True, "generic_repeat"),
+    ],
+)
+def test_shell_output_poll_distinguishes_progress(tool_name, changing, detector, tmp_path, monkeypatch):
+    from praisonaiagents.agent.loop_detection import (
+        LoopDetectionConfig,
+        detect_tool_loop,
+        record_tool_call,
+        record_tool_outcome,
+    )
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    args = {"process_id": "cmd_1", "wait": 2}
+    config = LoopDetectionConfig(enabled=True, warn_threshold=3, critical_threshold=5)
+    history = []
+    for step in range(4):
+        record_tool_call(history, tool_name, args, config)
+        output = f"line {step}" if changing else "still running"
+        record_tool_outcome(history, tool_name, args, {"status": "running", "output": output}, config)
+
+    result = detect_tool_loop(history, tool_name, args, config)
+    assert result["stuck"] is (detector is not None)
+    if detector:
+        assert result["detector"] == detector
