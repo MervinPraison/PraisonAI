@@ -5290,13 +5290,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                 source_view = getattr(self, "_compaction_view", None)
                 saved_view = None
-                replace_history = source_view is None
                 try:
                     if source_view is not None:
                         policy = self._get_compaction_policy()
                         if getattr(policy, "strategy", None) != CompactionStrategy.SUMMARISE:
                             source_view = None
-                            replace_history = True
                     route, compacted_history = await self._compute_context_budget_and_route_async(
                         messages=self.chat_history,
                         tools=tools,
@@ -5305,12 +5303,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # Keep compacted history local until success - don't mutate shared state yet
                     effective_history = compacted_history
                     if source_view is not None and route is CompactionRoute.COMPACT_NEEDED:
-                        saved_view = self._compaction_view
-                        # Only replace the source if this recap is durably covered.
-                        replace_history = (
-                            saved_view is not source_view and saved_view[1] is source_view[1]
-                            and saved_view[2].as_message() in compacted_history
-                        )
+                        current_view = self._compaction_view
+                        if (current_view is not source_view and current_view[1] is source_view[1]
+                                and current_view[2].as_message() in compacted_history):
+                            saved_view = current_view
                 except Exception as _ce:
                     if getattr(self, '_strict_hooks', False):
                         raise
@@ -5325,6 +5321,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     if await self._apply_context_compaction_async(fallback_history, _HE):
                         effective_history = fallback_history
 
+                # Durable replay can extend unchanged history without covering a new prefix.
+                needs_checkpoint = source_view is not None and effective_history is not self.chat_history
                 durable_context = self._get_durable_run_context()
                 if durable_context is not None:
                     effective_history = await durable_context.arestore_messages(
@@ -5391,8 +5389,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                     # Retain native session turns after a declined checkpoint so
                     # a later compaction can still summarize the whole prefix.
-                    if (replace_history and effective_history is not self.chat_history
-                            and (source_view is None or self._compaction_view is saved_view)):
+                    if effective_history is not self.chat_history and (
+                        not needs_checkpoint or (saved_view is not None and self._compaction_view is saved_view)
+                    ):
                         self._replace_chat_history(effective_history)
 
                     if get_logger().getEffectiveLevel() == logging.DEBUG:

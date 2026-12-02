@@ -719,6 +719,42 @@ class TestCompactionSummaryDurability:
         assert "Retain this decision." in checkpoint.summary
         assert source not in [row["content"] for row in agent.chat_history]
 
+    @pytest.mark.asyncio
+    async def test_async_agent_keeps_replayed_tools_when_history_fits(self, tmp_path, monkeypatch):
+        from praisonaiagents import Agent, MemoryConfig
+        from praisonaiagents.agent.durable import DurableRunContext
+        from praisonaiagents.context.policy import ContextCompactionPolicy
+        from praisonaiagents.runtime import RunJournal
+        from praisonaiagents.session import store
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+        monkeypatch.setattr(store, "_default_store", None)
+        transcript = store.get_default_session_store()
+        transcript.add_user_message("conversation", "Earlier question")
+        path = str(tmp_path / "journal.db")
+        journal = RunJournal(path)
+        journal.open_run("run-1", task="Resume the lookup")
+        original = DurableRunContext(journal, "run-1", replaying=False)
+        original.wrap_sync(Mock(return_value="found it"))("lookup", {}, tool_call_id="call-1")
+        journal.close()
+        agent = Agent(name="reader", instructions="A test agent.", llm="openai/gpt-4",
+                      api_key="test", output="silent", memory=MemoryConfig(session_id="conversation"),
+                      execution=ExecutionConfig(context_compaction=ContextCompactionPolicy(strategy="summarise"),
+                                                max_context_tokens=750, durable=True,
+                                                journal_path=path, resume_run_id="run-1"))
+        respond = AsyncMock(return_value="answer")
+        monkeypatch.setattr(agent.llm_instance, "get_response_async", respond)
+
+        result = {"role": "tool", "tool_call_id": "call-1", "content": '"found it"'}
+        assert await agent.achat("Resume the lookup", stream=False) == "answer"
+        assert result in respond.await_args.kwargs["chat_history"]
+        assert await agent.achat("What did you find?", stream=False) == "answer"
+        history = respond.await_args.kwargs["chat_history"]
+        assert history.count(result) == 1
+        assert sum(call["id"] == "call-1" for row in history for call in row.get("tool_calls", [])) == 1
+        assert transcript.get_session("conversation").last_compaction is None
+
     @pytest.mark.parametrize("strategy", ["truncate", "sliding_window"])
     @pytest.mark.asyncio
     async def test_async_non_summarizing_policy_still_shrinks_bound_history(self, tmp_path, monkeypatch, strategy):
