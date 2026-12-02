@@ -443,6 +443,7 @@ async def test_active_turn_finishing_while_disconnected_persists_final_and_runs_
     assert agent.calls == ["first turn", "second turn"]
 
 
+
 @pytest.mark.asyncio
 async def test_active_turn_finishing_after_resume_window_expiry_closes_without_persisting(
     tmp_path,
@@ -702,6 +703,7 @@ async def test_concurrent_join_on_restored_session_starts_single_queue_runner():
     assert agent.calls == ["first turn", "second turn"]
 
 
+
 @pytest.mark.asyncio
 async def test_join_reconnect_during_active_turn_does_not_spawn_duplicate_queue_runner():
     """Reconnecting via legacy ``join`` to a live executing session (even when
@@ -755,6 +757,7 @@ async def test_join_reconnect_during_active_turn_does_not_spawn_duplicate_queue_
 
     assert finals == ["answer:first turn", "answer:second turn"]
     assert agent.calls == ["first turn", "second turn"]
+
     assert session._is_executing is False
     assert session._queue_running is False
 
@@ -943,18 +946,18 @@ async def test_join_snapshot_branch_replays_tail_events_recorded_during_paused_s
         m.get("content") != "answer:first turn"
         for m in snapshots[0]["state"]["messages"]
     )
-    replayed_tokens = [
-        tok
-        for f in ws2.sent
-        if f.get("type") == "replay" and (tok := _extract_token(f)) is not None
-    ]
-    replayed_finals = [
-        fin
-        for f in ws2.sent
-        if f.get("type") == "replay" and (fin := _extract_final(f)) is not None
-    ]
-    assert replayed_tokens == ["tok-4"]
-    assert replayed_finals == ["answer:first turn"]
+    ordered_markers: List[str] = []
+    for f in ws2.sent:
+        if f.get("type") == "snapshot":
+            ordered_markers.append("snapshot")
+        elif f.get("type") == "replay":
+            tok = _extract_token(f)
+            if tok is not None:
+                ordered_markers.append(tok)
+            fin = _extract_final(f)
+            if fin is not None:
+                ordered_markers.append(fin)
+    assert ordered_markers == ["snapshot", "tok-4", "answer:first turn"]
     assert session._client_id == "c-2"
 
     # Subsequent queued turn executes cleanly after rebinding.
@@ -1266,6 +1269,157 @@ async def test_late_old_client_disconnect_during_paced_replay_does_not_close_res
     ] == ["answer:first turn"]
 
     # Next message on c-2 runs cleanly on the live session.
+    await gw._handle_client_message("c-2", {"type": "message", "content": "second turn"})
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while True:
+        remaining = deadline - asyncio.get_running_loop().time()
+        assert remaining > 0
+        frame = await ws2.next_frame(timeout=remaining)
+        if _extract_final(frame) == "answer:second turn":
+            break
+
+    assert agent.calls == ["first turn", "second turn"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("handshake_type", ["hello", "join"])
+async def test_tail_buffer_rollover_during_paused_replay_sends_snapshot_resync(
+    handshake_type: str,
+):
+    """If the session's bounded event buffer rolls over while a reconnect's
+    initial replay frame is paused, both ``hello`` and ``join`` detect the tail
+    gap before sending the tail batch and send an authoritative ``snapshot``
+    resync instead of silently jumping across missing cursors."""
+
+    class _RolloverAgent:
+        def __init__(self) -> None:
+            from praisonaiagents.streaming.events import StreamEventEmitter
+
+            self.stream_emitter = StreamEventEmitter()
+            self.first_turn_paused = asyncio.Event()
+            self.release_first_turn = asyncio.Event()
+            self.calls: List[str] = []
+
+        async def achat(self, content: str) -> str:
+            from praisonaiagents.streaming.events import StreamEvent, StreamEventType
+
+            self.calls.append(content)
+            if len(self.calls) == 1:
+                for chunk in ("tok-1", "tok-2", "tok-3"):
+                    self.stream_emitter.emit(
+                        StreamEvent(type=StreamEventType.DELTA_TEXT, content=chunk)
+                    )
+                    await asyncio.sleep(0)
+                self.first_turn_paused.set()
+                await self.release_first_turn.wait()
+                # Emit enough frames to roll over max_messages=3 several times.
+                for idx in range(1, 7):
+                    self.stream_emitter.emit(
+                        StreamEvent(
+                            type=StreamEventType.DELTA_TEXT,
+                            content=f"extra-{idx}",
+                        )
+                    )
+                    await asyncio.sleep(0)
+            return f"answer:{content}"
+
+    agent = _RolloverAgent()
+    gw = WebSocketGateway(
+        config=GatewayConfig(
+            session_config=SessionConfig(
+                persist=False, resume_window=60, max_messages=3
+            )
+        )
+    )
+    gw._agents["a1"] = agent
+
+    ws1 = _CaptureWS()
+    gw._clients["c-1"] = ws1
+    await gw._handle_client_message(
+        "c-1", {"type": handshake_type, "agent_id": "a1"}
+    )
+    sid = (await ws1.next_frame())["session_id"]
+    session = gw.get_session(sid)
+    assert session is not None
+
+    await gw._handle_client_message("c-1", {"type": "message", "content": "first turn"})
+    await asyncio.wait_for(agent.first_turn_paused.wait(), timeout=2.0)
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while sum(1 for f in ws1.sent if _extract_token(f) is not None) < 3:
+        assert asyncio.get_running_loop().time() < deadline
+        await asyncio.sleep(0.01)
+
+    tok1_cursor = next(
+        f["cursor"] for f in ws1.sent if _extract_token(f) == "tok-1"
+    )
+    gw._clients.pop("c-1", None)
+    gw._release_client_session("c-1")
+
+    replay_paused = asyncio.Event()
+    release_replay = asyncio.Event()
+
+    class _PausingFirstReplayWS(_CaptureWS):
+        async def send_json(self, data: Dict[str, Any]) -> None:
+            if data.get("type") == "replay" and not replay_paused.is_set():
+                replay_paused.set()
+                await release_replay.wait()
+            await super().send_json(data)
+
+    ws2 = _PausingFirstReplayWS()
+    gw._clients["c-2"] = ws2
+    handshake_task = asyncio.create_task(
+        gw._handle_client_message(
+            "c-2",
+            {
+                "type": handshake_type,
+                "agent_id": "a1",
+                "session_id": sid,
+                "since": tok1_cursor,
+            },
+        )
+    )
+    await asyncio.wait_for(replay_paused.wait(), timeout=2.0)
+
+    # Let the active turn emit 6 more tokens + final and roll over the buffer.
+    agent.release_first_turn.set()
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while session._is_executing:
+        assert asyncio.get_running_loop().time() < deadline
+        await asyncio.sleep(0.01)
+
+    release_replay.set()
+    await asyncio.wait_for(handshake_task, timeout=2.0)
+
+    # Verify replays before snapshot are strictly contiguous (no silent jump)
+    # and that a snapshot resync frame delivered the completed turn state.
+    seen_snapshot = False
+    last_seq = tok1_cursor
+    snapshot_frames: List[Dict[str, Any]] = []
+    for frame in ws2.sent:
+        ftype = frame.get("type")
+        if ftype == "replay":
+            ev = frame.get("event", {})
+            seq = ev.get("sequence")
+            if seq is None:
+                seq = ev.get("data", {}).get("cursor")
+            assert isinstance(seq, int)
+            assert seq == last_seq + 1, f"Silent cursor jump from {last_seq} to {seq}"
+            last_seq = seq
+        elif ftype == "snapshot":
+            seen_snapshot = True
+            snapshot_frames.append(frame)
+            last_seq = frame["state"]["event_cursor"]
+
+    assert seen_snapshot is True
+    assert len(snapshot_frames) == 1
+    assert snapshot_frames[0]["state"]["event_cursor"] == session._event_cursor
+    assert any(
+        m.get("content") == "answer:first turn"
+        for m in snapshot_frames[0]["state"]["messages"]
+    )
+    assert session._client_id == "c-2"
+
+    # Subsequent turn works normally after snapshot resync.
     await gw._handle_client_message("c-2", {"type": "message", "content": "second turn"})
     deadline = asyncio.get_running_loop().time() + 2.0
     while True:

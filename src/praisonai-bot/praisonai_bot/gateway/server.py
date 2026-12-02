@@ -4563,20 +4563,9 @@ class WebSocketGateway:
                 # Flush any events recorded by an active turn while awaiting
                 # ``hello_ok``/replay sends before handing live delivery to this client.
                 if was_executing and replay_ok:
-                    while replay_ok:
-                        tail_events = session.get_events_since(last_replayed_cursor)
-                        if not tail_events:
-                            break
-                        for event in tail_events:
-                            if not await self._send_replay_frame(client_id, {
-                                "type": "replay",
-                                "event": event.to_dict(),
-                            }):
-                                replay_ok = False
-                                break
-                            seq = event.sequence if event.sequence is not None else event.data.get("cursor")
-                            if isinstance(seq, int):
-                                last_replayed_cursor = seq
+                    replay_ok = await self._flush_active_turn_tail(
+                        client_id, session, last_replayed_cursor, include_seq=False
+                    )
             except BaseException:
                 if getattr(session, '_pending_client_id', None) == client_id:
                     session._pending_client_id = None
@@ -4826,23 +4815,9 @@ class WebSocketGateway:
                                 last_replayed_cursor = cur
 
                     if was_executing and replay_ok:
-                        while replay_ok:
-                            tail_events = session.get_events_since(last_replayed_cursor)
-                            if not tail_events:
-                                break
-                            for event in tail_events:
-                                event_data = event.to_dict()
-                                seq = event.data.get('cursor', 0)
-                                if not await self._send_replay_frame(client_id, {
-                                    "type": "replay",
-                                    "event": event_data,
-                                    "seq": seq,
-                                }):
-                                    replay_ok = False
-                                    break
-                                cur = event.sequence if event.sequence is not None else event.data.get("cursor")
-                                if isinstance(cur, int):
-                                    last_replayed_cursor = cur
+                        replay_ok = await self._flush_active_turn_tail(
+                            client_id, session, last_replayed_cursor, include_seq=True
+                        )
                 except BaseException:
                     if getattr(session, '_pending_client_id', None) == client_id:
                         session._pending_client_id = None
@@ -6377,6 +6352,63 @@ class WebSocketGateway:
         await self._send_to_client(client_id, data)
         return True
 
+    async def _flush_active_turn_tail(
+        self,
+        client_id: str,
+        session: "GatewaySession",
+        last_replayed_cursor: Optional[int],
+        *,
+        include_seq: bool = False,
+    ) -> bool:
+        """Flush events recorded during an active-turn handshake before rebind.
+
+        Validates cursor continuity before sending each batch; if the session's
+        bounded event buffer rolled over while the handshake was suspended
+        (creating a gap after ``last_replayed_cursor``), sends an authoritative
+        ``snapshot`` frame and re-anchors to ``snapshot["event_cursor"]``
+        instead of silently skipping missing cursors.
+        """
+        cursor = last_replayed_cursor
+        while True:
+            tail_events = session.get_events_since(cursor)
+            if not tail_events:
+                return True
+            first_tail = tail_events[0]
+            first_seq = (
+                first_tail.sequence
+                if first_tail.sequence is not None
+                else first_tail.data.get("cursor")
+            )
+            if (
+                isinstance(cursor, int)
+                and isinstance(first_seq, int)
+                and first_seq > cursor + 1
+            ):
+                snapshot = session.get_snapshot()
+                cursor = snapshot.get("event_cursor", cursor)
+                if not await self._send_replay_frame(client_id, {
+                    "type": "snapshot",
+                    "state": snapshot,
+                }):
+                    return False
+                continue
+            for event in tail_events:
+                frame: Dict[str, Any] = {
+                    "type": "replay",
+                    "event": event.to_dict(),
+                }
+                if include_seq:
+                    frame["seq"] = event.data.get("cursor", 0)
+                if not await self._send_replay_frame(client_id, frame):
+                    return False
+                seq = (
+                    event.sequence
+                    if event.sequence is not None
+                    else event.data.get("cursor")
+                )
+                if isinstance(seq, int):
+                    cursor = seq
+
     async def _send_to_client(self, client_id: str, data: Dict[str, Any]) -> None:
         """Send data to a specific client through its bounded outbound queue."""
         try:
@@ -6427,10 +6459,11 @@ class WebSocketGateway:
         if not open_for_session:
             return
         for req in list(open_for_session.values()):
-            await self._send_to_client(client_id, {
+            if not await self._send_replay_frame(client_id, {
                 "type": "server_request",
                 "request": req.as_dict(),
-            })
+            }):
+                break
 
     def _find_open_request(self, request_id: str) -> Optional[Any]:
         """Return the still-open request for ``request_id`` across sessions.
