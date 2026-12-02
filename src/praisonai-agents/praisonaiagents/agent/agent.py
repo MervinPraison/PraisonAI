@@ -54,7 +54,7 @@ _lazy_import_lock = threading.Lock()
 # mode wins.
 _output_mode_lock = threading.Lock()
 _llm_module = None
-_RULES_NOTICE_SEEN: set = set()  # rule file sets already announced (issue #6257)
+_RULES_NOTICE_SEEN: set[tuple[tuple[str, ...], int]] = set()
 _hooks_module = None
 _stream_emitter_class = None
 
@@ -5170,15 +5170,17 @@ Summary:"""
             kwargs["max_chars"] = char_budget
         context, sources = manager._build_rules_context(**kwargs)
         if sources and file_path is None and not include_manual:
-            files = tuple(sorted(set(sources)))
-            if files not in _RULES_NOTICE_SEEN:
-                from ..context.tokens import estimate_tokens_heuristic
+            from ..context.tokens import estimate_tokens_heuristic
 
-                _RULES_NOTICE_SEEN.add(files)
+            files = tuple(sorted(set(sources)))
+            tokens = estimate_tokens_heuristic(context)
+            notice_key = (files, tokens)
+            if notice_key not in _RULES_NOTICE_SEEN:
+                _RULES_NOTICE_SEEN.add(notice_key)
                 logger.warning(
                     "Applied rules: %s (~%s tokens of default prompt context, "
                     "pass rules=False to turn off)",
-                    ", ".join(files), f"{estimate_tokens_heuristic(context):,}",
+                    ", ".join(files), f"{tokens:,}",
                 )
         return context
     
