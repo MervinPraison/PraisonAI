@@ -1,0 +1,29 @@
+"""Unit test: GitWorktreeAdapter writes .metadata_never_index in the worktrees parent dir."""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+from praisonaiagents.workspace.adapters.git_worktree import GitWorktreeAdapter
+
+
+def test_git_worktree_marks_parent_no_spotlight_and_keeps_worktree_clean(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+    (repo / "README.md").write_text("# hi\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+
+    adapter = GitWorktreeAdapter(repo)
+    assert adapter.available is True
+    wt_path = Path(adapter.create("task-1"))
+    assert wt_path.is_dir()
+    assert (wt_path.parent / ".metadata_never_index").is_file()
+    assert not (wt_path / ".metadata_never_index").exists()
+
+    status = subprocess.run(["git", "status", "--porcelain"], cwd=wt_path, capture_output=True, text=True, check=True)
+    assert status.stdout.strip() == ""

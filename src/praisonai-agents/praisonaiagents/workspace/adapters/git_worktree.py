@@ -102,6 +102,12 @@ class GitWorktreeAdapter:
             return str(target)
 
         self._worktrees_dir.mkdir(parents=True, exist_ok=True)
+        marker = self._worktrees_dir / ".metadata_never_index"
+        if not marker.exists():
+            try:
+                marker.write_text("", encoding="utf-8")
+            except OSError:
+                pass
 
         # Drop stale worktree registrations whose directories were deleted so a
         # re-create of the same name doesn't fail on leftover bookkeeping.
