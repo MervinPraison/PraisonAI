@@ -660,6 +660,7 @@ class GatewaySession:
     _close_when_idle: bool = False
     _resume_deadline: Optional[float] = None
     _pending_client_id: Optional[str] = None
+    _pending_handoff: Optional[object] = None
     # Issue #5129: monotonic counter bumped by a SESSION-scoped stop. The queue
     # worker snapshots it right after dequeuing a message and re-checks it after
     # admission/executor placement; a mismatch means a session stop landed in the
@@ -4428,34 +4429,13 @@ class WebSocketGateway:
                 await self._send_to_client(client_id, error.to_dict())
                 return
             
-            # Defer binding ``session._client_id`` until after ``hello_ok`` and
-            # replay frames are flushed so a live executing turn cannot overtake
-            # the handshake or interleave ahead of replayed events. Clearing
-            # ``_close_when_idle`` first prevents ``_run_session_queue`` from
-            # closing the session if the turn finishes during the handshake.
-            client_was_connected = client_id in self._clients
-            was_executing = bool(getattr(session, '_is_executing', False))
-            pre_handshake_cursor = session._event_cursor
-            if hasattr(session, '_close_when_idle'):
-                session._close_when_idle = False
-            if hasattr(session, '_client_id') and was_executing:
-                session._client_id = None
-                if hasattr(session, '_pending_client_id'):
-                    session._pending_client_id = client_id
-            elif hasattr(session, '_client_id'):
-                session._client_id = client_id
-                if hasattr(session, '_pending_client_id'):
-                    session._pending_client_id = None
-                if hasattr(session, '_resume_deadline'):
-                    session._resume_deadline = None
-            
+            handoff = self._begin_session_handoff(session, client_id)
+
             # Record the negotiated protocol version and the client's advertised
             # capabilities on the session so they survive resume/persistence and
             # can be inspected by the server when tailoring delivery.
             session._protocol_version = negotiated_version
             session._capabilities = list(client_caps)
-            
-            self._client_sessions[client_id] = session.session_id
             
             # Build features list - only advertise implemented features
             features = {
@@ -4533,8 +4513,11 @@ class WebSocketGateway:
                 cursor=session._event_cursor,
             )
             
-            try:
-                await self._send_to_client(client_id, {
+            committed = await self._complete_session_handoff(
+                client_id,
+                session,
+                handoff,
+                ack_frame={
                     "type": "hello_ok",
                     "protocol": result.protocol,
                     "features": result.features,
@@ -4542,73 +4525,13 @@ class WebSocketGateway:
                     "session_id": result.session_id,
                     "resumed": result.resumed,
                     "cursor": result.cursor,
-                })
-
-                # Replay missed events if any (paced against bounded outbound queue)
-                last_replayed_cursor = (
-                    since_cursor if since_cursor is not None else pre_handshake_cursor
-                )
-                replay_ok = True
-                for event in replay_events:
-                    if not await self._send_replay_frame(client_id, {
-                        "type": "replay",
-                        "event": event.to_dict(),
-                    }):
-                        replay_ok = False
-                        break
-                    seq = event.sequence if event.sequence is not None else event.data.get("cursor")
-                    if isinstance(seq, int):
-                        last_replayed_cursor = seq
-
-                # Flush any events recorded by an active turn while awaiting
-                # ``hello_ok``/replay sends before handing live delivery to this client.
-                if was_executing and replay_ok:
-                    replay_ok = await self._flush_active_turn_tail(
-                        client_id, session, last_replayed_cursor, include_seq=False
-                    )
-            except BaseException:
-                if getattr(session, '_pending_client_id', None) == client_id:
-                    session._pending_client_id = None
-                raise
-
-            if hasattr(session, '_client_id'):
-                still_pending = (
-                    not was_executing
-                    or getattr(session, '_pending_client_id', None) == client_id
-                )
-                if getattr(session, '_pending_client_id', None) == client_id:
-                    session._pending_client_id = None
-                if (
-                    still_pending
-                    and self._sessions.get(session.session_id) is session
-                    and (not client_was_connected or client_id in self._clients)
-                ):
-                    session._client_id = client_id
-                    if hasattr(session, '_close_when_idle'):
-                        session._close_when_idle = False
-                    if hasattr(session, '_resume_deadline'):
-                        session._resume_deadline = None
-                elif (
-                    still_pending
-                    and self._sessions.get(session.session_id) is session
-                    and getattr(session, '_is_executing', False)
-                    and self._resume_window() > 0
-                    and not getattr(self, '_draining', False)
-                ):
-                    existing_deadline = getattr(session, '_resume_deadline', None)
-                    if existing_deadline is not None and time.time() > existing_deadline:
-                        self._evict_expired_live_session(session)
-                    else:
-                        session._close_when_idle = True
-                        if existing_deadline is None:
-                            session._resume_deadline = time.time() + self._resume_window()
-                elif (
-                    still_pending
-                    and self._sessions.get(session.session_id) is session
-                    and session._client_id is None
-                    and getattr(session, '_pending_client_id', None) is None
-                ):
-                    self.close_session(session.session_id)
+                },
+                replay_events=replay_events,
+                since_cursor=since_cursor,
+                include_seq=False,
+            )
+            if not committed:
+                return
 
             # Issue #5351: re-issue every still-open interactive request for
             # this session so a reconnecting client can re-render and answer a
@@ -4728,26 +4651,7 @@ class WebSocketGateway:
                 # Set negotiated protocol version for the session
                 session._protocol_version = negotiated_version
 
-                # Rebind client_id to session for correct routing (parity with
-                # the ``hello`` path). Defer binding while an active turn is
-                # running so live frames cannot overtake ``joined`` or replay.
-                client_was_connected = client_id in self._clients
-                was_executing = bool(getattr(session, '_is_executing', False))
-                pre_handshake_cursor = session._event_cursor
-                if hasattr(session, '_close_when_idle'):
-                    session._close_when_idle = False
-                if hasattr(session, '_client_id') and was_executing:
-                    session._client_id = None
-                    if hasattr(session, '_pending_client_id'):
-                        session._pending_client_id = client_id
-                elif hasattr(session, '_client_id'):
-                    session._client_id = client_id
-                    if hasattr(session, '_pending_client_id'):
-                        session._pending_client_id = None
-                    if hasattr(session, '_resume_deadline'):
-                        session._resume_deadline = None
-
-                self._client_sessions[client_id] = session.session_id
+                handoff = self._begin_session_handoff(session, client_id)
                 
                 # Check if resync is required
                 resync_required = session.check_resync_required(since_cursor)
@@ -4766,9 +4670,11 @@ class WebSocketGateway:
                 if replay_events and replay_events[0].sequence is not None:
                     joined_sequence = replay_events[0].sequence - 1
                 
-                try:
-                    # Send join confirmation with protocol info, integrity checks, and snapshot
-                    await self._send_to_client(client_id, {
+                committed = await self._complete_session_handoff(
+                    client_id,
+                    session,
+                    handoff,
+                    ack_frame={
                         "type": "joined",
                         "session_id": session.session_id,
                         "agent_id": agent_id,
@@ -4782,90 +4688,14 @@ class WebSocketGateway:
                         "server_max_version": MAX_PROTOCOL_VERSION,
                         "presence": presence_snapshot,  # Presence snapshot
                         "health": self.health(),  # Health status
-                    })
-
-                    replay_ok = True
-                    if resync_required:
-                        # Send authoritative snapshot instead of partial replay,
-                        # anchoring the active-turn tail flush to the snapshot's
-                        # event cursor so events recorded while sending the
-                        # snapshot are still replayed before live delivery rebinds.
-                        snapshot = session.get_snapshot()
-                        last_replayed_cursor = snapshot.get(
-                            "event_cursor", pre_handshake_cursor
-                        )
-                        if not await self._send_replay_frame(client_id, {
-                            "type": "snapshot",
-                            "state": snapshot,
-                        }):
-                            replay_ok = False
-                    else:
-                        # Replay missed events if any (paced against bounded outbound queue)
-                        last_replayed_cursor = (
-                            since_cursor if since_cursor is not None else pre_handshake_cursor
-                        )
-                        for event in replay_events:
-                            event_data = event.to_dict()
-                            # Include top-level sequence number from the cursor
-                            seq = event.data.get('cursor', 0)
-                            if not await self._send_replay_frame(client_id, {
-                                "type": "replay",
-                                "event": event_data,
-                                "seq": seq,
-                            }):
-                                replay_ok = False
-                                break
-                            cur = event.sequence if event.sequence is not None else event.data.get("cursor")
-                            if isinstance(cur, int):
-                                last_replayed_cursor = cur
-
-                    if was_executing and replay_ok:
-                        replay_ok = await self._flush_active_turn_tail(
-                            client_id, session, last_replayed_cursor, include_seq=True
-                        )
-                except BaseException:
-                    if getattr(session, '_pending_client_id', None) == client_id:
-                        session._pending_client_id = None
-                    raise
-
-                if hasattr(session, '_client_id'):
-                    still_pending = (
-                        not was_executing
-                        or getattr(session, '_pending_client_id', None) == client_id
-                    )
-                    if getattr(session, '_pending_client_id', None) == client_id:
-                        session._pending_client_id = None
-                    if (
-                        still_pending
-                        and self._sessions.get(session.session_id) is session
-                        and (not client_was_connected or client_id in self._clients)
-                    ):
-                        session._client_id = client_id
-                        if hasattr(session, '_close_when_idle'):
-                            session._close_when_idle = False
-                        if hasattr(session, '_resume_deadline'):
-                            session._resume_deadline = None
-                    elif (
-                        still_pending
-                        and self._sessions.get(session.session_id) is session
-                        and getattr(session, '_is_executing', False)
-                        and self._resume_window() > 0
-                        and not getattr(self, '_draining', False)
-                    ):
-                        existing_deadline = getattr(session, '_resume_deadline', None)
-                        if existing_deadline is not None and time.time() > existing_deadline:
-                            self._evict_expired_live_session(session)
-                        else:
-                            session._close_when_idle = True
-                            if existing_deadline is None:
-                                session._resume_deadline = time.time() + self._resume_window()
-                    elif (
-                        still_pending
-                        and self._sessions.get(session.session_id) is session
-                        and session._client_id is None
-                        and getattr(session, '_pending_client_id', None) is None
-                    ):
-                        self.close_session(session.session_id)
+                    },
+                    replay_events=replay_events,
+                    since_cursor=since_cursor,
+                    resync_required=resync_required,
+                    include_seq=True,
+                )
+                if not committed:
+                    return
 
                 # Issue #5351: re-issue every still-open interactive request for
                 # this session (independent of the resync/replay path) so a
@@ -6376,6 +6206,148 @@ class WebSocketGateway:
         self._touch_replay_activity(client_id)
         return True
 
+    def _begin_session_handoff(
+        self, session: "GatewaySession", client_id: str
+    ) -> Tuple[bool, bool, int, object]:
+        """Reserve session ownership for a ``hello`` or ``join`` handshake.
+
+        Every handoff uses one ownership path: ``_client_id`` is detached while
+        ``_pending_client_id`` and a per-handoff token claim the session until
+        ack/replay finishes, so live frames never overtake replay and an
+        earlier paused resume can never overwrite a newer binding.
+        """
+        client_was_connected = client_id in self._clients
+        was_executing = bool(getattr(session, "_is_executing", False))
+        pre_handshake_cursor = session._event_cursor
+        token = object()
+        if hasattr(session, "_close_when_idle"):
+            session._close_when_idle = False
+        if hasattr(session, "_client_id"):
+            session._client_id = None
+            if hasattr(session, "_pending_client_id"):
+                session._pending_client_id = client_id
+            if hasattr(session, "_pending_handoff"):
+                session._pending_handoff = token
+        self._client_sessions[client_id] = session.session_id
+        return client_was_connected, was_executing, pre_handshake_cursor, token
+
+    async def _complete_session_handoff(
+        self,
+        client_id: str,
+        session: "GatewaySession",
+        handoff: Tuple[bool, bool, int, object],
+        *,
+        ack_frame: Dict[str, Any],
+        replay_events: List[GatewayEvent],
+        since_cursor: Optional[int],
+        resync_required: bool = False,
+        include_seq: bool = False,
+    ) -> bool:
+        """Send handshake ack/snapshot/replay/tail frames and commit ownership.
+
+        Returns ``True`` if this handshake committed ownership to ``client_id``,
+        or ``False`` if it was superseded, disconnected, or the session closed.
+        """
+        client_was_connected, was_executing, pre_handshake_cursor, token = handoff
+        replay_ok = True
+        try:
+            await self._send_to_client(client_id, ack_frame)
+            if resync_required:
+                snapshot = session.get_snapshot()
+                last_replayed_cursor = snapshot.get(
+                    "event_cursor", pre_handshake_cursor
+                )
+                if not await self._send_replay_frame(client_id, {
+                    "type": "snapshot",
+                    "state": snapshot,
+                }):
+                    replay_ok = False
+            else:
+                last_replayed_cursor = (
+                    since_cursor if since_cursor is not None else pre_handshake_cursor
+                )
+                for event in replay_events:
+                    frame: Dict[str, Any] = {
+                        "type": "replay",
+                        "event": event.to_dict(),
+                    }
+                    if include_seq:
+                        frame["seq"] = event.data.get("cursor", 0)
+                    if not await self._send_replay_frame(client_id, frame):
+                        replay_ok = False
+                        break
+                    seq = (
+                        event.sequence
+                        if event.sequence is not None
+                        else event.data.get("cursor")
+                    )
+                    if isinstance(seq, int):
+                        last_replayed_cursor = seq
+
+            if (was_executing or getattr(session, "_is_executing", False)) and replay_ok:
+                replay_ok = await self._flush_active_turn_tail(
+                    client_id,
+                    session,
+                    last_replayed_cursor,
+                    include_seq=include_seq,
+                )
+        except BaseException:
+            if getattr(session, "_pending_handoff", None) is token:
+                session._pending_handoff = None
+                if hasattr(session, "_pending_client_id"):
+                    session._pending_client_id = None
+            elif (
+                not hasattr(session, "_pending_handoff")
+                and getattr(session, "_pending_client_id", None) == client_id
+            ):
+                session._pending_client_id = None
+            raise
+
+        if not hasattr(session, "_client_id"):
+            return True
+
+        if hasattr(session, "_pending_handoff"):
+            still_current = session._pending_handoff is token
+            if still_current:
+                session._pending_handoff = None
+                if hasattr(session, "_pending_client_id"):
+                    session._pending_client_id = None
+        elif hasattr(session, "_pending_client_id"):
+            still_current = session._pending_client_id == client_id
+            if still_current:
+                session._pending_client_id = None
+        else:
+            still_current = True
+
+        if not still_current or self._sessions.get(session.session_id) is not session:
+            return False
+
+        if replay_ok and (not client_was_connected or client_id in self._clients):
+            session._client_id = client_id
+            if hasattr(session, "_close_when_idle"):
+                session._close_when_idle = False
+            if hasattr(session, "_resume_deadline"):
+                session._resume_deadline = None
+            return True
+        if (
+            getattr(session, "_is_executing", False)
+            and self._resume_window() > 0
+            and not getattr(self, "_draining", False)
+        ):
+            existing_deadline = getattr(session, "_resume_deadline", None)
+            if existing_deadline is not None and time.time() > existing_deadline:
+                self._evict_expired_live_session(session)
+            else:
+                session._close_when_idle = True
+                if existing_deadline is None:
+                    session._resume_deadline = time.time() + self._resume_window()
+        elif (
+            session._client_id is None
+            and getattr(session, "_pending_client_id", None) is None
+        ):
+            self.close_session(session.session_id)
+        return False
+
     async def _flush_active_turn_tail(
         self,
         client_id: str,
@@ -7487,6 +7459,8 @@ class WebSocketGateway:
             session._resume_deadline = None
         if hasattr(session, "_pending_client_id"):
             session._pending_client_id = None
+        if hasattr(session, "_pending_handoff"):
+            session._pending_handoff = None
         session.close()
         self._sessions.pop(session_id, None)
         self._drop_session_observers(session_id)
@@ -7665,6 +7639,8 @@ class WebSocketGateway:
                     and getattr(active, "_pending_client_id", None) == client_id
                 ):
                     active._pending_client_id = None
+                    if hasattr(active, "_pending_handoff"):
+                        active._pending_handoff = None
                 resume_window = self._resume_window()
                 if (
                     defer_if_executing

@@ -1685,3 +1685,82 @@ async def test_paced_replay_progress_refreshes_liveness_activity_timestamps():
         assert session.last_activity > 1.0
     finally:
         await gw._teardown_client_conn("c-2")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("handshake_type", ["hello", "join"])
+async def test_overlapping_idle_reconnects_keep_newer_binding(handshake_type: str):
+    """For an idle session, pausing an earlier resume while sending its first
+    replay frame, completing a newer resume, and then letting the earlier
+    resume finish must keep the newer client's ownership binding (matching
+    ``main``) for both ``hello`` and ``join``."""
+    gw = WebSocketGateway(
+        config=GatewayConfig(
+            session_config=SessionConfig(persist=False, resume_window=60)
+        )
+    )
+    gw._agents["a1"] = object()
+
+    session = gw.create_session("a1", client_id="c-orig")
+    sid = session.session_id
+    gw._client_sessions["c-orig"] = sid
+    session._owner = "op-a"
+    for idx in range(1, 4):
+        session.add_event(
+            GatewayEvent(
+                type=EventType.TOKEN_STREAM,
+                data={"content": f"chunk-{idx}", "session_id": sid},
+                source="a1",
+                target="c-orig",
+            )
+        )
+
+    earlier_replay_paused = asyncio.Event()
+    release_earlier_replay = asyncio.Event()
+
+    class _PausingFirstReplayWS(_CaptureWS):
+        async def send_json(self, data: Dict[str, Any]) -> None:
+            if data.get("type") == "replay" and not earlier_replay_paused.is_set():
+                earlier_replay_paused.set()
+                await release_earlier_replay.wait()
+            await super().send_json(data)
+
+    ws_earlier = _PausingFirstReplayWS()
+    gw._clients["c-earlier"] = ws_earlier
+    gw._client_principals["c-earlier"] = "op-a"
+    earlier_task = asyncio.create_task(
+        gw._handle_client_message(
+            "c-earlier",
+            {
+                "type": handshake_type,
+                "agent_id": "a1",
+                "session_id": sid,
+                "since": 1,
+            },
+        )
+    )
+    await asyncio.wait_for(earlier_replay_paused.wait(), timeout=2.0)
+
+    # Newer resume completes while the earlier resume is paused on replay.
+    ws_newer = _CaptureWS()
+    gw._clients["c-newer"] = ws_newer
+    gw._client_principals["c-newer"] = "op-a"
+    await gw._handle_client_message(
+        "c-newer",
+        {
+            "type": handshake_type,
+            "agent_id": "a1",
+            "session_id": sid,
+            "since": 1,
+        },
+    )
+    assert session._client_id == "c-newer"
+
+    # Let the earlier resume finish; it must NOT steal ownership back from c-newer.
+    release_earlier_replay.set()
+    await asyncio.wait_for(earlier_task, timeout=2.0)
+
+    assert gw.get_session(sid) is session
+    assert session._client_id == "c-newer"
+    assert session._pending_client_id is None
+    assert session._pending_handoff is None
