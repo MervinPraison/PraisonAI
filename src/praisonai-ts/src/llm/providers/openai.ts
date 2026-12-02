@@ -97,6 +97,7 @@ export class OpenAIProvider extends BaseProvider {
 
         let toolCalls: ToolCall[] = [];
         let usageSent = false;
+        let latestUsage: StreamChunk['usage'];
         
         for await (const chunk of stream) {
           const delta = chunk.choices[0]?.delta;
@@ -126,11 +127,15 @@ export class OpenAIProvider extends BaseProvider {
           }
           
           const finishReason = chunk.choices[0]?.finish_reason;
-          const usage = !usageSent && chunk.usage && (finishReason || chunk.choices.length === 0) ? {
-            promptTokens: chunk.usage.prompt_tokens,
-            completionTokens: chunk.usage.completion_tokens,
-            totalTokens: chunk.usage.total_tokens,
-          } : undefined;
+          if (!usageSent && chunk.usage) {
+            latestUsage = {
+              promptTokens: chunk.usage.prompt_tokens,
+              completionTokens: chunk.usage.completion_tokens,
+              totalTokens: chunk.usage.total_tokens,
+            };
+          }
+          const hasTerminalUsage = chunk.usage && (finishReason || chunk.choices.length === 0);
+          const usage = !usageSent && hasTerminalUsage ? latestUsage : undefined;
           if (usage) usageSent = true;
           if (finishReason) {
             yield {
@@ -144,6 +149,7 @@ export class OpenAIProvider extends BaseProvider {
             yield { usage };
           }
         }
+        if (!usageSent && latestUsage) yield { usage: latestUsage };
       },
     };
   }

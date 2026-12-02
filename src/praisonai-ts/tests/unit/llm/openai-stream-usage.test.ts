@@ -7,13 +7,13 @@ jest.unmock('openai');
 const apiUsage = { prompt_tokens: 25, completion_tokens: 15, total_tokens: 40 };
 const usage = { promptTokens: 25, completionTokens: 15, totalTokens: 40 };
 
-async function collectStream(baseUrl: string, finishIncludesUsage = false) {
+async function collectStream(baseUrl: string, usageLocation: 'trailing' | 'repeated' | 'content' = 'trailing') {
   const chunks = [
-    { choices: [{ delta: { content: 'Hi' }, finish_reason: null }] },
-    { choices: [{ delta: {}, finish_reason: 'stop' }], usage: finishIncludesUsage ? apiUsage : null },
-    { choices: [], usage: apiUsage },
+    { choices: [{ delta: { content: 'Hi' }, finish_reason: null }], usage: usageLocation === 'content' ? apiUsage : null },
+    { choices: [{ delta: {}, finish_reason: 'stop' }], usage: usageLocation === 'repeated' ? apiUsage : null },
   ];
-  const body = chunks.map(chunk => 'data: ' + JSON.stringify(chunk) + '\n\n').join('') + 'data: [DONE]\n\n';
+  if (usageLocation !== 'content') chunks.push({ choices: [], usage: apiUsage });
+  const body = chunks.map(chunk => `data: ${JSON.stringify(chunk)}\n\n`).join('') + 'data: [DONE]\n\n';
   const fetch = jest.fn<typeof globalThis.fetch>().mockImplementation(async (_url, options) => {
     const request = JSON.parse(String(options?.body));
     if (baseUrl !== 'https://api.openai.com/v1' && request.stream_options) {
@@ -36,8 +36,13 @@ describe('OpenAIProvider.streamText usage', () => {
   });
 
   it('preserves compatibility with custom endpoints and emits their usage once', async () => {
-    const { output, request } = await collectStream('https://provider.example/v1', true);
+    const { output, request } = await collectStream('https://provider.example/v1', 'repeated');
     expect(request).not.toHaveProperty('stream_options');
     expect(output).toEqual([{ text: 'Hi' }, { finishReason: 'stop', usage }]);
+  });
+
+  it('uses a compatible endpoint’s latest content usage if there is no terminal usage', async () => {
+    const { output } = await collectStream('https://provider.example/v1', 'content');
+    expect(output).toEqual([{ text: 'Hi' }, { finishReason: 'stop' }, { usage }]);
   });
 });
