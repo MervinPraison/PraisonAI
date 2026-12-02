@@ -336,6 +336,24 @@ class TestBridge:
         assert mgr.wire_into_hook_registry(reg) == 1
         assert reg.has_hooks(HookEvent.AFTER_LLM)
 
+    def test_unregister_unwires_hooks_and_allows_reregister(self):
+        reg = HookRegistry()
+        mgr = PluginManager()
+        plugin = SessionPlugin()
+        assert mgr.register(ToolArgPlugin())
+        assert mgr.register(plugin)
+        assert mgr.wire_into_hook_registry(reg) == 3
+        assert reg.has_hooks(HookEvent.SESSION_START)
+
+        assert mgr.unregister("session")
+        assert not reg.has_hooks(HookEvent.SESSION_START)
+        assert not reg.has_hooks(HookEvent.SESSION_END)
+        assert reg.has_hooks(HookEvent.BEFORE_TOOL)
+
+        assert mgr.register(plugin)
+        assert mgr.wire_into_hook_registry(reg) == 2
+        assert reg.has_hooks(HookEvent.SESSION_START)
+
     def test_before_tool_none_tool_input_no_crash(self):
         reg = HookRegistry()
         mgr = PluginManager()
