@@ -122,7 +122,13 @@ class ContextCompactor:
         self.preserve_recent = self.config.preserve_recent
         self.llm_summarize_fn = llm_summarize_fn
         
-        # Protocol implementations (defaults to None - no heavy implementations in core)
+        # Default the tool-result pruner when pruning is enabled and no custom
+        # pruner was injected, so `tool_prune_before_summarise=True` actually
+        # trims oversized tool outputs deterministically before summarization.
+        if tool_pruner is None and getattr(self.config, "tool_prune_before_summarise", False):
+            from .pruner import DefaultToolResultPruner
+
+            tool_pruner = DefaultToolResultPruner()
         self.tool_pruner = tool_pruner
         self.message_formatter = message_formatter
         # Default the structured summary builder when the config asks for the

@@ -162,3 +162,79 @@ def test_kill_tree_windows_without_psutil_still_kills_when_taskkill_fails(monkey
 
     shell_tools.subprocess.run.assert_called_once()
     process.kill.assert_called_once()
+
+
+def test_auto_background_fast_command_returns_foreground():
+    tools = ShellTools()
+    result = _run(
+        tools,
+        f'{sys.executable} -c "print(\'fast-ok\')"',
+        auto_background_after=5.0,
+    )
+    assert result["success"] is True
+    assert result["exit_code"] == 0
+    assert "fast-ok" in result["stdout"]
+    assert not result.get("backgrounded")
+    assert not tools._background
+
+
+def test_auto_background_slow_command_demotes_and_waits_cleanly():
+    tools = ShellTools()
+    start = time.monotonic()
+    result = _run(
+        tools,
+        f'{sys.executable} -c "import time; print(\'step1\', flush=True); time.sleep(0.8); print(\'step2\', flush=True)"',
+        timeout=10,
+        auto_background_after=0.25,
+    )
+    elapsed = time.monotonic() - start
+    assert elapsed < 0.75
+    assert result["success"] is True
+    assert result["backgrounded"] is True
+    assert result["status"] == "running"
+    assert "process_id" in result
+
+    # Bounded wait finishes as soon as the process exits and returns full output.
+    final = tools.get_command_output(result["process_id"], wait=3.0)
+    assert final["status"] == "exited"
+    assert final["exit_code"] == 0
+    assert "step1" in final["output"]
+    assert "step2" in final["output"]
+
+
+def test_auto_background_honors_shorter_timeout():
+    tools = ShellTools()
+    result = _run(
+        tools,
+        f'{sys.executable} -c "import time; time.sleep(5)"',
+        timeout=1,
+        auto_background_after=5.0,
+    )
+    assert result["success"] is False
+    assert result.get("timed_out") is True
+    assert not tools._background
+
+
+def test_auto_background_honors_cancel_event(monkeypatch):
+    import threading
+
+    tools = ShellTools()
+    cancel = threading.Event()
+    monkeypatch.setattr(tools, "_current_cancel_event", lambda: cancel)
+
+    def fire_cancel():
+        time.sleep(0.15)
+        cancel.set()
+
+    t = threading.Thread(target=fire_cancel)
+    t.start()
+    result = _run(
+        tools,
+        f'{sys.executable} -c "import time; time.sleep(10)"',
+        timeout=10,
+        auto_background_after=5.0,
+    )
+    t.join(timeout=2)
+    assert result["success"] is False
+    assert result.get("interrupted") is True
+    assert not tools._background

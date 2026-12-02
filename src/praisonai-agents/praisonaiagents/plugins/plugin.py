@@ -99,9 +99,10 @@ class PluginInfo:
     hooks: List[PluginHook] = field(default_factory=list)
     dependencies: List[str] = field(default_factory=list)
     plugin_type: PluginType = PluginType.HOOK
+    requires: List[str] = field(default_factory=list)
     
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        out: Dict[str, Any] = {
             "name": self.name,
             "version": self.version,
             "description": self.description,
@@ -110,6 +111,9 @@ class PluginInfo:
             "dependencies": self.dependencies,
             "plugin_type": self.plugin_type.value,
         }
+        if self.requires:
+            out["requires"] = list(self.requires)
+        return out
 
 
 def core_incompatibility(dependencies: List[str]) -> Optional[str]:

@@ -176,7 +176,8 @@ class ShellTools:
         max_output_size: int = 10000,
         spill: bool = True,
         spill_dir: Optional[str] = None,
-        run_in_background: bool = False
+        run_in_background: bool = False,
+        auto_background_after: Optional[float] = None,
     ) -> Dict[str, Union[str, int, bool]]:
         """Execute a shell command safely.
         
@@ -270,6 +271,18 @@ class ShellTools:
 
             if run_in_background:
                 return self._start_background(command, cwd, process_env)
+
+            if auto_background_after is not None and auto_background_after > 0:
+                return self._execute_with_auto_background(
+                    command,
+                    cwd,
+                    process_env,
+                    auto_background_after=float(auto_background_after),
+                    timeout=timeout,
+                    max_output_size=max_output_size,
+                    spill=spill,
+                    spill_dir=spill_dir,
+                )
 
             # Start process
             start_time = time.time()
@@ -393,10 +406,9 @@ class ShellTools:
             result['stderr_artifact'] = stderr_path
         return result
 
-    def _start_background(self, command, cwd, process_env):
-        """Start *command* detached, writing stdout+stderr to a log file."""
+    def _spawn_logged_process(self, command, cwd, process_env):
+        """Spawn *command* in its own process group with stdout+stderr logged to a file."""
         import tempfile
-        import uuid
 
         fd, log_path = tempfile.mkstemp(prefix="praisonai-bg-", suffix=".log")
         with os.fdopen(fd, "wb") as log_file:
@@ -411,12 +423,23 @@ class ShellTools:
                 # Own process group so stop_command can reach the whole tree
                 start_new_session=platform.system() != 'Windows',
             )
+        return process, log_path
+
+    def _register_background(self, process, log_path: str) -> str:
+        import uuid
+
         process_id = uuid.uuid4().hex[:8]
         with self._background_lock:
             if not self._background:
                 import atexit
                 atexit.register(self._stop_all_background)
             self._background[process_id] = {"process": process, "log_path": log_path}
+        return process_id
+
+    def _start_background(self, command, cwd, process_env):
+        """Start *command* detached, writing stdout+stderr to a log file."""
+        process, log_path = self._spawn_logged_process(command, cwd, process_env)
+        process_id = self._register_background(process, log_path)
         return {
             'success': True,
             'process_id': process_id,
@@ -425,12 +448,123 @@ class ShellTools:
             'log_file': log_path,
         }
 
-    def get_command_output(self, process_id: str, tail: int = 200) -> Dict[str, Union[str, int, bool, None]]:
-        """Get status and latest output of a command started with run_in_background=True.
+    def _execute_with_auto_background(
+        self,
+        command,
+        cwd,
+        process_env,
+        *,
+        auto_background_after: float,
+        timeout: int,
+        max_output_size: int,
+        spill: bool,
+        spill_dir: Optional[str],
+    ) -> Dict[str, Union[str, int, bool]]:
+        """Run *command* synchronously up to *auto_background_after* seconds, else demote to background."""
+        start_time = time.time()
+        process, log_path = self._spawn_logged_process(command, cwd, process_env)
+        cancel_event = self._current_cancel_event()
+        wait_limit = min(auto_background_after, float(timeout))
+        deadline = time.monotonic() + wait_limit
+
+        while process.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                self._terminate_background(process)
+                partial = self._read_log_tail(log_path, max_bytes=max_output_size)
+                self._unlink_quietly(log_path)
+                return {
+                    'stdout': partial,
+                    'stderr': 'Command interrupted by user',
+                    'exit_code': -1,
+                    'success': False,
+                    'interrupted': True,
+                    'execution_time': time.time() - start_time,
+                }
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.05, remaining))
+
+        elapsed = time.time() - start_time
+        if process.poll() is not None:
+            try:
+                with open(log_path, "rb") as f:
+                    output = f.read().decode("utf-8", errors="replace")
+            except OSError as exc:
+                logger.debug("Unable to read temporary command log %s: %s", log_path, exc)
+                output = ""
+            self._unlink_quietly(log_path)
+            stdout, stdout_path = self._handle_overflow(
+                output, "stdout", max_output_size, spill, spill_dir
+            )
+            result: Dict[str, Union[str, int, bool]] = {
+                'exit_code': process.returncode,
+                'success': process.returncode == 0,
+                'execution_time': elapsed,
+                'stdout': stdout,
+                'stderr': '',
+            }
+            if stdout_path:
+                result['stdout_artifact'] = stdout_path
+            return result
+
+        # Timeout fired before auto-background threshold: terminate as normal timeout.
+        if float(timeout) < auto_background_after:
+            self._terminate_background(process)
+            partial = self._read_log_tail(log_path, max_bytes=max_output_size)
+            self._unlink_quietly(log_path)
+            return {
+                'stdout': partial,
+                'stderr': f'Command timed out after {timeout} seconds',
+                'exit_code': -1,
+                'success': False,
+                'timed_out': True,
+                'execution_time': timeout,
+            }
+
+        # Demote to managed background job so callers stay responsive to steering/events.
+        process_id = self._register_background(process, log_path)
+        partial = self._read_log_tail(log_path, max_bytes=min(max_output_size, 64 * 1024))
+        return {
+            'success': True,
+            'backgrounded': True,
+            'status': 'running',
+            'process_id': process_id,
+            'pid': process.pid,
+            'log_file': log_path,
+            'output': partial,
+            'execution_time': elapsed,
+        }
+
+    @staticmethod
+    def _unlink_quietly(path: str) -> None:
+        try:
+            os.unlink(path)
+        except OSError as exc:
+            logger.debug("Could not remove temporary command log %s: %s", path, exc)
+
+    @staticmethod
+    def _read_log_tail(log_path: str, max_bytes: int = 64 * 1024) -> str:
+        try:
+            with open(log_path, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                f.seek(max(0, f.tell() - max_bytes))
+                return f.read(max_bytes).decode("utf-8", errors="replace")
+        except OSError as e:
+            return f"<unable to read output: {e}>"
+
+    def get_command_output(
+        self,
+        process_id: str,
+        tail: int = 200,
+        wait: float = 0.0,
+    ) -> Dict[str, Union[str, int, bool, None]]:
+        """Get status and latest output of a backgrounded command.
 
         Args:
             process_id: The process_id returned by execute_command
             tail: Number of most recent output lines to return
+            wait: Optional bounded wait in seconds (0 = non-blocking poll)
 
         Returns:
             Dictionary with status ("running" or "exited"), exit_code and output
@@ -439,16 +573,19 @@ class ShellTools:
         if entry is None:
             return {'success': False, 'error': f'No background command with process_id {process_id!r}'}
         process = entry["process"]
+        if wait and wait > 0 and process.poll() is None:
+            cancel_event = self._current_cancel_event()
+            deadline = time.monotonic() + float(wait)
+            while process.poll() is None:
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(0.05, remaining))
         exit_code = process.poll()
         # Read only the end of the log so a chatty process stays bounded.
-        max_bytes = 64 * 1024
-        try:
-            with open(entry["log_path"], "rb") as f:
-                f.seek(0, os.SEEK_END)
-                f.seek(max(0, f.tell() - max_bytes))
-                data = f.read(max_bytes).decode("utf-8", errors="replace")
-        except OSError as e:
-            data = f"<unable to read output: {e}>"
+        data = self._read_log_tail(entry["log_path"], max_bytes=64 * 1024)
         lines = data.splitlines()[-tail:] if tail > 0 else []
         return {
             'success': exit_code in (None, 0),
