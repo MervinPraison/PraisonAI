@@ -362,7 +362,7 @@ class AssetFeedReranker:
         import urllib.request
         from praisonaiagents.knowledge.rerankers import RerankResult
 
-        if not documents:
+        if not documents or (top_k is not None and top_k <= 0):
             return []
         if len(documents) > self.MAX_DOCUMENTS:
             logger.warning(

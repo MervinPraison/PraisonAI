@@ -50,3 +50,11 @@ def test_http_errors_are_mapped(monkeypatch):
     with patch("urllib.request.urlopen", side_effect=err):
         with pytest.raises(RuntimeError, match="402"):
             AssetFeedReranker().rerank("q", ["a"])
+
+
+@pytest.mark.parametrize("top_k", [0, -1])
+def test_top_k_zero_makes_no_request(monkeypatch, top_k):
+    monkeypatch.setenv("ASSETFEED_API_KEY", "k")
+    with patch("urllib.request.urlopen") as urlopen:
+        assert AssetFeedReranker().rerank("q", ["a", "b"], top_k=top_k) == []
+    urlopen.assert_not_called()
