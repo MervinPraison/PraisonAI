@@ -748,7 +748,7 @@ Respond with ONLY a valid JSON tool call in this format:
         events: List[Any] = [],
         web_search: Optional[Union[bool, Dict[str, Any]]] = None,
         web_fetch: Optional[Union[bool, Dict[str, Any]]] = None,
-        prompt_caching: Optional[bool] = None,
+        prompt_caching: Optional[Union[bool, str, Dict[str, Any]]] = None,
         claude_memory: Optional[Union[bool, Any]] = None,
         failover_manager: Optional[FailoverManagerProtocol] = None,
         auth: Optional[str] = None,           # NEW: "claude-code", "codex", "gemini-cli", "qwen-cli"
@@ -790,12 +790,16 @@ Respond with ONLY a valid JSON tool call in this format:
         self.api_key = api_key
         self.base_url = base_url
         self.events = events
+        self._prompt_cache_ttl: Optional[str] = self._normalize_prompt_cache_ttl(
+            prompt_caching,
+            extra_settings.pop("prompt_cache_ttl", None),
+        )
         self.extra_settings = extra_settings
         self.server_side_conversation = server_side_conversation
         self._responses_continuation = None
         self.web_search = web_search
         self.web_fetch = web_fetch
-        self.prompt_caching = prompt_caching
+        self.prompt_caching = bool(prompt_caching) if prompt_caching is not None else None
         self.claude_memory = claude_memory
         self._claude_memory_tool = None  # Lazy initialized
         self._console = None  # Lazy load console when needed
@@ -3135,34 +3139,65 @@ Respond with ONLY a valid JSON tool call in this format:
         )
 
     @staticmethod
-    def _make_cached_system_message(system_prompt: str) -> dict:
+    def _normalize_prompt_cache_ttl(
+        prompt_caching: Optional[Union[bool, str, Dict[str, Any]]],
+        explicit_ttl: Optional[str] = None,
+    ) -> Optional[str]:
+        """Resolve optional Anthropic prompt-cache TTL (e.g. ``'1h'``).
+
+        Defaults to ``None`` (Anthropic's 5-minute ephemeral bucket) so existing
+        callers emit identical ``{"type": "ephemeral"}`` markers.
+        """
+        raw: Optional[str] = None
+        if isinstance(explicit_ttl, str) and explicit_ttl.strip():
+            raw = explicit_ttl.strip().lower()
+        elif isinstance(prompt_caching, str) and prompt_caching.strip():
+            raw = prompt_caching.strip().lower()
+        elif isinstance(prompt_caching, dict):
+            ttl_val = prompt_caching.get("ttl")
+            if isinstance(ttl_val, str) and ttl_val.strip():
+                raw = ttl_val.strip().lower()
+        if raw == "1h":
+            return "1h"
+        return None
+
+    def _cache_control_block(self) -> dict:
+        """Build the Anthropic ``cache_control`` payload for this LLM instance."""
+        if getattr(self, "_prompt_cache_ttl", None) == "1h":
+            return {"type": "ephemeral", "ttl": "1h"}
+        return {"type": "ephemeral"}
+
+    @staticmethod
+    def _make_cached_system_message(system_prompt: str, cache_control: Optional[dict] = None) -> dict:
         """Build a system message carrying an ephemeral cache breakpoint."""
+        cc = dict(cache_control) if cache_control is not None else {"type": "ephemeral"}
         return {
             "role": "system",
             "content": [
                 {
                     "type": "text",
                     "text": system_prompt,
-                    "cache_control": {"type": "ephemeral"},
+                    "cache_control": cc,
                 }
             ],
         }
 
     @staticmethod
-    def _mark_message_cache_control(message: dict) -> bool:
+    def _mark_message_cache_control(message: dict, cache_control: Optional[dict] = None) -> bool:
         """Attach an ephemeral ``cache_control`` marker to a chat message.
 
         Converts string content into Anthropic's content-array form. Returns
         ``True`` if a marker was applied, ``False`` if the message shape is
         unsupported (already marked or non-text content).
         """
+        cc = dict(cache_control) if cache_control is not None else {"type": "ephemeral"}
         content = message.get("content")
         if isinstance(content, str):
             message["content"] = [
                 {
                     "type": "text",
                     "text": content,
-                    "cache_control": {"type": "ephemeral"},
+                    "cache_control": cc,
                 }
             ]
             return True
@@ -3172,7 +3207,7 @@ Respond with ONLY a valid JSON tool call in this format:
                     if "cache_control" in block:
                         # Already marked: no new breakpoint was applied.
                         return False
-                    block["cache_control"] = {"type": "ephemeral"}
+                    block["cache_control"] = cc
                     return True
         return False
 
@@ -3212,7 +3247,7 @@ Respond with ONLY a valid JSON tool call in this format:
         # history, which may be reused for OpenAI/Gemini (which reject
         # Anthropic cache metadata).
         boundary = copy.deepcopy(messages[boundary_index])
-        if self._mark_message_cache_control(boundary):
+        if self._mark_message_cache_control(boundary, self._cache_control_block()):
             messages[boundary_index] = boundary
 
     def _build_messages(self, prompt, system_prompt=None, chat_history=None, output_json=None, output_pydantic=None, tools=None):
@@ -3258,7 +3293,7 @@ Respond with ONLY a valid JSON tool call in this format:
                 # Apply prompt caching for Anthropic models if enabled
                 if self._explicit_cache_breakpoints():
                     # Anthropic requires cache_control in content array format
-                    messages.append(self._make_cached_system_message(system_prompt))
+                    messages.append(self._make_cached_system_message(system_prompt, self._cache_control_block()))
                 else:
                     messages.append({"role": "system", "content": system_prompt})
         
