@@ -223,6 +223,36 @@ class TestLoopDetectionPlugin:
         assert len(hooks) >= 1
 
 
+    def test_shell_poll_without_outcomes_still_warns_and_blocks(self, tmp_path, monkeypatch):
+        from praisonaiagents.agent.loop_detection import LoopDetectionConfig
+        from praisonaiagents.hooks.events import BeforeToolInput
+        from praisonaiagents.hooks.registry import get_default_registry
+        from praisonaiagents.hooks.types import HookEvent
+        from praisonaiagents.plugins import loop_detection_plugin as plugin
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+        history = []
+        monkeypatch.setattr(plugin, "_get_history", lambda: history)
+        monkeypatch.setattr(plugin, "DEFAULT_CONFIG", LoopDetectionConfig(
+            enabled=True, warn_threshold=2, critical_threshold=3,
+        ))
+        hook = next(
+            hook for hook in get_default_registry().get_hooks(HookEvent.BEFORE_TOOL)
+            if hook.id == plugin._hook_id
+        )
+        event = BeforeToolInput(
+            session_id="test", cwd=str(tmp_path), event_name="before_tool", timestamp="",
+            tool_name="get_command_output", tool_input={"process_id": "cmd_1"},
+        )
+        assert hook.func(event).decision == "allow"
+        assert hook.func(event).decision == "allow"
+        warning = hook.func(event)
+        assert warning.decision == "allow"
+        assert warning.reason and "called 2 times with identical args" in warning.reason
+        assert hook.func(event).decision == "block"
+
+
 @pytest.mark.parametrize(
     "tool_name,changing,detector",
     [
