@@ -5,6 +5,8 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
+
 from praisonaiagents import Agent
 from praisonaiagents.approval.protocols import ApprovalConfig
 from praisonaiagents.background import job_manager
@@ -70,3 +72,19 @@ def test_legacy_sdk_leaves_existing_cli_tools_available(monkeypatch):
     config = {"tools": existing_tools}
     _wire_subagent_delegation(config, None)
     assert config["tools"] is existing_tools
+
+
+@pytest.mark.parametrize("name", ["spawn_subagent", "subagent_result"])
+def test_delegation_keeps_user_tools_with_the_same_name(monkeypatch, name):
+    monkeypatch.setattr(
+        "praisonai_code.cli.features.custom_definitions.build_subagent_resolver",
+        lambda _: (Mock(), {"reviewer": "Reviews diffs"}),
+    )
+
+    def custom_tool(task: str) -> str:
+        return task
+
+    custom_tool.__name__ = name
+    config = {"tools": [custom_tool]}
+    _wire_subagent_delegation(config, None)
+    assert config["tools"] == [custom_tool]

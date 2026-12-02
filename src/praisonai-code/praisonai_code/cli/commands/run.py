@@ -3070,6 +3070,15 @@ def _wire_subagent_delegation(
     if resolver is None:
         return
 
+    existing_tools = list(agent_config.get("tools") or [])
+    existing_names = {
+        tool if isinstance(tool, str) else getattr(tool, "name", None) or getattr(tool, "__name__", None)
+        for tool in existing_tools
+    }
+    # The pair shares job IDs. Keep a user-defined tool with either name.
+    if existing_names.intersection({"spawn_subagent", "subagent_result"}):
+        return
+
     from inspect import signature
 
     from praisonaiagents.tools.decorator import FunctionTool
@@ -3107,7 +3116,7 @@ def _wire_subagent_delegation(
             return {"success": False, "job_id": job_id, "error": "Job not found"}
         return result_tool["function"](job_id=job_id, wait=wait)
 
-    agent_config["tools"] = list(agent_config.get("tools") or []) + [
+    agent_config["tools"] = existing_tools + [
         FunctionTool(
             spawn_subagent,
             description=tool["description"] + "\nSet background=true to receive a job ID for subagent_result.",
