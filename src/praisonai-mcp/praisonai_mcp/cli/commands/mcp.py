@@ -680,21 +680,34 @@ def mcp_run(
 def mcp_auth(
     name: str = typer.Argument(..., help="Server name to authenticate"),
     timeout: float = typer.Option(300.0, "--timeout", "-t", help="Timeout for OAuth flow in seconds"),
+    manual: bool = typer.Option(
+        False,
+        "--manual",
+        help="Manual paste-code mode (for SSH, containers, or hosted callback pages)",
+    ),
+    redirect_uri: Optional[str] = typer.Option(
+        None,
+        "--redirect-uri",
+        help="Custom OAuth redirect URI (defaults to local loopback or PRAISONAI_MCP_OAUTH_REDIRECT_URI)",
+    ),
 ):
     """Authenticate with an OAuth-enabled MCP server.
     
     Runs the OAuth 2.1 authorization-code flow with PKCE and exchanges the
     returned code for real tokens at the server's token endpoint.
     
-    This command initiates the OAuth 2.1 authorization flow for a remote
-    MCP server. It will open your browser for authentication and wait
-    for the callback.
+    By default this opens your browser and waits on the local loopback
+    callback. Pass ``--manual`` (or a hosted ``--redirect-uri``) on headless
+    or remote machines to paste the authorization code or callback URL directly.
     
     Examples:
         praisonai mcp auth github
+        praisonai mcp auth linear --manual
         praisonai mcp auth tavily --timeout 60
     """
     _require_code()
+    import os
+
     output = get_output_controller()
     loader = get_config_loader()
     
@@ -714,7 +727,16 @@ def mcp_auth(
     if not server.url:
         output.print_error(f"Server '{name}' has no URL configured.")
         raise typer.Exit(1)
-    
+
+    is_manual = manual is True
+    resolved_timeout = float(timeout) if isinstance(timeout, (int, float)) else 300.0
+    resolved_redirect = (
+        redirect_uri.strip()
+        if isinstance(redirect_uri, str) and redirect_uri.strip()
+        else (os.environ.get("PRAISONAI_MCP_OAUTH_REDIRECT_URI") or "").strip() or None
+    )
+    resolved_cimd = (os.environ.get("PRAISONAI_MCP_OAUTH_CLIENT_METADATA_URL") or "").strip() or None
+
     output.print_info(f"Authenticating with MCP server: {name}")
     output.print(f"  URL: {server.url}")
     
@@ -727,6 +749,10 @@ def mcp_auth(
         # OAuth attempt. MCPOAuthProvider already implements the whole flow,
         # including the code-for-token exchange this command never did.
         from praisonaiagents.mcp import MCPAuthStorage
+        from praisonaiagents.mcp.mcp_oauth_callback import (
+            get_redirect_url,
+            parse_manual_callback,
+        )
         from praisonaiagents.mcp.oauth_provider import MCPOAuthProvider
 
         storage = MCPAuthStorage()
@@ -742,9 +768,16 @@ def mcp_auth(
             if access_token.startswith("oauth_") and access_token.endswith("..."):
                 storage.remove(name)
 
-        provider = MCPOAuthProvider(
-            mcp_name=name, server_url=server.url, storage=storage
-        )
+        provider_kwargs: Dict[str, Any] = {
+            "mcp_name": name,
+            "server_url": server.url,
+            "storage": storage,
+        }
+        if resolved_redirect:
+            provider_kwargs["redirect_uri"] = resolved_redirect
+        if resolved_cimd:
+            provider_kwargs["client_metadata_url"] = resolved_cimd
+        provider = MCPOAuthProvider(**provider_kwargs)
 
         # Carry a pre-registered client from config into storage so servers
         # without dynamic registration still authenticate. The provider reads
@@ -760,7 +793,20 @@ def mcp_auth(
                     name, client_info, server_url=server.url
                 )
 
-        token = provider.ensure_authenticated(timeout=timeout)
+        use_manual = is_manual or (
+            resolved_redirect is not None and resolved_redirect != get_redirect_url()
+        )
+        if use_manual:
+            token = provider.get_valid_token()
+            if not token:
+                pending = provider.begin_auth(redirect_uri=resolved_redirect)
+                output.print(f"\nOpen this URL to authorize {name}:\n  {pending.auth_url}\n")
+                raw = typer.prompt("Paste the authorization code or callback URL")
+                code = parse_manual_callback(raw, expected_state=pending.state)
+                token = provider.finish_auth(pending, code, state=pending.state)
+        else:
+            token = provider.ensure_authenticated(callback_timeout=resolved_timeout)
+
         if not token:
             output.print_error(f"Authentication with {name} returned no token")
             raise typer.Exit(1)
