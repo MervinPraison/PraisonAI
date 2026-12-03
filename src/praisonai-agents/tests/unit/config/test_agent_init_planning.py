@@ -6,6 +6,7 @@ import pytest
 from praisonaiagents import Agent
 from praisonaiagents.config.agent_init import resolve_agent_planning
 from praisonaiagents.config.feature_configs import PlanningConfig
+from praisonaiagents.model_harness.scripted import ScriptedModel
 
 ATTRS = ("planning", "planning_tools", "planning_reasoning", "plan_mode")
 EXPECTED = [
@@ -36,3 +37,32 @@ def test_unknown_string_still_raises():
 def test_none_sets_only_planning_false():
     assert resolve_agent_planning(None) == (None, {"planning": False})
     assert resolve_agent_planning(True)[1]["planning"] is True
+
+
+@pytest.mark.parametrize("planning_model", [None, "gpt-4.1-mini"])
+def test_planner_uses_the_configured_model_without_changing_the_worker(
+    planning_model, monkeypatch, tmp_path,
+):
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-key")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    worker = ScriptedModel(["Checked report"], model="gpt-4o-mini")
+    planner = ScriptedModel(['{"steps": [{"description": "Check the source"}]}'])
+    planner_models = []
+
+    def create_planner_model(*, model):
+        planner_models.append(model)
+        return planner
+
+    monkeypatch.setattr("praisonaiagents.llm.LLM", create_planner_model)
+    agent = Agent(
+        instructions="Prepare a report", model=worker, output="silent",
+        planning=PlanningConfig(llm=planning_model), rules=False,
+    )
+
+    assert agent.run("Prepare the report") == "Checked report"
+    assert planner_models == [planning_model or "gpt-4o-mini"]
+    assert planner.request_count == 1
+    assert worker.requests[0].model == "gpt-4o-mini"
+    assert worker.requests[0].messages[-1]["content"] == "Check the source"
