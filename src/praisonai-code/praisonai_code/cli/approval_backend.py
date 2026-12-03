@@ -6,8 +6,12 @@ Provides interactive prompts for tool approval with persistent rules.
 
 import asyncio
 import hashlib
+import json
 import logging
 import os
+import sys
+import threading
+import uuid
 from typing import Optional, Dict, Any
 
 from praisonaiagents.approval import ApprovalRequest, ApprovalDecision
@@ -330,6 +334,11 @@ class InteractiveCLIApprovalBackend:
         
         return None
     
+    async def _ask(self, request: ApprovalRequest) -> tuple[bool, bool, str, Optional[str]]:
+        """Ask for a decision; the TTY prompt runs in a thread to avoid blocking."""
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, self._prompt_user, request)
+
     async def request_approval(self, request: ApprovalRequest) -> ApprovalDecision:
         """
         Request approval for a tool execution.
@@ -362,11 +371,7 @@ class InteractiveCLIApprovalBackend:
                 metadata={"rule_id": result.rule.id if result.rule else None}
             )
         
-        # Need to ask - run prompt in thread to avoid blocking
-        loop = asyncio.get_running_loop()
-        approved, persist, scope, deny_reason = await loop.run_in_executor(
-            None, self._prompt_user, request
-        )
+        approved, persist, scope, deny_reason = await self._ask(request)
         
         # If user wants to persist the decision
         if persist:
@@ -408,3 +413,108 @@ class InteractiveCLIApprovalBackend:
     def get_permission_manager(self) -> PermissionManager:
         """Get the underlying permission manager for direct access."""
         return self.permission_manager
+
+
+_STREAM_DECISIONS = {
+    "allow": (True, False), "allow-once": (True, False), "always": (True, True),
+}
+
+
+class StreamApprovalBackend(InteractiveCLIApprovalBackend):
+    """Headless approvals over NDJSON (``--approval stream``).
+
+    Mode and rule checks are unchanged. An ``ask`` is written to stdout as an
+    ``approval.request`` event and answered by one stdin line::
+
+        {"type": "approval.reply", "request_id": "...",
+         "decision": "allow-once" | "always" | "deny", "reason": "..."}
+
+    A ``reason`` on a denial steers the agent. Unknown decisions deny, and so
+    does end of input.
+    """
+
+    def __init__(self, replies=None, events=None, **kwargs):
+        super().__init__(**kwargs)
+        self._replies = replies
+        self._events = events
+        self._lock = threading.Lock()
+        self._waiters: Dict[str, Any] = {}
+        self._reader: Optional[threading.Thread] = None
+        self._eof = False
+
+    def _emit_request(self, request_id: str, request: ApprovalRequest) -> None:
+        from praisonai_code.cli.output.console import StreamEvent
+        from praisonai_code.cli.output.event_bridge import SCHEMA_VERSION
+
+        preview = self._render_preview(request)
+        event = StreamEvent(event_type="approval.request", agent_id=request.agent_name, data={
+            "schema_version": SCHEMA_VERSION,
+            "request_id": request_id,
+            "tool": request.tool_name,
+            "args": request.arguments,
+            "risk_level": request.risk_level,
+            "pattern": self._create_pattern(request, scope="command"),
+            "preview": preview.strip() if preview else None,
+        })
+        out = self._events or sys.stdout
+        out.write(event.to_json() + "\n")
+        out.flush()
+
+    def _read_replies(self) -> None:
+        stream = self._replies or sys.stdin
+        for line in iter(stream.readline, ""):
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                logger.debug("Ignoring non-JSON approval reply line")
+                continue
+            if not isinstance(msg, dict) or msg.get("type") != "approval.reply":
+                continue
+            with self._lock:
+                waiter = self._waiters.get(msg.get("request_id"))
+            if waiter:
+                self._resolve(waiter, msg)
+        with self._lock:
+            self._eof = True
+            waiters = list(self._waiters.values())
+        for waiter in waiters:
+            self._resolve(waiter, None)
+
+    @staticmethod
+    def _resolve(waiter: Any, msg: Optional[dict]) -> None:
+        loop, future = waiter
+
+        def _set() -> None:
+            if not future.done():
+                future.set_result(msg)
+
+        try:
+            loop.call_soon_threadsafe(_set)
+        except RuntimeError:
+            logger.debug("Approval waiter loop closed before reply arrived")
+
+    async def _ask(self, request: ApprovalRequest) -> tuple[bool, bool, str, Optional[str]]:
+        request_id = uuid.uuid4().hex
+        loop = asyncio.get_running_loop()
+        future = loop.create_future()
+        with self._lock:
+            if self._eof:
+                return (False, False, "command", None)
+            self._waiters[request_id] = (loop, future)
+            if self._reader is None:
+                self._reader = threading.Thread(
+                    target=self._read_replies, name="approval-replies", daemon=True
+                )
+                self._reader.start()
+        try:
+            self._emit_request(request_id, request)
+            msg = await future
+        finally:
+            with self._lock:
+                self._waiters.pop(request_id, None)
+        if msg is None:
+            return (False, False, "command", None)
+        approved, persist = _STREAM_DECISIONS.get(str(msg.get("decision")), (False, False))
+        reason = msg.get("reason")
+        reason = (reason.strip() or None) if isinstance(reason, str) else None
+        return (approved, persist, "command", None if approved else reason)
