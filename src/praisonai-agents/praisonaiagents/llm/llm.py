@@ -335,29 +335,47 @@ async def _dispatch_async_tool(
         result = invoke() if is_async else await asyncio.to_thread(invoke)
         return await result if inspect.isawaitable(result) else result
 
-    timeout_s = timeout_ms / 1000
     loop = asyncio.get_running_loop()
-    started = loop.time()
-    try:
+    deadline = loop.time() + timeout_ms / 1000
+
+    def discard_result(task):
+        if not task.cancelled() and task.exception() is None:
+            result = task.result()
+            if inspect.iscoroutine(result):
+                result.close()
+
+    def invoke_sync():
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            raise ToolTimeoutError("tool timed out before dispatch")
+        return _run_with_timeout(invoke, remaining)
+
+    async def resolve():
         if is_async:
             result = invoke()
         else:
-            # Keep a blocked sync callback out of asyncio's default executor.
-            # Otherwise loop shutdown would still wait for it after the timeout.
-            result = await asyncio.to_thread(_run_with_timeout, invoke, timeout_s)
-        if not inspect.isawaitable(result):
-            return result
-        task = asyncio.ensure_future(result)
-        try:
-            return await asyncio.wait_for(task, timeout_s - (loop.time() - started))
-        except asyncio.TimeoutError:
-            if not task.cancelled():
+            worker = asyncio.create_task(asyncio.to_thread(invoke_sync))
+            try:
+                result = await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                worker.add_done_callback(discard_result)
                 raise
-            raise ToolTimeoutError("tool timed out") from None
+        return await result if inspect.isawaitable(result) else result
+
+    task = asyncio.create_task(resolve())
+    try:
+        done, _ = await asyncio.wait({task}, timeout=max(0, deadline - loop.time()))
+        if not done:
+            raise ToolTimeoutError("tool timed out")
+        return task.result()
     except ToolTimeoutError:
         return {"error": "timeout", "timeout_ms": timeout_ms, "tool": function_name}
     except ToolCapacityError:
         return {"error": "capacity", "tool": function_name}
+    finally:
+        if not task.done():
+            task.add_done_callback(discard_result)
+            task.cancel()
 # Display functions - lazy loaded to avoid importing rich at startup
 # These are only needed when output=verbose
 _display_module = None

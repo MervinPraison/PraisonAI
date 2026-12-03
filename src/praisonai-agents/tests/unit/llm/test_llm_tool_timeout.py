@@ -1,15 +1,56 @@
 import asyncio
 import json
 import time
+from contextvars import ContextVar
 
 import pytest
 
 from praisonaiagents.model_harness.scripted import ScriptedModel
+from praisonaiagents.llm.llm import _dispatch_async_tool
+
+
+@pytest.fixture(autouse=True)
+def isolate_tool_timeout(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
 
 
 def lookup(value: int) -> int:
     """Look up a value."""
     return value
+
+
+def test_timed_sync_callback_in_async_loop_inherits_context():
+    context = ContextVar("fixture_context", default=None)
+    context.set("current turn")
+
+    def callback(name, args, **kwargs):
+        return context.get()
+
+    assert asyncio.run(_dispatch_async_tool(callback, "lookup", {}, "id", 0, 1000)) == "current turn"
+
+
+@pytest.mark.asyncio
+async def test_timeout_returns_before_cancellation_cleanup_finishes():
+    cleanup = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def callback(name, args, **kwargs):
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancelled.set()
+            await cleanup.wait()
+        return "late success"
+
+    dispatch = asyncio.create_task(_dispatch_async_tool(callback, "lookup", {}, "id", 0, 30))
+    try:
+        result = await asyncio.wait_for(asyncio.shield(dispatch), timeout=2)
+        assert result == {"error": "timeout", "timeout_ms": 30, "tool": "lookup"}
+        await asyncio.wait_for(cancelled.wait(), timeout=1)
+    finally:
+        cleanup.set()
+        await dispatch
 
 
 @pytest.mark.parametrize("mode", ["sync", "stream-fallback", "async-sync", "async-coroutine", "async-factory"])
