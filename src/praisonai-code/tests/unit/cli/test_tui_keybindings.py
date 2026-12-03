@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from praisonai_code.cli.configuration.resolver import validate_config_data
+from praisonai_code.cli.configuration import resolver
 from praisonai_code.cli.interactive.async_tui import (
     DEFAULT_KEYBINDINGS,
     AsyncTUI,
@@ -74,7 +74,22 @@ def test_fuzzy_match_for_palette():
 
 
 def test_keybindings_is_a_known_config_section():
-    assert validate_config_data({"keybindings": {"quit": "c-x"}}, strict=True) == []
+    assert resolver.validate_config_data({"keybindings": {"quit": "c-x"}}, strict=True) == []
+
+
+def test_project_keybindings_replace_chords_and_keep_other_actions(tmp_path, monkeypatch):
+    config = resolver.ConfigResolver(cwd=tmp_path)
+    monkeypatch.setattr(config, "_load_managed_config", lambda: None)
+    monkeypatch.setattr(config, "_load_env_user_config", lambda: None)
+    monkeypatch.setattr(config, "_load_global_config", lambda: {
+        "_source": "global.yaml",
+        "keybindings": {"command_palette": ["escape", "p"], "quit": "c-x"},
+    })
+    (tmp_path / "praisonai.yaml").write_text(
+        "keybindings:\n  command_palette: [escape, k]\n", encoding="utf-8",
+    )
+    resolved = config.resolve().extra["keybindings"]
+    assert resolved == {"command_palette": ["escape", "k"], "quit": "c-x"}
 
 
 def test_palette_preserves_drafts_and_dispatches_custom_commands(tmp_path, monkeypatch):
@@ -83,7 +98,10 @@ def test_palette_preserves_drafts_and_dispatches_custom_commands(tmp_path, monke
 
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
-    tui = AsyncTUI(AsyncTUIConfig(workspace=str(tmp_path), show_logo=False))
+    monkeypatch.setattr(resolver, "resolve_config", resolver.ResolvedConfig)
+    tui = AsyncTUI(AsyncTUIConfig(
+        workspace=str(tmp_path), history_file=str(tmp_path / "history"), show_logo=False,
+    ))
     custom = SimpleNamespace(name="custom-check", description="Run checks")
     monkeypatch.setattr(tui, "_get_registry", lambda: SimpleNamespace(list_commands=lambda: [custom]))
     handled, opened, app = [], [], {}
