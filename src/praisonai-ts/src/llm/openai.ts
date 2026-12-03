@@ -163,7 +163,7 @@ export class OpenAIService {
     private client: OpenAI | null = null;
     private options: OpenAIServiceOptions;
 
-    constructor(model: string = 'gpt-5-nano', options: OpenAIServiceOptions = {}) {
+    constructor(model: string = 'gpt-6-luna', options: OpenAIServiceOptions = {}) {
         this.model = model;
         this.options = options;
         Logger.debug(`OpenAIService initialized with model: ${model}`);
@@ -193,11 +193,11 @@ export class OpenAIService {
         return this.client;
     }
 
-    // Reasoning-family models (gpt-5*, o1*, o3*, o4*) reject non-default
+    // Reasoning-family models (gpt-5*, gpt-6*, o1*, o3*, o4*) reject non-default
     // temperature with a 400; omit the param for them unless caller-set
     // temperature differs from the legacy 0.7 default.
     private temperatureParam(temperature: number): { temperature?: number } {
-        const reasoningFamily = /^(gpt-5|o1|o3|o4)/.test(this.model);
+        const reasoningFamily = /^(gpt-5|gpt-6|o1|o3|o4)/.test(this.model);
         if (reasoningFamily && temperature === 0.7) {
             return {};
         }
