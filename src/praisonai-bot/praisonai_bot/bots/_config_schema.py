@@ -508,6 +508,10 @@ class ChannelConfigSchema(BaseModel):
     app_token: Optional[Union[str, Dict[str, Any]]] = None  # For Slack Socket Mode
     mode: str = "poll"  # poll | ws | webhook | hybrid
     group_policy: str = "mention_only"  # respond_all, mention_only, command_only, observe (record unmentioned msgs as context)
+    system_prompt_hint: Optional[str] = Field(
+        default=None,
+        description='Override the gateway channel prompt hint. An empty string disables it.',
+    )
     allow_silence: bool = False  # Allow agent to return NO_REPLY to stay silent
     silence_token: Optional[str] = None  # Custom silence token (defaults to NO_REPLY)
     # Bot-to-bot inbound (#5062). Off by default: bot-authored inbound messages

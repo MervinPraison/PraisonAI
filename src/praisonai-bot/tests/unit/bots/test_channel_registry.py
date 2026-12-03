@@ -128,7 +128,24 @@ def test_module_level_descriptor_helpers(monkeypatch):
     assert R.get_platform_descriptor("irc3") is not None
     assert R.get_channel_system_prompt_hint("irc3").startswith("You are replying on IRC")
     # Unknown / undescribed channels yield an empty hint, never an error.
-    assert R.get_channel_system_prompt_hint("telegram") == ""
+    assert R.get_channel_system_prompt_hint("no-such-channel") == ""
+
+
+@pytest.mark.parametrize(
+    "name", ["telegram", "whatsapp", "slack", "discord", "email", "agentmail"]
+)
+def test_builtin_channels_ship_default_prompt_hint(name):
+    """Issue #7014: flagship built-ins resolve a non-empty default hint."""
+    hint = R.get_channel_system_prompt_hint(name)
+    assert hint and hint == R._BUILTIN_PROMPT_HINTS[name]
+
+
+def test_descriptor_hint_wins_over_builtin_default(monkeypatch):
+    """A descriptor-declared hint takes precedence over the built-in default."""
+    monkeypatch.setattr(R, "get_platform_descriptor", lambda name: _IRCDescriptor())
+    assert R.get_channel_system_prompt_hint("telegram").startswith(
+        "You are replying on IRC"
+    )
 
 
 def test_config_schema_preserves_plugin_fields(monkeypatch):

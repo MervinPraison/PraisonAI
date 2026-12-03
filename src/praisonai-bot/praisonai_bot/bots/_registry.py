@@ -90,6 +90,16 @@ _BUILTIN_CREDENTIAL_ENV: Dict[str, tuple] = {
     "whatsapp": ("WHATSAPP_ACCESS_TOKEN", "WHATSAPP_PHONE_NUMBER_ID"),
 }
 
+# Formatting guidance for built-in channels without a descriptor hint.
+_BUILTIN_PROMPT_HINTS: Dict[str, str] = {
+    "telegram": "Use Telegram-compatible formatting and lists instead of Markdown tables.",
+    "whatsapp": "Use WhatsApp-compatible formatting and lists instead of Markdown tables.",
+    "slack": "Use Slack formatting and lists instead of Markdown tables.",
+    "discord": "Use Discord formatting and lists instead of Markdown tables.",
+    "email": "Use formatting that stays readable in plain-text email.",
+    "agentmail": "Use formatting that stays readable in plain-text email.",
+}
+
 
 class BotPlatformRegistry(PluginRegistry):
     """Registry for bot platform adapters with capability descriptors."""
@@ -582,7 +592,7 @@ def get_channel_system_prompt_hint(name: str) -> str:
     The gateway prompt assembly injects this whenever the channel is active so
     the agent knows which platform it is replying on and its constraints (e.g.
     "You are replying on IRC: plain text only, one short line."). Built-in
-    platforms without a descriptor return "" and are unaffected.
+    platforms without a descriptor hint fall back to ``_BUILTIN_PROMPT_HINTS``.
 
     Args:
         name: Platform identifier.
@@ -591,6 +601,5 @@ def get_channel_system_prompt_hint(name: str) -> str:
         The channel's ``system_prompt_hint``, or "" when not declared.
     """
     descriptor = get_platform_descriptor(name)
-    if descriptor is None:
-        return ""
-    return getattr(descriptor, "system_prompt_hint", "") or ""
+    hint = getattr(descriptor, "system_prompt_hint", "")
+    return hint or _BUILTIN_PROMPT_HINTS.get(name.lower(), "")
