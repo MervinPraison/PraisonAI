@@ -468,13 +468,16 @@ class GatewayClient:
             raise ConnectionError(f"Unexpected handshake reply: {reply_type}")
     
     def _adopt_replay_cursor(
-        self, session_id: Optional[str], server_cursor: int, resume_fields: Dict[str, Any]
+        self, session_id: Optional[str], server_cursor: int, resume_fields: Dict[str, Any],
+        *, resync_required: bool,
     ) -> None:
         self._session_id = session_id
         self._cursor = server_cursor
-        # A resume acknowledgement arrives before the replay or snapshot.
         if session_id and session_id == resume_fields.get("session_id"):
-            self._cursor = resume_fields.get("since", server_cursor)
+            requested_cursor = resume_fields.get("since", server_cursor)
+            # Keep the recovery request until its snapshot arrives. A lower
+            # head without a promised snapshot is an older server's rollback.
+            self._cursor = requested_cursor if resync_required else min(requested_cursor, server_cursor)
 
     def _adopt_hello(self, data: Dict[str, Any], resume_fields: Dict[str, Any]) -> None:
         """Adopt a negotiated ``hello_ok`` manifest (features + policy)."""
@@ -486,7 +489,9 @@ class GatewayClient:
             resumed=data.get("resumed", False),
             cursor=data.get("cursor", 0),
         )
-        self._adopt_replay_cursor(hello.session_id, hello.cursor, resume_fields)
+        self._adopt_replay_cursor(
+            hello.session_id, hello.cursor, resume_fields, resync_required=data.get("resync_required") is True,
+        )
         self._sequence = data.get("sequence", 0)
         self._expected_sequence = self._sequence + 1
         self._protocol_version = hello.protocol
@@ -575,7 +580,10 @@ class GatewayClient:
     
     def _adopt_legacy_join(self, data: Dict[str, Any], resume_fields: Dict[str, Any]) -> None:
         """Adopt a bare legacy ``joined`` reply (no features/policy manifest)."""
-        self._adopt_replay_cursor(data.get("session_id"), data.get("cursor", 0), resume_fields)
+        self._adopt_replay_cursor(
+            data.get("session_id"), data.get("cursor", 0), resume_fields,
+            resync_required=data.get("resync_required") is True,
+        )
         self._sequence = data.get("sequence", 0)
         self._expected_sequence = self._sequence + 1
         self._protocol_version = data.get("protocol_version", PROTOCOL_VERSION)
@@ -628,6 +636,8 @@ class GatewayClient:
                         state = data.get("state")
                         if isinstance(state, dict):
                             self._adopt_snapshot(state)
+                    else:
+                        self._record_live_cursor(data)
                     # Queue other messages as events
                     event = GatewayEvent(
                         type=msg_type or "message",
@@ -641,6 +651,17 @@ class GatewayClient:
             logger.error(f"Receive loop error: {e}")
         finally:
             self._set_state(ConnectionState.DISCONNECTED)
+
+    def _record_live_cursor(self, frame: Dict[str, Any]) -> None:
+        cursor = frame.get("cursor")
+        # The gateway stamps recorded live frames with the cursor in both
+        # fields. The live ``seq`` stamp is distinct from replay sequence.
+        if not self._session_id or type(cursor) is not int or frame.get("seq") != cursor:
+            return
+        payload = frame.get("data")
+        session_id = frame.get("session_id") or (payload.get("session_id") if isinstance(payload, dict) else None)
+        if session_id in (None, self._session_id):
+            self._cursor = max(self._cursor, cursor)
 
     def _adopt_snapshot(self, state: Dict[str, Any]) -> None:
         """Re-anchor replay to the server's authoritative snapshot."""
