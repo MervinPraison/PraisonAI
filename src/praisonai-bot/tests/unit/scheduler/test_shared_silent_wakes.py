@@ -131,6 +131,20 @@ async def test_first_shared_wake_sets_up_the_agent_session_store(scenario):
 
 
 @pytest.mark.asyncio
+async def test_failed_shared_wake_discards_its_staged_prompt(scenario, monkeypatch):
+    agent, _, executor, _, _ = scenario([])
+    monkeypatch.setattr(
+        agent, "_custom_llm_get_response", Mock(side_effect=RuntimeError("model failed")),
+    )
+
+    outcome = await executor._execute_one(Job(delivery=Delivery()))
+
+    assert outcome.status == "failed"
+    assert outcome.error == "model failed"
+    assert_transcript(agent, ["prior question", "prior answer"])
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("reply", ["visible update", "NO_REPLY"])
 async def test_shared_wake_counts_usage_on_the_original_agent(scenario, reply):
     response = ScriptedReply(text=reply, usage={"prompt_tokens": 23, "completion_tokens": 7})

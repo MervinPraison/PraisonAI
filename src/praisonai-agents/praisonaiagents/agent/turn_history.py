@@ -19,6 +19,7 @@ def chat_with_transcript_filter(
 
     Tools still run and usage is recorded while producing the reply. The filter
     controls whether the resulting turn becomes part of the shared conversation.
+    A failed chat's recorded error is raised to the caller before any commit.
     """
     from ..llm.llm import _bind_deferred_tool_history
 
@@ -93,6 +94,10 @@ def chat_with_transcript_filter(
         try:
             with _bind_deferred_tool_history(fork, append_deferred):
                 reply = fork.chat(message, **kwargs)
+            if reply is None:
+                if fork._last_error is not None:
+                    raise fork._last_error
+                return None
             if not should_commit(reply):
                 return reply
             for effect in after_agent:
