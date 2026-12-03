@@ -23,6 +23,13 @@ interface GeminiContent {
   parts: Array<{ text?: string; functionCall?: any; functionResponse?: any; thoughtSignature?: string }>;
 }
 
+interface GeminiUsageMetadata {
+  promptTokenCount?: number;
+  candidatesTokenCount?: number;
+  thoughtsTokenCount?: number;
+  totalTokenCount?: number;
+}
+
 export class GoogleProvider extends BaseProvider {
   readonly providerId = 'google';
   private apiKey: string;
@@ -136,6 +143,8 @@ export class GoogleProvider extends BaseProvider {
         const decoder = new TextDecoder();
         let buffer = '';
         const toolCalls: ToolCall[] = [];
+        let usage: TokenUsage | undefined;
+        let usageSent = false;
 
         while (true) {
           const { done, value } = await reader.read();
@@ -153,6 +162,10 @@ export class GoogleProvider extends BaseProvider {
             try {
               const event = JSON.parse(data);
               const candidate = event.candidates?.[0];
+              const usageMetadata: GeminiUsageMetadata | undefined = event.usageMetadata;
+              if (!usageSent && usageMetadata) {
+                usage = self.mapUsage(usageMetadata);
+              }
               
               for (const part of candidate?.content?.parts || []) {
                 if (part.text) {
@@ -172,10 +185,12 @@ export class GoogleProvider extends BaseProvider {
               }
               
               if (candidate?.finishReason) {
+                const terminalUsage = !usageSent && usageMetadata ? usage : undefined;
+                if (terminalUsage) usageSent = true;
                 yield {
                   finishReason: self.mapFinishReason(candidate.finishReason),
                   toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
-                  usage: event.usageMetadata ? self.mapUsage(event.usageMetadata) : undefined,
+                  usage: terminalUsage,
                 };
               }
             } catch (e) {
@@ -183,6 +198,7 @@ export class GoogleProvider extends BaseProvider {
             }
           }
         }
+        if (!usageSent && usage) yield { usage };
       },
     };
   }
@@ -310,11 +326,11 @@ export class GoogleProvider extends BaseProvider {
 
   // Thinking models report thought tokens separately from candidatesTokenCount;
   // they are billed as output, so count them as completion tokens.
-  private mapUsage(usage: any): TokenUsage {
+  private mapUsage(usage?: GeminiUsageMetadata): TokenUsage {
     return {
-      promptTokens: usage?.promptTokenCount || 0,
-      completionTokens: (usage?.candidatesTokenCount || 0) + (usage?.thoughtsTokenCount || 0),
-      totalTokens: usage?.totalTokenCount || 0,
+      promptTokens: usage?.promptTokenCount ?? 0,
+      completionTokens: (usage?.candidatesTokenCount ?? 0) + (usage?.thoughtsTokenCount ?? 0),
+      totalTokens: usage?.totalTokenCount ?? 0,
     };
   }
 

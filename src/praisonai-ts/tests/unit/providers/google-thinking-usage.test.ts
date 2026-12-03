@@ -15,9 +15,8 @@ const usageMetadata = {
 const expected = { promptTokens: 10, completionTokens: 25, totalTokens: 35 };
 
 describe('GoogleProvider thinking token usage', () => {
-  const originalFetch = global.fetch;
   afterEach(() => {
-    global.fetch = originalFetch;
+    jest.restoreAllMocks();
   });
 
   const provider = () => new GoogleProvider('gemini-2.5-flash', { apiKey: 'test-key' });
@@ -25,7 +24,7 @@ describe('GoogleProvider thinking token usage', () => {
 
   it('counts thoughtsTokenCount in generateText usage', async () => {
     const body = { candidates: [{ content: { parts: [{ text: 'Hello' }] }, finishReason: 'STOP' }], usageMetadata };
-    global.fetch = jest.fn(async () => new Response(JSON.stringify(body))) as any;
+    jest.spyOn(global, 'fetch').mockResolvedValue(new Response(JSON.stringify(body)));
 
     const result = await provider().generateText({ messages });
 
@@ -34,7 +33,7 @@ describe('GoogleProvider thinking token usage', () => {
 
   it('counts thoughtsTokenCount in streamText usage', async () => {
     const body = { candidates: [{ content: { parts: [{ text: 'Hello' }] }, finishReason: 'STOP' }], usageMetadata };
-    global.fetch = jest.fn(async () => new Response(`data: ${JSON.stringify(body)}\n\n`)) as any;
+    jest.spyOn(global, 'fetch').mockResolvedValue(new Response(`data: ${JSON.stringify(body)}\n\n`));
 
     let usage;
     for await (const chunk of await provider().streamText({ messages })) {
@@ -44,11 +43,24 @@ describe('GoogleProvider thinking token usage', () => {
     expect(usage).toEqual(expected);
   });
 
+  it('counts usage when the final metadata is in a separate streaming event', async () => {
+    const stop = { candidates: [{ content: { parts: [{ text: 'Hello' }] }, finishReason: 'STOP' }] };
+    const body = `data: ${JSON.stringify(stop)}\n\ndata: ${JSON.stringify({ usageMetadata })}\n\n`;
+    jest.spyOn(global, 'fetch').mockResolvedValue(new Response(body));
+
+    const reports = [];
+    for await (const chunk of await provider().streamText({ messages })) {
+      if (chunk.usage) reports.push(chunk.usage);
+    }
+
+    expect(reports).toEqual([expected]);
+  });
+
   it('counts thoughtsTokenCount in generateObject usage', async () => {
     const body = { candidates: [{ content: { parts: [{ text: '{"a":1}' }] }, finishReason: 'STOP' }], usageMetadata };
-    global.fetch = jest.fn(async () => new Response(JSON.stringify(body))) as any;
+    jest.spyOn(global, 'fetch').mockResolvedValue(new Response(JSON.stringify(body)));
 
-    const result = await provider().generateObject({ messages, schema: { type: 'object' } } as any);
+    const result = await provider().generateObject({ messages, schema: { type: 'object' } });
 
     expect(result.usage).toEqual(expected);
   });
