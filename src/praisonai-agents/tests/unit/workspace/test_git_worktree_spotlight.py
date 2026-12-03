@@ -28,6 +28,14 @@ def test_git_worktree_marks_parent_no_spotlight_and_keeps_worktree_clean(tmp_pat
 
     adapter = GitWorktreeAdapter(repo)
     assert adapter.available is True
+    run_git = adapter._git
+
+    def check_marker(*args, **kwargs):
+        if args[:2] == ("worktree", "add"):
+            assert (repo / ".praisonai" / "worktrees" / ".metadata_never_index").is_file()
+        return run_git(*args, **kwargs)
+
+    monkeypatch.setattr(adapter, "_git", check_marker)
     wt_path = Path(adapter.create("task-1"))
     assert wt_path.is_dir()
     assert (wt_path.parent / ".metadata_never_index").is_file()
@@ -39,3 +47,12 @@ def test_git_worktree_marks_parent_no_spotlight_and_keeps_worktree_clean(tmp_pat
     adapter.remove("task-1")
     status = subprocess.run(["git", "status", "--porcelain"], cwd=repo, capture_output=True, text=True, check=True)
     assert status.stdout.strip() == ""
+
+    parent = tmp_path / "worktrees"
+    parent.mkdir()
+    existing_marker = parent / ".metadata_never_index"
+    existing_marker.touch()
+    custom_adapter = GitWorktreeAdapter(repo, worktrees_dir=parent)
+    custom_adapter.create("custom-task")
+    custom_adapter.remove("custom-task")
+    assert existing_marker.is_file()

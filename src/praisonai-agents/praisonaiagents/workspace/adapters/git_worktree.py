@@ -60,6 +60,7 @@ class GitWorktreeAdapter:
             self._worktrees_dir = Path(worktrees_dir).resolve()
         else:
             self._worktrees_dir = self._root / ".praisonai" / "worktrees"
+        self._spotlight_marker_identity: tuple[int, int] | None = None
         self._available = self._is_git_repo()
 
     @property
@@ -99,20 +100,32 @@ class GitWorktreeAdapter:
     def _mark_worktrees_parent(self) -> None:
         marker = self._worktrees_dir / ".metadata_never_index"
         try:
-            marker.touch(exist_ok=False)
+            with marker.open("xb") as handle:
+                stat = os.fstat(handle.fileno())
+                self._spotlight_marker_identity = (stat.st_dev, stat.st_ino)
         except FileExistsError:
             pass  # Another worktree may have created the marker already.
         except OSError as exc:
             logger.debug("Could not create Spotlight marker in %s: %s", self._worktrees_dir, exc)
 
     def _remove_unused_spotlight_marker(self) -> None:
+        if self._spotlight_marker_identity is None:
+            return
         marker = self._worktrees_dir / ".metadata_never_index"
         try:
-            if marker.is_file() and not any(entry != marker for entry in self._worktrees_dir.iterdir()):
+            stat = marker.stat(follow_symlinks=False)
+            if (
+                (stat.st_dev, stat.st_ino) == self._spotlight_marker_identity
+                and stat.st_size == 0
+                and not any(entry != marker for entry in self._worktrees_dir.iterdir())
+            ):
                 marker.unlink(missing_ok=True)
+                self._spotlight_marker_identity = None
                 # A concurrent create may have finished since the directory check.
                 if any(self._worktrees_dir.iterdir()):
                     self._mark_worktrees_parent()
+        except FileNotFoundError:
+            self._spotlight_marker_identity = None
         except OSError as exc:
             logger.debug("Could not remove unused Spotlight marker in %s: %s", self._worktrees_dir, exc)
 
@@ -127,6 +140,7 @@ class GitWorktreeAdapter:
             return str(target)
 
         self._worktrees_dir.mkdir(parents=True, exist_ok=True)
+        self._mark_worktrees_parent()
 
         # Drop stale worktree registrations whose directories were deleted so a
         # re-create of the same name doesn't fail on leftover bookkeeping.
@@ -138,6 +152,7 @@ class GitWorktreeAdapter:
         result = self._git("worktree", "add", "-B", self._branch(name), str(target), "HEAD")
         # Tolerate a concurrent creator that won the race for this path.
         if result.returncode != 0 and not target.exists():
+            self._remove_unused_spotlight_marker()
             # Fail fast: isolation was requested but could not be provisioned.
             raise RuntimeError(
                 f"Failed to create isolated git worktree at {target}: "
