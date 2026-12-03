@@ -53,10 +53,10 @@ def ist_timezone():
         time.tzset()
 
 
-def _project_store():
+def _project_store(project_path=None):
     from praisonai_code.cli.state.project_sessions import get_project_session_store
 
-    return get_project_session_store()
+    return get_project_session_store(project_path)
 
 
 def _write_tui_mirror(store: UnifiedSessionStore, session_id: str, updated_at: str, turns):
@@ -75,9 +75,9 @@ def _write_tui_mirror(store: UnifiedSessionStore, session_id: str, updated_at: s
     (Path(store.session_dir) / f"{session_id}.json").write_text(json.dumps(data))
 
 
-def _make_tui(tmp_path, session_id="fresh"):
+def _make_tui(workspace=None, session_id="fresh"):
     return AsyncTUI(AsyncTUIConfig(
-        session_id=session_id, workspace=str(tmp_path), show_logo=False,
+        session_id=session_id, workspace=str(workspace or Path.cwd()), show_logo=False,
     ))
 
 
@@ -105,7 +105,7 @@ def test_continue_orders_run_and_chat_sessions_chronologically(home, ist_timezon
     assert [s["session_id"] for s in list_project_sessions()][:2] == ["run-new", "chat-old"]
 
 
-def test_tui_continue_resumes_a_newer_run_session(home, tmp_path):
+def test_tui_continue_resumes_a_newer_run_session(home):
     """In-TUI ``/continue`` agrees with ``run --continue`` on the last session."""
     older = (datetime.now() - timedelta(hours=1)).isoformat()
     _write_tui_mirror(home, "chat-old", older, [("user", "old chat turn")])
@@ -114,7 +114,7 @@ def test_tui_continue_resumes_a_newer_run_session(home, tmp_path):
     store.add_message("run-new", "user", "remember the code is 4242")
     store.add_message("run-new", "assistant", "noted")
 
-    tui = _make_tui(tmp_path)
+    tui = _make_tui()
     assert tui._handle_command("/continue") is True
 
     assert tui.session_id == "run-new"
@@ -123,7 +123,7 @@ def test_tui_continue_resumes_a_newer_run_session(home, tmp_path):
     assert "remember the code is 4242" in contents
 
 
-def test_tui_resume_shows_turns_added_by_run_continue(home, tmp_path):
+def test_tui_resume_shows_turns_added_by_run_continue(home):
     """The stale TUI mirror must not hide turns ``run --continue`` appended."""
     mirror = UnifiedSession(session_id="shared")
     mirror.add_user_message("first question")
@@ -137,23 +137,41 @@ def test_tui_resume_shows_turns_added_by_run_continue(home, tmp_path):
         {"role": "assistant", "content": "run answer"},
     ])
 
-    tui = _make_tui(tmp_path)
+    tui = _make_tui()
     assert tui._resume_session("shared") is True
 
     contents = [m.get("content") for m in tui._conversation_history]
     assert contents[-2:] == ["follow-up from run", "run answer"]
 
 
-def test_tui_sessions_lists_run_sessions(home, tmp_path):
+def test_tui_sessions_lists_run_sessions(home):
     _project_store().add_message("run-listed", "user", "hello from run")
 
-    tui = _make_tui(tmp_path)
+    tui = _make_tui()
     assert tui._handle_command("/sessions") is True
 
     assert "run-listed" in tui.messages[-1].content
 
 
-def test_legacy_tui_only_session_stays_resumable_by_run(home, tmp_path):
+def test_tui_session_commands_follow_workspace(home, tmp_path, monkeypatch):
+    workspace = tmp_path / "other-project"
+    workspace.mkdir()
+    _project_store().add_message("cwd-only", "user", "current directory")
+    store = _project_store(str(workspace))
+    store.add_message("workspace-only", "user", "configured workspace")
+    tui = _make_tui(workspace)
+    monkeypatch.setattr(tui, "_load_tools", lambda: [])
+
+    assert tui._handle_command("/sessions") is True
+    assert "workspace-only" in tui.messages[-1].content
+    assert "cwd-only" not in tui.messages[-1].content
+    assert tui._handle_command("/continue") is True
+    assert tui.session_id == "workspace-only"
+    assert tui._conversation_history[0]["content"] == "configured workspace"
+    assert tui._build_agent().chat_history[0]["content"] == "configured workspace"
+
+
+def test_legacy_tui_only_session_stays_resumable_by_run(home):
     """A pre-existing TUI-only JSON session is still found and rehydrated."""
     from praisonai_code.cli.session.resume import rehydrate_session
     from praisonai_code.cli.state.project_sessions import find_last_session

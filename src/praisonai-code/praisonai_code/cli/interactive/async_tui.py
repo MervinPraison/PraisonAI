@@ -890,7 +890,8 @@ class AsyncTUI:
                             )
 
                             apply_cli_session_continuity(
-                                agent, continuity_id, auto_save=continuity_id
+                                agent, continuity_id, project_path=self.config.workspace,
+                                auto_save=continuity_id,
                             )
                         except Exception as exc:  # pragma: no cover - defensive
                             logger.debug("Session continuity wiring failed: %s", exc)
@@ -1311,13 +1312,12 @@ class AsyncTUI:
             self.messages.append(ChatMessage(role="system", content=f"Could not continue session: {e}"))
             return False
 
-    @staticmethod
-    def _latest_canonical_session_id() -> Optional[str]:
+    def _latest_canonical_session_id(self) -> Optional[str]:
         """Most recent root session across the canonical CLI stores, or None."""
         try:
             from praisonai_code.cli.state.project_sessions import find_last_session
 
-            return find_last_session()
+            return find_last_session(project_path=self.config.workspace)
         except Exception as exc:  # pragma: no cover - defensive
             logger.debug("Canonical last-session lookup failed: %s", exc)
             return None
@@ -1338,7 +1338,7 @@ class AsyncTUI:
             )
         except Exception:
             return None
-        for store in canonical_cli_stores():
+        for store in canonical_cli_stores(project_path=self.config.workspace):
             try:
                 if not store.session_exists(session_id):
                     continue
@@ -1599,7 +1599,7 @@ Tips:
                     from praisonai_code.cli.state.project_sessions import (
                         list_project_sessions,
                     )
-                    sessions = list_project_sessions()
+                    sessions = list_project_sessions(project_path=self.config.workspace)
                 except Exception as exc:  # pragma: no cover - defensive
                     logger.debug("Canonical session listing failed: %s", exc)
                 if not sessions:
