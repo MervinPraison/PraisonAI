@@ -44,7 +44,11 @@ def test_git_worktree_marks_parent_no_spotlight_and_keeps_worktree_clean(tmp_pat
     status = subprocess.run(["git", "status", "--porcelain"], cwd=wt_path, capture_output=True, text=True, check=True)
     assert status.stdout.strip() == ""
 
+    second_adapter = GitWorktreeAdapter(repo)
+    second_adapter.create("task-2")
     adapter.remove("task-1")
+    assert (wt_path.parent / ".metadata_never_index").is_file()
+    second_adapter.remove("task-2")
     status = subprocess.run(["git", "status", "--porcelain"], cwd=repo, capture_output=True, text=True, check=True)
     assert status.stdout.strip() == ""
 
@@ -56,3 +60,11 @@ def test_git_worktree_marks_parent_no_spotlight_and_keeps_worktree_clean(tmp_pat
     custom_adapter.create("custom-task")
     custom_adapter.remove("custom-task")
     assert existing_marker.is_file()
+
+    def fail_git(*args, **kwargs):
+        raise subprocess.TimeoutExpired(args, 60)
+
+    monkeypatch.setattr(adapter, "_git", fail_git)
+    with pytest.raises(subprocess.TimeoutExpired):
+        adapter.create("timeout-task")
+    assert not (wt_path.parent / ".metadata_never_index").exists()
