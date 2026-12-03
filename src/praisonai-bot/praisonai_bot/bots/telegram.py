@@ -1756,7 +1756,7 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
         # codepoints lets an emoji-heavy reply exceed 4096 UTF-16 units and be
         # rejected as "message too long", so use the platform's declared unit
         # (Issue #4319).
-        length_unit = self.platform_capabilities().length_unit
+        length_unit = self.platform_capabilities.length_unit
 
         if _calculate_length(text, length_unit) <= max_len:
             kwargs = {"chat_id": chat_id, "text": text}
