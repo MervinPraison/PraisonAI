@@ -17,6 +17,12 @@ import pytest
 from praisonaiagents import Agent
 
 
+@pytest.fixture(autouse=True)
+def isolate_project(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+
+
 def _tc(id=None, name=None, arguments=None, index=None):
     return SimpleNamespace(
         index=index, id=id, type="function",
@@ -69,7 +75,8 @@ def test_tool_call_deltas_without_index(monkeypatch):
 def test_parallel_tool_calls_reusing_index_zero(monkeypatch):
     seen, out = _run(monkeypatch, [
         _chunk(tool_calls=[_tc(index=0, id="call_a", name="get_weather", arguments='{"city": "Paris"}')]),
-        _chunk(tool_calls=[_tc(index=0, id="call_b", name="get_weather", arguments='{"city": "Rome"}')]),
+        _chunk(tool_calls=[_tc(index=0, id="call_b", name="get_weather", arguments='{"city":')]),
+        _chunk(tool_calls=[_tc(index=0, arguments=' "Rome"}')]),
     ])
     assert seen == ["Paris", "Rome"]
     assert "done" in out
