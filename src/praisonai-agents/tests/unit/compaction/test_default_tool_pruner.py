@@ -192,3 +192,150 @@ async def test_llm_compactor_keeps_history_when_default_pruning_fits(method, req
     assert len(compacted[2]["content"]) <= compactor.config.max_tool_result_size
     assert messages[2]["content"] == tool_result
     assert compactor.needs_compaction(messages)
+
+
+def test_pruner_offloads_older_inline_images_keeping_newest():
+    from praisonaiagents.compaction import DefaultToolResultPruner
+
+    pruner = DefaultToolResultPruner(max_inline_images=1)
+    img1 = {"type": "image_url", "image_url": {"url": "data:image/png;base64,OLD1"}, "filename": "shot1.png"}
+    img2 = {"type": "image", "source": {"type": "base64", "data": "OLD2"}}
+    img3 = {"type": "image_url", "image_url": {"url": "data:image/png;base64,NEW3"}}
+
+    messages = [
+        {"role": "user", "content": [{"type": "text", "text": "first"}, img1]},
+        {"role": "tool", "content": [img2]},
+        {"role": "user", "content": [{"type": "text", "text": "latest"}, img3]},
+    ]
+    pruned, count = pruner.prune(messages, max_tool_result_size=500)
+    assert count == 2
+    assert pruned[0]["content"][1] == {"type": "text", "text": "[image offloaded: shot1.png]"}
+    assert pruned[1]["content"][0] == {"type": "text", "text": "[image offloaded]"}
+    assert pruned[2]["content"][1] == img3
+    assert messages[0]["content"][1] is img1
+    assert messages[1]["content"][0] is img2
+
+
+def test_pruner_applies_tool_text_budget_after_image_replacement():
+    from praisonaiagents.compaction import DefaultToolResultPruner
+
+    pruner = DefaultToolResultPruner(max_inline_images=0)
+    messages = [
+        {
+            "role": "tool",
+            "content": [
+                {"type": "text", "text": "a" * 500},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+            ],
+        }
+    ]
+    pruned, count = pruner.prune(messages, max_tool_result_size=500)
+    assert count == 1
+    total_text = sum(len(b["text"]) for b in pruned[0]["content"] if b.get("type") == "text")
+    assert total_text <= 500
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["compact", "compact_async"])
+async def test_compactor_offloads_older_images_accounting_for_recent(method):
+    from praisonaiagents.compaction import CompactionConfig, CompactionStrategy, ContextCompactor
+
+    compactor = ContextCompactor(
+        config=CompactionConfig(
+            max_tokens=8000,
+            target_tokens=6000,
+            preserve_recent=1,
+            max_inline_images=1,
+        ),
+        strategy=CompactionStrategy.TRUNCATE,
+    )
+    old_img = {"type": "image_url", "image_url": {"url": "data:image/png;base64,OLD"}}
+    recent_img = {"type": "image_url", "image_url": {"url": "data:image/png;base64,NEW"}}
+    messages = [
+        {"role": "user", "content": [{"type": "text", "text": "old shot"}, old_img]},
+        {"role": "user", "content": [{"type": "text", "text": "new shot"}, recent_img]},
+    ]
+    assert compactor.needs_compaction(messages) is True
+    if method == "compact_async":
+        compacted, result = await compactor.compact_async(messages)
+    else:
+        compacted, result = compactor.compact(messages)
+    assert result.strategy_used == CompactionStrategy.PRUNE
+    assert result.tool_results_pruned == 1
+    assert result.messages_removed == 0
+    assert compacted[0]["content"][1] == {"type": "text", "text": "[image offloaded]"}
+    assert compacted[1]["content"][1] == recent_img
+    assert compactor.needs_compaction(compacted) is False
+
+
+def test_extra_images_in_preserve_recent_do_not_delete_older_dialogue():
+    from praisonaiagents.compaction import CompactionConfig, ContextCompactor
+
+    compactor = ContextCompactor(
+        config=CompactionConfig(
+            max_tokens=8000,
+            target_tokens=6000,
+            preserve_recent=5,
+            max_inline_images=1,
+        ),
+    )
+    img_a = {"type": "image_url", "image_url": {"url": "data:image/png;base64,A"}}
+    img_b = {"type": "image_url", "image_url": {"url": "data:image/png;base64,B"}}
+    messages = [
+        {"role": "user", "content": "older turn 1"},
+        {"role": "assistant", "content": "older reply 1"},
+        {"role": "user", "content": [{"type": "text", "text": "recent 1"}, img_a]},
+        {"role": "assistant", "content": "recent reply 1"},
+        {"role": "user", "content": [{"type": "text", "text": "recent 2"}, img_b]},
+    ]
+    assert compactor.needs_compaction(messages) is False
+    compacted, result = compactor.compact(messages)
+    assert compacted == messages
+    assert result.messages_removed == 0
+
+
+def test_low_savings_guard_does_not_block_deterministic_image_cleanup(monkeypatch):
+    from praisonaiagents.compaction import CompactionConfig, CompactionStrategy, ContextCompactor
+
+    compactor = ContextCompactor(
+        config=CompactionConfig(
+            max_tokens=100,
+            target_tokens=80,
+            preserve_recent=0,
+            max_inline_images=0,
+            max_consecutive_low_savings=2,
+        ),
+        strategy=CompactionStrategy.LLM_SUMMARIZE,
+    )
+    # Simulate an already-tripped anti-thrashing streak.
+    compactor._low_savings_streak = 2
+    compactor._low_savings_tokens = 10_000
+
+    called = []
+    monkeypatch.setattr(compactor, "_llm_summarize", lambda *a, **kw: called.append(True))
+
+    img = {"type": "image_url", "image_url": {"url": "data:image/png;base64,IMG"}}
+    messages = [
+        {"role": "user", "content": [{"type": "text", "text": "word " * 400}, img]},
+    ]
+    assert compactor.needs_compaction(messages) is True
+    compacted, result = compactor.compact(messages)
+    assert called == []
+    assert result.strategy_used == CompactionStrategy.PRUNE
+    assert result.tool_results_pruned == 1
+    assert result.was_skipped_due_to_low_savings is True
+    assert compacted[0]["content"][1] == {"type": "text", "text": "[image offloaded]"}
+    assert compactor.needs_compaction(compacted) is False
+
+
+def test_compaction_config_max_inline_images_appended_and_validated():
+    from dataclasses import fields
+    from praisonaiagents.compaction import CompactionConfig, DefaultToolResultPruner
+
+    field_names = [f.name for f in fields(CompactionConfig)]
+    assert field_names.index("max_inline_images") > field_names.index("enable_iterative_summary")
+
+    with pytest.raises(ValueError, match="max_inline_images"):
+        CompactionConfig(max_inline_images=-1)
+    with pytest.raises(ValueError, match="max_inline_images"):
+        DefaultToolResultPruner(max_inline_images=-1)

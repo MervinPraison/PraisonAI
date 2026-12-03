@@ -126,10 +126,15 @@ class ContextCompactor:
         # pruner was injected, so `tool_prune_before_summarise=True` actually
         # trims oversized tool outputs deterministically before summarization.
         self._default_tool_pruner = None
-        if tool_pruner is None and self.config.tool_prune_before_summarise:
+        if tool_pruner is None and (
+            self.config.tool_prune_before_summarise
+            or self.config.max_inline_images is not None
+        ):
             from .pruner import DefaultToolResultPruner
 
-            tool_pruner = self._default_tool_pruner = DefaultToolResultPruner()
+            tool_pruner = self._default_tool_pruner = DefaultToolResultPruner(
+                max_inline_images=self.config.max_inline_images,
+            )
         self.tool_pruner = tool_pruner
         self.message_formatter = message_formatter
         # Default the structured summary builder when the config asks for the
@@ -225,9 +230,12 @@ class ContextCompactor:
         Check if messages need compaction with anti-thrashing protection.
         
         Returns False if:
-        - Token count is below threshold
-        - We've had too many consecutive low-savings attempts
+        - Token count is below threshold and no older inline images exceed max_inline_images
+        - We've had too many consecutive low-savings attempts (except deterministic image cleanup)
         """
+        if self._has_offloadable_images(messages):
+            return True
+
         total_tokens = self.count_total_tokens(messages)
         if total_tokens <= self.max_tokens:
             return False
@@ -303,39 +311,12 @@ class ContextCompactor:
         self._used_previous_summary = False
         
         original_tokens = self.count_total_tokens(messages)
-        
-        if original_tokens <= self.max_tokens:
-            result = CompactionResult(
-                original_tokens=original_tokens,
-                compacted_tokens=original_tokens,
-                messages_removed=0,
-                messages_kept=len(messages),
-                strategy_used=self.strategy
-            )
-            result.calculate_savings_pct()
-            return messages, result
 
-        # Anti-thrashing: if prior passes yielded too little savings, skip and
-        # surface it on the result so callers can detect the skip. Without this
-        # the documented ``was_skipped_due_to_low_savings`` flag never fired.
-        if self._should_skip_low_savings(original_tokens):
-            result = CompactionResult(
-                original_tokens=original_tokens,
-                compacted_tokens=original_tokens,
-                messages_removed=0,
-                messages_kept=len(messages),
-                strategy_used=self.strategy,
-                was_skipped_due_to_low_savings=True,
-            )
-            result.calculate_savings_pct()
-            return messages, result
-
-        processed_messages, tool_results_pruned = self._prepare_tool_results(messages)
-        prune_result = self._default_prune_result(
-            processed_messages, tool_results_pruned, original_tokens, focus_topic
+        early_msgs, early_result, processed_messages, tool_results_pruned = (
+            self._preflight_compact(messages, original_tokens, focus_topic)
         )
-        if prune_result is not None:
-            return processed_messages, prune_result
+        if early_result is not None:
+            return early_msgs, early_result
         
         if self.strategy == CompactionStrategy.TRUNCATE:
             compacted = self._truncate(processed_messages)
@@ -415,39 +396,12 @@ class ContextCompactor:
         self._used_previous_summary = False
         
         original_tokens = self.count_total_tokens(messages)
-        
-        if original_tokens <= self.max_tokens:
-            result = CompactionResult(
-                original_tokens=original_tokens,
-                compacted_tokens=original_tokens,
-                messages_removed=0,
-                messages_kept=len(messages),
-                strategy_used=self.strategy
-            )
-            result.calculate_savings_pct()
-            return messages, result
 
-        # Anti-thrashing: if prior passes yielded too little savings, skip and
-        # surface it on the result so callers can detect the skip. Without this
-        # the documented ``was_skipped_due_to_low_savings`` flag never fired.
-        if self._should_skip_low_savings(original_tokens):
-            result = CompactionResult(
-                original_tokens=original_tokens,
-                compacted_tokens=original_tokens,
-                messages_removed=0,
-                messages_kept=len(messages),
-                strategy_used=self.strategy,
-                was_skipped_due_to_low_savings=True,
-            )
-            result.calculate_savings_pct()
-            return messages, result
-
-        processed_messages, tool_results_pruned = self._prepare_tool_results(messages)
-        prune_result = self._default_prune_result(
-            processed_messages, tool_results_pruned, original_tokens, focus_topic
+        early_msgs, early_result, processed_messages, tool_results_pruned = (
+            self._preflight_compact(messages, original_tokens, focus_topic)
         )
-        if prune_result is not None:
-            return processed_messages, prune_result
+        if early_result is not None:
+            return early_msgs, early_result
         
         if self.strategy == CompactionStrategy.TRUNCATE:
             compacted = self._truncate(processed_messages)
@@ -547,20 +501,133 @@ class ContextCompactor:
         self._record_savings_outcome(result.savings_pct, original_tokens, reached_budget=True)
         return result
 
-    def _prepare_tool_results(self, messages):
-        if not self.config.tool_prune_before_summarise or self.tool_pruner is None:
-            return messages, 0
-        if self.tool_pruner is not self._default_tool_pruner:
-            return self._prune_tool_results(messages)
-        if self.strategy != CompactionStrategy.LLM_SUMMARIZE:
-            return messages, 0
+    def _count_inline_images(self, messages: List[Dict[str, Any]]) -> int:
+        from ..context.tokens import _INLINE_IMAGE_TYPES
 
-        # Only shorten inputs to the summarizer. The recent transcript and the
-        # adjacent assistant tool-call messages remain intact.
+        return sum(
+            1
+            for msg in messages
+            if isinstance(msg.get("content"), list)
+            for part in msg["content"]
+            if isinstance(part, dict) and part.get("type") in _INLINE_IMAGE_TYPES
+        )
+
+    def _older_segment(
+        self, messages: List[Dict[str, Any]]
+    ) -> Tuple[List[int], List[Dict[str, Any]], int]:
         indices = [index for index, message in enumerate(messages) if message.get("role") != "system"]
         other = [messages[index] for index in indices]
         cut = self._snap_to_pair_boundary(other, max(0, len(other) - self.preserve_recent))
-        pruned, count = self._prune_tool_results(other[:cut])
+        return indices, other, cut
+
+    def _has_offloadable_images(self, messages: List[Dict[str, Any]]) -> bool:
+        cap = self.config.max_inline_images
+        if cap is None or self.tool_pruner is not self._default_tool_pruner:
+            return False
+        _, other, cut = self._older_segment(messages)
+        older_images = self._count_inline_images(other[:cut])
+        if older_images == 0:
+            return False
+        recent_images = self._count_inline_images(other[cut:])
+        return (older_images + recent_images) > cap
+
+    def _preflight_compact(
+        self,
+        messages: List[Dict[str, Any]],
+        original_tokens: int,
+        focus_topic: str,
+    ) -> Tuple[
+        Optional[List[Dict[str, Any]]],
+        Optional[CompactionResult],
+        List[Dict[str, Any]],
+        int,
+    ]:
+        has_image_overflow = self._has_offloadable_images(messages)
+        tokens_fit = original_tokens <= self.max_tokens
+
+        if tokens_fit and not has_image_overflow:
+            result = CompactionResult(
+                original_tokens=original_tokens,
+                compacted_tokens=original_tokens,
+                messages_removed=0,
+                messages_kept=len(messages),
+                strategy_used=self.strategy,
+            )
+            result.calculate_savings_pct()
+            return messages, result, messages, 0
+
+        skip_low_savings = self._should_skip_low_savings(original_tokens)
+        if not has_image_overflow and skip_low_savings:
+            result = CompactionResult(
+                original_tokens=original_tokens,
+                compacted_tokens=original_tokens,
+                messages_removed=0,
+                messages_kept=len(messages),
+                strategy_used=self.strategy,
+                was_skipped_due_to_low_savings=True,
+            )
+            result.calculate_savings_pct()
+            return messages, result, messages, 0
+
+        processed_messages, tool_results_pruned = self._prepare_tool_results(messages)
+
+        # If we entered solely to enforce max_inline_images (tokens already fit),
+        # or if the low-savings guard is active for expensive strategies, return
+        # the deterministically cleaned messages without dropping dialogue or
+        # burning the anti-thrashing allowance.
+        if tokens_fit or (has_image_overflow and skip_low_savings):
+            compacted_tokens = self.count_total_tokens(processed_messages)
+            result = CompactionResult(
+                original_tokens=original_tokens,
+                compacted_tokens=compacted_tokens,
+                messages_removed=0,
+                messages_kept=len(processed_messages),
+                strategy_used=CompactionStrategy.PRUNE if tool_results_pruned else self.strategy,
+                tool_results_pruned=tool_results_pruned,
+                was_skipped_due_to_low_savings=bool(skip_low_savings and not tokens_fit),
+            )
+            result.calculate_savings_pct()
+            return processed_messages, result, processed_messages, tool_results_pruned
+
+        prune_result = self._default_prune_result(
+            processed_messages, tool_results_pruned, original_tokens, focus_topic
+        )
+        if prune_result is not None:
+            return processed_messages, prune_result, processed_messages, tool_results_pruned
+
+        return None, None, processed_messages, tool_results_pruned
+
+    def _prepare_tool_results(self, messages):
+        image_cap = self.config.max_inline_images
+        if (not self.config.tool_prune_before_summarise and image_cap is None) or self.tool_pruner is None:
+            return messages, 0
+        if self.tool_pruner is not self._default_tool_pruner:
+            return self._prune_tool_results(messages)
+
+        prune_text = (
+            self.config.tool_prune_before_summarise
+            and self.strategy == CompactionStrategy.LLM_SUMMARIZE
+        )
+        if not prune_text and image_cap is None:
+            return messages, 0
+
+        # Only shorten older messages before preserve_recent; the recent
+        # transcript and adjacent assistant tool-call messages remain intact.
+        indices, other, cut = self._older_segment(messages)
+        older = other[:cut]
+        if image_cap is not None:
+            from .pruner import DefaultToolResultPruner
+
+            recent_images = self._count_inline_images(other[cut:])
+            older_image_cap = max(0, image_cap - recent_images)
+            pruner = DefaultToolResultPruner(
+                head_ratio=self._default_tool_pruner.head_ratio,
+                max_inline_images=older_image_cap,
+            )
+            text_budget = self.config.max_tool_result_size if prune_text else 0
+            pruned, count = pruner.prune(older, text_budget)
+        else:
+            pruned, count = self._prune_tool_results(older)
         if count == 0:
             return messages, 0
         result = list(messages)
