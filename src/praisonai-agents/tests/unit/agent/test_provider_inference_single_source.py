@@ -31,6 +31,9 @@ def _agent(model):
         ("grok-4", "xai"),
         ("sonar-pro", "perplexity"),
         ("ollama/llama3", "ollama"),
+        # Legacy family guesses the former chain also produced.
+        ("llama-3.1-70b", "meta"),
+        ("my-openai-proxy", "openai"),
     ],
 )
 def test_agent_names_the_vendor_the_canonical_table_names(model, provider):
@@ -38,9 +41,16 @@ def test_agent_names_the_vendor_the_canonical_table_names(model, provider):
     assert resolve_provider(model) == provider
 
 
+def test_explicit_prefix_is_returned_verbatim():
+    """A ``provider_runtime_configs`` key spelled ``OpenAI`` keeps matching."""
+    agent = _agent("OpenAI/gpt-4o")
+    assert agent._extract_provider_from_model("OpenAI/gpt-4o") == "OpenAI"
+    assert resolve_provider("OpenAI/gpt-4o") == "openai"
+
+
 def test_agent_matches_the_canonical_resolver_for_unknown_names():
-    agent = _agent("my-openai-proxy")
-    for model in ("my-openai-proxy", "vendor/unknown-model", "llama-3.1-70b", "", None):
+    agent = _agent("not-a-model")
+    for model in ("not-a-model", "vendor/unknown-model", "", None):
         assert agent._extract_provider_from_model(model) == resolve_provider(model or "")
 
 

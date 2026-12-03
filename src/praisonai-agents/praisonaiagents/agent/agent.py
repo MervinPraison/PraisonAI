@@ -6673,6 +6673,10 @@ Answer:"""
         every entry-point provider) reached ``provider_name`` as ``None`` and
         its ``provider_runtime_configs`` entry was silently ignored.
 
+        An explicit litellm-style prefix is returned verbatim, as before, so a
+        ``provider_runtime_configs`` key that used the caller's spelling
+        (``OpenAI/gpt-4o`` -> ``OpenAI``) keeps matching.
+
         Args:
             model_name: Model name string (e.g., "anthropic/claude-3-sonnet")
 
@@ -6681,6 +6685,9 @@ Answer:"""
         """
         if not model_name or not isinstance(model_name, str):
             return None
+
+        if "/" in model_name:
+            return model_name.split("/", 1)[0]
 
         from ..llm.model_providers import resolve_provider
         return resolve_provider(model_name)

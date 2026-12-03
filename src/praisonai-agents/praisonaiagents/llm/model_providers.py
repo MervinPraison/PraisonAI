@@ -24,7 +24,7 @@ _BUILTINS: Dict[str, Callable[[str], bool]] = {
     # resolve, preserving the pre-refactor behaviour that keyed off
     # ``'claude' in model``.
     "anthropic": lambda m: "claude" in m,
-    "openai": lambda m: m.startswith(("gpt-", "o1-", "o3-", "o4-", "chatgpt-")),
+    "openai": lambda m: m.startswith(("gpt-", "o1-", "o3-", "o4-", "chatgpt-")) or "openai" in m,
     "google": lambda m: m.startswith(("gemini-", "gemma-")),
     "groq": lambda m: m.startswith(("llama-", "mixtral-", "gemma2-")) and "groq" in m,
     "cohere": lambda m: m.startswith(("command-", "c4ai-")),
@@ -33,6 +33,11 @@ _BUILTINS: Dict[str, Callable[[str], bool]] = {
     "deepseek": lambda m: m.startswith("deepseek-"),
     "xai": lambda m: m.startswith("grok-"),
     "perplexity": lambda m: m.startswith(("pplx-", "sonar-")),
+    # Family guesses kept last so a provider-specific matcher always wins. The
+    # pre-``resolve_provider`` caller chain mapped a bare ``llama-*`` model to
+    # ``meta`` and any name containing ``openai`` to ``openai``; callers that
+    # keyed ``provider_runtime_configs`` on those ids keep resolving.
+    "meta": lambda m: "llama" in m,
 }
 
 
