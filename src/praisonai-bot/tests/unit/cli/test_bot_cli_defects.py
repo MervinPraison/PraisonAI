@@ -636,3 +636,37 @@ class TestSecurityBannerMatchesPolicy:
             ChannelConfigSchema(
                 platform="telegram", token="x", unknown_user_policy="alow"
             )
+
+
+@pytest.mark.parametrize("platform", ["telegram", "discord", "slack"])
+def test_bot_start_passes_opted_in_todo_streaming_to_adapter(platform, clean_env, tmp_path):
+    from praisonai_bot import bots
+    from praisonai_bot.cli.features import bots_cli
+
+    configs = []
+
+    class Bot:
+        def __init__(self, **kwargs):
+            pass
+
+        def configure_streaming(self, config):
+            configs.append(config)
+
+    label = {"telegram": "TelegramBot", "discord": "DiscordBot", "slack": "SlackBot"}[platform]
+    clean_env.setattr(bots, label, Bot, raising=False)
+    clean_env.setattr(BotHandler, "_load_agent", lambda *args, **kwargs: object())
+    clean_env.setattr(bots_cli, "_run_bot", lambda bot: None)
+    clean_env.setenv("SLACK_APP_TOKEN", "test-app-token")
+    config_file = tmp_path / "bot.yaml"
+    config_file.write_text(
+        f"channels:\n  {platform}:\n    platform: {platform}\n    token: test-token\n"
+        "    streaming:\n      mode: progress\n      min_interval: 0.7\n      show_todos: true\n"
+        "agent:\n  name: assistant\n  instructions: Be helpful.\n"
+    )
+
+    result = CliRunner().invoke(bot_app, ["start", "--config", str(config_file)])
+    assert result.exit_code == 0, result.output
+    assert len(configs) == 1
+    assert configs[0].show_todos is True
+    assert configs[0].mode.value == "progress"
+    assert configs[0].min_interval == 0.7

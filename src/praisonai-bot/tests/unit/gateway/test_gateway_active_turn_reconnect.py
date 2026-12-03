@@ -2141,7 +2141,7 @@ async def test_existing_gateway_client_receives_snapshot_and_live_final_on_initi
 
     await asyncio.wait_for(client._connect_once(), timeout=2.0)
     assert client._session_id == sid
-    assert client._cursor == expected_cursor
+    assert client._cursor == initial_cursor
     assert client._expected_sequence == expected_cursor + 1
 
     # Pause on initial snapshot so a contiguous tail event is emitted and sent

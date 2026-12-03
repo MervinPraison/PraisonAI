@@ -1042,19 +1042,8 @@ class SQLiteKanbanStore:
     @staticmethod
     def _pid_alive(pid: Optional[int]) -> bool:
         """Best-effort check whether a process is alive on this host."""
-        if not pid or pid <= 0:
-            return False
-        import os
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            # Process exists but is owned by another user.
-            return True
-        except OSError:
-            return False
-        return True
+        from ..gateway.port_utils import is_process_running
+        return is_process_running(pid)
 
     def reclaim_stale_claims(self, *, stale_timeout_seconds: int = 1800) -> List[str]:
         """Reclaim running tasks whose lease expired and whose worker is dead/stale.

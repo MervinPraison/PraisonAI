@@ -46,6 +46,7 @@ __all__ = [
     "get_plugin_registry",
     # Core
     "PluginManager",
+    "PluginScope",
     "Plugin",
     "PluginHook",
     "PluginType",
@@ -484,6 +485,7 @@ from .._lazy import create_lazy_getattr
 _LAZY_IMPORTS = {
     # Core classes
     "PluginManager": (f"{__name__}.manager", "PluginManager"),
+    "PluginScope": (f"{__name__}.manager", "PluginScope"),
     "get_plugin_manager": (f"{__name__}.manager", "get_plugin_manager"),
     "Plugin": (f"{__name__}.plugin", "Plugin"),
     "PluginHook": (f"{__name__}.plugin", "PluginHook"),

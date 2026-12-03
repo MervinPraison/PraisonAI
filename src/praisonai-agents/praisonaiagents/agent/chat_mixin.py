@@ -18,7 +18,7 @@ import logging
 import warnings
 from praisonaiagents._logging import get_logger
 from ..errors import BudgetExceededError, ToolExecutionError
-from ..llm._helpers import _capture_tool_turns, _tool_turns_for_response
+from ..llm._helpers import _RequestLimitCancelled, _capture_tool_turns, _tool_turns_for_response
 from .tool_execution import _active_turn_cancel
 from .interrupt import protect_turn
 from .turn_lock import serial_aturn, serial_stream_turn, serial_turn
@@ -51,6 +51,33 @@ async def _abackoff(agent, seconds, cancel_token):
     _interrupted = getattr(agent, "_is_interrupted", lambda: False)
     return await interruptible_sleep(seconds, interrupt_fn=lambda: _interrupted() or (
         cancel_token is not None and getattr(cancel_token, "is_set", lambda: False)()))
+
+
+def _uses_builtin_llm_request_limits(llm, *, asynchronous):
+    """Check whether dispatch and the underlying request path honor per-request limits."""
+    from ..llm.llm import LLM
+
+    if not isinstance(llm, LLM):
+        return False
+
+    # A subclass can inherit get_response and still replace the transport.
+    methods = (
+        ("get_response_async", "_acompletion_with_retry", "_call_with_retry_async",
+         "_call_responses_api_async", "_call_responses_api_async_impl",
+         "_stream_responses_api_async", "_stream_responses_api_async_impl")
+        if asynchronous
+        else ("get_response", "_completion_with_retry", "_call_with_retry",
+              "_call_responses_api", "_call_responses_api_impl",
+              "_stream_responses_api", "_stream_responses_api_impl",
+              "_stream_responses_api_events", "_responses_stream_events")
+    )
+    return all(getattr(getattr(llm, name, None), "__func__", None) is getattr(LLM, name) for name in methods)
+
+
+def _check_chat_cancelled(cancel_token):
+    if cancel_token is not None and getattr(cancel_token, "is_set", lambda: False)():
+        reason = getattr(cancel_token, "reason", None) or "cancelled"
+        raise InterruptedError(f"Agent chat cancelled: {reason}")
 
 
 def _enter_turn(agent, cancel):
@@ -1264,6 +1291,21 @@ Your Role: {self.role}"""
             )
             return False
 
+    def _read_session_view(self, session_id, **kwargs):
+        """Remember where a bounded view starts when reading the built-in store."""
+        from ..session.store import DefaultSessionStore
+
+        store = self._session_store
+        read = getattr(store, "get_working_history", None)
+        append = getattr(store, "append_compaction_checkpoint", None)
+        if (isinstance(store, DefaultSessionStore)
+                and getattr(read, "__func__", None) is DefaultSessionStore.get_working_history
+                and getattr(append, "__func__", None) is DefaultSessionStore.append_compaction_checkpoint):
+            history, window = store._working_history_view(session_id, **kwargs)
+            self._compaction_view = (session_id, window, window.checkpoint)
+            return history
+        return (read or store.get_chat_history)(session_id, **kwargs)
+
     def _load_session_history(self):
         """Persisted session history for this agent, or [] when unavailable.
 
@@ -1282,16 +1324,9 @@ Your Role: {self.role}"""
             # Prefer compacted working history (summary + tail) on resume when a
             # compaction checkpoint exists (Issue #2741); falls back to raw chat
             # history for backward compatibility.
-            if hasattr(self._session_store, "get_working_history"):
-                session_history = self._session_store.get_working_history(
-                    self._history_session_id,
-                    max_messages=self._history_limit
-                )
-            else:
-                session_history = self._session_store.get_chat_history(
-                    self._history_session_id,
-                    max_messages=self._history_limit
-                )
+            session_history = self._read_session_view(
+                self._history_session_id, max_messages=self._history_limit
+            )
             return list(session_history) if session_history else []
         except Exception as e:
             logger.debug(f"Failed to load session history: {e}")
@@ -1963,6 +1998,7 @@ Your Role: {self.role}"""
         self._run_pre_compaction_memory_flush(messages, compactor)
         
         # Perform compaction (protected: interrupt busy-mode queues instead)
+        captured = getattr(self, "_compaction_view", None)
         with protect_turn(getattr(self, 'interrupt_controller', None)):
             compacted_msgs, result = compactor.compact(messages)
         
@@ -1975,7 +2011,7 @@ Your Role: {self.role}"""
         # session so `--continue`/resume reconstructs the compacted context
         # instead of replaying the raw transcript. Guarded so it only fires
         # when a session store + session_id are bound and a summary exists.
-        self._persist_compaction_checkpoint(result)
+        self._persist_compaction_checkpoint(result, messages, compacted_msgs, captured, compactor)
         
         try:
             self._hook_runner.execute_sync(_HookEvent.AFTER_COMPACTION, result)
@@ -1987,7 +2023,7 @@ Your Role: {self.role}"""
         from ..context.policy import CompactionRoute
         return CompactionRoute.COMPACT_NEEDED, compacted_msgs
 
-    def _persist_compaction_checkpoint(self, result) -> None:
+    def _persist_compaction_checkpoint(self, result, messages=None, compacted=None, captured=None, compactor=None) -> None:
         """Persist a compaction summary into the bound session (Issue #2741).
 
         No-op unless a JSON session store and session_id are bound and the
@@ -2011,12 +2047,58 @@ Your Role: {self.role}"""
         if not hasattr(store, "append_compaction_checkpoint"):
             return
         try:
-            store.append_compaction_checkpoint(
-                session_id,
-                summary,
+            from ..session.store import CompactionCheckpoint, DefaultSessionStore
+
+            append = store.append_compaction_checkpoint
+            usage = dict(
                 tokens_before=getattr(result, "original_tokens", 0) or 0,
                 tokens_after=getattr(result, "compacted_tokens", 0) or 0,
             )
+            if (messages is not None and isinstance(store, DefaultSessionStore)
+                    and getattr(append, "__func__", None) is DefaultSessionStore.append_compaction_checkpoint):
+                if captured is None or captured[0] != session_id:
+                    return
+                summary_index = next(
+                    (i for i in range(len(compacted) - 1, -1, -1)
+                     if compacted[i].get("role") == "system" and compacted[i].get("content") == summary),
+                    None,
+                )
+                # A retained recap can be reported as the summary after truncation.
+                if summary_index is None or any(compacted[summary_index] is msg for msg in messages):
+                    return
+                # Both summarizing strategies retain a suffix, extending it if
+                # necessary to keep a tool call with its results. System prompts
+                # and the summary itself are outside that boundary.
+                turns = [i for i, msg in enumerate(messages) if msg.get("role") != "system"]
+                kept = sum(msg.get("role") != "system" for msg in compacted)
+                if kept >= len(turns):
+                    return
+                summarized = messages[:turns[-kept]] if kept else messages
+                checkpoint = CompactionCheckpoint(summary=summary, **usage)
+                _, view, expected = captured
+
+                def summary_fits(combined, prior):
+                    # The token count already includes the recent turns and each
+                    # summary separately. Adjust for replacing them with one.
+                    tokens = (result.compacted_tokens + compactor.estimate_tokens(combined)
+                              - compactor.estimate_tokens(summary) - compactor.estimate_tokens(prior))
+                    return tokens <= compactor.max_tokens
+
+                if store._write_compaction_checkpoint(
+                    session_id, checkpoint, summarized, view, expected,
+                    summary_fits=summary_fits if compactor is not None else None,
+                ):
+                    if self._compaction_view is captured:
+                        self._compaction_view = (session_id, view, checkpoint)
+                    if checkpoint.summary != summary:
+                        # Reuse the same recap if this path replaces its in-memory history.
+                        compacted[summary_index] = checkpoint.as_message()
+                        for older in (expected, view.checkpoint):
+                            if older and older.as_message() in compacted:
+                                compacted.remove(older.as_message())
+                                break
+            else:
+                append(session_id, summary, **usage)
         except Exception as e:
             logger.debug(f"Failed to persist compaction checkpoint: {e}")
 
@@ -2152,6 +2234,7 @@ Your Role: {self.role}"""
         await self._arun_pre_compaction_memory_flush(messages, compactor)
         
         # Perform compaction (protected: interrupt busy-mode queues instead)
+        captured = getattr(self, "_compaction_view", None)
         with protect_turn(getattr(self, 'interrupt_controller', None)):
             compacted_msgs, result = compactor.compact(messages)
         
@@ -2167,7 +2250,9 @@ Your Role: {self.role}"""
         # disk, so offload it to a worker thread to avoid stalling the event
         # loop (streaming, tool calls, other agents) during the file I/O.
         try:
-            await asyncio.to_thread(self._persist_compaction_checkpoint, result)
+            await asyncio.to_thread(
+                self._persist_compaction_checkpoint, result, messages, compacted_msgs, captured, compactor,
+            )
         except Exception as e:
             logger.debug(f"Failed to persist compaction checkpoint (async): {e}")
 
@@ -2399,12 +2484,22 @@ Your Role: {self.role}"""
 
     def _custom_llm_dispatch(self, llm_kwargs, tally=None):
         """Call ``llm_instance.get_response`` walking ``fallback_models`` on outage."""
+        from ..llm.llm import _bind_agent_request_limiter
+
         llm, index, current = self.llm_instance, 0, self.llm
         stream_cb = self.stream_emitter.emit if hasattr(self, 'stream_emitter') else None
         llm_kwargs, tools_ran = self._track_tool_runs(llm_kwargs)
+        limiter = self._rate_limiter
+        cancel_token = llm_kwargs.get("cancel_token")
         while True:
             try:
-                with self._llm_usage_sink(llm, tally):
+                request_limiter = (
+                    limiter if limiter is not None and _uses_builtin_llm_request_limits(llm, asynchronous=False) else None
+                )
+                with self._llm_usage_sink(llm, tally), _bind_agent_request_limiter(llm, request_limiter, cancel_token):
+                    if limiter is not None and request_limiter is None:
+                        limiter.acquire()
+                        _check_chat_cancelled(cancel_token)
                     return llm.get_response(**llm_kwargs)
             except (ToolExecutionError, BudgetExceededError, InterruptedError):
                 raise
@@ -2419,12 +2514,22 @@ Your Role: {self.role}"""
 
     async def _custom_llm_dispatch_async(self, llm_kwargs, tally=None):
         """Async twin of :meth:`_custom_llm_dispatch`."""
+        from ..llm.llm import _bind_agent_request_limiter
+
         llm, index, current = self.llm_instance, 0, self.llm
         stream_cb = self.stream_emitter.emit if hasattr(self, 'stream_emitter') else None
         llm_kwargs, tools_ran = self._track_tool_runs(llm_kwargs)
+        limiter = self._rate_limiter
+        cancel_token = llm_kwargs.get("cancel_token")
         while True:
             try:
-                with self._llm_usage_sink(llm, tally):
+                request_limiter = (
+                    limiter if limiter is not None and _uses_builtin_llm_request_limits(llm, asynchronous=True) else None
+                )
+                with self._llm_usage_sink(llm, tally), _bind_agent_request_limiter(llm, request_limiter, cancel_token):
+                    if limiter is not None and request_limiter is None:
+                        await limiter.acquire_async()
+                        _check_chat_cancelled(cancel_token)
                     return await llm.get_response_async(**llm_kwargs)
             except (ToolExecutionError, BudgetExceededError, InterruptedError):
                 raise
@@ -2648,7 +2753,7 @@ Your Role: {self.role}"""
             error_message=str(exc), operation=operation, delay_seconds=delay, attempt=retry_depth,
         )
 
-    def _loop_usage_kwargs(self):
+    def _loop_usage_kwargs(self, *, sync_rate_limit=False):
         """OpenAI-client route: have the tool loop report each earlier call (F-07).
 
         The loop makes one billed request per tool round; the agent records the
@@ -2657,7 +2762,14 @@ Your Role: {self.role}"""
         """
         if getattr(self, "_using_custom_llm", False):
             return {}
-        return {"usage_callback": lambda response: self._record_llm_usage(*self._extract_llm_usage(response))}
+        kwargs = {"usage_callback": lambda response: self._record_llm_usage(*self._extract_llm_usage(response))}
+        # The native loop accounts for each OpenAI request, including fallbacks.
+        rate_limiter = getattr(self, "_rate_limiter", None)
+        if rate_limiter is not None:
+            kwargs["rate_limiter"] = rate_limiter
+            if sync_rate_limit:
+                kwargs["_use_sync_rate_limiter"] = True
+        return kwargs
 
     def _extract_llm_usage(self, response, model=None):
         """Return ``(prompt_tokens, completion_tokens, cost_usd)`` for one LLM response priced as ``model``."""
@@ -2873,7 +2985,7 @@ Your Role: {self.role}"""
                     stream = False  # Set for the main execution below
                 else:
                     raise  # Re-raise if it's a different ValueError
-            except ToolExecutionError:
+            except (ToolExecutionError, InterruptedError):
                 # A tool failed during the streaming attempt. Re-raise so it is
                 # not relabelled as an LLM error and so the tool is not executed
                 # a second time by the non-streaming fallback below.
@@ -2973,7 +3085,7 @@ Your Role: {self.role}"""
             
             return final_response
 
-        except BudgetExceededError:
+        except (BudgetExceededError, InterruptedError):
             raise
         except ToolExecutionError:
             raise
@@ -3038,6 +3150,8 @@ Your Role: {self.role}"""
                             _fallback_index=_fallback_index,
                             cancel_token=cancel_token
                         )
+                except InterruptedError:
+                    raise
                 except Exception as compression_error:
                     logger.error(f"[{self.name}] Context compression failed: {compression_error}")
             
@@ -3171,6 +3285,7 @@ Your Role: {self.role}"""
         _retry_depth=0,
         _fallback_index=0,
         cancel_token=None,
+        _sync_rate_limit=False,
     ):
         """
         Handle LLM errors in async context using structured classification.
@@ -3225,14 +3340,20 @@ Your Role: {self.role}"""
                             truncated_messages, temperature, tools, stream, 
                             reasoning_steps, task_name, task_description, task_id, response_format,
                             stream_callback, emit_events, cancel_token=cancel_token,
+                            _sync_rate_limit=_sync_rate_limit,
                         )
+                    except InterruptedError:
+                        raise
                     except Exception as retry_error:
                         return await self._handle_async_llm_error(
                             retry_error, truncated_messages, temperature, tools, stream,
                             reasoning_steps, task_name, task_description, task_id, response_format,
                             stream_callback, emit_events, _retry_depth + 1, _fallback_index,
                             cancel_token=cancel_token,
+                            _sync_rate_limit=_sync_rate_limit,
                         )
+            except InterruptedError:
+                raise
             except Exception as compression_error:
                 logger.error(f"[{self.name}] Context compression failed: {compression_error}")
         
@@ -3283,13 +3404,17 @@ Your Role: {self.role}"""
                         stream_callback, emit_events,
                         _dispatcher=_fallback_dispatcher,
                         cancel_token=cancel_token,
+                        _sync_rate_limit=_sync_rate_limit,
                     )
+                except InterruptedError:
+                    raise
                 except Exception as retry_error:
                     return await self._handle_async_llm_error(
                         retry_error, messages, temperature, tools, stream,
                         reasoning_steps, task_name, task_description, task_id, response_format,
                         stream_callback, emit_events, _retry_depth + 1, _fallback_index + 1,
                         cancel_token=cancel_token,
+                        _sync_rate_limit=_sync_rate_limit,
                     )
             else:
                 logger.warning(f"[{self.name}] {classification.user_message} (no more fallback models available)")
@@ -3441,6 +3566,8 @@ Your Role: {self.role}"""
                     stream = False  # Set for the main execution below
                 else:
                     raise  # Re-raise if it's a different ValueError
+            except InterruptedError:
+                raise
             except Exception as e:
                 # Never replay a tool turn after a post-dispatch failure (#3860)
                 self._raise_if_stream_replay_unsafe(e, tools)
@@ -3518,6 +3645,7 @@ Your Role: {self.role}"""
         emit_events=True,
         _dispatcher=None,
         cancel_token=None,
+        _sync_rate_limit=False,
     ):
         """
         Execute unified async chat completion using composition instead of runtime class mutation.
@@ -3611,7 +3739,7 @@ Your Role: {self.role}"""
             if stream_callback is None and hasattr(self, 'stream_emitter'):
                 stream_callback = getattr(self.stream_emitter, 'emit', None)
             final_response = await dispatcher.achat_completion(
-                **self._loop_usage_kwargs(),
+                **self._loop_usage_kwargs(sync_rate_limit=_sync_rate_limit),
                 cancel_token=cancel_token,
                 messages=messages,
                 tools=tools,
@@ -3676,7 +3804,7 @@ Your Role: {self.role}"""
 
             return final_response
 
-        except BudgetExceededError:
+        except (BudgetExceededError, InterruptedError):
             raise
         except ToolExecutionError:
             # Sync parity: a tool failure is not an LLM error — do not relabel
@@ -3689,6 +3817,7 @@ Your Role: {self.role}"""
                 e, messages, temperature, tools, stream, reasoning_steps,
                 task_name, task_description, task_id, response_format, stream_callback, emit_events,
                 cancel_token=cancel_token,
+                _sync_rate_limit=_sync_rate_limit,
             )
 
     def _execute_callback_and_display(self, prompt: str, response: str, generation_time: float, task_name=None, task_description=None, task_id=None):
@@ -4091,7 +4220,7 @@ Your Role: {self.role}"""
                 'tool_choice': tool_choice
             }
             return self._delegate_to_backend(prompt, **delegation_kwargs)
-        
+
         # Emit context trace event (zero overhead when not set)
         from ..trace.context_events import get_context_emitter
         _trace_emitter = get_context_emitter()
@@ -4191,13 +4320,13 @@ Your Role: {self.role}"""
         _reset_loop_guard_for_turn(self)
         self._last_stop_reason = "completed"
         self._last_error = None
-        # Apply rate limiter if configured (before any LLM call)
-        if self._rate_limiter is not None:
+        cli_backend = getattr(self, "_cli_backend", None)
+        if self._rate_limiter is not None and cli_backend is not None:
             self._rate_limiter.acquire()
         
         # Process ephemeral attachments (DRY - builds multimodal prompt)
         # IMPORTANT: Original text 'prompt' is stored in history, attachments are NOT
-        llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments else prompt
+        llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments and cli_backend is None else prompt
         
         # Apply response template if configured (DRY: TemplateConfig.response is canonical,
         # OutputConfig.template is fallback for backward compatibility)
@@ -4246,7 +4375,17 @@ Your Role: {self.role}"""
             for res in hook_results:
                 if res.output and res.output.modified_input and "prompt" in res.output.modified_input:
                     prompt = res.output.modified_input["prompt"]
-                    llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments else prompt
+                    llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments and cli_backend is None else prompt
+
+        if cli_backend is not None:
+            from ..utils.async_bridge import run_coroutine_from_any_context
+            # The CLI backend enforces its configured execution timeout.
+            return run_coroutine_from_any_context(
+                self._chat_via_cli_backend(
+                    prompt, attachments=attachments, cancel_token=cancel_token,
+                    output_pydantic=output_pydantic,
+                ), timeout=None,
+            )
 
         # Track execution via telemetry
         if hasattr(self, '_telemetry') and self._telemetry:
@@ -4489,9 +4628,7 @@ Your Role: {self.role}"""
                         llm_kwargs['seed'] = seed
 
                     # C2 - last-chance cancel check before handing to the LLM
-                    if cancel_token is not None and getattr(cancel_token, 'is_set', lambda: False)():
-                        reason = getattr(cancel_token, 'reason', None) or 'cancelled'
-                        raise InterruptedError(f"Agent chat cancelled: {reason}")
+                    _check_chat_cancelled(cancel_token)
 
                     # G2 - thread cancel token into the LLM tool loop so /stop halts
                     # mid-flight runs between tool iterations on every provider
@@ -4846,6 +4983,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     except Exception:
                         # Catch any exception from the inner try block and re-raise to outer handler
                         raise
+            except InterruptedError:
+                self._rollback_chat_history_to(chat_history_length)
+                raise
             except (ToolExecutionError, BudgetExceededError):
                 # Parity with the custom-LLM and async paths: a budget stop must
                 # reach the caller, not turn into a ``None`` reply.
@@ -4976,6 +5116,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         self._active_turn_token = _cancel
         _cancel_ctx = _enter_turn(self, _cancel)
         try:
+            if _cancel is not None and _cancel.is_set():
+                reason = _cancel.reason or "cancelled before LLM call"
+                raise InterruptedError(f"Agent chat cancelled: {reason}")
             if getattr(getattr(self, "execution", None), "durable", False):
                 from .durable import abegin_durable_run
 
@@ -5065,10 +5208,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         _reset_loop_guard_for_turn(self)
         self._last_stop_reason = "completed"
         self._last_error = None
-        # Apply rate limiter if configured (before any LLM call) - async parity
-        # with the sync path in _chat_impl; without this, async bursts (astart,
-        # async_execution=True) would fire with zero throttling.
-        if self._rate_limiter is not None:
+        cli_backend = getattr(self, "_cli_backend", None)
+        if self._rate_limiter is not None and (
+            cli_backend is not None
+            or (not self._using_custom_llm and not getattr(self, "_use_unified_llm_dispatch", True))
+        ):
             await self._rate_limiter.acquire_async()
         # C2 - cooperative cancellation: abort early if a pre-set token is given
         _cancel = cancel_token if cancel_token is not None else getattr(self, "interrupt_controller", None)
@@ -5081,7 +5225,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             stream = self.stream
         # Process ephemeral attachments (DRY - builds multimodal prompt)
         # IMPORTANT: Original text 'prompt' is stored in history, attachments are NOT
-        llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments else prompt
+        llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments and cli_backend is None else prompt
         
         # Trigger BEFORE_AGENT hook (only build the input if a hook is actually registered)
         from ..hooks import HookEvent, BeforeAgentInput
@@ -5105,7 +5249,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             for res in hook_results:
                 if res.output and res.output.modified_input and "prompt" in res.output.modified_input:
                     prompt = res.output.modified_input["prompt"]
-                    llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments else prompt
+                    llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments and cli_backend is None else prompt
+
+        if cli_backend is not None:
+            return await self._chat_via_cli_backend(
+                prompt, attachments=attachments, cancel_token=_cancel,
+                output_pydantic=output_pydantic,
+            )
         
         # Track execution via telemetry
         if hasattr(self, '_telemetry') and self._telemetry:
@@ -5131,6 +5281,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         
         start_time = time.time()
         reasoning_steps = reasoning_steps or self.reasoning_steps
+        chat_history_length = None
         try:
             # Async adapters are awaited (sync adapters are offloaded by
             # AsyncMemoryMixin), so turn-start retrieval never blocks the loop.
@@ -5179,7 +5330,15 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     await self._apersist_message("user", normalized_content)
 
                 # --- Proactive Context Budget Management (async custom LLM path) ---
+                from ..context.policy import CompactionRoute, CompactionStrategy
+
+                source_view = getattr(self, "_compaction_view", None)
+                saved_view = None
                 try:
+                    if source_view is not None:
+                        policy = self._get_compaction_policy()
+                        if getattr(policy, "strategy", None) != CompactionStrategy.SUMMARISE:
+                            source_view = None
                     route, compacted_history = await self._compute_context_budget_and_route_async(
                         messages=self.chat_history,
                         tools=tools,
@@ -5187,24 +5346,39 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     )
                     # Keep compacted history local until success - don't mutate shared state yet
                     effective_history = compacted_history
+                    if source_view is not None and route is CompactionRoute.COMPACT_NEEDED:
+                        current_view = self._compaction_view
+                        if (current_view is not source_view and current_view[1] is source_view[1]
+                                and current_view[2].as_message() in compacted_history):
+                            saved_view = current_view
                 except Exception as _ce:
                     if getattr(self, '_strict_hooks', False):
                         raise
                     logger.debug(f"[proactive-context-async] fallback: {_ce}")
                     effective_history = self.chat_history
                     
-                # --- Context compaction (async custom LLM path) ---
-                from ..hooks import HookEvent as _HE
-                compacted = await self._apply_context_compaction_async(self.chat_history, _HE)
-                if compacted:
-                    # Use the modified chat_history after compaction
-                    pass
+                # The fallback mutates history in place. Run it only when
+                # proactive handling did not already build the model's context.
+                if effective_history is self.chat_history:
+                    from ..hooks import HookEvent as _HE
+                    fallback_history = list(effective_history) if source_view is not None else effective_history
+                    if await self._apply_context_compaction_async(fallback_history, _HE):
+                        effective_history = fallback_history
 
+                # Durable replay can extend unchanged history without covering a new prefix.
+                needs_checkpoint = source_view is not None and effective_history is not self.chat_history
                 durable_context = self._get_durable_run_context()
+                replayed_turns = None
                 if durable_context is not None:
-                    effective_history = await durable_context.arestore_messages(
-                        list(effective_history)
-                    )
+                    if needs_checkpoint and saved_view is None and durable_context.replaying:
+                        # Restore against the raw source to avoid re-adding an existing pair.
+                        raw_history = list(self.chat_history)
+                        raw_length = len(raw_history)
+                        restored = await durable_context.arestore_messages(raw_history)
+                        replayed_turns = restored[raw_length:]
+                        effective_history = effective_history + replayed_turns
+                    else:
+                        effective_history = await durable_context.arestore_messages(list(effective_history))
 
                 try:
                     _custom_system_prompt = self._build_system_prompt(
@@ -5248,9 +5422,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         llm_kwargs['seed'] = seed
                     
                     # C2 - last-chance cancel check before handing to the LLM
-                    if _cancel is not None and getattr(_cancel, 'is_set', lambda: False)():
-                        reason = getattr(_cancel, 'reason', None) or 'cancelled'
-                        raise InterruptedError(f"Agent chat cancelled: {reason}")
+                    _check_chat_cancelled(_cancel)
 
                     # G2 - thread cancel token into the LLM tool loop so /stop halts
                     # mid-flight runs between tool iterations on every provider
@@ -5264,8 +5436,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                     response_text = await self._custom_llm_get_response_async(llm_kwargs)
 
-                    # LLM call succeeded - now it's safe to commit any compacted history
-                    if effective_history is not self.chat_history:
+                    # Retain native session turns after a declined checkpoint so
+                    # a later compaction can still summarize the whole prefix.
+                    if effective_history is not self.chat_history and (
+                        not needs_checkpoint or (saved_view is not None and self._compaction_view is saved_view)
+                    ):
                         self._replace_chat_history(effective_history)
 
                     if get_logger().getEffectiveLevel() == logging.DEBUG:
@@ -5276,7 +5451,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     try:
                         validated_response = await self._aapply_guardrail_with_retry(response_text, prompt, temperature, tools, task_name, task_description, task_id, messages=[{"role": "system", "content": _custom_system_prompt}] + list(effective_history) if _custom_system_prompt else effective_history)
                         # Commit + persist only the approved reply (matches sync chat()).
-                        await self._acommit_assistant_reply(validated_response)
+                        await self._acommit_assistant_reply(validated_response, tool_turns=replayed_turns)
                         # Coerce into the requested Pydantic model so callers
                         # get a validated instance, not a raw JSON string.
                         # output_json intentionally stays a string (backward compat).
@@ -5784,7 +5959,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             # Rollback chat history on guardrail failure
                             self._rollback_chat_history_to(chat_history_length)
                             return self._guardrail_blocked_message(e)
-                except ToolExecutionError:
+                except (ToolExecutionError, InterruptedError):
                     raise
                 except Exception as e:
                     self._last_stop_reason = "error"
@@ -5799,6 +5974,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     if _is_fatal_model_error(e):
                         raise
                     return self._none_after_failed_turn(e)
+        except (InterruptedError, _RequestLimitCancelled):
+            if chat_history_length is not None:
+                self._rollback_chat_history_to(chat_history_length)
+            raise
         except ToolExecutionError:
             raise
         except Exception as e:
@@ -5812,7 +5991,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 logger.debug(f"Agent.achat failed in {total_time:.2f} seconds: {str(e)}")
             # Rollback chat history so a failed async turn does not leave a
             # dangling, unanswered user message (mirrors the sync path).
-            self._rollback_chat_history_to(chat_history_length)
+            if chat_history_length is not None:
+                self._rollback_chat_history_to(chat_history_length)
             if _is_fatal_model_error(e):
                 raise
             return self._none_after_failed_turn(e)
@@ -7034,7 +7214,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         finally:
             _stream_traced_agent.reset(_traced)
 
-    def _create_llm_summarize_function(self):
+    def _create_llm_summarize_function(self, *, sync_rate_limit=False):
         """
         Create an async LLM summarization function for context compaction.
         
@@ -7047,15 +7227,35 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 summary_messages = [
                     {"role": "user", "content": prompt}
                 ]
-                
-                response = await self._execute_unified_achat_completion(
-                    messages=summary_messages,
-                    temperature=0.3,  # Lower temperature for more consistent summaries
-                    tools=None,  # No tools for summarization
-                    stream=False,  # No streaming for internal summarization
-                    emit_events=False,  # Don't emit events for internal calls
-                )
-                
+                turn = _active_turn_cancel.get()
+                cancel_token = turn[1] if turn is not None and turn[0] is self else None
+                request_limit = contextlib.nullcontext()
+                limiter = self._rate_limiter
+                if limiter is not None and self._using_custom_llm:
+                    from ..llm.llm import _bind_agent_request_limiter
+
+                    llm = self.llm_instance
+                    if _uses_builtin_llm_request_limits(llm, asynchronous=True):
+                        request_limit = _bind_agent_request_limiter(llm, limiter, cancel_token)
+                    else:
+                        if sync_rate_limit:
+                            await asyncio.to_thread(limiter.acquire)
+                        else:
+                            await limiter.acquire_async()
+                        _check_chat_cancelled(cancel_token)
+
+                with request_limit:
+                    response = await self._execute_unified_achat_completion(
+                        messages=summary_messages,
+                        cancel_token=cancel_token if not self._using_custom_llm else None,
+                        temperature=0.3,
+                        tools=None,
+                        stream=False,
+                        emit_events=False,
+                        _sync_rate_limit=sync_rate_limit,
+                    )
+                _check_chat_cancelled(cancel_token)
+
                 # Extract the content from response using existing method
                 extracted = self._extract_llm_response_content(response)
                 if not extracted or not str(extracted).strip():
@@ -7116,7 +7316,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             _llm_fn = None
             if _strategy == CompactionStrategy.LLM_SUMMARIZE:
                 try:
-                    _llm_fn = self._create_llm_summarize_function()
+                    _llm_fn = self._create_llm_summarize_function(sync_rate_limit=True)
                 except Exception as e:
                     logger.warning(f"Failed to create LLM summarize function: {e}")
             

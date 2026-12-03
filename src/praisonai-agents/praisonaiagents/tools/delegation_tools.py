@@ -8,7 +8,7 @@ import json
 import logging
 from typing import Dict, Any, Optional
 from ..approval import require_approval
-from .subagent_tool import create_subagent_tool
+from .subagent_tool import _get_parent_session_id, create_subagent_tool
 
 logger = logging.getLogger(__name__)
 
@@ -64,11 +64,14 @@ class DelegationTools:
             if timeout and timeout > 0:
                 # Daemon worker: a ThreadPoolExecutor worker is joined at
                 # interpreter exit, so a hung delegate would keep the process alive.
+                from ..agent.tool_execution import _active_turn_cancel
                 from .call_executor import ToolTimeoutError, _run_with_timeout
 
+                parent = (_active_turn_cancel.get() or (None,))[0]
+                session_id = _get_parent_session_id(parent) or ""
                 try:
                     result = _run_with_timeout(
-                        lambda: spawn(task=task_description, agent_name=agent_type),
+                        lambda: spawn(task=task_description, agent_name=agent_type, session_id=session_id),
                         timeout,
                     )
                 except ToolTimeoutError:

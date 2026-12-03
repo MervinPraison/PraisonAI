@@ -70,16 +70,22 @@ def test_at_praisonai_stop_and_resume_comments():
 
 def test_stateless_ci_circuit_breaker_hydrates_attempts_from_pr_comments():
     comments = [
-        {"id": "c1", "body": "Steward pushed `abc1234` (fix_check, check:CI/test):\n\nfix 1"},
-        {"id": "c2", "body": "Steward attempted (check:CI/test):\n\nstill failing"},
-        {"id": "c3", "body": "Steward pushed `def5678` (fix_check, check:CI/test):\n\nfix 3"},
+        {"id": "c1", "author": {"login": "bot"}, "body": "Steward pushed `abc1234` (fix_check, check:CI/test):\n\nfix 1"},
+        {"id": "c2", "author": {"login": "bot"}, "body": "Steward attempted (check:CI/test):\n\nstill failing"},
+        {"id": "c3", "author": {"login": "bot"}, "body": "Steward pushed `def5678` (fix_check, check:CI/test):\n\nfix 3"},
     ]
+    comments.append({
+        "id": "unrelated",
+        "author": {"login": "allowed-maintainer"},
+        "body": "Steward attempted (check:CI/test):",
+    })
     events = []
     called = []
     summary = watch_pr(
         "42",
         once=True,
         max_attempts=3,
+        allowed_authors=["allowed-maintainer"],
         run=_fake_gh(comments=comments, failing_checks=["CI/test"]),
         agent=type("A", (), {"chat": lambda self, p: called.append(p) or "nope"})(),
         on_event=events.append,
@@ -177,3 +183,29 @@ def test_github_token_graphql_fallback_without_viewer_and_ignores_self_checks():
     assert state.failing == ["unit-tests"]
     assert state.directives == []
     assert [t.id for t in state.threads] == ["T_human"]
+
+
+def test_observe_keeps_author_gate_across_polls():
+    comments = [
+        {"id": "outside", "author": {"login": "outsider"}, "body": "@praisonai please update the docs"},
+        {"id": "trusted", "author": {"login": "Alice"}, "body": "@praisonai please check the changelog"},
+    ]
+    clock = iter([0.0, 1.0, 2.0, 100_000.0])
+    events = []
+    summary = watch_pr(
+        "42",
+        observe=True,
+        allowed_authors=iter(["@ALICE"]),
+        max_days=1,
+        run=_fake_gh(comments=comments),
+        sleep=lambda _: None,
+        monotonic=lambda: next(clock),
+        on_event=events.append,
+    )
+
+    assert summary.cycles == 2 and summary.turns == 0
+    assert events == [
+        "steward: [observe] would answer_directive (directive:trusted)",
+        "steward: [observe] would answer_directive (directive:trusted)",
+        "steward: max_days reached",
+    ]

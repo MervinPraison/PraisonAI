@@ -1047,6 +1047,10 @@ def adapt_presentation(
     4. Capability degradation: ``select`` blocks become button rows when
        ``supports_select`` is False; ``web_app`` actions become URLs when
        ``supports_web_apps`` is False.
+    5. Approval safety: when an approval card's text must be cut to fit
+       ``max_text_length``, its granting ``/approve`` buttons are removed
+       (Deny stays) and a short note explains why, so an operator never
+       approves an action they could not fully read.
 
     The input presentation is never mutated.
 
@@ -1064,9 +1068,17 @@ def adapt_presentation(
         A new ``MessagePresentation`` that is safe to render natively.
     """
     adapted_blocks: List[PresentationBlock] = []
+    deny_only = _approval_action_truncated(presentation, limits)
 
     for block in presentation.blocks:
         block_type = block.type.value if isinstance(block.type, BlockType) else block.type
+
+        if deny_only and block_type == BlockType.BUTTONS.value and block.buttons:
+            # Never offer Approve for an action the operator can't fully read.
+            block = PresentationBlock(
+                type=BlockType.BUTTONS,
+                buttons=[b for b in block.buttons if not _is_approval_grant_button(b)],
+            )
 
         if block_type == BlockType.POLL.value:
             if limits.supports_native_poll:
@@ -1195,6 +1207,14 @@ def adapt_presentation(
 
         adapted_blocks.append(block)
 
+    if deny_only:
+        adapted_blocks.append(
+            PresentationBlock(
+                type=BlockType.CONTEXT,
+                text=APPROVAL_TRUNCATED_NOTE[: limits.max_text_length],
+            )
+        )
+
     return MessagePresentation(
         blocks=adapted_blocks,
         tone=presentation.tone,
@@ -1213,6 +1233,57 @@ DEGRADE_TABLE_AS_TEXT = "table_rendered_as_text"
 DEGRADE_CHART_AS_TEXT = "chart_rendered_as_text"
 DEGRADE_POLL_AS_BUTTONS = "poll_rendered_as_buttons"
 DEGRADE_CALLBACK_DATA_TOO_LONG = "callback_data_too_long"
+DEGRADE_APPROVAL_ACTION_TRUNCATED = "approval_action_truncated"
+
+APPROVAL_TRUNCATED_NOTE = (
+    "Action too long to display in full on this channel; approval is disabled "
+    "and the request is denied by default. Review it in full elsewhere."
+)
+
+
+def _is_approval_grant_button(button: PresentationButton) -> bool:
+    """True for an ``/approve <id> <decision>`` button whose decision grants.
+
+    Approval cards use ``/approve <id> <decision>`` command actions. Every
+    decision other than ``deny`` (``allow``, ``allow-once``, ``always``,
+    ``allow-always`` ...) authorises the action.
+    """
+    action = button.action
+    if action is None:
+        return False
+    a_type = action.type.value if isinstance(action.type, ActionType) else action.type
+    if a_type != ActionType.COMMAND.value or not action.command:
+        return False
+    parts = action.command.split()
+    return len(parts) >= 3 and parts[0] == "/approve" and parts[-1].lower() != "deny"
+
+
+def _approval_action_truncated(
+    presentation: MessagePresentation, limits: PresentationLimits
+) -> bool:
+    """True when an approval card's text would be cut to fit ``limits``.
+
+    An operator must be able to read the whole action before approving it, so
+    when any text/context block of a presentation that offers a granting
+    ``/approve`` button exceeds ``max_text_length``, the grant buttons must not
+    be rendered.
+    """
+    if not limits.max_text_length:
+        return False
+    text_types = (BlockType.TEXT.value, BlockType.CONTEXT.value)
+    truncated = False
+    has_grant = False
+    for block in presentation.blocks:
+        block_type = block.type.value if isinstance(block.type, BlockType) else block.type
+        if block_type in text_types and block.text and len(block.text) > limits.max_text_length:
+            truncated = True
+        elif (
+            block_type == BlockType.BUTTONS.value
+            and block.buttons
+            and any(_is_approval_grant_button(b) for b in block.buttons)
+        ):
+            has_grant = True
+    return truncated and has_grant
 
 
 @dataclass(frozen=True)
@@ -1284,8 +1355,20 @@ def _presentation_degradation(
     dropped: List[str] = []
     reasons: List[str] = []
 
+    deny_only = _approval_action_truncated(presentation, limits)
+    if deny_only:
+        dropped.append("approval disabled (action text exceeded channel limit)")
+        reasons.append(DEGRADE_APPROVAL_ACTION_TRUNCATED)
+
     for block in presentation.blocks:
         block_type = block.type.value if isinstance(block.type, BlockType) else block.type
+
+        if deny_only and block_type == BlockType.BUTTONS.value and block.buttons:
+            # Follow the adapter: grant buttons are removed before the cap.
+            block = PresentationBlock(
+                type=BlockType.BUTTONS,
+                buttons=[b for b in block.buttons if not _is_approval_grant_button(b)],
+            )
 
         if block_type == BlockType.POLL.value:
             if limits.supports_native_poll:

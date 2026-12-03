@@ -12,6 +12,8 @@ import json
 # Token estimation constants (based on OpenAI tokenizer patterns)
 ASCII_TOKENS_PER_CHAR = 0.25  # ~4 chars per token for ASCII
 NON_ASCII_TOKENS_PER_CHAR = 1.3  # CJK and other scripts are denser
+_INLINE_IMAGE_TYPES = ("image_url", "image")
+_INLINE_IMAGE_TOKEN_ESTIMATE = 85  # Base estimate, independent of encoded payload size
 
 # Optional tokenizer cache
 _tokenizer_cache: Dict[str, Any] = {}
@@ -131,8 +133,8 @@ def estimate_message_tokens(message: Dict[str, Any], use_accurate: bool = False)
                     total += estimate_fn(str(part["text"]))
                 elif "type" in part:
                     # Image or other media - estimate based on type
-                    if part.get("type") == "image_url":
-                        total += 85  # Base image token cost
+                    if part.get("type") in _INLINE_IMAGE_TYPES:
+                        total += _INLINE_IMAGE_TOKEN_ESTIMATE
                     else:
                         total += estimate_fn(json.dumps(part))
             else:

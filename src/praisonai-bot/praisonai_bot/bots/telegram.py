@@ -12,6 +12,7 @@ import logging
 import os
 import tempfile
 import time
+from functools import partial
 from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING, Union
 
 if TYPE_CHECKING:
@@ -653,10 +654,11 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
     
     @property
     def capabilities(self) -> Dict[str, Any]:
-        """Telegram supports all features."""
+        """Return capabilities for existing channel consumers."""
+        reactions = getattr(self.platform_capabilities, "supports_reactions", None)
         return {
             "live_edit": True,
-            "reactions": True,
+            "reactions": True if reactions is None else reactions,
             "typing": True,
             "text_limit": 4096,
             "edit_rate_limit": 1.0,
@@ -863,13 +865,16 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                     )
                     
                     if streaming_enabled:
-                        # Streaming path
+                        topic_sender = None
+                        if message.thread_id and getattr(update.message, "is_topic_message", False):
+                            topic_sender = partial(self.send_message, thread_id=message.thread_id)
                         streamer = DraftStreamer(
                             adapter=self,
                             channel_id=str(update.message.chat_id),
                             config=self._streaming_config,
                             rate_limiter=self._rate_limiter,
                             platform="telegram",
+                            send_message=topic_sender,
                         )
                         
                         # Start streaming (send placeholder)
@@ -880,6 +885,7 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                             response = await self._session.chat(
                                 self._agent, user_id, message_text,
                                 chat_id=str(update.message.chat_id) if update.message.chat_id else "",
+                                thread_id=getattr(message, "thread_id", None) or "",
                                 user_name=user_name,
                                 message_id=str(update.message.message_id),
                                 account=getattr(self.config, "account", "default"),
@@ -998,6 +1004,7 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                                 operation_coro=self._session.chat(
                                     self._agent, user_id, message_text,
                                     chat_id=str(update.message.chat_id) if update.message.chat_id else "",
+                                    thread_id=getattr(message, "thread_id", None) or "",
                                     user_name=user_name,
                                     message_id=str(update.message.message_id),
                                     account=getattr(self.config, "account", "default"),
@@ -1008,6 +1015,7 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                             response = await self._session.chat(
                                 self._agent, user_id, message_text,
                                 chat_id=str(update.message.chat_id) if update.message.chat_id else "",
+                                thread_id=getattr(message, "thread_id", None) or "",
                                 user_name=user_name,
                                 message_id=str(update.message.message_id),
                                 account=getattr(self.config, "account", "default"),
@@ -1122,6 +1130,7 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                         response = await self._session.chat(
                             self._agent, user_id, prompt,
                             chat_id=str(update.message.chat_id) if update.message.chat_id else "",
+                            thread_id=getattr(message, "thread_id", None) or "",
                             user_name=user_name,
                             message_id=str(update.message.message_id),
                             account=getattr(self.config, "account", "default"),
@@ -1191,6 +1200,7 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                 user_id,
                 account=getattr(self.config, "account", "default"),
                 chat_id=str(update.message.chat_id) if update.message.chat_id else "",
+                thread_id=getattr(message, "thread_id", None) or "",
             )
             await update.message.reply_text("Session reset. Starting fresh conversation.")
         
@@ -1387,6 +1397,7 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                 response = await self._session.chat(
                     self._agent, user_id, last_user_msg,
                     chat_id=str(update.message.chat_id) if update.message.chat_id else "",
+                    thread_id=getattr(message, "thread_id", None) or "",
                     user_name=user_name,
                     message_id=str(update.message.message_id),
                     account=getattr(self.config, "account", "default"),
@@ -1749,7 +1760,7 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
         # codepoints lets an emoji-heavy reply exceed 4096 UTF-16 units and be
         # rejected as "message too long", so use the platform's declared unit
         # (Issue #4319).
-        length_unit = self.platform_capabilities().length_unit
+        length_unit = self.platform_capabilities.length_unit
 
         if _calculate_length(text, length_unit) <= max_len:
             kwargs = {"chat_id": chat_id, "text": text}

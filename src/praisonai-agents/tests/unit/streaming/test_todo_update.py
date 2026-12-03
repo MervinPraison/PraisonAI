@@ -71,9 +71,11 @@ class TestTodoToolsEmission:
         events = []
         with tool_progress_channel(events.append):
             t.todo_update(1, status="in_progress")
-            t.todo_update(2, status="in_progress")
+            t.todo_update(2, status="in_progress", task="renamed task")
         # Two mutations -> two TODO_UPDATED events.
         assert len(events) == 2
+        assert "task_update" not in events[0].metadata
+        assert events[-1].metadata["task_update"] == {"id": 2, "task": "renamed task"}
         final = events[-1].metadata["todos"]
         in_progress = [x for x in final if x["status"] == "in_progress"]
         assert len(in_progress) == 1

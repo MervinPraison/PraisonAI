@@ -190,20 +190,24 @@ class _Request:
         if event_type == "error":
             return event
 
-    def call(self, function):
+    def call(self, function, before_fallback=None):
         try:
             return function(**self.params)
         except Exception as error:
             if self.fallback(error) is None:
                 raise
+            if before_fallback is not None:
+                before_fallback()
             return function(**self.params)
 
-    async def acall(self, function):
+    async def acall(self, function, before_fallback=None):
         try:
             return await function(**self.params)
         except Exception as error:
             if self.fallback(error) is None:
                 raise
+            if before_fallback is not None:
+                await before_fallback()
             return await function(**self.params)
 
     def stream(self, function, close):

@@ -46,6 +46,22 @@ def _swap_in_model_facing(result, holder):
 from typing import List, Optional, Any, Dict, Union, Generator, Literal, Type, TypeVar, overload, TYPE_CHECKING
 
 
+def _expand_prompt_variables(prompt):
+    """Expand dynamic variables in a text prompt."""
+    if isinstance(prompt, str) and "{{" in prompt:
+        from praisonaiagents.utils.variables import substitute_variables
+
+        return substitute_variables(prompt, {})
+    return prompt
+
+
+async def _expand_prompt_variables_async(prompt):
+    """Resolve synchronous variable providers off the event loop."""
+    if isinstance(prompt, str) and "{{" in prompt:
+        return await asyncio.to_thread(_expand_prompt_variables, prompt)
+    return prompt
+
+
 class _TimeoutCancelToken:
     """cancel_token for caller-mode ``start(timeout=...)``.
 
@@ -187,15 +203,17 @@ class ExecutionMixin:
         """
         # Remove stream from kwargs since achat() doesn't accept it
         kwargs.pop('stream', None)
+        if getattr(self, 'backend', None) is None:
+            prompt = await _expand_prompt_variables_async(prompt)
         return await self.achat(prompt, **kwargs)
 
-    async def astart(self, prompt: str, **kwargs) -> Union[str, "BaseModel", Any, None]:
+    async def astart(self, prompt: Optional[str] = None, **kwargs) -> Union[str, "BaseModel", Any, None]:
         """Async version of start() - interactive, streaming-aware.
         
         Beginner-friendly async execution. Streams by default when in TTY.
         
         Args:
-            prompt: The input prompt to process
+            prompt: The input prompt. Defaults to the agent's instructions.
             **kwargs: Additional arguments passed to achat():
                 - return_outcome (bool): If True, return a canonical
                   ``RunOutcome`` (completed | hard_timeout | cancelled |
@@ -220,6 +238,10 @@ class ExecutionMixin:
             return await self._astart_with_outcome(
                 prompt, outcome_timeout, **kwargs
             )
+
+        if prompt is None:
+            prompt = self.instructions or "Hello"
+        prompt = await _expand_prompt_variables_async(prompt)
         
         # ─────────────────────────────────────────────────────────────────────
         # UNIFIED AUTONOMY API: If autonomy is enabled, route to run_autonomous_async
@@ -445,10 +467,7 @@ class ExecutionMixin:
         if 'stream' not in kwargs:
             kwargs['stream'] = False
         
-        # Substitute dynamic variables ({{today}}, {{now}}, {{uuid}}, etc.)
-        if prompt and "{{" in prompt:
-            from praisonaiagents.utils.variables import substitute_variables
-            prompt = substitute_variables(prompt, {})
+        prompt = _expand_prompt_variables(prompt)
         
         # Load history context
         self._load_history_context()
@@ -700,8 +719,12 @@ class ExecutionMixin:
         """Lazy load PlanningAgent for planning mode."""
         if self._planning_agent is None and self.planning:
             from ..planning import PlanningAgent
+            config = getattr(self, "_planning_config", None)
+            model = getattr(config, "llm", None)
+            if not model:
+                model = self.llm if hasattr(self, 'llm') else (self.llm_instance.model if hasattr(self, 'llm_instance') else "gpt-4o-mini")
             self._planning_agent = PlanningAgent(
-                llm=self.llm if hasattr(self, 'llm') else (self.llm_instance.model if hasattr(self, 'llm_instance') else "gpt-4o-mini"),
+                llm=model,
                 tools=self.planning_tools,
                 reasoning=self.planning_reasoning,
                 verbose=1 if self.verbose else 0
@@ -890,10 +913,7 @@ Write the complete compiled report:"""
         if prompt is None:
             prompt = self.instructions or "Hello"
         
-        # Substitute dynamic variables ({{today}}, {{now}}, {{uuid}}, etc.)
-        if prompt and "{{" in prompt:
-            from praisonaiagents.utils.variables import substitute_variables
-            prompt = substitute_variables(prompt, {})
+        prompt = _expand_prompt_variables(prompt)
         
         # Check if external managed backend is configured
         if hasattr(self, 'backend') and self.backend is not None:

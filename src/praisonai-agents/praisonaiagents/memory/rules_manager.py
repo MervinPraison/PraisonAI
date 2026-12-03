@@ -713,7 +713,18 @@ class RulesManager:
         Returns:
             Formatted rules context string
         """
+        context, _ = self._build_rules_context(file_path, include_manual, max_chars)
+        return context
+
+    def _build_rules_context(
+        self,
+        file_path: Optional[str] = None,
+        include_manual: Optional[List[str]] = None,
+        max_chars: int = 10000,
+    ) -> tuple[str, List[str]]:
+        """Render the context and report the sources represented in it."""
         parts = []
+        sources = []
         total_chars = 0
         
         # Get active rules
@@ -749,6 +760,7 @@ class RulesManager:
             remaining = max_chars - total_chars - separator_chars
             if len(section) <= remaining:
                 parts.append(section)
+                sources.append(rule.file_path or rule.name)
                 total_chars += separator_chars + len(section)
             else:
                 # Preserve the complete header and truncation notice.
@@ -757,9 +769,10 @@ class RulesManager:
                 body_budget = remaining - len(prefix) - len(marker)
                 if body_budget > 0:
                     parts.append(prefix + rule_text[:body_budget] + marker)
+                    sources.append(rule.file_path or rule.name)
                 break
         
-        return "\n".join(parts)
+        return "\n".join(parts), sources
     
     def get_glob_rules_for_paths(
         self,

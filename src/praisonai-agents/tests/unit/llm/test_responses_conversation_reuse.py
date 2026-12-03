@@ -4,10 +4,11 @@ import asyncio
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from praisonaiagents.llm.llm import LLM
+from praisonaiagents.llm.llm import LLM, _bind_agent_request_limiter
 
 
 @pytest.fixture
@@ -555,7 +556,8 @@ def test_full_replay_when_continuation_does_not_apply(endpoint, changed):
 
 @pytest.mark.parametrize("mode", ["sync", "async", "stream", "astream"])
 @pytest.mark.parametrize("failure", ["expired", "unsupported"])
-def test_replays_once_when_provider_cannot_continue(endpoint, mode, failure):
+@pytest.mark.parametrize("shared_limiter", [False, True])
+def test_replays_once_when_provider_cannot_continue(endpoint, mode, failure, shared_limiter):
     base, requests, control = endpoint
     llm = LLM(
         model="gpt-4o-mini",
@@ -564,14 +566,18 @@ def test_replays_once_when_provider_cannot_continue(endpoint, mode, failure):
         server_side_conversation=True,
         max_retries=0,
     )
+    limiter = Mock(acquire_async=AsyncMock())
+    if shared_limiter:
+        llm._rate_limiter = limiter
 
     def invoke(prompt, history):
         kwargs = dict(
             chat_history=history, verbose=False, stream=mode in ("stream", "astream")
         )
-        if mode in ("async", "astream"):
-            return asyncio.run(llm.get_response_async(prompt, **kwargs))
-        return llm.get_response(prompt, **kwargs)
+        with _bind_agent_request_limiter(llm, limiter):
+            if mode in ("async", "astream"):
+                return asyncio.run(llm.get_response_async(prompt, **kwargs))
+            return llm.get_response(prompt, **kwargs)
 
     assert invoke("First", []) == "hello"
     history = [
@@ -612,6 +618,7 @@ def test_replays_once_when_provider_cannot_continue(endpoint, mode, failure):
     else:
         assert "store" not in requests[3]
         assert "previous_response_id" not in requests[3]
+    assert limiter.acquire.call_count + limiter.acquire_async.await_count == len(requests)
 
 
 @pytest.mark.parametrize("mode", ["sync", "async", "stream", "astream"])

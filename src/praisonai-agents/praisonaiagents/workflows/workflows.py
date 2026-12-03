@@ -3725,14 +3725,30 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
         matched_route = None
         prev_lower = str(previous_output).lower() if previous_output else ""
         
+        keys_by_label = {}
         for key in route_step.routes:
-            if key == "default":
-                continue
-            # Use word-boundary matching instead of substring containment
-            pattern = r'\b' + re.escape(key.lower()) + r'\b'
-            if re.search(pattern, prev_lower):
-                matched_route = route_step.routes[key]
-                break
+            if key != "default":
+                keys_by_label.setdefault(key.lower(), key)
+
+        def label_forms(text: str) -> Tuple[str, str]:
+            bare = text.rstrip(".!").strip()
+            wrapper = re.fullmatch(r"""(\*\*|__|[`*_'"])(.+)\1""", bare, flags=re.DOTALL)
+            label = wrapper[2].strip() if wrapper else text
+            return label, label.rstrip(".!").strip()
+
+        whole = prev_lower.strip()
+        first_line = next(iter(whole.splitlines()), "").strip()
+        prefix = first_line.partition(":")[0].strip()
+        candidates = (whole, first_line, *label_forms(whole), *label_forms(first_line),
+                      prefix, *label_forms(prefix))
+        key = next((keys_by_label[label] for label in candidates
+                    if label and label in keys_by_label), None)
+        if key is None:
+            # Keep the existing word-boundary fallback and its declaration order.
+            key = next((k for k in route_step.routes if k != "default"
+                        and re.search(r'\b' + re.escape(k.lower()) + r'\b', prev_lower)), None)
+        if key is not None:
+            matched_route = route_step.routes[key]
         
         if matched_route is None:
             matched_route = route_step.default or []
