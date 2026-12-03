@@ -13,6 +13,7 @@ Key fixes:
 - Proper app.invalidate() for UI refresh
 """
 
+import contextvars
 import logging
 import os
 import shlex
@@ -30,6 +31,7 @@ from datetime import datetime
 
 logger = logging.getLogger(__name__)
 _debug_initialized = False
+_active_stream_turn = contextvars.ContextVar("praisonai_tui_stream_turn", default=None)
 
 # Sentinel marking a failed registry build so it is not retried every command.
 _REGISTRY_FAILED = object()
@@ -2359,6 +2361,7 @@ Example: /handoff code "refactor the auth module" """
         # Set once the turn yields structured StreamEvents; the display-callback
         # fallbacks below then stand down so nothing is rendered twice.
         structured = {"text": False, "tools": False}
+        stream_turn = object()
 
         def _note_tool(tool_name):
             if not tool_name:
@@ -2369,9 +2372,11 @@ Example: /handoff code "refactor the auth module" """
 
         def stream_event_callback(event):
             """Render the core StreamEvent channel: token deltas + tool events."""
+            if _active_stream_turn.get() is not stream_turn:
+                return
             etype = getattr(getattr(event, "type", None), "value", None)
             tool_call = getattr(event, "tool_call", None) or {}
-            if etype == "delta_text":
+            if etype in ("first_token", "delta_text"):
                 content = getattr(event, "content", None)
                 if read_only or getattr(event, "is_reasoning", False) or not content:
                     return
@@ -2506,6 +2511,7 @@ Example: /handoff code "refactor the auth module" """
             
             def execute_llm():
                 emitter = None
+                token = _active_stream_turn.set(stream_turn)
                 try:
                     # Subscribe to the agent's structured stream for this turn
                     # only; the display callbacks remain the fallback.
@@ -2522,9 +2528,12 @@ Example: /handoff code "refactor the auth module" """
                 except Exception as e:
                     error[0] = str(e)
                 finally:
-                    if emitter is not None:
-                        emitter.remove_callback(stream_event_callback)
-                    done[0] = True
+                    try:
+                        if emitter is not None:
+                            emitter.remove_callback(stream_event_callback)
+                    finally:
+                        _active_stream_turn.reset(token)
+                        done[0] = True
             
             llm_thread = threading.Thread(target=execute_llm)
             llm_thread.start()

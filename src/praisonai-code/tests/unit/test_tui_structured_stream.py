@@ -52,7 +52,13 @@ def test_deltas_and_tool_events_drive_the_transcript(tui):
 
     def fake_execute(prompt, read_only=False):
         emit = emitter.emit
-        emit(StreamEvent(type=StreamEventType.DELTA_TEXT, content="Let me "))
+        other_turn = threading.Thread(
+            target=emit,
+            args=(StreamEvent(type=StreamEventType.DELTA_TEXT, content="Unrelated"),),
+        )
+        other_turn.start()
+        other_turn.join()
+        emit(StreamEvent(type=StreamEventType.FIRST_TOKEN, content="Let me "))
         mid_turn["first"] = _assistant_texts(tui)
         emit(StreamEvent(type=StreamEventType.DELTA_TEXT, content="check."))
         mid_turn["second"] = _assistant_texts(tui)
@@ -68,7 +74,7 @@ def test_deltas_and_tool_events_drive_the_transcript(tui):
             tool_call={"name": "read_file", "result": "ok", "id": "1"},
             metadata={"duration_ms": 12.0},
         ))
-        emit(StreamEvent(type=StreamEventType.DELTA_TEXT, content="Done."))
+        emit(StreamEvent(type=StreamEventType.FIRST_TOKEN, content="Done."))
         mid_turn["final"] = _assistant_texts(tui)
         return "Let me check.\n\nDone."
 
