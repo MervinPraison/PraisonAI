@@ -1766,6 +1766,27 @@ class BotOS:
                 )
             return val
 
+        def _resolve_platform_value(plat_name, key, val):
+            # Whole-value ``${VAR}`` and ``{source, id}`` refs go through the
+            # core SecretRef contract, matching the gateway loader (#6809).
+            from praisonaiagents.secrets import is_secret_ref, resolve_secret
+
+            whole_env = isinstance(val, str) and re.fullmatch(r"\$\{[^{}]+\}", val)
+            if not (whole_env or is_secret_ref(val)):
+                return _resolve_env(val)
+            result = resolve_secret(val)
+            if result.available and result.value:
+                return result.value
+            # Same partial-credential isolation as the gateway (#3159): skip
+            # this credential instead of handing the literal ref to the SDK.
+            logger.warning(
+                "BotOS: skipping platform '%s' because %s could not be resolved (%s)",
+                plat_name,
+                key,
+                result.detail or result.status,
+            )
+            return None
+
         # Build agent from config
         agent = None
         agent_cfg = raw.get("agent")
@@ -1868,10 +1889,24 @@ class BotOS:
         for plat_name, plat_cfg in platforms_cfg.items():
             if not isinstance(plat_cfg, dict):
                 plat_cfg = {}
-            # Resolve env vars in values
-            resolved = {k: _resolve_env(v) for k, v in plat_cfg.items()}
-            token = resolved.pop("token", None)
-            bots.append(Bot(plat_name, agent=agent, token=token, **resolved))
+            if plat_cfg.get("enabled") is False:
+                continue
+            # Resolve references only in credential fields. Other settings
+            # retain ordinary interpolation and their original value shapes.
+            resolved = {}
+            for key, value in plat_cfg.items():
+                if key in (
+                    "token", "app_token", "verify_token", "app_secret", "signing_secret",
+                ) and value is not None:
+                    value = _resolve_platform_value(plat_name, key, value)
+                    if value is None:
+                        break
+                else:
+                    value = _resolve_env(value)
+                resolved[key] = value
+            else:
+                token = resolved.pop("token", None)
+                bots.append(Bot(plat_name, agent=agent, token=token, **resolved))
 
         # Parse health configuration
         health_cfg = raw.get("health")
