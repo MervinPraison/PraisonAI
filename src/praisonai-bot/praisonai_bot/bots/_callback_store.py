@@ -23,6 +23,8 @@ cannot collide on different values.
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import logging
 import sqlite3
 import threading
@@ -58,12 +60,12 @@ class SqliteCallbackPayloadStore:
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.path), timeout=30)
-        conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         return conn
 
     def _init_db(self) -> None:
         with self._lock, closing(self._connect()) as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS callback_payloads(
@@ -115,26 +117,37 @@ class SqliteCallbackPayloadStore:
             if row is None:
                 return None
             value, expires_at = row
-            if float(expires_at) <= time.time():
-                conn.execute("DELETE FROM callback_payloads WHERE ref = ?", (ref,))
+            now = time.time()
+            if float(expires_at) <= now:
+                conn.execute(
+                    "DELETE FROM callback_payloads WHERE ref = ? AND expires_at <= ?",
+                    (ref, now),
+                )
                 conn.commit()
                 return None
             return value
 
+    async def aget(self, ref: str) -> Optional[str]:
+        """Look up a callback without blocking the platform event loop."""
+        return await asyncio.to_thread(self.get, ref)
 
-def build_callback_store(platform: str = ""):
-    """Return the callback-payload store for ``platform``.
+
+def build_callback_store(platform: str, *, account_id: str = ""):
+    """Return the callback-payload store scoped to a platform and bot account.
 
     Durable by default: a :class:`SqliteCallbackPayloadStore` at
-    ``<PRAISONAI_HOME or ~/.praisonai>/state/<platform>/callback_payloads.sqlite``,
-    next to the platform's outbound DLQ and inbound journal. If that store
+    ``<PRAISONAI_HOME or ~/.praisonai>/state/<platform>/``, under an account
+    subdirectory when a bot account is supplied. If that store
     cannot be opened, logs a warning and falls back to the core in-memory store
     so rendering keeps working.
     """
     try:
         from ._session import resolve_durable_store_dir
 
-        path = resolve_durable_store_dir(platform) / "callback_payloads.sqlite"
+        directory = resolve_durable_store_dir(platform)
+        if account_id:
+            directory = directory / hashlib.sha256(account_id.encode("utf-8")).hexdigest()
+        path = directory / "callback_payloads.sqlite"
         return SqliteCallbackPayloadStore(path)
     except Exception as e:
         logger.warning(

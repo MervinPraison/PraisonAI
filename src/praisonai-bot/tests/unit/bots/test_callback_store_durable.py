@@ -7,6 +7,7 @@ refs across a new process-equivalent instance and that Telegram wires it.
 """
 
 import asyncio
+import threading
 import time
 
 import pytest
@@ -80,7 +81,7 @@ def test_build_falls_back_to_memory(monkeypatch, tmp_path):
     assert isinstance(build_callback_store("telegram"), InMemoryCallbackPayloadStore)
 
 
-def test_rendered_select_resolves_after_restart(tmp_path):
+def test_rendered_select_resolves_after_restart(monkeypatch):
     long_value = "https://example.com/download/" + "a" * 120
     pres = MessagePresentation(
         blocks=[
@@ -96,7 +97,16 @@ def test_rendered_select_resolves_after_restart(tmp_path):
     assert "@" in cb and len(cb.encode("utf-8")) <= 64
 
     # Simulate a restart: a fresh store and registry over the same state dir.
-    registry = create_registry(store=build_callback_store("telegram"))
+    store = build_callback_store("telegram")
+    get = store.get
+    threads = []
+
+    def capture_thread(ref):
+        threads.append(threading.get_ident())
+        return get(ref)
+
+    monkeypatch.setattr(store, "get", capture_thread)
+    registry = create_registry(store=store)
     captured = {}
 
     async def handler(ctx):
@@ -113,6 +123,8 @@ def test_rendered_select_resolves_after_restart(tmp_path):
         loop.close()
     assert handled is True
     assert captured["value"] == f"menu:{long_value}"
+    assert len(threads) == 1
+    assert threads[0] != threading.get_ident()
 
 
 def test_telegram_adapter_uses_durable_store():
@@ -120,3 +132,9 @@ def test_telegram_adapter_uses_durable_store():
 
     bot = TelegramBot(token="123:abc", config=BotConfig(token="123:abc"))
     assert isinstance(bot._callback_store, SqliteCallbackPayloadStore)
+    bot._callback_store.put("ref", "value", expires_at=time.time() + 60)
+
+    rotated = TelegramBot(token="123:def", config=BotConfig(token="123:def"))
+    other = TelegramBot(token="456:abc", config=BotConfig(token="456:abc"))
+    assert rotated._callback_store.get("ref") == "value"
+    assert other._callback_store.get("ref") is None

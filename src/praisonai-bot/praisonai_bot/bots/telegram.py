@@ -216,7 +216,10 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
         # restart or dormancy/wake; it falls back to in-memory if unavailable.
         from praisonaiagents.bots import create_registry
         from ._callback_store import build_callback_store
-        self._callback_store = build_callback_store("telegram")
+        # Telegram puts the stable bot account ID before the token separator.
+        self._callback_store = build_callback_store(
+            "telegram", account_id=token.partition(":")[0],
+        )
         self._interactive_registry = create_registry(store=self._callback_store)
         self._register_interactive_handlers()
         self._bot_context: Optional[BotContext] = None
@@ -2567,7 +2570,8 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                     btn = {**btn, "web_app": WebAppInfo(**web_app)}
                 return InlineKeyboardButton(**btn)
 
-            rendered = TelegramPresentationRenderer.render(
+            rendered = await asyncio.to_thread(
+                TelegramPresentationRenderer.render,
                 presentation,
                 callback_store=getattr(self, "_callback_store", None),
             )

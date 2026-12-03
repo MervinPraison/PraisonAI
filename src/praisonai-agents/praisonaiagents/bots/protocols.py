@@ -1629,7 +1629,11 @@ class CallbackPayloadStoreProtocol(Protocol):
         ...
 
     def get(self, ref: str) -> Optional[str]:
-        """Return the value stored for ``ref``, or ``None`` if unknown/expired."""
+        """Return the value stored for ``ref``, or ``None`` if unknown/expired.
+
+        Stores that perform blocking I/O can also provide an async ``aget``
+        method with the same arguments and result for async callback dispatch.
+        """
         ...
 
 
