@@ -3479,6 +3479,10 @@ Your Role: {self.role}"""
             return {}
         return {'reasoning_effort': native['reasoning_effort']}
 
+    def _append_deferred_tool_message(self, message):
+        """Append the result to the history that owns the tool call."""
+        self._append_to_chat_history(message)
+
     def _execute_unified_chat_completion(
         self, 
         messages, 
@@ -3555,7 +3559,7 @@ Your Role: {self.role}"""
                     # Durable re-injection target for deferred tool results:
                     # background jobs completing after this call must land in the
                     # persistent history a later turn replays, not the loop copy.
-                    deferred_history_sink=getattr(self, 'chat_history', None),
+                    deferred_history_sink=self._append_deferred_tool_message,
                 )
                 return final_response
             except ValueError as e:
@@ -3622,7 +3626,7 @@ Your Role: {self.role}"""
                     or None
                 ),
                 # Durable re-injection target for deferred tool results (see above).
-                deferred_history_sink=getattr(self, 'chat_history', None),
+                deferred_history_sink=self._append_deferred_tool_message,
             )
             return final_response
             
@@ -6881,6 +6885,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         tool_result = _handle_native_deferred_result(
                                             tool_result, self.chat_history, tool_call.get('id'),
                                             tool_call['function']['name'],
+                                            history_sink=self._append_deferred_tool_message,
                                         )
                                         # Parity with the non-streaming path, which
                                         # fires 'tool_call' after every tool run.

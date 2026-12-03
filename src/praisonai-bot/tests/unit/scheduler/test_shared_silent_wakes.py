@@ -2,7 +2,7 @@ import asyncio
 from dataclasses import dataclass
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock, PropertyMock
 from uuid import uuid4
 
 import pytest
@@ -495,6 +495,49 @@ async def test_deferred_tool_results_follow_the_owning_turn(scenario, wake_reply
     contents = [message["content"] for message in agent.chat_history]
     assert "[deferred:lookup] attended result" in contents
     assert ("[deferred:lookup] wake result" in contents) is (wake_reply != "NO_REPLY")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wake_reply", ["NO_REPLY", "wake update"])
+async def test_native_wake_keeps_only_visible_deferred_tool_results(monkeypatch, tmp_path, wake_reply):
+    from praisonaiagents.llm.openai_client import OpenAIClient
+    from praisonaiagents.tools.call_executor import defer, get_deferred_resolver
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-key")
+    monkeypatch.setattr(OpenAIClient, "_use_responses_api", lambda self, model: False)
+    handle = uuid4().hex
+    resolver = get_deferred_resolver()
+
+    def lookup():
+        """Start a lookup."""
+        return defer(handle_id=handle)
+
+    tool_call = SimpleNamespace(id="lookup-call", type="function",
+                                function=SimpleNamespace(name="lookup", arguments="{}"))
+    replies = [
+        SimpleNamespace(content=None, tool_calls=[tool_call]),
+        SimpleNamespace(content=wake_reply, tool_calls=None),
+    ]
+    create = AsyncMock(side_effect=[
+        SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason=reason)], usage=None)
+        for message, reason in zip(replies, ("tool_calls", "stop"))
+    ])
+    provider = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    monkeypatch.setattr(OpenAIClient, "async_client", PropertyMock(return_value=provider))
+    agent = Agent(model="gpt-4o-mini", instructions="Check for updates", tools=[lookup],
+                  output="silent", rules=False)
+    executor, delivered, _ = scheduler_for(agent)
+    try:
+        assert (await executor._execute_one(Job(delivery=Delivery()))).status == "succeeded"
+        assert resolver.resolve(handle, "completed lookup")
+    finally:
+        resolver.cancel(handle)
+
+    messages = [message["content"] for message in agent.chat_history]
+    assert ("[deferred:lookup] completed lookup" in messages) is (wake_reply != "NO_REPLY")
+    assert delivered == ([] if wake_reply == "NO_REPLY" else [wake_reply])
 
 
 @pytest.mark.asyncio

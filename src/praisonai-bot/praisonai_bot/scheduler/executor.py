@@ -743,6 +743,7 @@ class ScheduledAgentExecutor:
 
         fork._end_turn_tracking = collect_turn
         fork._wire_deferred_history_callback = noop
+        fork._append_deferred_tool_message = append_deferred
         fork._record_llm_usage = agent._record_llm_usage
         fork._persist_message = partial(defer, agent._persist_message)
         fork._persist_compaction_checkpoint = checkpoint
