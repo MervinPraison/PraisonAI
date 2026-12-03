@@ -245,7 +245,7 @@ class StreamingConfig:
     # Empty/None => today's behaviour (renders "Running <tool>..."). Phrases are
     # the ONLY text surfaced; tool args/commands/URLs are never interpolated.
     activity_phrases: Optional[Dict[str, str]] = None
-    show_todos: bool = False  # Show task text in transient replies when opted in.
+    show_todos: bool = False  # Show tasks added during this turn.
     
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "StreamingConfig":
@@ -369,6 +369,7 @@ class DraftStreamer:
         # State
         self._message_id: Optional[str] = None
         self._content_buffer = ""
+        self._todo_labels: dict[int, str] = {}
         self._todo_lines: list[str] = []
         self._todo_dirty = False
         self._last_edit_time = 0.0
@@ -556,13 +557,21 @@ class DraftStreamer:
         if event.type == StreamEventType.TODO_UPDATED:
             if not self._config.show_todos or self._config.activity_phrases:
                 return
-            icons = {"pending": "◻️", "in_progress": "⏳", "completed": "✅", "cancelled": "✕"}
+            tool_name = (event.tool_call or {}).get("name")
             todos = (event.metadata or {}).get("todos", [])
+            if tool_name not in ("todo_add", "todo_update") or not isinstance(todos, list):
+                return
+            if tool_name == "todo_add" and todos and isinstance(todos[-1], dict):
+                # TodoTools appends its new row under the store lock before emitting.
+                todo_id, task = todos[-1].get("id"), todos[-1].get("task")
+                if type(todo_id) is int and isinstance(task, str) and task:
+                    self._todo_labels[todo_id] = task
+            icons = {"in_progress": "⏳", "completed": "✅", "cancelled": "✕"}
             lines = [
-                f"{icons.get(str(todo.get('status')), '◻️')} {todo['task']}"
+                f"{icons.get(str(todo.get('status')), '◻️')} {self._todo_labels[todo['id']]}"
                 for todo in todos
-                if isinstance(todo, dict) and isinstance(todo.get("task"), str) and todo["task"]
-            ] if isinstance(todos, list) else []
+                if isinstance(todo, dict) and type(todo.get("id")) is int and todo["id"] in self._todo_labels
+            ]
             if lines != self._todo_lines:
                 self._todo_lines = lines
                 self._todo_dirty = True

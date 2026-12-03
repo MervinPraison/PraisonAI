@@ -8,9 +8,13 @@ from praisonaiagents.streaming.events import StreamEvent, StreamEventType
 from praisonai_bot.bots._streaming import DraftStreamer, StreamingConfig, StreamingMode
 
 
-def todo_event(task=None, status="pending"):
-    todos = [] if task is None else [{"task": task, "status": status}]
-    return StreamEvent(type=StreamEventType.TODO_UPDATED, metadata={"todos": todos})
+def todo_event(task=None, status="pending", tool_name="todo_add"):
+    todos = [] if task is None else [{"id": 1, "task": task, "status": status}]
+    return StreamEvent(
+        type=StreamEventType.TODO_UPDATED,
+        tool_call={"name": tool_name},
+        metadata={"todos": todos},
+    )
 
 
 @pytest.mark.asyncio
@@ -112,3 +116,53 @@ async def test_pending_todos_do_not_reschedule_after_stream_stops(stopped):
     await asyncio.wait_for(scheduled, timeout=1)
     assert streamer._update_task is scheduled
     adapter.edit_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_bot_session_renders_todo_from_native_tool_worker(tmp_path, monkeypatch):
+    import json
+
+    from praisonaiagents import Agent
+    from praisonaiagents.tools.todo_tools import TodoTools
+    from praisonai_bot.bots._session import BotSessionManager
+
+    monkeypatch.setenv("PRAISONAI_AUTO_APPROVE", "true")
+    todos = TodoTools(workspace=SimpleNamespace(root=tmp_path))
+    assert json.loads(todos.todo_add("Previous task"))["success"]
+    agent = Agent(name="Todo bot", tools=[todos.todo_add, todos.todo_update], llm="gpt-4o-mini")
+    draft_edited = asyncio.Event()
+    edits = []
+
+    async def edit(channel_id, message_id, text):
+        edits.append(text)
+        draft_edited.set()
+
+    async def start_agent(prompt, **kwargs):
+        result = await agent.execute_tool_async("todo_add", {"task": "Check inventory"})
+        added = json.loads(result)
+        assert added["success"]
+        await asyncio.wait_for(draft_edited.wait(), timeout=1)
+        draft_edited.clear()
+        result = await agent.execute_tool_async("todo_update", {
+            "todo_id": added["todo"]["id"], "status": "completed",
+        })
+        assert json.loads(result)["success"]
+        await asyncio.wait_for(draft_edited.wait(), timeout=1)
+        return "Answer"
+
+    monkeypatch.setattr(agent, "astart", start_agent)
+    adapter = SimpleNamespace(
+        capabilities={"live_edit": True},
+        send_message=AsyncMock(return_value=SimpleNamespace(message_id="message")),
+        edit_message=edit,
+    )
+    streamer = DraftStreamer(adapter, "channel", StreamingConfig(StreamingMode.DRAFT, 0, show_todos=True))
+    await streamer.start()
+    manager = BotSessionManager(platform="telegram")
+    reply = await manager.chat(agent, "operator", "Plan work", stream_callback=streamer.on_event)
+    await streamer.finalize(reply)
+    assert edits == [
+        "◻️ Check inventory\n\n🤔 Thinking...",
+        "✅ Check inventory\n\n🤔 Thinking...",
+        "Answer",
+    ]

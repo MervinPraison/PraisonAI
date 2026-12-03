@@ -120,6 +120,8 @@ _ACTIVE_PROFILE_NS: "contextvars.ContextVar[Optional[str]]" = contextvars.Contex
     "praisonai_bot_active_profile_ns", default=None
 )
 
+_ACTIVE_STREAM_TURN = contextvars.ContextVar("praisonai_bot_stream_turn", default=None)
+
 # Matches one or more leading arrival-time prefixes of the form
 # ``[… YYYY-MM-DD HH:MM …]`` (Issue #2834). Kept deliberately narrow — it only
 # strips bracketed groups that contain a ``YYYY-MM-DD HH:MM`` date-time — so a
@@ -1523,9 +1525,12 @@ class BotSessionManager:
                             if stream_callback:
                                 # Streaming path: bridge events via stream_emitter because
                                 # achat()/astart() do not accept stream_callback directly.
+                                from praisonaiagents.streaming.events import StreamEventType
+
+                                stream_turn = object()
                                 emitter = getattr(agent, "stream_emitter", None)
                                 if emitter is not None:
-                                    def bridged_stream_callback(event):
+                                    def deliver_stream_event(event):
                                         # In-run progress liveness (Issue #2393):
                                         # every streamed token/draft edit/tool
                                         # event is real progress, so refresh the
@@ -1535,9 +1540,14 @@ class BotSessionManager:
                                         try:
                                             result = stream_callback(event)
                                             if asyncio.iscoroutine(result):
-                                                asyncio.get_running_loop().create_task(result)
+                                                loop.create_task(result)
                                         except Exception as cb_exc:
                                             logger.warning("Stream callback failed: %s", cb_exc)
+
+                                    def bridged_stream_callback(event):
+                                        if getattr(event, "type", None) == StreamEventType.TODO_UPDATED and _ACTIVE_STREAM_TURN.get() is not stream_turn:
+                                            return
+                                        loop.call_soon_threadsafe(deliver_stream_event, event)
 
                                     emitter.add_callback(bridged_stream_callback)
 
@@ -1558,6 +1568,7 @@ class BotSessionManager:
                                     ):
                                         astart_kwargs["attachments"] = attachments
 
+                                stream_token = _ACTIVE_STREAM_TURN.set(stream_turn)
                                 try:
                                     response = await asyncio.wait_for(
                                         agent.astart(turn_prompt, **astart_kwargs),
@@ -1572,6 +1583,7 @@ class BotSessionManager:
                                         f"Agent run timed out after {self._run_timeout}s"
                                     )
                                 finally:
+                                    _ACTIVE_STREAM_TURN.reset(stream_token)
                                     if emitter is not None and bridged_stream_callback is not None:
                                         emitter.remove_callback(bridged_stream_callback)
                             else:
