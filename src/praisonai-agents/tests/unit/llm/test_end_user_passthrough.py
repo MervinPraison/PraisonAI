@@ -17,6 +17,12 @@ ATTRIBUTION = {
 }
 
 
+@pytest.fixture(autouse=True)
+def isolate_project(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+
+
 def _options():
     return {"metrics": False, "max_iter": 20}
 
@@ -58,12 +64,10 @@ def test_agent_llm_dict_reaches_completion_params():
         assert params[key] == value
 
 
-def test_memory_user_id_not_sent_to_provider(tmp_path, monkeypatch):
+def test_memory_user_id_not_sent_to_provider():
     pytest.importorskip("litellm")
     from praisonaiagents import Agent, MemoryConfig
 
-    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
-    monkeypatch.chdir(tmp_path)
     agent = Agent(
         name="scoped",
         llm={"model": "gpt-4o-mini"},
