@@ -6719,6 +6719,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     
                     # Stream the response chunks without display
                     response_text = ""
+                    response_reasoning = []
                     stream_tool_calls = _StreamToolCalls()
                     first_token_emitted = False
                     last_content_time = None
@@ -6740,6 +6741,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         if not chunk.choices:
                             continue
                         delta = chunk.choices[0].delta
+                        reasoning = getattr(delta, "reasoning_content", None)
+                        if isinstance(reasoning, str) and reasoning:
+                            response_reasoning.append(reasoning)
                         
                         # Handle text content
                         if delta.content is not None:
@@ -6820,6 +6824,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             active_stream["text"] = ""
                             # Add assistant message with tool calls to chat history
                             assistant_message = {"role": "assistant", "content": response_text}
+                            if response_reasoning:
+                                assistant_message["reasoning_content"] = "".join(response_reasoning)
                             if tool_calls_data:
                                 assistant_message["tool_calls"] = [
                                     {
@@ -7021,6 +7027,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             ))
 
                             followup_text = ""
+                            followup_reasoning = []
                             followup_last_content_time = None
                             _followup_started = time_module.perf_counter()
                             _stream_trace.llm_request(
@@ -7039,6 +7046,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 if not followup_chunk.choices:
                                     continue
                                 _fdelta = followup_chunk.choices[0].delta
+                                reasoning = getattr(_fdelta, "reasoning_content", None)
+                                if isinstance(reasoning, str) and reasoning:
+                                    followup_reasoning.append(reasoning)
                                 for _tcd in (getattr(_fdelta, 'tool_calls', None) or []):
                                     _next_stream_calls.add(_tcd)
                                 piece = _fdelta.content
@@ -7076,6 +7086,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 # server returns them without tools offered.
                                 tool_calls_data = _next_tool_calls
                                 response_text = followup_text
+                                response_reasoning = followup_reasoning
                                 continue
                             if followup_text:
                                 self._append_to_chat_history(
