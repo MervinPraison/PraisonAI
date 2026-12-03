@@ -719,8 +719,12 @@ class ExecutionMixin:
         """Lazy load PlanningAgent for planning mode."""
         if self._planning_agent is None and self.planning:
             from ..planning import PlanningAgent
+            config = getattr(self, "_planning_config", None)
+            model = getattr(config, "llm", None)
+            if not model:
+                model = self.llm if hasattr(self, 'llm') else (self.llm_instance.model if hasattr(self, 'llm_instance') else "gpt-4o-mini")
             self._planning_agent = PlanningAgent(
-                llm=self.llm if hasattr(self, 'llm') else (self.llm_instance.model if hasattr(self, 'llm_instance') else "gpt-4o-mini"),
+                llm=model,
                 tools=self.planning_tools,
                 reasoning=self.planning_reasoning,
                 verbose=1 if self.verbose else 0
