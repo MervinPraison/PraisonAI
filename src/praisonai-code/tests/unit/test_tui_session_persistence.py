@@ -33,6 +33,10 @@ from praisonai_code.cli.session import UnifiedSessionStore
 @pytest.fixture
 def store(tmp_path, monkeypatch):
     """Point the TUI's session store at a temp dir, not the user's ~/.praisonai."""
+    # /continue and /sessions also consult the canonical project + global
+    # stores; keep those off the developer's real home too.
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
     session_store = UnifiedSessionStore(session_dir=tmp_path / "sessions")
     import praisonai_code.cli.session as session_pkg
 

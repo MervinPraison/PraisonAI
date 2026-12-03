@@ -1254,38 +1254,41 @@ class AsyncTUI:
             from praisonai_code.cli.session import get_session_store
             store = get_session_store()
             if session_id is None:
-                sessions = store.list_sessions()
-                if not sessions:
-                    self.messages.append(ChatMessage(role="system", content="No sessions to continue."))
-                    return False
-                sorted_sessions = sorted(
-                    sessions,
-                    key=lambda s: s.get("updated_at", s.get("created_at", 0)),
-                    reverse=True,
-                )
-                session_id = sorted_sessions[0].get("session_id")
-            session = store.load(session_id)
-            if session:
-                self.session_id = session.session_id
-                # Load the full stored history (not the default 50-message tail)
-                # so the replay's "… N earlier turns" note reflects the true
-                # total and older turns aren't silently dropped before bounding.
-                history = session.get_chat_history(
-                    max_messages=max(session.message_count, 1)
-                )
-            else:
-                # The bare-launch path (Issue #4910) selects the id from the
-                # project-scoped/global ``DefaultSessionStore`` family
-                # (``find_last_session``/``session_exists_anywhere``/``fork``),
-                # which is a *different* store than the flat unified TUI store
-                # above. Fall back to that same canonical store family so a
-                # ``praisonai -c/--session`` id (or a ``--fork`` child) actually
-                # loads instead of reporting "Could not load session".
-                history = self._load_history_from_project_stores(session_id)
-                if history is None:
+                # Resolve "most recent" exactly as ``run``/``chat --continue``
+                # do (project + global stores, root sessions first), so the
+                # in-TUI /continue and the one-shot surfaces agree on which
+                # conversation is the last one. The flat unified store is only
+                # a fallback for when the canonical family has nothing.
+                session_id = self._latest_canonical_session_id()
+                if session_id is None:
+                    sessions = store.list_sessions()
+                    if not sessions:
+                        self.messages.append(ChatMessage(role="system", content="No sessions to continue."))
+                        return False
+                    sorted_sessions = sorted(
+                        sessions,
+                        key=lambda s: s.get("updated_at", s.get("created_at", 0)),
+                        reverse=True,
+                    )
+                    session_id = sorted_sessions[0].get("session_id")
+            # The canonical store family holds the authoritative transcript:
+            # ``run``/``code`` append there and the TUI agent auto-saves there,
+            # while the unified store is a TUI-only mirror that misses turns
+            # added by ``run --continue``. Prefer it, and fall back to the
+            # mirror for legacy TUI-only sessions.
+            history = self._load_history_from_project_stores(session_id)
+            if not history:
+                session = store.load(session_id)
+                if session:
+                    # Full stored history (not the default 50-message tail) so
+                    # the replay's "… N earlier turns" note is accurate.
+                    history = session.get_chat_history(
+                        max_messages=max(session.message_count, 1)
+                    )
+                elif history is None:
                     self.messages.append(ChatMessage(role="system", content="Could not load session."))
                     return False
-                self.session_id = session_id
+            self.session_id = session_id
             self._conversation_history = history
             # Record the resumed id so the lazily-built agent is wired to the
             # same session store and its prior turns (real conversational
@@ -1307,6 +1310,17 @@ class AsyncTUI:
         except Exception as e:
             self.messages.append(ChatMessage(role="system", content=f"Could not continue session: {e}"))
             return False
+
+    @staticmethod
+    def _latest_canonical_session_id() -> Optional[str]:
+        """Most recent root session across the canonical CLI stores, or None."""
+        try:
+            from praisonai_code.cli.state.project_sessions import find_last_session
+
+            return find_last_session()
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.debug("Canonical last-session lookup failed: %s", exc)
+            return None
 
     def _load_history_from_project_stores(self, session_id):
         """Load a session transcript from the canonical CLI store family.
@@ -1576,16 +1590,28 @@ Tips:
         elif cmd == "sessions":
             # List available sessions
             try:
-                from praisonai_code.cli.session import get_session_store
-                store = get_session_store()
-                sessions = store.list_sessions()
+                # List the same merged project + global view that /continue,
+                # `run --continue` and `session list` resolve from, so a session
+                # created by `run` is visible here too. The flat unified store
+                # is a fallback for when that view is empty or unavailable.
+                sessions = []
+                try:
+                    from praisonai_code.cli.state.project_sessions import (
+                        list_project_sessions,
+                    )
+                    sessions = list_project_sessions()
+                except Exception as exc:  # pragma: no cover - defensive
+                    logger.debug("Canonical session listing failed: %s", exc)
+                if not sessions:
+                    from praisonai_code.cli.session import get_session_store
+                    sessions = get_session_store().list_sessions()
                 if not sessions:
                     self.messages.append(ChatMessage(role="system", content="No saved sessions found."))
                 else:
                     lines = ["Available sessions:"]
                     for s in sessions[:10]:
-                        sid = s.get("session_id", "unknown")
-                        title = s.get("title", "Untitled")
+                        sid = s.get("session_id") or s.get("id") or "unknown"
+                        title = s.get("title") or "Untitled"
                         lines.append(f"  {sid}: {title}")
                     if len(sessions) > 10:
                         lines.append(f"  ... and {len(sessions) - 10} more")
