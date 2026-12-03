@@ -4383,33 +4383,13 @@ Your Role: {self.role}"""
         # This enables automatic session persistence when session_id is provided
         self._init_session_store()
 
-        # The DB run is now started/ended by the public chat() boundary, but the
-        # prompt string is still needed below for hook input and memory.
-        prompt_str = prompt if isinstance(prompt, str) else str(prompt)
-
-        # Trigger BEFORE_AGENT hook (only build the input if a hook is actually registered)
-        from ..hooks import HookEvent, BeforeAgentInput
-        if self._hook_runner.registry.has_hooks(HookEvent.BEFORE_AGENT):
-            before_agent_input = BeforeAgentInput(
-                session_id=getattr(self, '_session_id', 'default'),
-                cwd=os.getcwd(),
-                event_name=HookEvent.BEFORE_AGENT,
-                timestamp=str(time.time()),
-                agent_name=self.name,
-                prompt=prompt_str,
-                conversation_history=self.chat_history,
-                tools_available=[t.__name__ if hasattr(t, '__name__') else str(t) for t in self.tools]
-            )
-            hook_results = self._hook_runner.execute_sync(HookEvent.BEFORE_AGENT, before_agent_input)
-            if self._hook_runner.is_blocked(hook_results):
-                logger.warning(f"Agent {self.name} execution blocked by BEFORE_AGENT hook")
-                return None
-
-            # Update prompt if modified by hooks
-            for res in hook_results:
-                if res.output and res.output.modified_input and "prompt" in res.output.modified_input:
-                    prompt = res.output.modified_input["prompt"]
-                    llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments and cli_backend is None else prompt
+        # Trigger BEFORE_AGENT hook (the helper only builds input if a hook is registered)
+        allowed, hooked_prompt = self._prepare_before_agent_prompt(prompt, tools)
+        if not allowed:
+            return None
+        if hooked_prompt is not prompt:
+            prompt = hooked_prompt
+            llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments and cli_backend is None else prompt
 
         if cli_backend is not None:
             from ..utils.async_bridge import run_coroutine_from_any_context
@@ -5237,12 +5217,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         self._last_guardrail_error = error
         return False, self._guardrail_blocked_message(error)
 
-    async def _aprepare_before_agent_prompt(self, prompt, tools=None):
+    def _before_agent_input(self, prompt, tools=None):
+        """Build the BEFORE_AGENT hook input shared by every chat path."""
         from ..hooks import BeforeAgentInput, HookEvent
 
-        if not self._hook_runner.registry.has_hooks(HookEvent.BEFORE_AGENT):
-            return True, prompt
-        hook_input = BeforeAgentInput(
+        effective_tools = self.tools if tools is None else tools
+        return BeforeAgentInput(
             session_id=getattr(self, "_session_id", "default"),
             cwd=os.getcwd(),
             event_name=HookEvent.BEFORE_AGENT,
@@ -5250,9 +5230,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             agent_name=self.name,
             prompt=prompt if isinstance(prompt, str) else str(prompt),
             conversation_history=self.chat_history,
-            tools_available=[tool.__name__ if hasattr(tool, "__name__") else str(tool) for tool in (tools or self.tools)],
+            tools_available=[tool.__name__ if hasattr(tool, "__name__") else str(tool) for tool in effective_tools],
         )
-        results = await self._hook_runner.execute(HookEvent.BEFORE_AGENT, hook_input)
+
+    def _apply_before_agent_results(self, results, prompt):
+        """Return ``(allowed, prompt)`` after applying BEFORE_AGENT hook results."""
         if self._hook_runner.is_blocked(results):
             logger.warning("Agent %s execution blocked by BEFORE_AGENT hook", self.name)
             return False, prompt
@@ -5260,6 +5242,27 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             if result.output and result.output.modified_input and "prompt" in result.output.modified_input:
                 prompt = result.output.modified_input["prompt"]
         return True, prompt
+
+    def _prepare_before_agent_prompt(self, prompt, tools=None):
+        """Sync counterpart of ``_aprepare_before_agent_prompt``."""
+        from ..hooks import HookEvent
+
+        if not self._hook_runner.registry.has_hooks(HookEvent.BEFORE_AGENT):
+            return True, prompt
+        results = self._hook_runner.execute_sync(
+            HookEvent.BEFORE_AGENT, self._before_agent_input(prompt, tools)
+        )
+        return self._apply_before_agent_results(results, prompt)
+
+    async def _aprepare_before_agent_prompt(self, prompt, tools=None):
+        from ..hooks import HookEvent
+
+        if not self._hook_runner.registry.has_hooks(HookEvent.BEFORE_AGENT):
+            return True, prompt
+        results = await self._hook_runner.execute(
+            HookEvent.BEFORE_AGENT, self._before_agent_input(prompt, tools)
+        )
+        return self._apply_before_agent_results(results, prompt)
 
     async def _achat_impl(self, prompt, temperature, tools, output_json, output_pydantic, reasoning_steps, stream, task_name, task_description, task_id, config, force_retrieval, skip_retrieval, attachments, _trace_emitter, tool_choice=None, seed=None, cancel_token=None):
         """Internal async chat implementation (extracted for trace wrapping)."""
@@ -6311,24 +6314,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # bypass a configured rate limit or a blocking BEFORE_AGENT hook.
         if getattr(self, '_rate_limiter', None) is not None:
             self._rate_limiter.acquire()
-        from ..hooks import HookEvent, BeforeAgentInput
-        if self._hook_runner.registry.has_hooks(HookEvent.BEFORE_AGENT):
-            hook_results = self._hook_runner.execute_sync(HookEvent.BEFORE_AGENT, BeforeAgentInput(
-                session_id=getattr(self, '_session_id', 'default'),
-                cwd=os.getcwd(),
-                event_name=HookEvent.BEFORE_AGENT,
-                timestamp=str(time.time()),
-                agent_name=self.name,
-                prompt=prompt if isinstance(prompt, str) else str(prompt),
-                conversation_history=self.chat_history,
-                tools_available=[t.__name__ if hasattr(t, '__name__') else str(t) for t in self.tools]
-            ))
-            if self._hook_runner.is_blocked(hook_results):
-                logger.warning(f"Agent {self.name} execution blocked by BEFORE_AGENT hook")
-                return "failed"
-            for res in hook_results:
-                if res.output and res.output.modified_input and "prompt" in res.output.modified_input:
-                    prompt = res.output.modified_input["prompt"]
+        tools = kwargs.get("tools")
+        if isinstance(tools, list) and not tools:
+            tools = self.tools  # Match the streaming tool selection below.
+        allowed, prompt = self._prepare_before_agent_prompt(prompt, tools)
+        if not allowed:
+            return "failed"
 
         durable_context = None
         durable_token = None
