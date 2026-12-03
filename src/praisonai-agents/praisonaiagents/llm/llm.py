@@ -404,6 +404,16 @@ _deferred_history_owner = contextvars.ContextVar("praisonai_llm_deferred_history
 
 
 @contextmanager
+def bind_deferred_tool_history(agent, append):
+    """Route a turn's deferred tool results through its transcript callback."""
+    token = _deferred_history_owner.set((agent, append))
+    try:
+        yield
+    finally:
+        _deferred_history_owner.reset(token)
+
+
+@contextmanager
 def _bind_agent_request_limiter(llm, limiter, cancel_token=None):
     """Bind an Agent's limiter for one dispatch on a possibly shared LLM."""
     token = _agent_request_limiter.set((llm, limiter, cancel_token))

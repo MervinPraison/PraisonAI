@@ -567,7 +567,7 @@ class ScheduledAgentExecutor:
                 if isinstance(agent, Agent):
                     try:
                         from praisonaiagents.agent.turn_lock import serial_turn
-                        from praisonaiagents.llm.llm import _deferred_history_owner
+                        from praisonaiagents.llm.llm import bind_deferred_tool_history
                     except ImportError:
                         # Bot and Core are published independently. Older Core
                         # still runs the wake with its original history behavior.
@@ -576,7 +576,7 @@ class ScheduledAgentExecutor:
                             "to keep silent replies out of the transcript", job.id,
                         )
                     else:
-                        chat = partial(serial_turn(self._chat_shared_wake), agent, _deferred_history_owner)
+                        chat = partial(serial_turn(self._chat_shared_wake), agent, bind_deferred_tool_history)
             result = await asyncio.to_thread(chat, message, **chat_kwargs)
             result_str = str(result)
         except Exception as e:
@@ -698,7 +698,7 @@ class ScheduledAgentExecutor:
     # ── command-action helpers ───────────────────────────────────────
 
     @staticmethod
-    def _chat_shared_wake(agent, deferred_owner, message, **kwargs):
+    def _chat_shared_wake(agent, bind_deferred_tool_history, message, **kwargs):
         """Stage a wake in a history fork until its reply is known."""
         from praisonaiagents.bots.silence import is_intentional_silence_response
 
@@ -757,11 +757,10 @@ class ScheduledAgentExecutor:
             # Delegated chat can append history before the SDK opens its own
             # tracking scope. Collect both scopes on the staging fork.
             token = fork._begin_turn_tracking()
-            history_token = deferred_owner.set((fork, append_deferred))
             try:
-                reply = fork.chat(message, **kwargs)
+                with bind_deferred_tool_history(fork, append_deferred):
+                    reply = fork.chat(message, **kwargs)
             finally:
-                deferred_owner.reset(history_token)
                 fork._end_turn_tracking(token)
             if is_intentional_silence_response(str(reply)):
                 return reply

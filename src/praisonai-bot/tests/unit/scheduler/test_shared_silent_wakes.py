@@ -100,7 +100,7 @@ async def test_older_core_warns_and_keeps_scheduler_running(scenario, monkeypatc
     from praisonaiagents.llm import llm
 
     agent, _, executor, delivered, _ = scenario(["wake update"])
-    monkeypatch.delattr(llm, "_deferred_history_owner")
+    monkeypatch.delattr(llm, "bind_deferred_tool_history")
     job = Job(delivery=Delivery())
 
     assert (await executor._execute_one(job)).status == "succeeded"
