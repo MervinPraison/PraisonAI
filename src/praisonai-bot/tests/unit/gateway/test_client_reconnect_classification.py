@@ -312,8 +312,8 @@ async def test_legacy_reconnect_projects_snapshot_after_history_is_trimmed(legac
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("since,expected_gap", [(6, None), (1, (1, 17)), (25, None)])
-async def test_hello_sequence_only_anchors_contiguous_replay(monkeypatch, since, expected_gap):
+@pytest.mark.parametrize("since,expected_gap", [(6, None), (8, None), (1, (1, 17)), (25, None)])
+async def test_hello_anchors_sequence_with_complete_history(monkeypatch, since, expected_gap):
     gateway = WebSocketGateway(config=GatewayConfig(
         auth_token="synthetic-test-token",
         session_config=SessionConfig(persist=False, max_messages=2),
@@ -368,19 +368,25 @@ async def test_hello_sequence_only_anchors_contiguous_replay(monkeypatch, since,
         await asyncio.wait_for(connection._queue.join(), timeout=2)
         assert not socket.closed
         assert "resync_required" not in socket.ack
-        if since == 6:
-            assert socket.ack["sequence"] == 16
-        else:
-            assert "sequence" not in socket.ack
-        if since > session._event_cursor:
+        if since >= session._event_cursor:
             assert socket.frames.empty()
+        if since == session._event_cursor:
+            live_event = GatewayEvent(type="event")
+            session.add_event(live_event)
+            await gateway.broadcast(live_event)
+            event_cursors = (9,)
+        elif since < session._event_cursor:
+            event_cursors = (7, 8)
         else:
+            event_cursors = ()
+        if event_cursors:
             receiver = asyncio.create_task(client._receive_loop())
-            for cursor in (7, 8):
+            for cursor in event_cursors:
                 event = await asyncio.wait_for(client._event_queue.get(), timeout=2)
                 assert event.data["cursor"] == cursor
-            assert client._cursor == 8
+            assert client._cursor == session._event_cursor
             assert gaps == ([expected_gap] if expected_gap else [])
+        assert socket.ack.get("sequence") == {6: 16, 8: 18}.get(since)
     finally:
         if receiver is not None:
             receiver.cancel()

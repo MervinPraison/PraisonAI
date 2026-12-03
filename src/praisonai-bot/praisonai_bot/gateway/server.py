@@ -4474,7 +4474,9 @@ class WebSocketGateway:
                 "cursor": result.cursor,
             }
             # An expired or incomplete replay must still report its gap.
-            if (
+            if type(since_cursor) is int and since_cursor == result.cursor:
+                hello_reply["sequence"] = session._sequence
+            elif (
                 replay_events
                 and type(since_cursor) is int
                 and replay_events[0].sequence is not None
