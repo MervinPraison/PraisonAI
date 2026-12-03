@@ -183,9 +183,6 @@ def resolve_provider(model_name: str) -> Optional[str]:
       1. Explicit litellm-style prefix wins (``openai/gpt-4o`` -> ``openai``).
       2. Entry-point registered matchers (third-party vendors / overrides).
       3. Built-in matchers.
-      4. Legacy substring aliases (``custom-gpt-4o`` -> ``openai``,
-         ``my-anthropic-proxy`` -> ``anthropic``, ``google-vertex-gemini`` ->
-         ``google``, ``llama-3.1-70b`` -> ``meta``).
     """
     if not model_name:
         return None
@@ -209,7 +206,19 @@ def resolve_provider(model_name: str) -> Optional[str]:
         if matcher(lower):
             return provider
 
-    # 4. Legacy family guesses, after every provider-specific matcher.
+    return None
+
+
+def _resolve_agent_provider(model_name: str) -> Optional[str]:
+    """Resolve Agent runtime keys, preserving its explicit prefixes and aliases."""
+    if "/" in model_name:
+        return model_name.split("/", 1)[0]
+
+    provider = resolve_provider(model_name)
+    if provider is not None:
+        return provider
+
+    lower = model_name.lower()
     for provider, matcher in _LEGACY_FAMILY_MATCHERS:
         if matcher(lower):
             return provider

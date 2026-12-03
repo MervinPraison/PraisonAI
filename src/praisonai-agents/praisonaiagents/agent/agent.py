@@ -6665,17 +6665,8 @@ Answer:"""
     def _extract_provider_from_model(self, model_name):
         """Extract provider name from model name.
 
-        Delegates to :func:`praisonaiagents.llm.model_providers.resolve_provider`,
-        the single source of truth for provider inference (litellm prefix ->
-        entry-point vendors -> built-in table). The hand-coded chain that used
-        to live here named only anthropic/openai/google/meta, so every other
-        vendor (groq, mistral, deepseek, cohere, xai, perplexity, ollama and
-        every entry-point provider) reached ``provider_name`` as ``None`` and
-        its ``provider_runtime_configs`` entry was silently ignored.
-
-        An explicit litellm-style prefix is returned verbatim, as before, so a
-        ``provider_runtime_configs`` key that used the caller's spelling
-        (``OpenAI/gpt-4o`` -> ``OpenAI``) keeps matching.
+        Explicit provider prefixes keep their original casing for matching
+        keys in ``provider_runtime_configs``.
 
         Args:
             model_name: Model name string (e.g., "anthropic/claude-3-sonnet")
@@ -6686,11 +6677,9 @@ Answer:"""
         if not model_name or not isinstance(model_name, str):
             return None
 
-        if "/" in model_name:
-            return model_name.split("/", 1)[0]
+        from ..llm.model_providers import _resolve_agent_provider
 
-        from ..llm.model_providers import resolve_provider
-        return resolve_provider(model_name)
+        return _resolve_agent_provider(model_name)
     
     async def _chat_via_runtime(self, runtime_instance, prompt: str, **kwargs) -> Optional[str]:
         """Chat implementation using resolved runtime instance.

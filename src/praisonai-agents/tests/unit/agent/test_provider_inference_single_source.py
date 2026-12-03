@@ -39,7 +39,16 @@ def _agent(model):
         ("grok-4", "xai"),
         ("sonar-pro", "perplexity"),
         ("ollama/llama3", "ollama"),
-        # Legacy substring aliases the former chain also produced.
+    ],
+)
+def test_agent_names_the_vendor_the_canonical_table_names(model, provider):
+    assert _agent(model)._extract_provider_from_model(model) == provider
+    assert resolve_provider(model) == provider
+
+
+@pytest.mark.parametrize(
+    "model, provider",
+    [
         ("llama-3.1-70b", "meta"),
         ("my-openai-proxy", "openai"),
         ("custom-gpt-4o", "openai"),
@@ -47,9 +56,9 @@ def _agent(model):
         ("google-vertex-gemini", "google"),
     ],
 )
-def test_agent_names_the_vendor_the_canonical_table_names(model, provider):
+def test_legacy_aliases_are_scoped_to_agent_runtime(model, provider):
     assert _agent(model)._extract_provider_from_model(model) == provider
-    assert resolve_provider(model) == provider
+    assert resolve_provider(model) is None
 
 
 def test_explicit_prefix_is_returned_verbatim():
