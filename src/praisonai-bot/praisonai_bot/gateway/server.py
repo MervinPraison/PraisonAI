@@ -20,7 +20,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Tuple, TYPE_CHECKING
+from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Tuple, TYPE_CHECKING, Union
 
 if TYPE_CHECKING:
     from praisonaiagents import Agent
@@ -9216,24 +9216,34 @@ class WebSocketGateway:
         return re.sub(r'\$\{([^}]+)\}', _replacer, value)
 
     @classmethod
-    def load_gateway_config(cls, config_path: str) -> Dict[str, Any]:
-        """Load and parse a gateway.yaml configuration file.
+    def load_gateway_config(
+        cls, config_path: Union[str, Mapping[str, Any]]
+    ) -> Dict[str, Any]:
+        """Load and parse a gateway configuration.
 
         Performs environment variable substitution on all string values.
 
         Args:
-            config_path: Path to the YAML configuration file.
+            config_path: Path to a gateway.yaml file, or an in-memory mapping
+                with the same shape. A mapping runs the same migration and
+                validation as a file and is not modified.
 
         Returns:
             Parsed configuration dictionary with env vars resolved.
         """
-        import yaml
+        if isinstance(config_path, Mapping):
+            import copy
 
-        if not os.path.exists(config_path):
-            raise FileNotFoundError(f"Gateway config not found: {config_path}")
+            raw = copy.deepcopy(dict(config_path))
+            config_path = "<in-memory config>"
+        else:
+            import yaml
 
-        with open(config_path, "r", encoding="utf-8") as f:
-            raw = yaml.safe_load(f)
+            if not os.path.exists(config_path):
+                raise FileNotFoundError(f"Gateway config not found: {config_path}")
+
+            with open(config_path, "r", encoding="utf-8") as f:
+                raw = yaml.safe_load(f)
 
         if not raw or not isinstance(raw, dict):
             raise ValueError(f"Invalid gateway config: {config_path}")
@@ -12919,17 +12929,25 @@ class WebSocketGateway:
         """
         return self._channel_supervisor.get_health_status()
 
-    async def start_with_config(self, config_path: str) -> None:
+    async def start_with_config(
+        self, config_path: Union[str, Mapping[str, Any]]
+    ) -> None:
         """Start the gateway with a gateway.yaml configuration.
 
         This loads agents from the config, starts channel bots, then
         starts the WebSocket server.  All run concurrently.
 
         Args:
-            config_path: Path to gateway.yaml.
+            config_path: Path to gateway.yaml, or an in-memory mapping with
+                the same shape. A mapping gets the same validation, migration
+                and ``identity:`` handling; file watching and SIGHUP reload
+                apply only to a path.
         """
         cfg = self.load_gateway_config(config_path)
-        
+        # In-memory config has no file to watch or reload from.
+        if isinstance(config_path, Mapping):
+            config_path = None
+
         # Store initial config for diff-driven reload
         self._loaded_config = cfg
         # Issue #3049: record the config source + the applied revision at
@@ -13306,9 +13324,10 @@ class WebSocketGateway:
             if channels_cfg:
                 await self.start_channels(channels_cfg)
             # Launch config watcher in background
-            self._config_watch_task = asyncio.create_task(
-                self._watch_config(config_path)
-            )
+            if config_path is not None:
+                self._config_watch_task = asyncio.create_task(
+                    self._watch_config(config_path)
+                )
             # Issue #4913: load declarative ``schedules:`` from the config into
             # the shared store before the tick starts, so a recurring
             # agent→channel delivery declared in gateway.yaml fires alongside
@@ -13467,7 +13486,7 @@ class WebSocketGateway:
             asyncio.ensure_future(self.reload_config(config_path))
 
         sighup = getattr(signal, "SIGHUP", None)
-        if sighup is not None:
+        if sighup is not None and config_path is not None:
             try:
                 loop.add_signal_handler(sighup, _request_reload)
             except (NotImplementedError, OSError, ValueError):
