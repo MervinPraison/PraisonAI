@@ -708,7 +708,9 @@ class AsyncTUI:
                 get_project_session_store,
             )
 
-            get_project_session_store().set_chat_history(session_id, normalised)
+            get_project_session_store(self.config.workspace).set_chat_history(
+                session_id, normalised
+            )
         except Exception as e:  # pragma: no cover - defensive
             logger.debug("Could not persist import to project store: %s", e)
 
@@ -1278,17 +1280,23 @@ class AsyncTUI:
             # added by ``run --continue``. Prefer it, and fall back to the
             # mirror for legacy TUI-only sessions.
             history = self._load_history_from_project_stores(session_id)
-            if not history:
-                session = store.load(session_id)
-                if session:
-                    # Full stored history (not the default 50-message tail) so
-                    # the replay's "… N earlier turns" note is accurate.
-                    history = session.get_chat_history(
-                        max_messages=max(session.message_count, 1)
-                    )
-                elif history is None:
-                    self.messages.append(ChatMessage(role="system", content="Could not load session."))
-                    return False
+            session = store.load(session_id)
+            if session:
+                mirrored = session.get_chat_history(max_messages=max(session.message_count, 1))
+                canonical_dialogue = [
+                    {"role": msg.get("role"), "content": msg.get("content")}
+                    for msg in (history or ()) if msg.get("role") in ("user", "assistant")
+                ]
+                # A read-only review is saved only in the TUI mirror. Keep
+                # its trailing turns when both stores agree up to that point.
+                count = len(canonical_dialogue)
+                if not history:
+                    history = mirrored
+                elif count and mirrored[:count] == canonical_dialogue:
+                    history = [*history, *mirrored[count:]]
+            elif history is None:
+                self.messages.append(ChatMessage(role="system", content="Could not load session."))
+                return False
             self.session_id = session_id
             self._conversation_history = history
             # Record the resumed id so the lazily-built agent is wired to the

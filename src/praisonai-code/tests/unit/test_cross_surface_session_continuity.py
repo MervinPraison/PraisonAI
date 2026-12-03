@@ -170,6 +170,29 @@ def test_tui_session_commands_follow_workspace(home, tmp_path, monkeypatch):
     assert tui._conversation_history[0]["content"] == "configured workspace"
     assert tui._build_agent().chat_history[0]["content"] == "configured workspace"
 
+    transcript = tmp_path / "import.json"
+    transcript.write_text(json.dumps({
+        "session_id": "import-workspace",
+        "messages": [{"role": "user", "content": "imported into the configured workspace"}],
+    }))
+    assert tui._handle_command(f"/import {transcript}") is True
+    assert tui._build_agent().chat_history[0]["content"] == "imported into the configured workspace"
+    assert not _project_store().session_exists("import-workspace")
+
+
+def test_tui_resume_keeps_a_mirror_only_review(home):
+    store = _project_store()
+    store.add_message("review", "user", "first question")
+    store.add_message("review", "assistant", "first answer")
+    tui = _make_tui(session_id="review")
+    tui._persist_turn("first question", "first answer")
+    tui._persist_turn("review the diff", "review findings")
+
+    assert tui._resume_session("review")
+    assert [m["content"] for m in tui._conversation_history] == [
+        "first question", "first answer", "review the diff", "review findings",
+    ]
+
 
 def test_legacy_tui_only_session_stays_resumable_by_run(home):
     """A pre-existing TUI-only JSON session is still found and rehydrated."""
