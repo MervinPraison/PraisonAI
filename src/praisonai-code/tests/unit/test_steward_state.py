@@ -130,3 +130,22 @@ def test_nameless_or_null_check_entries_are_ignored():
     ]
     s = read_pr_state("7", run=Runner(_view(statusCheckRollup=rollup)))
     assert s.failing == ["CI/build"]
+
+
+
+def test_allowed_authors_gate_discussion_independently_of_control_labels():
+    comments = [
+        {"id": "trusted", "author": {"login": "Alice"}, "body": "@praisonai please clarify the docs"},
+        {"id": "outside", "author": {"login": "outsider"}, "body": "@praisonai pause"},
+    ]
+    allowed = read_pr_state("7", run=Runner(_view(comments=comments)), allowed_authors=[" @ALICE,other "])
+    assert [thread.id for thread in allowed.threads] == ["T1"]
+    assert allowed.directives == [("trusted", "please clarify the docs")]
+    assert not allowed.stopped
+    empty = read_pr_state(
+        "7",
+        run=Runner(_view(comments=comments, labels=[{"name": "openship-stop"}])),
+        allowed_authors=[],
+    )
+    assert empty.threads == [] and empty.directives == []
+    assert empty.stopped

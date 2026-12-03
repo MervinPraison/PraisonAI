@@ -27,7 +27,7 @@ from .protocols import (
     get_effective_history, cleanup_orphaned_parents,
     validate_message_schema,
 )
-from .tokens import estimate_tokens_heuristic
+from .tokens import _INLINE_IMAGE_TOKEN_ESTIMATE, _INLINE_IMAGE_TYPES, estimate_tokens_heuristic
 
 logger = get_logger(__name__)
 
@@ -416,8 +416,8 @@ class ContextStoreImpl:
             for part in content:
                 if isinstance(part, dict) and "text" in part:
                     tokens += estimate_tokens_heuristic(part["text"])
-                elif isinstance(part, dict) and part.get("type") == "image_url":
-                    tokens += 85  # Base image tokens
+                elif isinstance(part, dict) and part.get("type") in _INLINE_IMAGE_TYPES:
+                    tokens += _INLINE_IMAGE_TOKEN_ESTIMATE
         
         # Add role tokens
         tokens += 4  # Role overhead

@@ -225,24 +225,20 @@ class RunStatusController:
         """Decide reaction vs label rendering from capabilities and callbacks."""
         if self._set_reaction is None:
             return False
-        if self._edit_label is None:
-            return True
         caps = self._caps
         if caps is None:
             return True
         # Prefer an explicit ``supports_reactions`` attribute, then the
-        # ``reactions`` field used by ``ChannelCapabilities`` (dict) and any
-        # attribute-style caps object. ``PlatformCapabilities`` (the frozen
-        # dataclass) exposes neither today, so absent any signal we default to
-        # preferring reactions when a reaction callback is present.
+        # legacy ``reactions`` field. An unspecified capability preserves the
+        # default preference for reactions when a callback is present.
         supports = getattr(caps, "supports_reactions", None)
+        get = getattr(caps, "get", None)
+        if supports is None and callable(get):
+            supports = get("supports_reactions")
         if supports is None:
             supports = getattr(caps, "reactions", None)
-        if supports is None:
-            # Dict-style ChannelCapabilities fallback.
-            get = getattr(caps, "get", None)
-            if callable(get):
-                supports = get("reactions")
+        if supports is None and callable(get):
+            supports = get("reactions")
         return bool(supports) if supports is not None else True
 
     async def _render(self, *, emoji: str, label: str) -> None:

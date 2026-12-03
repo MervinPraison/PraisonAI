@@ -33,7 +33,7 @@ def annotation_to_json_schema(annotation: Any) -> dict:
     Handles:
     - Basic types (str, int, float, bool)
     - Optional[T] -> {"anyOf": [T schema, {"type": "null"}]}
-    - Union[T1, T2] -> {"anyOf": [T1 schema, T2 schema]}
+    - Union[T1, T2] or T1 | T2 -> {"anyOf": [T1 schema, T2 schema]}
     - Literal["a", "b"] -> {"type": "string", "enum": ["a", "b"]}
     - Enum subclasses -> {"type": "string", "enum": [e.value for e in MyEnum]}
     - List[T] -> {"type": "array", "items": T schema}
@@ -54,7 +54,7 @@ def annotation_to_json_schema(annotation: Any) -> dict:
     args = get_args(annotation)
     
     # Handle Union types (including Optional[T] which is Union[T, None])
-    if origin is Union:
+    if origin is Union or origin is types.UnionType:
         schemas = [annotation_to_json_schema(arg) for arg in args]
         
         # Check if this is Optional[T] (Union[T, None])

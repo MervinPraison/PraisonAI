@@ -99,9 +99,10 @@ class PluginInfo:
     hooks: List[PluginHook] = field(default_factory=list)
     dependencies: List[str] = field(default_factory=list)
     plugin_type: PluginType = PluginType.HOOK
+    requires: List[str] = field(default_factory=list)
     
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        out: Dict[str, Any] = {
             "name": self.name,
             "version": self.version,
             "description": self.description,
@@ -110,6 +111,9 @@ class PluginInfo:
             "dependencies": self.dependencies,
             "plugin_type": self.plugin_type.value,
         }
+        if self.requires:
+            out["requires"] = list(self.requires)
+        return out
 
 
 def core_incompatibility(dependencies: List[str]) -> Optional[str]:
@@ -202,7 +206,12 @@ class Plugin(ABC):
         pass
     
     def on_init(self, context: Dict[str, Any]) -> None:
-        """Called when plugin is initialized."""
+        """Initialize this plugin and bind restartable resources to ``context['scope']``.
+
+        A plugin with scope-owned resources is initialized again when enabled
+        after disposal. Register cleanup for everything that must restart, or
+        make initialization of resources that outlive the scope idempotent.
+        """
         pass
     
     def on_shutdown(self) -> None:

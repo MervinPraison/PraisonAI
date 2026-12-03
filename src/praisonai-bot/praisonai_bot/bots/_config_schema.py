@@ -1130,7 +1130,8 @@ class GatewayConfigSchema(BaseModel):
 
     # Named sender sets referenced from channel allow/block lists as
     # ``group:<name>`` (Issue #5775); expanded by the gateway loader.
-    access_groups: Optional[Dict[str, Union[List[str], str]]] = None
+    # Built-in generics keep the published union order independent of typing's cache.
+    access_groups: dict[str, str | list[str]] | None = None
 
     # Credential-presence auto-enablement (Issue #4779). When true (default),
     # the gateway auto-registers a channel for any known platform whose
@@ -1788,10 +1789,6 @@ def gateway_config_json_schema() -> Dict[str, Any]:
     defs["HookSchema"] = hook_schema
 
     props = base.get("properties", {})
-    # Pydantic may order these equivalent union variants differently across
-    # versions. Keep the published schema stable for exact artifact checks.
-    access_group_values = props["access_groups"]["anyOf"][0]["additionalProperties"]["anyOf"]
-    access_group_values.sort(key=lambda value: value.get("type") != "string")
     if "gateway" in props:
         props["gateway"] = {
             "anyOf": [{"$ref": "#/$defs/GatewayServerSchema"}, {"type": "null"}],

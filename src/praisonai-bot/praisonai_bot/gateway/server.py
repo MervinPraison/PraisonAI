@@ -739,6 +739,7 @@ class GatewaySession:
                 "metadata": msg.metadata,
             } for msg in self._messages],
             "event_cursor": self._event_cursor,
+            "sequence": self._sequence,
         }
     
     def to_dict(self) -> Dict[str, Any]:
@@ -10952,15 +10953,8 @@ class WebSocketGateway:
                                                  reply_to=str(update.message.message_id),
                                                  thread_id=str(update.message.message_thread_id)
                                                  if getattr(update.message, "message_thread_id", None) else None)
-                        try:
-                            await streamer.start()
-                        except Exception as exc:  # noqa: BLE001 - progress is advisory
-                            logger.warning("Unable to start streaming progress: %s", safe_log_message(exc))
-                            if streamer.is_streaming:
-                                await streamer.abort()
-                            streamer = None
-                        else:
-                            _session_ids["stream_callback"] = streamer.on_event
+                        await streamer.start()
+                        _session_ids["stream_callback"] = streamer.on_event
 
                     # Show typing indicator with renewal during long operation
                     if bot.config.typing_indicator:
@@ -10993,11 +10987,7 @@ class WebSocketGateway:
                     response = send_result["content"]
                     text = split_media_from_output(response)["text"]
                     if text:
-                        delivery = await streamer.finalize(text)
-                        if not delivery.complete:
-                            raise RuntimeError(
-                                f"Final reply delivery incomplete ({delivery.delivered_chunks}/{delivery.total_chunks} chunks)"
-                            )
+                        await streamer.finalize(text)
                     else:
                         await streamer.abort()
                 if hasattr(bot, '_send_response_with_media'):

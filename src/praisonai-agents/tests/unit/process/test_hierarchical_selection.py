@@ -11,7 +11,9 @@ import asyncio
 
 import pytest
 
+from praisonaiagents import AgentTeam
 from praisonaiagents.agent.agent import Agent
+from praisonaiagents.errors import BudgetExceededError
 from praisonaiagents.task.task import Task
 from praisonaiagents.process.process import Process
 from praisonaiagents.process.manager_schema import ManagerInstructions
@@ -288,3 +290,127 @@ def test_user_task_named_manager_task_is_still_delegable_sync():
     yielded, _ = _drive_sync(process, add_task, seq)
     # The user task at id 0 must run even though it shares the synthetic name.
     assert yielded == [0]
+
+
+@pytest.mark.parametrize("async_manager", [False, True])
+def test_manager_model_config_keeps_its_endpoint(async_manager, monkeypatch, tmp_path):
+    """Both manager paths use the configured model and endpoint (issue #6916)."""
+    from praisonaiagents.llm import LLM
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://default.example.test/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-default-key")
+    manager_config = {
+        "model": "openai/manager",
+        "base_url": "https://manager.example.test/v1",
+        "api_key": "test-manager-key",
+        "temperature": 0.2,
+    }
+    process, _, _ = _build_process()
+    manager = Process(tasks=process.tasks, agents=process.agents, manager_llm=manager_config)
+    manager_task = next(iter(manager.tasks.values()))
+
+    def respond(llm, **_kwargs):
+        assert llm.model == "openai/manager"
+        assert llm.base_url == "https://manager.example.test/v1"
+        assert llm.api_key == "test-manager-key"
+        assert llm.temperature == 0.2
+        return '{"task_id": 0, "agent_name": "Worker", "action": "execute"}'
+
+    async def respond_async(llm, **kwargs):
+        return respond(llm, **kwargs)
+
+    monkeypatch.setattr(LLM, "get_response", respond)
+    monkeypatch.setattr(LLM, "get_response_async", respond_async)
+    if async_manager:
+        instructions = asyncio.run(
+            manager._get_structured_response_async(manager_task, "choose task", ManagerInstructions)
+        )
+    else:
+        instructions = manager._get_manager_instructions_with_fallback(
+            manager_task, "choose task", ManagerInstructions
+        )
+
+    assert instructions.task_id == 0
+    assert instructions.action == "execute"
+    assert manager_config["temperature"] == 0.2
+
+
+
+@pytest.mark.parametrize("mode", ["sync", "threaded", "async"])
+@pytest.mark.parametrize(
+    ("terminal_error", "error_stage"),
+    [
+        (BudgetExceededError, "structured"),
+        (BudgetExceededError, "json"),
+        (InterruptedError, "structured"),
+        (InterruptedError, "json"),
+        (None, None),
+    ],
+)
+def test_hierarchical_manager_preserves_terminal_errors(
+    mode, terminal_error, error_stage, monkeypatch, tmp_path
+):
+    """Terminal errors reach team callers without a fallback or retry."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    _, user_task, _ = _build_process()
+    team = AgentTeam(
+        agents=[user_task.agent],
+        tasks=[user_task],
+        process="hierarchical",
+        manager_llm="gpt-4o-mini",
+        output="silent",
+    )
+    error = terminal_error("Stopped during manager selection") if terminal_error else None
+    calls = []
+
+    def respond(*, output_json=False, **kwargs):
+        stage = "json" if output_json else "structured"
+        calls.append(stage)
+        if stage == error_stage:
+            raise error
+        if stage == "structured":
+            return "malformed response"
+        return '{"task_id": 0, "agent_name": "Worker", "action": "stop"}'
+
+    class ManagerLLM:
+        def get_response(self, **kwargs):
+            assert mode != "async"
+            return respond(**kwargs)
+
+        async def get_response_async(self, **kwargs):
+            assert mode == "async"
+            return respond(**kwargs)
+
+    monkeypatch.setattr(Process, "_create_llm_instance", lambda self: ManagerLLM())
+
+    def complete_manager_task(task_id):
+        # Skip the synthetic manager's initial task so only delegation is tested.
+        task = team.tasks[task_id]
+        assert task.name == "manager_task"
+        task.status = "completed"
+        task.async_execution = mode == "async"
+
+    monkeypatch.setattr(team, "run_task", complete_manager_task)
+
+    def run():
+        if mode == "sync":
+            return team.start(output="silent")
+        return asyncio.run(team.astart())
+
+    if error is not None:
+        with pytest.raises(terminal_error) as raised:
+            run()
+        assert raised.value is error
+        assert [task.status for task in team.tasks.values() if task.name == "manager_task"] == ["failed"]
+    else:
+        run()
+
+    expected_calls = ["structured"] if error_stage == "structured" else ["structured", "json"]
+    assert calls == expected_calls
+    assert user_task.status == "not started"

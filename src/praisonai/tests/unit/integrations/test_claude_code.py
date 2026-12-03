@@ -273,3 +273,58 @@ class TestClaudeCodeSDKIntegration:
         
         integration2 = ClaudeCodeIntegration(use_sdk=False)
         assert integration2.use_sdk is False
+
+
+class TestClaudeCodeSDKToolRestrictions:
+    """The SDK path must forward the same tool restrictions as the CLI path."""
+
+    @staticmethod
+    def _run_sdk(monkeypatch, tmp_path, **kwargs):
+        import asyncio
+        import types
+
+        import praisonai.integrations.claude_code as cc_mod
+        from praisonai.integrations.claude_code import ClaudeCodeIntegration
+
+        captured = {}
+
+        class SpyClaudeAgentOptions:
+            def __init__(self, **options):
+                self.cwd = options.get("cwd")
+                self.system_prompt = options.get("system_prompt")
+                self.allowed_tools = []
+                self.disallowed_tools = []
+                self.permission_mode = None
+
+        async def spy_claude_query(prompt, options):
+            captured["options"] = dict(vars(options))
+            yield types.SimpleNamespace(content=[types.SimpleNamespace(text="ok")])
+
+        monkeypatch.setattr(cc_mod, "CLAUDE_SDK_AVAILABLE", True)
+        monkeypatch.setattr(cc_mod, "ClaudeAgentOptions", SpyClaudeAgentOptions, raising=False)
+        monkeypatch.setattr(cc_mod, "claude_query", spy_claude_query, raising=False)
+
+        integration = ClaudeCodeIntegration(workspace=str(tmp_path), use_sdk=True, **kwargs)
+        result = asyncio.run(integration.execute("inspect repository"))
+        return integration, captured["options"], result
+
+    def test_disallowed_tools_forwarded_like_cli(self, monkeypatch, tmp_path):
+        integration, options, result = self._run_sdk(
+            monkeypatch, tmp_path, allowed_tools=["Read", "Bash"], disallowed_tools=["Bash"]
+        )
+
+        cmd = integration._build_command("inspect repository")
+        assert cmd[cmd.index("--allowedTools") + 1] == "Read,Bash"
+        assert cmd[cmd.index("--disallowedTools") + 1] == "Bash"
+        assert options["allowed_tools"] == ["Read", "Bash"]
+        assert options["disallowed_tools"] == ["Bash"]
+        assert result == "ok"
+
+    def test_no_restrictions_leaves_sdk_defaults(self, monkeypatch, tmp_path):
+        integration, options, _ = self._run_sdk(monkeypatch, tmp_path)
+
+        cmd = integration._build_command("inspect repository")
+        assert "--allowedTools" not in cmd
+        assert "--disallowedTools" not in cmd
+        assert options["allowed_tools"] == []
+        assert options["disallowed_tools"] == []

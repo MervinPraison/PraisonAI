@@ -6,6 +6,7 @@ import json
 from typing import Dict, Optional, List, Any, AsyncGenerator
 from pydantic import BaseModel, ConfigDict
 from ..agent.agent import Agent
+from ..errors import BudgetExceededError
 from ..task.task import Task
 from ..main import display_error
 from ..run_outcome import AgentRunOutcome, RunStatus, validate_decision_string
@@ -28,7 +29,7 @@ class Process:
         self,
         tasks: Dict[str, Task],
         agents: List[Agent],
-        manager_llm: Optional[str] = None,
+        manager_llm: Optional[str | Dict[str, Any]] = None,
         verbose: bool = False,
         max_iter: int = 10,
         max_retries: int = 3,
@@ -38,7 +39,8 @@ class Process:
         logger.debug(f"=== Initializing Process ===")
         logger.debug(f"Number of tasks: {len(tasks)}")
         logger.debug(f"Number of agents: {len(agents)}")
-        logger.debug(f"Manager LLM: {manager_llm}")
+        manager_model = manager_llm.get("model") if isinstance(manager_llm, dict) else manager_llm
+        logger.debug("Manager LLM: %s", manager_model)
         logger.debug(f"Max iterations: {max_iter}")
 
         self.tasks = tasks
@@ -114,6 +116,8 @@ class Process:
     def _create_llm_instance(self):
         """Create and return a configured LLM instance for manager tasks."""
         from ..llm import LLM
+        if isinstance(self.manager_llm, dict):
+            return LLM(**{"temperature": 0.7, **self.manager_llm})
         return LLM(model=self.manager_llm, temperature=0.7)
 
     def _process_validation_outcome(
@@ -543,6 +547,8 @@ class Process:
             # First try structured output (OpenAI compatible)
             logger.info("Attempting structured output...")
             return await self._get_structured_response_async(manager_task, manager_prompt, ManagerInstructions)
+        except (BudgetExceededError, InterruptedError):
+            raise
         except Exception as e:
             logger.info(f"Structured output failed: {e}, falling back to JSON mode...")
             # Fallback to regular JSON mode
@@ -562,6 +568,8 @@ class Process:
                     enhanced_prompt = manager_prompt + "\n\nIMPORTANT: Respond with valid JSON only, using this exact structure: {\"task_id\": <int>, \"agent_name\": \"<string>\", \"action\": \"<execute or stop>\"}"
                 
                 return await self._get_json_response_async(manager_task, enhanced_prompt, ManagerInstructions)
+            except (BudgetExceededError, InterruptedError):
+                raise
             except Exception as fallback_error:
                 error_msg = f"Both structured output and JSON fallback failed: {fallback_error}"
                 logger.error(error_msg, exc_info=True)
@@ -584,6 +592,8 @@ class Process:
             # Parse the response and validate with Pydantic
             return self._parse_manager_instructions(response, ManagerInstructions)
                 
+        except (BudgetExceededError, InterruptedError):
+            raise
         except Exception as e:
             logger.info(f"Structured output failed: {e}, falling back to JSON mode...")
             # Fallback to regular JSON mode with explicit JSON instructions
@@ -610,6 +620,8 @@ class Process:
                 
                 # Parse JSON and validate with Pydantic
                 return self._parse_manager_instructions(response, ManagerInstructions)
+            except (BudgetExceededError, InterruptedError):
+                raise
             except Exception as fallback_error:
                 error_msg = f"Both structured output and JSON fallback failed: {fallback_error}"
                 logger.error(error_msg, exc_info=True)
@@ -1164,8 +1176,7 @@ Workflow Finished: {self.workflow_finished} # ADDED: Workflow Finished Status
         # repeatedly-failing task becomes terminal instead of being retried
         # without bound.
         current_iter = 0
-        failed_reselect_counts: Dict[Any, int] = {}
-        MAX_TASK_RESELECTIONS = 3
+        delegated_task_ids = set()
 
         while completed_count < total_tasks:
             current_iter += 1
@@ -1217,6 +1228,9 @@ Provide a JSON with the structure:
                         )
                     logger.info(f"Manager instructions: {parsed_instructions}")
                     break  # Success, exit retry loop
+                except (BudgetExceededError, InterruptedError):
+                    manager_task.status = "failed"
+                    raise
                 except Exception as e:
                     if manager_attempt < MAX_MANAGER_RETRIES - 1:
                         # Not the last attempt, wait with exponential backoff
@@ -1286,26 +1300,19 @@ Provide a JSON with the structure:
                     logger.info(f"Changed agent for task {selected_task_id} from {original_agent} to {selected_agent_name}")
                     break
 
-            # A task whose internal retries are exhausted lands in "failed" — a
-            # valid id that never becomes "completed". Cap how many times the
-            # manager may re-delegate it, then treat it as terminal so the loop
-            # can make progress instead of retrying it forever.
-            if self.tasks[selected_task_id].status == "failed":
-                failed_reselect_counts[selected_task_id] = failed_reselect_counts.get(selected_task_id, 0) + 1
-                if failed_reselect_counts[selected_task_id] > MAX_TASK_RESELECTIONS:
-                    logger.error(
-                        f"Task {selected_task_id} failed {failed_reselect_counts[selected_task_id]} times; "
-                        f"excluding from further delegation."
-                    )
-                    excluded_task_ids.add(selected_task_id)
-                    if selected_task_id not in counted_task_ids:
-                        counted_task_ids.add(selected_task_id)
-                        completed_count += 1
-                    continue
+            # An already-delegated worker exhausted its own task budget. Keep
+            # that budget terminal within this run, independent of manager policy.
+            if self.tasks[selected_task_id].status == "failed" and selected_task_id in delegated_task_ids:
+                excluded_task_ids.add(selected_task_id)
+                if selected_task_id not in counted_task_ids:
+                    counted_task_ids.add(selected_task_id)
+                    completed_count += 1
+                continue
 
             if self.tasks[selected_task_id].status != "completed":
                 logger.info(f"Starting execution of task {selected_task_id}")
                 self._trace_delegate(selected_task_id, tasks_summary)
+                delegated_task_ids.add(selected_task_id)
                 yield selected_task_id
                 logger.info(f"Finished execution of task {selected_task_id}, status: {self.tasks[selected_task_id].status}")
                 # Count a task toward completion only the first time it actually
@@ -1854,8 +1861,7 @@ Workflow Finished: {self.workflow_finished} # ADDED: Workflow Finished Status
         # repeatedly-failing task becomes terminal instead of being retried
         # without bound.
         current_iter = 0
-        failed_reselect_counts: Dict[Any, int] = {}
-        MAX_TASK_RESELECTIONS = 3
+        delegated_task_ids = set()
 
         while completed_count < total_tasks:
             current_iter += 1
@@ -1894,6 +1900,9 @@ Provide a JSON with the structure:
                     manager_task, manager_prompt, ManagerInstructions
                 )
                 logger.info(f"Manager instructions: {parsed_instructions}")
+            except (BudgetExceededError, InterruptedError):
+                manager_task.status = "failed"
+                raise
             except Exception as e:
                 display_error(f"Manager parse error: {e}")
                 logger.error(f"Manager parse error: {str(e)}", exc_info=True)
@@ -1949,26 +1958,19 @@ Provide a JSON with the structure:
                     logger.info(f"Changed agent for task {selected_task_id} from {original_agent} to {selected_agent_name}")
                     break
 
-            # A task whose internal retries are exhausted lands in "failed" — a
-            # valid id that never becomes "completed". Cap how many times the
-            # manager may re-delegate it, then treat it as terminal so the loop
-            # can make progress instead of retrying it forever.
-            if self.tasks[selected_task_id].status == "failed":
-                failed_reselect_counts[selected_task_id] = failed_reselect_counts.get(selected_task_id, 0) + 1
-                if failed_reselect_counts[selected_task_id] > MAX_TASK_RESELECTIONS:
-                    logger.error(
-                        f"Task {selected_task_id} failed {failed_reselect_counts[selected_task_id]} times; "
-                        f"excluding from further delegation."
-                    )
-                    excluded_task_ids.add(selected_task_id)
-                    if selected_task_id not in counted_task_ids:
-                        counted_task_ids.add(selected_task_id)
-                        completed_count += 1
-                    continue
+            # An already-delegated worker exhausted its own task budget. Keep
+            # that budget terminal within this run, independent of manager policy.
+            if self.tasks[selected_task_id].status == "failed" and selected_task_id in delegated_task_ids:
+                excluded_task_ids.add(selected_task_id)
+                if selected_task_id not in counted_task_ids:
+                    counted_task_ids.add(selected_task_id)
+                    completed_count += 1
+                continue
 
             if self.tasks[selected_task_id].status != "completed":
                 logger.info(f"Starting execution of task {selected_task_id}")
                 self._trace_delegate(selected_task_id, tasks_summary)
+                delegated_task_ids.add(selected_task_id)
                 yield selected_task_id
                 logger.info(f"Finished execution of task {selected_task_id}, status: {self.tasks[selected_task_id].status}")
                 # Count a task toward completion only the first time it actually

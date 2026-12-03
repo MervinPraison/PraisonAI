@@ -128,8 +128,6 @@ class LocalBot(ChatCommandMixin, MessageHookMixin):
         self._extra_kwargs = kwargs
         self._agent = agent
         self.config = config or BotConfig(token="", mode="polling")
-        from ._streaming import build_streaming_config
-        self._streaming_config = build_streaming_config(self.config)
         self._prompt = prompt or "you> "
         # Optional file-like streams (default: the process stdin/stdout, looked
         # up per call) so tests/CI can drive a full turn in-process.
@@ -333,10 +331,6 @@ class LocalBot(ChatCommandMixin, MessageHookMixin):
 
     # ── Receiving ───────────────────────────────────────────────────
 
-    def configure_streaming(self, config: Any) -> None:
-        """Configure streamed progress for subsequent turns."""
-        self._streaming_config = config
-
     async def _handle_line(self, content: str) -> None:
         """Route one line of terminal input to the agent (or a command)."""
         sender = BotUser(
@@ -387,29 +381,13 @@ class LocalBot(ChatCommandMixin, MessageHookMixin):
 
         if self._agent and content:
             try:
-                from ._streaming import AppendTodoStreamer, StreamingMode
-
-                streaming = self._streaming_config
-                progress = AppendTodoStreamer(
-                    self, lambda text: self.send_message(_LOCAL_CHAT_ID, text), streaming
-                ) if streaming and streaming.mode != StreamingMode.OFF else None
-                completed = False
-                try:
-                    response = await self._session.chat(
-                        self._agent, _LOCAL_USER_ID, content,
-                        chat_id=_LOCAL_CHAT_ID,
-                        user_name="local",
-                        message_id=bot_message.message_id,
-                        account=getattr(self.config, "account", "default"),
-                        stream_callback=progress.on_event if progress else None,
-                    )
-                    completed = True
-                finally:
-                    if progress:
-                        if completed:
-                            await progress.close()
-                        else:
-                            await progress.abort()
+                response = await self._session.chat(
+                    self._agent, _LOCAL_USER_ID, content,
+                    chat_id=_LOCAL_CHAT_ID,
+                    user_name="local",
+                    message_id=bot_message.message_id,
+                    account=getattr(self.config, "account", "default"),
+                )
                 if response:
                     send_result = self.fire_message_sending(_LOCAL_CHAT_ID, str(response))
                     if not send_result["cancel"]:

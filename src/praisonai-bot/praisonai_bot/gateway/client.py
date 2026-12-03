@@ -172,7 +172,7 @@ class GatewayClient:
         self._session_id: Optional[str] = None
         self._cursor: int = 0
         self._sequence: int = 0
-        self._expected_sequence: int = 0
+        self._expected_sequence: Optional[int] = 0
         self._protocol_version: int = PROTOCOL_VERSION
         self._reconnect_attempts: int = 0
         self._event_queue: asyncio.Queue = asyncio.Queue()
@@ -618,6 +618,10 @@ class GatewayClient:
                     await self._handle_event(event)
                 
                 else:
+                    if msg_type == "snapshot":
+                        state = data.get("state")
+                        if isinstance(state, dict):
+                            self._adopt_snapshot(state)
                     # Queue other messages as events
                     event = GatewayEvent(
                         type=msg_type or "message",
@@ -631,6 +635,17 @@ class GatewayClient:
             logger.error(f"Receive loop error: {e}")
         finally:
             self._set_state(ConnectionState.DISCONNECTED)
+
+    def _adopt_snapshot(self, state: Dict[str, Any]) -> None:
+        """Re-anchor replay to the server's authoritative snapshot."""
+        cursor = state.get("event_cursor", state.get("cursor"))
+        sequence = state.get("sequence")
+        if type(cursor) is int:
+            self._cursor = cursor
+        if type(sequence) is int:
+            self._sequence = sequence
+        # Older gateways omit the sequence, so the next live frame anchors it.
+        self._expected_sequence = sequence + 1 if type(sequence) is int else None
 
     async def _safe_send_raw(self, message: Dict[str, Any]) -> None:
         """Best-effort raw send that never raises out of a background loop."""
@@ -697,7 +712,7 @@ class GatewayClient:
         """Handle an event with gap detection."""
         # Check for sequence gap
         if event.sequence is not None:
-            if event.sequence != self._expected_sequence:
+            if self._expected_sequence is not None and event.sequence != self._expected_sequence:
                 # Gap detected
                 gap_size = event.sequence - self._expected_sequence
                 logger.warning(
@@ -887,6 +902,11 @@ class GatewayClient:
         if snapshot is not None:
             yield proj.apply_snapshot(snapshot)
         async for event in self.events():
+            if event.type == "snapshot":
+                state = event.data.get("state")
+                if isinstance(state, dict):
+                    yield proj.apply_snapshot(state)
+                    continue
             yield proj.apply(event)
 
     async def resync(self) -> None:

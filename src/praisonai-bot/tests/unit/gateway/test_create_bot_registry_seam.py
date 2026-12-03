@@ -30,29 +30,6 @@ class _FakeChannelBot:
         self.kwargs = kwargs
 
 
-class _StreamingChannelBot(_FakeChannelBot):
-    def configure_streaming(self, config):
-        self.streaming_config = config
-
-
-def test_gateway_and_bot_forward_full_streaming_options():
-    from praisonai_bot.bots.bot import Bot
-    from praisonai_bot.bots._streaming import StreamingMode
-
-    register_platform("stream_config_6930", _StreamingChannelBot)
-    options = {"mode": "progress", "show_todos": False,
-               "activity_phrases": {"default": "Working"}}
-    gateway = _gateway_with_agent()
-    adapter = gateway._create_bot("stream_config_6930", "tok", gateway._agents["default"],
-                                  BotConfig(), {"streaming": options})
-    facade_adapter = Bot("stream_config_6930", token="tok", streaming=options)._build_adapter()
-    for bot in (adapter, facade_adapter):
-        assert "streaming" not in bot.kwargs
-        assert bot.streaming_config.mode == StreamingMode.PROGRESS
-        assert bot.streaming_config.show_todos is False
-        assert bot.streaming_config.activity_phrases == {"default": "Working"}
-
-
 def test_registered_plugin_channel_is_launched_generically():
     """A ``register_platform``-registered channel is constructed by _create_bot."""
     register_platform("irc_test_3578", _FakeChannelBot)

@@ -4,7 +4,14 @@ import json
 from dataclasses import asdict
 from typing import List, Optional
 import typer
-from praisonai_mcp.cli.commands.mcp import mcp_add, mcp_list, mcp_remove, mcp_test
+from praisonai_mcp.cli.commands.mcp import (
+    mcp_add,
+    mcp_auth,
+    mcp_list,
+    mcp_logout,
+    mcp_remove,
+    mcp_test,
+)
 from praisonai_mcp.connect.connectors_catalog import CONNECTOR_CATALOG, get_connector, list_connectors
 
 app = typer.Typer(
@@ -33,6 +40,9 @@ def connectors_add(
     header: Optional[List[str]] = typer.Option(None, "--header", "-H", help="HTTP header (KEY=VALUE, repeatable)"),
     oauth: bool = typer.Option(False, "--oauth", help="Enable OAuth 2.1 authentication"),
     allow: Optional[List[str]] = typer.Option(None, "--allow", help="Allowed tool names (comma-separated or repeatable)"),
+    auth: bool = typer.Option(False, "--auth", help="Run OAuth authentication immediately after adding"),
+    manual: bool = typer.Option(False, "--manual", help="Use manual paste-code mode with --auth"),
+    redirect_uri: Optional[str] = typer.Option(None, "--redirect-uri", help="Custom OAuth redirect URI with --auth"),
 ):
     """Add a remote MCP connector from the official catalog or by custom --url."""
     resolved_url, resolved_oauth = url, oauth
@@ -43,6 +53,26 @@ def connectors_add(
             raise typer.Exit(1)
         resolved_url, resolved_oauth = entry.url, oauth or entry.oauth
     mcp_add(name=name, command=None, args=None, env=None, url=resolved_url, header=header, oauth=resolved_oauth, allow=allow)
+    if auth is True and resolved_oauth:
+        mcp_auth(name=name, timeout=300.0, manual=manual is True, redirect_uri=redirect_uri)
+
+@app.command("auth")
+def connectors_auth(
+    name: str = typer.Argument(..., help="Connector name to authenticate"),
+    timeout: float = typer.Option(300.0, "--timeout", "-t", help="Timeout for OAuth flow in seconds"),
+    manual: bool = typer.Option(False, "--manual", help="Manual paste-code mode (for SSH, containers, or hosted callback pages)"),
+    redirect_uri: Optional[str] = typer.Option(None, "--redirect-uri", help="Custom OAuth redirect URI"),
+):
+    """Authenticate with an OAuth-enabled remote MCP connector."""
+    mcp_auth(name=name, timeout=timeout, manual=manual, redirect_uri=redirect_uri)
+
+@app.command("logout")
+def connectors_logout(
+    name: str = typer.Argument(..., help="Connector name to log out from"),
+    confirm: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation"),
+):
+    """Remove stored OAuth credentials for a connector."""
+    mcp_logout(name=name, confirm=confirm)
 
 @app.command("remove")
 def connectors_remove(name: str = typer.Argument(..., help="Connector name"), confirm: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation")):

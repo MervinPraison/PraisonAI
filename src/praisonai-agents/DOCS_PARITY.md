@@ -27,13 +27,13 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Autonomy | 3 | 7 | 3059 |
 | ✅ Bots | 7 | 41 | 17228 |
 | ✅ Budget | 1 | 1 | 287 |
-| ✅ CLI | 5 | 124 | 40377 |
+| ✅ CLI | 5 | 124 | 40400 |
 | ✅ Chunking | 2 | 1 | 295 |
 | ✅ Citations | 2 | 1 | 202 |
-| ✅ Code Execution | 2 | 13 | 4875 |
+| ✅ Code Execution | 2 | 14 | 5059 |
 | ✅ Conditions | 1 | 3 | 1386 |
-| ✅ Configuration | 3 | 8 | 3436 |
-| ✅ Context Management | 16 | 37 | 14799 |
+| ✅ Configuration | 3 | 8 | 3440 |
+| ✅ Context Management | 16 | 37 | 14808 |
 | ✅ Deep Research | 8 | 2 | 591 |
 | ✅ Display | 6 | 3 | 848 |
 | ✅ Embeddings | 6 | 23 | 2074 |
@@ -59,7 +59,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Output | 3 | 6 | 1575 |
 | ✅ Parallel Execution | 3 | 2 | 546 |
 | ✅ Planning | 6 | 7 | 1838 |
-| ✅ Plugins | 8 | 6 | 4616 |
+| ✅ Plugins | 8 | 6 | 4641 |
 | ✅ Prompts | 2 | 9 | 2046 |
 | ✅ Providers | 1 | 58 | 8999 |
 | ✅ Query | 1 | 2 | 736 |

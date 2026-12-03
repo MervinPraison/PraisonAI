@@ -5,7 +5,15 @@ from unittest.mock import AsyncMock
 import pytest
 
 from praisonaiagents.streaming.events import StreamEvent, StreamEventType
-from praisonai_bot.bots._streaming import AppendTodoStreamer, DraftStreamer, StreamingConfig, StreamingMode
+from praisonai_bot.bots._streaming import DraftStreamer, StreamingConfig, StreamingMode
+
+
+def test_streaming_config_keeps_the_existing_positional_interval():
+    config = StreamingConfig(StreamingMode.DRAFT, 0.7)
+
+    assert config.mode is StreamingMode.DRAFT
+    assert config.min_interval == 0.7
+    assert config.show_todos is True
 
 
 def test_show_todos_can_be_disabled_in_yaml_and_python():
@@ -31,44 +39,6 @@ def test_show_todos_can_be_disabled_in_yaml_and_python():
 
 class Adapter:
     capabilities = {"live_edit": True}
-
-
-@pytest.mark.asyncio
-async def test_append_only_coalesces_and_respects_privacy():
-    send = AsyncMock()
-    streamer = AppendTodoStreamer(Adapter(), send, StreamingConfig(mode=StreamingMode.PROGRESS, min_interval=0))
-    for status in ("pending", "completed"):
-        await streamer.on_event(StreamEvent(type=StreamEventType.TODO_UPDATED, metadata={
-            "todos": [{"task": "Gather", "status": status}],
-        }))
-    await streamer.close()
-    send.assert_awaited_once_with("✅ Gather")
-
-    for config in (
-        StreamingConfig(show_todos=False),
-        StreamingConfig(activity_phrases={"default": "Working"}),
-    ):
-        send.reset_mock()
-        streamer = AppendTodoStreamer(Adapter(), send, config)
-        await streamer.on_event(StreamEvent(type=StreamEventType.TODO_UPDATED, metadata={
-            "todos": [{"task": "private", "status": "pending"}],
-        }))
-        await streamer.close()
-        send.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_append_only_first_update_does_not_wait_for_system_uptime(monkeypatch):
-    import praisonai_bot.bots._streaming as streaming
-
-    monkeypatch.setattr(streaming, "time", SimpleNamespace(monotonic=lambda: 1.0))
-    send = AsyncMock()
-    streamer = AppendTodoStreamer(Adapter(), send, StreamingConfig(mode=StreamingMode.PROGRESS, min_interval=60))
-    await streamer.on_event(StreamEvent(type=StreamEventType.TODO_UPDATED, metadata={
-        "todos": [{"task": "first", "status": "pending"}],
-    }))
-    await asyncio.wait_for(streamer._task, 1)
-    send.assert_awaited_once_with("◻️ first")
 
 
 def test_todo_snapshots_replace_previous_list_and_keep_reply():
@@ -262,39 +232,6 @@ async def test_recoverable_retry_is_bounded():
         await asyncio.wait_for(streamer._update_task, 1)
     assert adapter.edit_message.await_count == 3
     assert not streamer._progressive
-
-
-@pytest.mark.asyncio
-async def test_append_only_abort_discards_pending_update():
-    send = AsyncMock()
-    streamer = AppendTodoStreamer(Adapter(), send, StreamingConfig(mode=StreamingMode.PROGRESS, min_interval=60))
-    event = StreamEvent(type=StreamEventType.TODO_UPDATED, metadata={"todos": [{"task": "first", "status": "pending"}]})
-    await streamer.on_event(event)
-    await asyncio.wait_for(streamer._task, 1)
-    await streamer.on_event(StreamEvent(type=StreamEventType.TODO_UPDATED, metadata={"todos": [{"task": "late", "status": "pending"}]}))
-    await streamer.abort()
-    assert send.await_count == 1
-    assert streamer._task.done()
-
-
-@pytest.mark.asyncio
-async def test_append_only_abort_cancels_inflight_send():
-    entered = asyncio.Event()
-    delivered = []
-
-    async def send(text):
-        entered.set()
-        await asyncio.sleep(60)
-        delivered.append(text)
-
-    streamer = AppendTodoStreamer(Adapter(), send, StreamingConfig(mode=StreamingMode.PROGRESS, min_interval=0))
-    await streamer.on_event(StreamEvent(type=StreamEventType.TODO_UPDATED, metadata={
-        "todos": [{"task": "pending", "status": "pending"}],
-    }))
-    await entered.wait()
-    await streamer.abort()
-    assert streamer._task.done()
-    assert delivered == []
 
 
 def test_long_todo_list_keeps_streamed_answer_within_utf16_limit():
