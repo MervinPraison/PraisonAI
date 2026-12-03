@@ -105,7 +105,7 @@ class GatewayClient:
     Features:
     - Automatic reconnection with exponential backoff
     - Protocol version negotiation
-    - Gap detection via sequence numbers
+    - Gap detection via sequence numbers with automatic resynchronization
     - Cursor-based event resumption
     
     Example:
@@ -134,6 +134,8 @@ class GatewayClient:
         backoff: Optional[BackoffConfig] = None,
         max_reconnect_attempts: Optional[int] = None,
         capabilities: Optional[List[str]] = None,
+        auto_resync: bool = True,
+        resync_gap_threshold: int = 1,
     ):
         """Initialize the gateway client.
         
@@ -147,13 +149,25 @@ class GatewayClient:
             capabilities: Capability tokens to advertise during the ``hello``
                 handshake (e.g. ``["streaming", "ack"]``). Defaults to
                 :data:`DEFAULT_CAPABILITIES`.
+            auto_resync: Whether to automatically call :meth:`resync` when a
+                forward sequence or live cursor gap of at least
+                ``resync_gap_threshold`` is detected. Defaults to ``True`` so
+                projected session state self-heals without requiring an
+                ``on_gap`` handler. Requires ``reconnect=True``; skipped when
+                ``reconnect=False`` so non-reconnecting clients are not
+                disconnected.
+            resync_gap_threshold: Minimum number of missed sequence numbers
+                required to trigger automatic resynchronization (must be >= 1).
 
         Raises:
             InsecureGatewayTransportError: If ``url`` is plaintext ``ws://``
                 to a public IP address (override with
                 ``PRAISONAI_ALLOW_INSECURE_WS=1``). Plaintext to a DNS name
                 only logs a warning.
+            ValueError: If ``resync_gap_threshold < 1``.
         """
+        if resync_gap_threshold < 1:
+            raise ValueError("resync_gap_threshold must be >= 1")
         # Check before any token or session data can leave the process.
         assert_secure_gateway_transport(url)
         self.url = url
@@ -166,6 +180,8 @@ class GatewayClient:
             list(capabilities) if capabilities is not None
             else list(DEFAULT_CAPABILITIES)
         )
+        self.auto_resync = auto_resync
+        self.resync_gap_threshold = resync_gap_threshold
         
         self._ws: Optional[WebSocketClientProtocol] = None
         self._state = ConnectionState.DISCONNECTED
@@ -173,6 +189,9 @@ class GatewayClient:
         self._cursor: int = 0
         self._sequence: int = 0
         self._expected_sequence: Optional[int] = 0
+        # Tracks the cursor of an in-flight automatic gap resync (or an
+        # unanchored resume) so an unrecoverable gap cannot loop forever.
+        self._resync_attempted_cursor: Optional[int] = None
         self._protocol_version: int = PROTOCOL_VERSION
         self._reconnect_attempts: int = 0
         self._event_queue: asyncio.Queue = asyncio.Queue()
@@ -205,7 +224,7 @@ class GatewayClient:
         self._pending_outbox: List[Dict[str, Any]] = []
 
         # Callbacks
-        self.on_gap: Optional[Callable[[int, int], None]] = None
+        self.on_gap: Optional[Callable[[int, int], Optional[bool]]] = None
         self.on_state_change: Optional[Callable[[str], None]] = None
         # Invoked when the reconnect loop stops on a terminal (non-recoverable)
         # connect failure. Receives (code, next_step) so callers can surface an
@@ -328,6 +347,7 @@ class GatewayClient:
         
         self._running = True
         self._reconnect_attempts = 0
+        self._resync_attempted_cursor = None
         # Discard any backoff floor left over from a previous connection loop
         # so a stale server retry_after does not pin an unrelated reconnect.
         self._retry_after = None
@@ -492,8 +512,19 @@ class GatewayClient:
         self._adopt_replay_cursor(
             hello.session_id, hello.cursor, resume_fields, resync_required=data.get("resync_required") is True,
         )
-        self._sequence = data.get("sequence", 0)
+        raw_seq = data.get("sequence")
+        self._sequence = raw_seq if type(raw_seq) is int else 0
         self._expected_sequence = self._sequence + 1
+        # When resuming an existing session and the gateway omits ``sequence``,
+        # the retained replay is already incomplete/unanchored for this cursor;
+        # arm the loop guard so the incoming gap is reported once without
+        # triggering a redundant reconnect cycle at the same cursor.
+        if (
+            hello.session_id
+            and hello.session_id == resume_fields.get("session_id")
+            and type(raw_seq) is not int
+        ):
+            self._resync_attempted_cursor = self._cursor
         self._protocol_version = hello.protocol
         self._features = hello.features
         self._policy = hello.policy
@@ -636,8 +667,9 @@ class GatewayClient:
                         state = data.get("state")
                         if isinstance(state, dict):
                             self._adopt_snapshot(state)
-                    else:
-                        self._record_live_cursor(data)
+                        self._resync_attempted_cursor = None
+                    elif await self._handle_live_frame(data):
+                        continue
                     # Queue other messages as events
                     event = GatewayEvent(
                         type=msg_type or "message",
@@ -652,16 +684,72 @@ class GatewayClient:
         finally:
             self._set_state(ConnectionState.DISCONNECTED)
 
-    def _record_live_cursor(self, frame: Dict[str, Any]) -> None:
+    async def _maybe_auto_resync(
+        self, expected: int, received: int, gap_size: int
+    ) -> bool:
+        """Invoke ``on_gap`` and trigger automatic resync when eligible.
+
+        Returns ``True`` if automatic resync was triggered so the caller skips
+        queuing and advancing past the gapped frame.
+        """
+        override = None
+        if self.on_gap:
+            override = self.on_gap(expected, received)
+
+        if (
+            self.auto_resync
+            and override is not False
+            and gap_size >= self.resync_gap_threshold
+        ):
+            if not self.reconnect:
+                logger.warning(
+                    "Skipping automatic resync for sequence gap because reconnect=False"
+                )
+            elif self._resync_attempted_cursor == self._cursor:
+                logger.warning(
+                    "Skipping repeated automatic resync from cursor %s; "
+                    "gap could not be recovered by replay",
+                    self._cursor,
+                )
+                self._resync_attempted_cursor = None
+            else:
+                self._resync_attempted_cursor = self._cursor
+                await self.resync(since=self._cursor)
+                return True
+        return False
+
+    async def _handle_live_frame(self, frame: Dict[str, Any]) -> bool:
+        """Track recorded live frame cursors and auto-resync on forward gaps.
+
+        Returns ``True`` when automatic resync was triggered and the frame
+        should not be queued.
+        """
         cursor = frame.get("cursor")
         # The gateway stamps recorded live frames with the cursor in both
         # fields. The live ``seq`` stamp is distinct from replay sequence.
         if not self._session_id or type(cursor) is not int or frame.get("seq") != cursor:
-            return
+            return False
         payload = frame.get("data")
-        session_id = frame.get("session_id") or (payload.get("session_id") if isinstance(payload, dict) else None)
-        if session_id in (None, self._session_id):
-            self._cursor = max(self._cursor, cursor)
+        session_id = frame.get("session_id") or (
+            payload.get("session_id") if isinstance(payload, dict) else None
+        )
+        if session_id not in (None, self._session_id):
+            return False
+
+        expected = self._cursor + 1
+        if cursor > expected:
+            gap_size = cursor - expected
+            logger.warning(
+                f"Gap detected: expected cursor {expected}, "
+                f"received {cursor} (missed {gap_size} events)"
+            )
+            if await self._maybe_auto_resync(expected, cursor, gap_size):
+                return True
+        elif cursor == expected:
+            self._resync_attempted_cursor = None
+
+        self._cursor = max(self._cursor, cursor)
+        return False
 
     def _adopt_snapshot(self, state: Dict[str, Any]) -> None:
         """Re-anchor replay to the server's authoritative snapshot."""
@@ -736,25 +824,32 @@ class GatewayClient:
                 pass
 
     async def _handle_event(self, event: GatewayEvent) -> None:
-        """Handle an event with gap detection."""
+        """Handle an event with gap detection and optional auto-resync."""
         # Check for sequence gap
         if event.sequence is not None:
             if self._expected_sequence is not None and event.sequence != self._expected_sequence:
                 # Gap detected
-                gap_size = event.sequence - self._expected_sequence
+                expected = self._expected_sequence
+                gap_size = event.sequence - expected
                 logger.warning(
-                    f"Gap detected: expected seq {self._expected_sequence}, "
+                    f"Gap detected: expected seq {expected}, "
                     f"received {event.sequence} (missed {gap_size} events)"
                 )
-                
-                if self.on_gap:
-                    self.on_gap(self._expected_sequence, event.sequence)
-            
-            self._expected_sequence = event.sequence + 1
+                if await self._maybe_auto_resync(expected, event.sequence, gap_size):
+                    return
+            else:
+                self._resync_attempted_cursor = None
+
+            if (
+                self._expected_sequence is None
+                or event.sequence >= self._expected_sequence
+            ):
+                self._expected_sequence = event.sequence + 1
         
-        # Update cursor if present
+        # Update cursor monotonically if present (stale/duplicate frames must not
+        # lower the replay cursor).
         cursor = event.data.get("cursor")
-        if cursor is not None:
+        if type(cursor) is int and cursor > self._cursor:
             self._cursor = cursor
         
         # Queue the event
@@ -936,17 +1031,20 @@ class GatewayClient:
                     continue
             yield proj.apply(event)
 
-    async def resync(self) -> None:
-        """Force a full resynchronization.
-        
-        Useful when a gap is detected beyond the replay window.
+    async def resync(self, *, since: Optional[int] = None) -> None:
+        """Force resynchronization from a cursor (defaults to full resync from 0).
+
+        When ``since`` is provided, reconnects and requests replay starting
+        after that cursor. When omitted (``None``), resets to cursor 0 so the
+        next reconnect requests ``since=0`` for full replay or snapshot
+        recovery.
         """
-        logger.info("Forcing resynchronization")
+        target_cursor = 0 if since is None else max(0, since)
+        logger.info("Forcing resynchronization (since=%d)", target_cursor)
         
-        # Reset cursor to trigger full resync
-        self._cursor = 0
-        self._sequence = 0
-        self._expected_sequence = 0
+        self._cursor = target_cursor
+        self._sequence = target_cursor
+        self._expected_sequence = target_cursor + 1 if target_cursor > 0 else 0
         
         # Disconnect and reconnect
         if self._ws:
