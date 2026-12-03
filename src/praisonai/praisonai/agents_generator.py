@@ -1718,7 +1718,13 @@ class AgentsGenerator:
         config = self._load_config()
         if self._is_workflow_yaml(config):
             workflow, _input_data = self._build_yaml_workflow(config)
-            return workflow._collect_agents()
+            agents = workflow._collect_agents()
+            if workflow.llm:
+                for agent in agents:
+                    apply_default = getattr(agent, "_apply_default_llm", None)
+                    if callable(apply_default):
+                        apply_default(workflow.llm)
+            return agents
         prep = self._prepare_for_run(config)
         adapter = prep['adapter']
         builder = getattr(adapter, "_build_agents_and_tasks", None)

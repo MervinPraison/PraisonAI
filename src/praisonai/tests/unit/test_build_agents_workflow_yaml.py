@@ -88,6 +88,8 @@ def test_build_agents_steps_only_workflow_yaml_returns_step_agents():
         """
         name: wf
         process: workflow
+        workflow:
+          default_llm: gpt-4.1-mini
         agents:
           classifier:
             role: Classifier
@@ -101,6 +103,7 @@ def test_build_agents_steps_only_workflow_yaml_returns_step_agents():
             role: Reviewer
             goal: Review
             instructions: Review the answer.
+            llm: gpt-4o
         steps:
           - agent: classifier
           - route:
@@ -113,3 +116,8 @@ def test_build_agents_steps_only_workflow_yaml_returns_step_agents():
 
     assert agents[0].role == "Classifier"
     assert sorted(agent.role for agent in agents[1:]) == ["Reviewer", "Writer"]
+    assert {agent.role: agent.llm for agent in agents} == {
+        "Classifier": "gpt-4.1-mini",
+        "Reviewer": "gpt-4o",
+        "Writer": "gpt-4.1-mini",
+    }
