@@ -10522,8 +10522,15 @@ class WebSocketGateway:
                 continue
             init_kwargs[key] = value
 
+        streaming = None
+        if callable(getattr(adapter_cls, "configure_streaming", None)):
+            streaming = init_kwargs.pop("streaming", None)
         try:
             adapter = adapter_cls(**init_kwargs)
+            if streaming is not None:
+                from praisonai_bot.bots._streaming import StreamingConfig
+                config = StreamingConfig.from_dict(streaming) if isinstance(streaming, dict) else streaming
+                adapter.configure_streaming(config)
             # Enforce the capability contract on the gateway construction path
             # too (parity with ``Bot._build_adapter``): a declared-but-unbacked
             # ``supports_*`` flag must fail here — recorded as a degraded
@@ -10878,6 +10885,7 @@ class WebSocketGateway:
                 "account": getattr(bot.config, "account", "default"),
             }
 
+            streamer = None
             try:
                 # The eligibility gate lives in the bot's debounce module, which
                 # binds the core predicate when the installed core has it and a
@@ -10952,6 +10960,26 @@ class WebSocketGateway:
                             agent,
                         )
 
+                    from functools import partial
+                    from praisonai_bot.bots._streaming import DraftStreamer, StreamingMode
+
+                    stream_config = bot._streaming_config
+                    if stream_config and stream_config.mode != StreamingMode.OFF:
+                        send_message = partial(bot.send_message, reply_to=str(update.message.message_id))
+                        if message.thread_id and getattr(update.message, "is_topic_message", False):
+                            send_message = partial(send_message, thread_id=message.thread_id)
+                        streamer = DraftStreamer(
+                            bot, str(chat_id), stream_config,
+                            rate_limiter=bot._rate_limiter, platform="telegram", send_message=send_message,
+                        )
+                        try:
+                            await streamer.start()
+                        except Exception as exc:
+                            logger.debug("Telegram draft unavailable for %s: %s", name, safe_log_message(exc))
+                            streamer = None
+                        else:
+                            _session_ids["stream_callback"] = streamer.on_event
+
                     # Show typing indicator with renewal during long operation
                     if bot.config.typing_indicator:
                         from praisonai_bot.bots._typing_indicator import with_typing_renewal
@@ -10971,6 +10999,28 @@ class WebSocketGateway:
                             agent, user_id, message_text, tool_policy=tool_policy,
                             **_session_ids,
                         )
+                draft_failed = False
+                send_text = True
+                if streamer is not None:
+                    from praisonai_bot.bots.media import split_media_from_output
+
+                    send_result = bot.fire_message_sending(
+                        str(chat_id), str(response), reply_to=str(update.message.message_id)
+                    )
+                    if send_result["cancel"]:
+                        await streamer.abort()
+                        if ack_ctx:
+                            await bot._ack.clear(ack_ctx, unreact_fn=_tg_unreact)
+                        return
+                    response = send_result["content"]
+                    text = split_media_from_output(response)["text"]
+                    if text:
+                        draft_failed = not await streamer.finalize(text)
+                        # The adapter already retries and parks failed chunks.
+                        # A second full send could duplicate surviving chunks.
+                        send_text = False
+                    else:
+                        await streamer.abort()
                 if hasattr(bot, '_send_response_with_media'):
                     # Issue #3623: this handler serves VOICE|AUDIO as well as
                     # TEXT (handle_voice delegates here), so thread whether the
@@ -10984,9 +11034,16 @@ class WebSocketGateway:
                         inbound_was_voice=bool(
                             update.message.voice or update.message.audio
                         ),
+                        **({"send_text": send_text} if streamer is not None else {}),
                     )
                 else:
                     await update.message.reply_text(str(response))
+                if draft_failed:
+                    if ack_ctx:
+                        await bot._ack.clear(ack_ctx, unreact_fn=_tg_unreact)
+                    return
+                if streamer is not None:
+                    bot.fire_message_sent(str(chat_id), response)
                 # Done reaction
                 if ack_ctx:
                     await bot._ack.done(ack_ctx, react_fn=_tg_react, unreact_fn=_tg_unreact)
@@ -10994,6 +11051,9 @@ class WebSocketGateway:
                 logger.error(f"Agent error in {name}: {safe_log_message(e)}")
                 user_error = extract_root_cause_from_error(str(e))
                 await update.message.reply_text(f"Error: {safe_error_message(user_error)}")
+            finally:
+                if streamer is not None and streamer.is_streaming:
+                    await streamer.abort()
 
         async def handle_voice(update: Update, context: Any):
             await handle_message(update, context)
