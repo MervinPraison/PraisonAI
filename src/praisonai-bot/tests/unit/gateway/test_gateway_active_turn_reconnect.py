@@ -120,6 +120,29 @@ def _extract_final(frame: Dict[str, Any]) -> str | None:
 
 
 @pytest.mark.asyncio
+async def test_recipe_gateway_delivers_scoped_stream_events_before_final(monkeypatch):
+    from types import SimpleNamespace
+    from praisonaiagents.gateway.adapters.recipe_adapter import RecipeBotAdapter
+
+    agent = RecipeBotAdapter("example")
+    recipe = SimpleNamespace(run_stream=lambda *args, **kwargs: iter([
+        SimpleNamespace(event_type="output", data={"output": "recipe answer"}),
+    ]))
+    monkeypatch.setattr(agent, "_recipe_module", lambda: recipe)
+    gateway = WebSocketGateway(config=GatewayConfig(session_config=SessionConfig(persist=False)))
+    client = _CaptureWS()
+    gateway._clients["client"] = client
+    session = gateway.create_session("recipe", client_id="client")
+    gateway._client_sessions["client"] = session.session_id
+    await session.queue_message("run recipe")
+
+    await asyncio.wait_for(gateway._run_session_queue(session, agent, "client"), timeout=5)
+
+    assert [_extract_token(frame) or _extract_final(frame) for frame in client.sent
+            if frame["type"] in {"token_stream", "response"}] == ["recipe answer", "recipe answer"]
+
+
+@pytest.mark.asyncio
 async def test_shared_agent_streams_each_turn_only_to_its_own_session():
     from praisonaiagents.streaming.events import StreamEvent, StreamEventEmitter, StreamEventType
 
