@@ -264,7 +264,7 @@ def test_gateway_telegram_streams_and_sends_final_text_once(fake_ptb, monkeypatc
     assert any("Plan" in call.args[2] for call in bot.edit_message.await_args_list)
     assert bot.send_message.await_args_list[0].kwargs == {"reply_to": "7", "thread_id": "99"}
     assert bot.edit_message.await_args_list[-1].args[2] == "Answer"
-    assert bot._send_response_with_media.await_args.kwargs["text_already_delivered"] is True
+    assert bot._send_response_with_media.await_args.kwargs["send_text"] is False
 
 
 def test_telegram_stream_sends_all_chunks_to_original_topic(fake_ptb):
@@ -325,7 +325,7 @@ def test_gateway_telegram_stream_error_removes_placeholder(fake_ptb, monkeypatch
     message.reply_text.assert_awaited_once()
 
 
-@pytest.mark.parametrize("outcome", ["cancelled", "hook_cancel", "media"])
+@pytest.mark.parametrize("outcome", ["cancelled", "hook_cancel", "media", "placeholder_failed", "final_failed"])
 def test_gateway_stream_cleanup_and_media(fake_ptb, monkeypatch, tmp_path, outcome):
     import praisonai_bot.bots.telegram as tg_mod
     import praisonai_bot.bots.media as media_mod
@@ -361,6 +361,12 @@ def test_gateway_stream_cleanup_and_media(fake_ptb, monkeypatch, tmp_path, outco
         bot._agent = object()
         bot._send_long_message = AsyncMock()
         bot._maybe_send_voice_reply = AsyncMock()
+        bot.fire_message_sent = MagicMock()
+        if outcome == "placeholder_failed":
+            bot.send_message.side_effect = RuntimeError("placeholder failed")
+        if outcome == "final_failed":
+            bot.send_message.side_effect = [SimpleNamespace(message_id="draft"), RuntimeError("send failed")]
+            bot.edit_message.side_effect = RuntimeError("edit failed")
         if outcome == "hook_cancel":
             bot.fire_message_sending = MagicMock(return_value={"cancel": True})
         task = await _start(bot)
@@ -388,11 +394,17 @@ def test_gateway_stream_cleanup_and_media(fake_ptb, monkeypatch, tmp_path, outco
         bot.delete_message.assert_awaited_once_with("4242", "draft")
         bot.edit_message.assert_not_awaited()
         bot._maybe_send_voice_reply.assert_not_awaited()
+    elif outcome == "placeholder_failed":
+        bot._session.chat.assert_awaited_once()
+        assert "stream_callback" not in bot._session.chat.await_args.kwargs
+        bot._send_long_message.assert_awaited_once()
     else:
         bot.edit_message.assert_awaited_once_with("4242", "draft", "Answer")
         bot._send_long_message.assert_not_awaited()
         bot._maybe_send_voice_reply.assert_awaited_once_with(4242, "Answer", inbound_was_voice=False)
         fake_ptb.bot.send_audio.assert_awaited_once()
+        if outcome == "final_failed":
+            bot.fire_message_sent.assert_not_called()
 
 
 @pytest.mark.parametrize(

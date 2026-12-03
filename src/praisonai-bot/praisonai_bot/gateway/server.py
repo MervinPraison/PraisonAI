@@ -10972,8 +10972,13 @@ class WebSocketGateway:
                             bot, str(chat_id), stream_config,
                             rate_limiter=bot._rate_limiter, platform="telegram", send_message=send_message,
                         )
-                        await streamer.start()
-                        _session_ids["stream_callback"] = streamer.on_event
+                        try:
+                            await streamer.start()
+                        except Exception as exc:
+                            logger.debug("Telegram draft unavailable for %s: %s", name, safe_log_message(exc))
+                            streamer = None
+                        else:
+                            _session_ids["stream_callback"] = streamer.on_event
 
                     # Show typing indicator with renewal during long operation
                     if bot.config.typing_indicator:
@@ -10994,6 +10999,8 @@ class WebSocketGateway:
                             agent, user_id, message_text, tool_policy=tool_policy,
                             **_session_ids,
                         )
+                draft_failed = False
+                send_text = True
                 if streamer is not None:
                     from praisonai_bot.bots.media import split_media_from_output
 
@@ -11008,7 +11015,10 @@ class WebSocketGateway:
                     response = send_result["content"]
                     text = split_media_from_output(response)["text"]
                     if text:
-                        await streamer.finalize(text)
+                        draft_failed = not await streamer.finalize(text)
+                        # The adapter already retries and parks failed chunks.
+                        # A second full send could duplicate surviving chunks.
+                        send_text = False
                     else:
                         await streamer.abort()
                 if hasattr(bot, '_send_response_with_media'):
@@ -11024,10 +11034,14 @@ class WebSocketGateway:
                         inbound_was_voice=bool(
                             update.message.voice or update.message.audio
                         ),
-                        **({"text_already_delivered": bool(text)} if streamer is not None else {}),
+                        **({"send_text": send_text} if streamer is not None else {}),
                     )
                 else:
                     await update.message.reply_text(str(response))
+                if draft_failed:
+                    if ack_ctx:
+                        await bot._ack.clear(ack_ctx, unreact_fn=_tg_unreact)
+                    return
                 if streamer is not None:
                     bot.fire_message_sent(str(chat_id), response)
                 # Done reaction

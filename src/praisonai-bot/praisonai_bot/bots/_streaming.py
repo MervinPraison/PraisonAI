@@ -851,10 +851,10 @@ class DraftStreamer:
         except Exception as exc:
             logger.debug("DraftStreamer cleanup failed: %s", exc)
 
-    async def finalize(self, final_content: str) -> None:
-        """Finalize with the complete response content."""
+    async def finalize(self, final_content: str) -> bool:
+        """Finalize the draft and report whether all answer chunks were delivered."""
         if self._is_finalized or not self._active:
-            return
+            return False
         
         self._is_finalized = True
         
@@ -940,6 +940,7 @@ class DraftStreamer:
             "DraftStreamer finalized message %s, final_length=%d, progressive=%s, delivered=%s",
             self._message_id, len(final_content), self._progressive, delivered
         )
+        return delivered
     
     @property
     def is_streaming(self) -> bool:
