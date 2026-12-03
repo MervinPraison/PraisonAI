@@ -149,6 +149,8 @@ KNOWN_TOP_LEVEL_KEYS = {
     # http(s):// URLs) loaded alongside AGENTS.md/CLAUDE.md. List-valued, so the
     # resolver's list-concat merge layers them global -> user -> project.
     "instructions",
+    # Interactive TUI chord overrides ({action_id: key | [keys] | null}).
+    "keybindings",
 }
 
 # Reserved keys in the plugins section; any other key is a per-plugin option map.
