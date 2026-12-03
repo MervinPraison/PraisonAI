@@ -7,7 +7,7 @@ import pytest
 
 from praisonaiagents import Agent, ExecutionConfig
 from praisonaiagents.config import PlanningConfig
-from praisonaiagents.hooks import HookEvent, HookResult
+from praisonaiagents.hooks import HookEvent, HookResult, before_model
 from praisonaiagents.llm.openai_client import OpenAIClient
 from praisonaiagents.model_harness.scripted import ScriptedModel
 
@@ -105,6 +105,25 @@ async def test_planning_uses_before_agent_prompt(native_agent):
     planning = create.await_args_list[0].kwargs["messages"][-1]["content"]
     assert "Updated request" in planning
     assert "Original request" not in planning
+
+
+@pytest.mark.asyncio
+async def test_planning_uses_configured_model_middleware(native_agent):
+    make_agent, create = native_agent
+
+    @before_model
+    def add_marker(request):
+        request.messages[-1]["content"] += " [normalized]"
+        return request
+
+    create.side_effect = [completion('{"steps": [{"description": "Verify"}]}'), completion("done")]
+    agent = make_agent(planning=True, hooks=[add_marker])
+
+    assert await agent.astart("Prepare the report", stream=False) == "done"
+
+    prompts = [call.kwargs["messages"][-1]["content"] for call in create.await_args_list]
+    assert len(prompts) == 2
+    assert all(prompt.endswith(" [normalized]") for prompt in prompts)
 
 
 @pytest.mark.asyncio

@@ -828,7 +828,7 @@ class ExecutionMixin:
         planner = self._get_planning_agent()
         planner_prompt = planner._format_planning_prompt(planning_prompt, [self], None, None)
         with self._track_planned_turn() as turn:
-            completion = await self._execute_unified_achat_completion(
+            completion = await self._achat_completion_with_retry_dispatch(
                 messages=[{"role": "user", "content": planner_prompt}],
                 tools=[],
                 stream=False,
