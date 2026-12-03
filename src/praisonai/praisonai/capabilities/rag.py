@@ -56,28 +56,26 @@ def rag_query(
     sources = []
     context = ""
     
-    # If vector store provided, search it
+    # If vector store provided, search it. A failed lookup propagates so the
+    # caller never receives an answer generated without the requested context.
     if vector_store_id:
-        try:
-            from .vector_stores import vector_store_search
-            search_result = vector_store_search(
-                vector_store_id=vector_store_id,
-                query=query,
-                max_num_results=max_results,
-                api_key=api_key,
-                api_base=api_base,
-            )
-            for r in search_result.results:
-                if 'content' in r:
-                    for c in r['content']:
-                        text = c.get('text', '')
-                        context += f"\n{text}"
-                        sources.append({
-                            'score': r.get('score', 0),
-                            'text': text[:200],
-                        })
-        except Exception:
-            pass
+        from .vector_stores import vector_store_search
+        search_result = vector_store_search(
+            vector_store_id=vector_store_id,
+            query=query,
+            max_num_results=max_results,
+            api_key=api_key,
+            api_base=api_base,
+        )
+        for r in search_result.results:
+            if 'content' in r:
+                for c in r['content']:
+                    text = c.get('text', '')
+                    context += f"\n{text}"
+                    sources.append({
+                        'score': r.get('score', 0),
+                        'text': text[:200],
+                    })
     
     # If documents provided, use them as context
     if documents:
@@ -145,26 +143,23 @@ async def arag_query(
     context = ""
     
     if vector_store_id:
-        try:
-            from .vector_stores import avector_store_search
-            search_result = await avector_store_search(
-                vector_store_id=vector_store_id,
-                query=query,
-                max_num_results=max_results,
-                api_key=api_key,
-                api_base=api_base,
-            )
-            for r in search_result.results:
-                if 'content' in r:
-                    for c in r['content']:
-                        text = c.get('text', '')
-                        context += f"\n{text}"
-                        sources.append({
-                            'score': r.get('score', 0),
-                            'text': text[:200],
-                        })
-        except Exception:
-            pass
+        from .vector_stores import avector_store_search
+        search_result = await avector_store_search(
+            vector_store_id=vector_store_id,
+            query=query,
+            max_num_results=max_results,
+            api_key=api_key,
+            api_base=api_base,
+        )
+        for r in search_result.results:
+            if 'content' in r:
+                for c in r['content']:
+                    text = c.get('text', '')
+                    context += f"\n{text}"
+                    sources.append({
+                        'score': r.get('score', 0),
+                        'text': text[:200],
+                    })
     
     if documents:
         for i, doc in enumerate(documents[:max_results]):
