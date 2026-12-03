@@ -172,7 +172,7 @@ class GatewayClient:
         self._session_id: Optional[str] = None
         self._cursor: int = 0
         self._sequence: int = 0
-        self._expected_sequence: int = 0
+        self._expected_sequence: Optional[int] = 0
         self._protocol_version: int = PROTOCOL_VERSION
         self._reconnect_attempts: int = 0
         self._event_queue: asyncio.Queue = asyncio.Queue()
@@ -419,7 +419,6 @@ class GatewayClient:
         resume_fields: Dict[str, Any] = {}
         if self._session_id:
             resume_fields["session_id"] = self._session_id
-        if self._cursor > 0:
             resume_fields["since"] = self._cursor
         
         # Modern path: send the capability-aware hello frame and let the
@@ -443,7 +442,7 @@ class GatewayClient:
         reply_type = data.get("type")
         
         if reply_type == "hello_ok":
-            self._adopt_hello(data)
+            self._adopt_hello(data, resume_fields)
         
         elif reply_type == "hello_error":
             # Modern gateway rejected the hello: classify terminal vs transient
@@ -463,12 +462,24 @@ class GatewayClient:
         
         elif reply_type == "joined":
             # Older gateway answered the hello frame with a bare joined reply.
-            self._adopt_legacy_join(data)
+            self._adopt_legacy_join(data, resume_fields)
         
         else:
             raise ConnectionError(f"Unexpected handshake reply: {reply_type}")
     
-    def _adopt_hello(self, data: Dict[str, Any]) -> None:
+    def _adopt_replay_cursor(
+        self, session_id: Optional[str], server_cursor: int, resume_fields: Dict[str, Any],
+        *, resync_required: bool,
+    ) -> None:
+        self._session_id = session_id
+        self._cursor = server_cursor
+        if session_id and session_id == resume_fields.get("session_id"):
+            requested_cursor = resume_fields.get("since", server_cursor)
+            # Keep the recovery request until its snapshot arrives. A lower
+            # head without a promised snapshot is an older server's rollback.
+            self._cursor = requested_cursor if resync_required else min(requested_cursor, server_cursor)
+
+    def _adopt_hello(self, data: Dict[str, Any], resume_fields: Dict[str, Any]) -> None:
         """Adopt a negotiated ``hello_ok`` manifest (features + policy)."""
         hello = HelloResult(
             protocol=data.get("protocol", PROTOCOL_VERSION),
@@ -478,8 +489,9 @@ class GatewayClient:
             resumed=data.get("resumed", False),
             cursor=data.get("cursor", 0),
         )
-        self._session_id = hello.session_id
-        self._cursor = hello.cursor
+        self._adopt_replay_cursor(
+            hello.session_id, hello.cursor, resume_fields, resync_required=data.get("resync_required") is True,
+        )
         self._sequence = data.get("sequence", 0)
         self._expected_sequence = self._sequence + 1
         self._protocol_version = hello.protocol
@@ -515,7 +527,7 @@ class GatewayClient:
         if data.get("type") in ("error", "hello_error"):
             self._raise_for_connect_error(data, context="Join")
         elif data.get("type") == "joined":
-            self._adopt_legacy_join(data)
+            self._adopt_legacy_join(data, resume_fields)
         else:
             raise ConnectionError(f"Unexpected join reply: {data.get('type')}")
     
@@ -566,10 +578,12 @@ class GatewayClient:
         # No structured code at all: transient by default.
         raise ConnectionError(f"{context} failed: {error_msg}")
     
-    def _adopt_legacy_join(self, data: Dict[str, Any]) -> None:
+    def _adopt_legacy_join(self, data: Dict[str, Any], resume_fields: Dict[str, Any]) -> None:
         """Adopt a bare legacy ``joined`` reply (no features/policy manifest)."""
-        self._session_id = data.get("session_id")
-        self._cursor = data.get("cursor", 0)
+        self._adopt_replay_cursor(
+            data.get("session_id"), data.get("cursor", 0), resume_fields,
+            resync_required=data.get("resync_required") is True,
+        )
         self._sequence = data.get("sequence", 0)
         self._expected_sequence = self._sequence + 1
         self._protocol_version = data.get("protocol_version", PROTOCOL_VERSION)
@@ -618,6 +632,12 @@ class GatewayClient:
                     await self._handle_event(event)
                 
                 else:
+                    if msg_type == "snapshot":
+                        state = data.get("state")
+                        if isinstance(state, dict):
+                            self._adopt_snapshot(state)
+                    else:
+                        self._record_live_cursor(data)
                     # Queue other messages as events
                     event = GatewayEvent(
                         type=msg_type or "message",
@@ -631,6 +651,28 @@ class GatewayClient:
             logger.error(f"Receive loop error: {e}")
         finally:
             self._set_state(ConnectionState.DISCONNECTED)
+
+    def _record_live_cursor(self, frame: Dict[str, Any]) -> None:
+        cursor = frame.get("cursor")
+        # The gateway stamps recorded live frames with the cursor in both
+        # fields. The live ``seq`` stamp is distinct from replay sequence.
+        if not self._session_id or type(cursor) is not int or frame.get("seq") != cursor:
+            return
+        payload = frame.get("data")
+        session_id = frame.get("session_id") or (payload.get("session_id") if isinstance(payload, dict) else None)
+        if session_id in (None, self._session_id):
+            self._cursor = max(self._cursor, cursor)
+
+    def _adopt_snapshot(self, state: Dict[str, Any]) -> None:
+        """Re-anchor replay to the server's authoritative snapshot."""
+        cursor = state.get("event_cursor", state.get("cursor"))
+        sequence = state.get("sequence")
+        if type(cursor) is int:
+            self._cursor = cursor
+        if type(sequence) is int:
+            self._sequence = sequence
+        # Older gateways omit the sequence, so the next live frame anchors it.
+        self._expected_sequence = sequence + 1 if type(sequence) is int else None
 
     async def _safe_send_raw(self, message: Dict[str, Any]) -> None:
         """Best-effort raw send that never raises out of a background loop."""
@@ -697,7 +739,7 @@ class GatewayClient:
         """Handle an event with gap detection."""
         # Check for sequence gap
         if event.sequence is not None:
-            if event.sequence != self._expected_sequence:
+            if self._expected_sequence is not None and event.sequence != self._expected_sequence:
                 # Gap detected
                 gap_size = event.sequence - self._expected_sequence
                 logger.warning(
@@ -887,6 +929,11 @@ class GatewayClient:
         if snapshot is not None:
             yield proj.apply_snapshot(snapshot)
         async for event in self.events():
+            if event.type == "snapshot":
+                state = event.data.get("state")
+                if isinstance(state, dict):
+                    yield proj.apply_snapshot(state)
+                    continue
             yield proj.apply(event)
 
     async def resync(self) -> None:

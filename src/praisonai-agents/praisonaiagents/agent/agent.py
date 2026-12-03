@@ -54,7 +54,7 @@ _lazy_import_lock = threading.Lock()
 # mode wins.
 _output_mode_lock = threading.Lock()
 _llm_module = None
-_RULES_NOTICE_SEEN: set = set()  # rule-name sets already announced (issue #6257)
+_RULES_NOTICE_SEEN: set[tuple[tuple[str, ...], int]] = set()
 _hooks_module = None
 _stream_emitter_class = None
 
@@ -5097,6 +5097,9 @@ Summary:"""
         Returns:
             RulesManager instance or None if not available
         """
+        # rules=False means no discovery at all, not just no injection.
+        if not getattr(self, "_rules_enabled", True):
+            return None
         if not self._rules_manager_initialized:
             self._init_rules_manager()
         return self._rules_manager
@@ -5136,14 +5139,7 @@ Summary:"""
             # Keep explicit registrations so an initially empty glob can gain
             # matches on reload. Zero-config runs still avoid injection cost.
             stats = self._rules_manager.get_stats()
-            if stats["total_rules"] > 0:
-                # Only rules injected without a file/@mention; warn once per set so
-                # the notice is visible under default logging without repeating per agent.
-                names = ", ".join(sorted({r.name for r in self._rules_manager.get_active_rules()}))
-                if names and names not in _RULES_NOTICE_SEEN:
-                    _RULES_NOTICE_SEEN.add(names)
-                    logger.warning(f"Applied rules: {names} (pass rules=False to turn off)")
-            elif not extra_files:
+            if stats["total_rules"] == 0 and not extra_files:
                 self._rules_manager = None
         except ImportError:
             logger.debug("RulesManager not available")
@@ -5163,7 +5159,8 @@ Summary:"""
         Returns:
             Formatted rules context string
         """
-        if not self.rules_manager:
+        manager = self.rules_manager
+        if manager is None:
             return ""
         
         # Honour char budget from RulesConfig if provided
@@ -5171,7 +5168,21 @@ Summary:"""
         kwargs = {"file_path": file_path, "include_manual": include_manual}
         if char_budget is not None:
             kwargs["max_chars"] = char_budget
-        return self.rules_manager.build_rules_context(**kwargs)
+        context, sources = manager._build_rules_context(**kwargs)
+        if sources and file_path is None and not include_manual:
+            from ..context.tokens import estimate_tokens_heuristic
+
+            files = tuple(sorted(set(sources)))
+            tokens = estimate_tokens_heuristic(context)
+            notice_key = (files, tokens)
+            if notice_key not in _RULES_NOTICE_SEEN:
+                _RULES_NOTICE_SEEN.add(notice_key)
+                logger.warning(
+                    "Applied rules: %s (~%s tokens of default prompt context, "
+                    "pass rules=False to turn off)",
+                    ", ".join(files), f"{tokens:,}",
+                )
+        return context
     
     def _init_memory(self, memory, user_id: Optional[str] = None):
         """
@@ -6270,6 +6281,12 @@ Answer:"""
                 run with its context intact. When omitted (providers whose
                 message list the caller does not hold), the retry falls back to
                 re-asking the original prompt with the reason appended.
+            tool_turns: The tool-call and tool-result turns that produced
+                ``response_text``. They are replayed in the retry conversation
+                so a rejection of the answer *form* cannot make the model run
+                side-effecting tools again. Retries append their own tool turns
+                to this list instead of replacing it, so the caller still holds
+                the evidence behind the approved answer.
 
             response_format: Structured-output contract of the original call,
                 kept on retries so ``output_pydantic``/``output_json`` survive.
@@ -6283,6 +6300,7 @@ Answer:"""
         current_response = response_text
         # Own copy: _chat_completion rewrites its messages list in place.
         conversation = list(messages) if messages else None
+        seen_turns = 0
 
         while retry_count <= self.max_guardrail_retries:
             success, result, error = self._validate_with_guardrail(current_response)
@@ -6312,6 +6330,9 @@ Answer:"""
             try:
                 feedback = self._guardrail_retry_feedback(error)
                 if conversation is not None:
+                    seen_turns = self._replay_guardrail_tool_turns(
+                        conversation, tool_turns, seen_turns
+                    )
                     retry_messages = self._extend_guardrail_conversation(
                         conversation, current_response, feedback
                     )
@@ -6323,13 +6344,26 @@ Answer:"""
                 with _capture_tool_turns(enabled=tool_turns is not None) as captured:
                     response = self._chat_completion(list(retry_messages), temperature, tools, stream=False, task_name=task_name, task_description=task_description, task_id=task_id, cancel_token=cancel_token, response_format=response_format)
                 if tool_turns is not None:
-                    tool_turns[:] = _tool_turns_for_response(captured, response)
+                    # Append, never replace: a retry that makes no tool call must
+                    # not drop the evidence behind the answer it just corrected.
+                    tool_turns.extend(_tool_turns_for_response(captured, response))
                 current_response = self._completion_text(response).strip()
             except Exception as e:
                 logger.error(f"Agent {self.name}: Error during guardrail retry: {e}")
                 raise Exception(f"Agent {self.name} guardrail retry failed: {e}")
 
         return current_response
+
+    def _replay_guardrail_tool_turns(self, conversation, tool_turns, seen):
+        """Append the tool turns the retry conversation has not seen yet.
+
+        The turns are replayed in order, before the rejected answer and the
+        validator's reason, so the model can rewrite the answer from the tool
+        evidence instead of calling the tools again. Returns the new watermark.
+        """
+        turns = tool_turns or ()
+        conversation.extend(self._normalize_tool_turn(turn) for turn in turns[seen:])
+        return len(turns)
 
     async def _aapply_guardrail_with_retry(self, response_text, prompt, temperature=1.0, tools=None, task_name=None, task_description=None, task_id=None, messages=None, response_format=None, *, tool_turns=None):
         """Apply guardrail validation with retry logic (async version).
@@ -6342,6 +6376,7 @@ Answer:"""
         current_response = response_text
         # Own copy: the completion path rewrites its messages list in place.
         conversation = list(messages) if messages else None
+        seen_turns = 0
 
         while retry_count <= self.max_guardrail_retries:
             # A string/LLMGuardrail guardrail fires a *blocking* LLM call inside
@@ -6387,6 +6422,9 @@ Answer:"""
             try:
                 feedback = self._guardrail_retry_feedback(error)
                 if conversation is not None:
+                    seen_turns = self._replay_guardrail_tool_turns(
+                        conversation, tool_turns, seen_turns
+                    )
                     retry_messages = self._extend_guardrail_conversation(
                         conversation, current_response, feedback
                     )
@@ -6399,7 +6437,9 @@ Answer:"""
                 with _capture_tool_turns(enabled=tool_turns is not None) as captured:
                     response = await self._execute_unified_achat_completion(list(retry_messages), temperature, tools, stream=False, task_name=task_name, task_description=task_description, task_id=task_id, response_format=response_format)
                 if tool_turns is not None:
-                    tool_turns[:] = _tool_turns_for_response(captured, response)
+                    # Append, never replace: a retry that makes no tool call must
+                    # not drop the evidence behind the answer it just corrected.
+                    tool_turns.extend(_tool_turns_for_response(captured, response))
                 current_response = self._completion_text(response).strip()
             except Exception as e:
                 logger.error(f"Agent {self.name}: Error during guardrail retry: {e}")

@@ -143,6 +143,13 @@ def test_steward_is_registered_in_cli_app_and_cli_options(monkeypatch):
     res = CliRunner().invoke(steward_cmd.app, ["42", "--once", "--model", "ollama/llama3.2"])
     assert res.exit_code == 0
     assert seen["pr"] == "42" and seen["once"] is True and seen["llm"] == "ollama/llama3.2"
+    assert seen["allowed_authors"] is None
+
+    res = CliRunner().invoke(
+        steward_cmd.app, ["42", "--once", "--observe", "--allow-author", "Alice,Bob", "--allow-author", "@Cara"]
+    )
+    assert res.exit_code == 0
+    assert seen["observe"] is True and seen["allowed_authors"] == ["Alice,Bob", "@Cara"]
 
 
 def test_steward_cli_exits_1_when_disabled(monkeypatch):
@@ -190,3 +197,42 @@ def test_steward_cli_exits_1_cleanly_on_called_process_error(monkeypatch):
     assert res.exit_code == 1
     assert "no pull requests found" in res.output
     assert res.exception is None or isinstance(res.exception, SystemExit)
+
+
+def test_observe_reports_actions_across_polls_without_attempting_them(monkeypatch):
+    states = iter([
+        _state(failing=["CI/unit"]),
+        _state(failing=["CI/unit", "CI/lint"], prior_attempts={"check:CI/unit": 3}),
+        _state(state="MERGED"),
+    ])
+    events = []
+    monkeypatch.setattr("praisonai_code.ship.steward_loop.read_pr_state", lambda pr, run=None: next(states))
+
+    def unexpected_turn(*args, **kwargs):
+        pytest.fail("observe mode attempted a write-capable steward turn")
+
+    monkeypatch.setattr("praisonai_code.ship.steward_loop.run_steward_turn", unexpected_turn)
+    summary = watch_pr("7", observe=True, sleep=lambda _: None, on_event=events.append)
+
+    assert summary.cycles == 3 and summary.turns == 0
+    assert summary.attempts == {"check:CI/unit": 3}
+    assert events == [
+        "steward: [observe] would fix_check (check:CI/unit)",
+        "steward: [observe] would fix_check (check:CI/lint)",
+        "steward: pull request is merged",
+    ]
+
+
+def test_steward_cli_observes_one_cycle(monkeypatch):
+    from praisonai_code.cli.commands import steward as steward_cmd
+
+    monkeypatch.setattr("praisonai_code.ship.steward_loop.read_pr_state", lambda pr, run=None: _state(failing=["CI/test"]))
+
+    def unexpected_turn(*args, **kwargs):
+        pytest.fail("observe mode attempted a write-capable steward turn")
+
+    monkeypatch.setattr("praisonai_code.ship.steward_loop.run_steward_turn", unexpected_turn)
+    result = CliRunner().invoke(steward_cmd.app, ["7", "--once", "--observe"])
+
+    assert result.exit_code == 0
+    assert "steward: [observe] would fix_check (check:CI/test)" in result.output

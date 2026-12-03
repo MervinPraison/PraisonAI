@@ -5,6 +5,7 @@ Provides concrete implementations of RerankerProtocol:
 - LLMReranker: Uses LLM to rerank documents
 - CrossEncoderReranker: Uses sentence-transformers cross-encoder
 - CohereReranker: Uses Cohere rerank API
+- AssetFeedReranker: Uses the AssetFeed rerank API
 """
 
 import asyncio
@@ -319,6 +320,145 @@ class CohereReranker:
         )
 
 
+class AssetFeedReranker:
+    """
+    AssetFeed reranker using the AssetFeed rerank API (https://assetfeed.com/models/reranker).
+
+    The API accepts up to 100 documents per request. Larger candidate lists are
+    scored in batches and ``top_k`` applies to the merged ranking.
+
+    The service receives the query and candidate documents. AssetFeed may
+    retain requests paid for with free-plan credits for up to 24 months and
+    use them for model training. See https://assetfeed.com/inference-data-policy.
+
+    Entry point (the adapter is registered by ``register_default_adapters``)::
+
+        from praisonai.adapters import register_default_adapters
+        from praisonaiagents.knowledge.rerankers import get_reranker_registry
+
+        register_default_adapters()
+        reranker = get_reranker_registry().get("assetfeed")  # reads ASSETFEED_API_KEY
+        hits = reranker.rerank("query", documents, top_k=5)
+    """
+
+    name: str = "assetfeed"
+
+    API_URL = "https://api.assetfeed.com/api/v1/models/rerank"
+    MAX_DOCUMENTS = 100
+
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        model: str = "assetfeed/assetfeed-rerank-v1",
+        timeout: float = 60.0,
+        **kwargs
+    ):
+        import os
+
+        self.api_key = api_key or os.environ.get("ASSETFEED_API_KEY")
+        if not self.api_key:
+            raise ValueError("ASSETFEED_API_KEY environment variable or api_key parameter required")
+
+        self.model = model
+        self.timeout = timeout
+
+    def rerank(
+        self,
+        query: str,
+        documents: List[str],
+        top_k: Optional[int] = None,
+        **kwargs
+    ) -> List[Any]:
+        """Rerank documents using the AssetFeed API."""
+        from praisonaiagents.knowledge.rerankers import RerankResult
+
+        if not documents or (top_k is not None and top_k <= 0):
+            return []
+        scored = []
+        for start in range(0, len(documents), self.MAX_DOCUMENTS):
+            batch = documents[start:start + self.MAX_DOCUMENTS]
+            for index, score in self._rerank_batch(query, batch, top_k):
+                scored.append((start + index, score))
+        # Scores of one model and query are comparable across batches.
+        scored.sort(key=lambda x: x[1], reverse=True)
+        if top_k:
+            scored = scored[:top_k]
+        return [
+            RerankResult(text=documents[i], score=score, original_index=i)
+            for i, score in scored
+        ]
+
+    def _rerank_batch(
+        self, query: str, documents: List[str], top_k: Optional[int]
+    ) -> list[tuple[int, float]]:
+        """One API request for at most MAX_DOCUMENTS documents."""
+        import math
+        from praisonaiagents.tools.url_safety import safe_fetch
+
+        top_n = min(top_k, len(documents)) if top_k is not None else len(documents)
+        payload = {
+            "model": self.model,
+            "query": query,
+            "documents": documents,
+            "top_n": top_n,
+        }
+        response = safe_fetch(
+            self.API_URL,
+            method="POST",
+            json=payload,
+            headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "Accept": "application/json",
+                "User-Agent": "praisonai-assetfeed-reranker",
+            },
+            timeout=self.timeout,
+            allow_local=False,
+            max_redirects=0,
+        )
+        if not response.is_success:
+            hint = {
+                401: "invalid or missing API key (https://assetfeed.com/api-keys)",
+                402: "not enough credits (https://assetfeed.com/pricing)",
+                429: "rate limit exceeded, retry later",
+            }.get(response.status_code, response.reason_phrase)
+            raise RuntimeError(f"AssetFeed rerank failed (HTTP {response.status_code}): {hint}")
+        try:
+            body = response.json()
+        except ValueError as e:
+            raise RuntimeError("AssetFeed rerank returned invalid JSON") from e
+
+        results = body.get("results") if isinstance(body, dict) else None
+        if not isinstance(results, list) or len(results) != top_n:
+            raise RuntimeError(f"AssetFeed rerank expected {top_n} results for a batch")
+
+        seen_indices: set[int] = set()
+        ranked = []
+        for result in results:
+            if not isinstance(result, dict):
+                raise RuntimeError("AssetFeed rerank returned an invalid result")
+            index = result.get("index")
+            if type(index) is not int or not 0 <= index < len(documents) or index in seen_indices:
+                raise RuntimeError("AssetFeed rerank returned an invalid or duplicate batch index")
+            score = result.get("relevance_score")
+            if type(score) not in (int, float) or (isinstance(score, float) and not math.isfinite(score)):
+                raise RuntimeError("AssetFeed rerank returned an invalid relevance score")
+            seen_indices.add(index)
+            ranked.append((index, score))
+        return ranked
+
+    async def arerank(
+        self,
+        query: str,
+        documents: List[str],
+        top_k: Optional[int] = None,
+        **kwargs
+    ) -> List[Any]:
+        """Async rerank, run in a worker thread so the event loop is not blocked."""
+        return await asyncio.to_thread(
+            self.rerank, query, documents, top_k, **kwargs
+        )
+
+
 def register_default_rerankers():
     """Register all default rerankers with the registry."""
     from praisonaiagents.knowledge.rerankers import get_reranker_registry
@@ -342,6 +482,10 @@ def register_default_rerankers():
     # Cohere if available
     if "cohere" not in existing and _check_cohere():
         registry.register("cohere", CohereReranker)
+
+    # AssetFeed needs no optional dependency
+    if "assetfeed" not in existing:
+        registry.register("assetfeed", AssetFeedReranker)
 
     logger.debug("Registered default rerankers")
 

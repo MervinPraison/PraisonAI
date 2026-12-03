@@ -30,7 +30,6 @@ _planned_turn_block = contextvars.ContextVar("praisonai_planned_turn_block", def
 @dataclass
 class _PlannedTurn:
     agent: object
-    hook_owner: object = None
     blocked: bool = False
 
 # A tool's compact model-facing view (ToolResult.model_output / to_model_output),
@@ -338,10 +337,15 @@ class ExecutionMixin:
         return await self._aexecute_run_prompt(prompt, **kwargs)
 
     async def _aexecute_run_prompt(self, prompt, **kwargs):
+        # Initial async parity covers planning with the Agent's native model.
         if (
             self.planning
             and getattr(self, 'backend', None) is None
             and getattr(self, '_cli_backend', None) is None
+            and not self._using_custom_llm
+            and getattr(self, "_use_unified_llm_dispatch", True)
+            and not self.planning_tools
+            and getattr(self._planning_config, "llm", None) in (None, "", self.llm)
         ):
             return await self._astart_with_planning(prompt, **kwargs)
         return await self.achat(prompt, **kwargs)
@@ -743,16 +747,12 @@ class ExecutionMixin:
         """Lazy load PlanningAgent for planning mode."""
         if self._planning_agent is None and self.planning:
             from ..planning import PlanningAgent
-            # Research tools are configured on the planner. Worker model
-            # options can otherwise add hosted tools after that filtering.
-            model_config = {
-                key: value for key, value in (self._llm_init_params or {}).items()
-                if key not in ("web_search", "web_fetch", "claude_memory")
-            }
+            config = getattr(self, "_planning_config", None)
+            model = getattr(config, "llm", None)
+            if not model:
+                model = self.llm if hasattr(self, 'llm') else (self.llm_instance.model if hasattr(self, 'llm_instance') else "gpt-4o-mini")
             self._planning_agent = PlanningAgent(
-                llm=model_config or self.llm,
-                api_key=self.api_key,
-                read_only=self.plan_mode,
+                llm=model,
                 tools=self.planning_tools,
                 reasoning=self.planning_reasoning,
                 verbose=1 if self.verbose else 0
@@ -780,29 +780,17 @@ class ExecutionMixin:
         if state is not None and state.agent is self:
             state.blocked = True
 
-    def _planned_turn_hook_owner(self):
-        state = _planned_turn_block.get()
-        if state is not None and state.agent is self and state.hook_owner is not None:
-            return state.hook_owner
-        return self
-
     @contextmanager
-    def _track_planned_turn(self, hook_owner=None):
-        state = _PlannedTurn(self, hook_owner)
+    def _track_planned_turn(self):
+        state = _PlannedTurn(self)
         token = _planned_turn_block.set(state)
         try:
             yield state
         finally:
             _planned_turn_block.reset(token)
 
-    async def _achat_planned_prompt(self, prompt, *, hook_owner=None, **kwargs):
-        with self._track_planned_turn(hook_owner) as state:
-            result = await self.achat(prompt, **kwargs)
-        return result, state.blocked
-
     async def _aexecute_plan(self, prompt, cancel, **kwargs):
-        from .run_outcome import PROVIDER_BLOCK_REASONS
-        from ..planning.planner import _PlanningResponseStopped
+        from .run_outcome import PROVIDER_BLOCK_REASONS, classify_finish_reason
 
         def check_cancelled():
             if cancel is not None:
@@ -815,10 +803,11 @@ class ExecutionMixin:
 
         async def execute_prompt(step_prompt):
             self._last_error = None
-            result, blocked = await self._achat_planned_prompt(step_prompt, **kwargs)
+            with self._track_planned_turn() as turn:
+                result = await self.achat(step_prompt, **kwargs)
             check_cancelled()
             if self.last_stop_reason not in PROVIDER_BLOCK_REASONS:
-                if blocked:
+                if turn.blocked:
                     return failed(result, "A planned turn was blocked by a guardrail or hook")
                 if result is None:
                     return failed(result, "A planned turn did not complete")
@@ -836,22 +825,34 @@ class ExecutionMixin:
         check_cancelled()
         if not allowed:
             return failed(None, "The planning input was blocked by a BEFORE_AGENT hook")
-        planning_kwargs = {"cancel_token": cancel} if cancel is not None else {}
-        if kwargs.get("tools") is not None:
-            planning_kwargs["tools"] = kwargs["tools"]
-        try:
-            plan = await self._get_planning_agent()._create_plan_for_agent(
-                request=planning_prompt, hook_owner=self, **planning_kwargs,
+        planner = self._get_planning_agent()
+        planner_prompt = planner._format_planning_prompt(planning_prompt, [self], None, None)
+        with self._track_planned_turn() as turn:
+            completion = await self._execute_unified_achat_completion(
+                messages=[{"role": "user", "content": planner_prompt}],
+                tools=[],
+                stream=False,
+                emit_events=False,
+                cancel_token=cancel,
             )
-        except _PlanningResponseStopped as stopped:
-            check_cancelled()
-            if stopped.reason in PROVIDER_BLOCK_REASONS:
-                self._last_stop_reason = stopped.reason
-                return None
-            return failed(None, str(stopped))
         check_cancelled()
-        if not plan or not plan.steps:
-            return await execute_prompt(prompt)
+        choices = getattr(completion, "choices", None)
+        if choices:
+            choice = choices[0]
+            reason = classify_finish_reason(
+                getattr(choice, "finish_reason", None),
+                getattr(getattr(choice, "message", None), "refusal", None),
+            )
+            if reason in PROVIDER_BLOCK_REASONS:
+                self._last_stop_reason = reason
+                return None
+        response = self._extract_llm_response_content(completion)
+        if turn.blocked or not response:
+            return failed(None, "The planning model did not produce a plan")
+
+        plan = planner._parse_plan_response(response)
+        if not plan.steps:
+            return failed(None, "The planning model returned an empty plan")
 
         results = []
         context = ""

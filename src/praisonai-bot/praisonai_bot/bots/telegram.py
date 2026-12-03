@@ -12,6 +12,7 @@ import logging
 import os
 import tempfile
 import time
+from functools import partial
 from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING, Union
 
 if TYPE_CHECKING:
@@ -864,13 +865,16 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                     )
                     
                     if streaming_enabled:
-                        # Streaming path
+                        topic_sender = None
+                        if message.thread_id and getattr(update.message, "is_topic_message", False):
+                            topic_sender = partial(self.send_message, thread_id=message.thread_id)
                         streamer = DraftStreamer(
                             adapter=self,
                             channel_id=str(update.message.chat_id),
                             config=self._streaming_config,
                             rate_limiter=self._rate_limiter,
                             platform="telegram",
+                            send_message=topic_sender,
                         )
                         
                         # Start streaming (send placeholder)
@@ -1756,7 +1760,7 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
         # codepoints lets an emoji-heavy reply exceed 4096 UTF-16 units and be
         # rejected as "message too long", so use the platform's declared unit
         # (Issue #4319).
-        length_unit = self.platform_capabilities().length_unit
+        length_unit = self.platform_capabilities.length_unit
 
         if _calculate_length(text, length_unit) <= max_len:
             kwargs = {"chat_id": chat_id, "text": text}

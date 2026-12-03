@@ -117,9 +117,10 @@ def test_channel_clone_preserves_cli_model_choice(model):
 
 @pytest.mark.parametrize("method", ["chat", "achat"])
 @pytest.mark.parametrize("cancel_when", ["before", "during_wait", "never"])
-def test_cli_dispatch_honors_cancellation_and_throttling(method, cancel_when):
+@pytest.mark.parametrize("model", [None, "anthropic/claude-sonnet-4-5"])
+def test_cli_dispatch_honors_cancellation_and_throttling(method, cancel_when, model):
     backend = SpyBackend()
-    agent = _agent(backend)
+    agent = _agent(backend, model=model)
     token = threading.Event()
 
     def acquire():

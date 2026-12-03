@@ -37,8 +37,9 @@ __all__ = [
     "ToolResultPrunerProtocol",
     "MessageFormatterProtocol", 
     "SummaryBuilderProtocol",
-    # Default structured summary builder
+    # Default implementations
     "DefaultSummaryBuilder",
+    "DefaultToolResultPruner",
     # Read-only recap
     "build_recap",
     "MemoryFlushResult",
@@ -80,6 +81,10 @@ def __getattr__(name: str):
     if name == "DefaultSummaryBuilder":
         from .summary_builder import DefaultSummaryBuilder
         return DefaultSummaryBuilder
+
+    if name == "DefaultToolResultPruner":
+        from .pruner import DefaultToolResultPruner
+        return DefaultToolResultPruner
 
     if name == "build_recap":
         from .recap import build_recap

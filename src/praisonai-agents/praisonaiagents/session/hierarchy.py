@@ -366,7 +366,8 @@ class HierarchicalSessionStore(DefaultSessionStore):
                 logger.error("Failed to %s %s: could not read existing session", error_label, session_id)
                 return False
             before = session.messages[:]
-            mutator(session)
+            if mutator(session) is False:
+                return False
             self._invalidate_legacy_snapshots(session, before)
             session.updated_at = datetime.now(timezone.utc).isoformat()
             if apply_retention:

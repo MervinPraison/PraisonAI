@@ -15,18 +15,9 @@ Features:
 
 import json
 from praisonaiagents._logging import get_logger
-from typing import List, Optional, Dict, Any, Union, TYPE_CHECKING
+from typing import List, Optional, Dict, Any, TYPE_CHECKING
 
-from ..errors import PraisonAIError
 from .plan import Plan, PlanStep
-
-
-class _PlanningResponseStopped(PraisonAIError):
-    """A model stopped before producing a plan."""
-
-    def __init__(self, reason=None):
-        super().__init__("The planning model did not produce a plan")
-        self.reason = reason
 
 # Define READ_ONLY_TOOLS locally to avoid circular import
 READ_ONLY_TOOLS = [
@@ -145,31 +136,25 @@ Provide a concise analysis that will help in creating an implementation plan.'''
 
     def __init__(
         self,
-        llm: Union[str, Dict[str, Any]] = "gpt-4o-mini",
+        llm: str = "gpt-4o-mini",
         read_only: bool = True,
         verbose: int = 0,
         tools: Optional[List] = None,
         reasoning: bool = False,
-        max_reasoning_steps: int = 5,
-        *,
-        api_key: Optional[str] = None,
+        max_reasoning_steps: int = 5
     ):
         """
         Initialize PlanningAgent.
         
         Args:
-            llm: Model name or provider settings to use for planning
+            llm: LLM model to use for planning
             read_only: Whether to restrict to read-only tools
             verbose: Verbosity level
             tools: Optional list of tools for research during planning
             reasoning: Whether to enable reasoning mode with chain-of-thought
             max_reasoning_steps: Maximum reasoning iterations (default 5)
-            api_key: Optional API key for a named model
         """
-        self._llm_config = dict(llm) if isinstance(llm, dict) else {"model": llm}
-        if api_key:
-            self._llm_config.setdefault("api_key", api_key)
-        self.llm_model = self._llm_config["model"]
+        self.llm_model = llm
         self.read_only = read_only
         self.verbose = verbose
         self.tools = tools or []
@@ -183,7 +168,7 @@ Provide a concise analysis that will help in creating an implementation plan.'''
         """Lazy load LLM instance."""
         if self._llm is None:
             from ..llm import LLM
-            self._llm = LLM(**self._llm_config)
+            self._llm = LLM(model=self.llm_model)
         return self._llm
     
     def _get_agent(self):
@@ -193,40 +178,19 @@ Provide a concise analysis that will help in creating an implementation plan.'''
         Returns:
             Agent instance if tools are provided, None otherwise
         """
-        from ..agent.tool_execution import ToolExecutionMixin, _loaded_mcp_class
-
-        tools = self.tools
-        if self.read_only:
-            mcp_class = _loaded_mcp_class()
-            tools = [
-                tool for item in tools
-                for tool in (item if mcp_class is not None and isinstance(item, mcp_class) else (item,))
-                if self.is_tool_allowed(
-                    tool if isinstance(tool, str) else ToolExecutionMixin._tool_name_for_plugin_merge(tool)
-                )
-            ]
-        if not tools:
+        if not self.tools:
             return None
             
         if self._agent is None:
             from ..agent.agent import Agent
-            config = self._llm_config
-            model = config if config.keys() - {"model", "api_key"} else self.llm_model
             self._agent = Agent(
                 name="Planning Research Agent",
                 role="Research and Planning Specialist",
                 goal="Research information and create detailed implementation plans",
-                llm=model,
-                api_key=config.get("api_key"),
-                tools=tools,
+                llm=self.llm_model,
+                tools=self.tools,
                 output="verbose" if self.verbose > 0 else "silent"
             )
-            if self.read_only:
-                # Agent construction can add tools contributed by plugins.
-                self._agent.tools = [
-                    tool for tool in self._agent.tools
-                    if self.is_tool_allowed(ToolExecutionMixin._tool_name_for_plugin_merge(tool))
-                ]
         return self._agent
     
     def _format_agents_info(self, agents: List['Agent']) -> str:
@@ -337,95 +301,40 @@ Provide a concise analysis that will help in creating an implementation plan.'''
             logger.info(f"Creating plan for: {request[:100]}...")
         return prompt
 
-    def _parse_logged_plan(self, response) -> Plan:
-        plan = self._parse_plan_response(response)
-        if self.verbose >= 1:
-            logger.info(f"Created plan '{plan.name}' with {len(plan.steps)} steps")
-        return plan
-
     async def create_plan(
         self,
         request: str,
         agents: List['Agent'],
         tasks: Optional[List['Task']] = None,
-        context: Optional[str] = None,
+        context: Optional[str] = None
     ) -> Plan:
-        """Create an implementation plan for the request using the configured model."""
+        """
+        Create an implementation plan for the given request.
+        
+        Args:
+            request: The user's request or goal
+            agents: List of available agents
+            tasks: Optional list of predefined tasks
+            context: Optional additional context
+            
+        Returns:
+            Plan instance with steps
+        """
         llm = self._get_llm()
+        
         prompt = self._format_planning_prompt(request, agents, tasks, context)
-        return self._parse_logged_plan(await llm.get_response_async(prompt))
 
-    async def _create_plan_for_agent(self, request: str, *, hook_owner, cancel_token=None, tools=None) -> Plan:
-        """Plan a single-Agent run with its hooks, budget, and optional research tools."""
-        from ..agent.run_outcome import PROVIDER_BLOCK_REASONS
-        from ..errors import BudgetExceededError
-
-        limiter = hook_owner._rate_limiter
-
-        async def acquire_planning_permit():
-            if limiter is not None:
-                await limiter.acquire_async()
-            if cancel_token is not None:
-                cancel_token.check()
-
-        prompt = self._format_planning_prompt(request, [hook_owner], None, None)
-        agent = self._get_agent() if tools is None or tools else None
-        kwargs = {"cancel_token": cancel_token} if cancel_token is not None else {}
-        if agent is not None and tools is not None:
-            allowed = agent._turn_tool_names(tools)
-            research_tools = [
-                tool for name, tool in agent._iter_active_named_tools()
-                if name in allowed
-            ]
-            if research_tools:
-                kwargs["tools"] = research_tools
-            else:
-                agent = None
-        if agent is not None:
-            if agent._rate_limiter is not limiter:
-                await acquire_planning_permit()
-            response, blocked = await agent._achat_planned_prompt(prompt, hook_owner=hook_owner, **kwargs)
-            if blocked:
-                raise _PlanningResponseStopped()
-            if response is None and isinstance(agent._last_error, BudgetExceededError):
-                raise agent._last_error
-            stop_reason = agent.last_stop_reason
-        elif (
-            self._llm is None
-            and not hook_owner._using_custom_llm
-            and self.llm_model == hook_owner.llm
-        ):
-            with hook_owner._track_planned_turn() as turn:
-                completion = await hook_owner._execute_unified_achat_completion(
-                    messages=[{"role": "user", "content": prompt}],
-                    tools=[],
-                    stream=False,
-                    emit_events=False,
-                    cancel_token=cancel_token,
-                )
-            if turn.blocked:
-                raise _PlanningResponseStopped()
-            response = hook_owner._extract_llm_response_content(completion)
-            stop_reason = hook_owner.last_stop_reason
-        else:
-            request_kwargs, blocked = await hook_owner._aprepare_custom_llm_request({"prompt": prompt})
-            if blocked:
-                raise _PlanningResponseStopped()
-            llm = self._get_llm()
-            # Planning needs the complete plan and its usage in one response.
-            llm_request = {"stream": False, **kwargs, **request_kwargs}
-            hook_owner._require_budget_for_messages(
-                hook_owner._custom_llm_hook_messages(llm_request),
-                getattr(llm, "max_tokens", None),
-            )
-            await acquire_planning_permit()
-            with hook_owner._llm_usage_sink(llm, model=self.llm_model):
-                response = await llm.get_response_async(**llm_request)
-            stop_reason = getattr(llm, "_last_stop_reason", None)
-        if stop_reason in PROVIDER_BLOCK_REASONS or response is None:
-            raise _PlanningResponseStopped(stop_reason)
-        return self._parse_logged_plan(response)
-
+        # Get LLM response
+        response = await llm.get_response_async(prompt)
+        
+        # Parse response into Plan
+        plan = self._parse_plan_response(response)
+        
+        if self.verbose >= 1:
+            logger.info(f"Created plan '{plan.name}' with {len(plan.steps)} steps")
+            
+        return plan
+    
     def create_plan_sync(
         self,
         request: str,

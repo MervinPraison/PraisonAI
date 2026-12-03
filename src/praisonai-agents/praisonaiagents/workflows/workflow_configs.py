@@ -216,7 +216,7 @@ class TaskExecutionConfig:
     rerun: bool = True
     max_retries: int = 3
     on_error: str = "stop"  # "stop", "continue", "retry"
-    
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "async_exec": self.async_exec,

@@ -335,9 +335,17 @@ def detect_tool_loop(
     warn = config.warn_threshold
     critical = config.critical_threshold
 
-    # --- poll_no_progress detector ---
-    if detectors.get("poll_no_progress", True) and _known_poll_tool(tool_name):
+    is_poll_tool = _known_poll_tool(tool_name)
+    streak = None
+    if tool_name.lower() == "get_command_output":
+        # Hooks that only observe calls still need the generic repeat limit.
         streak = _no_progress_streak(history, args_hash, tool_name)
+        is_poll_tool = streak > 0
+
+    # --- poll_no_progress detector ---
+    if detectors.get("poll_no_progress", True) and is_poll_tool:
+        if streak is None:
+            streak = _no_progress_streak(history, args_hash, tool_name)
         if streak >= critical:
             msg = (
                 f"CRITICAL: '{tool_name}' called {streak} times with identical args "
@@ -384,7 +392,7 @@ def detect_tool_loop(
             )
 
     # --- generic_repeat detector ---
-    if detectors.get("generic_repeat", True) and not _known_poll_tool(tool_name):
+    if detectors.get("generic_repeat", True) and not is_poll_tool:
         count = _count_generic_repeat(history, args_hash, tool_name)
         if count >= critical:
             msg = (

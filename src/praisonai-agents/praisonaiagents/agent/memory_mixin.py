@@ -648,10 +648,7 @@ class MemoryMixin:
             # (kwarg only when set: custom stores may not accept max_messages).
             limit = self._history_limit if getattr(self, "_history_enabled", False) else None
             kw = {"max_messages": limit} if limit else {}
-            if hasattr(self._session_store, "get_working_history"):
-                history = self._session_store.get_working_history(self._session_id, **kw)
-            else:
-                history = self._session_store.get_chat_history(self._session_id, **kw)
+            history = self._read_session_view(self._session_id, **kw)
             if not history and info_saved is False:
                 raise OSError("session could not be read")
             if history:
