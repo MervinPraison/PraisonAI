@@ -1,6 +1,10 @@
 #!/usr/bin/env node
 const chain = require('./bot-pr-review-chain.js');
 
+// Isolate default-off assertions from any ambient ENABLE_QODO_REVIEW env var.
+const prevEnableQodo = process.env.ENABLE_QODO_REVIEW;
+delete process.env.ENABLE_QODO_REVIEW;
+
 let failed = 0;
 function assert(name, cond) {
   if (!cond) {
@@ -50,5 +54,7 @@ assert('human author excluded', !chain.isBotOpenedPr({ user: { login: 'MervinPra
   posted.length = 0;
   const enabled = await chain.kickReviewChain(fakeGh, 'MervinPraison', 'PraisonAI', 1, null, [], { enableQodo: true });
   assert('kickReviewChain posts both markers when Qodo is enabled', enabled.kicked && enabled.coderabbit && enabled.qodo && posted.join('|') === '@coderabbitai review|/review');
+  if (prevEnableQodo === undefined) delete process.env.ENABLE_QODO_REVIEW;
+  else process.env.ENABLE_QODO_REVIEW = prevEnableQodo;
   process.exit(failed ? 1 : 0);
 })();
