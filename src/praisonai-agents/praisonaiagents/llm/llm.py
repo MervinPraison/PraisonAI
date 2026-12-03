@@ -360,7 +360,7 @@ async def _dispatch_async_tool(
 
     async def resolve():
         if is_async:
-            result = invoke()
+            result = invoke_if_active()
         else:
             worker = asyncio.create_task(asyncio.to_thread(invoke_sync))
             try:

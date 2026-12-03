@@ -86,6 +86,31 @@ async def test_cancelled_dispatch_does_not_start_a_queued_sync_callback(monkeypa
     assert calls == []
 
 
+@pytest.mark.asyncio
+async def test_expired_dispatch_does_not_start_an_async_callback(monkeypatch):
+    loop = asyncio.get_running_loop()
+    clock = loop.time
+    wait = asyncio.wait
+    elapsed = 0
+    calls = []
+
+    async def wait_after_deadline(*args, **kwargs):
+        nonlocal elapsed
+        elapsed = 1
+        return await wait(*args, **kwargs)
+
+    async def callback(name, args, **kwargs):
+        calls.append(name)
+
+    monkeypatch.setattr(loop, "time", lambda: clock() + elapsed)
+    monkeypatch.setattr(asyncio, "wait", wait_after_deadline)
+
+    result = await _dispatch_async_tool(callback, "lookup", {}, "id", 0, 100)
+
+    assert result == {"error": "timeout", "timeout_ms": 100, "tool": "lookup"}
+    assert calls == []
+
+
 @pytest.mark.parametrize("mode", ["sync", "stream-fallback", "async-sync", "async-coroutine", "async-factory"])
 @pytest.mark.parametrize("parallel", [False, True])
 @pytest.mark.parametrize("timeout_ms", [None, 20])
