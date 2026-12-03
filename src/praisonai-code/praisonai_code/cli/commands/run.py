@@ -1462,7 +1462,7 @@ def run_main(
     profile: bool = typer.Option(False, "--profile", help="Enable CLI profiling (timing breakdown)"),
     profile_deep: bool = typer.Option(False, "--profile-deep", help="Enable deep profiling (cProfile stats, higher overhead)"),
     output_mode: Optional[str] = typer.Option(None, "--output", "-o", help="Output mode: silent (default), actions, verbose, json, stream"),
-    approval: Optional[str] = typer.Option(None, "--approval", help="Approval backend: console, plan, accept-edits, bypass, auto, agent, none, slack, telegram, discord, webhook, http, secure, presentation"),
+    approval: Optional[str] = typer.Option(None, "--approval", help="Approval backend: console, stream (NDJSON approval.request on stdout, approval.reply on stdin), plan, accept-edits, bypass, auto, agent, none, slack, telegram, discord, webhook, http, secure, presentation"),
     approve_all_tools: bool = typer.Option(False, "--approve-all-tools", help="Require approval for ALL tool calls, not just dangerous tools"),
     approval_timeout: Optional[str] = typer.Option(None, "--approval-timeout", help="Seconds to wait for approval. Use 'none' for indefinite wait"),
     no_rules: bool = typer.Option(False, "--no-rules", help="Disable auto-injection of project instruction files"),
@@ -1565,7 +1565,16 @@ def run_main(
     # so an interactive TTY is never stalled; isatty()-based mode detection below
     # is preserved. Skipped for file/agent/command flows where merging a piped
     # body into a YAML path or named definition would be meaningless.
-    if not (agent or command) and not _is_yaml_file(target):
+    # `--approval stream` reserves stdin for approval replies.
+    stream_approval = str(approval).strip().lower() == "stream"
+    if stream_approval:
+        if output_mode not in (None, "stream-json") or output.mode not in (
+            OutputMode.TEXT, OutputMode.STREAM_JSON
+        ):
+            typer.echo("Error: --approval stream requires stream-json output.", err=True)
+            raise typer.Exit(1)
+        output_mode = "stream-json"
+    if not (agent or command) and not _is_yaml_file(target) and not stream_approval:
         from ..utils.stdin import resolve_cli_input
         target = resolve_cli_input(target)
 

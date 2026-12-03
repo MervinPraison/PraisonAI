@@ -770,7 +770,11 @@ def test_structured_mode_with_wrapper_installed_stays_in_process(monkeypatch):
     assert "prompt" not in delegated
 
 
-def test_stream_json_run_frames_the_start_event(standalone, monkeypatch):
+@pytest.mark.parametrize("options", [
+    ["--output", "stream-json"],
+    ["--approval", " Stream "],
+])
+def test_stream_json_run_frames_the_start_event(standalone, monkeypatch, options):
     """`run --output stream-json "hi"` must frame ``run.start`` on stdout.
 
     ``run_main`` emits the start event before ``_run_prompt`` switches the
@@ -784,7 +788,7 @@ def test_stream_json_run_frames_the_start_event(standalone, monkeypatch):
     from typer.testing import CliRunner
 
     _install_fake_praisonai(monkeypatch)
-    _install_fake_agent(monkeypatch)
+    captured = _install_fake_agent(monkeypatch)
     # Keep run_main's credential/config preamble inert so the test drives only
     # the start-event framing, not provider or filesystem resolution.
     monkeypatch.setattr(
@@ -795,16 +799,36 @@ def test_stream_json_run_frames_the_start_event(standalone, monkeypatch):
         run_cmd, "resolve_config", lambda: (_ for _ in ()).throw(ValueError())
     )
 
-    result = CliRunner().invoke(
-        run_cmd.app, ["--output", "stream-json", "--no-save", "hi"]
-    )
+    if "--approval" in options:
+        def reject_prompt_ingestion(*args, **kwargs):
+            pytest.fail("approval stream must reserve stdin for the supervisor")
+
+        monkeypatch.setattr(
+            "praisonai_code.cli.utils.stdin.resolve_cli_input", reject_prompt_ingestion
+        )
+    result = CliRunner().invoke(run_cmd.app, [*options, "--no-save", "hi"])
 
     out = result.output
+    assert result.exit_code == 0, out
     events = [
         json.loads(line)["event"]
         for line in out.strip().splitlines()
         if line.startswith("{")
     ]
     assert "run.start" in events, out
+    if "--approval" in options:
+        from praisonai_code.cli.approval_backend import StreamApprovalBackend
+
+        assert isinstance(captured["config"]["approval"], StreamApprovalBackend)
     # The framing was scoped to the run: the controller is back to TEXT.
     assert standalone.mode == OutputMode.TEXT
+
+
+def test_stream_approval_rejects_single_document_json(standalone):
+    from typer.testing import CliRunner
+
+    result = CliRunner().invoke(
+        run_cmd.app, ["--approval", "stream", "--output", "json", "hi"]
+    )
+    assert result.exit_code == 1
+    assert "requires stream-json output" in result.output
