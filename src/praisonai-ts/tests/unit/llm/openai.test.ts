@@ -57,7 +57,28 @@ describe('OpenAIService', () => {
 
       await openAIService.generateText('hi', '', 0.2);
 
-      expect(create.mock.calls[0][0].temperature).toBe(0.2);
+      expect(create.mock.calls[0][0]).toMatchObject({
+        temperature: 0.2,
+        reasoning_effort: 'none',
+      });
+    });
+
+    it('keeps Chat Completions function calling available on Luna', async () => {
+      const { create, client } = fakeClient();
+      jest.spyOn(openAIService as any, 'getClient').mockResolvedValue(client);
+
+      await openAIService.generateChat(
+        [{ role: 'user', content: 'Say hello' }],
+        0.7,
+        [{ type: 'function', function: { name: 'say_hello' } }],
+      );
+
+      expect(create.mock.calls[0][0]).toMatchObject({
+        model: 'gpt-6-luna',
+        reasoning_effort: 'none',
+        tools: [{ type: 'function', function: { name: 'say_hello' } }],
+      });
+      expect(create.mock.calls[0][0]).not.toHaveProperty('temperature');
     });
   });
 });
