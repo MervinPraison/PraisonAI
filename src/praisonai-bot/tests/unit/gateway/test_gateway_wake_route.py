@@ -6,6 +6,7 @@ also end dormancy so the idle loop re-arms.
 """
 
 import asyncio
+import hmac
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -76,9 +77,28 @@ def test_wake_route_resumes_dormant_gateway(monkeypatch, tmp_path):
     asyncio.run(scenario())
 
 
-def test_channel_inbound_ends_dormancy():
-    gateway = WebSocketGateway()
-    asyncio.run(gateway._quiesce("idle"))
-    assert gateway._is_dormant is True
-    gateway._record_channel_inbound("telegram")
-    assert gateway._is_dormant is False
+def test_verified_webhook_ends_dormancy(monkeypatch, tmp_path):
+    from praisonai_bot.bots.webhook import WebhookBot
+
+    async def scenario():
+        gateway, app = await _build(monkeypatch, tmp_path)
+        bot = WebhookBot(verify={"hmac": {"header": "X-Signature", "secret": "test-secret"}})
+        bot._dispatch = AsyncMock()
+        gateway._inject_routing_handler("demo", bot)
+        gateway._maybe_mount_shared_webhook("demo", bot)
+        await gateway._quiesce("idle")
+        body = b'{"action": "test"}'
+        signature = hmac.digest(b"test-secret", body, "sha256").hex()
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+            denied = await client.post("/webhooks/demo", content=body)
+            assert denied.status_code == 401
+            assert gateway._is_dormant
+            accepted = await client.post(
+                "/webhooks/demo", content=body, headers={"X-Signature": f"sha256={signature}"}
+            )
+        assert accepted.status_code == 200
+        assert not gateway._is_dormant
+        bot._dispatch.assert_awaited_once()
+
+    asyncio.run(scenario())

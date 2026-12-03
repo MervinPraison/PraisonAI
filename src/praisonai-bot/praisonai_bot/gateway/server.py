@@ -11081,11 +11081,11 @@ class WebSocketGateway:
         """
         gateway = self
 
-        # Some ingress channels (e.g. the generic ``webhook`` channel) dispatch
-        # internally through their own declarative routes + session manager and
-        # do not expose the ``on_message`` hook. For those, there is nothing to
-        # inject — skip rather than raise.
         if not hasattr(bot, "on_message"):
+            from praisonai_bot.bots.webhook import WebhookBot
+
+            if isinstance(bot, WebhookBot):
+                bot._on_inbound = lambda: self._record_channel_inbound(channel_name)
             return
 
         @bot.on_message
@@ -11260,12 +11260,16 @@ class WebSocketGateway:
             # dispatches its own turn (Issue #6717).
             await _handle_message(update, context)
 
-        async def _handle_message(update: Update, context: Any):
-            # Import the shared security pipeline from telegram.py
+        async def _accept_inbound(update: Update):
             from praisonai_bot.bots.telegram import process_inbound_telegram_message
-            
-            # Use shared security pipeline for consistent enforcement
+
             message = await process_inbound_telegram_message(update, bot)
+            if message:
+                self._record_channel_inbound(name)
+            return message
+
+        async def _handle_message(update: Update, context: Any):
+            message = await _accept_inbound(update)
             if not message:
                 return  # Message was dropped by security checks
 
@@ -11528,8 +11532,7 @@ class WebSocketGateway:
         async def handle_status(update: Update, context: Any):
             if not update.message:
                 return
-            from praisonai_bot.bots.telegram import process_inbound_telegram_message
-            if not await process_inbound_telegram_message(update, bot):
+            if not await _accept_inbound(update):
                 return
             await update.message.reply_text(bot._format_status())
 
@@ -11540,8 +11543,7 @@ class WebSocketGateway:
         async def _handle_new(update: Update, context: Any):
             if not update.message:
                 return
-            from praisonai_bot.bots.telegram import process_inbound_telegram_message
-            message = await process_inbound_telegram_message(update, bot)
+            message = await _accept_inbound(update)
             if not message:
                 return
             user_id = message.sender.user_id if message.sender else "unknown"
@@ -11564,8 +11566,7 @@ class WebSocketGateway:
         async def handle_help(update: Update, context: Any):
             if not update.message:
                 return
-            from praisonai_bot.bots.telegram import process_inbound_telegram_message
-            if not await process_inbound_telegram_message(update, bot):
+            if not await _accept_inbound(update):
                 return
             await update.message.reply_text(bot._format_help())
 
