@@ -8,6 +8,7 @@ session management, and real-time communication.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hashlib
 import inspect
 import logging
@@ -127,6 +128,7 @@ from praisonaiagents.session.protocols import SessionStoreProtocol
 from praisonaiagents.session.store import DefaultSessionStore
 
 logger = logging.getLogger(__name__)
+_active_stream_turn = contextvars.ContextVar("praisonai_gateway_stream_turn", default=None)
 
 
 from .unicode_utils import safe_error_message, safe_log_message, extract_root_cause_from_error
@@ -5087,7 +5089,6 @@ class WebSocketGateway:
 
         # Carry the turn's context into the worker so the admission gate's
         # human-wait hook (#5912) reaches a sync agent's approval wait.
-        import contextvars
         return await loop.run_in_executor(
             None, contextvars.copy_context().run, _call_sync
         )
@@ -5333,12 +5334,13 @@ class WebSocketGateway:
                 # guaranteeing "final" never overtakes trailing stream events.
                 relay_callback = None
                 relay_futures: List[Any] = []
+                stream_turn = object()
                 emitter = getattr(agent, 'stream_emitter', None)
                 if emitter is not None and (
                     client_id or self._session_observers.get(session.session_id)
                 ):
                     relay_callback = self._make_stream_relay(
-                        client_id, session, relay_futures
+                        client_id, session, relay_futures, stream_turn=stream_turn,
                     )
                     emitter.add_callback(relay_callback)
                 
@@ -5355,6 +5357,7 @@ class WebSocketGateway:
                 # this already-dequeued message instead of running it. Skipped
                 # here is accounted for by ``_abort_session`` (pending_cancelled).
                 _stop_sentinel = object()
+                stream_token = _active_stream_turn.set(stream_turn)
                 try:
                     gate = getattr(self, "_admission_gate", None)
                     if gate is not None and getattr(gate, "enabled", False):
@@ -5406,6 +5409,7 @@ class WebSocketGateway:
                         outcome_status = carried
                         turn_error = getattr(response, "error", None)
                 finally:
+                    _active_stream_turn.reset(stream_token)
                     # Always clean up the relay callback
                     if relay_callback and emitter is not None:
                         try:
@@ -5543,6 +5547,8 @@ class WebSocketGateway:
         client_id: str,
         session: "GatewaySession",
         pending: Optional[List[Any]] = None,
+        *,
+        stream_turn: Optional[object] = None,
     ) -> Callable:
         """Create a StreamCallback that relays events to a WS client.
 
@@ -5555,6 +5561,8 @@ class WebSocketGateway:
         loop = asyncio.get_running_loop()
 
         def _relay(event) -> None:
+            if stream_turn is not None and _active_stream_turn.get() is not stream_turn:
+                return
             try:
                 from praisonaiagents.streaming.events import StreamEventType
 

@@ -119,6 +119,47 @@ def _extract_final(frame: Dict[str, Any]) -> str | None:
     return None
 
 
+@pytest.mark.asyncio
+async def test_shared_agent_streams_each_turn_only_to_its_own_session():
+    from praisonaiagents.streaming.events import StreamEvent, StreamEventEmitter, StreamEventType
+
+    first_started = asyncio.Event()
+    second_emitted = asyncio.Event()
+
+    class Agent:
+        stream_emitter = StreamEventEmitter()
+
+        async def achat(self, content):
+            if content == "first":
+                first_started.set()
+                await second_emitted.wait()
+            self.stream_emitter.emit(StreamEvent(type=StreamEventType.DELTA_TEXT, content=content))
+            if content == "second":
+                second_emitted.set()
+            return content
+
+    agent = Agent()
+    gateway = WebSocketGateway(config=GatewayConfig(session_config=SessionConfig(persist=False)))
+    gateway._agents["a1"] = agent
+    first_client, second_client = _CaptureWS(), _CaptureWS()
+    gateway._clients.update(first=first_client, second=second_client)
+    first = gateway.create_session("a1", client_id="first")
+    second = gateway.create_session("a1", client_id="second")
+    gateway._client_sessions.update(first=first.session_id, second=second.session_id)
+    await first.queue_message("first")
+    await second.queue_message("second")
+
+    async def run_second():
+        await first_started.wait()
+        await gateway._run_session_queue(second, agent, "second")
+
+    await asyncio.wait_for(asyncio.gather(
+        gateway._run_session_queue(first, agent, "first"), run_second(),
+    ), timeout=5)
+    assert [token for frame in first_client.sent if (token := _extract_token(frame))] == ["first"]
+    assert [token for frame in second_client.sent if (token := _extract_token(frame))] == ["second"]
+
+
 @pytest.mark.parametrize("persist", [False, True])
 def test_explicit_close_session_closes_executing_session_and_returns_true(
     persist: bool, tmp_path
