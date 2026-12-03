@@ -107,13 +107,13 @@ async def test_tool_history_survives_followup_and_resume(tmp_path, as_async):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("as_async", [False, True], ids=["sync", "async"])
-async def test_guardrail_retry_commits_only_the_accepted_tool_turns(tmp_path, monkeypatch, as_async):
+async def test_guardrail_retry_reuses_the_rejected_tool_turns(tmp_path, monkeypatch, as_async):
+    """The retry keeps the tool round, so the model does not run the tool again."""
     def validate(output):
         return (False, "Try the right order") if output.raw == "Wrong" else (True, output)
 
     client = _ScriptedClient(
-        _response(call_id="rejected", order_id="41"), _response("Wrong"),
-        _response(call_id="accepted"), _response("Correct"),
+        _response(call_id="rejected", order_id="41"), _response("Wrong"), _response("Correct"),
     )
     store = DefaultSessionStore(session_dir=str(tmp_path))
     agent = _agent(
@@ -123,11 +123,53 @@ async def test_guardrail_retry_commits_only_the_accepted_tool_turns(tmp_path, mo
     monkeypatch.setattr(agent, "_guardrail_retry_delay", lambda attempt: 0)
 
     assert await _chat(agent, "Where is order 42?", as_async) == "Correct"
+    # The retry request replays the rejected tool call and its result, followed
+    # by the rejected answer and the validator's reason.
+    retry_request = client.requests[-1]
+    assert [msg["role"] for msg in retry_request if msg["role"] != "system"] == [
+        "user", "assistant", "tool", "assistant", "user",
+    ]
+    tool_turn = next(msg for msg in retry_request if msg["role"] == "tool")
+    tool_call_turn = next(msg for msg in retry_request if msg.get("tool_calls"))
+    assert tool_call_turn["tool_calls"][0]["id"] == "rejected"
+    assert tool_turn["tool_call_id"] == "rejected"
+    assert "tracking=1Z999(41)" in tool_turn["content"]
+
+    # Only the approved answer is committed, but it keeps the tool round it was
+    # derived from instead of dropping the evidence after the retry.
     for history in (agent.chat_history, store.get_chat_history("guardrail-history")):
         assert [msg["role"] for msg in history] == ["user", "assistant", "tool", "assistant"]
-        assert history[1]["tool_calls"][0]["id"] == "accepted"
-        assert history[2]["tool_call_id"] == "accepted"
+        assert history[1]["tool_calls"][0]["id"] == "rejected"
+        assert history[2]["tool_call_id"] == "rejected"
         assert history[3]["content"] == "Correct"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_async", [False, True], ids=["sync", "async"])
+async def test_guardrail_retry_appends_its_own_tool_turns(tmp_path, monkeypatch, as_async):
+    """A retry that runs a tool keeps the rejected round instead of replacing it."""
+    def validate(output):
+        return (False, "Try again") if output.raw == "Wrong" else (True, output)
+
+    client = _ScriptedClient(
+        _response(call_id="rejected", order_id="41"), _response("Wrong"),
+        _response(call_id="accepted"), _response("Correct"),
+    )
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    agent = _agent(
+        client, "guardrail-append", store,
+        guardrails=GuardrailConfig(validator=validate, max_retries=1),
+    )
+    monkeypatch.setattr(agent, "_guardrail_retry_delay", lambda attempt: 0)
+
+    assert await _chat(agent, "Where is order 42?", as_async) == "Correct"
+    history = agent.chat_history
+    assert [msg["role"] for msg in history] == [
+        "user", "assistant", "tool", "assistant", "tool", "assistant",
+    ]
+    assert [msg["tool_call_id"] for msg in history if msg["role"] == "tool"] == [
+        "rejected", "accepted",
+    ]
 
 
 def test_sync_reflection_persists_the_tool_exchange(tmp_path):
