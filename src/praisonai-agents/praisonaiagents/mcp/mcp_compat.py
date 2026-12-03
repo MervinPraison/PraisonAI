@@ -9,9 +9,24 @@ Per MCP specification, clients wanting to support older servers should:
 1. Attempt POST to server URL with InitializeRequest
 2. If it fails with 400, 404, or 405, fall back to legacy SSE
 3. Issue GET to server URL expecting SSE stream with endpoint event
+
+.. deprecated::
+    This module has no production consumer and will be removed in a future
+    release. The MCP client selects its transport with
+    ``praisonaiagents.mcp.mcp_transport.get_transport_type``, which is the
+    single source of truth for URL-based transport classification.
 """
 
+import warnings
 from typing import Optional
+
+warnings.warn(
+    "praisonaiagents.mcp.mcp_compat is deprecated and will be removed in a "
+    "future release; use praisonaiagents.mcp.mcp_transport.get_transport_type "
+    "for transport classification.",
+    DeprecationWarning,
+    stacklevel=2,
+)
 
 
 def detect_transport_support(

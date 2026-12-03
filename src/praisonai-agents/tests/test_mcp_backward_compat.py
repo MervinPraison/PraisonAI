@@ -31,8 +31,16 @@ class TestLegacySSESupport:
 
 
 class TestTransportNegotiation:
-    """Test automatic transport negotiation."""
-    
+    """Test the deprecated mcp_compat helpers (kept for one deprecation cycle)."""
+
+    def test_mcp_compat_import_emits_deprecation_warning(self):
+        """Importing mcp_compat warns and points to mcp_transport."""
+        import importlib
+        import praisonaiagents.mcp.mcp_compat as mcp_compat
+
+        with pytest.warns(DeprecationWarning, match="mcp_transport.get_transport_type"):
+            importlib.reload(mcp_compat)
+
     def test_detect_streamable_http_support(self):
         """Test detection of Streamable HTTP support."""
         from praisonaiagents.mcp.mcp_compat import detect_transport_support
