@@ -14,12 +14,23 @@ import os
 import asyncio
 import contextvars
 import threading
+from contextlib import contextmanager
+from dataclasses import dataclass
 
 
 # Shared lazy display helpers (cached, thread-safe; avoid circular imports)
 from ._lazy_display import _get_console, _get_live, _get_display_functions
+from .turn_lock import serial_aturn
 
 logger = logging.getLogger(__name__)
+_PLANNING_FAILED = "planning_failed"
+_planned_turn_block = contextvars.ContextVar("praisonai_planned_turn_block", default=None)
+
+
+@dataclass
+class _PlannedTurn:
+    agent: object
+    blocked: bool = False
 
 # A tool's compact model-facing view (ToolResult.model_output / to_model_output),
 # resolved from the raw result in _execute_tool_async_impl and swapped in by
@@ -205,7 +216,7 @@ class ExecutionMixin:
         kwargs.pop('stream', None)
         if getattr(self, 'backend', None) is None:
             prompt = await _expand_prompt_variables_async(prompt)
-        return await self.achat(prompt, **kwargs)
+        return await self._aexecute_run_prompt(prompt, **kwargs)
 
     async def astart(self, prompt: Optional[str] = None, **kwargs) -> Union[str, "BaseModel", Any, None]:
         """Async version of start() - interactive, streaming-aware.
@@ -323,6 +334,20 @@ class ExecutionMixin:
                 stream_requested = sys.stdout.isatty()
         
         kwargs['stream'] = stream_requested
+        return await self._aexecute_run_prompt(prompt, **kwargs)
+
+    async def _aexecute_run_prompt(self, prompt, **kwargs):
+        # Initial async parity covers planning with the Agent's native model.
+        if (
+            self.planning
+            and getattr(self, 'backend', None) is None
+            and getattr(self, '_cli_backend', None) is None
+            and not self._using_custom_llm
+            and getattr(self, "_use_unified_llm_dispatch", True)
+            and not self.planning_tools
+            and getattr(self._planning_config, "llm", None) in (None, "", self.llm)
+        ):
+            return await self._astart_with_planning(prompt, **kwargs)
         return await self.achat(prompt, **kwargs)
 
     @staticmethod
@@ -399,8 +424,9 @@ class ExecutionMixin:
         the LLM ``finish_reason``/refusal signal — in which case the specific,
         actionable terminal reason (``content_filtered | refused |
         length_truncated``) is surfaced instead of a silent empty ``completed``.
-        Any other stop reason (``completed``/``max_steps``/unknown) preserves the
-        existing ``completed`` semantics, so behaviour is unchanged on success.
+        A failed planned turn also keeps its failure classification. Other
+        stop reasons (``completed``/``max_steps``/unknown) preserve the existing
+        ``completed`` semantics.
         """
         from .run_outcome import RunOutcome, PROVIDER_BLOCK_REASONS
         output = str(result) if result is not None else None
@@ -415,6 +441,8 @@ class ExecutionMixin:
             reason = None
         if reason in PROVIDER_BLOCK_REASONS:
             return RunOutcome(reason=reason, output=output)
+        if reason == _PLANNING_FAILED:
+            return RunOutcome.from_exception(self._last_error, output=output)
         return RunOutcome.completed(output=output)
 
     def run(self, prompt: str, **kwargs: Any) -> Optional[Union[str, "BaseModel"]]:
@@ -731,6 +759,117 @@ class ExecutionMixin:
             )
         return self._planning_agent
 
+    @serial_aturn
+    async def _astart_with_planning(self, prompt: str, **kwargs):
+        """Own cancellation for planning and all the turns it starts."""
+        explicit = kwargs.get("cancel_token") is not None
+        source = kwargs["cancel_token"] if explicit else getattr(self, "interrupt_controller", None)
+        cancel = self._turn_cancel_token(source, explicit=explicit)
+        if cancel is not None:
+            kwargs["cancel_token"] = cancel
+        try:
+            return await self._aexecute_plan(prompt, cancel, **kwargs)
+        finally:
+            if cancel is not None:
+                if cancel.timed_out:
+                    self._last_stop_reason = "timeout"
+                cancel.close()
+
+    def _mark_planned_turn_blocked(self):
+        state = _planned_turn_block.get()
+        if state is not None and state.agent is self:
+            state.blocked = True
+
+    @contextmanager
+    def _track_planned_turn(self):
+        state = _PlannedTurn(self)
+        token = _planned_turn_block.set(state)
+        try:
+            yield state
+        finally:
+            _planned_turn_block.reset(token)
+
+    async def _aexecute_plan(self, prompt, cancel, **kwargs):
+        from .run_outcome import PROVIDER_BLOCK_REASONS, classify_finish_reason
+
+        def check_cancelled():
+            if cancel is not None:
+                cancel.check()
+
+        def failed(result, message):
+            self._last_stop_reason = _PLANNING_FAILED
+            self._last_error = self._last_error or RuntimeError(message)
+            return result
+
+        async def execute_prompt(step_prompt):
+            self._last_error = None
+            with self._track_planned_turn() as turn:
+                result = await self.achat(step_prompt, **kwargs)
+            check_cancelled()
+            if self.last_stop_reason not in PROVIDER_BLOCK_REASONS:
+                if turn.blocked:
+                    return failed(result, "A planned turn was blocked by a guardrail or hook")
+                if result is None:
+                    return failed(result, "A planned turn did not complete")
+            return result
+
+        check_cancelled()
+        self._last_stop_reason = "completed"
+        self._last_error = None
+        planning_prompt = self._resolve_skill_invocation(prompt)
+        allowed, planning_prompt = await self._aprepare_guarded_prompt(planning_prompt)
+        check_cancelled()
+        if not allowed:
+            return failed(planning_prompt, "The planning input was blocked by a guardrail")
+        allowed, planning_prompt = await self._aprepare_before_agent_prompt(planning_prompt, kwargs.get("tools"))
+        check_cancelled()
+        if not allowed:
+            return failed(None, "The planning input was blocked by a BEFORE_AGENT hook")
+        planner = self._get_planning_agent()
+        planner_prompt = planner._format_planning_prompt(planning_prompt, [self], None, None)
+        with self._track_planned_turn() as turn:
+            completion = await self._achat_completion_with_retry_dispatch(
+                messages=[{"role": "user", "content": planner_prompt}],
+                tools=[],
+                stream=False,
+                emit_events=False,
+                cancel_token=cancel,
+            )
+        check_cancelled()
+        choices = getattr(completion, "choices", None)
+        if choices:
+            choice = choices[0]
+            reason = classify_finish_reason(
+                getattr(choice, "finish_reason", None),
+                getattr(getattr(choice, "message", None), "refusal", None),
+            )
+            if reason in PROVIDER_BLOCK_REASONS:
+                self._last_stop_reason = reason
+                return None
+        response = self._extract_llm_response_content(completion)
+        if turn.blocked or not response:
+            return failed(None, "The planning model did not produce a plan")
+
+        plan = planner._parse_plan_response(response)
+        if not plan.steps:
+            return failed(None, "The planning model returned an empty plan")
+
+        results = []
+        context = ""
+        for i, step in enumerate(plan.steps, start=1):
+            step_prompt = step.description
+            if context:
+                step_prompt = f"{step.description}\n\nContext from previous steps:\n{context}"
+            result = await execute_prompt(step_prompt)
+            if self.last_stop_reason in (*PROVIDER_BLOCK_REASONS, _PLANNING_FAILED):
+                return result
+            results.append({"step": i, "description": step.description, "result": result})
+            context += f"\n\nStep {i} result: {result if result else 'No result'}"
+
+        if len(results) == 1:
+            return results[0]["result"]
+        return await execute_prompt(self._planning_compilation_prompt(results))
+
     def _start_with_planning(self, prompt: str, **kwargs):
         """Execute with planning mode - creates plan then executes each step."""
         from rich.console import Console
@@ -792,13 +931,20 @@ class ExecutionMixin:
         
         # Compile all results into a comprehensive final output
         if len(results) > 1:
-            # Create a compilation prompt
-            all_results_text = "\n\n".join([
-                f"## Step {r['step']}: {r['description']}\n\n{r['result']}" 
-                for r in results
-            ])
-            
-            compilation_prompt = f"""You are tasked with compiling a comprehensive, detailed report from the following research steps.
+            console.print("\n[bold blue]📝 COMPILING FINAL REPORT[/bold blue]")
+            console.print("[dim]Creating comprehensive output from all steps...[/dim]\n")
+            return self.chat(self._planning_compilation_prompt(results), **kwargs)
+
+        # Return the single result if only one step
+        return results[0]["result"] if results else None
+
+    @staticmethod
+    def _planning_compilation_prompt(results):
+        all_results_text = "\n\n".join(
+            f"## Step {r['step']}: {r['description']}\n\n{r['result']}"
+            for r in results
+        )
+        return f"""You are tasked with compiling a comprehensive, detailed report from the following research steps.
 
 IMPORTANT: Write a DETAILED and COMPREHENSIVE report. Do NOT summarize or compress the information. 
 Include ALL relevant details, data, statistics, and findings from each step.
@@ -816,15 +962,6 @@ Organize the information logically with clear sections and subsections.
 5. Make it comprehensive and detailed
 
 Write the complete compiled report:"""
-            
-            console.print("\n[bold blue]📝 COMPILING FINAL REPORT[/bold blue]")
-            console.print("[dim]Creating comprehensive output from all steps...[/dim]\n")
-            
-            final_result = self.chat(compilation_prompt, **kwargs)
-            return final_result
-        
-        # Return the single result if only one step
-        return results[0]["result"] if results else None
 
     def switch_model(self, new_model: str) -> None:
         """

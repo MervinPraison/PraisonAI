@@ -65,6 +65,18 @@ def test_achat_delegates_to_cli_backend():
     assert len(backend.calls) == 1
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry_point", ["arun", "astart"])
+async def test_async_run_with_planning_preserves_cli_backend(entry_point):
+    backend = SpyBackend()
+    agent = _agent(backend, planning=True)
+    agent._get_planning_agent = Mock(side_effect=AssertionError("local planner was used"))
+
+    assert await getattr(agent, entry_point)("banana") == "from-cli"
+    assert [call["prompt"] for call in backend.calls] == ["banana"]
+    agent._get_planning_agent.assert_not_called()
+
+
 def test_chat_inside_running_loop_delegates():
     backend = SpyBackend()
     agent = _agent(backend)

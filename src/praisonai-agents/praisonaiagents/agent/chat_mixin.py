@@ -3729,6 +3729,7 @@ Your Role: {self.role}"""
                     None,
                 ) or "Blocked by hook"
                 logger.warning(f"Agent {self.name} LLM request blocked by BEFORE_LLM hook: {_block_reason}")
+                self._mark_planned_turn_blocked()
                 return f"[LLM request blocked by hook: {_block_reason}]"
             # Adopt any BEFORE_LLM hook mutations (e.g. PII redactor).
             messages = before_llm_input.messages
@@ -5047,22 +5048,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             except Exception as e:
                 logger.warning(f"Steering check failed, continuing without steering: {e}")
 
-        # Input-side validators may perform blocking LLM calls. Keep them off
-        # the event loop, before any backend/LLM dispatch, just like tool guards.
-        if hasattr(self, '_validate_input_with_guardrail'):
-            _input_guard = self._guardrail_fn
-            if (_input_guard is None or not hasattr(_input_guard, "validate_input")
-                    or getattr(_input_guard, "_praison_output_only", False)):
-                _in_ok, _in_prompt, _in_err = self._validate_input_with_guardrail(prompt)
-            else:
-                _in_ok, _in_prompt, _in_err = await asyncio.to_thread(
-                    self._validate_input_with_guardrail, prompt
-                )
-            if not _in_ok:
-                logger.warning(f"Agent {self.name}: input blocked by guardrail: {_in_err}")
-                self._last_guardrail_error = _in_err
-                return self._guardrail_blocked_message(_in_err)
-            prompt = _in_prompt
+        allowed, prompt = await self._aprepare_guarded_prompt(prompt)
+        if not allowed:
+            return prompt
 
         # Check if external managed backend is configured (async parity with the
         # sync chat() path). Without this the configured backend is silently
@@ -5195,6 +5183,51 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 self._last_stop_reason = "timeout"
                             _cancel.close()
 
+    async def _aprepare_guarded_prompt(self, prompt):
+        """Apply input validation before dispatch, offloading blocking guards."""
+        if not hasattr(self, "_validate_input_with_guardrail"):
+            return True, prompt
+        guard = self._guardrail_fn
+        if (
+            guard is None
+            or not hasattr(guard, "validate_input")
+            or getattr(guard, "_praison_output_only", False)
+        ):
+            allowed, guarded_prompt, error = self._validate_input_with_guardrail(prompt)
+        else:
+            allowed, guarded_prompt, error = await asyncio.to_thread(
+                self._validate_input_with_guardrail, prompt
+            )
+        if allowed:
+            return True, guarded_prompt
+        logger.warning("Agent %s: input blocked by guardrail: %s", self.name, error)
+        self._last_guardrail_error = error
+        return False, self._guardrail_blocked_message(error)
+
+    async def _aprepare_before_agent_prompt(self, prompt, tools=None):
+        from ..hooks import BeforeAgentInput, HookEvent
+
+        if not self._hook_runner.registry.has_hooks(HookEvent.BEFORE_AGENT):
+            return True, prompt
+        hook_input = BeforeAgentInput(
+            session_id=getattr(self, "_session_id", "default"),
+            cwd=os.getcwd(),
+            event_name=HookEvent.BEFORE_AGENT,
+            timestamp=str(time.time()),
+            agent_name=self.name,
+            prompt=prompt if isinstance(prompt, str) else str(prompt),
+            conversation_history=self.chat_history,
+            tools_available=[tool.__name__ if hasattr(tool, "__name__") else str(tool) for tool in (tools or self.tools)],
+        )
+        results = await self._hook_runner.execute(HookEvent.BEFORE_AGENT, hook_input)
+        if self._hook_runner.is_blocked(results):
+            logger.warning("Agent %s execution blocked by BEFORE_AGENT hook", self.name)
+            return False, prompt
+        for result in results:
+            if result.output and result.output.modified_input and "prompt" in result.output.modified_input:
+                prompt = result.output.modified_input["prompt"]
+        return True, prompt
+
     async def _achat_impl(self, prompt, temperature, tools, output_json, output_pydantic, reasoning_steps, stream, task_name, task_description, task_id, config, force_retrieval, skip_retrieval, attachments, _trace_emitter, tool_choice=None, seed=None, cancel_token=None):
         """Internal async chat implementation (extracted for trace wrapping)."""
         # Clear any stale per-turn ownership list from a prior turn on this task
@@ -5227,29 +5260,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # IMPORTANT: Original text 'prompt' is stored in history, attachments are NOT
         llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments and cli_backend is None else prompt
         
-        # Trigger BEFORE_AGENT hook (only build the input if a hook is actually registered)
-        from ..hooks import HookEvent, BeforeAgentInput
-        if self._hook_runner.registry.has_hooks(HookEvent.BEFORE_AGENT):
-            before_agent_input = BeforeAgentInput(
-                session_id=getattr(self, '_session_id', 'default'),
-                cwd=os.getcwd(),
-                event_name=HookEvent.BEFORE_AGENT,
-                timestamp=str(time.time()),
-                agent_name=self.name,
-                prompt=prompt if isinstance(prompt, str) else str(prompt),
-                conversation_history=self.chat_history,
-                tools_available=[t.__name__ if hasattr(t, '__name__') else str(t) for t in (tools or self.tools)]
-            )
-            hook_results = await self._hook_runner.execute(HookEvent.BEFORE_AGENT, before_agent_input)
-            if self._hook_runner.is_blocked(hook_results):
-                logger.warning(f"Agent {self.name} execution blocked by BEFORE_AGENT hook")
-                return None
-
-            # Update prompt if modified by hooks
-            for res in hook_results:
-                if res.output and res.output.modified_input and "prompt" in res.output.modified_input:
-                    prompt = res.output.modified_input["prompt"]
-                    llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments and cli_backend is None else prompt
+        allowed, hooked_prompt = await self._aprepare_before_agent_prompt(prompt, tools)
+        if not allowed:
+            return None
+        if hooked_prompt is not prompt:
+            prompt = hooked_prompt
+            llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments and cli_backend is None else prompt
 
         if cli_backend is not None:
             return await self._chat_via_cli_backend(
