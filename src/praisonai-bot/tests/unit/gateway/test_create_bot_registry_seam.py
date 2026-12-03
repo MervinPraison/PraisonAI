@@ -82,6 +82,26 @@ def test_empty_channel_prompt_hint_opts_out():
     assert "DEFAULT-HINT-7014" not in (bot.agent.backstory or "")
 
 
+@pytest.mark.parametrize("hint", ["", "Use plain text.", None, 123])
+def test_gateway_loader_validates_channel_prompt_hint(tmp_path, hint):
+    import yaml
+
+    payload = {
+        "agents": {"default": {"instructions": "Help the user."}},
+        "channels": {"telegram": {"token": "test-token", "system_prompt_hint": hint}},
+    }
+    config_path = tmp_path / "gateway.yaml"
+    config_path.write_text(yaml.safe_dump(payload), encoding="utf-8")
+
+    for source in (config_path, payload):
+        if isinstance(hint, int):
+            with pytest.raises(ValueError, match="system_prompt_hint"):
+                WebSocketGateway.load_gateway_config(source)
+        else:
+            loaded = WebSocketGateway.load_gateway_config(source)
+            assert loaded["channels"]["telegram"]["system_prompt_hint"] == hint
+
+
 def test_builtin_channel_default_hint_reaches_agent_prompt():
     """Issue #7014: a built-in channel injects its default hint, once."""
     from praisonai_bot.bots._registry import _BUILTIN_PROMPT_HINTS

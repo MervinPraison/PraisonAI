@@ -181,6 +181,19 @@
           "title": "Group Policy",
           "type": "string"
         },
+        "system_prompt_hint": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Override the gateway channel prompt hint. An empty string disables it.",
+          "title": "System Prompt Hint"
+        },
         "allow_silence": {
           "default": false,
           "title": "Allow Silence",

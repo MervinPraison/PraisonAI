@@ -10830,18 +10830,17 @@ class WebSocketGateway:
         across hot-reload / re-clone). Deterministic ordering (single trailing
         append) keeps the prompt prefix cache-stable.
         """
-        if isinstance(override, str):
-            hint = override.strip()
-        else:
+        if override is None:
             try:
                 from praisonai_bot.bots._registry import get_channel_system_prompt_hint
 
-                hint = (get_channel_system_prompt_hint(channel_type) or "").strip()
+                override = get_channel_system_prompt_hint(channel_type)
             except Exception as exc:  # pragma: no cover — defensive, optional seam
                 logger.debug(
                     "Channel prompt-hint lookup skipped for %r: %s", channel_type, exc
                 )
                 return
+        hint = override.strip() if isinstance(override, str) else ""
         if not hint:
             return
         backstory = getattr(agent, "backstory", "") or ""
@@ -10895,7 +10894,7 @@ class WebSocketGateway:
         # prompt-cache-stable. Built-ins ship defaults (Issue #7014); a
         # per-channel ``system_prompt_hint`` in gateway.yaml overrides ("" opts out).
         self._inject_channel_prompt_hint(
-            agent, channel_type, (ch_cfg or {}).get("system_prompt_hint")
+            agent, channel_type, ch_cfg.get("system_prompt_hint")
         )
 
         if ch_cfg.get("allow_shell"):
