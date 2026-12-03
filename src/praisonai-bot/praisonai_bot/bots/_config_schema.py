@@ -248,6 +248,10 @@ class StreamingConfigSchema(BaseModel):
     # of being silently dropped by the schema. Off by default.
     activity_status: Optional[Dict[str, Any]] = None
     activity_phrases: Optional[Dict[str, str]] = None
+    show_todos: bool = Field(
+        default=False,
+        description="Show transient task text for Telegram, Discord, or Slack bot start.",
+    )
     
     @field_validator("mode")
     @classmethod
