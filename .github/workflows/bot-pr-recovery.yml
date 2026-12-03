@@ -4,7 +4,7 @@ name: Bot PR Recovery
 
 on:
   schedule:
-    - cron: '*/15 * * * *'
+    - cron: '0 * * * *'
   workflow_dispatch:
     inputs:
       pr_number:
@@ -22,6 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          sparse-checkout: .github
           persist-credentials: false
 
       - name: Find and kick stalled bot PRs

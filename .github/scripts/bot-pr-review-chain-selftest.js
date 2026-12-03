@@ -11,13 +11,16 @@ function assert(name, cond) {
   }
 }
 
-assert('chainKickPosted requires both markers', chain.chainKickPosted([
+assert('chainKickPosted satisfied by coderabbit alone by default (Qodo paused)', chain.chainKickPosted([
+  { user: { login: 'MervinPraison' }, body: '@coderabbitai review' },
+]));
+assert('chainKickPosted requires both markers when Qodo enabled', chain.chainKickPosted([
   { user: { login: 'MervinPraison' }, body: '@coderabbitai review' },
   { user: { login: 'MervinPraison' }, body: '/review' },
-]));
-assert('chainKickPosted false with only coderabbit', !chain.chainKickPosted([
+], { enableQodo: true }));
+assert('chainKickPosted false with only coderabbit when Qodo enabled', !chain.chainKickPosted([
   { user: { login: 'MervinPraison' }, body: '@coderabbitai review' },
-]));
+], { enableQodo: true }));
 assert('coderabbitKickPosted detects coderabbit', chain.coderabbitKickPosted([
   { user: { login: 'MervinPraison' }, body: '@coderabbitai review' },
 ]));
@@ -31,4 +34,18 @@ assert('bot PR author match', chain.isBotOpenedPr({ user: { login: 'praisonai-tr
 assert('generic bot type match', chain.isBotOpenedPr({ user: { login: 'my-bot', type: 'Bot' } }));
 assert('human author excluded', !chain.isBotOpenedPr({ user: { login: 'MervinPraison', type: 'User' } }));
 
-process.exit(failed ? 1 : 0);
+(async () => {
+  const posted = [];
+  const fakeGh = {
+    rest: {
+      issues: {
+        createComment: async ({ body }) => { posted.push(body); },
+      },
+    },
+  };
+  const res = await chain.kickReviewChain(fakeGh, 'MervinPraison', 'PraisonAI', 1, null, []);
+  assert('kickReviewChain posts only coderabbit by default', res.kicked && res.coderabbit && !res.qodo && posted.length === 1 && posted[0] === '@coderabbitai review');
+  const res2 = await chain.kickReviewChain(fakeGh, 'MervinPraison', 'PraisonAI', 1, null, [{ user: { login: 'MervinPraison' }, body: '@coderabbitai review' }]);
+  assert('kickReviewChain skips when coderabbit already posted', !res2.kicked && res2.reason === 'already_kicked');
+  process.exit(failed ? 1 : 0);
+})();
