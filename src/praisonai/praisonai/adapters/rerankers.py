@@ -329,6 +329,10 @@ class AssetFeedReranker:
     scores are merged: every candidate is scored and ``top_k`` applies to the
     merged ranking.
 
+    The service receives the query and candidate documents. AssetFeed may
+    retain requests paid for with free-plan credits for up to 24 months and
+    use them for model training. See https://assetfeed.com/inference-data-policy.
+
     Entry point (the adapter is registered by ``register_default_adapters``)::
 
         from praisonai.adapters import register_default_adapters
@@ -375,8 +379,8 @@ class AssetFeedReranker:
         scored = []
         for start in range(0, len(documents), self.MAX_DOCUMENTS):
             batch = documents[start:start + self.MAX_DOCUMENTS]
-            for r in self._rerank_batch(query, batch, top_k):
-                scored.append((start + r["index"], r["relevance_score"]))
+            for index, score in self._rerank_batch(query, batch, top_k):
+                scored.append((start + index, score))
         # Scores of one model and query are comparable across batches.
         scored.sort(key=lambda x: x[1], reverse=True)
         if top_k:
@@ -386,17 +390,26 @@ class AssetFeedReranker:
             for i, score in scored
         ]
 
-    def _rerank_batch(self, query: str, documents: List[str], top_k: Optional[int]) -> List[dict]:
+    def _rerank_batch(
+        self, query: str, documents: List[str], top_k: Optional[int]
+    ) -> list[tuple[int, float]]:
         """One API request for at most MAX_DOCUMENTS documents."""
         import json
+        import math
         import urllib.error
         import urllib.request
 
+        class RejectRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                # Send the query, documents, and credential to the fixed endpoint only.
+                return None
+
+        top_n = min(top_k, len(documents)) if top_k is not None else len(documents)
         payload = {
             "model": self.model,
             "query": query,
             "documents": documents,
-            "top_n": min(top_k, len(documents)) if top_k else len(documents),
+            "top_n": top_n,
         }
         # The API rejects the default Python-urllib User-Agent.
         request = urllib.request.Request(
@@ -410,9 +423,10 @@ class AssetFeedReranker:
             },
             method="POST",
         )
+        opener = urllib.request.build_opener(RejectRedirect())
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                body = json.loads(response.read().decode("utf-8"))
+            with opener.open(request, timeout=self.timeout) as response:
+                body = json.load(response)
         except urllib.error.HTTPError as e:
             hint = {
                 401: "invalid or missing API key (https://assetfeed.com/api-keys)",
@@ -420,7 +434,27 @@ class AssetFeedReranker:
                 429: "rate limit exceeded, retry later",
             }.get(e.code, e.reason)
             raise RuntimeError(f"AssetFeed rerank failed (HTTP {e.code}): {hint}") from e
-        return body["results"]
+        except (UnicodeError, ValueError) as e:
+            raise RuntimeError("AssetFeed rerank returned invalid JSON") from e
+
+        results = body.get("results") if isinstance(body, dict) else None
+        if not isinstance(results, list) or len(results) != top_n:
+            raise RuntimeError(f"AssetFeed rerank expected {top_n} results for a batch")
+
+        seen_indices: set[int] = set()
+        ranked = []
+        for result in results:
+            if not isinstance(result, dict):
+                raise RuntimeError("AssetFeed rerank returned an invalid result")
+            index = result.get("index")
+            if type(index) is not int or not 0 <= index < len(documents) or index in seen_indices:
+                raise RuntimeError("AssetFeed rerank returned an invalid or duplicate batch index")
+            score = result.get("relevance_score")
+            if type(score) not in (int, float) or (isinstance(score, float) and not math.isfinite(score)):
+                raise RuntimeError("AssetFeed rerank returned an invalid relevance score")
+            seen_indices.add(index)
+            ranked.append((index, score))
+        return ranked
 
     async def arerank(
         self,
