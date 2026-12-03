@@ -659,13 +659,18 @@ async def test_native_wake_keeps_only_visible_deferred_tool_results(monkeypatch,
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("wake_reply", ["NO_REPLY", "wake update"])
-async def test_cli_wake_commits_only_visible_history(monkeypatch, tmp_path, wake_reply):
+@pytest.mark.parametrize("wake_first", [False, True])
+async def test_cli_wake_preserves_visible_history_and_resume_state(
+    monkeypatch, tmp_path, wake_reply, wake_first,
+):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
-    replies = iter(["prior answer", wake_reply])
+    replies = iter([wake_reply, "attended answer"] if wake_first else ["attended answer", wake_reply])
+    bindings = []
 
     class Backend:
         async def execute(self, prompt, **kwargs):
+            bindings.append(kwargs["session"])
             return CliBackendResult(content=next(replies))
 
         async def stream(self, prompt, **kwargs):
@@ -675,15 +680,23 @@ async def test_cli_wake_commits_only_visible_history(monkeypatch, tmp_path, wake
         instructions="Check for updates", output="silent", rules=False,
         model=ScriptedModel([]), cli_backend=Backend(),
     )
-    assert agent.chat("prior question") == "prior answer"
+    if not wake_first:
+        assert await agent.achat("attended question") == "attended answer"
     executor, delivered, _ = scheduler_for(agent)
 
     job = Job(delivery=Delivery())
     result = await executor._execute_one(job)
 
     assert result.status == "succeeded"
-    expected = ["prior question", "prior answer"]
+    attended = ["attended question", "attended answer"]
+    expected = [] if wake_first else attended.copy()
     if wake_reply != "NO_REPLY":
         expected.extend([job.message, wake_reply])
+    if wake_first:
+        assert await agent.achat("attended question") == "attended answer"
+        expected.extend(attended)
+
+    assert bindings[0].session_id == bindings[1].session_id, bindings
+    assert [binding.is_resume for binding in bindings] == [False, True]
     assert delivered == ([] if wake_reply == "NO_REPLY" else [wake_reply])
     assert [message["content"] for message in agent.chat_history] == expected

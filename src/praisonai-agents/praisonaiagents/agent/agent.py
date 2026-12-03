@@ -6735,6 +6735,20 @@ Answer:"""
         # Pass runtime instance directly to avoid mutating shared state
         return await self._chat_via_cli_backend(prompt=prompt, cli_backend=runtime_instance, **kwargs)
     
+    def _cli_backend_session_state(
+        self, session_id: Optional[str],
+    ) -> tuple[str, set[str], dict[str, asyncio.Lock]]:
+        """Get the runtime session state shared by this agent's delegated turns."""
+        started_sessions = getattr(self, "_cli_backend_sessions_started", None)
+        if started_sessions is None:
+            started_sessions = set()
+            self._cli_backend_sessions_started = started_sessions
+        session_locks = getattr(self, "_cli_backend_session_locks", None)
+        if session_locks is None:
+            session_locks = {}
+            self._cli_backend_session_locks = session_locks
+        return session_id or f"agent-{self.agent_id}", started_sessions, session_locks
+
     async def _chat_via_cli_backend(self, prompt: str, cli_backend: Any = None, **kwargs) -> Optional[str]:
         """Chat implementation using CLI backend delegation.
         
@@ -6762,18 +6776,12 @@ Answer:"""
             # has already delegated a turn for is a resume: the backend then
             # continues the CLI-side conversation (and skips re-sending the
             # system prompt where configured) instead of starting fresh.
-            session_id = getattr(self, '_session_id', None) or f"agent-{self.agent_id}"
-            started_sessions = getattr(self, '_cli_backend_sessions_started', None)
-            if started_sessions is None:
-                started_sessions = set()
-                self._cli_backend_sessions_started = started_sessions
+            session_id, started_sessions, session_locks = self._cli_backend_session_state(
+                self._session_id,
+            )
             # Serialise session establishment per session id: without the
             # lock, concurrent turns could both observe "not started" and
             # spawn two fresh CLI conversations for one session.
-            session_locks = getattr(self, '_cli_backend_session_locks', None)
-            if session_locks is None:
-                session_locks = {}
-                self._cli_backend_session_locks = session_locks
             session_lock = session_locks.setdefault(session_id, asyncio.Lock())
             try:
                 await session_lock.acquire()

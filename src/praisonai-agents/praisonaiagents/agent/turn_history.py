@@ -78,6 +78,7 @@ def chat_with_transcript_filter(
     fork._append_deferred_tool_message = append_deferred
     fork._record_llm_usage = agent._record_llm_usage
     fork._budget_cost = agent._budget_cost
+    fork._cli_backend_session_state = agent._cli_backend_session_state
     fork._persist_message = partial(defer, agent._persist_message)
     fork._persist_compaction_checkpoint = checkpoint
     fork._persist_assistant_delta = noop
