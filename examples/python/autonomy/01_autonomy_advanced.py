@@ -14,7 +14,15 @@ Requirements:
 """
 
 from praisonaiagents import Agent
-from praisonaiagents.agents.profiles import get_profile, BUILTIN_PROFILES
+from praisonaiagents.tools import get_file_info, list_files, read_file
+
+
+def _build_explorer():
+    return Agent(
+        name="explorer",
+        instructions="Investigate the codebase using read-only tools and report your findings.",
+        tools=[read_file, list_files, get_file_info],
+    )
 
 
 def main():
@@ -58,8 +66,7 @@ def main():
     
     agent_with_hooks = Agent(
         instructions="You are a test-driven developer.",
-        autonomy=True,
-        verification_hooks=[MockTestRunner()],
+        autonomy={"verification_hooks": [MockTestRunner()]},
     )
     
     results = agent_with_hooks._run_verification_hooks()
@@ -67,28 +74,15 @@ def main():
     
     # 4. Subagent delegation
     print("\n4. Subagent Delegation:")
-    explorer_profile = get_profile("explorer") if "explorer" in BUILTIN_PROFILES else None
-    subagent = Agent(
-        name="subagent_explorer",
-        instructions=explorer_profile.system_prompt if explorer_profile else "You are an explorer assistant.",
+    explorer = _build_explorer()
+    coordinator = Agent(
+        instructions="Hand codebase questions to the explorer.",
+        handoffs=[explorer],
     )
-    print(f"   Created subagent: {subagent.name}")
-    print(f"   Profile: explorer (read-only)")
-    
-    # 5. Explorer profile details
-    print("\n5. Explorer Profile:")
-    explorer = get_profile("explorer")
-    print(f"   Tools: {explorer.tools}")
-    print(f"   Read-only: {explorer.metadata.get('read_only')}")
-    print(f"   Blocked tools: {explorer.metadata.get('blocked_tools')}")
-    
-    # 6. Available profiles
-    print("\n6. Available Agent Profiles:")
-    for name in BUILTIN_PROFILES:
-        profile = get_profile(name)
-        if not profile.hidden:
-            print(f"   - {name}: {profile.description[:50]}...")
-    
+    assert coordinator.handoffs == [explorer]
+    print(f"   Handoff target: {explorer.name}")
+    print(f"   Read-only tools: {[tool.__name__ for tool in explorer.tools]}")
+
     print("\n" + "=" * 60)
     print("✓ Advanced autonomy example completed successfully!")
     print("=" * 60)
