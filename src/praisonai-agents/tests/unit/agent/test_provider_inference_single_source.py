@@ -14,6 +14,14 @@ from praisonaiagents import Agent
 from praisonaiagents.llm.model_providers import resolve_provider
 
 
+@pytest.fixture(autouse=True)
+def _no_entry_point_matchers(monkeypatch):
+    """Unit tests must not read providers registered on the developer machine."""
+    from praisonaiagents.llm import model_providers
+
+    monkeypatch.setattr(model_providers, "_entry_point_matchers", lambda: ())
+
+
 def _agent(model):
     return Agent(name="provider-inference", instructions="test", model=model)
 
@@ -46,6 +54,24 @@ def test_explicit_prefix_is_returned_verbatim():
     agent = _agent("OpenAI/gpt-4o")
     assert agent._extract_provider_from_model("OpenAI/gpt-4o") == "OpenAI"
     assert resolve_provider("OpenAI/gpt-4o") == "openai"
+
+
+def test_specific_matcher_beats_the_legacy_family_guesses():
+    assert resolve_provider("gemini-openai-bridge") == "google"
+    assert _agent("gemini-openai-bridge")._extract_provider_from_model(
+        "gemini-openai-bridge"
+    ) == "google"
+
+
+def test_entry_point_vendor_reaches_the_agent(monkeypatch):
+    from praisonaiagents.llm import model_providers
+
+    monkeypatch.setattr(
+        model_providers,
+        "_entry_point_matchers",
+        lambda: [("acme", lambda model: model.startswith("acme-"))],
+    )
+    assert _agent("acme-chat")._extract_provider_from_model("acme-chat") == "acme"
 
 
 def test_agent_matches_the_canonical_resolver_for_unknown_names():

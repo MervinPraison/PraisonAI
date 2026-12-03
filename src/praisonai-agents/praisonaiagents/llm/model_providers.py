@@ -14,7 +14,7 @@ so a plugin can also override built-in detection.
 
 from __future__ import annotations
 
-from typing import Callable, Dict, Optional
+from typing import Callable, Dict, Optional, Tuple
 
 # Built-in model-name → provider matchers. Kept intentionally small and data
 # driven; extend via the entry-point group rather than editing callers.
@@ -24,7 +24,7 @@ _BUILTINS: Dict[str, Callable[[str], bool]] = {
     # resolve, preserving the pre-refactor behaviour that keyed off
     # ``'claude' in model``.
     "anthropic": lambda m: "claude" in m,
-    "openai": lambda m: m.startswith(("gpt-", "o1-", "o3-", "o4-", "chatgpt-")) or "openai" in m,
+    "openai": lambda m: m.startswith(("gpt-", "o1-", "o3-", "o4-", "chatgpt-")),
     "google": lambda m: m.startswith(("gemini-", "gemma-")),
     "groq": lambda m: m.startswith(("llama-", "mixtral-", "gemma2-")) and "groq" in m,
     "cohere": lambda m: m.startswith(("command-", "c4ai-")),
@@ -33,12 +33,19 @@ _BUILTINS: Dict[str, Callable[[str], bool]] = {
     "deepseek": lambda m: m.startswith("deepseek-"),
     "xai": lambda m: m.startswith("grok-"),
     "perplexity": lambda m: m.startswith(("pplx-", "sonar-")),
-    # Family guesses kept last so a provider-specific matcher always wins. The
-    # pre-``resolve_provider`` caller chain mapped a bare ``llama-*`` model to
-    # ``meta`` and any name containing ``openai`` to ``openai``; callers that
-    # keyed ``provider_runtime_configs`` on those ids keep resolving.
-    "meta": lambda m: "llama" in m,
 }
+
+
+# Family guesses from the caller chain that predates this module, applied only
+# after every provider-specific matcher (built-in or entry point) has declined:
+# a bare ``llama-*`` model resolved to ``meta`` and any remaining name
+# containing ``openai`` resolved to ``openai``. Keeping them here means callers
+# that keyed ``provider_runtime_configs`` on those ids keep resolving, while a
+# name a real provider matcher recognises (``gemini-openai-bridge``) still wins.
+_LEGACY_FAMILY_MATCHERS: Tuple[Tuple[str, Callable[[str], bool]], ...] = (
+    ("meta", lambda m: "llama" in m),
+    ("openai", lambda m: "openai" in m),
+)
 
 
 # Closed-weights model families that no local runtime can serve. Used to stop a
@@ -173,6 +180,7 @@ def resolve_provider(model_name: str) -> Optional[str]:
       1. Explicit litellm-style prefix wins (``openai/gpt-4o`` -> ``openai``).
       2. Entry-point registered matchers (third-party vendors / overrides).
       3. Built-in matchers.
+      4. Legacy family guesses (``llama-*`` -> ``meta``, ``*openai*`` -> ``openai``).
     """
     if not model_name:
         return None
@@ -193,6 +201,11 @@ def resolve_provider(model_name: str) -> Optional[str]:
 
     # 3. Built-ins.
     for provider, matcher in _BUILTINS.items():
+        if matcher(lower):
+            return provider
+
+    # 4. Legacy family guesses, after every provider-specific matcher.
+    for provider, matcher in _LEGACY_FAMILY_MATCHERS:
         if matcher(lower):
             return provider
 
