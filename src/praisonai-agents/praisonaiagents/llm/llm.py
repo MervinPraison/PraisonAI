@@ -6053,11 +6053,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 "tool_calls": self._serialize_tool_calls(tool_calls),
                             })
 
-                        def dispatch_tool(name, args, _call_id):
+                        def dispatch_tool(function_name, arguments, _call_id):
                             try:
-                                return execute_tool_fn(name, args)
+                                return execute_tool_fn(function_name, arguments)
                             except Exception as tool_error:  # noqa: BLE001
-                                logger.warning(f"Tool '{name}' failed: {tool_error}")
+                                logger.warning(f"Tool '{function_name}' failed: {tool_error}")
                                 return {"error": str(tool_error)}
 
                         tool_timeout_ms = getattr(self, "tool_timeout_ms", None)
