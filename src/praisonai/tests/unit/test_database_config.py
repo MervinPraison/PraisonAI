@@ -1,8 +1,6 @@
 """Deprecated ``praisonai.ui.database_config`` keeps its behaviour until removal."""
 
 import importlib
-import sys
-import warnings
 
 import pytest
 
@@ -13,17 +11,12 @@ _MODULE = "praisonai.ui.database_config"
 def dbc(monkeypatch):
     for name in ("FORCE_SQLITE", "DATABASE_URL", "SUPABASE_DATABASE_URL"):
         monkeypatch.delenv(name, raising=False)
-    sys.modules.pop(_MODULE, None)
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        module = importlib.import_module(_MODULE)
-    module._caught = caught
-    yield module
-    sys.modules.pop(_MODULE, None)
+    return importlib.import_module(_MODULE)
 
 
 def test_import_emits_deprecation_warning(dbc):
-    assert any(issubclass(w.category, DeprecationWarning) for w in dbc._caught)
+    with pytest.warns(DeprecationWarning, match="praisonai.ui.database_config"):
+        importlib.reload(dbc)
 
 
 def test_defaults_without_env(dbc):
