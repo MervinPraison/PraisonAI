@@ -271,6 +271,7 @@ async def test_reconnect_projects_snapshot_or_replays_contiguous_events(monkeypa
     assert session.get_oldest_cursor() == 7
     retained = session.get_oldest_cursor() - 1 <= since <= session._event_cursor
     frames = asyncio.Queue()
+    sent_types = []
 
     class InProcessSocket:
         closed = False
@@ -281,7 +282,11 @@ async def test_reconnect_projects_snapshot_or_replays_contiguous_events(monkeypa
         async def send_json(self, data):
             if legacy_snapshot and data["type"] == "snapshot":
                 data["state"].pop("sequence")
+            frame_type = data["type"]
+            sent_types.append(frame_type)
             frames.put_nowait(json.dumps(data))
+            if frame_type in {"hello_ok", "joined"}:
+                await gateway._send_to_client("client", {"type": "status", "phase": "live"})
 
         async def recv(self):
             return await frames.get()
@@ -291,21 +296,23 @@ async def test_reconnect_projects_snapshot_or_replays_contiguous_events(monkeypa
     gaps = []
     client = GatewayClient(url="ws://test", agent_id="a1")
     client.on_gap = lambda expected, actual: gaps.append((expected, actual))
-    if handshake == "join":
-        client._ws = socket
-        await client._legacy_join({"session_id": session.session_id, "since": since})
-    else:
-        async def connect(*args, **kwargs):
-            return socket
-
-        monkeypatch.setattr("praisonai_bot.gateway.client.websockets.connect", connect)
-        client._session_id = session.session_id
-        client._cursor = since
-        await client._connect_once()
-    client._running = True
-    receiver = asyncio.create_task(client._receive_loop())
+    receiver = None
     projection = client.project()
+    gateway._register_client_conn("client", socket)
     try:
+        if handshake == "join":
+            client._ws = socket
+            await client._legacy_join({"session_id": session.session_id, "since": since})
+        else:
+            async def connect(*args, **kwargs):
+                return socket
+
+            monkeypatch.setattr("praisonai_bot.gateway.client.websockets.connect", connect)
+            client._session_id = session.session_id
+            client._cursor = since
+            await client._connect_once()
+        client._running = True
+        receiver = asyncio.create_task(client._receive_loop())
         expected_messages = [] if retained else ["previous reply"]
         n_frames = len(session.get_events_since(since)) if retained else 1
         for _ in range(n_frames):
@@ -314,10 +321,13 @@ async def test_reconnect_projects_snapshot_or_replays_contiguous_events(monkeypa
             assert not state.has_transport_gap
         assert client._cursor == session._event_cursor
         assert client._expected_sequence == (None if legacy_snapshot else session._sequence + 1)
+        await asyncio.wait_for(anext(projection), timeout=2)
+        recovery_type = "replay" if retained else "snapshot"
+        assert sent_types[1:] == [recovery_type] * n_frames + ["status"]
         reply = GatewayMessage(content="next reply", sender_id="a1", session_id=session.session_id)
         next_event = GatewayEvent(type="message", data=reply.to_dict())
         session.add_event(next_event)
-        frames.put_nowait(json.dumps({"type": "replay", "event": next_event.to_dict()}))
+        await gateway._send_to_client("client", {"type": "replay", "event": next_event.to_dict()})
         state = await asyncio.wait_for(anext(projection), timeout=2)
         assert [message.content for message in state.entries] == [*expected_messages, "next reply"]
         assert not state.has_transport_gap
@@ -326,6 +336,8 @@ async def test_reconnect_projects_snapshot_or_replays_contiguous_events(monkeypa
         assert gaps == []
     finally:
         await projection.aclose()
-        receiver.cancel()
-        with suppress(asyncio.CancelledError):
-            await receiver
+        if receiver is not None:
+            receiver.cancel()
+            with suppress(asyncio.CancelledError):
+                await receiver
+        await gateway._teardown_client_conn("client")
