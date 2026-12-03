@@ -3,11 +3,25 @@ Agent Profiles and Modes for PraisonAI Agents.
 
 Provides built-in agent profiles and mode configurations
 similar to OpenCode's agent system.
+
+.. deprecated::
+    This module has no runtime consumer and is scheduled for removal in a
+    future release. Configure agents directly with ``Agent(instructions=...,
+    tools=[...])``. For tool bundles use ``praisonaiagents.tools.profiles``.
 """
 
+import warnings
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Optional
+
+warnings.warn(
+    "praisonaiagents.agents.profiles is deprecated and will be removed in a "
+    "future release; configure agents directly with Agent(instructions=..., "
+    "tools=[...]) or use praisonaiagents.tools.profiles for tool bundles.",
+    DeprecationWarning,
+    stacklevel=2,
+)
 
 
 class AgentMode(str, Enum):
