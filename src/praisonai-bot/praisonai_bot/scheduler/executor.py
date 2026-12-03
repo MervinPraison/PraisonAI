@@ -41,6 +41,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass
+from functools import partial
 from typing import (
     Any,
     AsyncIterator,
@@ -559,9 +560,28 @@ class ScheduledAgentExecutor:
                 else:
                     chat_kwargs["session_id"] = f"cron_{job.id}"
 
-            result = await asyncio.to_thread(
-                agent.chat, message, **chat_kwargs,
-            )
+            chat = agent.chat
+            if session_target == "main":
+                from praisonaiagents import Agent
+
+                if isinstance(agent, Agent):
+                    try:
+                        from praisonaiagents.agent.turn_history import chat_with_transcript_filter
+                        from praisonaiagents.bots.silence import is_intentional_silence_response
+                    except ImportError:
+                        # Bot and Core are published independently. Older Core
+                        # still runs the wake with its original history behavior.
+                        logger.warning(
+                            "Shared-session wake '%s' requires a newer praisonaiagents "
+                            "to keep silent replies out of the transcript", job.id,
+                        )
+                    else:
+                        chat = partial(
+                            chat_with_transcript_filter,
+                            agent,
+                            should_commit=lambda reply: not is_intentional_silence_response(str(reply)),
+                        )
+            result = await asyncio.to_thread(chat, message, **chat_kwargs)
             result_str = str(result)
         except Exception as e:
             logger.warning("Job '%s' execution failed: %s", job.id, e)

@@ -2841,6 +2841,10 @@ Your Role: {self.role}"""
             elif callable(self._on_budget_exceeded):
                 self._on_budget_exceeded(current_cost, self._max_budget)
 
+    def _budget_cost(self):
+        with self._cost_lock:
+            return self._total_cost
+
     @contextlib.contextmanager
     def _llm_usage_sink(self, llm=None, tally=None):
         """Route every call ``llm`` (default: the custom LLM) makes in this block into ``_record_llm_usage``.
@@ -2850,8 +2854,7 @@ Your Role: {self.role}"""
         so retrying after ``BudgetExceededError`` sends no further paid request.
         """
         if self._max_budget and self._on_budget_exceeded == "stop":
-            with self._cost_lock:
-                current_cost = self._total_cost
+            current_cost = self._budget_cost()
             if current_cost >= self._max_budget:
                 raise BudgetExceededError(
                     f"Agent '{self.name}' exceeded budget: ${current_cost:.4f} >= ${self._max_budget:.4f}",
@@ -2860,7 +2863,7 @@ Your Role: {self.role}"""
                     used=current_cost,
                     agent_id=self.name
                 )
-        from ..llm.llm import _usage_sink
+        from ..llm.llm import _bind_deferred_tool_history, _usage_sink
         llm = llm if llm is not None else self.llm_instance
         # A fallback model is priced as itself, not as the primary ``self.llm``.
         model = None if llm is self.llm_instance else getattr(llm, 'model', None)
@@ -2871,7 +2874,8 @@ Your Role: {self.role}"""
             self._record_llm_usage(*usage)
         token = _usage_sink.set((llm, record))
         try:
-            yield
+            with _bind_deferred_tool_history(llm, self._append_deferred_tool_message):
+                yield
         finally:
             _usage_sink.reset(token)
 
@@ -2947,9 +2951,8 @@ Your Role: {self.role}"""
             _est_min_cost = self._estimate_min_call_cost(
                 messages, getattr(self, 'max_tokens', None)
             )
-            with self._cost_lock:
-                _projected_cost = self._total_cost + _est_min_cost
-                _current_cost = self._total_cost
+            _current_cost = self._budget_cost()
+            _projected_cost = _current_cost + _est_min_cost
             if _projected_cost >= self._max_budget:
                 raise BudgetExceededError(
                     f"Agent '{self.name}' would exceed budget before call: "
@@ -3504,6 +3507,10 @@ Your Role: {self.role}"""
             return {}
         return {'reasoning_effort': native['reasoning_effort']}
 
+    def _append_deferred_tool_message(self, message):
+        """Append the result to the history that owns the tool call."""
+        self._append_to_chat_history(message)
+
     def _execute_unified_chat_completion(
         self, 
         messages, 
@@ -3580,7 +3587,7 @@ Your Role: {self.role}"""
                     # Durable re-injection target for deferred tool results:
                     # background jobs completing after this call must land in the
                     # persistent history a later turn replays, not the loop copy.
-                    deferred_history_sink=getattr(self, 'chat_history', None),
+                    deferred_history_sink=self._append_deferred_tool_message,
                 )
                 return final_response
             except ValueError as e:
@@ -3647,7 +3654,7 @@ Your Role: {self.role}"""
                     or None
                 ),
                 # Durable re-injection target for deferred tool results (see above).
-                deferred_history_sink=getattr(self, 'chat_history', None),
+                deferred_history_sink=self._append_deferred_tool_message,
             )
             return final_response
             
@@ -3715,9 +3722,8 @@ Your Role: {self.role}"""
             _est_min_cost = self._estimate_min_call_cost(
                 messages, getattr(self, 'max_tokens', None)
             )
-            with self._cost_lock:
-                _projected_cost = self._total_cost + _est_min_cost
-                _current_cost = self._total_cost
+            _current_cost = self._budget_cost()
+            _projected_cost = _current_cost + _est_min_cost
             if _projected_cost >= self._max_budget:
                 raise BudgetExceededError(
                     f"Agent '{self.name}' would exceed budget before call: "
@@ -5373,6 +5379,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 # --- Proactive Context Budget Management (async custom LLM path) ---
                 from ..context.policy import CompactionRoute, CompactionStrategy
 
+                history = self.chat_history
+                history_snapshot = list(history)
                 source_view = getattr(self, "_compaction_view", None)
                 saved_view = None
                 try:
@@ -5381,12 +5389,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         if getattr(policy, "strategy", None) != CompactionStrategy.SUMMARISE:
                             source_view = None
                     route, compacted_history = await self._compute_context_budget_and_route_async(
-                        messages=self.chat_history,
+                        messages=history_snapshot,
                         tools=tools,
                         system_prompt=None  # Already included in messages from _build_messages()
                     )
                     # Keep compacted history local until success - don't mutate shared state yet
-                    effective_history = compacted_history
+                    effective_history = history if compacted_history is history_snapshot else compacted_history
                     if source_view is not None and route is CompactionRoute.COMPACT_NEEDED:
                         current_view = self._compaction_view
                         if (current_view is not source_view and current_view[1] is source_view[1]
@@ -5482,7 +5490,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     if effective_history is not self.chat_history and (
                         not needs_checkpoint or (saved_view is not None and self._compaction_view is saved_view)
                     ):
-                        self._replace_chat_history(effective_history)
+                        self._replace_chat_history(effective_history, previous_history=history_snapshot)
 
                     if get_logger().getEffectiveLevel() == logging.DEBUG:
                         total_time = time.time() - start_time
@@ -6920,6 +6928,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         tool_result = _handle_native_deferred_result(
                                             tool_result, self.chat_history, tool_call.get('id'),
                                             tool_call['function']['name'],
+                                            history_sink=self._append_deferred_tool_message,
                                         )
                                         # Parity with the non-streaming path, which
                                         # fires 'tool_call' after every tool run.

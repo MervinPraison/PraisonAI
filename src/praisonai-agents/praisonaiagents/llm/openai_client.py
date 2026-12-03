@@ -42,7 +42,7 @@ def _handle_native_deferred_result(
     messages: List[Dict],
     tool_call_id: Optional[str],
     function_name: str,
-    history_sink: Optional[List[Dict]] = None,
+    history_sink: Optional[Union[List[Dict], Callable[[Dict], None]]] = None,
 ) -> Any:
     """Register a directly-returned ``DeferredToolResult`` on the native path.
 
@@ -54,12 +54,9 @@ def _handle_native_deferred_result(
     ``resolve_deferred(handle_id, value)`` appends a follow-up tool message that
     a subsequent turn will replay, and surface the ``note`` to the model now.
 
-    The re-injection target is ``history_sink`` when provided — this must be the
-    caller's *durable* conversation history (e.g. the agent's ``chat_history``),
-    since the background job typically completes after this native loop has
-    already returned and its per-call ``messages`` copy has been discarded. When
-    no durable sink is given we fall back to ``messages`` (correct only if the
-    handle resolves while the loop is still open), preserving prior behaviour.
+    The history sink can append to the caller's transcript or stage a result
+    until the caller commits the turn. When unset, the loop's messages list
+    receives the result if the handle resolves before that list is discarded.
 
     Returns the value to record for this turn (the deferred ``note`` string when
     deferred, otherwise the unchanged ``tool_result``). Never raises.
@@ -71,9 +68,10 @@ def _handle_native_deferred_result(
         from ..tools.call_executor import get_deferred_resolver
         resolver = get_deferred_resolver()
         sink = history_sink if history_sink is not None else messages
+        append = sink if callable(sink) else sink.append
 
         def _reinject(handle_id: str, value: Any, session_id: Optional[str]) -> None:
-            sink.append({
+            append({
                 "role": "tool",
                 "tool_call_id": tool_call_id,
                 "content": f"[deferred:{function_name}] {value}",
