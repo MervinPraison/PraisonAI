@@ -318,7 +318,7 @@ async def test_attended_compaction_keeps_a_wake_committed_during_the_model_call(
 
 
 @pytest.mark.asyncio
-async def test_shared_wake_keeps_a_delivered_tool_reply(scenario):
+async def test_shared_wake_persists_the_answer_after_a_tool_call(scenario):
     calls = []
 
     def read_update() -> str:
@@ -326,7 +326,7 @@ async def test_shared_wake_keeps_a_delivered_tool_reply(scenario):
         calls.append("called")
         return "latest data"
 
-    agent, _, executor, delivered, _ = scenario(
+    agent, worker, executor, delivered, _ = scenario(
         [ScriptedModel.tool_call("read_update"), "new result"], tools=[read_update],
     )
     job = Job(delivery=Delivery())
@@ -335,10 +335,11 @@ async def test_shared_wake_keeps_a_delivered_tool_reply(scenario):
     assert result.status == "succeeded"
     assert calls == ["called"]
     assert delivered == ["new result"]
-    history = agent._session_store.get_chat_history("shared")
-    assert [m["content"] for m in history[:3]] == ["prior question", "prior answer", job.message]
-    assert history[-1]["content"] == "new result"
-    assert all(m["role"] in {"assistant", "tool"} for m in history[3:])
+    assert any(
+        message["role"] == "tool" and "latest data" in str(message["content"])
+        for message in worker.requests[-1].messages
+    ), worker.requests[-1].messages
+    assert_transcript(agent, ["prior question", "prior answer", job.message, "new result"])
 
 
 @pytest.mark.asyncio
@@ -369,6 +370,41 @@ async def test_silent_wake_preserves_an_attended_turn(scenario, monkeypatch, sam
     assert wake.result().status == "succeeded"
     assert delivered == []
     assert_transcript(agent, ["prior question", "prior answer", attended_prompt, "attended answer"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wake_reply", ["NO_REPLY", "wake update"])
+async def test_only_visible_wakes_save_custom_store_checkpoints(scenario, monkeypatch, wake_reply):
+    from praisonaiagents.context.policy import CompactionRoute
+
+    agent, _, executor, _, _ = scenario([wake_reply])
+    original_store = agent._session_store
+
+    class CustomStore:
+        append_compaction_checkpoint = Mock()
+
+        def __getattr__(self, name):
+            if name.startswith("_"):
+                raise AttributeError(name)
+            return getattr(original_store, name)
+
+    store = CustomStore()
+    agent._session_store = store
+
+    def compact(fork, messages, **kwargs):
+        recap = {"role": "system", "content": "Wake checkpoint"}
+        fork._persist_compaction_checkpoint(SimpleNamespace(summary=recap["content"]), messages, [recap])
+        return CompactionRoute.COMPACT_NEEDED, messages
+
+    monkeypatch.setattr(Agent, "_compute_context_budget_and_route", compact)
+    assert (await executor._execute_one(Job(delivery=Delivery()))).status == "succeeded"
+
+    if wake_reply == "NO_REPLY":
+        store.append_compaction_checkpoint.assert_not_called()
+    else:
+        store.append_compaction_checkpoint.assert_called_once_with(
+            "shared", "Wake checkpoint", tokens_before=0, tokens_after=0,
+        )
 
 
 @pytest.mark.asyncio
@@ -538,7 +574,10 @@ async def test_auto_save_waits_for_shared_wake_to_finish(scenario, monkeypatch, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("wake_reply", ["NO_REPLY", "wake update"])
-async def test_deferred_tool_results_follow_the_owning_turn(scenario, wake_reply):
+@pytest.mark.parametrize("use_fallback", [False, True])
+async def test_deferred_tool_results_follow_the_owning_turn(
+    scenario, monkeypatch, wake_reply, use_fallback,
+):
     from praisonaiagents.tools.call_executor import defer, get_deferred_resolver
 
     handles = [uuid4().hex for _ in range(2)]
@@ -549,7 +588,7 @@ async def test_deferred_tool_results_follow_the_owning_turn(scenario, wake_reply
         """Start a lookup and return its handle."""
         return defer(handle_id=next(calls))
 
-    agent, _, executor, _, _ = scenario([
+    agent, worker, executor, _, _ = scenario([
         ScriptedModel.tool_call("lookup", {}),
         "attended answer",
         ScriptedModel.tool_call("lookup", {}),
@@ -557,6 +596,12 @@ async def test_deferred_tool_results_follow_the_owning_turn(scenario, wake_reply
     ], tools=[lookup])
     try:
         assert await asyncio.to_thread(agent.chat, "attended question") == "attended answer"
+        if use_fallback:
+            class Unavailable(RuntimeError):
+                status_code = 503
+
+            agent.fallback_models = [ScriptedModel([ScriptedModel.tool_call("lookup", {}), wake_reply])]
+            monkeypatch.setattr(worker, "get_response", Mock(side_effect=Unavailable("503 overloaded")))
         assert (await executor._execute_one(Job(delivery=Delivery()))).status == "succeeded"
         assert resolver.resolve(handles[0], "attended result")
         assert resolver.resolve(handles[1], "wake result")

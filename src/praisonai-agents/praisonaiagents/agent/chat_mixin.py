@@ -2863,7 +2863,7 @@ Your Role: {self.role}"""
                     used=current_cost,
                     agent_id=self.name
                 )
-        from ..llm.llm import _usage_sink
+        from ..llm.llm import _bind_deferred_tool_history, _usage_sink
         llm = llm if llm is not None else self.llm_instance
         # A fallback model is priced as itself, not as the primary ``self.llm``.
         model = None if llm is self.llm_instance else getattr(llm, 'model', None)
@@ -2874,7 +2874,8 @@ Your Role: {self.role}"""
             self._record_llm_usage(*usage)
         token = _usage_sink.set((llm, record))
         try:
-            yield
+            with _bind_deferred_tool_history(llm, self._append_deferred_tool_message):
+                yield
         finally:
             _usage_sink.reset(token)
 

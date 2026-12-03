@@ -400,17 +400,17 @@ from ..tools.hosted import is_hosted_tool  # noqa: E402
 # Agent's cost/token counters and ``max_budget`` cover the whole tool loop.
 _usage_sink = contextvars.ContextVar("praisonai_llm_usage_sink", default=None)
 _agent_request_limiter = contextvars.ContextVar("praisonai_llm_agent_request_limiter", default=None)
-_deferred_history_owner = contextvars.ContextVar("praisonai_llm_deferred_history_owner", default=None)
+_deferred_history_sink = contextvars.ContextVar("praisonai_llm_deferred_history_sink", default=None)
 
 
 @contextmanager
-def _bind_deferred_tool_history(agent, append):
-    """Route a turn's deferred tool results through its transcript callback."""
-    token = _deferred_history_owner.set((agent, append))
+def _bind_deferred_tool_history(llm, append):
+    """Route this model attempt's deferred results through its transcript callback."""
+    token = _deferred_history_sink.set((llm, append))
     try:
         yield
     finally:
-        _deferred_history_owner.reset(token)
+        _deferred_history_sink.reset(token)
 
 
 @contextmanager
@@ -3030,8 +3030,8 @@ Respond with ONLY a valid JSON tool call in this format:
             tool_call_id = tool_result.tool_call_id
             function_name = tool_result.function_name
             history_append = getattr(self, "_agent_history_append", None)
-            staged = _deferred_history_owner.get()
-            if staged is not None and staged[0]._llm_instance is self:
+            staged = _deferred_history_sink.get()
+            if staged is not None and staged[0] is self:
                 history_append = staged[1]
 
             def _reinject(handle_id: str, value: Any, session_id: Optional[str]) -> None:

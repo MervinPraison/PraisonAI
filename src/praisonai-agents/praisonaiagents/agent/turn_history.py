@@ -21,8 +21,6 @@ def chat_with_transcript_filter(
     controls whether the resulting turn becomes part of the shared conversation.
     A failed chat's recorded error is raised to the caller before any commit.
     """
-    from ..llm.llm import _bind_deferred_tool_history
-
     agent._init_db_session()
     agent._init_session_store()
     fork = agent._fork_history()
@@ -59,11 +57,12 @@ def chat_with_transcript_filter(
                 agent._append_to_chat_history(message)
 
     def checkpoint(result, messages=None, compacted=None, captured=None, compactor=None):
-        # The SDK can validate an anchored checkpoint against the transcript
-        # at replay time. An unanchored checkpoint could hide a live turn.
-        if captured is not None:
-            defer(agent._persist_compaction_checkpoint, result, list(messages), list(compacted),
-                  captured, compactor)
+        # Passing a message snapshot keeps the default store's anchoring check
+        # in effect. Custom stores can commit through their existing API.
+        defer(
+            agent._persist_compaction_checkpoint,
+            result, list(messages or ()), list(compacted or ()), captured, compactor,
+        )
 
     def finalize(content):
         if content:
@@ -92,8 +91,7 @@ def chat_with_transcript_filter(
         # tracking scope. Collect both scopes on the staging fork.
         token = fork._begin_turn_tracking()
         try:
-            with _bind_deferred_tool_history(fork, append_deferred):
-                reply = fork.chat(message, **kwargs)
+            reply = fork.chat(message, **kwargs)
             if reply is None:
                 if fork._last_error is not None:
                     raise fork._last_error
