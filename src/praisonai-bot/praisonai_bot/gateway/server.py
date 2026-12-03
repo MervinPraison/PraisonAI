@@ -4475,7 +4475,7 @@ class WebSocketGateway:
             sequence = session._sequence
             if not resync_required and replay_events and replay_events[0].sequence is not None:
                 sequence = replay_events[0].sequence - 1
-            await self._send_to_client(client_id, {
+            hello_reply = {
                 "type": "hello_ok",
                 "protocol": result.protocol,
                 "features": result.features,
@@ -4484,7 +4484,10 @@ class WebSocketGateway:
                 "resumed": result.resumed,
                 "cursor": result.cursor,
                 "sequence": sequence,
-            })
+            }
+            if resync_required:
+                hello_reply["resync_required"] = True
+            await self._send_to_client(client_id, hello_reply)
 
             if resync_required:
                 await self._send_to_client(client_id, {

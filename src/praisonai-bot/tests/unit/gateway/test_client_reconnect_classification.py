@@ -270,28 +270,48 @@ async def test_reconnect_projects_snapshot_or_replays_contiguous_events(monkeypa
 
     assert session.get_oldest_cursor() == 7
     retained = session.get_oldest_cursor() - 1 <= since <= session._event_cursor
-    frames = asyncio.Queue()
-    sent_types = []
-
     class InProcessSocket:
         closed = False
 
+        def __init__(self, client_id):
+            self.client_id = client_id
+            self.frames = asyncio.Queue()
+            self.sent_types = []
+            self.ack = None
+
         async def send(self, data):
-            await gateway._handle_client_message("client", json.loads(data))
+            await gateway._handle_client_message(self.client_id, json.loads(data))
 
         async def send_json(self, data):
             if legacy_snapshot and data["type"] == "snapshot":
                 data["state"].pop("sequence")
             frame_type = data["type"]
-            sent_types.append(frame_type)
-            frames.put_nowait(json.dumps(data))
+            self.sent_types.append(frame_type)
+            self.frames.put_nowait(json.dumps(data))
             if frame_type in {"hello_ok", "joined"}:
-                await gateway._send_to_client("client", {"type": "status", "phase": "live"})
+                self.ack = data
+                await gateway._send_to_client(self.client_id, {"type": "status", "phase": "live"})
 
         async def recv(self):
-            return await frames.get()
+            return await self.frames.get()
 
-    socket = InProcessSocket()
+    if handshake == "hello" and since > session._event_cursor:
+        interrupted = InProcessSocket("interrupted")
+        gateway._clients["interrupted"] = interrupted
+        gateway._register_client_conn("interrupted", interrupted)
+        try:
+            await interrupted.send(json.dumps({
+                "type": "hello", "agent_id": "a1", "session_id": session.session_id, "since": since,
+            }))
+            ack = json.loads(await asyncio.wait_for(interrupted.recv(), timeout=2))
+            assert ack["type"] == "hello_ok"
+            assert ack["resync_required"] is True
+            # Drop after the acknowledgement without consuming the snapshot.
+        finally:
+            await gateway._teardown_client_conn("interrupted")
+            gateway._clients.pop("interrupted")
+
+    socket = InProcessSocket("client")
     gateway._clients["client"] = socket
     gaps = []
     client = GatewayClient(url="ws://test", agent_id="a1")
@@ -311,6 +331,10 @@ async def test_reconnect_projects_snapshot_or_replays_contiguous_events(monkeypa
             client._session_id = session.session_id
             client._cursor = since
             await client._connect_once()
+            if retained:
+                assert "resync_required" not in socket.ack
+            else:
+                assert socket.ack["resync_required"] is True
         client._running = True
         receiver = asyncio.create_task(client._receive_loop())
         expected_messages = [] if retained else ["previous reply"]
@@ -323,7 +347,7 @@ async def test_reconnect_projects_snapshot_or_replays_contiguous_events(monkeypa
         assert client._expected_sequence == (None if legacy_snapshot else session._sequence + 1)
         await asyncio.wait_for(anext(projection), timeout=2)
         recovery_type = "replay" if retained else "snapshot"
-        assert sent_types[1:] == [recovery_type] * n_frames + ["status"]
+        assert socket.sent_types[1:] == [recovery_type] * n_frames + ["status"]
         reply = GatewayMessage(content="next reply", sender_id="a1", session_id=session.session_id)
         next_event = GatewayEvent(type="message", data=reply.to_dict())
         session.add_event(next_event)
