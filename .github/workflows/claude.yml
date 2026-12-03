@@ -221,8 +221,18 @@ jobs:
           name: ${{ needs.prepare.outputs.artifact }}
           path: ${{ runner.temp }}/claude-handoff/publish
 
-      - name: Open draft fix PR
+      - name: Generate repo-scoped GitHub App token
+        id: app-token
+        continue-on-error: true
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.CLAUDE_APP_ID }}
+          private-key: ${{ secrets.CLAUDE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+
+      - name: Open fix PR
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
           PACKAGE_VALIDATION_RAN: ${{ github.event_name == 'workflow_dispatch' && inputs.validation != '' }}
         run: bash .github/scripts/claude-owner.sh publish-fix
