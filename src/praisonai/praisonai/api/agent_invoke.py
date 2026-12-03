@@ -9,6 +9,7 @@ from typing import Any, Dict, Optional, Union
 import inspect
 import json
 import logging
+from uuid import uuid4
 
 try:
     from fastapi import APIRouter, HTTPException, Depends, Header, Request
@@ -168,9 +169,11 @@ class AgentRegistry:
     isolated registry, and so concurrent unregisters are race-free.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, idempotency_namespace: Optional[str] = None) -> None:
+        """Use a stable tenant namespace to deduplicate across worker restarts."""
         self._agents: Dict[str, Any] = {}
         self._lock = threading.RLock()
+        self._idempotency_namespace = idempotency_namespace or uuid4().hex
 
     def register(self, agent_id: str, agent: Any) -> None:
         with self._lock:
@@ -207,8 +210,9 @@ def _registry_dependency() -> AgentRegistry:
     ``app.dependency_overrides[_registry_dependency] = ...`` so an ``AgentOS`` /
     ``serve`` host can bind its own registry per app instance and get real
     per-tenant isolation through the router (not just the free functions).
-    Override ``_idempotency_store_dependency`` alongside it so keyed invokes
-    are deduplicated per tenant as well.
+    An overridden registry scopes keyed invokes to its own namespace. Give the
+    registry a stable tenant namespace when the tenant spans multiple workers
+    or requires deduplication across restarts.
     """
     return _default_registry
 
@@ -529,17 +533,6 @@ def _get_invoke_idempotency_store() -> Any:
         return _invoke_idempotency_store
 
 
-def _idempotency_store_dependency() -> Any:
-    """Which idempotency store dedups ``Idempotency-Key`` for this request?
-
-    ``None`` (the default) means the process-wide durable store. A host that
-    overrides ``_registry_dependency`` per tenant should override this too
-    (``app.dependency_overrides[_idempotency_store_dependency] = ...``) so two
-    tenants' agents sharing a name cannot answer each other's keys with 409.
-    """
-    return None
-
-
 def _supports_async_start(agent: Any) -> bool:
     """Return True if agent.astart is a coroutine function."""
     astart = getattr(agent, "astart", None)
@@ -563,7 +556,6 @@ if FASTAPI_AVAILABLE and APIRouter is not None:
         _: None = Depends(verify_token),
         registry: AgentRegistry = Depends(_registry_dependency),
         idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
-        tenant_idem_store: Any = Depends(_idempotency_store_dependency),
     ) -> Union[AgentInvokeResponse, ErrorResponse]:
         """
         Invoke a PraisonAI agent with a message.
@@ -616,14 +608,18 @@ if FASTAPI_AVAILABLE and APIRouter is not None:
 
         import asyncio
         store = None
-        # JSON-encode the pair so ``:`` in either part can't make two agents' keys collide.
-        idem_key = json.dumps(["invoke", agent_id, idempotency_key]) if idempotency_key else None
+        idem_key = None
+        if idempotency_key:
+            # Preserve existing durable keys for the default registry.
+            parts = ["invoke", agent_id, idempotency_key]
+            if registry is not _default_registry:
+                parts.insert(1, registry._idempotency_namespace)
+            idem_key = json.dumps(parts)
         succeeded = False
         failed = False
         if idem_key:
             try:
-                store = (tenant_idem_store if tenant_idem_store is not None
-                         else _get_invoke_idempotency_store())
+                store = _get_invoke_idempotency_store()
                 admitted = await asyncio.to_thread(store.reserve, idem_key)
             except Exception as e:
                 await _safe_close_agent(agent)

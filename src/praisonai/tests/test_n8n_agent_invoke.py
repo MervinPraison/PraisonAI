@@ -893,11 +893,10 @@ class TestInvokeIdempotency:
         finally:
             unregister_agent("idem-cancel")
 
-    def test_per_tenant_store_override_isolates_keys(self, tmp_path, monkeypatch):
+    def test_registry_override_isolates_keys(self, tmp_path, monkeypatch):
         """Two tenants' same-named agents don't share Idempotency-Key state."""
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
-        from praisonai_bot.bots._idempotency import SqliteIdempotencyStore
         import praisonai.api.agent_invoke as agent_invoke
 
         monkeypatch.setenv("PRAISONAI_CALL_AUTH", "disabled")
@@ -905,34 +904,29 @@ class TestInvokeIdempotency:
         monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
         monkeypatch.setattr(agent_invoke, "_invoke_idempotency_store", None)
 
-        clients, agents = [], []
-        for tenant in ("a", "b"):
-            registry = agent_invoke.AgentRegistry()
+        def create_app(namespace=None):
+            registry = agent_invoke.AgentRegistry(idempotency_namespace=namespace)
             agent = Mock()
             agent.start.return_value = "done"
             registry.register("assistant", agent)
-            store = SqliteIdempotencyStore(tmp_path / f"{tenant}.db")
             app = FastAPI()
             app.include_router(agent_invoke.router)
-            app.dependency_overrides[agent_invoke._registry_dependency] = (
-                lambda r=registry: r)
-            app.dependency_overrides[agent_invoke._idempotency_store_dependency] = (
-                lambda s=store: s)
-            clients.append(TestClient(app))
-            agents.append(agent)
+            app.dependency_overrides[agent_invoke._registry_dependency] = lambda: registry
+            return TestClient(app), agent
 
         headers = {"Idempotency-Key": "req-1"}
-        for c in clients:
-            resp = c.post("/api/v1/agents/assistant/invoke",
-                          json={"message": "hi"}, headers=headers)
-            assert resp.status_code == 200
-        # Same tenant still deduplicates.
-        assert clients[0].post("/api/v1/agents/assistant/invoke",
-                               json={"message": "hi"},
-                               headers=headers).status_code == 409
-        assert [a.start.call_count for a in agents] == [1, 1]
-        # The process-default store was never built.
-        assert agent_invoke._invoke_idempotency_store is None
+        path = "/api/v1/agents/assistant/invoke"
+        body = {"message": "hi"}
+        for namespace in (None, None, "stable-tenant"):
+            client, agent = create_app(namespace)
+            assert client.post(path, json=body, headers=headers).status_code == 200
+            assert client.post(path, json=body, headers=headers).status_code == 409
+            assert agent.start.call_count == 1
+
+        monkeypatch.setattr(agent_invoke, "_invoke_idempotency_store", None)
+        client, agent = create_app("stable-tenant")
+        assert client.post(path, json=body, headers=headers).status_code == 409
+        agent.start.assert_not_called()
 
 
 def test_agent_invoke_smoke_test():
