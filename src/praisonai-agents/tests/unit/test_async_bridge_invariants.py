@@ -125,7 +125,7 @@ def test_tool_timeout_uses_daemon_worker_and_does_not_leak():
 def test_many_concurrent_healthy_timed_calls_are_not_refused():
     """Healthy concurrent timed calls must not be refused by the orphan cap.
 
-    Regression for #5589: the orphaned-worker semaphore must only bound workers
+    Regression for #5589: the orphaned-worker cap must only apply to workers
     that outlive their deadline, never healthy calls that finish in time. Run
     more concurrent fast calls than the cap and assert none is refused.
     """
@@ -157,15 +157,18 @@ def test_saturated_orphan_pool_reports_capacity_not_timeout(monkeypatch):
     import threading as _threading
 
     # Shrink the cap to 1 and saturate it with one genuinely hung worker.
-    monkeypatch.setattr(ce, "_timeout_slots", _threading.BoundedSemaphore(1))
+    monkeypatch.setattr(ce, "_timeout_orphans", set())
+    monkeypatch.setattr(ce, "_TIMEOUT_POOL_MAX", 1)
 
     release = _threading.Event()
+    unexpected = _threading.Event()
 
     def hung_tool(name, arguments, tool_call_id, **kwargs):
         release.wait(5)
         return "late"
 
     def quick_hang(name, arguments, tool_call_id, **kwargs):
+        unexpected.set()
         release.wait(5)
         return "late"
 
@@ -177,12 +180,12 @@ def test_saturated_orphan_pool_reports_capacity_not_timeout(monkeypatch):
         )
         assert first.error_kind == "timeout"
 
-        # Second call also outlives its deadline but the pool is saturated, so it
-        # must be refused as a capacity error, not a timeout.
+        # The second call must be refused before the callback runs.
         second = run_single_tool_call(
             ToolCall(function_name="hung2", arguments={}, tool_call_id="h2"),
             quick_hang, timeout_ms=50,
         )
         assert second.error_kind == "capacity"
+        assert not unexpected.is_set()
     finally:
         release.set()

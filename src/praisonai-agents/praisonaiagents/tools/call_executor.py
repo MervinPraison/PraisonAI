@@ -16,6 +16,7 @@ import concurrent.futures
 import inspect
 import logging
 import threading
+import time
 import uuid
 import weakref
 from typing import Any, Callable, Dict, List, Optional, Protocol
@@ -92,76 +93,45 @@ class ToolCapacityError(Exception):
     """
 
 
-# Upper bound on concurrently-orphaned (timed-out) tool workers — i.e. workers
-# whose tool blew past its deadline and is still running after we abandoned it.
-# A healthy call that finishes within its timeout never counts against this cap;
-# only a worker that is still alive at expiry holds a slot, and it is released
-# the moment that worker finally exits. This bounds the accumulation of hung
-# threads on a long-running server without penalising concurrent healthy calls.
+# Refuse new workers only once enough existing tools have missed their
+# deadlines. Calls already admitted can still miss their deadlines together.
 _TIMEOUT_POOL_MAX = 32
-_timeout_slots = threading.BoundedSemaphore(_TIMEOUT_POOL_MAX)
+_timeout_orphans: set[threading.Event] = set()
+_timeout_lock = threading.Lock()
 
 
 def _run_with_timeout(fn: Callable[[], Any], timeout_s: float) -> Any:
-    """Run ``fn`` on a daemon worker, raising ``ToolTimeoutError`` on expiry.
+    """Run a context-preserving daemon worker until the tool deadline."""
+    orphans = _timeout_orphans
+    with _timeout_lock:
+        if len(orphans) >= _TIMEOUT_POOL_MAX:
+            raise ToolCapacityError("too many timed-out tool workers")
 
-    Unlike a ``ThreadPoolExecutor`` (whose workers are non-daemon and are joined
-    at interpreter exit), this uses a daemon thread so a hung tool never blocks
-    process exit.
-
-    Concurrency is *not* capped for healthy calls: any number of timed tools may
-    run at once as long as they finish within their deadline. The bounded
-    semaphore only caps workers that have been *abandoned* — i.e. are still
-    running past the timeout. A slot is charged lazily at expiry (not up front),
-    and only when the worker is still alive; it is released when that worker
-    finally exits. If the orphaned-worker cap is already saturated we raise
-    :class:`ToolCapacityError` so the caller can report exhaustion distinctly
-    from a per-tool timeout.
-    """
-    box: Dict[str, Any] = {}
+    invoke = copy_context_to_callable(fn)
     done = threading.Event()
-    # ``state`` transitions exactly once, under ``lock``, to either "completed"
-    # (worker finished first) or "charged" (timeout path claimed an orphan slot).
-    # Whichever side wins the transition owns releasing any slot, so a slot is
-    # never double-released nor leaked when the worker and the deadline race.
-    lock = threading.Lock()
-    state = {"value": None}
+    box: Dict[str, Any] = {}
+    deadline = time.monotonic() + timeout_s
 
     def _target() -> None:
         try:
-            box["result"] = fn()
-        except BaseException as e:  # noqa: BLE001 — propagated to caller below
-            box["error"] = e
+            box["result"] = invoke()
+        except BaseException as error:  # noqa: BLE001 — propagated to caller
+            box["error"] = error
         finally:
-            with lock:
-                if state["value"] is None:
-                    state["value"] = "completed"
-                    done.set()
-                    return
-                # Timeout path already charged an orphan slot for this worker;
-                # release it now that the worker has finally exited.
+            with _timeout_lock:
+                abandoned = done in orphans
+                orphans.discard(done)
+                box["finished"] = time.monotonic()
                 done.set()
-            _timeout_slots.release()
+            if (abandoned or box["finished"] > deadline) and inspect.iscoroutine(box.get("result")):
+                box["result"].close()
 
     threading.Thread(target=_target, daemon=True, name="tool-timeout").start()
-    if not done.wait(timeout_s):
-        # Deadline elapsed. Decide, under the lock, whether the worker is still
-        # running (abandon it, charging an orphan slot) or has just finished.
-        with lock:
-            if state["value"] is None:
-                # Worker still running: charge an orphan slot. If the pool is
-                # saturated with hung workers, surface capacity exhaustion as a
-                # distinct error rather than abandoning yet another thread.
-                if not _timeout_slots.acquire(blocking=False):
-                    raise ToolCapacityError(
-                        "too many hung tool workers; refusing to abandon another"
-                    )
-                state["value"] = "charged"
-                timed_out = True
-            else:
-                # Worker finished in the tiny window after wait() returned.
-                timed_out = False
-        if timed_out:
+    done.wait(max(0, deadline - time.monotonic()))
+    with _timeout_lock:
+        if not done.is_set():
+            orphans.add(done)
+        if box.get("finished", float("inf")) > deadline:
             raise ToolTimeoutError("tool timed out")
     if "error" in box:
         raise box["error"]
@@ -349,12 +319,11 @@ def run_single_tool_call(
     # neither block the turn indefinitely nor hold the interpreter open at exit.
     # Python threads cannot be force-killed, so on expiry the worker is
     # abandoned and a typed timeout result is returned to the model. A shared
-    # bounded semaphore caps simultaneously-orphaned workers and fails fast once
-    # saturated, so a flood of hung tools cannot spawn unbounded threads.
-    worker = copy_context_to_callable(_run_tool_body)
+    # worker count refuses new work once too many workers have missed their
+    # deadlines, while healthy timed calls can still run concurrently.
     try:
         return _run_with_timeout(
-            lambda: worker(tool_call, execute_tool_fn, on_progress),
+            lambda: _run_tool_body(tool_call, execute_tool_fn, on_progress),
             timeout_s,
         )
     except ToolCapacityError as cap_err:
