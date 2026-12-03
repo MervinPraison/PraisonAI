@@ -35,6 +35,54 @@ def _tool_turns_for_response(captured, response):
     return next((turns for result, turns in reversed(captured) if result is response), [])
 
 
+class _StreamToolCalls:
+    """Assemble parallel calls from OpenAI-compatible streaming deltas."""
+
+    def __init__(self):
+        self._calls = {}
+        self._slots_by_id = {}
+        self._slots_by_index = {}
+        self._last_slot = None
+
+    def add(self, delta):
+        index = getattr(delta, "index", None)
+        call_id = getattr(delta, "id", None)
+        if call_id in self._slots_by_id:
+            slot = self._slots_by_id[call_id]
+        elif index is None:
+            slot = max(self._calls, default=-1) + 1 if call_id else self._last_slot
+            if slot is None:
+                slot = 0
+        else:
+            slot = self._slots_by_index.get(index, index)
+            existing = self._calls.get(slot)
+            if call_id and existing and existing["id"]:
+                # The provider reused an index, or a synthetic slot already
+                # occupies it. Keep the previous call and track the new one.
+                slot = max(self._calls) + 1
+
+        if index is not None:
+            self._slots_by_index[index] = slot
+        self._last_slot = slot
+        call = self._calls.setdefault(slot, {
+            "id": None, "type": "function", "function": {"name": "", "arguments": ""},
+        })
+        if call_id:
+            self._slots_by_id[call_id] = slot
+            call["id"] = call_id
+        function = getattr(delta, "function", None)
+        if getattr(function, "name", None):
+            call["function"]["name"] = function.name
+        if getattr(function, "arguments", None):
+            call["function"]["arguments"] += function.arguments
+
+    def complete(self):
+        return [
+            call for _, call in sorted(self._calls.items())
+            if call["id"] and call["function"]["name"]
+        ]
+
+
 def inject_steering(msgs: List[Dict[str, Any]], steering_drain: Optional[Callable[[], Any]]) -> None:
     """Append queued steering notes as user messages; a failing drain is ignored."""
     if steering_drain is None:

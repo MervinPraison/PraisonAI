@@ -34,7 +34,7 @@ def _chunk(content=None, tool_calls=None):
     )
 
 
-def _run(monkeypatch, tool_chunks):
+def _run(monkeypatch, tool_chunks, *followup_chunks):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     seen = []
 
@@ -48,6 +48,7 @@ def _run(monkeypatch, tool_chunks):
     fake.build_messages.return_value = ([{"role": "user", "content": "x"}], "x")
     fake.sync_client.chat.completions.create.side_effect = [
         iter(tool_chunks),
+        *(iter(chunks) for chunks in followup_chunks),
         iter([_chunk(content="done")]),
     ]
     agent._Agent__openai_client = fake
@@ -81,4 +82,19 @@ def test_standard_indexed_fragments_still_accumulate(monkeypatch):
         _chunk(tool_calls=[_tc(index=0, arguments='ty": "Paris"}')]),
     ])
     assert seen == ["Paris", "Rome"]
+    assert "done" in out
+
+
+def test_sparse_indices_and_repeated_ids_in_followup(monkeypatch):
+    seen, out = _run(
+        monkeypatch,
+        [_chunk(tool_calls=[_tc(id="first", name="get_weather", arguments='{"city": "Paris"}')])],
+        [
+            _chunk(tool_calls=[_tc(index=1024, id="call_a", name="get_weather", arguments='{"city":')]),
+            _chunk(tool_calls=[_tc(index=1024, id="call_b", name="get_weather", arguments='{"city": "Rome"}')]),
+            _chunk(tool_calls=[_tc(id="call_a", arguments=' "Tokyo"}')]),
+            _chunk(tool_calls=[_tc(index=1025, id="call_c", name="get_weather", arguments='{"city": "Oslo"}')]),
+        ],
+    )
+    assert seen == ["Paris", "Tokyo", "Rome", "Oslo"]
     assert "done" in out

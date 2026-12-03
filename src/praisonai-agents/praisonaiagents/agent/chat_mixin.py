@@ -18,7 +18,9 @@ import logging
 import warnings
 from praisonaiagents._logging import get_logger
 from ..errors import BudgetExceededError, ToolExecutionError
-from ..llm._helpers import _RequestLimitCancelled, _capture_tool_turns, _tool_turns_for_response
+from ..llm._helpers import (
+    _RequestLimitCancelled, _StreamToolCalls, _capture_tool_turns, _tool_turns_for_response,
+)
 from .tool_execution import _active_turn_cancel
 from .interrupt import protect_turn
 from .turn_lock import serial_aturn, serial_stream_turn, serial_turn
@@ -38,35 +40,6 @@ _turn_loop_guard = contextvars.ContextVar("praisonai_turn_loop_guard", default=N
 # Agent whose streamed turn already records agent_start/agent_end, set while its
 # non-streaming chat() fallback runs so that turn is not recorded twice.
 _stream_traced_agent = contextvars.ContextVar("praisonai_stream_traced_agent", default=None)
-
-
-def _accumulate_tool_call_delta(calls, index_alias, tool_call_delta):
-    """Merge one streamed tool-call delta into ``calls`` (a list of call dicts).
-
-    OpenAI-compatible servers differ: some omit ``index`` (a new id opens a
-    call, otherwise the delta continues the last one) and some reuse index 0
-    for every parallel call (a new id at a filled index is a new call).
-    ``index_alias`` maps a reused provider index to its current slot.
-    """
-    idx = getattr(tool_call_delta, 'index', None)
-    tc_id = getattr(tool_call_delta, 'id', None)
-    if idx is None:
-        idx = len(calls) if (tc_id or not calls) else len(calls) - 1
-    else:
-        raw_idx = idx
-        idx = index_alias.get(raw_idx, raw_idx)
-        if tc_id and idx < len(calls) and calls[idx]['id'] and calls[idx]['id'] != tc_id:
-            idx = index_alias[raw_idx] = len(calls)
-    while len(calls) <= idx:
-        calls.append({'id': '', 'function': {'name': '', 'arguments': ''}})
-    if tc_id:
-        calls[idx]['id'] = tc_id
-    function = getattr(tool_call_delta, 'function', None)
-    if function is not None:
-        if function.name:
-            calls[idx]['function']['name'] = function.name
-        if function.arguments:
-            calls[idx]['function']['arguments'] += function.arguments
 
 
 def _agent_end_status(db_status: str) -> str:
@@ -6713,8 +6686,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     
                     # Stream the response chunks without display
                     response_text = ""
-                    tool_calls_data = []
-                    _tool_index_alias = {}
+                    stream_tool_calls = _StreamToolCalls()
                     first_token_emitted = False
                     last_content_time = None
                     # Track the text of the phase currently streaming so a
@@ -6768,7 +6740,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # Handle tool calls (accumulate but don't yield as chunks)
                         if hasattr(delta, 'tool_calls') and delta.tool_calls:
                             for tool_call_delta in delta.tool_calls:
-                                _accumulate_tool_call_delta(tool_calls_data, _tool_index_alias, tool_call_delta)
+                                stream_tool_calls.add(tool_call_delta)
                     
                     if _stream_usage is not None:  # one billed call (F-08)
                         self._record_llm_usage(*self._extract_llm_usage(_stream_usage))
@@ -6791,6 +6763,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     _open_llm_call = None
                     
                     # Handle any tool calls that were accumulated
+                    tool_calls_data = stream_tool_calls.complete()
                     if tool_calls_data:
                         # Mark where the tool turns begin so the follow-up can
                         # append exactly the assistant tool-call and tool-result
@@ -7023,8 +6996,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             )
                             _open_llm_call = (_stream_trace, _followup_started)
                             _followup_usage = None
-                            _next_tool_calls = []
-                            _next_index_alias = {}
+                            _next_stream_calls = _StreamToolCalls()
                             for followup_chunk in self._openai_client.sync_client.chat.completions.create(
                                 **followup_args
                             ):
@@ -7034,7 +7006,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     continue
                                 _fdelta = followup_chunk.choices[0].delta
                                 for _tcd in (getattr(_fdelta, 'tool_calls', None) or []):
-                                    _accumulate_tool_call_delta(_next_tool_calls, _next_index_alias, _tcd)
+                                    _next_stream_calls.add(_tcd)
                                 piece = _fdelta.content
                                 if piece:
                                     followup_text += piece
@@ -7063,6 +7035,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 response_content=followup_text,
                             )
                             _open_llm_call = None
+                            _next_tool_calls = _next_stream_calls.complete()
                             if _next_tool_calls and _tool_round < _max_tool_rounds:
                                 # Another round of tools: run them and ask again.
                                 # Past the budget the calls are ignored even if a
