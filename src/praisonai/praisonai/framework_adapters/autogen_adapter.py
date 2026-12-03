@@ -50,53 +50,14 @@ class AutoGenAdapter(BaseFrameworkAdapter):
         return is_available("autogen")
     
     def resolve(self, *, config: Optional[Dict[str, Any]] = None) -> "BaseFrameworkAdapter":
-        """Pick the concrete AutoGen adapter variant based on config and environment.
-        
-        Args:
-            config: Framework configuration that may contain 'autogen_version'
-            
-        Returns:
-            The resolved AutoGen adapter (v0.2 or v0.4)
+        """Return this concrete v0.2 adapter.
+
+        Variant selection (``autogen_version`` / ``AUTOGEN_VERSION``) belongs to
+        :meth:`AutoGenFamilyAdapter.resolve_alias`, the single router for the
+        ``"autogen"`` name. A caller that picked ``autogen_v2`` explicitly must
+        get v0.2, not be re-routed to another variant by ambient env state.
         """
-        # Priority: config['autogen_version'] > environment > 'auto'
-        version = "auto"
-        if config and config.get("autogen_version"):
-            version = str(config["autogen_version"]).lower()
-        else:
-            version = os.environ.get("AUTOGEN_VERSION", "auto").lower()
-        
-        # Resolve v0.4 through the owning registry so an entry-point-registered
-        # v0.4 replacement is honoured instead of the built-in stub. Only an
-        # *unregistered* name falls back to the built-in stub — if a v0.4
-        # adapter is registered but its loader/constructor/validation raises,
-        # that error is actionable and must surface, not be masked as "absent".
-        registry = _owning_registry(self)
-        if "autogen_v4" in registry.list_names():
-            v4_adapter = registry.create("autogen_v4")
-        else:
-            v4_adapter = AutoGenV4Adapter()
-        v2_adapter = self  # Current instance is v0.2
-        
-        if version == "v0.4" and v4_adapter.is_available():
-            logger.info("AutoGen version resolution: Using v0.4 (explicitly requested)")
-            return v4_adapter
-        elif version == "v0.2" and v2_adapter.is_available():
-            logger.info("AutoGen version resolution: Using v0.2 (explicitly requested)")
-            return v2_adapter
-        elif version == "auto":
-            # Auto-detect: prefer v0.4 if available, fallback to v0.2
-            if v4_adapter.is_available():
-                logger.info("AutoGen version resolution: Using v0.4 (auto-detected)")
-                return v4_adapter
-            elif v2_adapter.is_available():
-                logger.info("AutoGen version resolution: Using v0.2 (auto-detected)")
-                return v2_adapter
-        
-        # If we get here, neither version is available
-        raise ImportError(
-            f"AutoGen is not available. Version requested: {version}. "
-            f"Install with 'pip install praisonai-frameworks[autogen]' for v0.2 or 'pip install praisonai-frameworks[autogen-v4]' for v0.4"
-        )
+        return self
 
     @staticmethod
     def _fire_task_callback(task_callback: Callable, payload: Dict[str, Any]) -> None:

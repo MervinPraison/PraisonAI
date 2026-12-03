@@ -31,6 +31,11 @@ function kickAuthored(comment, marker) {
   );
 }
 
+function isQodoEnabled(options = {}) {
+  if (typeof options.enableQodo === 'boolean') return options.enableQodo;
+  return process.env.ENABLE_QODO_REVIEW === 'true';
+}
+
 function coderabbitKickPosted(comments) {
   return comments.some((c) => kickAuthored(c, '@coderabbitai review'));
 }
@@ -39,8 +44,9 @@ function qodoKickPosted(comments) {
   return comments.some((c) => kickAuthored(c, '/review'));
 }
 
-function chainKickPosted(comments) {
-  return coderabbitKickPosted(comments) && qodoKickPosted(comments);
+function chainKickPosted(comments, options = {}) {
+  if (!coderabbitKickPosted(comments)) return false;
+  return isQodoEnabled(options) ? qodoKickPosted(comments) : true;
 }
 
 function isBotOpenedPr(pr) {
@@ -48,10 +54,10 @@ function isBotOpenedPr(pr) {
   return pr.user?.type === 'Bot';
 }
 
-async function kickReviewChain(github, owner, repo, prNumber, core, preFetchedComments = null) {
+async function kickReviewChain(github, owner, repo, prNumber, core, preFetchedComments = null, options = {}) {
   const comments = preFetchedComments || await listAllComments(github, owner, repo, prNumber);
   const needCoderabbit = !coderabbitKickPosted(comments);
-  const needQodo = !qodoKickPosted(comments);
+  const needQodo = isQodoEnabled(options) && !qodoKickPosted(comments);
 
   if (!needCoderabbit && !needQodo) {
     core?.info?.(`Review chain already kicked on PR #${prNumber}`);
@@ -141,6 +147,7 @@ async function recoverStalledBotPrs(github, owner, repo, options, core) {
 module.exports = {
   KICK_AUTHORS,
   BOT_PR_AUTHORS,
+  isQodoEnabled,
   listAllComments,
   chainKickPosted,
   coderabbitKickPosted,

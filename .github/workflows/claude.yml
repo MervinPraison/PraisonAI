@@ -1,5 +1,5 @@
 name: Claude Assistant
-run-name: "Claude ${{ inputs.mode || 'triage-issue' }} #${{ inputs.number || github.event.issue.number }}"
+run-name: "Claude ${{ inputs.mode || ((github.event_name == 'issues' && github.actor == 'MervinPraison' && github.actor_id == '454862' && github.triggering_actor == 'MervinPraison' && (github.event.action == 'opened' || (github.event.action == 'labeled' && github.event.label.name == 'claude'))) && 'fix-issue' || 'triage-issue') }} #${{ inputs.number || github.event.issue.number }}"
 
 on:
   issues:
@@ -25,22 +25,27 @@ on:
 permissions: {}
 
 concurrency:
-  group: claude-${{ inputs.mode || github.event_name }}-${{ inputs.number || github.run_id }}
+  group: claude-${{ inputs.mode || ((github.event_name == 'issues' && github.actor == 'MervinPraison' && github.actor_id == '454862' && github.triggering_actor == 'MervinPraison' && (github.event.action == 'opened' || (github.event.action == 'labeled' && github.event.label.name == 'claude'))) && 'fix-issue' || 'triage-issue') }}-${{ inputs.number || github.event.issue.number }}
   cancel-in-progress: false
 
 env:
-  CLAUDE_MODE: ${{ inputs.mode || 'triage-issue' }}
+  CLAUDE_MODE: ${{ inputs.mode || ((github.event_name == 'issues' && github.actor == 'MervinPraison' && github.actor_id == '454862' && github.triggering_actor == 'MervinPraison' && (github.event.action == 'opened' || (github.event.action == 'labeled' && github.event.label.name == 'claude'))) && 'fix-issue' || 'triage-issue') }}
   TARGET_NUMBER: ${{ inputs.number || github.event.issue.number }}
 
 jobs:
   prepare:
     # Check both identities because a re-run retains the original actor.
+    # Outsider opened issues stay strictly read-only (triage-issue); owner opened
+    # issues (unless already labeled `claude`, handled by the labeled event) and
+    # owner `claude`-labeled open issues run fix-issue into a draft PR.
     if: >-
       github.repository == 'MervinPraison/PraisonAI' &&
       github.ref == 'refs/heads/main' &&
       (
         (github.event_name == 'issues' &&
-         github.event.action == 'opened' && github.event.issue.user.type == 'User') ||
+         github.event.action == 'opened' && github.event.issue.user.type == 'User' &&
+         !(github.actor == 'MervinPraison' && github.actor_id == '454862' &&
+           contains(github.event.issue.labels.*.name, 'claude'))) ||
         (github.actor == 'MervinPraison' && github.actor_id == '454862' &&
          github.triggering_actor == 'MervinPraison' &&
          (github.event_name == 'workflow_dispatch' ||
@@ -48,7 +53,7 @@ jobs:
            github.event.label.name == 'claude' && github.event.issue.state == 'open')))
       )
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ (github.event_name == 'issues' || inputs.mode == 'triage-issue') && 10 || 35 }}
+    timeout-minutes: ${{ (inputs.mode == 'fix-issue' || inputs.mode == 'review-pr' || (github.event_name == 'issues' && github.actor == 'MervinPraison' && github.actor_id == '454862' && github.triggering_actor == 'MervinPraison' && (github.event.action == 'opened' || (github.event.action == 'labeled' && github.event.label.name == 'claude')))) && 35 || 10 }}
     permissions:
       contents: read
       issues: read
@@ -129,9 +134,16 @@ jobs:
   verify-fix:
     needs: prepare
     if: >-
-      github.event_name == 'workflow_dispatch' &&
+      github.actor == 'MervinPraison' &&
+      github.actor_id == '454862' &&
       github.triggering_actor == 'MervinPraison' &&
-      inputs.mode == 'fix-issue' && needs.prepare.outputs.publish == 'true'
+      needs.prepare.outputs.publish == 'true' &&
+      (
+        (github.event_name == 'workflow_dispatch' && inputs.mode == 'fix-issue') ||
+        (github.event_name == 'issues' &&
+         (github.event.action == 'opened' ||
+          (github.event.action == 'labeled' && github.event.label.name == 'claude')))
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -149,7 +161,7 @@ jobs:
 
       - name: Check the patch and run maintainer-provided validation
         env:
-          VALIDATION_COMMAND: ${{ inputs.validation }}
+          VALIDATION_COMMAND: ${{ inputs.validation || '' }}
         run: bash .github/scripts/claude-owner.sh verify-fix
 
   publish-review:
@@ -183,9 +195,16 @@ jobs:
   publish-fix:
     needs: [prepare, verify-fix]
     if: >-
-      github.event_name == 'workflow_dispatch' &&
+      github.actor == 'MervinPraison' &&
+      github.actor_id == '454862' &&
       github.triggering_actor == 'MervinPraison' &&
-      inputs.mode == 'fix-issue' && needs.prepare.outputs.publish == 'true'
+      needs.prepare.outputs.publish == 'true' &&
+      (
+        (github.event_name == 'workflow_dispatch' && inputs.mode == 'fix-issue') ||
+        (github.event_name == 'issues' &&
+         (github.event.action == 'opened' ||
+          (github.event.action == 'labeled' && github.event.label.name == 'claude')))
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -202,8 +221,18 @@ jobs:
           name: ${{ needs.prepare.outputs.artifact }}
           path: ${{ runner.temp }}/claude-handoff/publish
 
-      - name: Open draft fix PR
+      - name: Generate repo-scoped GitHub App token
+        id: app-token
+        continue-on-error: true
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.CLAUDE_APP_ID }}
+          private-key: ${{ secrets.CLAUDE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+
+      - name: Open fix PR
         env:
-          GH_TOKEN: ${{ github.token }}
-          PACKAGE_VALIDATION_RAN: ${{ inputs.validation != '' }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          PACKAGE_VALIDATION_RAN: ${{ github.event_name == 'workflow_dispatch' && inputs.validation != '' }}
         run: bash .github/scripts/claude-owner.sh publish-fix

@@ -832,10 +832,29 @@ class DraftStreamer:
         else:
             logger.warning("DraftStreamer update failed (non-recoverable): %s", err)
     
-    async def finalize(self, final_content: str) -> None:
-        """Finalize with the complete response content."""
-        if self._is_finalized or not self._active:
+    async def abort(self) -> None:
+        """Stop pending updates and clear the draft without sending an answer."""
+        if self._is_finalized:
             return
+        self._is_finalized = True
+        if self._update_task and not self._update_task.done():
+            self._update_task.cancel()
+            try:
+                await self._update_task
+            except asyncio.CancelledError:
+                pass
+        try:
+            if self._status_text_only and self._last_status_text:
+                await self._adapter.set_status_text(self._channel_id, "")
+            elif self._message_id and not self._status_text_only:
+                await self._adapter.delete_message(self._channel_id, self._message_id)
+        except Exception as exc:
+            logger.debug("DraftStreamer cleanup failed: %s", exc)
+
+    async def finalize(self, final_content: str) -> bool:
+        """Finalize the draft and report whether all answer chunks were delivered."""
+        if self._is_finalized or not self._active:
+            return False
         
         self._is_finalized = True
         
@@ -921,6 +940,7 @@ class DraftStreamer:
             "DraftStreamer finalized message %s, final_length=%d, progressive=%s, delivered=%s",
             self._message_id, len(final_content), self._progressive, delivered
         )
+        return delivered
     
     @property
     def is_streaming(self) -> bool:

@@ -92,7 +92,7 @@ class RecipeBotAdapter:
         """Stream recipe execution into ``self.stream_emitter`` and return final text.
 
         Events are produced by the recipe runtime on a worker thread
-        (``run_in_executor``), but are marshalled back onto this event loop via
+        (``asyncio.to_thread``), but are marshalled back onto this event loop via
         ``call_soon_threadsafe`` before hitting ``stream_emitter``. That keeps the
         emission on the loop thread — matching the Python ``Agent`` streaming
         contract — so bot draft callbacks that schedule coroutines with
@@ -195,7 +195,7 @@ class RecipeBotAdapter:
                 raise
 
         try:
-            return await loop.run_in_executor(None, _run_blocking)
+            return await asyncio.to_thread(_run_blocking)
         except Exception as e:
             logger.error(f"Recipe execution failed: {e}")
             from ...bots.failure import render_failure_reply

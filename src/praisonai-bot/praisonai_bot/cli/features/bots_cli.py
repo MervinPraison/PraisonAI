@@ -455,6 +455,8 @@ class BotHandler:
             _fail(f"Error: Bot adapter import failed. {e}")
 
         kwargs: Dict[str, Any] = dict(extra)
+        if capabilities and capabilities.streaming_config is not None:
+            kwargs.setdefault("streaming", capabilities.streaming_config)
         if channel is not None:
             # Forward the validated channel's adapter-specific configuration so
             # a ``bot start`` YAML routed through this generic facade reaches the

@@ -124,6 +124,69 @@ def test_mcp_test_exits_1_with_clean_error_on_probe_failure():
     assert any(kind == "error" and "401" in str(msg) for kind, msg in output.messages)
 
 
+def _verify_capturing(seen: list):
+    def fake_verify(spec, timeout=30.0, headers=None):
+        seen.append((spec, headers))
+        return probe.ProbeResult(True, tools=3, server="linear")
+    return fake_verify
+
+
+def _store_token(url: str, token: str = "tok-123"):
+    from praisonaiagents.mcp.mcp_auth_storage import MCPAuthStorage
+
+    MCPAuthStorage().set_tokens("linear", {"access_token": token}, server_url=url)
+
+
+@pytest.fixture
+def auth_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    return tmp_path
+
+
+def test_mcp_test_uses_token_saved_by_mcp_auth(auth_home):
+    from praisonai_code.cli.configuration.schema import MCPRemoteConfig
+
+    url = "https://mcp.linear.app/mcp"
+    _store_token(url)
+    seen: list = []
+    with patch.object(probe, "verify", side_effect=_verify_capturing(seen)):
+        res, _, output = _invoke_cli(["test", "linear"], servers={"linear": MCPRemoteConfig(url=url, oauth=True)})
+
+    assert res.exit_code == 0, res.output
+    assert seen[0][1] == {"Authorization": "Bearer tok-123"}
+    assert "tok-123" not in " ".join(str(m) for _, m in output.messages)
+
+
+def test_mcp_test_explicit_authorization_header_wins(auth_home):
+    from praisonai_code.cli.configuration.schema import MCPRemoteConfig
+
+    url = "https://mcp.linear.app/mcp"
+    _store_token(url)
+    seen: list = []
+    srv = MCPRemoteConfig(url=url, headers={"Authorization": "Bearer pat"})
+    with patch.object(probe, "verify", side_effect=_verify_capturing(seen)):
+        res, _, _ = _invoke_cli(["test", "linear"], servers={"linear": srv})
+
+    assert res.exit_code == 0, res.output
+    assert seen[0][0].headers == {"Authorization": "Bearer pat"} and seen[0][1] is None
+
+
+@pytest.mark.parametrize("stored_url", [None, "https://other.example/mcp"])
+def test_mcp_test_without_matching_token_sends_no_bearer(auth_home, stored_url):
+    from praisonai_code.cli.configuration.schema import MCPRemoteConfig
+
+    if stored_url:
+        _store_token(stored_url)
+    seen: list = []
+    srv = MCPRemoteConfig(url="https://mcp.linear.app/mcp")
+    with patch.object(probe, "verify", side_effect=_verify_capturing(seen)):
+        res, _, _ = _invoke_cli(["test", "linear"], servers={"linear": srv})
+
+    assert res.exit_code == 0, res.output
+    assert seen[0][1] is None
+
+
 def test_probe_verify_url_forwards_headers_over_real_handshake():
     seen_headers: list[dict[str, str]] = []
 

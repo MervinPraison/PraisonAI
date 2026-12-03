@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -10,6 +11,7 @@ import unittest
 
 
 SCRIPT = Path(__file__).resolve().with_name("claude-owner.sh")
+WORKFLOW = Path(__file__).resolve().parents[1] / "workflows" / "claude.yml"
 
 GH = r"""
 import json
@@ -254,7 +256,7 @@ class OwnerClaudeTest(unittest.TestCase):
                          GH_REVIEW_HISTORY=f"<!-- claude-owner-review:42:{self.base} -->")
         self.assertTrue(any("POST" in call for call in self.calls()))
 
-    def test_issue_patch_publishes_on_new_branch_as_draft(self):
+    def test_issue_patch_publishes_on_new_branch_as_ready_pr(self):
         self.run_handler("fix-issue", "prepare")
         self.run_handler("fix-issue", "run")
         self.run_handler("fix-issue", "stage")
@@ -268,10 +270,9 @@ class OwnerClaudeTest(unittest.TestCase):
         self.assertEqual(self.git("show", "main:app.py", cwd=self.origin), "original\n")
         self.assertEqual(self.git("show", "claude/issue-17-42:app.py", cwd=self.origin), "fixed\n")
         create = next(args for args in self.calls() if args[:2] == ["pr", "create"])
-        self.assertIn("--draft", create)
+        self.assertNotIn("--draft", create)
         self.assertEqual(create[create.index("--base") + 1], "main")
         self.assertIn("maintainer-provided command passed", (self.handoff / "fix-body.md").read_text())
-        self.assertIn("Approve workflows to run", (self.handoff / "fix-body.md").read_text())
 
     def test_failed_validation_does_not_publish(self):
         self.run_handler("fix-issue", "prepare")
@@ -292,6 +293,218 @@ class OwnerClaudeTest(unittest.TestCase):
         result = self.run_handler("fix-issue", "publish-fix", cwd=self.publisher, expected=1)
         self.assertIn("Maintainer review required", result.stderr)
         self.assertFalse(any(call[:2] == ["pr", "create"] for call in self.calls()))
+
+
+class ClaudeWorkflowRoutingTest(unittest.TestCase):
+    """Evaluate the actual claude.yml routing expressions across event scenarios."""
+
+    @classmethod
+    def setUpClass(cls):
+        text = WORKFLOW.read_text()
+        cls.mode_expr = cls._extract_env_expr(text, "CLAUDE_MODE")
+        cls.prepare_if = cls._extract_job_if(text, "prepare")
+        cls.verify_if = cls._extract_job_if(text, "verify-fix")
+        cls.publish_if = cls._extract_job_if(text, "publish-fix")
+
+    @staticmethod
+    def _extract_env_expr(text: str, key: str) -> str:
+        m = re.search(rf"^\s+{re.escape(key)}:\s*\$\{{\{{\s*(.+?)\s*\}}\}}\s*$", text, re.M)
+        assert m, f"missing env {key} in {WORKFLOW}"
+        return m.group(1)
+
+    @staticmethod
+    def _extract_job_if(text: str, job: str) -> str:
+        m = re.search(rf"^  {re.escape(job)}:\n(.*?)(?=^  \S|\Z)", text, re.M | re.S)
+        assert m, f"missing job {job} in {WORKFLOW}"
+        block = m.group(1)
+        m_if = re.search(r"^    if:\s*>-\n((?:      .+\n)+)", block, re.M)
+        assert m_if, f"missing folded if: on job {job}"
+        return " ".join(line.strip() for line in m_if.group(1).splitlines())
+
+    @staticmethod
+    def _eval_expr(expr: str, ctx: dict):
+        """Translate the subset of GitHub Actions expressions used in claude.yml."""
+        py = expr
+        py = re.sub(
+            r"contains\(([^,]+),\s*([^)]+)\)",
+            r"(\2 in \1)",
+            py,
+        )
+        # Replace dotted property lookups outside string literals with _get(ctx, 'a.b.c').
+        tokens = re.split(r"('(?:[^'\\]|\\.)*')", py)
+        for i in range(0, len(tokens), 2):
+            seg = tokens[i]
+            seg = re.sub(
+                r"\b(?:github|inputs|needs)(?:\.[A-Za-z0-9_*-]+)+\b",
+                lambda m: f"_get(ctx, {m.group(0)!r})",
+                seg,
+            )
+            seg = seg.replace("&&", " and ").replace("||", " or ")
+            seg = re.sub(r"!(?!=)", " not ", seg)
+            tokens[i] = seg
+        py_expr = "".join(tokens)
+
+        def _get(obj, path: str):
+            cur = obj
+            for part in path.split("."):
+                if part == "*":
+                    cur = list(cur) if isinstance(cur, list) else []
+                elif isinstance(cur, list):
+                    cur = [item.get(part) for item in cur if isinstance(item, dict)]
+                elif isinstance(cur, dict):
+                    cur = cur.get(part, "")
+                else:
+                    return ""
+            return cur
+
+        return eval(py_expr, {"__builtins__": {}}, {"_get": _get, "ctx": ctx})
+
+    def test_issue_and_dispatch_routing(self):
+        base_github = {
+            "repository": "MervinPraison/PraisonAI",
+            "ref": "refs/heads/main",
+        }
+        cases = [
+            # (name, ctx, expect_prepare, expect_mode, expect_fix_jobs)
+            (
+                "owner opens issue without claude label -> fix-issue",
+                {
+                    "github": {
+                        **base_github,
+                        "event_name": "issues",
+                        "actor": "MervinPraison",
+                        "actor_id": "454862",
+                        "triggering_actor": "MervinPraison",
+                        "event": {
+                            "action": "opened",
+                            "issue": {"state": "open", "user": {"type": "User"}, "labels": []},
+                            "label": {"name": ""},
+                        },
+                    },
+                    "inputs": {"mode": ""},
+                    "needs": {"prepare": {"outputs": {"publish": "true"}}},
+                },
+                True,
+                "fix-issue",
+                True,
+            ),
+            (
+                "owner opens issue WITH claude label -> opened skipped (deduped to labeled)",
+                {
+                    "github": {
+                        **base_github,
+                        "event_name": "issues",
+                        "actor": "MervinPraison",
+                        "actor_id": "454862",
+                        "triggering_actor": "MervinPraison",
+                        "event": {
+                            "action": "opened",
+                            "issue": {"state": "open", "user": {"type": "User"}, "labels": [{"name": "claude"}]},
+                            "label": {"name": ""},
+                        },
+                    },
+                    "inputs": {"mode": ""},
+                    "needs": {"prepare": {"outputs": {"publish": "true"}}},
+                },
+                False,
+                "fix-issue",
+                True,
+            ),
+            (
+                "owner labels open issue with claude -> fix-issue",
+                {
+                    "github": {
+                        **base_github,
+                        "event_name": "issues",
+                        "actor": "MervinPraison",
+                        "actor_id": "454862",
+                        "triggering_actor": "MervinPraison",
+                        "event": {
+                            "action": "labeled",
+                            "issue": {"state": "open", "user": {"type": "User"}, "labels": [{"name": "claude"}]},
+                            "label": {"name": "claude"},
+                        },
+                    },
+                    "inputs": {"mode": ""},
+                    "needs": {"prepare": {"outputs": {"publish": "true"}}},
+                },
+                True,
+                "fix-issue",
+                True,
+            ),
+            (
+                "outsider opens issue -> read-only triage-issue, no fix jobs",
+                {
+                    "github": {
+                        **base_github,
+                        "event_name": "issues",
+                        "actor": "external-user",
+                        "actor_id": "999999",
+                        "triggering_actor": "external-user",
+                        "event": {
+                            "action": "opened",
+                            "issue": {"state": "open", "user": {"type": "User"}, "labels": []},
+                            "label": {"name": ""},
+                        },
+                    },
+                    "inputs": {"mode": ""},
+                    "needs": {"prepare": {"outputs": {"publish": "true"}}},
+                },
+                True,
+                "triage-issue",
+                False,
+            ),
+            (
+                "non-owner rerun of owner issue -> demoted to triage-issue, fix jobs blocked",
+                {
+                    "github": {
+                        **base_github,
+                        "event_name": "issues",
+                        "actor": "MervinPraison",
+                        "actor_id": "454862",
+                        "triggering_actor": "other-collaborator",
+                        "event": {
+                            "action": "opened",
+                            "issue": {"state": "open", "user": {"type": "User"}, "labels": []},
+                            "label": {"name": ""},
+                        },
+                    },
+                    "inputs": {"mode": ""},
+                    "needs": {"prepare": {"outputs": {"publish": "true"}}},
+                },
+                True,
+                "triage-issue",
+                False,
+            ),
+            (
+                "bot topic label (bug) -> prepare skipped",
+                {
+                    "github": {
+                        **base_github,
+                        "event_name": "issues",
+                        "actor": "github-actions[bot]",
+                        "actor_id": "41898282",
+                        "triggering_actor": "github-actions[bot]",
+                        "event": {
+                            "action": "labeled",
+                            "issue": {"state": "open", "user": {"type": "User"}, "labels": [{"name": "bug"}]},
+                            "label": {"name": "bug"},
+                        },
+                    },
+                    "inputs": {"mode": ""},
+                    "needs": {"prepare": {"outputs": {"publish": "true"}}},
+                },
+                False,
+                "triage-issue",
+                False,
+            ),
+        ]
+        for name, ctx, expect_prepare, expect_mode, expect_fix_jobs in cases:
+            with self.subTest(name):
+                self.assertEqual(bool(self._eval_expr(self.prepare_if, ctx)), expect_prepare)
+                self.assertEqual(self._eval_expr(self.mode_expr, ctx), expect_mode)
+                self.assertEqual(bool(self._eval_expr(self.verify_if, ctx)), expect_fix_jobs)
+                self.assertEqual(bool(self._eval_expr(self.publish_if, ctx)), expect_fix_jobs)
 
 
 if __name__ == "__main__":

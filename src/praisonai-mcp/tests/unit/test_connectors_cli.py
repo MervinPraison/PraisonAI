@@ -34,6 +34,7 @@ class TestConnectorsCatalog:
             assert isinstance(entry, ConnectorEntry)
             assert entry.id == entry.id.lower()
             assert entry.url.startswith("https://")
+            assert entry.docs_url.startswith("https://")
             assert entry.label
             assert get_connector(entry.id) == entry
             assert get_connector(entry.id.upper()) == entry
@@ -42,6 +43,10 @@ class TestConnectorsCatalog:
         assert get_connector("linear").oauth is True
         assert get_connector("notion").url == "https://mcp.notion.com/mcp"
         assert get_connector("github").url == "https://api.githubcopilot.com/mcp/"
+        assert (
+            get_connector("atlassian").docs_url
+            == "https://support.atlassian.com/atlassian-ai-gateway/docs/get-started-with-the-atlassian-remote-mcp-server/"
+        )
         assert get_connector("nonexistent-connector-xyz") is None
 
 
@@ -162,6 +167,26 @@ class TestConnectorsCli:
             r5 = runner.invoke(mod.app, ["logout", "linear", "--yes"])
             assert r5.exit_code == 0, r5.output
             p_logout.assert_called_once_with(name="linear", confirm=True)
+
+    def test_sync_tools_status_delegate_to_mcp_commands(self):
+        from praisonai_mcp.cli.commands import connectors as mod
+
+        with (
+            patch.object(mod, "mcp_sync") as p_sync,
+            patch.object(mod, "mcp_tools") as p_tools,
+            patch.object(mod, "mcp_status") as p_status,
+        ):
+            r1 = runner.invoke(mod.app, ["sync", "linear", "--timeout", "15"])
+            assert r1.exit_code == 0, r1.output
+            p_sync.assert_called_once_with(server="linear", timeout=15.0)
+
+            r2 = runner.invoke(mod.app, ["tools", "linear", "--json"])
+            assert r2.exit_code == 0, r2.output
+            p_tools.assert_called_once_with(server="linear", json_output=True)
+
+            r3 = runner.invoke(mod.app, ["status", "--json"])
+            assert r3.exit_code == 0, r3.output
+            p_status.assert_called_once_with(server=None, json_output=True)
 
     def test_add_with_auth_flag_triggers_mcp_auth(self, tmp_path, monkeypatch):
         from praisonai_code.cli.configuration import loader as cfg_loader

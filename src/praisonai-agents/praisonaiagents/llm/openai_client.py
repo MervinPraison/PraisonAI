@@ -2589,7 +2589,12 @@ class OpenAIClient:
                 
                 # Continue the loop to allow more tool calls
                 # The model will see tool results and can make additional tool calls
-                
+                # A forcing tool_choice ("required" or a named function) applies to
+                # the first request only; keeping it would force a tool call every
+                # round until max_iterations and never produce an answer.
+                if kwargs.get("tool_choice") not in (None, "auto", "none"):
+                    kwargs["tool_choice"] = "auto"
+
                 iteration_count += 1
                 if iteration_count >= max_iterations:
                     self._last_stop_reason = "max_steps"

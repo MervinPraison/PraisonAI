@@ -68,6 +68,7 @@ class CompactionConfig:
     
     # Iterative summarization
     enable_iterative_summary: bool = True  # Build on previous summaries instead of starting from scratch
+    max_inline_images: Optional[int] = None  # Offload older inline images beyond newest N (None = keep all)
     
     def __post_init__(self):
         """Validate and normalize configuration values."""
@@ -82,3 +83,5 @@ class CompactionConfig:
             raise ValueError("max_consecutive_low_savings must be >= 0")
         if self.max_tool_result_size <= 0:
             raise ValueError("max_tool_result_size must be > 0")
+        if self.max_inline_images is not None and self.max_inline_images < 0:
+            raise ValueError("max_inline_images must be >= 0")

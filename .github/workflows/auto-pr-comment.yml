@@ -25,6 +25,8 @@ jobs:
 
       - name: Trigger CodeRabbit and Qodo reviews
         uses: actions/github-script@v7
+        env:
+          ENABLE_QODO_REVIEW: ${{ vars.ENABLE_QODO_REVIEW }}
         with:
           github-token: ${{ secrets.GH_TOKEN != '' && secrets.GH_TOKEN || github.token }}
           script: |

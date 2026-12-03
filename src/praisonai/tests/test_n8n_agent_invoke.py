@@ -893,6 +893,41 @@ class TestInvokeIdempotency:
         finally:
             unregister_agent("idem-cancel")
 
+    def test_registry_override_isolates_keys(self, tmp_path, monkeypatch):
+        """Two tenants' same-named agents don't share Idempotency-Key state."""
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        import praisonai.api.agent_invoke as agent_invoke
+
+        monkeypatch.setenv("PRAISONAI_CALL_AUTH", "disabled")
+        monkeypatch.setenv("PRAISONAI_CALL_BIND_HOST", "127.0.0.1")
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+        monkeypatch.setattr(agent_invoke, "_invoke_idempotency_store", None)
+
+        def create_app(namespace=None):
+            registry = agent_invoke.AgentRegistry(idempotency_namespace=namespace)
+            agent = Mock()
+            agent.start.return_value = "done"
+            registry.register("assistant", agent)
+            app = FastAPI()
+            app.include_router(agent_invoke.router)
+            app.dependency_overrides[agent_invoke._registry_dependency] = lambda: registry
+            return TestClient(app), agent
+
+        headers = {"Idempotency-Key": "req-1"}
+        path = "/api/v1/agents/assistant/invoke"
+        body = {"message": "hi"}
+        for namespace in (None, None, "stable-tenant"):
+            client, agent = create_app(namespace)
+            assert client.post(path, json=body, headers=headers).status_code == 200
+            assert client.post(path, json=body, headers=headers).status_code == 409
+            assert agent.start.call_count == 1
+
+        monkeypatch.setattr(agent_invoke, "_invoke_idempotency_store", None)
+        client, agent = create_app("stable-tenant")
+        assert client.post(path, json=body, headers=headers).status_code == 409
+        agent.start.assert_not_called()
+
 
 def test_agent_invoke_smoke_test():
     """Smoke test to verify agent invoke module can be imported and used."""

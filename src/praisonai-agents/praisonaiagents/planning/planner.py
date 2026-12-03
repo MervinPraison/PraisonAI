@@ -290,6 +290,17 @@ Provide a concise analysis that will help in creating an implementation plan.'''
                 steps=[PlanStep(description=response[:500])]
             )
     
+    def _format_planning_prompt(self, request, agents, tasks, context):
+        prompt = self.PLANNING_PROMPT.format(
+            request=request,
+            agents_info=self._format_agents_info(agents),
+            tasks_info=self._format_tasks_info(tasks),
+            context=context or "No additional context provided",
+        )
+        if self.verbose >= 2:
+            logger.info(f"Creating plan for: {request[:100]}...")
+        return prompt
+
     async def create_plan(
         self,
         request: str,
@@ -311,17 +322,8 @@ Provide a concise analysis that will help in creating an implementation plan.'''
         """
         llm = self._get_llm()
         
-        # Format the prompt
-        prompt = self.PLANNING_PROMPT.format(
-            request=request,
-            agents_info=self._format_agents_info(agents),
-            tasks_info=self._format_tasks_info(tasks),
-            context=context or "No additional context provided"
-        )
-        
-        if self.verbose >= 2:
-            logger.info(f"Creating plan for: {request[:100]}...")
-            
+        prompt = self._format_planning_prompt(request, agents, tasks, context)
+
         # Get LLM response
         response = await llm.get_response_async(prompt)
         

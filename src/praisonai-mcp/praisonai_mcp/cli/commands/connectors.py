@@ -10,7 +10,10 @@ from praisonai_mcp.cli.commands.mcp import (
     mcp_list,
     mcp_logout,
     mcp_remove,
+    mcp_status,
+    mcp_sync,
     mcp_test,
+    mcp_tools,
 )
 from praisonai_mcp.connect.connectors_catalog import CONNECTOR_CATALOG, get_connector, list_connectors
 
@@ -83,3 +86,27 @@ def connectors_remove(name: str = typer.Argument(..., help="Connector name"), co
 def connectors_test(name: str = typer.Argument(..., help="Connector name"), timeout: float = typer.Option(10.0, "--timeout", "-t", help="Timeout in seconds")):
     """Test a configured connector using a real MCP handshake."""
     mcp_test(name=name, timeout=timeout)
+
+@app.command("sync")
+def connectors_sync(
+    name: Optional[str] = typer.Argument(None, help="Connector name (omit to sync all)"),
+    timeout: float = typer.Option(30.0, "--timeout", "-t", help="Timeout in seconds"),
+):
+    """Sync tool schemas from configured connectors to the local index."""
+    mcp_sync(server=name, timeout=timeout)
+
+@app.command("tools")
+def connectors_tools(
+    name: Optional[str] = typer.Argument(None, help="Connector name (omit for all)"),
+    json_output: bool = typer.Option(False, "--json", help="Output JSON"),
+):
+    """List indexed tools exposed by configured connectors."""
+    mcp_tools(server=name, json_output=json_output)
+
+@app.command("status")
+def connectors_status(
+    name: Optional[str] = typer.Argument(None, help="Connector name (omit for all)"),
+    json_output: bool = typer.Option(False, "--json", help="Output JSON"),
+):
+    """Show connection and sync status for configured connectors."""
+    mcp_status(server=name, json_output=json_output)
