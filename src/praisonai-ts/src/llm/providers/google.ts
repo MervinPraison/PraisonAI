@@ -14,12 +14,20 @@ import type {
   Message,
   ToolDefinition,
   ToolCall,
+  TokenUsage,
 } from './types';
 import { getEnv } from '../openaiClientOptions';
 
 interface GeminiContent {
   role: 'user' | 'model';
   parts: Array<{ text?: string; functionCall?: any; functionResponse?: any; thoughtSignature?: string }>;
+}
+
+interface GeminiUsageMetadata {
+  promptTokenCount?: number;
+  candidatesTokenCount?: number;
+  thoughtsTokenCount?: number;
+  totalTokenCount?: number;
 }
 
 export class GoogleProvider extends BaseProvider {
@@ -93,11 +101,7 @@ export class GoogleProvider extends BaseProvider {
       return {
         text,
         toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
-        usage: {
-          promptTokens: data.usageMetadata?.promptTokenCount || 0,
-          completionTokens: data.usageMetadata?.candidatesTokenCount || 0,
-          totalTokens: data.usageMetadata?.totalTokenCount || 0,
-        },
+        usage: this.mapUsage(data.usageMetadata),
         finishReason: this.mapFinishReason(candidate?.finishReason),
         raw: data,
       };
@@ -139,6 +143,8 @@ export class GoogleProvider extends BaseProvider {
         const decoder = new TextDecoder();
         let buffer = '';
         const toolCalls: ToolCall[] = [];
+        let usage: TokenUsage | undefined;
+        let usageSent = false;
 
         while (true) {
           const { done, value } = await reader.read();
@@ -156,6 +162,10 @@ export class GoogleProvider extends BaseProvider {
             try {
               const event = JSON.parse(data);
               const candidate = event.candidates?.[0];
+              const usageMetadata: GeminiUsageMetadata | undefined = event.usageMetadata;
+              if (!usageSent && usageMetadata) {
+                usage = self.mapUsage(usageMetadata);
+              }
               
               for (const part of candidate?.content?.parts || []) {
                 if (part.text) {
@@ -175,14 +185,12 @@ export class GoogleProvider extends BaseProvider {
               }
               
               if (candidate?.finishReason) {
+                const terminalUsage = !usageSent && usageMetadata ? usage : undefined;
+                if (terminalUsage) usageSent = true;
                 yield {
                   finishReason: self.mapFinishReason(candidate.finishReason),
                   toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
-                  usage: event.usageMetadata ? {
-                    promptTokens: event.usageMetadata.promptTokenCount || 0,
-                    completionTokens: event.usageMetadata.candidatesTokenCount || 0,
-                    totalTokens: event.usageMetadata.totalTokenCount || 0,
-                  } : undefined,
+                  usage: terminalUsage,
                 };
               }
             } catch (e) {
@@ -190,6 +198,7 @@ export class GoogleProvider extends BaseProvider {
             }
           }
         }
+        if (!usageSent && usage) yield { usage };
       },
     };
   }
@@ -243,11 +252,7 @@ export class GoogleProvider extends BaseProvider {
 
       return {
         object: parsed,
-        usage: {
-          promptTokens: data.usageMetadata?.promptTokenCount || 0,
-          completionTokens: data.usageMetadata?.candidatesTokenCount || 0,
-          totalTokens: data.usageMetadata?.totalTokenCount || 0,
-        },
+        usage: this.mapUsage(data.usageMetadata),
         raw: data,
       };
     });
@@ -317,6 +322,16 @@ export class GoogleProvider extends BaseProvider {
         parameters: tool.parameters || { type: 'object', properties: {} },
       })),
     }];
+  }
+
+  // Thinking models report thought tokens separately from candidatesTokenCount;
+  // they are billed as output, so count them as completion tokens.
+  private mapUsage(usage?: GeminiUsageMetadata): TokenUsage {
+    return {
+      promptTokens: usage?.promptTokenCount ?? 0,
+      completionTokens: (usage?.candidatesTokenCount ?? 0) + (usage?.thoughtsTokenCount ?? 0),
+      totalTokens: usage?.totalTokenCount ?? 0,
+    };
   }
 
   private mapFinishReason(reason: string | null): GenerateTextResult['finishReason'] {

@@ -7,6 +7,7 @@ Provides session continuity within project boundaries.
 import os
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -204,6 +205,26 @@ def find_last_session(
     return top.get("session_id") or top.get("id")
 
 
+def _recency_key(row: Dict[str, Any]) -> float:
+    """Epoch seconds for a session row's ``updated_at`` (``created_at`` fallback).
+
+    The core store writes UTC-aware ISO strings while the interactive TUI's
+    unified store writes naive *local* time into the same sessions root, so a
+    raw string compare mis-orders ``run`` vs ``chat`` sessions in any non-UTC
+    timezone and ``--continue`` resumes the wrong conversation. Naive values are
+    read as local time, matching how they were written.
+    """
+    value = row.get("updated_at") or row.get("created_at")
+    if isinstance(value, (int, float)):
+        return float(value)
+    if not isinstance(value, str) or not value:
+        return 0.0
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except (ValueError, OverflowError, OSError):
+        return 0.0
+
+
 def list_project_sessions(
     project_path: Optional[str] = None,
     limit: int = 50,
@@ -228,11 +249,11 @@ def list_project_sessions(
                 continue
             existing = merged.get(sid)
             # Keep the freshest record when the same id lives in both stores.
-            if existing is None or (row.get("updated_at") or "") > (existing.get("updated_at") or ""):
+            if existing is None or _recency_key(row) > _recency_key(existing):
                 merged[sid] = row
 
     sessions = list(merged.values())
-    sessions.sort(key=lambda s: s.get("updated_at") or "", reverse=True)
+    sessions.sort(key=_recency_key, reverse=True)
     return sessions[:limit]
 
 

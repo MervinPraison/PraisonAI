@@ -1,43 +1,46 @@
-#!/usr/bin/env python3
-"""
-Test script for database_config module functionality.
-"""
+"""Deprecated ``praisonai.ui.database_config`` keeps its behaviour until removal."""
 
-import sys
-import os
+import importlib
 
-# Import from the proper module path
-from praisonai.ui.database_config import should_force_sqlite, get_database_url_with_sqlite_override, get_database_config_for_sqlalchemy
+import pytest
 
-def test_database_config():
-    print("Testing database_config utilities...")
-    
-    # Test 1: FORCE_SQLITE=false (default)
-    print('\nTest 1: Default behavior (FORCE_SQLITE not set)')
-    os.environ.pop('FORCE_SQLITE', None)
-    os.environ.pop('DATABASE_URL', None) 
-    os.environ.pop('SUPABASE_DATABASE_URL', None)
-    print(f'should_force_sqlite(): {should_force_sqlite()}')
-    print(f'get_database_url_with_sqlite_override(): {get_database_url_with_sqlite_override()}')
-    print(f'get_database_config_for_sqlalchemy(): {get_database_config_for_sqlalchemy()}')
-    
-    # Test 2: FORCE_SQLITE=true
-    print('\nTest 2: FORCE_SQLITE=true')
-    os.environ['FORCE_SQLITE'] = 'true'
-    os.environ['DATABASE_URL'] = 'postgres://test'
-    os.environ['SUPABASE_DATABASE_URL'] = 'postgres://supabase'
-    print(f'should_force_sqlite(): {should_force_sqlite()}')
-    print(f'get_database_url_with_sqlite_override(): {get_database_url_with_sqlite_override()}')
-    print(f'get_database_config_for_sqlalchemy(): {get_database_config_for_sqlalchemy()}')
-    
-    # Test 3: FORCE_SQLITE=false with DATABASE_URL
-    print('\nTest 3: FORCE_SQLITE=false with DATABASE_URL')
-    os.environ['FORCE_SQLITE'] = 'false'
-    print(f'should_force_sqlite(): {should_force_sqlite()}')
-    print(f'get_database_url_with_sqlite_override(): {get_database_url_with_sqlite_override()}')
-    print(f'get_database_config_for_sqlalchemy(): {get_database_config_for_sqlalchemy()}')
-    
-    print('\n✅ All tests completed - utility functions work correctly!')
+_MODULE = "praisonai.ui.database_config"
 
-if __name__ == "__main__":
-    test_database_config()
+
+@pytest.fixture
+def dbc(monkeypatch):
+    for name in ("FORCE_SQLITE", "DATABASE_URL", "SUPABASE_DATABASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    return importlib.import_module(_MODULE)
+
+
+def test_import_emits_deprecation_warning(dbc):
+    with pytest.warns(DeprecationWarning, match="praisonai.ui.database_config"):
+        importlib.reload(dbc)
+
+
+def test_defaults_without_env(dbc):
+    assert dbc.should_force_sqlite() is False
+    assert dbc.get_database_url_with_sqlite_override() is None
+    assert dbc.get_database_config_for_sqlalchemy() == (None, None)
+
+
+def test_force_sqlite_true_ignores_urls(dbc, monkeypatch):
+    monkeypatch.setenv("FORCE_SQLITE", "TRUE")
+    monkeypatch.setenv("DATABASE_URL", "postgres://test")
+    monkeypatch.setenv("SUPABASE_DATABASE_URL", "postgres://supabase")
+    assert dbc.should_force_sqlite() is True
+    assert dbc.get_database_url_with_sqlite_override() is None
+    assert dbc.get_database_config_for_sqlalchemy() == (None, None)
+
+
+def test_supabase_url_takes_precedence(dbc, monkeypatch):
+    monkeypatch.setenv("FORCE_SQLITE", "false")
+    monkeypatch.setenv("DATABASE_URL", "postgres://test")
+    assert dbc.get_database_url_with_sqlite_override() == "postgres://test"
+    monkeypatch.setenv("SUPABASE_DATABASE_URL", "postgres://supabase")
+    assert dbc.get_database_url_with_sqlite_override() == "postgres://supabase"
+    assert dbc.get_database_config_for_sqlalchemy() == (
+        "postgres://supabase",
+        "postgres://supabase",
+    )

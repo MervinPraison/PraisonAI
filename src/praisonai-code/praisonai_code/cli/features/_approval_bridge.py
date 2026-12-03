@@ -48,6 +48,10 @@ def resolve_approval_backend(
             non_interactive=non_interactive, permissions_config=permissions_config
         )
 
+    if name == "stream":
+        from praisonai_code.cli.approval_backend import StreamApprovalBackend
+        return StreamApprovalBackend(permissions_config=permissions_config)
+
     if name == "auto":
         from praisonaiagents.approval.backends import AutoApproveBackend
         return AutoApproveBackend()
@@ -87,7 +91,7 @@ def resolve_approval_backend(
 
     from praisonai_code.cli.approval_backend import InteractiveCLIApprovalBackend  # noqa: F401
     valid = (
-        "console, plan, accept-edits, bypass, auto, agent, none, "
+        "console, stream, plan, accept-edits, bypass, auto, agent, none, "
         + ", ".join(sorted(_WRAPPER_BACKENDS))
     )
     raise ValueError(

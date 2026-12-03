@@ -52,6 +52,7 @@ ROUTE_POLICY = {
     ("/api/channels/{name}/pause", "POST"): "admin",
     ("/api/channels/{name}/resume", "POST"): "admin",
     ("/api/channels/{name}/reconnect", "POST"): "admin",
+    ("/_wake", "POST"): "admin",
     ("/v1/chat/completions", "POST"): "write",
     ("/v1/responses", "POST"): "write",
     ("/v1/responses/{id}", "GET"): "read",

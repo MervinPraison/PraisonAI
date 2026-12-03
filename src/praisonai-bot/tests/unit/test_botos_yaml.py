@@ -218,6 +218,70 @@ class TestBotOSFromConfigEnhanced:
             os.unlink(path)
             del os.environ["_TEST_BOT_TOKEN_XYZ"]
 
+    def test_secret_ref_file_source_resolved(self, tmp_path, monkeypatch):
+        """{source: file, id: ...} token resolves via the core SecretRef contract (#6809)."""
+        monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+        secret = tmp_path / "telegram_token"
+        secret.write_text("file-token-123\n")
+        path = tmp_path / "botos.yaml"
+        path.write_text(yaml.dump({
+            "platforms": {
+                "telegram": {"token": {"source": "file", "id": str(secret)}},
+                "whatsapp": {
+                    "token": "whatsapp-token",
+                    "app_secret": {"source": "file", "id": str(secret)},
+                },
+                "linear": {
+                    "token": "linear-token",
+                    "signing_secret": {"source": "file", "id": str(secret)},
+                },
+            },
+        }))
+        from praisonai_bot.bots.botos import BotOS
+
+        botos = BotOS.from_config(str(path))
+        assert botos.get_bot("telegram").token == "file-token-123"
+        assert botos.get_bot("whatsapp")._kwargs["app_secret"] == "file-token-123"
+        assert botos.get_bot("linear")._kwargs["signing_secret"] == "file-token-123"
+
+    def test_missing_env_token_not_passed_literally(self, tmp_path, monkeypatch, caplog):
+        """An unset ${VAR} token never reaches the SDK as the literal '${VAR}' (#6809)."""
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "different-account")
+        monkeypatch.delenv("_TEST_MISSING_TG_TOKEN", raising=False)
+        path = tmp_path / "botos.yaml"
+        path.write_text(yaml.dump({
+            "platforms": {"telegram": {"token": "${_TEST_MISSING_TG_TOKEN}"}},
+        }))
+        from praisonai_bot.bots.botos import BotOS
+
+        with caplog.at_level("WARNING"):
+            bot = BotOS.from_config(str(path)).get_bot("telegram")
+        assert bot is None
+        assert "telegram" in caplog.text
+        assert "_TEST_MISSING_TG_TOKEN" in caplog.text
+
+    def test_copies_ordinary_config_and_skips_disabled_credentials(self, tmp_path, monkeypatch):
+        from praisonaiagents import secrets
+        from praisonai_bot.bots.botos import BotOS
+
+        monkeypatch.setenv("BOT_PREFIX", "test")
+        monkeypatch.setenv("BOT_SUFFIX", "account")
+        options = {"source": "local", "id": "example"}
+        path = tmp_path / "botos.yaml"
+        path.write_text(yaml.safe_dump({"platforms": {
+            "telegram": {"token": "${BOT_PREFIX}-${BOT_SUFFIX}", "options": options},
+            "discord": {"enabled": False, "token": {"source": "file", "id": "unused"}},
+        }}))
+
+        def unexpected_resolve(*args, **kwargs):
+            pytest.fail("Disabled credentials and ordinary options must stay unresolved")
+
+        monkeypatch.setattr(secrets, "resolve_secret", unexpected_resolve)
+        bots = BotOS.from_config(str(path))
+        assert bots.get_bot("telegram").token == "test-account"
+        assert bots.get_bot("telegram")._kwargs["options"] == options
+        assert bots.get_bot("discord") is None
+
     def test_invalid_yaml_raises(self):
         """Invalid YAML raises ValueError."""
         path = self._write_yaml(None)

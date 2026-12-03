@@ -18,7 +18,9 @@ import logging
 import warnings
 from praisonaiagents._logging import get_logger
 from ..errors import BudgetExceededError, ToolExecutionError
-from ..llm._helpers import _RequestLimitCancelled, _capture_tool_turns, _tool_turns_for_response
+from ..llm._helpers import (
+    _RequestLimitCancelled, _StreamToolCalls, _capture_tool_turns, _tool_turns_for_response,
+)
 from .tool_execution import _active_turn_cancel
 from .interrupt import protect_turn
 from .turn_lock import serial_aturn, serial_stream_turn, serial_turn
@@ -6717,7 +6719,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     
                     # Stream the response chunks without display
                     response_text = ""
-                    tool_calls_data = []
+                    stream_tool_calls = _StreamToolCalls()
                     first_token_emitted = False
                     last_content_time = None
                     # Track the text of the phase currently streaming so a
@@ -6771,17 +6773,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # Handle tool calls (accumulate but don't yield as chunks)
                         if hasattr(delta, 'tool_calls') and delta.tool_calls:
                             for tool_call_delta in delta.tool_calls:
-                                # Extend tool_calls_data list to accommodate the tool call index
-                                while len(tool_calls_data) <= tool_call_delta.index:
-                                    tool_calls_data.append({'id': '', 'function': {'name': '', 'arguments': ''}})
-                                
-                                # Accumulate tool call data
-                                if tool_call_delta.id:
-                                    tool_calls_data[tool_call_delta.index]['id'] = tool_call_delta.id
-                                if tool_call_delta.function.name:
-                                    tool_calls_data[tool_call_delta.index]['function']['name'] = tool_call_delta.function.name
-                                if tool_call_delta.function.arguments:
-                                    tool_calls_data[tool_call_delta.index]['function']['arguments'] += tool_call_delta.function.arguments
+                                stream_tool_calls.add(tool_call_delta)
                     
                     if _stream_usage is not None:  # one billed call (F-08)
                         self._record_llm_usage(*self._extract_llm_usage(_stream_usage))
@@ -6804,6 +6796,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     _open_llm_call = None
                     
                     # Handle any tool calls that were accumulated
+                    tool_calls_data = stream_tool_calls.complete()
                     if tool_calls_data:
                         # Mark where the tool turns begin so the follow-up can
                         # append exactly the assistant tool-call and tool-result
@@ -7037,7 +7030,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             )
                             _open_llm_call = (_stream_trace, _followup_started)
                             _followup_usage = None
-                            _next_tool_calls = []
+                            _next_stream_calls = _StreamToolCalls()
                             for followup_chunk in self._openai_client.sync_client.chat.completions.create(
                                 **followup_args
                             ):
@@ -7047,14 +7040,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     continue
                                 _fdelta = followup_chunk.choices[0].delta
                                 for _tcd in (getattr(_fdelta, 'tool_calls', None) or []):
-                                    while len(_next_tool_calls) <= _tcd.index:
-                                        _next_tool_calls.append({'id': '', 'function': {'name': '', 'arguments': ''}})
-                                    if _tcd.id:
-                                        _next_tool_calls[_tcd.index]['id'] = _tcd.id
-                                    if _tcd.function.name:
-                                        _next_tool_calls[_tcd.index]['function']['name'] = _tcd.function.name
-                                    if _tcd.function.arguments:
-                                        _next_tool_calls[_tcd.index]['function']['arguments'] += _tcd.function.arguments
+                                    _next_stream_calls.add(_tcd)
                                 piece = _fdelta.content
                                 if piece:
                                     followup_text += piece
@@ -7083,6 +7069,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 response_content=followup_text,
                             )
                             _open_llm_call = None
+                            _next_tool_calls = _next_stream_calls.complete()
                             if _next_tool_calls and _tool_round < _max_tool_rounds:
                                 # Another round of tools: run them and ask again.
                                 # Past the budget the calls are ignored even if a

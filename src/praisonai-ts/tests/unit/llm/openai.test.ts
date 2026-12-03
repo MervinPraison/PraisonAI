@@ -32,4 +32,53 @@ describe('OpenAIService', () => {
       await expect(openAIService.generateText('test')).rejects.toThrow('API Error');
     });
   });
+
+  describe('default model', () => {
+    const fakeClient = () => {
+      const create = jest.fn().mockResolvedValue({
+        choices: [{ message: { role: 'assistant', content: 'ok' } }],
+      });
+      return { create, client: { chat: { completions: { create } } } };
+    };
+
+    it('defaults to gpt-6-luna (gpt-5-nano shuts down 2026-12-11)', async () => {
+      const { create, client } = fakeClient();
+      jest.spyOn(openAIService as any, 'getClient').mockResolvedValue(client);
+
+      await openAIService.generateText('hi');
+
+      expect(create.mock.calls[0][0].model).toBe('gpt-6-luna');
+      expect(create.mock.calls[0][0]).not.toHaveProperty('temperature');
+    });
+
+    it('still sends an explicit non-default temperature', async () => {
+      const { create, client } = fakeClient();
+      jest.spyOn(openAIService as any, 'getClient').mockResolvedValue(client);
+
+      await openAIService.generateText('hi', '', 0.2);
+
+      expect(create.mock.calls[0][0]).toMatchObject({
+        temperature: 0.2,
+        reasoning_effort: 'none',
+      });
+    });
+
+    it('keeps Chat Completions function calling available on Luna', async () => {
+      const { create, client } = fakeClient();
+      jest.spyOn(openAIService as any, 'getClient').mockResolvedValue(client);
+
+      await openAIService.generateChat(
+        [{ role: 'user', content: 'Say hello' }],
+        0.7,
+        [{ type: 'function', function: { name: 'say_hello' } }],
+      );
+
+      expect(create.mock.calls[0][0]).toMatchObject({
+        model: 'gpt-6-luna',
+        reasoning_effort: 'none',
+        tools: [{ type: 'function', function: { name: 'say_hello' } }],
+      });
+      expect(create.mock.calls[0][0]).not.toHaveProperty('temperature');
+    });
+  });
 });

@@ -11,6 +11,15 @@ Demonstrates the new agent-centric autonomy features in PraisonAI Agents:
 """
 
 from praisonaiagents import Agent
+from praisonaiagents.tools import get_file_info, list_files, read_file
+
+
+def _build_explorer():
+    return Agent(
+        name="explorer",
+        instructions="Investigate the codebase using read-only tools and report your findings.",
+        tools=[read_file, list_files, get_file_info],
+    )
 
 
 def example_basic_autonomy():
@@ -49,7 +58,7 @@ def example_file_reference():
         autonomy=True,
     )
     
-    prompt = "Read the main.py file and explain what it does"
+    prompt = "Inspect the contents of main.py"
     signals = agent.analyze_prompt(prompt)
     stage = agent.get_recommended_stage(prompt)
     
@@ -97,9 +106,9 @@ def example_multi_step_task():
         autonomy=True,
     )
     
-    prompt = """First analyze the codebase structure, 
-    then refactor the authentication module, 
-    and finally add comprehensive tests."""
+    prompt = """1. Analyze the codebase structure.
+    2. Refactor the authentication module.
+    3. Add comprehensive tests."""
     
     signals = agent.analyze_prompt(prompt)
     stage = agent.get_recommended_stage(prompt)
@@ -185,8 +194,7 @@ def example_verification_hooks():
     
     agent = Agent(
         instructions="You are a test-driven developer.",
-        autonomy=True,
-        verification_hooks=[MockTestRunner()],
+        autonomy={"verification_hooks": [MockTestRunner()]},
     )
     
     print(f"Verification hooks registered: {len(agent._verification_hooks)}")
@@ -206,51 +214,26 @@ def example_subagent_delegation():
     print("Example 8: Subagent Delegation")
     print("="*60)
     
+    explorer = _build_explorer()
     agent = Agent(
-        instructions="You are a project manager.",
-        autonomy=True,
+        instructions="You are a project manager. Hand codebase questions to the explorer.",
+        handoffs=[explorer],
     )
-    
-    # Check delegate method exists
-    assert hasattr(agent, "delegate"), "Agent should have delegate method"
-    assert callable(agent.delegate), "delegate should be callable"
-    
-    # Create a subagent using the public profile API
-    from praisonaiagents.agents.profiles import BUILTIN_PROFILES, get_profile
-    explorer_profile = get_profile("explorer") if "explorer" in BUILTIN_PROFILES else None
-    subagent = Agent(
-        name="subagent_explorer",
-        instructions=explorer_profile.system_prompt if explorer_profile else "You are an explorer assistant.",
-    )
-    print(f"Created subagent: {subagent.name}")
-    print(f"Subagent instructions: {subagent.instructions[:50]}...")
-    
-    assert "subagent_explorer" in subagent.name
-    print("✓ Subagent delegation works correctly")
+
+    assert agent.handoffs == [explorer]
+    print(f"Configured handoff to {explorer.name}")
 
 
 def example_explorer_profile():
-    """Explorer profile example."""
-    print("\n" + "="*60)
-    print("Example 9: Explorer Profile (Read-Only)")
-    print("="*60)
-    
-    from praisonaiagents.agents.profiles import BUILTIN_PROFILES, get_profile
-    
-    explorer = get_profile("explorer")
-    
-    print(f"Profile name: {explorer.name}")
-    print(f"Description: {explorer.description[:60]}...")
-    print(f"Tools: {explorer.tools}")
-    print(f"Read-only metadata: {explorer.metadata.get('read_only')}")
-    
-    # Verify explorer is read-only
-    write_tools = {"write_file", "delete_file", "bash", "shell"}
-    has_write_tools = any(tool in write_tools for tool in explorer.tools)
-    
-    assert not has_write_tools, "Explorer should not have write tools"
-    assert explorer.metadata.get("read_only") == True
-    print("✓ Explorer profile is correctly read-only")
+    """Build an explorer with an explicit read-only tool list."""
+    print("\n" + "=" * 60)
+    print("Example 9: Read-Only Explorer")
+    print("=" * 60)
+
+    explorer = _build_explorer()
+    tools = [tool.__name__ for tool in explorer.tools]
+    assert tools == ["read_file", "list_files", "get_file_info"]
+    print(f"Explorer tools: {tools}")
 
 
 def example_run_autonomous_method():

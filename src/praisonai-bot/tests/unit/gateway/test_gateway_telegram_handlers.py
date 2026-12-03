@@ -97,6 +97,7 @@ def fake_ptb(monkeypatch):
 
 def _gateway():
     return SimpleNamespace(
+        _record_channel_inbound=MagicMock(),
         _determine_routing_context=lambda *a, **k: {},
         _build_route_facts=lambda *a, **k: {},
         _resolve_agent_for_message=lambda *a, **k: None,
@@ -181,6 +182,8 @@ def test_gateway_session_chat_receives_chat_and_message_ids(fake_ptb, monkeypatc
         tg_mod, "process_inbound_telegram_message", AsyncMock(return_value=inbound)
     )
 
+    gateway = _gateway()
+
     async def run():
         bot = TelegramBot(
             token="123:abc", config=BotConfig(token="123:abc", typing_indicator=False)
@@ -191,7 +194,7 @@ def test_gateway_session_chat_receives_chat_and_message_ids(fake_ptb, monkeypatc
         bot._debouncer = SimpleNamespace(debounce=AsyncMock(side_effect=lambda u, t: t))
         bot._send_response_with_media = AsyncMock()
         bot._agent = object()
-        task = await _start(bot)
+        task = await _start(bot, gateway)
         try:
             handler = next(
                 h
@@ -211,6 +214,7 @@ def test_gateway_session_chat_receives_chat_and_message_ids(fake_ptb, monkeypatc
     assert kwargs["chat_id"] == "4242"
     assert kwargs["message_id"] == "7"
     assert kwargs["account"] == getattr(bot.config, "account", "default")
+    gateway._record_channel_inbound.assert_called_once_with("telegram")
 
 
 def test_gateway_telegram_streams_and_sends_final_text_once(fake_ptb, monkeypatch):

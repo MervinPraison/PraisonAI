@@ -66,3 +66,13 @@ def test_parallel_calls_append_to_their_own_index():
         _chunk(finish="tool_calls"),
     ])
     assert _calls(resp) == [("a", "f", {"x": 1}), ("b", "g", {"y": 2})]
+
+
+def test_repeated_unindexed_ids_append_to_their_existing_call():
+    resp = process_stream_chunks([
+        _chunk([_tc(None, "a", "f", '{"x":')]),
+        _chunk([_tc(None, "b", "g", '{"y": 2}')]),
+        _chunk([_tc(None, "a", arguments=" 1}")]),
+        _chunk(finish="tool_calls"),
+    ])
+    assert _calls(resp) == [("a", "f", {"x": 1}), ("b", "g", {"y": 2})]

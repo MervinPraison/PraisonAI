@@ -2601,6 +2601,16 @@ class WebSocketGateway:
                 "message": f"Channel '{channel_name}' {'reconnected' if success else 'could not be reconnected'}"
             })
         
+        async def wake_handler(request) -> JSONResponse:
+            """POST /_wake — resume from scale-to-zero dormancy (Issue #6720).
+
+            The target for ``scale_to_zero.wake_url``: a host autostart proxy or
+            cron pinger calls it after a suspend. Idempotent.
+            """
+            was_dormant = self._is_dormant
+            await self.wake()
+            return JSONResponse({"status": "awake", "was_dormant": was_dormant})
+
         def _check_hook_auth(request, hook) -> Optional[JSONResponse]:
             """Authenticate an inbound hook request.
 
@@ -2809,6 +2819,7 @@ class WebSocketGateway:
             Route("/api/channels/{name}/pause", _guard(pause_channel_handler, OperatorScope.ADMIN), methods=["POST"]),
             Route("/api/channels/{name}/resume", _guard(resume_channel_handler, OperatorScope.ADMIN), methods=["POST"]),
             Route("/api/channels/{name}/reconnect", _guard(reconnect_channel_handler, OperatorScope.ADMIN), methods=["POST"]),
+            Route("/_wake", _guard(wake_handler, OperatorScope.ADMIN), methods=["POST"]),
             WebSocketRoute("/ws", websocket_endpoint),
         ]
 
@@ -3564,13 +3575,11 @@ class WebSocketGateway:
         return merged
 
     def notify_inbound(self) -> None:
-        """Record inbound activity for idle tracking (cheap timestamp write).
-
-        Safe to call always. When no idle policy is configured this is a
-        no-op-cheap write; the idle loop also passively probes live session
-        state, so live traffic is reflected even without explicit calls.
-        """
+        """Refresh idle tracking and resume the gateway when traffic arrives."""
         self._last_inbound_ts = time.time()
+        if self._is_dormant:
+            logger.info("Gateway waking from dormancy")
+            self._is_dormant = False
 
     def _record_channel_inbound(self, channel_name: str) -> None:
         """Record inbound channel activity for metrics and idle tracking."""
@@ -3604,11 +3613,8 @@ class WebSocketGateway:
 
     async def wake(self) -> None:
         """Resume the gateway from dormancy. Idempotent (no-op when awake)."""
-        if not self._is_dormant:
-            return
-        logger.info("Gateway waking from dormancy")
-        self._is_dormant = False
-        self.notify_inbound()
+        if self._is_dormant:
+            self.notify_inbound()
 
     async def _quiesce(self, reason: str) -> None:
         """Mark the gateway dormant and drive an optional host-suspend hook.
@@ -4211,14 +4217,9 @@ class WebSocketGateway:
         """
         msg_type = data.get("type", "message")
 
-        # Issue #3021: record inbound activity for idle tracking and wake the
-        # gateway if it had quiesced. Cheap timestamp write + idempotent wake;
-        # both are no-ops when scale-to-zero is unconfigured. Doing this at the
-        # single client-frame entry point ensures a live handshake can never be
-        # quiesced mid-flight (closes the wake-tracking gap).
+        # A client frame refreshes the idle clock and wakes a dormant gateway,
+        # including while the peer is still handshaking (Issue #3021).
         self.notify_inbound()
-        if self._is_dormant:
-            await self.wake()
 
         # Issue #2798/#3911: any inbound frame is proof of life — refresh the
         # session's ``last_activity`` so the liveness reaper keeps a healthy
@@ -11080,11 +11081,11 @@ class WebSocketGateway:
         """
         gateway = self
 
-        # Some ingress channels (e.g. the generic ``webhook`` channel) dispatch
-        # internally through their own declarative routes + session manager and
-        # do not expose the ``on_message`` hook. For those, there is nothing to
-        # inject — skip rather than raise.
         if not hasattr(bot, "on_message"):
+            from praisonai_bot.bots.webhook import WebhookBot
+
+            if isinstance(bot, WebhookBot):
+                bot._on_inbound = lambda: self._record_channel_inbound(channel_name)
             return
 
         @bot.on_message
@@ -11259,12 +11260,16 @@ class WebSocketGateway:
             # dispatches its own turn (Issue #6717).
             await _handle_message(update, context)
 
-        async def _handle_message(update: Update, context: Any):
-            # Import the shared security pipeline from telegram.py
+        async def _accept_inbound(update: Update):
             from praisonai_bot.bots.telegram import process_inbound_telegram_message
-            
-            # Use shared security pipeline for consistent enforcement
+
             message = await process_inbound_telegram_message(update, bot)
+            if message:
+                self._record_channel_inbound(name)
+            return message
+
+        async def _handle_message(update: Update, context: Any):
+            message = await _accept_inbound(update)
             if not message:
                 return  # Message was dropped by security checks
 
@@ -11527,8 +11532,7 @@ class WebSocketGateway:
         async def handle_status(update: Update, context: Any):
             if not update.message:
                 return
-            from praisonai_bot.bots.telegram import process_inbound_telegram_message
-            if not await process_inbound_telegram_message(update, bot):
+            if not await _accept_inbound(update):
                 return
             await update.message.reply_text(bot._format_status())
 
@@ -11539,8 +11543,7 @@ class WebSocketGateway:
         async def _handle_new(update: Update, context: Any):
             if not update.message:
                 return
-            from praisonai_bot.bots.telegram import process_inbound_telegram_message
-            message = await process_inbound_telegram_message(update, bot)
+            message = await _accept_inbound(update)
             if not message:
                 return
             user_id = message.sender.user_id if message.sender else "unknown"
@@ -11563,8 +11566,7 @@ class WebSocketGateway:
         async def handle_help(update: Update, context: Any):
             if not update.message:
                 return
-            from praisonai_bot.bots.telegram import process_inbound_telegram_message
-            if not await process_inbound_telegram_message(update, bot):
+            if not await _accept_inbound(update):
                 return
             await update.message.reply_text(bot._format_help())
 
