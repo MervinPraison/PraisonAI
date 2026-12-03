@@ -49,7 +49,7 @@ DEFAULT_KEYBINDINGS = {
     "scroll_down": "c-down",
     "scroll_top": "home",
     "scroll_bottom": "end",
-    "command_palette": "c-k",
+    "command_palette": "f2",
 }
 
 
@@ -2983,6 +2983,8 @@ Example: /handoff code "refactor the auth module" """
         def handle_palette(event):
             # Palette = the existing "/" completion menu over the registry;
             # Enter then runs the chosen command through handle_enter.
+            if input_buffer.text:
+                return
             input_buffer.text = "/"
             input_buffer.cursor_position = 1
             input_buffer.start_completion(select_first=False)

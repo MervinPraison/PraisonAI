@@ -1,11 +1,14 @@
 """Configurable TUI keybindings and command-palette matching (Issue #6908)."""
 
+from types import SimpleNamespace
+
 import pytest
 
 from praisonai_code.cli.configuration.resolver import validate_config_data
 from praisonai_code.cli.interactive.async_tui import (
     DEFAULT_KEYBINDINGS,
     AsyncTUI,
+    AsyncTUIConfig,
     _fuzzy_match,
     resolve_keybindings,
 )
@@ -14,7 +17,7 @@ from praisonai_code.cli.interactive.async_tui import (
 def test_defaults_used_when_no_config():
     resolved = resolve_keybindings(None)
     assert resolved == {a: (c,) for a, c in DEFAULT_KEYBINDINGS.items()}
-    assert resolved["command_palette"] == ("c-k",)
+    assert resolved["command_palette"] == ("f2",)
 
 
 def test_override_rebinds_unbinds_and_tolerates_bad_input():
@@ -60,7 +63,7 @@ def test_bind_keys_applies_override_and_falls_back_on_invalid_chord():
     )
     bound = _bound(kb)
     assert bound[quit_] == ("c-x",)
-    assert bound[palette] == ("c-k",)
+    assert bound[palette] == ("f2",)
     assert home not in bound
 
 
@@ -72,3 +75,50 @@ def test_fuzzy_match_for_palette():
 
 def test_keybindings_is_a_known_config_section():
     assert validate_config_data({"keybindings": {"quit": "c-x"}}, strict=True) == []
+
+
+def test_palette_preserves_drafts_and_dispatches_custom_commands(tmp_path, monkeypatch):
+    toolkit = pytest.importorskip("prompt_toolkit")
+    from prompt_toolkit.buffer import Buffer
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    tui = AsyncTUI(AsyncTUIConfig(workspace=str(tmp_path), show_logo=False))
+    custom = SimpleNamespace(name="custom-check", description="Run checks")
+    monkeypatch.setattr(tui, "_get_registry", lambda: SimpleNamespace(list_commands=lambda: [custom]))
+    handled, opened, app = [], [], {}
+    monkeypatch.setattr(tui, "_handle_command", handled.append)
+    monkeypatch.setattr(tui, "_refresh_usage_status", lambda: None)
+    monkeypatch.setattr(tui, "_update_output", lambda: None)
+    monkeypatch.setattr(Buffer, "start_completion", lambda self, **_: opened.append(self.text))
+
+    def capture_app(**kwargs):
+        app.update(kwargs)
+        return SimpleNamespace(run=lambda: None)
+
+    monkeypatch.setattr(toolkit, "Application", capture_app)
+    tui._run_with_prompt_toolkit()
+    bindings = _bound(app["key_bindings"])
+    palette = next(handler for handler, keys in bindings.items() if keys == ("f2",))
+    submit = next(handler for handler, keys in bindings.items() if keys == ("c-m",))
+    buffer = next(
+        control.buffer for control in app["layout"].find_all_controls()
+        if getattr(getattr(control, "buffer", None), "name", None) == "input"
+    )
+
+    buffer.text = "unsent draft"
+    palette(None)
+    assert buffer.text == "unsent draft"
+    assert opened == []
+
+    buffer.reset()
+    palette(None)
+    assert opened == ["/"]
+    names = [item.text for item in buffer.completer.get_completions(buffer.document, None)]
+    assert "/help" in names
+    buffer.text = "/cchk"
+    buffer.cursor_position = len(buffer.text)
+    matches = buffer.completer.get_completions(buffer.document, None)
+    buffer.apply_completion(next(item for item in matches if item.text == "/custom-check"))
+    submit(None)
+    assert handled == ["/custom-check"]
