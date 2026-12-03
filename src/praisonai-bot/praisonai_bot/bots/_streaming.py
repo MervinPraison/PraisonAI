@@ -558,7 +558,8 @@ class DraftStreamer:
             if not self._config.show_todos or self._config.activity_phrases:
                 return
             tool_name = (event.tool_call or {}).get("name")
-            todos = (event.metadata or {}).get("todos", [])
+            metadata = event.metadata or {}
+            todos = metadata.get("todos", [])
             if tool_name not in ("todo_add", "todo_update") or not isinstance(todos, list):
                 return
             if tool_name == "todo_add" and todos and isinstance(todos[-1], dict):
@@ -566,6 +567,16 @@ class DraftStreamer:
                 todo_id, task = todos[-1].get("id"), todos[-1].get("task")
                 if type(todo_id) is int and isinstance(task, str) and task:
                     self._todo_labels[todo_id] = task
+            elif tool_name == "todo_update":
+                # Only the explicit rename belongs to this tool call; snapshot labels are shared.
+                update = metadata.get("task_update")
+                if isinstance(update, dict):
+                    todo_id, task = update.get("id"), update.get("task")
+                    if (
+                        type(todo_id) is int and todo_id in self._todo_labels
+                        and isinstance(task, str) and task
+                    ):
+                        self._todo_labels[todo_id] = task
             icons = {"in_progress": "⏳", "completed": "✅", "cancelled": "✕"}
             lines = [
                 f"{icons.get(str(todo.get('status')), '◻️')} {self._todo_labels[todo['id']]}"

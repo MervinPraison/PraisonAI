@@ -1,4 +1,5 @@
 import asyncio
+import contextvars
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -139,26 +140,44 @@ async def test_bot_session_renders_todo_from_native_tool_worker(tmp_path, monkey
 
     first_task_id = None
 
+    def tool_result(result):
+        # The native executor can append loop-guard advisory text after the JSON.
+        return json.JSONDecoder().raw_decode(result)[0]
+
     async def start_agent(prompt, **kwargs):
         nonlocal first_task_id
         first_turn = first_task_id is None
         if not first_turn:
             result = await agent.execute_tool_async("todo_update", {
-                "todo_id": first_task_id, "status": "in_progress",
+                "todo_id": first_task_id, "status": "in_progress", "task": "Other turn's task",
             })
-            assert json.loads(result)["success"]
+            assert tool_result(result)["success"]
         result = await agent.execute_tool_async("todo_add", {"task": prompt})
-        added = json.loads(result)
+        added = tool_result(result)
         assert added["success"]
         if first_task_id is None:
             first_task_id = added["todo"]["id"]
         await asyncio.wait_for(draft_edited.wait(), timeout=1)
         if first_turn:
+            # This tool shares the Agent and todo store but runs outside the bot turn.
+            competing_edit = contextvars.Context().run(
+                asyncio.create_task,
+                agent.execute_tool_async("todo_update", {
+                    "todo_id": first_task_id, "task": "Other worker's label",
+                }),
+            )
+            assert tool_result(await competing_edit)["success"]
             draft_edited.clear()
             result = await agent.execute_tool_async("todo_update", {
                 "todo_id": added["todo"]["id"], "status": "completed",
             })
-            assert json.loads(result)["success"]
+            assert tool_result(result)["success"]
+            await asyncio.wait_for(draft_edited.wait(), timeout=1)
+            draft_edited.clear()
+            result = await agent.execute_tool_async("todo_update", {
+                "todo_id": first_task_id, "task": "Verify inventory totals",
+            })
+            assert tool_result(result)["success"]
             await asyncio.wait_for(draft_edited.wait(), timeout=1)
         return "Answer"
 
@@ -176,7 +195,10 @@ async def test_bot_session_renders_todo_from_native_tool_worker(tmp_path, monkey
         await streamer.finalize(reply)
         expected_edits = [f"◻️ {task}\n\n🤔 Thinking..."]
         if user_id == "first-user":
-            expected_edits.append(f"✅ {task}\n\n🤔 Thinking...")
+            expected_edits.extend([
+                f"✅ {task}\n\n🤔 Thinking...",
+                "✅ Verify inventory totals\n\n🤔 Thinking...",
+            ])
         assert edits == [*expected_edits, "Answer"]
         edits.clear()
         draft_edited.clear()
