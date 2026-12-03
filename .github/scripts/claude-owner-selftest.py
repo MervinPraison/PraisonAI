@@ -256,7 +256,7 @@ class OwnerClaudeTest(unittest.TestCase):
                          GH_REVIEW_HISTORY=f"<!-- claude-owner-review:42:{self.base} -->")
         self.assertTrue(any("POST" in call for call in self.calls()))
 
-    def test_issue_patch_publishes_on_new_branch_as_draft(self):
+    def test_issue_patch_publishes_on_new_branch_as_ready_pr(self):
         self.run_handler("fix-issue", "prepare")
         self.run_handler("fix-issue", "run")
         self.run_handler("fix-issue", "stage")
@@ -270,10 +270,9 @@ class OwnerClaudeTest(unittest.TestCase):
         self.assertEqual(self.git("show", "main:app.py", cwd=self.origin), "original\n")
         self.assertEqual(self.git("show", "claude/issue-17-42:app.py", cwd=self.origin), "fixed\n")
         create = next(args for args in self.calls() if args[:2] == ["pr", "create"])
-        self.assertIn("--draft", create)
+        self.assertNotIn("--draft", create)
         self.assertEqual(create[create.index("--base") + 1], "main")
         self.assertIn("maintainer-provided command passed", (self.handoff / "fix-body.md").read_text())
-        self.assertIn("Approve workflows to run", (self.handoff / "fix-body.md").read_text())
 
     def test_failed_validation_does_not_publish(self):
         self.run_handler("fix-issue", "prepare")

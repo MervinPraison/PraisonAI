@@ -252,11 +252,10 @@ publish_fix() {
     if [[ "${PACKAGE_VALIDATION_RAN:-false}" == true ]]; then
       printf '\n\nValidation: patch checks and the maintainer-provided command passed in the Actions run.\n'
     else
-      printf '\n\nValidation: patch checks passed. Package tests are pending.\n'
+      printf '\n\nValidation: patch checks passed. PR CI checks will run automatically.\n'
     fi
-    printf '\nA maintainer can start the PR check runs with **Approve workflows to run** in the merge box.\n'
   } > "$handoff/fix-body.md"
-  gh pr create --repo "$repo" --draft --base main --head "$branch" \
+  gh pr create --repo "$repo" --base main --head "$branch" \
     --title "Fix #$number" --body-file "$handoff/fix-body.md"
 }
 
