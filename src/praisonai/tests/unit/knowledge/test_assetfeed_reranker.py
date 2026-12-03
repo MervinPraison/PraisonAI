@@ -35,13 +35,61 @@ def test_rerank_maps_results_and_sends_request(monkeypatch):
     assert not req.get_header("User-agent").startswith("Python-urllib")
 
 
-def test_documents_clamped_to_100(monkeypatch):
+def _fake_api(score_of):
+    """urlopen stand-in: scores every document in the request with score_of(doc)."""
+    calls = []
+
+    def urlopen(req, timeout=None):
+        body = json.loads(req.data)
+        calls.append(body)
+        ranked = sorted(
+            ({"index": i, "relevance_score": score_of(d)} for i, d in enumerate(body["documents"])),
+            key=lambda r: r["relevance_score"], reverse=True,
+        )[: body["top_n"]]
+        return _response(ranked)
+
+    return urlopen, calls
+
+
+def test_up_to_100_documents_is_one_request(monkeypatch):
     monkeypatch.setenv("ASSETFEED_API_KEY", "k")
-    docs = [str(i) for i in range(150)]
-    with patch("urllib.request.urlopen", return_value=_response([])) as urlopen:
-        AssetFeedReranker().rerank("q", docs, top_k=500)
-    body = json.loads(urlopen.call_args[0][0].data)
-    assert len(body["documents"]) == 100 and body["top_n"] == 100
+    urlopen, calls = _fake_api(lambda d: int(d) / 1000)
+    with patch("urllib.request.urlopen", urlopen):
+        out = AssetFeedReranker().rerank("q", [str(i) for i in range(100)], top_k=3)
+    assert len(calls) == 1 and len(calls[0]["documents"]) == 100
+    assert [r.original_index for r in out] == [99, 98, 97]
+
+
+def test_more_than_100_documents_are_all_scored(monkeypatch):
+    monkeypatch.setenv("ASSETFEED_API_KEY", "k")
+    urlopen, calls = _fake_api(lambda d: int(d) / 1000)
+    docs = [str(i) for i in range(250)]
+    with patch("urllib.request.urlopen", urlopen):
+        out = AssetFeedReranker().rerank("q", docs, top_k=5)
+    assert [len(c["documents"]) for c in calls] == [100, 100, 50]
+    # top_n applies globally: the best candidates are in the last batch
+    assert [r.original_index for r in out] == [249, 248, 247, 246, 245]
+    assert [r.text for r in out] == ["249", "248", "247", "246", "245"]
+    with patch("urllib.request.urlopen", urlopen):
+        everything = AssetFeedReranker().rerank("q", docs)
+    assert sorted(r.original_index for r in everything) == list(range(250))
+    assert everything[0].original_index == 249
+
+
+def test_registered_adapter_reaches_api(monkeypatch):
+    """Configured entry point: register_default_adapters() + the core registry."""
+    from praisonai.adapters import register_default_adapters
+    from praisonaiagents.knowledge.rerankers import get_reranker_registry
+
+    monkeypatch.setenv("ASSETFEED_API_KEY", "k")
+    register_default_adapters()
+    reranker = get_reranker_registry().get("assetfeed")
+    assert isinstance(reranker, AssetFeedReranker)
+    urlopen, calls = _fake_api(lambda d: int(d))
+    with patch("urllib.request.urlopen", urlopen):
+        out = reranker.rerank("q", [str(i) for i in range(120)], top_k=2)
+    assert len(calls) == 2
+    assert [r.original_index for r in out] == [119, 118]
 
 
 def test_http_errors_are_mapped(monkeypatch):

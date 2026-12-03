@@ -325,7 +325,18 @@ class AssetFeedReranker:
     AssetFeed reranker using the AssetFeed rerank API (https://assetfeed.com/models/reranker).
 
     Uses only the standard library. The API accepts up to 100 documents per
-    request; extra documents are not scored and are left out of the results.
+    request, so larger candidate lists are scored in batches of 100 and the
+    scores are merged: every candidate is scored and ``top_k`` applies to the
+    merged ranking.
+
+    Entry point (the adapter is registered by ``register_default_adapters``)::
+
+        from praisonai.adapters import register_default_adapters
+        from praisonaiagents.knowledge.rerankers import get_reranker_registry
+
+        register_default_adapters()
+        reranker = get_reranker_registry().get("assetfeed")  # reads ASSETFEED_API_KEY
+        hits = reranker.rerank("query", documents, top_k=5)
     """
 
     name: str = "assetfeed"
@@ -357,19 +368,29 @@ class AssetFeedReranker:
         **kwargs
     ) -> List[Any]:
         """Rerank documents using the AssetFeed API."""
-        import json
-        import urllib.error
-        import urllib.request
         from praisonaiagents.knowledge.rerankers import RerankResult
 
         if not documents or (top_k is not None and top_k <= 0):
             return []
-        if len(documents) > self.MAX_DOCUMENTS:
-            logger.warning(
-                "AssetFeed rerank accepts up to %d documents; ignoring the remaining %d",
-                self.MAX_DOCUMENTS, len(documents) - self.MAX_DOCUMENTS,
-            )
-            documents = documents[:self.MAX_DOCUMENTS]
+        scored = []
+        for start in range(0, len(documents), self.MAX_DOCUMENTS):
+            batch = documents[start:start + self.MAX_DOCUMENTS]
+            for r in self._rerank_batch(query, batch, top_k):
+                scored.append((start + r["index"], r["relevance_score"]))
+        # Scores of one model and query are comparable across batches.
+        scored.sort(key=lambda x: x[1], reverse=True)
+        if top_k:
+            scored = scored[:top_k]
+        return [
+            RerankResult(text=documents[i], score=score, original_index=i)
+            for i, score in scored
+        ]
+
+    def _rerank_batch(self, query: str, documents: List[str], top_k: Optional[int]) -> List[dict]:
+        """One API request for at most MAX_DOCUMENTS documents."""
+        import json
+        import urllib.error
+        import urllib.request
 
         payload = {
             "model": self.model,
@@ -399,15 +420,7 @@ class AssetFeedReranker:
                 429: "rate limit exceeded, retry later",
             }.get(e.code, e.reason)
             raise RuntimeError(f"AssetFeed rerank failed (HTTP {e.code}): {hint}") from e
-
-        return [
-            RerankResult(
-                text=documents[r["index"]],
-                score=r["relevance_score"],
-                original_index=r["index"],
-            )
-            for r in body["results"]
-        ]
+        return body["results"]
 
     async def arerank(
         self,
