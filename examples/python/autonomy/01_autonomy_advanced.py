@@ -14,7 +14,16 @@ Requirements:
 """
 
 from praisonaiagents import Agent
-from praisonaiagents.agents.profiles import get_profile, BUILTIN_PROFILES
+
+# Self-contained persona definitions (praisonaiagents.agents.profiles is deprecated).
+PROFILES = {
+    "explorer": {
+        "description": "Read-only agent for codebase investigation.",
+        "instructions": "You are a read-only codebase explorer. Read and search files; never modify them.",
+        "tools": ["read_file", "list_files", "get_file_info"],
+        "read_only": True,
+    },
+}
 
 
 def main():
@@ -67,27 +76,24 @@ def main():
     
     # 4. Subagent delegation
     print("\n4. Subagent Delegation:")
-    explorer_profile = get_profile("explorer") if "explorer" in BUILTIN_PROFILES else None
+    explorer_profile = PROFILES["explorer"]
     subagent = Agent(
         name="subagent_explorer",
-        instructions=explorer_profile.system_prompt if explorer_profile else "You are an explorer assistant.",
+        instructions=explorer_profile["instructions"],
+        tools=explorer_profile["tools"],
     )
     print(f"   Created subagent: {subagent.name}")
     print(f"   Profile: explorer (read-only)")
     
     # 5. Explorer profile details
     print("\n5. Explorer Profile:")
-    explorer = get_profile("explorer")
-    print(f"   Tools: {explorer.tools}")
-    print(f"   Read-only: {explorer.metadata.get('read_only')}")
-    print(f"   Blocked tools: {explorer.metadata.get('blocked_tools')}")
+    print(f"   Tools: {explorer_profile['tools']}")
+    print(f"   Read-only: {explorer_profile['read_only']}")
     
     # 6. Available profiles
     print("\n6. Available Agent Profiles:")
-    for name in BUILTIN_PROFILES:
-        profile = get_profile(name)
-        if not profile.hidden:
-            print(f"   - {name}: {profile.description[:50]}...")
+    for name, profile in PROFILES.items():
+        print(f"   - {name}: {profile['description'][:50]}...")
     
     print("\n" + "=" * 60)
     print("✓ Advanced autonomy example completed successfully!")

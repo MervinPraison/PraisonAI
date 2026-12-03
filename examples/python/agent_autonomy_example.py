@@ -12,6 +12,16 @@ Demonstrates the new agent-centric autonomy features in PraisonAI Agents:
 
 from praisonaiagents import Agent
 
+# Self-contained persona definitions (praisonaiagents.agents.profiles is deprecated).
+PROFILES = {
+    "explorer": {
+        "description": "Read-only agent for codebase investigation.",
+        "instructions": "You are a read-only codebase explorer. Read and search files; never modify them.",
+        "tools": ["read_file", "list_files", "get_file_info"],
+        "read_only": True,
+    },
+}
+
 
 def example_basic_autonomy():
     """Basic autonomy example - simple question."""
@@ -215,12 +225,12 @@ def example_subagent_delegation():
     assert hasattr(agent, "delegate"), "Agent should have delegate method"
     assert callable(agent.delegate), "delegate should be callable"
     
-    # Create a subagent using the public profile API
-    from praisonaiagents.agents.profiles import BUILTIN_PROFILES, get_profile
-    explorer_profile = get_profile("explorer") if "explorer" in BUILTIN_PROFILES else None
+    # Create a subagent directly with instructions + tools
+    explorer_profile = PROFILES["explorer"]
     subagent = Agent(
         name="subagent_explorer",
-        instructions=explorer_profile.system_prompt if explorer_profile else "You are an explorer assistant.",
+        instructions=explorer_profile["instructions"],
+        tools=explorer_profile["tools"],
     )
     print(f"Created subagent: {subagent.name}")
     print(f"Subagent instructions: {subagent.instructions[:50]}...")
@@ -235,21 +245,19 @@ def example_explorer_profile():
     print("Example 9: Explorer Profile (Read-Only)")
     print("="*60)
     
-    from praisonaiagents.agents.profiles import BUILTIN_PROFILES, get_profile
+    explorer = PROFILES["explorer"]
     
-    explorer = get_profile("explorer")
-    
-    print(f"Profile name: {explorer.name}")
-    print(f"Description: {explorer.description[:60]}...")
-    print(f"Tools: {explorer.tools}")
-    print(f"Read-only metadata: {explorer.metadata.get('read_only')}")
+    print("Profile name: explorer")
+    print(f"Description: {explorer['description'][:60]}...")
+    print(f"Tools: {explorer['tools']}")
+    print(f"Read-only: {explorer['read_only']}")
     
     # Verify explorer is read-only
     write_tools = {"write_file", "delete_file", "bash", "shell"}
-    has_write_tools = any(tool in write_tools for tool in explorer.tools)
+    has_write_tools = any(tool in write_tools for tool in explorer["tools"])
     
     assert not has_write_tools, "Explorer should not have write tools"
-    assert explorer.metadata.get("read_only") == True
+    assert explorer["read_only"] is True
     print("✓ Explorer profile is correctly read-only")
 
 
