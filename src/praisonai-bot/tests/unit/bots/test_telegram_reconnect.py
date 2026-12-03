@@ -205,7 +205,7 @@ def test_wrapped_telegram_network_error_is_recoverable():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode,is_topic", [("draft", True), ("draft", False), ("off", True)])
-async def test_telegram_draft_sends_route_to_the_inbound_topic(polling, monkeypatch, mode, is_topic):
+async def test_telegram_reply_delivery_with_and_without_streaming(polling, monkeypatch, mode, is_topic):
     from praisonaiagents.bots import BotConfig, BotMessage
     from praisonai_bot.bots import telegram as module
     from praisonai_bot.bots._streaming import StreamingConfig, StreamingMode
@@ -213,10 +213,8 @@ async def test_telegram_draft_sends_route_to_the_inbound_topic(polling, monkeypa
     bot = TelegramBot(token="123:synthetic", config=BotConfig(token="123:synthetic", typing_indicator=False))
     bot.configure_streaming(StreamingConfig(mode=StreamingMode(mode)))
     bot._agent = object()
-    plain_send = AsyncMock()
-    monkeypatch.setattr(bot, "_send_response_with_media", plain_send)
     bot._rate_limiter = SimpleNamespace(acquire=AsyncMock())
-    response = "answer" * 750
+    response = "😀" * 2200 if mode == "off" else "answer" * 750
     monkeypatch.setattr(bot._session, "chat", AsyncMock(return_value=response))
     monkeypatch.setattr(bot._debouncer, "debounce", AsyncMock(return_value=SimpleNamespace(final="help")))
     message = BotMessage(content="help", thread_id="72")
@@ -236,13 +234,15 @@ async def test_telegram_draft_sends_route_to_the_inbound_topic(polling, monkeypa
         await handler.callback(SimpleNamespace(message=native_message), None)
 
         native_message.reply_text.assert_not_awaited()
+        sends = [call.kwargs for call in telegram_api.send_message.await_args_list]
         if mode == "off":
-            plain_send.assert_awaited_once_with(-100, response, reply_to=21, inbound_was_voice=False, footer_line="")
-            telegram_api.send_message.assert_not_awaited()
+            assert len(sends) == 2
+            assert "".join(send["text"] for send in sends) == response
+            assert all(len(send["text"].encode("utf-16-le")) // 2 <= 4096 for send in sends)
+            assert sends[0]["reply_to_message_id"] == 21
+            assert "reply_to_message_id" not in sends[1]
             telegram_api.edit_message_text.assert_not_awaited()
             return
-        plain_send.assert_not_awaited()
-        sends = [call.kwargs for call in telegram_api.send_message.await_args_list]
         assert len(sends) == 3
         assert "".join(send["text"] for send in sends[1:]) == response
         assert [send.get("message_thread_id") for send in sends] == [72 if is_topic else None] * 3
