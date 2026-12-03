@@ -120,3 +120,26 @@ def test_reply_read_failure_denies_pending_request(make_backend):
     ))
 
     assert not decision.approved
+
+
+def test_independent_backends_share_the_stdin_reader(make_backend, monkeypatch):
+    from praisonai_code.cli.approval_backend import StreamApprovalBackend
+
+    supervisor = _Supervisor({
+        "bash": {"decision": "allow-once"},
+        "write": {"decision": "deny", "reason": "separate backend"},
+    })
+    monkeypatch.setattr("sys.stdin", supervisor)
+    monkeypatch.setattr(StreamApprovalBackend, "_stdin_channel", None)
+    first = make_backend(None, supervisor)
+    second = make_backend(None, supervisor)
+
+    async def requests():
+        allowed = await first.request_approval(_req("bash", command="ls"))
+        denied = await second.request_approval(_req("write", path="x.txt"))
+        return allowed, denied
+
+    allowed, denied = asyncio.run(asyncio.wait_for(requests(), timeout=2))
+    assert first._channel is second._channel
+    assert allowed.approved
+    assert not denied.approved and denied.feedback == "separate backend"

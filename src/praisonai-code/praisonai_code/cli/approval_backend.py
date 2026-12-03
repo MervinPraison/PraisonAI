@@ -420,50 +420,35 @@ _STREAM_DECISIONS = {
 }
 
 
-class StreamApprovalBackend(InteractiveCLIApprovalBackend):
-    """Headless approvals over NDJSON (``--approval stream``).
+class _ApprovalReplyStream:
+    """Route replies from a single input stream to every waiting request."""
 
-    Mode and rule checks are unchanged. An ``ask`` is written to stdout as an
-    ``approval.request`` event and answered by one stdin line::
-
-        {"type": "approval.reply", "request_id": "...",
-         "decision": "allow-once" | "always" | "deny", "reason": "..."}
-
-    A ``reason`` on a denial steers the agent. Unknown decisions deny, and so
-    does end of input.
-    """
-
-    def __init__(self, replies=None, events=None, **kwargs):
-        super().__init__(**kwargs)
-        self._replies = replies
-        self._events = events
+    def __init__(self, stream):
+        self.stream = stream
         self._lock = threading.Lock()
         self._waiters: Dict[str, Any] = {}
         self._reader: Optional[threading.Thread] = None
         self._eof = False
 
-    def _emit_request(self, request_id: str, request: ApprovalRequest) -> None:
-        from praisonai_code.cli.output.console import StreamEvent
-        from praisonai_code.cli.output.event_bridge import SCHEMA_VERSION
+    def register(self, request_id, loop, future) -> bool:
+        with self._lock:
+            if self._eof:
+                return False
+            self._waiters[request_id] = (loop, future)
+            if self._reader is None:
+                self._reader = threading.Thread(
+                    target=self._read_replies, name="approval-replies", daemon=True
+                )
+                self._reader.start()
+        return True
 
-        preview = self._render_preview(request)
-        event = StreamEvent(event_type="approval.request", agent_id=request.agent_name, data={
-            "schema_version": SCHEMA_VERSION,
-            "request_id": request_id,
-            "tool": request.tool_name,
-            "args": request.arguments,
-            "risk_level": request.risk_level,
-            "pattern": self._create_pattern(request, scope="command"),
-            "preview": preview.strip() if preview else None,
-        })
-        out = self._events or sys.stdout
-        out.write(event.to_json() + "\n")
-        out.flush()
+    def discard(self, request_id):
+        with self._lock:
+            self._waiters.pop(request_id, None)
 
     def _read_replies(self) -> None:
-        stream = self._replies or sys.stdin
         try:
-            for line in iter(stream.readline, ""):
+            for line in iter(self.stream.readline, ""):
                 try:
                     msg = json.loads(line)
                 except ValueError:
@@ -500,25 +485,66 @@ class StreamApprovalBackend(InteractiveCLIApprovalBackend):
         except RuntimeError:
             logger.debug("Approval waiter loop closed before reply arrived")
 
+class StreamApprovalBackend(InteractiveCLIApprovalBackend):
+    """Headless approvals over NDJSON (``--approval stream``).
+
+    Mode and rule checks are unchanged. An ``ask`` is written to stdout as an
+    ``approval.request`` event and answered by one stdin line::
+
+        {"type": "approval.reply", "request_id": "...",
+         "decision": "allow-once" | "always" | "deny", "reason": "..."}
+
+    A ``reason`` on a denial steers the agent. Unknown decisions deny, and so
+    does end of input.
+    """
+
+    _stdin_lock = threading.Lock()
+    _stdin_channel: Optional[_ApprovalReplyStream] = None
+
+    def __init__(self, replies=None, events=None, **kwargs):
+        super().__init__(**kwargs)
+        self._events = events
+        if replies is not None:
+            self._channel = _ApprovalReplyStream(replies)
+        else:
+            # A workflow can have multiple backends with different permission
+            # rules. Only one reader should own their shared process stdin.
+            with StreamApprovalBackend._stdin_lock:
+                channel = StreamApprovalBackend._stdin_channel
+                if channel is None or channel.stream is not sys.stdin:
+                    channel = _ApprovalReplyStream(sys.stdin)
+                    StreamApprovalBackend._stdin_channel = channel
+                self._channel = channel
+
+    def _emit_request(self, request_id: str, request: ApprovalRequest) -> None:
+        from praisonai_code.cli.output.console import StreamEvent
+        from praisonai_code.cli.output.event_bridge import SCHEMA_VERSION
+
+        preview = self._render_preview(request)
+        event = StreamEvent(event_type="approval.request", agent_id=request.agent_name, data={
+            "schema_version": SCHEMA_VERSION,
+            "request_id": request_id,
+            "tool": request.tool_name,
+            "args": request.arguments,
+            "risk_level": request.risk_level,
+            "pattern": self._create_pattern(request, scope="command"),
+            "preview": preview.strip() if preview else None,
+        })
+        out = self._events or sys.stdout
+        out.write(event.to_json() + "\n")
+        out.flush()
+
     async def _ask(self, request: ApprovalRequest) -> tuple[bool, bool, str, Optional[str]]:
         request_id = uuid.uuid4().hex
         loop = asyncio.get_running_loop()
         future = loop.create_future()
-        with self._lock:
-            if self._eof:
-                return (False, False, "command", None)
-            self._waiters[request_id] = (loop, future)
-            if self._reader is None:
-                self._reader = threading.Thread(
-                    target=self._read_replies, name="approval-replies", daemon=True
-                )
-                self._reader.start()
+        if not self._channel.register(request_id, loop, future):
+            return (False, False, "command", None)
         try:
             self._emit_request(request_id, request)
             msg = await future
         finally:
-            with self._lock:
-                self._waiters.pop(request_id, None)
+            self._channel.discard(request_id)
         if msg is None:
             return (False, False, "command", None)
         approved, persist = _STREAM_DECISIONS.get(str(msg.get("decision")), (False, False))
