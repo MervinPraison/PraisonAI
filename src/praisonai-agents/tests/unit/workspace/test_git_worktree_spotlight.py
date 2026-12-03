@@ -35,3 +35,7 @@ def test_git_worktree_marks_parent_no_spotlight_and_keeps_worktree_clean(tmp_pat
 
     status = subprocess.run(["git", "status", "--porcelain"], cwd=wt_path, capture_output=True, text=True, check=True)
     assert status.stdout.strip() == ""
+
+    adapter.remove("task-1")
+    status = subprocess.run(["git", "status", "--porcelain"], cwd=repo, capture_output=True, text=True, check=True)
+    assert status.stdout.strip() == ""

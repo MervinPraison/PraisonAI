@@ -96,16 +96,7 @@ class GitWorktreeAdapter:
             return str(self._root)
         return str(self._worktrees_dir / _slugify(name))
 
-    def create(self, name: str) -> str:
-        if not self._available:
-            return str(self._root)
-
-        target = Path(self.path(name))
-        # Idempotent: an existing worktree for this name is reused as-is.
-        if target.exists():
-            return str(target)
-
-        self._worktrees_dir.mkdir(parents=True, exist_ok=True)
+    def _mark_worktrees_parent(self) -> None:
         marker = self._worktrees_dir / ".metadata_never_index"
         try:
             marker.touch(exist_ok=False)
@@ -113,6 +104,29 @@ class GitWorktreeAdapter:
             pass  # Another worktree may have created the marker already.
         except OSError as exc:
             logger.debug("Could not create Spotlight marker in %s: %s", self._worktrees_dir, exc)
+
+    def _remove_unused_spotlight_marker(self) -> None:
+        marker = self._worktrees_dir / ".metadata_never_index"
+        try:
+            if marker.is_file() and not any(entry != marker for entry in self._worktrees_dir.iterdir()):
+                marker.unlink(missing_ok=True)
+                # A concurrent create may have finished since the directory check.
+                if any(self._worktrees_dir.iterdir()):
+                    self._mark_worktrees_parent()
+        except OSError as exc:
+            logger.debug("Could not remove unused Spotlight marker in %s: %s", self._worktrees_dir, exc)
+
+    def create(self, name: str) -> str:
+        if not self._available:
+            return str(self._root)
+
+        target = Path(self.path(name))
+        # Idempotent: an existing worktree for this name is reused as-is.
+        if target.exists():
+            self._mark_worktrees_parent()
+            return str(target)
+
+        self._worktrees_dir.mkdir(parents=True, exist_ok=True)
 
         # Drop stale worktree registrations whose directories were deleted so a
         # re-create of the same name doesn't fail on leftover bookkeeping.
@@ -122,15 +136,14 @@ class GitWorktreeAdapter:
         # and branch are a deterministic function of ``name`` — path()/reset()/
         # remove() resolve the exact same target with no dynamic suffixes.
         result = self._git("worktree", "add", "-B", self._branch(name), str(target), "HEAD")
-        if result.returncode != 0:
-            # Tolerate a concurrent creator that won the race for this path.
-            if target.exists():
-                return str(target)
+        # Tolerate a concurrent creator that won the race for this path.
+        if result.returncode != 0 and not target.exists():
             # Fail fast: isolation was requested but could not be provisioned.
             raise RuntimeError(
                 f"Failed to create isolated git worktree at {target}: "
                 f"{result.stderr.strip()}"
             )
+        self._mark_worktrees_parent()
         return str(target)
 
     def reset(self, name: str) -> None:
@@ -159,3 +172,4 @@ class GitWorktreeAdapter:
                 )
         # Best-effort branch cleanup; ignore failure if branch is checked out elsewhere.
         self._git("branch", "-D", self._branch(name))
+        self._remove_unused_spotlight_marker()
