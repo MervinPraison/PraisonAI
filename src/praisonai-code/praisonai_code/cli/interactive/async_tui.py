@@ -13,6 +13,7 @@ Key fixes:
 - Proper app.invalidate() for UI refresh
 """
 
+import contextvars
 import logging
 import os
 import shlex
@@ -30,6 +31,7 @@ from datetime import datetime
 
 logger = logging.getLogger(__name__)
 _debug_initialized = False
+_active_stream_turn = contextvars.ContextVar("praisonai_tui_stream_turn", default=None)
 
 # Sentinel marking a failed registry build so it is not retried every command.
 _REGISTRY_FAILED = object()
@@ -2353,21 +2355,65 @@ Example: /handoff code "refactor the auth module" """
         # Holds the live assistant message that streamed narrative is rendered
         # into as the turn progresses, plus the text seen so far (so a final
         # append can be skipped when the stream already surfaced the response).
-        streamed = {"message": None, "text": ""}
-        
+        streamed = {"message": None, "text": "", "sep": False}
+        # Live sub-status (tool / progress) shown in the spinner line.
+        activity = {"text": ""}
+        # Set once the turn yields structured StreamEvents; the display-callback
+        # fallbacks below then stand down so nothing is rendered twice.
+        structured = {"text": False, "tools": False}
+        stream_turn = object()
+
+        def _note_tool(tool_name):
+            if not tool_name:
+                return
+            if tool_name not in tool_calls:
+                tool_calls.append(tool_name)
+            activity["text"] = f"⚙ Using {tool_name}..."
+
+        def stream_event_callback(event):
+            """Render the core StreamEvent channel: token deltas + tool events."""
+            if _active_stream_turn.get() is not stream_turn:
+                return
+            etype = getattr(getattr(event, "type", None), "value", None)
+            tool_call = getattr(event, "tool_call", None) or {}
+            if etype in ("first_token", "delta_text"):
+                content = getattr(event, "content", None)
+                if read_only or getattr(event, "is_reasoning", False) or not content:
+                    return
+                structured["text"] = True
+                msg = streamed["message"]
+                if msg is None:
+                    msg = ChatMessage(role="assistant", content="")
+                    streamed["message"] = msg
+                    self.messages.append(msg)
+                if streamed["sep"] and msg.content:
+                    msg.content += "\n\n"
+                streamed["sep"] = False
+                msg.content += content
+                streamed["text"] = msg.content
+                # Redraws are throttled by the ~100ms spinner loop in run().
+            elif etype == "tool_call_start":
+                structured["tools"] = True
+                streamed["sep"] = True
+                _note_tool(tool_call.get("name"))
+            elif etype == "tool_call_result":
+                structured["tools"] = True
+                duration = (getattr(event, "metadata", None) or {}).get("duration_ms")
+                suffix = f" ({duration:.0f}ms)" if isinstance(duration, (int, float)) else ""
+                activity["text"] = f"✓ {tool_call.get('name') or 'tool'}{suffix}"
+            elif etype == "tool_progress":
+                lines = (getattr(event, "content", None) or "").strip().splitlines()
+                if lines:
+                    activity["text"] = f"⚙ {tool_call.get('name') or 'tool'}: {lines[-1][:80]}"
+
         def tool_call_callback(message):
-            """Callback triggered when a tool is called."""
+            """Fallback tool visibility when no structured tool events arrive."""
+            if structured["tools"]:
+                return
             if "Calling function:" in message:
-                parts = message.split("Calling function:")
-                if len(parts) > 1:
-                    tool_name = parts[1].strip()
-                    if tool_name and tool_name not in tool_calls:
-                        tool_calls.append(tool_name)
-                        self._status_text = f"⚙ Using {tool_name}..."
-                        self._update_output()
+                _note_tool(message.split("Calling function:", 1)[1].strip())
             elif "Function " in message and " returned:" in message:
-                self._status_text = "Processing result..."
-                self._update_output()
+                activity["text"] = "Processing result..."
 
         def llm_content_callback(content=None, **_kwargs):
             """Render intermediate LLM narrative into the transcript live.
@@ -2378,7 +2424,7 @@ Example: /handoff code "refactor the auth module" """
             Read-only review turns keep the spinner-only behaviour so their
             transcript stays a single summarised message.
             """
-            if read_only or not content or not str(content).strip():
+            if read_only or structured["text"] or not content or not str(content).strip():
                 return
             text = str(content).strip()
             msg = streamed["message"]
@@ -2464,12 +2510,30 @@ Example: /handoff code "refactor the auth module" """
             done = [False]
             
             def execute_llm():
+                emitter = None
+                token = _active_stream_turn.set(stream_turn)
                 try:
+                    # Subscribe to the agent's structured stream for this turn
+                    # only; the display callbacks remain the fallback.
+                    try:
+                        emitter = getattr(
+                            self._get_agent(read_only=read_only), "stream_emitter", None
+                        )
+                        if emitter is not None:
+                            emitter.add_callback(stream_event_callback)
+                    except Exception as exc:
+                        emitter = None
+                        logger.debug("Stream subscription unavailable: %s", exc)
                     result[0] = self._execute_prompt(processed_prompt, read_only=read_only)
                 except Exception as e:
                     error[0] = str(e)
                 finally:
-                    done[0] = True
+                    try:
+                        if emitter is not None:
+                            emitter.remove_callback(stream_event_callback)
+                    finally:
+                        _active_stream_turn.reset(token)
+                        done[0] = True
             
             llm_thread = threading.Thread(target=execute_llm)
             llm_thread.start()
@@ -2479,7 +2543,8 @@ Example: /handoff code "refactor the auth module" """
             while not done[0]:
                 elapsed = time.time() - start_time
                 queue_info = f" | Queue: {len(self._prompt_queue)}" if self._prompt_queue else ""
-                self._status_text = f"{spinner[idx]} Praison AI is thinking... ({elapsed:.1f}s){queue_info}"
+                label = activity["text"] or "Praison AI is thinking..."
+                self._status_text = f"{spinner[idx]} {label} ({elapsed:.1f}s){queue_info}"
                 self._update_output()
                 idx = (idx + 1) % len(spinner)
                 time.sleep(0.1)
