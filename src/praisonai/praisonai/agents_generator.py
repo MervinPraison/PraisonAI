@@ -1708,10 +1708,23 @@ class AgentsGenerator:
         themselves. It reuses the same :meth:`_prepare_for_run` normalisation so
         the agents are identical to what a real run would build.
 
+        Workflow YAMLs (``process: workflow`` etc.) are built through the same
+        :meth:`_build_yaml_workflow` the run paths use, so the returned agents
+        are the ones the workflow steps would actually execute.
+
         Returns:
             list: The constructed agent instances (empty list if none defined).
         """
         config = self._load_config()
+        if self._is_workflow_yaml(config):
+            workflow, _input_data = self._build_yaml_workflow(config)
+            agents = workflow._collect_agents()
+            if workflow.llm:
+                for agent in agents:
+                    apply_default = getattr(agent, "_apply_default_llm", None)
+                    if callable(apply_default):
+                        apply_default(workflow.llm)
+            return agents
         prep = self._prepare_for_run(config)
         adapter = prep['adapter']
         builder = getattr(adapter, "_build_agents_and_tasks", None)
