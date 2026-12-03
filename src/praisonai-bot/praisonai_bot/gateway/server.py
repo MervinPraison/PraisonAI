@@ -8,6 +8,7 @@ session management, and real-time communication.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hashlib
 import inspect
 import logging
@@ -127,6 +128,7 @@ from praisonaiagents.session.protocols import SessionStoreProtocol
 from praisonaiagents.session.store import DefaultSessionStore
 
 logger = logging.getLogger(__name__)
+_active_stream_turn = contextvars.ContextVar("praisonai_gateway_stream_turn", default=None)
 
 
 from .unicode_utils import safe_error_message, safe_log_message, extract_root_cause_from_error
@@ -607,6 +609,11 @@ class GatewaySession:
     # Stepper & Concurrency logic
     _inbox: asyncio.Queue = field(default_factory=asyncio.Queue)
     _is_executing: bool = False
+    _queue_running: bool = False
+    _close_when_idle: bool = False
+    _resume_deadline: Optional[float] = None
+    _pending_client_id: Optional[str] = None
+    _pending_handoff: Optional[object] = None
     # Issue #5129: monotonic counter bumped by a SESSION-scoped stop. The queue
     # worker snapshots it right after dequeuing a message and re-checks it after
     # admission/executor placement; a mismatch means a session stop landed in the
@@ -4376,17 +4383,13 @@ class WebSocketGateway:
                 await self._send_to_client(client_id, error.to_dict())
                 return
             
-            # Rebind client_id to session for correct routing
-            if hasattr(session, '_client_id'):
-                session._client_id = client_id
-            
+            handoff = self._begin_session_handoff(session, client_id)
+
             # Record the negotiated protocol version and the client's advertised
             # capabilities on the session so they survive resume/persistence and
             # can be inspected by the server when tailoring delivery.
             session._protocol_version = negotiated_version
             session._capabilities = list(client_caps)
-            
-            self._client_sessions[client_id] = session.session_id
             
             # Build features list - only advertise implemented features
             features = {
@@ -4473,28 +4476,31 @@ class WebSocketGateway:
                 "resumed": result.resumed,
                 "cursor": result.cursor,
             }
-            # An expired or incomplete replay must still report its gap.
-            if type(since_cursor) is int and since_cursor == result.cursor:
-                hello_reply["sequence"] = session._sequence
-            elif (
-                replay_events
-                and type(since_cursor) is int
-                and replay_events[0].sequence is not None
-                and len(replay_events) == result.cursor - since_cursor
-                and all(
-                    event.data.get("cursor") == cursor
-                    for cursor, event in enumerate(replay_events, start=since_cursor + 1)
+            replay_gap = self._has_replay_gap(since_cursor, replay_events, result.cursor)
+            resync_required = replay_gap and handoff[1]
+            if resync_required:
+                hello_reply.update(
+                    resync_required=True,
+                    oldest_cursor=session.get_oldest_cursor(),
+                    sequence=session._sequence,
                 )
-            ):
+            elif type(since_cursor) is int and since_cursor == result.cursor:
+                hello_reply["sequence"] = session._sequence
+            elif not replay_gap and replay_events and replay_events[0].sequence is not None:
                 hello_reply["sequence"] = replay_events[0].sequence - 1
-            await self._send_to_client(client_id, hello_reply)
 
-            # Replay missed events if any
-            for event in replay_events:
-                await self._send_to_client(client_id, {
-                    "type": "replay",
-                    "event": event.to_dict(),
-                })
+            committed = await self._complete_session_handoff(
+                client_id,
+                session,
+                handoff,
+                ack_frame=hello_reply,
+                replay_events=replay_events,
+                since_cursor=since_cursor,
+                resync_required=resync_required,
+                include_seq=False,
+            )
+            if not committed:
+                return
 
             # Issue #5351: re-issue every still-open interactive request for
             # this session so a reconnecting client can re-render and answer a
@@ -4614,18 +4620,12 @@ class WebSocketGateway:
                 # Set negotiated protocol version for the session
                 session._protocol_version = negotiated_version
 
-                # Rebind client_id to session for correct routing (parity with
-                # the ``hello`` path). Without this a joining client would not
-                # become the session's preferred delivery target, so a new
-                # server→client request could be sent to a stale client and the
-                # joining client would miss the next prompt (Issue #5351).
-                if hasattr(session, '_client_id'):
-                    session._client_id = client_id
-
-                self._client_sessions[client_id] = session.session_id
+                handoff = self._begin_session_handoff(session, client_id)
                 
                 # Check if resync is required
-                resync_required = session.check_resync_required(since_cursor)
+                resync_required = session.check_resync_required(
+                    since_cursor
+                ) or self._has_replay_gap(since_cursor, replay_events, handoff[2])
                 oldest_cursor = session.get_oldest_cursor()
                 
                 # Build presence snapshot
@@ -4638,44 +4638,39 @@ class WebSocketGateway:
                 
                 # Calculate correct sequence for replay
                 joined_sequence = session._sequence
-                if replay_events and replay_events[0].sequence is not None:
+                if (
+                    not resync_required
+                    and replay_events
+                    and replay_events[0].sequence is not None
+                ):
                     joined_sequence = replay_events[0].sequence - 1
                 
-                # Send join confirmation with protocol info, integrity checks, and snapshot
-                await self._send_to_client(client_id, {
-                    "type": "joined",
-                    "session_id": session.session_id,
-                    "agent_id": agent_id,
-                    "resumed": session._was_resumed,
-                    "cursor": session._event_cursor,
-                    "oldest_cursor": oldest_cursor,
-                    "resync_required": resync_required,
-                    "sequence": joined_sequence,  # Sequence aligned with replay events
-                    "protocol_version": negotiated_version,
-                    "server_min_version": MIN_PROTOCOL_VERSION,
-                    "server_max_version": MAX_PROTOCOL_VERSION,
-                    "presence": presence_snapshot,  # Presence snapshot
-                    "health": self.health(),  # Health status
-                })
-                
-                if resync_required:
-                    # Send authoritative snapshot instead of partial replay
-                    snapshot = session.get_snapshot()
-                    await self._send_to_client(client_id, {
-                        "type": "snapshot",
-                        "state": snapshot,
-                    })
-                else:
-                    # Replay missed events if any
-                    for event in replay_events:
-                        event_data = event.to_dict()
-                        # Include top-level sequence number from the cursor
-                        seq = event.data.get('cursor', 0)
-                        await self._send_to_client(client_id, {
-                            "type": "replay",
-                            "event": event_data,
-                            "seq": seq,
-                        })
+                committed = await self._complete_session_handoff(
+                    client_id,
+                    session,
+                    handoff,
+                    ack_frame={
+                        "type": "joined",
+                        "session_id": session.session_id,
+                        "agent_id": agent_id,
+                        "resumed": session._was_resumed,
+                        "cursor": session._event_cursor,
+                        "oldest_cursor": oldest_cursor,
+                        "resync_required": resync_required,
+                        "sequence": joined_sequence,  # Sequence aligned with replay events
+                        "protocol_version": negotiated_version,
+                        "server_min_version": MIN_PROTOCOL_VERSION,
+                        "server_max_version": MAX_PROTOCOL_VERSION,
+                        "presence": presence_snapshot,  # Presence snapshot
+                        "health": self.health(),  # Health status
+                    },
+                    replay_events=replay_events,
+                    since_cursor=since_cursor,
+                    resync_required=resync_required,
+                    include_seq=True,
+                )
+                if not committed:
+                    return
 
                 # Issue #5351: re-issue every still-open interactive request for
                 # this session (independent of the resync/replay path) so a
@@ -4684,22 +4679,33 @@ class WebSocketGateway:
                 await self._replay_open_requests(client_id, session.session_id)
                 
                 # If session was resumed with pending messages or was executing, restart processing
-                if session._was_resumed and (not session._inbox.empty() or session._is_executing):
+                if (
+                    session._was_resumed
+                    and not getattr(session, "_queue_running", False)
+                    and (not session._inbox.empty() or session._is_executing)
+                ):
                     agent = self._agents.get(agent_id)
                     if agent:
-                        logger.info(f"Resuming processing for session {session.session_id} with {session._inbox.qsize()} pending messages")
-                        # Notify client that we're resuming processing
-                        await self._send_to_client(client_id, {
-                            "type": "status",
-                            "source": session.agent_id,
-                            "message": f"Resuming processing ({session._inbox.qsize()} pending messages)...",
-                        })
-                        # CRITICAL FIX: Mark executing BEFORE creating the task to prevent race condition
-                        # where a new message arrives before the task starts and spawns a duplicate task
+                        # Reserve the runner slot synchronously before any await
+                        # so concurrent ``join`` frames cannot spawn duplicate
+                        # queue runners for the same session.
+                        session._queue_running = True
                         if not session._is_executing:
                             session.mark_executing(True)
-                        # Restart the queue processor
-                        asyncio.create_task(self._run_session_queue(session, agent, client_id))
+                        try:
+                            logger.info(f"Resuming processing for session {session.session_id} with {session._inbox.qsize()} pending messages")
+                            # Notify client that we're resuming processing
+                            await self._send_to_client(client_id, {
+                                "type": "status",
+                                "source": session.agent_id,
+                                "message": f"Resuming processing ({session._inbox.qsize()} pending messages)...",
+                            })
+                            # Restart the queue processor
+                            asyncio.create_task(self._run_session_queue(session, agent, client_id))
+                        except BaseException:
+                            session._queue_running = False
+                            session.mark_executing(False)
+                            raise
             else:
                 await self._send_to_client(client_id, {
                     "type": "error",
@@ -4939,9 +4945,11 @@ class WebSocketGateway:
             })
 
         elif msg_type == "leave":
-            # Close an owned session (kept persisted for resumption); an
-            # attached observer only detaches from the shared session.
-            session_id = self._release_client_session(client_id)
+            # Close an owned session immediately (explicit leave, not a
+            # transport drop); an attached observer only detaches.
+            session_id = self._release_client_session(
+                client_id, defer_if_executing=False
+            )
             if session_id:
                 await self._send_to_client(client_id, {
                     "type": "left",
@@ -4982,10 +4990,15 @@ class WebSocketGateway:
             return "Message queued."
             
         session.mark_executing(True)
-        await session.queue_message(content)
-        
-        # Start background task to process the queue
-        asyncio.create_task(self._run_session_queue(session, agent, client_id))
+        session._queue_running = True
+        try:
+            await session.queue_message(content)
+            # Start background task to process the queue
+            asyncio.create_task(self._run_session_queue(session, agent, client_id))
+        except BaseException:
+            session._queue_running = False
+            session.mark_executing(False)
+            raise
         return "Started processing."
 
     @staticmethod
@@ -5076,7 +5089,6 @@ class WebSocketGateway:
 
         # Carry the turn's context into the worker so the admission gate's
         # human-wait hook (#5912) reaches a sync agent's approval wait.
-        import contextvars
         return await loop.run_in_executor(
             None, contextvars.copy_context().run, _call_sync
         )
@@ -5299,6 +5311,7 @@ class WebSocketGateway:
 
     async def _run_session_queue(self, session: GatewaySession, agent: Any, client_id: str) -> None:
         """Background task loop that constantly pulls from `_inbox` and executes the agent task."""
+        session._queue_running = True
         try:
             while True:
                 content = session.get_next_message()
@@ -5321,12 +5334,13 @@ class WebSocketGateway:
                 # guaranteeing "final" never overtakes trailing stream events.
                 relay_callback = None
                 relay_futures: List[Any] = []
+                stream_turn = object()
                 emitter = getattr(agent, 'stream_emitter', None)
                 if emitter is not None and (
                     client_id or self._session_observers.get(session.session_id)
                 ):
                     relay_callback = self._make_stream_relay(
-                        client_id, session, relay_futures
+                        client_id, session, relay_futures, stream_turn=stream_turn,
                     )
                     emitter.add_callback(relay_callback)
                 
@@ -5343,6 +5357,7 @@ class WebSocketGateway:
                 # this already-dequeued message instead of running it. Skipped
                 # here is accounted for by ``_abort_session`` (pending_cancelled).
                 _stop_sentinel = object()
+                stream_token = _active_stream_turn.set(stream_turn)
                 try:
                     gate = getattr(self, "_admission_gate", None)
                     if gate is not None and getattr(gate, "enabled", False):
@@ -5394,6 +5409,7 @@ class WebSocketGateway:
                         outcome_status = carried
                         turn_error = getattr(response, "error", None)
                 finally:
+                    _active_stream_turn.reset(stream_token)
                     # Always clean up the relay callback
                     if relay_callback and emitter is not None:
                         try:
@@ -5437,20 +5453,102 @@ class WebSocketGateway:
                     "outcome": outcome,
                     "session_id": session.session_id,
                 }
-                await self._send_to_client(client_id, final_frame)
-                for observer_id in self._observer_targets(
-                    session.session_id, OperatorScope.READ, exclude=client_id
-                ):
-                    await self._send_to_client(observer_id, dict(final_frame))
+                await self._deliver_session_frame(
+                    session, client_id, final_frame, OperatorScope.READ
+                )
         finally:
+            session._queue_running = False
             session.mark_executing(False)
             session._inflight_unstarted = False
+            if (
+                getattr(session, "_close_when_idle", False)
+                and session._client_id is None
+                and getattr(session, "_pending_client_id", None) is None
+                and self._sessions.get(session.session_id) is session
+            ):
+                expired = self._is_live_resume_expired(session)
+                session._close_when_idle = False
+                session._resume_deadline = None
+                if expired:
+                    self._evict_expired_live_session(session)
+                else:
+                    self.close_session(session.session_id)
+
+    async def _deliver_session_frame(
+        self,
+        session: "GatewaySession",
+        fallback_client_id: Optional[str],
+        payload: Dict[str, Any],
+        observer_scope: OperatorScope,
+    ) -> None:
+        """Record a tracked owner frame and fan it out to owner and observers.
+
+        Enqueues synchronously onto every healthy bounded outbound queue before
+        awaiting any slow-consumer eviction or direct send so an owner eviction
+        cannot stall observer delivery or allow a later chunk to overtake this
+        one.
+        """
+        if self._sessions.get(session.session_id) is not session:
+            return
+        observers = self._session_observers.get(session.session_id, {})
+        owner_client = session.client_id
+        if (
+            owner_client is None
+            and fallback_client_id
+            and fallback_client_id not in observers
+            and getattr(session, "_pending_client_id", None) != fallback_client_id
+            and self._client_sessions.get(fallback_client_id) == session.session_id
+        ):
+            owner_client = fallback_client_id
+        observer_ids = self._observer_targets(
+            session.session_id,
+            observer_scope,
+            exclude=owner_client,
+        )
+
+        try:
+            self._record_session_event(owner_client or "", payload)
+        except Exception as e:
+            logger.error(f"Error recording session event for {owner_client}: {e}")
+
+        pending_coros = []
+        if owner_client:
+            coro = self._offer_or_coro(owner_client, payload)
+            if coro is not None:
+                pending_coros.append(coro)
+        for observer_id in observer_ids:
+            coro = self._offer_or_coro(observer_id, dict(payload))
+            if coro is not None:
+                pending_coros.append(coro)
+        if len(pending_coros) == 1:
+            try:
+                await pending_coros[0]
+            except Exception as e:
+                logger.error(f"Error delivering session frame: {e}")
+        elif pending_coros:
+            await asyncio.gather(*pending_coros, return_exceptions=True)
+
+    async def _deliver_stream_event(
+        self,
+        session: "GatewaySession",
+        fallback_client_id: Optional[str],
+        gw_event: GatewayEvent,
+    ) -> None:
+        """Deliver a relayed stream event to the current session owner and observers."""
+        await self._deliver_session_frame(
+            session,
+            fallback_client_id,
+            gw_event.to_dict(),
+            self._event_required_scope(gw_event),
+        )
 
     def _make_stream_relay(
         self,
         client_id: str,
         session: "GatewaySession",
         pending: Optional[List[Any]] = None,
+        *,
+        stream_turn: Optional[object] = None,
     ) -> Callable:
         """Create a StreamCallback that relays events to a WS client.
 
@@ -5463,6 +5561,8 @@ class WebSocketGateway:
         loop = asyncio.get_running_loop()
 
         def _relay(event) -> None:
+            if stream_turn is not None and _active_stream_turn.get() is not stream_turn:
+                return
             try:
                 from praisonaiagents.streaming.events import StreamEventType
 
@@ -5543,20 +5643,15 @@ class WebSocketGateway:
                     target=client_id,
                 )
                 
-                # Issue #5997: fan out to the owner plus every attached
-                # observer whose scopes allow this event class.
-                targets = [client_id] if client_id else []
-                targets += gateway._observer_targets(
-                    sid, gateway._event_required_scope(gw_event), exclude=client_id
+                # Issue #5997: fan out on the event loop so the current session
+                # owner (after any reconnect rebind) and attached observers are
+                # resolved dynamically at send time.
+                fut = asyncio.run_coroutine_threadsafe(
+                    gateway._deliver_stream_event(session, client_id, gw_event),
+                    loop,
                 )
-                for target in targets:
-                    # No get_event_loop() in the threaded callback.
-                    fut = asyncio.run_coroutine_threadsafe(
-                        gateway._send_to_client(target, gw_event.to_dict()),
-                        loop,
-                    )
-                    if pending is not None:
-                        pending.append(fut)
+                if pending is not None:
+                    pending.append(fut)
             except Exception:
                 logger.warning("Stream relay error (non-fatal)", exc_info=True)
 
@@ -5955,69 +6050,310 @@ class WebSocketGateway:
         )
         return True
 
+    _TRACKED_SESSION_EVENT_TYPES = frozenset({
+        "response",
+        "message",
+        "stream_end",
+        "error",
+        "token_stream",
+        "tool_call_stream",
+        "reasoning_stream",
+        "tool_progress_stream",
+        "stream_error",
+        "model_fallback_stream",
+        "retry_stream",
+        "todo_stream",
+        "tool_result_stream",
+    })
+
+    def _record_session_event(self, client_id: str, data: Dict[str, Any]) -> None:
+        """Record a tracked owner event in its session buffer before delivery.
+
+        Also records owner-addressed frames when the owner socket is momentarily
+        disconnected mid-reconnect (``session._client_id is None``) so reconnecting
+        clients recover them via ``since`` replay. Observer fan-out copies are
+        never recorded.
+        """
+        if data.get("type") not in self._TRACKED_SESSION_EVENT_TYPES:
+            return
+        inner = data.get("data")
+        frame_sid = data.get("session_id") or (
+            inner.get("session_id") if isinstance(inner, dict) else None
+        )
+        session_id = self._client_sessions.get(client_id)
+        if session_id:
+            if (
+                frame_sid not in (None, session_id)
+                or client_id in self._session_observers.get(session_id, {})
+            ):
+                return
+            session = self._sessions.get(session_id)
+        elif frame_sid and client_id not in self._session_observers.get(frame_sid, {}):
+            candidate = self._sessions.get(frame_sid)
+            session = (
+                candidate
+                if candidate is not None and candidate._client_id in (None, client_id)
+                else None
+            )
+        else:
+            session = None
+
+        if session:
+            event = GatewayEvent(
+                type=data.get("type", "message"),
+                data=data,
+                source="gateway",
+                target=client_id,
+            )
+            cursor = session.add_event(event)
+            # Add cursor to the data BEFORE sending
+            data["cursor"] = cursor
+            # Add top-level sequence number for integrity checking
+            data["seq"] = cursor
+
+    def _offer_or_coro(self, client_id: str, data: Dict[str, Any]):
+        """Try to enqueue ``data`` synchronously on ``client_id``'s bounded queue.
+
+        Returns ``None`` when delivered synchronously (or when the client is
+        gone), or a coroutine to await for slow-consumer eviction or direct
+        ``ws.send_json`` fallback.
+        """
+        ws = self._clients.get(client_id)
+        if not ws:
+            return None
+        conn = self._client_conns.get(client_id)
+        if conn is not None:
+            if conn.offer(dict(data)):
+                return None
+            return self._evict_slow_consumer(client_id)
+        return self._direct_send_to_client(client_id, ws, data)
+
+    async def _direct_send_to_client(
+        self, client_id: str, ws: Any, data: Dict[str, Any]
+    ) -> None:
+        try:
+            await ws.send_json(data)
+        except Exception as e:
+            logger.error(f"Error sending to client {client_id}: {e}")
+
+    @staticmethod
+    def _has_replay_gap(
+        since_cursor: Optional[int],
+        replay_events: List[GatewayEvent],
+        head_cursor: int,
+    ) -> bool:
+        """Whether ``replay_events`` leaves a gap after ``since_cursor``."""
+        if type(since_cursor) is not int or type(head_cursor) is not int:
+            return False
+        return len(replay_events) != max(0, head_cursor - since_cursor) or any(
+            event.data.get("cursor") != cursor
+            for cursor, event in enumerate(replay_events, start=since_cursor + 1)
+        )
+
+    def _begin_session_handoff(
+        self, session: "GatewaySession", client_id: str
+    ) -> Tuple[bool, bool, int, object]:
+        """Reserve session ownership for a ``hello`` or ``join`` handshake.
+
+        Every handoff uses one ownership path: ``_client_id`` is detached while
+        ``_pending_client_id`` and a per-handoff token claim the session until
+        ack/replay finishes, so live frames never overtake replay and an
+        earlier paused resume can never overwrite a newer binding.
+        """
+        client_was_connected = client_id in self._clients
+        was_executing = bool(getattr(session, "_is_executing", False))
+        pre_handshake_cursor = session._event_cursor
+        token = object()
+        if hasattr(session, "_close_when_idle"):
+            session._close_when_idle = False
+        if hasattr(session, "_client_id"):
+            session._client_id = None
+            if hasattr(session, "_pending_client_id"):
+                session._pending_client_id = client_id
+            if hasattr(session, "_pending_handoff"):
+                session._pending_handoff = token
+        self._client_sessions[client_id] = session.session_id
+        return client_was_connected, was_executing, pre_handshake_cursor, token
+
+    async def _complete_session_handoff(
+        self,
+        client_id: str,
+        session: "GatewaySession",
+        handoff: Tuple[bool, bool, int, object],
+        *,
+        ack_frame: Dict[str, Any],
+        replay_events: List[GatewayEvent],
+        since_cursor: Optional[int],
+        resync_required: bool = False,
+        include_seq: bool = False,
+    ) -> bool:
+        """Send handshake ack/snapshot/replay/tail frames and commit ownership.
+
+        Returns ``True`` if this handshake committed ownership to ``client_id``,
+        or ``False`` if it was superseded, disconnected, or the session closed.
+        """
+        client_was_connected, was_executing, pre_handshake_cursor, token = handoff
+        needs_snapshot = resync_required
+        initial_snapshot = session.get_snapshot() if needs_snapshot else None
+        replay_ok = True
+        try:
+            await self._send_to_client(client_id, ack_frame)
+            if client_was_connected and client_id not in self._clients:
+                replay_ok = False
+            elif needs_snapshot:
+                snapshot = (
+                    initial_snapshot
+                    if initial_snapshot is not None
+                    else session.get_snapshot()
+                )
+                last_replayed_cursor = snapshot.get(
+                    "event_cursor", pre_handshake_cursor
+                )
+                await self._send_to_client(client_id, {
+                    "type": "snapshot",
+                    "state": snapshot,
+                })
+                if client_was_connected and client_id not in self._clients:
+                    replay_ok = False
+            else:
+                last_replayed_cursor = (
+                    since_cursor if since_cursor is not None else pre_handshake_cursor
+                )
+                for event in replay_events:
+                    frame: Dict[str, Any] = {
+                        "type": "replay",
+                        "event": event.to_dict(),
+                    }
+                    if include_seq:
+                        frame["seq"] = event.data.get("cursor", 0)
+                    await self._send_to_client(client_id, frame)
+                    if client_was_connected and client_id not in self._clients:
+                        replay_ok = False
+                        break
+                    replay_cursor = event.data.get("cursor")
+                    if isinstance(replay_cursor, int):
+                        last_replayed_cursor = replay_cursor
+
+            if replay_ok and (
+                was_executing
+                or getattr(session, "_is_executing", False)
+                or getattr(session, "_event_cursor", pre_handshake_cursor)
+                > pre_handshake_cursor
+            ):
+                replay_ok = await self._flush_active_turn_tail(
+                    client_id,
+                    session,
+                    last_replayed_cursor,
+                    client_was_connected=client_was_connected,
+                    include_seq=include_seq,
+                )
+        except BaseException:
+            if getattr(session, "_pending_handoff", None) is token:
+                session._pending_handoff = None
+                if hasattr(session, "_pending_client_id"):
+                    session._pending_client_id = None
+            elif (
+                not hasattr(session, "_pending_handoff")
+                and getattr(session, "_pending_client_id", None) == client_id
+            ):
+                session._pending_client_id = None
+            raise
+
+        if not hasattr(session, "_client_id"):
+            return True
+
+        if hasattr(session, "_pending_handoff"):
+            still_current = session._pending_handoff is token
+            if still_current:
+                session._pending_handoff = None
+                if hasattr(session, "_pending_client_id"):
+                    session._pending_client_id = None
+        elif hasattr(session, "_pending_client_id"):
+            still_current = session._pending_client_id == client_id
+            if still_current:
+                session._pending_client_id = None
+        else:
+            still_current = True
+
+        if not still_current or self._sessions.get(session.session_id) is not session:
+            return False
+
+        if replay_ok and (not client_was_connected or client_id in self._clients):
+            session._client_id = client_id
+            if hasattr(session, "_close_when_idle"):
+                session._close_when_idle = False
+            if hasattr(session, "_resume_deadline"):
+                session._resume_deadline = None
+            return True
+        if (
+            session._client_id is None
+            and getattr(session, "_pending_client_id", None) is None
+        ):
+            self._detach_or_close_session(session, defer_if_executing=True)
+        return False
+
+    async def _flush_active_turn_tail(
+        self,
+        client_id: str,
+        session: "GatewaySession",
+        last_replayed_cursor: Optional[int],
+        *,
+        client_was_connected: bool = False,
+        include_seq: bool = False,
+    ) -> bool:
+        """Flush events recorded during a reconnect handshake before commit.
+
+        Validates cursor continuity before sending each batch; if the session's
+        bounded event buffer rolled over while the handshake was suspended
+        (creating a gap after ``last_replayed_cursor``), sends an authoritative
+        ``snapshot`` frame and re-anchors to ``snapshot["event_cursor"]``
+        instead of silently skipping missing cursors.
+        """
+        cursor = last_replayed_cursor
+        while True:
+            tail_events = session.get_events_since(cursor)
+            head_cursor = getattr(session, "_event_cursor", cursor)
+            if self._has_replay_gap(cursor, tail_events, head_cursor):
+                snapshot = session.get_snapshot()
+                snap_cursor = snapshot.get("event_cursor", head_cursor)
+                cursor = (
+                    max(snap_cursor, head_cursor)
+                    if isinstance(snap_cursor, int) and isinstance(head_cursor, int)
+                    else head_cursor
+                )
+                await self._send_to_client(client_id, {
+                    "type": "snapshot",
+                    "state": snapshot,
+                })
+                if client_was_connected and client_id not in self._clients:
+                    return False
+                continue
+            if not tail_events:
+                return True
+            for event in tail_events:
+                frame: Dict[str, Any] = {
+                    "type": "replay",
+                    "event": event.to_dict(),
+                }
+                if include_seq:
+                    frame["seq"] = event.data.get("cursor", 0)
+                await self._send_to_client(client_id, frame)
+                if client_was_connected and client_id not in self._clients:
+                    return False
+                replay_cursor = event.data.get("cursor")
+                if isinstance(replay_cursor, int):
+                    cursor = replay_cursor
+
     async def _send_to_client(self, client_id: str, data: Dict[str, Any]) -> None:
         """Send data to a specific client through its bounded outbound queue."""
-        ws = self._clients.get(client_id)
-        if ws:
+        try:
+            self._record_session_event(client_id, data)
+        except Exception as e:
+            logger.error(f"Error recording session event for {client_id}: {e}")
+        coro = self._offer_or_coro(client_id, data)
+        if coro is not None:
             try:
-                # Track event in session BEFORE sending if it's a response or important event
-                if data.get("type") in [
-                    "response",
-                    "message",
-                    "stream_end",
-                    "error",
-                    "token_stream",
-                    "tool_call_stream",
-                    "reasoning_stream",
-                    "tool_progress_stream",
-                    "stream_error",
-                    "model_fallback_stream",
-                    "retry_stream",
-                    "todo_stream",
-                    "tool_result_stream",
-                ]:
-                    session_id = self._client_sessions.get(client_id)
-                    # Issue #5997: record only frames of the recipient's own
-                    # session, and never an attached observer's fan-out copy
-                    # (the owner's copy is the one recorded).
-                    inner = data.get("data")
-                    frame_sid = data.get("session_id") or (
-                        inner.get("session_id") if isinstance(inner, dict) else None
-                    )
-                    if (
-                        session_id
-                        and frame_sid in (None, session_id)
-                        and client_id not in self._session_observers.get(session_id, {})
-                    ):
-                        session = self._sessions.get(session_id)
-                        if session:
-                            event = GatewayEvent(
-                                type=data.get("type", "message"),
-                                data=data,
-                                source="gateway",
-                                target=client_id,
-                            )
-                            cursor = session.add_event(event)
-                            # Add cursor to the data BEFORE sending
-                            data["cursor"] = cursor
-                            # Add top-level sequence number for integrity checking
-                            data["seq"] = cursor
-
-                # Offer to the per-client bounded queue (isolated, drained by
-                # its own task). A genuine slow consumer is evicted rather than
-                # allowed to grow an unbounded backlog or stall other clients.
-                conn = self._client_conns.get(client_id)
-                if conn is not None:
-                    # Offer a per-client snapshot: ``cursor``/``seq`` are
-                    # client-specific and the caller may reuse the same ``data``
-                    # dict across subscribers, so queue a copy to avoid a later
-                    # call overwriting a not-yet-drained frame.
-                    if not conn.offer(dict(data)):
-                        await self._evict_slow_consumer(client_id)
-                else:
-                    # No bounded conn (e.g. directly registered client) — fall
-                    # back to a best-effort direct send for compatibility.
-                    await ws.send_json(data)
+                await coro
             except Exception as e:
                 logger.error(f"Error sending to client {client_id}: {e}")
 
@@ -7055,6 +7391,14 @@ class WebSocketGateway:
                 return False
         
         # Remove from active sessions
+        if hasattr(session, "_close_when_idle"):
+            session._close_when_idle = False
+        if hasattr(session, "_resume_deadline"):
+            session._resume_deadline = None
+        if hasattr(session, "_pending_client_id"):
+            session._pending_client_id = None
+        if hasattr(session, "_pending_handoff"):
+            session._pending_handoff = None
         session.close()
         self._sessions.pop(session_id, None)
         self._drop_session_observers(session_id)
@@ -7174,12 +7518,82 @@ class WebSocketGateway:
             if self._client_sessions.get(cid) == session_id:
                 self._client_sessions.pop(cid, None)
 
-    def _release_client_session(self, client_id: str) -> Optional[str]:
+    def _resume_window(self) -> float:
+        """Configured session resume window in seconds (<= 0 disables resume)."""
+        return float(
+            getattr(getattr(self.config, "session_config", None), "resume_window", 0)
+            or 0
+        )
+
+    @staticmethod
+    def _is_live_resume_expired(
+        session: "GatewaySession", now: Optional[float] = None
+    ) -> bool:
+        """Whether a detached executing session has passed its resume deadline."""
+        deadline = getattr(session, "_resume_deadline", None)
+        if not getattr(session, "_close_when_idle", False) or deadline is None:
+            return False
+        current = time.time() if now is None else now
+        return current > deadline
+
+    def _evict_expired_live_session(self, session: "GatewaySession") -> None:
+        """Close an expired live session and remove any stored snapshot for it."""
+        sid = session.session_id
+        self.close_session(sid, persist=False)
+        self._session_ttls.pop(sid, None)
+        if self._session_store:
+            try:
+                self._session_store.delete_session(sid)
+            except Exception as e:
+                logger.warning(f"Failed to delete expired session {sid} from store: {e}")
+
+    def _detach_or_close_session(
+        self, session: "GatewaySession", *, defer_if_executing: bool = True
+    ) -> None:
+        """Evict an expired detached session, defer close while executing, or close."""
+        existing_deadline = getattr(session, "_resume_deadline", None)
+        if (
+            defer_if_executing
+            and existing_deadline is not None
+            and time.time() > existing_deadline
+        ):
+            self._evict_expired_live_session(session)
+            return
+        resume_window = self._resume_window()
+        if (
+            defer_if_executing
+            and getattr(session, "_is_executing", False)
+            and resume_window > 0
+            and not getattr(self, "_draining", False)
+        ):
+            # Keep a live executing session registered across a transport
+            # disconnect within ``resume_window`` so reconnect rebinds the same
+            # instance (and its inbox / execution state) instead of rehydrating
+            # a stale snapshot. Preserve any existing deadline when a pending
+            # replay fails so stalled reconnect attempts cannot extend the
+            # window indefinitely.
+            session._client_id = None
+            session._close_when_idle = True
+            if existing_deadline is None:
+                session._resume_deadline = time.time() + resume_window
+            logger.info(
+                f"Session {session.session_id} has an active turn; deferring close until idle "
+                f"(resume_window={resume_window}s)"
+            )
+            return
+        self.close_session(session.session_id)
+
+    def _release_client_session(
+        self, client_id: str, *, defer_if_executing: bool = True
+    ) -> Optional[str]:
         """Unbind a departing client; close its session only if it owns it.
 
         Detaches the client from every shared session it observes, so a
         member or viewer leaving never tears down someone else's session.
-        Returns the session the client was bound to (if any).
+        When ``defer_if_executing`` is ``True`` (transport disconnect), an
+        actively executing session stays live within ``resume_window`` so
+        reconnect can rebind it; explicit ``leave`` passes ``False`` to close
+        immediately. Returns the session the client was bound to (if any).
         """
         bound = self._client_sessions.get(client_id)
         self._client_principals.pop(client_id, None)
@@ -7187,7 +7601,26 @@ class WebSocketGateway:
             self.detach(sid, client_id)
         session_id = self._client_sessions.pop(client_id, None)
         if session_id:
-            self.close_session(session_id)
+            active = self._sessions.get(session_id)
+            owner_or_pending = (
+                None
+                if active is None
+                else (active._client_id or getattr(active, "_pending_client_id", None))
+            )
+            if active is None or owner_or_pending in (None, client_id):
+                if (
+                    active is not None
+                    and getattr(active, "_pending_client_id", None) == client_id
+                ):
+                    active._pending_client_id = None
+                    if hasattr(active, "_pending_handoff"):
+                        active._pending_handoff = None
+                if active is None:
+                    self.close_session(session_id)
+                else:
+                    self._detach_or_close_session(
+                        active, defer_if_executing=defer_if_executing
+                    )
         return bound
 
     def list_sessions(self, agent_id: Optional[str] = None) -> List[str]:
@@ -7226,8 +7659,18 @@ class WebSocketGateway:
         # Try to resume existing session
         if session_id:
             session = self.get_session(session_id)
-            if not session and self._session_store and self._session_store.session_exists(session_id):
-                # Rehydrate from store
+            if session is not None and self._is_live_resume_expired(session):
+                # Enforce operator and agent isolation BEFORE evicting an
+                # expired live session so an unauthorized caller cannot delete
+                # or replace another owner's/agent's session.
+                if principal is not None and session._owner not in (None, principal):
+                    raise _SessionNotOwned("Session belongs to another operator")
+                if hasattr(session, "agent_id") and session.agent_id != agent_id:
+                    return session, []
+                self._evict_expired_live_session(session)
+                session = None
+            elif not session and self._session_store and self._session_store.session_exists(session_id):
+                # Rehydrate from persistent store
                 session = self.create_session(agent_id, client_id, session_id)
             
             if session:
