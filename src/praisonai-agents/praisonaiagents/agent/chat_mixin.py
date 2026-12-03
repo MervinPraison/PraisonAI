@@ -5221,6 +5221,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         """Build the BEFORE_AGENT hook input shared by every chat path."""
         from ..hooks import BeforeAgentInput, HookEvent
 
+        effective_tools = self.tools if tools is None else tools
         return BeforeAgentInput(
             session_id=getattr(self, "_session_id", "default"),
             cwd=os.getcwd(),
@@ -5229,7 +5230,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             agent_name=self.name,
             prompt=prompt if isinstance(prompt, str) else str(prompt),
             conversation_history=self.chat_history,
-            tools_available=[tool.__name__ if hasattr(tool, "__name__") else str(tool) for tool in (tools or self.tools)],
+            tools_available=[tool.__name__ if hasattr(tool, "__name__") else str(tool) for tool in effective_tools],
         )
 
     def _apply_before_agent_results(self, results, prompt):
@@ -6313,7 +6314,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # bypass a configured rate limit or a blocking BEFORE_AGENT hook.
         if getattr(self, '_rate_limiter', None) is not None:
             self._rate_limiter.acquire()
-        allowed, prompt = self._prepare_before_agent_prompt(prompt, kwargs.get("tools"))
+        tools = kwargs.get("tools")
+        if isinstance(tools, list) and not tools:
+            tools = self.tools  # Match the streaming tool selection below.
+        allowed, prompt = self._prepare_before_agent_prompt(prompt, tools)
         if not allowed:
             return "failed"
 

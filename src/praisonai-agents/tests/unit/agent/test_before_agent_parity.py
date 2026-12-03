@@ -74,6 +74,15 @@ def test_chat_paths_fall_back_to_agent_tools(method):
     assert seen == [("original", ["agent_tool"])]
 
 
+@pytest.mark.parametrize("method", ["chat", "achat"])
+def test_chat_paths_report_no_tools_for_an_empty_override(method):
+    agent, _, seen = _agent_with_hook()
+    call = getattr(agent, method)("original", tools=[])
+    if method == "achat":
+        asyncio.run(call)
+    assert seen == [("original", [])]
+
+
 def test_iter_stream_uses_shared_before_agent_path(monkeypatch):
     agent, _, seen = _agent_with_hook()
     impl = Mock(return_value=iter(["chunk"]))
