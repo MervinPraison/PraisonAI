@@ -13,6 +13,10 @@ import os
 import re
 from pathlib import Path
 
+from ..._logging import get_logger
+
+logger = get_logger(__name__)
+
 # Bound every git call and never block on an interactive prompt.
 _GIT_TIMEOUT = 60
 
@@ -103,11 +107,12 @@ class GitWorktreeAdapter:
 
         self._worktrees_dir.mkdir(parents=True, exist_ok=True)
         marker = self._worktrees_dir / ".metadata_never_index"
-        if not marker.exists():
-            try:
-                marker.write_text("", encoding="utf-8")
-            except OSError:
-                pass
+        try:
+            marker.touch(exist_ok=False)
+        except FileExistsError:
+            pass  # Another worktree may have created the marker already.
+        except OSError as exc:
+            logger.debug("Could not create Spotlight marker in %s: %s", self._worktrees_dir, exc)
 
         # Drop stale worktree registrations whose directories were deleted so a
         # re-create of the same name doesn't fail on leftover bookkeeping.
