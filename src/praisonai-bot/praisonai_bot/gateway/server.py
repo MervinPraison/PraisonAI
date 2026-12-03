@@ -4464,7 +4464,7 @@ class WebSocketGateway:
                 cursor=session._event_cursor,
             )
             
-            await self._send_to_client(client_id, {
+            hello_reply = {
                 "type": "hello_ok",
                 "protocol": result.protocol,
                 "features": result.features,
@@ -4472,8 +4472,23 @@ class WebSocketGateway:
                 "session_id": result.session_id,
                 "resumed": result.resumed,
                 "cursor": result.cursor,
-            })
-            
+            }
+            # An expired or incomplete replay must still report its gap.
+            if type(since_cursor) is int and since_cursor == result.cursor:
+                hello_reply["sequence"] = session._sequence
+            elif (
+                replay_events
+                and type(since_cursor) is int
+                and replay_events[0].sequence is not None
+                and len(replay_events) == result.cursor - since_cursor
+                and all(
+                    event.data.get("cursor") == cursor
+                    for cursor, event in enumerate(replay_events, start=since_cursor + 1)
+                )
+            ):
+                hello_reply["sequence"] = replay_events[0].sequence - 1
+            await self._send_to_client(client_id, hello_reply)
+
             # Replay missed events if any
             for event in replay_events:
                 await self._send_to_client(client_id, {

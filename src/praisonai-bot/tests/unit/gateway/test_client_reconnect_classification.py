@@ -353,7 +353,7 @@ async def test_connect_clears_stale_retry_after(monkeypatch):
 @pytest.mark.parametrize("legacy_snapshot", [False, True])
 async def test_legacy_reconnect_projects_snapshot_after_history_is_trimmed(legacy_snapshot):
     gateway = WebSocketGateway(
-        GatewayConfig(session_config=SessionConfig(persist=False, max_messages=2))
+        config=GatewayConfig(session_config=SessionConfig(persist=False, max_messages=2))
     )
     gateway._agents["a1"] = object()
     session = gateway.create_session("a1")
@@ -387,7 +387,8 @@ async def test_legacy_reconnect_projects_snapshot_after_history_is_trimmed(legac
     client = GatewayClient(url="ws://test", agent_id="a1")
     client.on_gap = lambda expected, actual: gaps.append((expected, actual))
     client._ws = socket
-    await client._legacy_join({"session_id": session.session_id, "since": 0})
+    assert session.get_oldest_cursor() == 7
+    await client._legacy_join({"session_id": session.session_id, "since": 1})
     client._running = True
     receiver = asyncio.create_task(client._receive_loop())
     projection = client.project()
@@ -411,3 +412,87 @@ async def test_legacy_reconnect_projects_snapshot_after_history_is_trimmed(legac
         receiver.cancel()
         with suppress(asyncio.CancelledError):
             await receiver
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("since,expected_gap", [(6, None), (8, None), (1, (1, 17)), (25, None)])
+async def test_hello_anchors_sequence_with_complete_history(monkeypatch, since, expected_gap):
+    gateway = WebSocketGateway(config=GatewayConfig(
+        auth_token="synthetic-test-token",
+        session_config=SessionConfig(persist=False, max_messages=2),
+    ))
+    gateway._agents["a1"] = object()
+    session = gateway.create_session("a1")
+    for _ in range(2):
+        session.add_message(GatewayMessage(content="x" * 600_000, sender_id="a1", session_id=session.session_id))
+    # Restored sessions can have a replay cursor independent from sequence.
+    session._sequence = 10
+    for _ in range(8):
+        session.add_event(GatewayEvent(type="status"))
+    assert session.get_oldest_cursor() == 7
+
+    class Socket:
+        closed = False
+
+        def __init__(self):
+            self.frames = asyncio.Queue()
+            self.ack = None
+
+        async def send(self, data):
+            await gateway._handle_client_message("client", json.loads(data))
+
+        async def send_json(self, data):
+            if data["type"] == "hello_ok":
+                self.ack = data
+            await self.frames.put(json.dumps(data))
+
+        async def recv(self):
+            return await self.frames.get()
+
+        async def close(self, code=None, reason=None):
+            self.closed = True
+
+    socket = Socket()
+    gateway.add_client("client", socket)
+    connection = gateway._client_conns["client"]
+
+    async def connect(*args, **kwargs):
+        return socket
+
+    monkeypatch.setattr("praisonai_bot.gateway.client.websockets.connect", connect)
+    client = GatewayClient(url="ws://test", agent_id="a1")
+    client._session_id = session.session_id
+    client._cursor = since
+    gaps = []
+    client.on_gap = lambda expected, actual: gaps.append((expected, actual))
+    receiver = None
+    try:
+        await client._connect_once()
+        await asyncio.wait_for(connection._queue.join(), timeout=2)
+        assert not socket.closed
+        assert "resync_required" not in socket.ack
+        if since >= session._event_cursor:
+            assert socket.frames.empty()
+        if since == session._event_cursor:
+            live_event = GatewayEvent(type="event")
+            session.add_event(live_event)
+            await gateway.broadcast(live_event)
+            event_cursors = (9,)
+        elif since < session._event_cursor:
+            event_cursors = (7, 8)
+        else:
+            event_cursors = ()
+        if event_cursors:
+            receiver = asyncio.create_task(client._receive_loop())
+            for cursor in event_cursors:
+                event = await asyncio.wait_for(client._event_queue.get(), timeout=2)
+                assert event.data["cursor"] == cursor
+            assert client._cursor == session._event_cursor
+            assert gaps == ([expected_gap] if expected_gap else [])
+        assert socket.ack.get("sequence") == {6: 16, 8: 18}.get(since)
+    finally:
+        if receiver is not None:
+            receiver.cancel()
+            with suppress(asyncio.CancelledError):
+                await receiver
+        await gateway._teardown_client_conn("client")
