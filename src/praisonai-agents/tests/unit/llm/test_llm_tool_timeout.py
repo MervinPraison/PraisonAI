@@ -53,6 +53,39 @@ async def test_timeout_returns_before_cancellation_cleanup_finishes():
         await dispatch
 
 
+@pytest.mark.asyncio
+async def test_cancelled_dispatch_does_not_start_a_queued_sync_callback(monkeypatch):
+    queued = asyncio.Event()
+    release = asyncio.Event()
+    drained = asyncio.Event()
+    calls = []
+    to_thread = asyncio.to_thread
+
+    async def queued_to_thread(callback):
+        queued.set()
+        await release.wait()
+        try:
+            return await to_thread(callback)
+        finally:
+            drained.set()
+
+    def callback(name, args, **kwargs):
+        calls.append(name)
+
+    monkeypatch.setattr(asyncio, "to_thread", queued_to_thread)
+    dispatch = asyncio.create_task(_dispatch_async_tool(callback, "lookup", {}, "id", 0, 5000))
+    try:
+        await asyncio.wait_for(queued.wait(), timeout=1)
+        dispatch.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await dispatch
+    finally:
+        release.set()
+        await asyncio.wait_for(drained.wait(), timeout=1)
+
+    assert calls == []
+
+
 @pytest.mark.parametrize("mode", ["sync", "stream-fallback", "async-sync", "async-coroutine", "async-factory"])
 @pytest.mark.parametrize("parallel", [False, True])
 @pytest.mark.parametrize("timeout_ms", [None, 20])

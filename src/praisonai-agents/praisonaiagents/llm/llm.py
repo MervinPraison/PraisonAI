@@ -337,6 +337,7 @@ async def _dispatch_async_tool(
 
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout_ms / 1000
+    abandoned = threading.Event()
 
     def discard_result(task):
         if not task.cancelled() and task.exception() is None:
@@ -344,11 +345,18 @@ async def _dispatch_async_tool(
             if inspect.iscoroutine(result):
                 result.close()
 
-    def invoke_sync():
+    def remaining_for_dispatch():
         remaining = deadline - loop.time()
-        if remaining <= 0:
-            raise ToolTimeoutError("tool timed out before dispatch")
-        return _run_with_timeout(invoke, remaining)
+        if abandoned.is_set() or remaining <= 0:
+            raise ToolTimeoutError("tool deadline abandoned before dispatch")
+        return remaining
+
+    def invoke_if_active():
+        remaining_for_dispatch()
+        return invoke()
+
+    def invoke_sync():
+        return _run_with_timeout(invoke_if_active, remaining_for_dispatch())
 
     async def resolve():
         if is_async:
@@ -358,6 +366,7 @@ async def _dispatch_async_tool(
             try:
                 result = await asyncio.shield(worker)
             except asyncio.CancelledError:
+                # Drain a running callback that may still return a coroutine.
                 worker.add_done_callback(discard_result)
                 raise
         return await result if inspect.isawaitable(result) else result
@@ -374,6 +383,7 @@ async def _dispatch_async_tool(
         return {"error": "capacity", "tool": function_name}
     finally:
         if not task.done():
+            abandoned.set()
             task.add_done_callback(discard_result)
             task.cancel()
 # Display functions - lazy loaded to avoid importing rich at startup
