@@ -83,7 +83,7 @@ class TodoTools:
             ensure_ascii=False,
         )
 
-    def _emit_update(self, todos: List[Dict]) -> None:
+    def _emit_update(self, todos: List[Dict], *, metadata: Optional[Dict] = None) -> None:
         """Publish the full ordered list so subscribed frontends can render live.
 
         Uses the streaming progress channel that the agent already activates
@@ -91,7 +91,7 @@ class TodoTools:
         """
         try:
             from ..streaming.events import emit_todo_update
-            emit_todo_update(todos)
+            emit_todo_update(todos, metadata=metadata)
         except Exception as e:  # never let rendering break a mutation
             logger.debug(f"todo update emit failed: {e}")
     
@@ -206,7 +206,8 @@ class TodoTools:
             if not found["value"]:
                 return json.dumps({"success": False, "error": f"Todo {todo_id} not found"})
             
-            self._emit_update(todos)
+            metadata = {"task_update": {"id": todo_id, "task": task}} if task else None
+            self._emit_update(todos, metadata=metadata)
             
             return json.dumps({
                 "success": True,

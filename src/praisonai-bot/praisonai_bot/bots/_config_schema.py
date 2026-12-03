@@ -248,6 +248,10 @@ class StreamingConfigSchema(BaseModel):
     # of being silently dropped by the schema. Off by default.
     activity_status: Optional[Dict[str, Any]] = None
     activity_phrases: Optional[Dict[str, str]] = None
+    show_todos: bool = Field(
+        default=False,
+        description="Show transient task text for Telegram, Discord, or Slack bot start.",
+    )
     
     @field_validator("mode")
     @classmethod
@@ -1129,7 +1133,8 @@ class GatewayConfigSchema(BaseModel):
 
     # Named sender sets referenced from channel allow/block lists as
     # ``group:<name>`` (Issue #5775); expanded by the gateway loader.
-    access_groups: Optional[Dict[str, Union[List[str], str]]] = None
+    # Built-in generics keep the published union order independent of typing's cache.
+    access_groups: dict[str, str | list[str]] | None = None
 
     # Credential-presence auto-enablement (Issue #4779). When true (default),
     # the gateway auto-registers a channel for any known platform whose

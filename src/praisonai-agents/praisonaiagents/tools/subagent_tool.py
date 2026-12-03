@@ -14,6 +14,11 @@ from typing import Any, Callable, Dict, List, Optional
 logger = get_logger(__name__)
 
 
+def _get_parent_session_id(parent: Any) -> Optional[str]:
+    session_id = getattr(parent, "session_id", None)
+    return session_id() if callable(session_id) else None
+
+
 def _emit_subagent_stop(
     result: Dict[str, Any],
     task: str,
@@ -22,6 +27,8 @@ def _emit_subagent_stop(
     effective_permission_mode: Optional[str],
     depth: int,
     duration_ms: float,
+    session_id: Optional[str],
+    job_id: Optional[str],
 ) -> None:
     """Best-effort emit of SUBAGENT_STOP when a subagent reaches a terminal state.
 
@@ -47,7 +54,7 @@ def _emit_subagent_stop(
         HookRunner(registry).execute_sync(
             HookEvent.SUBAGENT_STOP,
             SubagentStopInput(
-                session_id="subagent",
+                session_id=session_id or "subagent",
                 cwd=os.getcwd(),
                 event_name=HookEvent.SUBAGENT_STOP.value,
                 timestamp=datetime.now(timezone.utc).isoformat(),
@@ -60,6 +67,7 @@ def _emit_subagent_stop(
                 permission_mode=effective_permission_mode,
                 depth=depth,
                 duration_ms=duration_ms,
+                job_id=job_id,
             ),
         )
     except Exception:  # pragma: no cover - observability must never break a subagent
@@ -181,6 +189,8 @@ def create_subagent_tool(
         effective_llm: Optional[str],
         effective_permission_mode: Optional[str],
         parent_depth: int = 0,
+        session_id: Optional[str] = None,
+        job_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Execute the subagent and emit SUBAGENT_STOP on every terminal path.
 
@@ -207,6 +217,8 @@ def create_subagent_tool(
             effective_permission_mode=effective_permission_mode,
             depth=parent_depth + 1,
             duration_ms=(_time.monotonic() - started) * 1000.0,
+            session_id=session_id,
+            job_id=job_id,
         )
         return result
 
@@ -360,14 +372,22 @@ def create_subagent_tool(
         # Resolve permission mode (parameter > default > None)
         effective_permission_mode = permission_mode or default_permission_mode
 
+        from praisonaiagents.agent.tool_execution import _active_turn_cancel
+
+        parent = (_active_turn_cancel.get() or (None,))[0]
+        hook_session_id = session_id or _get_parent_session_id(parent)
+
         if background:
             # Enqueue on the existing background job runner. Depth and
             # permission/tool scoping are captured in the closure below so
             # the backgrounded subagent runs under exactly the same
             # constraints as a synchronous one.
+            from uuid import uuid4
+
             from praisonaiagents.background.job_manager import get_job_manager
 
             job_manager = get_job_manager()
+            job_id = uuid4().hex[:12]
 
             def _job() -> Dict[str, Any]:
                 return _run_subagent(
@@ -378,6 +398,8 @@ def create_subagent_tool(
                     effective_llm=effective_llm,
                     effective_permission_mode=effective_permission_mode,
                     parent_depth=parent_depth,
+                    session_id=hook_session_id,
+                    job_id=job_id,
                 )
 
             # Capture origin/delivery context so a gateway can route the
@@ -427,8 +449,9 @@ def create_subagent_tool(
                     ):
                         job_on_complete = _messenger_delivery(messenger)
 
-            job_id = job_manager.start_job(
+            job_manager.start_job(
                 _job,
+                job_id=job_id,
                 on_complete=job_on_complete,
                 origin=origin,
             )
@@ -449,9 +472,7 @@ def create_subagent_tool(
         # in the middle of: mark it on the parent's interrupt controller so the
         # gateway's ``interrupt`` busy-mode queues new messages instead.
         from praisonaiagents.agent.interrupt import protect_turn
-        from praisonaiagents.agent.tool_execution import _active_turn_cancel
 
-        parent = (_active_turn_cancel.get() or (None,))[0]
         with protect_turn(getattr(parent, "interrupt_controller", None)):
             return _run_subagent(
                 task=task,
@@ -461,6 +482,7 @@ def create_subagent_tool(
                 effective_llm=effective_llm,
                 effective_permission_mode=effective_permission_mode,
                 parent_depth=parent_depth,
+                session_id=hook_session_id,
             )
 
     def subagent_result(job_id: str, wait: bool = False) -> Dict[str, Any]:

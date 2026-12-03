@@ -561,8 +561,22 @@ class ScheduledAgentExecutor:
                     chat_kwargs["session_id"] = f"cron_{job.id}"
 
             chat = agent.chat
-            if session_target == "main" and callable(getattr(type(agent), "_fork_history", None)):
-                chat = partial(self._chat_shared_wake, agent)
+            if session_target == "main":
+                from praisonaiagents import Agent
+
+                if isinstance(agent, Agent):
+                    try:
+                        from praisonaiagents.agent.turn_lock import serial_turn
+                        from praisonaiagents.llm.llm import _deferred_history_owner
+                    except ImportError:
+                        # Bot and Core are published independently. Older Core
+                        # still runs the wake with its original history behavior.
+                        logger.warning(
+                            "Shared-session wake '%s' requires a newer praisonaiagents "
+                            "to keep silent replies out of the transcript", job.id,
+                        )
+                    else:
+                        chat = partial(serial_turn(self._chat_shared_wake), agent, _deferred_history_owner)
             result = await asyncio.to_thread(chat, message, **chat_kwargs)
             result_str = str(result)
         except Exception as e:
@@ -684,20 +698,19 @@ class ScheduledAgentExecutor:
     # ── command-action helpers ───────────────────────────────────────
 
     @staticmethod
-    def _chat_shared_wake(agent, message, **kwargs):
+    def _chat_shared_wake(agent, deferred_owner, message, **kwargs):
         """Stage a wake in a history fork until its reply is known."""
         from praisonaiagents.bots.silence import is_intentional_silence_response
 
         agent._init_db_session()
         agent._init_session_store()
-        store = agent._session_store
-        session_id = agent._history_session_id or agent._session_id
-        snapshot = getattr(store, "_snapshot_for_compaction", None)
-        transcript = snapshot(session_id) if snapshot is not None and session_id is not None else None
         fork = agent._fork_history()
+        # The outer call owns the source Agent's synchronous turn lock.
+        fork.__dict__.pop("_turn_lock", None)
         owned = []
         writes = []
-        compaction = None
+        deferred = []
+        committed = None
         end_turn = fork._end_turn_tracking
 
         def collect_turn(token):
@@ -707,10 +720,19 @@ class ScheduledAgentExecutor:
             if not fork._is_ephemeral():
                 writes.append(partial(write, *args, **kwargs))
 
-        def checkpoint(result):
-            nonlocal compaction
-            if not fork._is_ephemeral() and (getattr(result, "summary", "") or "").strip():
-                compaction = result
+        def append_deferred(message):
+            with agent._auto_save_lock:
+                if committed is None:
+                    deferred.append(message)
+                elif committed:
+                    agent._append_to_chat_history(message)
+
+        def checkpoint(result, messages=None, compacted=None, captured=None, compactor=None):
+            # The SDK can validate an anchored checkpoint against the transcript
+            # at replay time. An unanchored checkpoint could hide a live turn.
+            if captured is not None:
+                defer(agent._persist_compaction_checkpoint, result, list(messages), list(compacted),
+                      captured, compactor)
 
         def finalize(content):
             if content:
@@ -720,6 +742,7 @@ class ScheduledAgentExecutor:
             return None
 
         fork._end_turn_tracking = collect_turn
+        fork._wire_deferred_history_callback = noop
         fork._record_llm_usage = agent._record_llm_usage
         fork._persist_message = partial(defer, agent._persist_message)
         fork._persist_compaction_checkpoint = checkpoint
@@ -729,33 +752,35 @@ class ScheduledAgentExecutor:
         fork._auto_save_session = noop
         fork._persist_memory_turn = partial(defer, agent._persist_memory_turn)
 
-        reply = fork.chat(message, **kwargs)
-        if is_intentional_silence_response(str(reply)):
-            return reply
+        try:
+            # Delegated chat can append history before the SDK opens its own
+            # tracking scope. Collect both scopes on the staging fork.
+            token = fork._begin_turn_tracking()
+            history_token = deferred_owner.set((fork, append_deferred))
+            try:
+                reply = fork.chat(message, **kwargs)
+            finally:
+                deferred_owner.reset(history_token)
+                fork._end_turn_tracking(token)
+            if is_intentional_silence_response(str(reply)):
+                return reply
 
-        owned_ids = {id(item) for item in owned}
-        messages = [item for item in fork.chat_history if id(item) in owned_ids]
-        with agent._auto_save_lock:
-            if compaction is not None:
-                if transcript is None:
-                    agent._persist_compaction_checkpoint(compaction)
-                else:
-                    try:
-                        store.append_compaction_checkpoint(
-                            session_id,
-                            compaction.summary,
-                            tokens_before=getattr(compaction, "original_tokens", 0) or 0,
-                            tokens_after=getattr(compaction, "compacted_tokens", 0) or 0,
-                            transcript_snapshot=transcript,
-                        )
-                    except Exception as exc:
-                        logger.debug("Failed to persist wake compaction checkpoint: %s", exc)
-            for write in writes:
-                write()
-            with agent._history_lock:
-                agent.chat_history.extend(messages)
-        agent._auto_save_session()
-        return reply
+            owned_ids = {id(item) for item in owned}
+            messages = [item for item in fork.chat_history if id(item) in owned_ids]
+            with agent._auto_save_lock:
+                for write in writes:
+                    write()
+                with agent._history_lock:
+                    agent.chat_history.extend(messages)
+                    agent.chat_history.extend(deferred)
+                committed = True
+            agent._auto_save_session()
+            return reply
+        finally:
+            with agent._auto_save_lock:
+                if committed is None:
+                    committed = False
+                deferred.clear()
 
     async def _execute_backend(
         self, job: "ScheduleJob", backend_id: str, message: str, started: float,

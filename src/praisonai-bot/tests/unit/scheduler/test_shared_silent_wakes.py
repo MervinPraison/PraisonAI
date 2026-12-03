@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
+from uuid import uuid4
 
 import pytest
 
@@ -95,6 +96,20 @@ async def test_scheduled_wake_persistence(scenario, output, target, persists):
 
 
 @pytest.mark.asyncio
+async def test_older_core_warns_and_keeps_scheduler_running(scenario, monkeypatch, caplog):
+    from praisonaiagents.llm import llm
+
+    agent, _, executor, delivered, _ = scenario(["wake update"])
+    monkeypatch.delattr(llm, "_deferred_history_owner")
+    job = Job(delivery=Delivery())
+
+    assert (await executor._execute_one(job)).status == "succeeded"
+    assert delivered == ["wake update"]
+    assert "requires a newer praisonaiagents" in caplog.text
+    assert_transcript(agent, ["prior question", "prior answer", job.message, "wake update"])
+
+
+@pytest.mark.asyncio
 async def test_first_shared_wake_sets_up_the_agent_session_store(scenario):
     agent, _, executor, delivered, _ = scenario(["first update"], prime=False)
     assert agent._session_store is None
@@ -147,6 +162,48 @@ async def test_repeated_silent_wakes_share_the_original_agent_budget(scenario, m
     assert "exceeded budget" in stopped.error
     assert worker.request_count == 2
     assert delivered == []
+
+
+@pytest.mark.asyncio
+async def test_shared_wake_waits_for_attended_sync_history(scenario, monkeypatch):
+    from praisonaiagents.agent import turn_lock
+
+    agent, worker, executor, delivered, _ = scenario(["attended answer", "wake update"])
+    attended_entered = Event()
+    release_attended = Event()
+    wake_waiting = Event()
+    complete = worker._completion_with_retry
+    thread_lock = turn_lock._thread_lock
+
+    def pause_attended(**kwargs):
+        result = complete(**kwargs)
+        if not attended_entered.is_set():
+            attended_entered.set()
+            assert release_attended.wait(timeout=10)
+        return result
+
+    def watch_turn_lock(candidate):
+        lock = thread_lock(candidate)
+        if lock is agent._turn_lock and lock.locked():
+            wake_waiting.set()
+        return lock
+
+    monkeypatch.setattr(worker, "_completion_with_retry", pause_attended)
+    monkeypatch.setattr(turn_lock, "_thread_lock", watch_turn_lock)
+    attended = asyncio.create_task(asyncio.to_thread(agent.chat, "attended question"))
+    wake = None
+    try:
+        assert await asyncio.to_thread(attended_entered.wait, 5)
+        wake = asyncio.create_task(executor._execute_one(Job(delivery=Delivery())))
+        assert await asyncio.to_thread(wake_waiting.wait, 5)
+    finally:
+        release_attended.set()
+        assert await attended == "attended answer"
+        if wake is not None:
+            assert (await wake).status == "succeeded"
+
+    assert delivered == ["wake update"]
+    assert any(m["content"] == "attended answer" for m in worker.requests[-1].messages)
 
 
 @pytest.mark.asyncio
@@ -256,8 +313,15 @@ async def test_wake_checkpoint_keeps_later_attended_messages_on_resume(
     assert store.append_compaction_checkpoint("shared", "Earlier checkpoint")
     entered = Event()
     release = Event()
+    store.add_user_message("shared", "old turn after the recap")
+    store.add_assistant_message("shared", "old reply after the recap")
+
     def compact_wake(fork, messages, **kwargs):
-        fork._persist_compaction_checkpoint(SimpleNamespace(summary="Summary before attended turn"))
+        history = fork._read_session_view("shared")
+        recap = {"role": "system", "content": "Summary before attended turn"}
+        fork._persist_compaction_checkpoint(
+            SimpleNamespace(summary=recap["content"]), history, [recap], fork._compaction_view,
+        )
         return CompactionRoute.COMPACT_NEEDED, messages
 
     monkeypatch.setattr(Agent, "_compute_context_budget_and_route", compact_wake)
@@ -294,17 +358,18 @@ async def test_wake_checkpoint_keeps_later_attended_messages_on_resume(
     messages = [m["content"] for m in store.get_working_history("shared")]
     if wake_reply == "NO_REPLY":
         assert delivered == []
-        assert messages == ["Earlier checkpoint", "attended question", "attended answer"]
+        assert messages == [
+            "Earlier checkpoint", "old turn after the recap", "old reply after the recap",
+            "attended question", "attended answer",
+        ]
     elif attended_compaction:
         assert delivered == [wake_reply]
         assert messages[0] == "Attended checkpoint"
         assert messages[-3:] == ["attended answer", job.message, wake_reply]
     else:
         assert delivered == [wake_reply]
-        assert messages == [
-            "Summary before attended turn", "attended question", "attended answer",
-            job.message, wake_reply,
-        ]
+        assert messages[0].endswith("Summary before attended turn")
+        assert messages[1:] == ["attended question", "attended answer", job.message, wake_reply]
 
 
 @pytest.mark.asyncio
@@ -400,10 +465,44 @@ async def test_auto_save_waits_for_shared_wake_to_finish(scenario, monkeypatch, 
 
 
 @pytest.mark.asyncio
-async def test_silent_cli_wake_does_not_add_to_the_agent_history(monkeypatch, tmp_path):
+@pytest.mark.parametrize("wake_reply", ["NO_REPLY", "wake update"])
+async def test_deferred_tool_results_follow_the_owning_turn(scenario, wake_reply):
+    from praisonaiagents.tools.call_executor import defer, get_deferred_resolver
+
+    handles = [uuid4().hex for _ in range(2)]
+    calls = iter(handles)
+    resolver = get_deferred_resolver()
+
+    def lookup():
+        """Start a lookup and return its handle."""
+        return defer(handle_id=next(calls))
+
+    agent, _, executor, _, _ = scenario([
+        ScriptedModel.tool_call("lookup", {}),
+        "attended answer",
+        ScriptedModel.tool_call("lookup", {}),
+        wake_reply,
+    ], tools=[lookup])
+    try:
+        assert await asyncio.to_thread(agent.chat, "attended question") == "attended answer"
+        assert (await executor._execute_one(Job(delivery=Delivery()))).status == "succeeded"
+        assert resolver.resolve(handles[0], "attended result")
+        assert resolver.resolve(handles[1], "wake result")
+    finally:
+        for handle in handles:
+            resolver.cancel(handle)
+
+    contents = [message["content"] for message in agent.chat_history]
+    assert "[deferred:lookup] attended result" in contents
+    assert ("[deferred:lookup] wake result" in contents) is (wake_reply != "NO_REPLY")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wake_reply", ["NO_REPLY", "wake update"])
+async def test_cli_wake_commits_only_visible_history(monkeypatch, tmp_path, wake_reply):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
-    replies = iter(["prior answer", "NO_REPLY"])
+    replies = iter(["prior answer", wake_reply])
 
     class Backend:
         async def execute(self, prompt, **kwargs):
@@ -419,8 +518,12 @@ async def test_silent_cli_wake_does_not_add_to_the_agent_history(monkeypatch, tm
     assert agent.chat("prior question") == "prior answer"
     executor, delivered, _ = scheduler_for(agent)
 
-    result = await executor._execute_one(Job(delivery=Delivery()))
+    job = Job(delivery=Delivery())
+    result = await executor._execute_one(job)
 
     assert result.status == "succeeded"
-    assert delivered == []
-    assert [message["content"] for message in agent.chat_history] == ["prior question", "prior answer"]
+    expected = ["prior question", "prior answer"]
+    if wake_reply != "NO_REPLY":
+        expected.extend([job.message, wake_reply])
+    assert delivered == ([] if wake_reply == "NO_REPLY" else [wake_reply])
+    assert [message["content"] for message in agent.chat_history] == expected

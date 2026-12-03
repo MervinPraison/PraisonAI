@@ -71,6 +71,10 @@ jobs:
         python -m pip install pytest
         python -m pytest tests/unit/test_issue_6318_regressions.py -k artifact -q
 
+    - name: Test bot PID liveness
+      working-directory: src/praisonai-bot
+      run: python -m pytest tests/unit/gateway/test_pid_lock_windows.py -q
+
     # ==================== AGENT FEATURES ====================
     - name: Test Agent instantiation
       run: |

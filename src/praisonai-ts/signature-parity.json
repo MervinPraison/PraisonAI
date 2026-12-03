@@ -1797,7 +1797,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:4039",
+        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:4144",
         "resolved_class": "ChatMixin"
       },
       "ts_only": [
@@ -1876,7 +1876,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:868",
+        "location": "src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:872",
         "resolved_class": "ExecutionMixin"
       },
       "ts_only": [
@@ -2734,7 +2734,7 @@
           "PraisonAIAgents",
           "Agents"
         ],
-        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:864",
+        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:871",
         "resolved_class": "AgentTeam"
       },
       "ts_only": [
@@ -2872,7 +2872,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:2708",
+        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:2738",
         "resolved_class": "AgentTeam"
       },
       "ts_only": [
@@ -4701,7 +4701,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/llm/llm.py:729",
+        "location": "src/praisonai-agents/praisonaiagents/llm/llm.py:744",
         "resolved_class": "LLM"
       },
       "ts_only": [
@@ -5197,12 +5197,12 @@
         "camelCase": 31,
         "exact": 31,
         "flattened": 0,
-        "mismatches": 7,
+        "mismatches": 8,
         "missing": 0,
         "params": 62,
         "ts_only": 1,
         "ts_total": 64,
-        "waived": 7
+        "waived": 8
       },
       "params": [
         {
@@ -6092,9 +6092,12 @@
         },
         {
           "canonical": "maxRetries",
-          "default": 3,
+          "default": null,
           "default_kind": "literal",
-          "gap": null,
+          "gap": {
+            "detail": "default differs: python=null typescript=3 (TS `maxRetries`)",
+            "kind": "default"
+          },
           "kind": "positional",
           "match": "camelCase",
           "name": "max_retries",
@@ -6112,8 +6115,8 @@
           "ts_members": null,
           "ts_name": "maxRetries",
           "type_class": "number",
-          "type_text": "int",
-          "waived": null,
+          "type_text": "Optional[int]",
+          "waived": "Task.__init__.max_retries",
           "warnings": []
         },
         {
@@ -6854,7 +6857,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/task/task.py:59",
+        "location": "src/praisonai-agents/praisonaiagents/task/task.py:65",
         "resolved_class": "Task"
       },
       "ts_only": [
@@ -7446,13 +7449,13 @@
     "camelCase": 92,
     "exact": 123,
     "flattened": 3,
-    "mismatches": 29,
+    "mismatches": 30,
     "missing": 2,
     "params": 228,
     "surfaces": 17,
     "ts_only": 85,
     "ts_total": 317,
-    "waived": 31
+    "waived": 32
   },
   "waivers": [
     {
@@ -7643,6 +7646,13 @@
       "key": "Task.__init__.id",
       "owner": "praisonai-ts",
       "reason": "Both sides mint a UUID at construction; Python's `str(uuid.uuid4()) if id is None else str(id)` is NOT lazy. NOTE (verified): an EXPLICIT id is coerced to str by Python but kept as a number by TS, so `Task(id=5).id` is \"5\" in Python and 5 in TypeScript."
+    },
+    {
+      "expires": null,
+      "issue": "https://github.com/MervinPraison/PraisonAI/issues/6903",
+      "key": "Task.__init__.max_retries",
+      "owner": "praisonai-ts",
+      "reason": "Python now uses None to distinguish an omitted team-inheriting budget from an explicit value, but still exposes the integer 3 on a newly constructed Task. Constructed the actual Python Task and the checked TypeScript agent/types.ts Task with omitted, zero and three: both expose 3, 0 and 3 respectively. This waives only the constructor default spelling; TypeScript still materializes 3 and does not gain Python's new team-budget inheritance. Porting team retry behavior is outside the Python-only part 3 repair in issue #6903."
     },
     {
       "expires": null,

@@ -75,7 +75,6 @@ def _agent_with(ctrl):
     from praisonaiagents import Agent
     agent = Agent(name="t", instructions="t")
     agent.interrupt_controller = ctrl
-    agent._persist_compaction_checkpoint = lambda _r: None
     return agent
 
 
