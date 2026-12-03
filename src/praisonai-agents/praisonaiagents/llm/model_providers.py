@@ -14,7 +14,7 @@ so a plugin can also override built-in detection.
 
 from __future__ import annotations
 
-from typing import Callable, Dict, Optional
+from typing import Callable, Dict, Optional, Tuple
 
 # Built-in model-name → provider matchers. Kept intentionally small and data
 # driven; extend via the entry-point group rather than editing callers.
@@ -34,6 +34,21 @@ _BUILTINS: Dict[str, Callable[[str], bool]] = {
     "xai": lambda m: m.startswith("grok-"),
     "perplexity": lambda m: m.startswith(("pplx-", "sonar-")),
 }
+
+
+# Substring predicates from the caller chain that predates this module, in its
+# original order, and applied only after every provider-specific matcher
+# (built-in or entry point) has declined. They keep the aliases that chain
+# accepted resolving: ``custom-gpt-4o`` -> ``openai``, ``my-anthropic-proxy`` ->
+# ``anthropic``, ``google-vertex-gemini`` -> ``google``, ``llama-3.1-70b`` ->
+# ``meta``. A name a real provider matcher recognises (``gemini-openai-bridge``)
+# still wins, so this tail cannot override routing for a known vendor.
+_LEGACY_FAMILY_MATCHERS: Tuple[Tuple[str, Callable[[str], bool]], ...] = (
+    ("anthropic", lambda m: "anthropic" in m),
+    ("openai", lambda m: "gpt" in m or "openai" in m),
+    ("google", lambda m: "gemini" in m or "google" in m),
+    ("meta", lambda m: "llama" in m),
+)
 
 
 # Closed-weights model families that no local runtime can serve. Used to stop a
@@ -188,6 +203,23 @@ def resolve_provider(model_name: str) -> Optional[str]:
 
     # 3. Built-ins.
     for provider, matcher in _BUILTINS.items():
+        if matcher(lower):
+            return provider
+
+    return None
+
+
+def _resolve_agent_provider(model_name: str) -> Optional[str]:
+    """Resolve Agent runtime keys, preserving its explicit prefixes and aliases."""
+    if "/" in model_name:
+        return model_name.split("/", 1)[0]
+
+    provider = resolve_provider(model_name)
+    if provider is not None:
+        return provider
+
+    lower = model_name.lower()
+    for provider, matcher in _LEGACY_FAMILY_MATCHERS:
         if matcher(lower):
             return provider
 

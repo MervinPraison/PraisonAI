@@ -6693,32 +6693,22 @@ Answer:"""
     
     def _extract_provider_from_model(self, model_name):
         """Extract provider name from model name.
-        
+
+        Explicit provider prefixes keep their original casing for matching
+        keys in ``provider_runtime_configs``.
+
         Args:
             model_name: Model name string (e.g., "anthropic/claude-3-sonnet")
-            
+
         Returns:
             Provider name if detectable, None otherwise
         """
         if not model_name or not isinstance(model_name, str):
             return None
-        
-        # Common provider patterns
-        if '/' in model_name:
-            return model_name.split('/')[0]
-        
-        # Provider inference based on model name patterns
-        model_lower = model_name.lower()
-        if 'claude' in model_lower or 'anthropic' in model_lower:
-            return 'anthropic'
-        elif 'gpt' in model_lower or 'openai' in model_lower:
-            return 'openai'
-        elif 'gemini' in model_lower or 'google' in model_lower:
-            return 'google'
-        elif 'llama' in model_lower:
-            return 'meta'
-        
-        return None
+
+        from ..llm.model_providers import _resolve_agent_provider
+
+        return _resolve_agent_provider(model_name)
     
     async def _chat_via_runtime(self, runtime_instance, prompt: str, **kwargs) -> Optional[str]:
         """Chat implementation using resolved runtime instance.
