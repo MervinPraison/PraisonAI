@@ -59,7 +59,7 @@ def test_run_server_sees_key_set_after_import(monkeypatch, call_mod):
         call_mod.run_server(port=1, host="127.0.0.1")
 
     monkeypatch.setenv("OPENAI_API_KEY", "sk-later")
-    monkeypatch.delenv("PRAISONAI_CALL_BIND_HOST", raising=False)
+    monkeypatch.setenv("PRAISONAI_CALL_BIND_HOST", "127.0.0.1")
     seen = {}
     fake_uvicorn = type("_U", (), {"run": staticmethod(lambda app, **kw: seen.update(kw))})
     monkeypatch.setitem(sys.modules, "uvicorn", fake_uvicorn)
@@ -78,7 +78,7 @@ def test_run_server_loads_opted_in_dotenv_before_startup(tmp_path, monkeypatch, 
     for name in ("OPENAI_API_KEY", "CALL_SERVER_TOKEN"):
         monkeypatch.setenv(name, "")
         monkeypatch.delenv(name)
-    monkeypatch.delenv("PRAISONAI_CALL_BIND_HOST", raising=False)
+    monkeypatch.setenv("PRAISONAI_CALL_BIND_HOST", "127.0.0.1")
     server = Mock()
     tunnel = Mock()
     monkeypatch.setitem(sys.modules, "uvicorn", server)

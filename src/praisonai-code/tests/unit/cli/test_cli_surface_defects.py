@@ -330,7 +330,7 @@ def test_run_server_publishes_the_public_bind_host(monkeypatch):
 
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     monkeypatch.setattr(call_mod, "setup_public_url", lambda port: "https://example.ngrok.app")
-    monkeypatch.delenv("PRAISONAI_CALL_BIND_HOST", raising=False)
+    monkeypatch.setenv("PRAISONAI_CALL_BIND_HOST", "127.0.0.1")
     # A public bind needs CALL_SERVER_TOKEN; without it run_server refuses to start.
     monkeypatch.setenv("CALL_SERVER_TOKEN", "call-server-test-token-0123456789")
 
