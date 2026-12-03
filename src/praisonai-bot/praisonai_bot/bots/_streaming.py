@@ -11,6 +11,7 @@ import asyncio
 import logging
 import re
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any, Dict, Optional, Protocol, TYPE_CHECKING
@@ -314,9 +315,7 @@ class BotAdapter(Protocol):
         """Get channel capabilities."""
         ...
     
-    async def send_message(
-        self, channel_id: str, content: str, *, thread_id: Optional[str] = None
-    ) -> Any:
+    async def send_message(self, channel_id: str, content: str) -> Any:
         """Send a new message and return message info."""
         ...
     
@@ -360,11 +359,11 @@ class DraftStreamer:
         rate_limiter: Optional[Any] = None,
         platform: str = "",
         *,
-        thread_id: Optional[str] = None,
+        send_message: Optional[Callable[[str, str], Awaitable[Any]]] = None,
     ):
         self._adapter = adapter
         self._channel_id = channel_id
-        self._thread_id = thread_id
+        self._send_override = send_message
         self._config = config
         self._rate_limiter = rate_limiter
         self._platform = platform
@@ -501,8 +500,8 @@ class DraftStreamer:
         return self._message_id
     
     async def _send_message(self, content: str) -> Any:
-        if self._thread_id is not None:
-            return await self._adapter.send_message(self._channel_id, content, thread_id=self._thread_id)
+        if self._send_override is not None:
+            return await self._send_override(self._channel_id, content)
         return await self._adapter.send_message(self._channel_id, content)
 
     async def _push_status_text(self, text: str) -> None:

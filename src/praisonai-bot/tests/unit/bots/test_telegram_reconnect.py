@@ -204,15 +204,17 @@ def test_wrapped_telegram_network_error_is_recoverable():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("is_topic", [False, True])
-async def test_draft_and_fallback_chunks_stay_in_telegram_topic(polling, monkeypatch, is_topic):
-    from praisonaiagents.bots import BotMessage
+@pytest.mark.parametrize("mode,is_topic", [("draft", True), ("draft", False), ("off", True)])
+async def test_telegram_draft_sends_route_to_the_inbound_topic(polling, monkeypatch, mode, is_topic):
+    from praisonaiagents.bots import BotConfig, BotMessage
     from praisonai_bot.bots import telegram as module
     from praisonai_bot.bots._streaming import StreamingConfig, StreamingMode
 
-    bot = TelegramBot(token="123:synthetic")
-    bot.configure_streaming(StreamingConfig(mode=StreamingMode.DRAFT))
+    bot = TelegramBot(token="123:synthetic", config=BotConfig(token="123:synthetic", typing_indicator=False))
+    bot.configure_streaming(StreamingConfig(mode=StreamingMode(mode)))
     bot._agent = object()
+    plain_send = AsyncMock()
+    monkeypatch.setattr(bot, "_send_response_with_media", plain_send)
     bot._rate_limiter = SimpleNamespace(acquire=AsyncMock())
     response = "answer" * 750
     monkeypatch.setattr(bot._session, "chat", AsyncMock(return_value=response))
@@ -234,6 +236,12 @@ async def test_draft_and_fallback_chunks_stay_in_telegram_topic(polling, monkeyp
         await handler.callback(SimpleNamespace(message=native_message), None)
 
         native_message.reply_text.assert_not_awaited()
+        if mode == "off":
+            plain_send.assert_awaited_once_with(-100, response, reply_to=21, inbound_was_voice=False, footer_line="")
+            telegram_api.send_message.assert_not_awaited()
+            telegram_api.edit_message_text.assert_not_awaited()
+            return
+        plain_send.assert_not_awaited()
         sends = [call.kwargs for call in telegram_api.send_message.await_args_list]
         assert len(sends) == 3
         assert "".join(send["text"] for send in sends[1:]) == response
