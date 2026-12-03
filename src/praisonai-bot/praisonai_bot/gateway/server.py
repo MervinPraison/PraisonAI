@@ -721,8 +721,8 @@ class GatewaySession:
         """Check if resync is required based on the requested cursor."""
         if since_cursor is None:
             return False
-        oldest_cursor = self.get_oldest_cursor()
-        return since_cursor < oldest_cursor
+        replay_floor = self.get_oldest_cursor() - 1 if self._events else self._event_cursor
+        return not replay_floor <= since_cursor <= self._event_cursor
     
     def get_snapshot(self) -> Dict[str, Any]:
         """Get a snapshot of the current session state for resync."""
@@ -4335,6 +4335,13 @@ class WebSocketGateway:
             # Resume or create session
             session_id = data.get("session_id")
             since_cursor = data.get("since")
+            if since_cursor is not None and type(since_cursor) is not int:
+                error = HelloError(
+                    code=ConnectErrorCode.CONFIGURATION_ERROR,
+                    message="Invalid 'since' cursor. Must be an integer.",
+                )
+                await self._send_to_client(client_id, error.to_dict())
+                return
             if isinstance(session_id, str) and client_id in self._session_observers.get(
                 session_id, {}
             ):
@@ -4464,6 +4471,10 @@ class WebSocketGateway:
                 cursor=session._event_cursor,
             )
             
+            resync_required = session.check_resync_required(since_cursor)
+            sequence = session._sequence
+            if not resync_required and replay_events and replay_events[0].sequence is not None:
+                sequence = replay_events[0].sequence - 1
             await self._send_to_client(client_id, {
                 "type": "hello_ok",
                 "protocol": result.protocol,
@@ -4472,14 +4483,20 @@ class WebSocketGateway:
                 "session_id": result.session_id,
                 "resumed": result.resumed,
                 "cursor": result.cursor,
+                "sequence": sequence,
             })
-            
-            # Replay missed events if any
-            for event in replay_events:
+
+            if resync_required:
                 await self._send_to_client(client_id, {
-                    "type": "replay",
-                    "event": event.to_dict(),
+                    "type": "snapshot",
+                    "state": session.get_snapshot(),
                 })
+            else:
+                for event in replay_events:
+                    await self._send_to_client(client_id, {
+                        "type": "replay",
+                        "event": event.to_dict(),
+                    })
 
             # Issue #5351: re-issue every still-open interactive request for
             # this session so a reconnecting client can re-render and answer a

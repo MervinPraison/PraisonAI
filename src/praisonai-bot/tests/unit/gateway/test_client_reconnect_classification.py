@@ -247,10 +247,16 @@ async def test_connect_clears_stale_retry_after(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("legacy_snapshot", [False, True])
-async def test_legacy_reconnect_projects_snapshot_after_history_is_trimmed(legacy_snapshot):
+@pytest.mark.parametrize("handshake,since,legacy_snapshot", [
+    ("join", 1, False),
+    ("join", 1, True),
+    ("hello", 1, False),  # Trimmed cursor
+    ("hello", 25, False),  # Cursor ahead of the gateway
+    ("hello", 6, False),  # Cursor immediately before retained events
+])
+async def test_reconnect_projects_snapshot_or_replays_contiguous_events(monkeypatch, handshake, since, legacy_snapshot):
     gateway = WebSocketGateway(
-        GatewayConfig(session_config=SessionConfig(persist=False, max_messages=2))
+        config=GatewayConfig(session_config=SessionConfig(persist=False, max_messages=2))
     )
     gateway._agents["a1"] = object()
     session = gateway.create_session("a1")
@@ -262,9 +268,11 @@ async def test_legacy_reconnect_projects_snapshot_after_history_is_trimmed(legac
     for _ in range(8):
         session.add_event(GatewayEvent(type="status", data={}))
 
+    assert session.get_oldest_cursor() == 7
+    retained = session.get_oldest_cursor() - 1 <= since <= session._event_cursor
     frames = asyncio.Queue()
 
-    class LegacySocket:
+    class InProcessSocket:
         closed = False
 
         async def send(self, data):
@@ -278,19 +286,32 @@ async def test_legacy_reconnect_projects_snapshot_after_history_is_trimmed(legac
         async def recv(self):
             return await frames.get()
 
-    socket = LegacySocket()
+    socket = InProcessSocket()
     gateway._clients["client"] = socket
     gaps = []
     client = GatewayClient(url="ws://test", agent_id="a1")
     client.on_gap = lambda expected, actual: gaps.append((expected, actual))
-    client._ws = socket
-    await client._legacy_join({"session_id": session.session_id, "since": 0})
+    if handshake == "join":
+        client._ws = socket
+        await client._legacy_join({"session_id": session.session_id, "since": since})
+    else:
+        async def connect(*args, **kwargs):
+            return socket
+
+        monkeypatch.setattr("praisonai_bot.gateway.client.websockets.connect", connect)
+        client._session_id = session.session_id
+        client._cursor = since
+        await client._connect_once()
     client._running = True
     receiver = asyncio.create_task(client._receive_loop())
     projection = client.project()
     try:
-        state = await asyncio.wait_for(anext(projection), timeout=2)
-        assert [message.content for message in state.entries] == ["previous reply"]
+        expected_messages = [] if retained else ["previous reply"]
+        n_frames = len(session.get_events_since(since)) if retained else 1
+        for _ in range(n_frames):
+            state = await asyncio.wait_for(anext(projection), timeout=2)
+            assert [message.content for message in state.entries] == expected_messages
+            assert not state.has_transport_gap
         assert client._cursor == session._event_cursor
         assert client._expected_sequence == (None if legacy_snapshot else session._sequence + 1)
         reply = GatewayMessage(content="next reply", sender_id="a1", session_id=session.session_id)
@@ -298,7 +319,7 @@ async def test_legacy_reconnect_projects_snapshot_after_history_is_trimmed(legac
         session.add_event(next_event)
         frames.put_nowait(json.dumps({"type": "replay", "event": next_event.to_dict()}))
         state = await asyncio.wait_for(anext(projection), timeout=2)
-        assert [message.content for message in state.entries] == ["previous reply", "next reply"]
+        assert [message.content for message in state.entries] == [*expected_messages, "next reply"]
         assert not state.has_transport_gap
         assert client._expected_sequence == session._sequence + 1
         assert client._cursor == session._event_cursor
