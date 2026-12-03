@@ -36,15 +36,18 @@ _BUILTINS: Dict[str, Callable[[str], bool]] = {
 }
 
 
-# Family guesses from the caller chain that predates this module, applied only
-# after every provider-specific matcher (built-in or entry point) has declined:
-# a bare ``llama-*`` model resolved to ``meta`` and any remaining name
-# containing ``openai`` resolved to ``openai``. Keeping them here means callers
-# that keyed ``provider_runtime_configs`` on those ids keep resolving, while a
-# name a real provider matcher recognises (``gemini-openai-bridge``) still wins.
+# Substring predicates from the caller chain that predates this module, in its
+# original order, and applied only after every provider-specific matcher
+# (built-in or entry point) has declined. They keep the aliases that chain
+# accepted resolving: ``custom-gpt-4o`` -> ``openai``, ``my-anthropic-proxy`` ->
+# ``anthropic``, ``google-vertex-gemini`` -> ``google``, ``llama-3.1-70b`` ->
+# ``meta``. A name a real provider matcher recognises (``gemini-openai-bridge``)
+# still wins, so this tail cannot override routing for a known vendor.
 _LEGACY_FAMILY_MATCHERS: Tuple[Tuple[str, Callable[[str], bool]], ...] = (
+    ("anthropic", lambda m: "anthropic" in m),
+    ("openai", lambda m: "gpt" in m or "openai" in m),
+    ("google", lambda m: "gemini" in m or "google" in m),
     ("meta", lambda m: "llama" in m),
-    ("openai", lambda m: "openai" in m),
 )
 
 
@@ -180,7 +183,9 @@ def resolve_provider(model_name: str) -> Optional[str]:
       1. Explicit litellm-style prefix wins (``openai/gpt-4o`` -> ``openai``).
       2. Entry-point registered matchers (third-party vendors / overrides).
       3. Built-in matchers.
-      4. Legacy family guesses (``llama-*`` -> ``meta``, ``*openai*`` -> ``openai``).
+      4. Legacy substring aliases (``custom-gpt-4o`` -> ``openai``,
+         ``my-anthropic-proxy`` -> ``anthropic``, ``google-vertex-gemini`` ->
+         ``google``, ``llama-3.1-70b`` -> ``meta``).
     """
     if not model_name:
         return None

@@ -39,9 +39,12 @@ def _agent(model):
         ("grok-4", "xai"),
         ("sonar-pro", "perplexity"),
         ("ollama/llama3", "ollama"),
-        # Legacy family guesses the former chain also produced.
+        # Legacy substring aliases the former chain also produced.
         ("llama-3.1-70b", "meta"),
         ("my-openai-proxy", "openai"),
+        ("custom-gpt-4o", "openai"),
+        ("my-anthropic-proxy", "anthropic"),
+        ("google-vertex-gemini", "google"),
     ],
 )
 def test_agent_names_the_vendor_the_canonical_table_names(model, provider):
