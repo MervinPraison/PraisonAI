@@ -1708,10 +1708,17 @@ class AgentsGenerator:
         themselves. It reuses the same :meth:`_prepare_for_run` normalisation so
         the agents are identical to what a real run would build.
 
+        Workflow YAMLs (``process: workflow`` etc.) are built through the same
+        :meth:`_build_yaml_workflow` the run paths use, so the returned agents
+        are the ones the workflow steps would actually execute.
+
         Returns:
             list: The constructed agent instances (empty list if none defined).
         """
         config = self._load_config()
+        if self._is_workflow_yaml(config):
+            workflow, _input_data = self._build_yaml_workflow(config)
+            return self._collect_workflow_agents(workflow)
         prep = self._prepare_for_run(config)
         adapter = prep['adapter']
         builder = getattr(adapter, "_build_agents_and_tasks", None)
@@ -1741,6 +1748,46 @@ class AgentsGenerator:
         if isinstance(agents, dict):
             return list(agents.values())
         return list(agents) if agents else []
+
+    @staticmethod
+    def _collect_workflow_agents(workflow):
+        """Return the unique agents reachable from a parsed workflow's steps.
+
+        Walks the step tree (plain agents, ``Task.agent``, Route, Parallel,
+        Loop, Repeat, If and Discussion) in execution order, de-duplicating by
+        identity. ``Include`` steps reference other recipes and are not
+        expanded.
+        """
+        from praisonaiagents import Agent
+
+        found = []
+        seen = set()
+
+        def visit(node):
+            if node is None or id(node) in seen:
+                return
+            seen.add(id(node))
+            if isinstance(node, Agent):
+                found.append(node)
+                return
+            if isinstance(node, (list, tuple)):
+                for child in node:
+                    visit(child)
+                return
+            if isinstance(node, dict):
+                for child in node.values():
+                    visit(child)
+                return
+            # Only descend into SDK step containers (Task, Route, Parallel, ...);
+            # functions and foreign objects are leaf steps.
+            if not type(node).__module__.startswith("praisonaiagents."):
+                return
+            for attr in ("agent", "step", "steps", "routes", "default",
+                         "then_steps", "else_steps", "agents"):
+                visit(getattr(node, attr, None))
+
+        visit(getattr(workflow, "steps", None))
+        return found
 
     def generate_crew_and_kickoff(self):
         """
