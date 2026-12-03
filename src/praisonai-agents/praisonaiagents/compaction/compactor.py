@@ -122,7 +122,14 @@ class ContextCompactor:
         self.preserve_recent = self.config.preserve_recent
         self.llm_summarize_fn = llm_summarize_fn
         
-        # Protocol implementations (defaults to None - no heavy implementations in core)
+        # Default the tool-result pruner when pruning is enabled and no custom
+        # pruner was injected, so `tool_prune_before_summarise=True` actually
+        # trims oversized tool outputs deterministically before summarization.
+        self._default_tool_pruner = None
+        if tool_pruner is None and self.config.tool_prune_before_summarise:
+            from .pruner import DefaultToolResultPruner
+
+            tool_pruner = self._default_tool_pruner = DefaultToolResultPruner()
         self.tool_pruner = tool_pruner
         self.message_formatter = message_formatter
         # Default the structured summary builder when the config asks for the
@@ -191,9 +198,12 @@ class ContextCompactor:
         if isinstance(content, str):
             total += self.estimate_tokens(content)
         elif isinstance(content, list):
-            # Handle multi-part content
+            from ..context.tokens import _INLINE_IMAGE_TOKEN_ESTIMATE, _INLINE_IMAGE_TYPES
+
             for part in content:
-                if isinstance(part, dict):
+                if isinstance(part, dict) and part.get("type") in _INLINE_IMAGE_TYPES:
+                    total += _INLINE_IMAGE_TOKEN_ESTIMATE
+                elif isinstance(part, dict):
                     total += self.estimate_tokens(str(part.get("text", "")))
                 else:
                     total += self.estimate_tokens(str(part))
@@ -257,10 +267,12 @@ class ContextCompactor:
             return False
         return True
 
-    def _record_savings_outcome(self, savings_pct: float, original_tokens: int) -> None:
+    def _record_savings_outcome(
+        self, savings_pct: float, original_tokens: int, *, reached_budget: bool = False
+    ) -> None:
         """Update anti-thrashing state after a completed compaction pass."""
         self._last_savings_pct = savings_pct
-        if savings_pct >= self.config.min_savings_pct:
+        if reached_budget or savings_pct >= self.config.min_savings_pct:
             self._low_savings_streak = 0
             self._low_savings_tokens = 0
             return
@@ -318,17 +330,12 @@ class ContextCompactor:
             result.calculate_savings_pct()
             return messages, result
 
-        # Apply tool result deduplication pre-pass if enabled
-        processed_messages = messages
-        tool_results_pruned = 0
-        if self.config.tool_prune_before_summarise and self.tool_pruner:
-            processed_messages, tool_results_pruned = self.tool_pruner.prune(
-                messages, 
-                self.config.max_tool_result_size
-            )
-        
-        # Skip early exit - proceed with full compaction strategy
-        # Anti-thrashing check will be applied after strategy runs
+        processed_messages, tool_results_pruned = self._prepare_tool_results(messages)
+        prune_result = self._default_prune_result(
+            processed_messages, tool_results_pruned, original_tokens, focus_topic
+        )
+        if prune_result is not None:
+            return processed_messages, prune_result
         
         if self.strategy == CompactionStrategy.TRUNCATE:
             compacted = self._truncate(processed_messages)
@@ -435,14 +442,12 @@ class ContextCompactor:
             result.calculate_savings_pct()
             return messages, result
 
-        # Apply tool result deduplication pre-pass if enabled
-        processed_messages = messages
-        tool_results_pruned = 0
-        if self.config.tool_prune_before_summarise and self.tool_pruner:
-            processed_messages, tool_results_pruned = self.tool_pruner.prune(
-                messages, 
-                self.config.max_tool_result_size
-            )
+        processed_messages, tool_results_pruned = self._prepare_tool_results(messages)
+        prune_result = self._default_prune_result(
+            processed_messages, tool_results_pruned, original_tokens, focus_topic
+        )
+        if prune_result is not None:
+            return processed_messages, prune_result
         
         if self.strategy == CompactionStrategy.TRUNCATE:
             compacted = self._truncate(processed_messages)
@@ -509,6 +514,59 @@ class ContextCompactor:
             ):
                 return content
         return ""
+
+    def _default_prune_result(
+        self,
+        messages: List[Dict[str, Any]],
+        tool_results_pruned: int,
+        original_tokens: int,
+        focus_topic: str,
+    ) -> Optional[CompactionResult]:
+        """Short-circuit when built-in LLM summarization preprocessing fits the budget."""
+        if (
+            tool_results_pruned == 0
+            or self.tool_pruner is not self._default_tool_pruner
+            or focus_topic
+            or self.message_formatter is not None
+        ):
+            return None
+
+        compacted_tokens = self.count_total_tokens(messages)
+        if compacted_tokens > min(self.max_tokens, self.target_tokens):
+            return None
+
+        result = CompactionResult(
+            original_tokens=original_tokens,
+            compacted_tokens=compacted_tokens,
+            messages_removed=0,
+            messages_kept=len(messages),
+            strategy_used=CompactionStrategy.PRUNE,
+            tool_results_pruned=tool_results_pruned,
+        )
+        result.calculate_savings_pct()
+        self._record_savings_outcome(result.savings_pct, original_tokens, reached_budget=True)
+        return result
+
+    def _prepare_tool_results(self, messages):
+        if not self.config.tool_prune_before_summarise or self.tool_pruner is None:
+            return messages, 0
+        if self.tool_pruner is not self._default_tool_pruner:
+            return self._prune_tool_results(messages)
+        if self.strategy != CompactionStrategy.LLM_SUMMARIZE:
+            return messages, 0
+
+        # Only shorten inputs to the summarizer. The recent transcript and the
+        # adjacent assistant tool-call messages remain intact.
+        indices = [index for index, message in enumerate(messages) if message.get("role") != "system"]
+        other = [messages[index] for index in indices]
+        cut = self._snap_to_pair_boundary(other, max(0, len(other) - self.preserve_recent))
+        pruned, count = self._prune_tool_results(other[:cut])
+        if count == 0:
+            return messages, 0
+        result = list(messages)
+        for index, message in zip(indices, pruned):
+            result[index] = message
+        return result, count
 
     def _prune_tool_results(self, messages: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], int]:
         """
@@ -1113,8 +1171,21 @@ class ContextCompactor:
                 if self.message_formatter:
                     history_text = self.message_formatter.format_for_summary(older)
                 else:
-                    # Fallback to basic formatting if no protocol implementation
-                    history_text = str(older)
+                    from ..context.tokens import _INLINE_IMAGE_TYPES
+
+                    summary_messages = []
+                    for message in older:
+                        content = message.get("content")
+                        if isinstance(content, list):
+                            content = [
+                                {"type": "text", "text": "[inline image]"}
+                                if isinstance(part, dict) and part.get("type") in _INLINE_IMAGE_TYPES
+                                else part
+                                for part in content
+                            ]
+                            message = {**message, "content": content}
+                        summary_messages.append(message)
+                    history_text = str(summary_messages)
                 
                 # Create summarization prompt that preserves important information
                 focus_hint = f" Focus especially on: {focus_topic}." if focus_topic else ""

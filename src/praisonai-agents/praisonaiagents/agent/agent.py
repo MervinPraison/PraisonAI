@@ -54,7 +54,7 @@ _lazy_import_lock = threading.Lock()
 # mode wins.
 _output_mode_lock = threading.Lock()
 _llm_module = None
-_RULES_NOTICE_SEEN: set = set()  # rule-name sets already announced (issue #6257)
+_RULES_NOTICE_SEEN: set[tuple[tuple[str, ...], int]] = set()
 _hooks_module = None
 _stream_emitter_class = None
 
@@ -2671,6 +2671,8 @@ Your Role: {self.role}
         # plugin tool as a caller-declared tool and disabling the plugin could
         # leave the clone with an executable stale capability.
         clone = self.__class__(**{k: v for k, v in clone_kwargs.items() if v is not None})
+        # The clone receives the resolved model even when it was an SDK default.
+        clone._llm_explicit = self._llm_explicit
         plugin_owners = getattr(self, "_plugin_tool_owners", None)
         if plugin_owners:
             inherited_owners = {
@@ -5095,6 +5097,9 @@ Summary:"""
         Returns:
             RulesManager instance or None if not available
         """
+        # rules=False means no discovery at all, not just no injection.
+        if not getattr(self, "_rules_enabled", True):
+            return None
         if not self._rules_manager_initialized:
             self._init_rules_manager()
         return self._rules_manager
@@ -5134,14 +5139,7 @@ Summary:"""
             # Keep explicit registrations so an initially empty glob can gain
             # matches on reload. Zero-config runs still avoid injection cost.
             stats = self._rules_manager.get_stats()
-            if stats["total_rules"] > 0:
-                # Only rules injected without a file/@mention; warn once per set so
-                # the notice is visible under default logging without repeating per agent.
-                names = ", ".join(sorted({r.name for r in self._rules_manager.get_active_rules()}))
-                if names and names not in _RULES_NOTICE_SEEN:
-                    _RULES_NOTICE_SEEN.add(names)
-                    logger.warning(f"Applied rules: {names} (pass rules=False to turn off)")
-            elif not extra_files:
+            if stats["total_rules"] == 0 and not extra_files:
                 self._rules_manager = None
         except ImportError:
             logger.debug("RulesManager not available")
@@ -5161,7 +5159,8 @@ Summary:"""
         Returns:
             Formatted rules context string
         """
-        if not self.rules_manager:
+        manager = self.rules_manager
+        if manager is None:
             return ""
         
         # Honour char budget from RulesConfig if provided
@@ -5169,7 +5168,21 @@ Summary:"""
         kwargs = {"file_path": file_path, "include_manual": include_manual}
         if char_budget is not None:
             kwargs["max_chars"] = char_budget
-        return self.rules_manager.build_rules_context(**kwargs)
+        context, sources = manager._build_rules_context(**kwargs)
+        if sources and file_path is None and not include_manual:
+            from ..context.tokens import estimate_tokens_heuristic
+
+            files = tuple(sorted(set(sources)))
+            tokens = estimate_tokens_heuristic(context)
+            notice_key = (files, tokens)
+            if notice_key not in _RULES_NOTICE_SEEN:
+                _RULES_NOTICE_SEEN.add(notice_key)
+                logger.warning(
+                    "Applied rules: %s (~%s tokens of default prompt context, "
+                    "pass rules=False to turn off)",
+                    ", ".join(files), f"{tokens:,}",
+                )
+        return context
     
     def _init_memory(self, memory, user_id: Optional[str] = None):
         """
@@ -6782,12 +6795,24 @@ Answer:"""
                 if not images:
                     images = None
             
+            # Leave the CLI's own model default in place unless explicitly set.
+            exec_kwargs = {}
+            model = getattr(self, 'llm', None)
+            if getattr(self, '_llm_explicit', False) and isinstance(model, str) and model:
+                exec_kwargs['model'] = model
+
+            cancel_token = kwargs.get("cancel_token")
+            if cancel_token is not None and cancel_token.is_set():
+                reason = getattr(cancel_token, "reason", None) or "cancelled before backend call"
+                raise InterruptedError(f"Agent chat cancelled: {reason}")
+
             # Execute CLI backend
             result = await backend.execute(
                 prompt=prompt,
                 session=session_binding,
                 images=images,
-                system_prompt=system_prompt
+                system_prompt=system_prompt,
+                **exec_kwargs,
             )
 
             # Check for CLI backend errors BEFORE the (cancellable) hook and
@@ -6812,6 +6837,15 @@ Answer:"""
             session_lock.release()
             lock_held = False
 
+            content = result.content
+            if self._guardrail_fn and content:
+                accepted, content, error = await asyncio.to_thread(
+                    self._validate_with_guardrail, content
+                )
+                if not accepted:
+                    self._last_guardrail_error = error
+                    return self._guardrail_blocked_message(error)
+
             # The external command has completed at this point. Hook emission
             # and history bookkeeping failures are contained here so they are
             # never reported as backend-execution failures — that mislabel
@@ -6829,10 +6863,10 @@ Answer:"""
                         "role": "user",
                         "content": prompt
                     })
-                    if result.content:
+                    if content:
                         self._append_to_chat_history({
                             "role": "assistant",
-                            "content": result.content
+                            "content": content
                         })
             except Exception as post_exc:
                 logger.warning(
@@ -6841,11 +6875,10 @@ Answer:"""
                     f"session_id={session_id!r}): {post_exc}"
                 )
 
-            return result.content
+            return self._coerce_structured_output(content, kwargs.get("output_pydantic"))
 
-        except asyncio.CancelledError:
-            # Cancellation is BaseException: it bypasses ``except Exception``,
-            # so release here or later turns on this session block forever.
+        except (asyncio.CancelledError, InterruptedError):
+            # Release the session lock on either form of cancellation.
             # ``lock_held`` guards against releasing a lock a concurrent turn
             # has since acquired; names may be unbound if cancellation preceded
             # their assignment.

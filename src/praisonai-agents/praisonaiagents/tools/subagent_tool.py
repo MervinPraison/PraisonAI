@@ -5,10 +5,8 @@ Provides a tool for spawning subagents to handle specific tasks,
 enabling hierarchical task delegation and multi-agent coordination.
 """
 
-import inspect
 import threading
 import time as _time
-import uuid
 from praisonaiagents._logging import get_logger
 from praisonaiagents.session.provenance import wrap_inter_agent
 from typing import Any, Callable, Dict, List, Optional
@@ -16,64 +14,9 @@ from typing import Any, Callable, Dict, List, Optional
 logger = get_logger(__name__)
 
 
-def _resolve_session_id(session_id: str = "") -> str:
-    if session_id:
-        return session_id
-    try:
-        from praisonaiagents.session.context import get_session_context
-
-        ctx_sid = getattr(get_session_context(), "session_id", "") or ""
-        if ctx_sid:
-            return ctx_sid
-    except Exception:
-        logger.debug("Could not resolve session_id from session context", exc_info=True)
-    return "subagent"
-
-
-def _emit_subagent_start(
-    task: str,
-    agent_name: Optional[str],
-    effective_llm: Optional[str],
-    effective_permission_mode: Optional[str],
-    depth: int,
-    *,
-    session_id: str = "",
-    job_id: Optional[str] = None,
-    background: bool = False,
-) -> None:
-    """Best-effort emit of SUBAGENT_START when a subagent is spawned."""
-    try:
-        import os
-        from datetime import datetime, timezone
-
-        from praisonaiagents.hooks.registry import get_default_registry
-        from praisonaiagents.hooks.types import HookEvent
-
-        registry = get_default_registry()
-        if not registry.has_hooks(HookEvent.SUBAGENT_START):
-            return
-
-        from praisonaiagents.hooks.events import SubagentStartInput
-        from praisonaiagents.hooks.runner import HookRunner
-
-        HookRunner(registry).execute_sync(
-            HookEvent.SUBAGENT_START,
-            SubagentStartInput(
-                session_id=_resolve_session_id(session_id),
-                cwd=os.getcwd(),
-                event_name=HookEvent.SUBAGENT_START.value,
-                timestamp=datetime.now(timezone.utc).isoformat(),
-                agent_name=agent_name or "subagent",
-                task=task,
-                job_id=job_id,
-                background=background,
-                llm=effective_llm,
-                permission_mode=effective_permission_mode,
-                depth=depth,
-            ),
-        )
-    except Exception:  # pragma: no cover - observability must never break a subagent
-        logger.debug("SUBAGENT_START hook failed", exc_info=True)
+def _get_parent_session_id(parent: Any) -> Optional[str]:
+    session_id = getattr(parent, "session_id", None)
+    return session_id() if callable(session_id) else None
 
 
 def _emit_subagent_stop(
@@ -84,10 +27,8 @@ def _emit_subagent_stop(
     effective_permission_mode: Optional[str],
     depth: int,
     duration_ms: float,
-    *,
-    session_id: str = "",
-    job_id: Optional[str] = None,
-    background: bool = False,
+    session_id: Optional[str],
+    job_id: Optional[str],
 ) -> None:
     """Best-effort emit of SUBAGENT_STOP when a subagent reaches a terminal state.
 
@@ -113,7 +54,7 @@ def _emit_subagent_stop(
         HookRunner(registry).execute_sync(
             HookEvent.SUBAGENT_STOP,
             SubagentStopInput(
-                session_id=_resolve_session_id(session_id),
+                session_id=session_id or "subagent",
                 cwd=os.getcwd(),
                 event_name=HookEvent.SUBAGENT_STOP.value,
                 timestamp=datetime.now(timezone.utc).isoformat(),
@@ -127,41 +68,10 @@ def _emit_subagent_stop(
                 depth=depth,
                 duration_ms=duration_ms,
                 job_id=job_id,
-                background=background,
             ),
         )
     except Exception:  # pragma: no cover - observability must never break a subagent
         logger.debug("SUBAGENT_STOP hook failed", exc_info=True)
-
-
-def _call_agent_factory(
-    agent_factory: Callable[..., Any],
-    *,
-    name: str,
-    tools: Optional[List[str]],
-    llm: Optional[str],
-    permission_mode: Optional[str],
-) -> Any:
-    """Invoke ``agent_factory`` while forwarding ``permission_mode`` and ``message_steering`` when supported."""
-    base_kwargs: Dict[str, Any] = {"name": name, "tools": tools, "llm": llm}
-    extra_kwargs: Dict[str, Any] = {}
-    try:
-        sig = inspect.signature(agent_factory)
-        params = sig.parameters
-        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-        if permission_mode is not None and ("permission_mode" in params or has_var_kw):
-            extra_kwargs["permission_mode"] = permission_mode
-        if "message_steering" in params:
-            extra_kwargs["message_steering"] = True
-    except (TypeError, ValueError):
-        logger.debug("Could not inspect agent_factory signature", exc_info=True)
-
-    if extra_kwargs:
-        try:
-            return agent_factory(**base_kwargs, **extra_kwargs)
-        except TypeError:
-            logger.debug("agent_factory rejected optional kwargs %s; retrying base signature", list(extra_kwargs))
-    return agent_factory(**base_kwargs)
 
 
 def _messenger_delivery(messenger: Any) -> Callable[[Any], None]:
@@ -203,7 +113,6 @@ def create_subagent_tool(
     agent_resolver: Optional[Callable[[str], Any]] = None,
     resolvable_agents: Optional[Dict[str, str]] = None,
     trusted_sources: Optional[List[str]] = None,
-    default_background: bool = False,
 ) -> Dict[str, Any]:
     """
     Create a subagent tool for task delegation.
@@ -258,8 +167,6 @@ def create_subagent_tool(
     # worker (running on a different thread) starts from the correct depth.
     _depth_state = threading.local()
     _trusted = set(trusted_sources or ())
-    _handles: Dict[str, Dict[str, Any]] = {}
-    _handles_lock = threading.Lock()
 
     def _get_depth() -> int:
         return getattr(_depth_state, "current_depth", 0)
@@ -282,10 +189,8 @@ def create_subagent_tool(
         effective_llm: Optional[str],
         effective_permission_mode: Optional[str],
         parent_depth: int = 0,
-        *,
-        session_id: str = "",
-        handle: Optional[Dict[str, Any]] = None,
-        background: bool = False,
+        session_id: Optional[str] = None,
+        job_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Execute the subagent and emit SUBAGENT_STOP on every terminal path.
 
@@ -303,15 +208,7 @@ def create_subagent_tool(
             effective_llm=effective_llm,
             effective_permission_mode=effective_permission_mode,
             parent_depth=parent_depth,
-            handle=handle,
         )
-        job_id = handle.get("job_id") if handle else None
-        if handle is not None:
-            with _handles_lock:
-                if handle.get("status") != "cancelled":
-                    handle["status"] = "completed" if result.get("success") else "failed"
-                handle["output"] = result.get("output")
-                handle["error"] = result.get("error")
         _emit_subagent_stop(
             result,
             task=task,
@@ -322,21 +219,8 @@ def create_subagent_tool(
             duration_ms=(_time.monotonic() - started) * 1000.0,
             session_id=session_id,
             job_id=job_id,
-            background=background,
         )
         return result
-
-    def _drain_pending_messages(subagent: Any, handle: Optional[Dict[str, Any]], result: Any) -> Any:
-        """Deliver any messages queued while this subagent was running without live steering."""
-        if handle is None:
-            return result
-        while True:
-            with _handles_lock:
-                pending = handle.get("pending_messages")
-                if not pending or handle.get("status") == "cancelled":
-                    return result
-                next_msg = pending.pop(0)
-            result = subagent.chat(next_msg)
 
     def _execute_subagent(
         task: str,
@@ -346,7 +230,6 @@ def create_subagent_tool(
         effective_llm: Optional[str],
         effective_permission_mode: Optional[str],
         parent_depth: int = 0,
-        handle: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Execute the subagent synchronously and return the result dict.
 
@@ -371,10 +254,7 @@ def create_subagent_tool(
             if agent_resolver and agent_name:
                 resolved = agent_resolver(agent_name)
                 if resolved is not None:
-                    if handle is not None:
-                        with _handles_lock:
-                            handle["agent"] = resolved
-                    result = _drain_pending_messages(resolved, handle, resolved.chat(prompt))
+                    result = resolved.chat(prompt)
                     return {
                         "success": True,
                         "output": _envelope(result, agent_name or "subagent"),
@@ -386,19 +266,14 @@ def create_subagent_tool(
 
             # If we have an agent factory, use it
             if agent_factory:
-                subagent = _call_agent_factory(
-                    agent_factory,
+                subagent = agent_factory(
                     name=agent_name or "subagent",
                     tools=tools,
                     llm=effective_llm,
-                    permission_mode=effective_permission_mode,
                 )
-                if handle is not None:
-                    with _handles_lock:
-                        handle["agent"] = subagent
 
                 # Execute the subagent
-                result = _drain_pending_messages(subagent, handle, subagent.chat(prompt))
+                result = subagent.chat(prompt)
 
                 return {
                     "success": True,
@@ -436,7 +311,7 @@ def create_subagent_tool(
         tools: Optional[List[str]] = None,
         llm: Optional[str] = None,
         permission_mode: Optional[str] = None,
-        background: Optional[bool] = None,
+        background: bool = False,
         deliver: str = "",
         platform: str = "",
         chat_id: str = "",
@@ -496,33 +371,25 @@ def create_subagent_tool(
         effective_llm = llm or default_llm
         # Resolve permission mode (parameter > default > None)
         effective_permission_mode = permission_mode or default_permission_mode
-        use_background = default_background if background is None else bool(background)
-        resolved_sid = _resolve_session_id(session_id)
 
-        if use_background:
+        from praisonaiagents.agent.tool_execution import _active_turn_cancel
+
+        parent = (_active_turn_cancel.get() or (None,))[0]
+        hook_session_id = session_id or _get_parent_session_id(parent)
+
+        if background:
             # Enqueue on the existing background job runner. Depth and
             # permission/tool scoping are captured in the closure below so
             # the backgrounded subagent runs under exactly the same
             # constraints as a synchronous one.
+            from uuid import uuid4
+
             from praisonaiagents.background.job_manager import get_job_manager
 
             job_manager = get_job_manager()
-            entry: Dict[str, Any] = {
-                "job_id": None,
-                "agent_name": agent_name or "subagent",
-                "task": task,
-                "background": True,
-                "status": "running",
-                "session_id": resolved_sid,
-                "agent": None,
-                "pending_messages": [],
-                "output": None,
-                "error": None,
-            }
-            ready = threading.Event()
+            job_id = uuid4().hex[:12]
 
             def _job() -> Dict[str, Any]:
-                ready.wait(timeout=5.0)
                 return _run_subagent(
                     task=task,
                     agent_name=agent_name,
@@ -531,9 +398,8 @@ def create_subagent_tool(
                     effective_llm=effective_llm,
                     effective_permission_mode=effective_permission_mode,
                     parent_depth=parent_depth,
-                    session_id=resolved_sid,
-                    handle=entry,
-                    background=True,
+                    session_id=hook_session_id,
+                    job_id=job_id,
                 )
 
             # Capture origin/delivery context so a gateway can route the
@@ -583,25 +449,12 @@ def create_subagent_tool(
                     ):
                         job_on_complete = _messenger_delivery(messenger)
 
-            job_id = job_manager.start_job(
+            job_manager.start_job(
                 _job,
+                job_id=job_id,
                 on_complete=job_on_complete,
                 origin=origin,
             )
-            with _handles_lock:
-                entry["job_id"] = job_id
-                _handles[job_id] = entry
-            _emit_subagent_start(
-                task=task,
-                agent_name=agent_name,
-                effective_llm=effective_llm,
-                effective_permission_mode=effective_permission_mode,
-                depth=parent_depth + 1,
-                session_id=resolved_sid,
-                job_id=job_id,
-                background=True,
-            )
-            ready.set()
             handle = {
                 "success": True,
                 "job_id": job_id,
@@ -619,35 +472,7 @@ def create_subagent_tool(
         # in the middle of: mark it on the parent's interrupt controller so the
         # gateway's ``interrupt`` busy-mode queues new messages instead.
         from praisonaiagents.agent.interrupt import protect_turn
-        from praisonaiagents.agent.tool_execution import _active_turn_cancel
 
-        sync_id = f"sub_{uuid.uuid4().hex[:8]}"
-        sync_entry: Dict[str, Any] = {
-            "job_id": sync_id,
-            "agent_name": agent_name or "subagent",
-            "task": task,
-            "background": False,
-            "status": "running",
-            "session_id": resolved_sid,
-            "agent": None,
-            "pending_messages": [],
-            "output": None,
-            "error": None,
-        }
-        with _handles_lock:
-            _handles[sync_id] = sync_entry
-        _emit_subagent_start(
-            task=task,
-            agent_name=agent_name,
-            effective_llm=effective_llm,
-            effective_permission_mode=effective_permission_mode,
-            depth=parent_depth + 1,
-            session_id=resolved_sid,
-            job_id=sync_id,
-            background=False,
-        )
-
-        parent = (_active_turn_cancel.get() or (None,))[0]
         with protect_turn(getattr(parent, "interrupt_controller", None)):
             return _run_subagent(
                 task=task,
@@ -657,112 +482,8 @@ def create_subagent_tool(
                 effective_llm=effective_llm,
                 effective_permission_mode=effective_permission_mode,
                 parent_depth=parent_depth,
-                session_id=resolved_sid,
-                handle=sync_entry,
-                background=False,
+                session_id=hook_session_id,
             )
-
-    def _deliver_to_entry(entry: Dict[str, Any], message: str, priority: int, wait: bool) -> Dict[str, Any]:
-        jid = entry["job_id"]
-        with _handles_lock:
-            status = entry.get("status")
-            agent = entry.get("agent")
-        if status == "running":
-            if agent is not None and callable(getattr(agent, "steer", None)) and getattr(agent, "message_steering_enabled", True):
-                steer_id = agent.steer(message, priority=priority)
-                if steer_id:
-                    return {"success": True, "job_id": jid, "agent_name": entry["agent_name"], "delivery": "steered", "steer_id": steer_id, "status": "running"}
-            with _handles_lock:
-                entry.setdefault("pending_messages", []).append(message)
-            return {"success": True, "job_id": jid, "agent_name": entry["agent_name"], "delivery": "queued", "status": "running"}
-
-        if agent is None:
-            return {"success": False, "job_id": jid, "error": f"Subagent '{jid}' has no stateful agent to message"}
-
-        def _followup() -> Dict[str, Any]:
-            with _handles_lock:
-                entry["status"] = "running"
-            try:
-                out = _drain_pending_messages(agent, entry, agent.chat(message))
-                enveloped = _envelope(out, entry["agent_name"])
-                with _handles_lock:
-                    entry["status"] = "completed"
-                    entry["output"] = enveloped
-                return {"success": True, "job_id": jid, "agent_name": entry["agent_name"], "output": enveloped}
-            except Exception as exc:
-                with _handles_lock:
-                    entry["status"] = "failed"
-                    entry["error"] = str(exc)
-                return {"success": False, "job_id": jid, "error": str(exc)}
-
-        if wait:
-            res = _followup()
-            res["delivery"] = "resumed"
-            return res
-
-        from praisonaiagents.background.job_manager import get_job_manager
-
-        followup_job_id = get_job_manager().start_job(_followup)
-        return {"success": True, "job_id": jid, "followup_job_id": followup_job_id, "agent_name": entry["agent_name"], "delivery": "resumed_background", "status": "running"}
-
-    def subagent_send_message(job_id: str, message: str, priority: int = 5, wait: bool = False) -> Dict[str, Any]:
-        """Send a live steering update to a running subagent or resume a completed one."""
-        clean = (message or "").strip()
-        if not clean:
-            return {"success": False, "error": "Message must not be empty"}
-        if job_id == "all":
-            with _handles_lock:
-                running = [e for e in _handles.values() if e.get("status") == "running"]
-            targets = [_deliver_to_entry(e, clean, priority, False) for e in running]
-            return {"success": True, "forwarded_count": len(targets), "targets": targets}
-        with _handles_lock:
-            entry = _handles.get(job_id)
-        if entry is None:
-            return {"success": False, "job_id": job_id, "error": f"Subagent '{job_id}' not found"}
-        return _deliver_to_entry(entry, clean, priority, wait)
-
-    def subagent_list(active_only: bool = False) -> Dict[str, Any]:
-        """List subagents spawned through this tool along with active/total counts."""
-        with _handles_lock:
-            entries = list(_handles.values())
-        items = [
-            {
-                "job_id": e["job_id"],
-                "agent_name": e["agent_name"],
-                "task": e["task"],
-                "status": e["status"],
-                "background": e["background"],
-            }
-            for e in entries
-            if (not active_only or e.get("status") == "running")
-        ]
-        active_count = sum(1 for e in entries if e.get("status") == "running")
-        return {"success": True, "active_count": active_count, "total_count": len(entries), "subagents": items}
-
-    def subagent_cancel(job_id: str) -> Dict[str, Any]:
-        """Cancel a running background subagent and trigger its interrupt controller if present."""
-        with _handles_lock:
-            entry = _handles.get(job_id)
-        if entry is None:
-            return {"success": False, "job_id": job_id, "error": f"Subagent '{job_id}' not found"}
-        agent = entry.get("agent")
-        ic = getattr(agent, "interrupt_controller", None)
-        if ic is not None and callable(getattr(ic, "request_interrupt", None)):
-            ic.request_interrupt("cancelled by parent")
-        cancelled = False
-        try:
-            from praisonaiagents.background.job_manager import get_job_manager
-
-            cancelled = bool(get_job_manager().cancel_job(job_id))
-        except KeyError:
-            cancelled = False
-        with _handles_lock:
-            entry["status"] = "cancelled"
-        return {"success": True, "job_id": job_id, "status": "cancelled", "job_cancelled": cancelled}
-
-    def steer_active(message: str, priority: int = 5) -> Dict[str, Any]:
-        """Forward a message to every currently running subagent (live steer or queued follow-up)."""
-        return subagent_send_message("all", message, priority=priority, wait=False)
 
     def subagent_result(job_id: str, wait: bool = False) -> Dict[str, Any]:
         """
@@ -825,15 +546,6 @@ def create_subagent_tool(
         }
 
     spawn_subagent._subagent_result = subagent_result  # type: ignore[attr-defined]
-    spawn_subagent._subagent_send_message = subagent_send_message  # type: ignore[attr-defined]
-    spawn_subagent._subagent_list = subagent_list  # type: ignore[attr-defined]
-    spawn_subagent._subagent_cancel = subagent_cancel  # type: ignore[attr-defined]
-    spawn_subagent._steer_active = steer_active  # type: ignore[attr-defined]
-    if default_background and spawn_subagent.__doc__:
-        spawn_subagent.__doc__ = spawn_subagent.__doc__.replace(
-            "Defaults to False (synchronous).",
-            "Defaults to True (non-blocking background; pass background=False to wait inline).",
-        )
 
     description = (
         "Spawn a subagent to handle a specific task. Use this when a task "
@@ -851,75 +563,6 @@ def create_subagent_tool(
             "as agent_name (each runs under its own model/tools/permissions):\n"
             f"{listed}"
         )
-
-    result_tool_def: Dict[str, Any] = {
-        "name": "subagent_result",
-        "description": (
-            "Fetch the status or result of a backgrounded subagent "
-            "launched via spawn_subagent(background=true). Pass the "
-            "job_id returned by spawn_subagent. Set wait=true to block "
-            "until the subagent completes."
-        ),
-        "function": subagent_result,
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "job_id": {
-                    "type": "string",
-                    "description": "The job ID returned by spawn_subagent(background=true)",
-                },
-                "wait": {
-                    "type": "boolean",
-                    "description": "When true, block until the subagent completes before returning",
-                    "default": False,
-                },
-            },
-            "required": ["job_id"],
-        },
-    }
-    send_message_tool_def: Dict[str, Any] = {
-        "name": "subagent_send_message",
-        "description": (
-            "Send a message or updated guidance to a subagent. When the subagent "
-            "is still running, steers it live mid-flight (or queues the update). "
-            "Pass job_id='all' to forward guidance to all currently running subagents. "
-            "When completed, resumes the same stateful subagent with its prior context."
-        ),
-        "function": subagent_send_message,
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "job_id": {"type": "string", "description": "Subagent job_id, or 'all' for every running subagent"},
-                "message": {"type": "string", "description": "Instruction or context update to deliver"},
-                "priority": {"type": "integer", "description": "Steering priority (1=low, 5=normal, 10=high, 20=urgent)", "default": 5},
-                "wait": {"type": "boolean", "description": "When resuming a completed subagent, wait inline if true", "default": False},
-            },
-            "required": ["job_id", "message"],
-        },
-    }
-    list_tool_def: Dict[str, Any] = {
-        "name": "subagent_list",
-        "description": "List subagents spawned in this session with active/total counts and current status.",
-        "function": subagent_list,
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "active_only": {"type": "boolean", "description": "Return only currently running subagents", "default": False},
-            },
-        },
-    }
-    cancel_tool_def: Dict[str, Any] = {
-        "name": "subagent_cancel",
-        "description": "Cancel a running background subagent by job_id.",
-        "function": subagent_cancel,
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "job_id": {"type": "string", "description": "The job_id of the subagent to cancel"},
-            },
-            "required": ["job_id"],
-        },
-    }
 
     return {
         "name": "spawn_subagent",
@@ -956,11 +599,8 @@ def create_subagent_tool(
                 },
                 "background": {
                     "type": "boolean",
-                    "description": (
-                        "When true, run the subagent in the background and return a job_id immediately instead of blocking. "
-                        f"Defaults to {'true' if default_background else 'false'}."
-                    ),
-                    "default": bool(default_background),
+                    "description": "When true, run the subagent in the background (fire-and-forget) and return a job_id immediately instead of blocking. Use subagent_result to collect the result.",
+                    "default": False,
                 },
                 "deliver": {
                     "type": "string",
@@ -969,12 +609,31 @@ def create_subagent_tool(
             },
             "required": ["task"],
         },
-        "result_tool": result_tool_def,
-        "send_message_tool": send_message_tool_def,
-        "list_tool": list_tool_def,
-        "cancel_tool": cancel_tool_def,
-        "companion_tools": [result_tool_def, send_message_tool_def, list_tool_def, cancel_tool_def],
-        "steer_active": steer_active,
+        "result_tool": {
+            "name": "subagent_result",
+            "description": (
+                "Fetch the status or result of a backgrounded subagent "
+                "launched via spawn_subagent(background=true). Pass the "
+                "job_id returned by spawn_subagent. Set wait=true to block "
+                "until the subagent completes."
+            ),
+            "function": subagent_result,
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "job_id": {
+                        "type": "string",
+                        "description": "The job ID returned by spawn_subagent(background=true)",
+                    },
+                    "wait": {
+                        "type": "boolean",
+                        "description": "When true, block until the subagent completes before returning",
+                        "default": False,
+                    },
+                },
+                "required": ["job_id"],
+            },
+        },
     }
 
 def create_batch_tool() -> Dict[str, Any]:

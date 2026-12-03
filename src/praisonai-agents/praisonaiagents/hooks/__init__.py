@@ -89,7 +89,6 @@ __all__ = [
     "ScheduleRemoveInput",
     "JobCompletedInput",
     "PluginLifecycleInput",
-    "SubagentStartInput",
     "SubagentStopInput",
     # Middleware types
     "InvocationContext",
@@ -172,7 +171,6 @@ _LAZY_GROUPS = {
         'ScheduleRemoveInput': ('praisonaiagents.hooks.events', 'ScheduleRemoveInput'),
         'JobCompletedInput': ('praisonaiagents.hooks.events', 'JobCompletedInput'),
         'PluginLifecycleInput': ('praisonaiagents.hooks.events', 'PluginLifecycleInput'),
-        'SubagentStartInput': ('praisonaiagents.hooks.events', 'SubagentStartInput'),
         'SubagentStopInput': ('praisonaiagents.hooks.events', 'SubagentStopInput'),
     },
     'middleware_types': {
