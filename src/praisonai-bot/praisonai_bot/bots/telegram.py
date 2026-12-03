@@ -207,13 +207,16 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
         self._approval_backend = None
         
         # Create adapter-specific registry and register handlers.
-        # A single in-memory callback-payload store is shared between the render
-        # side (render_presentation) and the inbound registry so a reply/select
+        # A single callback-payload store is shared between the render side
+        # (render_presentation) and the inbound registry so a reply/select
         # value too long for Telegram's 64-byte inline-callback cap is persisted
         # under a short ``@<ref>`` on send and resolved back to the exact value
-        # on click, instead of being replaced by an unrecoverable hash.
-        from praisonaiagents.bots import create_registry, InMemoryCallbackPayloadStore
-        self._callback_store = InMemoryCallbackPayloadStore()
+        # on click, instead of being replaced by an unrecoverable hash. The
+        # store is durable (SQLite) so rendered buttons keep working after a
+        # restart or dormancy/wake; it falls back to in-memory if unavailable.
+        from praisonaiagents.bots import create_registry
+        from ._callback_store import build_callback_store
+        self._callback_store = build_callback_store("telegram")
         self._interactive_registry = create_registry(store=self._callback_store)
         self._register_interactive_handlers()
         self._bot_context: Optional[BotContext] = None
