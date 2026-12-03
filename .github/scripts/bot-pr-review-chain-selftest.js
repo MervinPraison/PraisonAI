@@ -47,5 +47,8 @@ assert('human author excluded', !chain.isBotOpenedPr({ user: { login: 'MervinPra
   assert('kickReviewChain posts only coderabbit by default', res.kicked && res.coderabbit && !res.qodo && posted.length === 1 && posted[0] === '@coderabbitai review');
   const res2 = await chain.kickReviewChain(fakeGh, 'MervinPraison', 'PraisonAI', 1, null, [{ user: { login: 'MervinPraison' }, body: '@coderabbitai review' }]);
   assert('kickReviewChain skips when coderabbit already posted', !res2.kicked && res2.reason === 'already_kicked');
+  posted.length = 0;
+  const enabled = await chain.kickReviewChain(fakeGh, 'MervinPraison', 'PraisonAI', 1, null, [], { enableQodo: true });
+  assert('kickReviewChain posts both markers when Qodo is enabled', enabled.kicked && enabled.coderabbit && enabled.qodo && posted.join('|') === '@coderabbitai review|/review');
   process.exit(failed ? 1 : 0);
 })();

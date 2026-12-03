@@ -28,6 +28,7 @@ jobs:
       - name: Find and kick stalled bot PRs
         uses: actions/github-script@v7
         env:
+          ENABLE_QODO_REVIEW: ${{ vars.ENABLE_QODO_REVIEW }}
           PR_NUMBER_INPUT: ${{ github.event.inputs.pr_number }}
         with:
           github-token: ${{ secrets.GH_TOKEN }}
