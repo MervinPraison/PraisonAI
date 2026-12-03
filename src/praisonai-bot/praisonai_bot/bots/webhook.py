@@ -64,7 +64,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Mapping, Optional, TYPE_CHECKING
+from typing import Any, Callable, Dict, List, Mapping, Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from praisonaiagents import Agent
@@ -267,6 +267,7 @@ class WebhookBot:
         # its shared listener. Standalone ``bot start`` never mounts it, so a
         # lone webhook bot with no explicit port still binds a default server.
         self._shared_mounted = False
+        self._on_inbound: Optional[Callable[[], None]] = None
 
         from ._session import build_session_manager
 
@@ -449,6 +450,8 @@ class WebhookBot:
         if route.silent:
             return 200, "OK"
 
+        if self._on_inbound is not None:
+            self._on_inbound()
         try:
             await self._dispatch(route, event, raw_body)
         except Exception:  # noqa: BLE001
