@@ -925,11 +925,6 @@
           "title": "Mode",
           "type": "string"
         },
-        "show_todos": {
-          "default": true,
-          "title": "Show Todos",
-          "type": "boolean"
-        },
         "min_interval": {
           "default": 1.5,
           "title": "Min Interval",
@@ -1012,6 +1007,12 @@
           ],
           "default": null,
           "title": "Activity Phrases"
+        },
+        "show_todos": {
+          "default": false,
+          "description": "Show transient task text for Telegram, Discord, or Slack bot start.",
+          "title": "Show Todos",
+          "type": "boolean"
         }
       },
       "title": "StreamingConfigSchema",

@@ -4464,7 +4464,7 @@ class WebSocketGateway:
                 cursor=session._event_cursor,
             )
             
-            await self._send_to_client(client_id, {
+            hello_reply = {
                 "type": "hello_ok",
                 "protocol": result.protocol,
                 "features": result.features,
@@ -4472,8 +4472,23 @@ class WebSocketGateway:
                 "session_id": result.session_id,
                 "resumed": result.resumed,
                 "cursor": result.cursor,
-            })
-            
+            }
+            # An expired or incomplete replay must still report its gap.
+            if type(since_cursor) is int and since_cursor == result.cursor:
+                hello_reply["sequence"] = session._sequence
+            elif (
+                replay_events
+                and type(since_cursor) is int
+                and replay_events[0].sequence is not None
+                and len(replay_events) == result.cursor - since_cursor
+                and all(
+                    event.data.get("cursor") == cursor
+                    for cursor, event in enumerate(replay_events, start=since_cursor + 1)
+                )
+            ):
+                hello_reply["sequence"] = replay_events[0].sequence - 1
+            await self._send_to_client(client_id, hello_reply)
+
             # Replay missed events if any
             for event in replay_events:
                 await self._send_to_client(client_id, {
@@ -10507,12 +10522,15 @@ class WebSocketGateway:
                 continue
             init_kwargs[key] = value
 
-        streaming = init_kwargs.pop("streaming", None) if callable(getattr(adapter_cls, "configure_streaming", None)) else None
+        streaming = None
+        if callable(getattr(adapter_cls, "configure_streaming", None)):
+            streaming = init_kwargs.pop("streaming", None)
         try:
             adapter = adapter_cls(**init_kwargs)
             if streaming is not None:
                 from praisonai_bot.bots._streaming import StreamingConfig
-                adapter.configure_streaming(StreamingConfig.from_dict(streaming))
+                config = StreamingConfig.from_dict(streaming) if isinstance(streaming, dict) else streaming
+                adapter.configure_streaming(config)
             # Enforce the capability contract on the gateway construction path
             # too (parity with ``Bot._build_adapter``): a declared-but-unbacked
             # ``supports_*`` flag must fail here — recorded as a degraded
@@ -10942,17 +10960,18 @@ class WebSocketGateway:
                             agent,
                         )
 
+                    from functools import partial
                     from praisonai_bot.bots._streaming import DraftStreamer, StreamingMode
 
                     stream_config = bot._streaming_config
-                    streamer = None
                     if stream_config and stream_config.mode != StreamingMode.OFF:
-                        streamer = DraftStreamer(bot, str(chat_id), stream_config,
-                                                 rate_limiter=bot._rate_limiter,
-                                                 platform="telegram",
-                                                 reply_to=str(update.message.message_id),
-                                                 thread_id=str(update.message.message_thread_id)
-                                                 if getattr(update.message, "message_thread_id", None) else None)
+                        send_message = partial(bot.send_message, reply_to=str(update.message.message_id))
+                        if message.thread_id and getattr(update.message, "is_topic_message", False):
+                            send_message = partial(send_message, thread_id=message.thread_id)
+                        streamer = DraftStreamer(
+                            bot, str(chat_id), stream_config,
+                            rate_limiter=bot._rate_limiter, platform="telegram", send_message=send_message,
+                        )
                         await streamer.start()
                         _session_ids["stream_callback"] = streamer.on_event
 
@@ -10983,6 +11002,8 @@ class WebSocketGateway:
                     )
                     if send_result["cancel"]:
                         await streamer.abort()
+                        if ack_ctx:
+                            await bot._ack.clear(ack_ctx, unreact_fn=_tg_unreact)
                         return
                     response = send_result["content"]
                     text = split_media_from_output(response)["text"]

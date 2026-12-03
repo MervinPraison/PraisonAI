@@ -28,6 +28,7 @@ def _emit_subagent_stop(
     depth: int,
     duration_ms: float,
     session_id: Optional[str],
+    job_id: Optional[str],
 ) -> None:
     """Best-effort emit of SUBAGENT_STOP when a subagent reaches a terminal state.
 
@@ -66,6 +67,7 @@ def _emit_subagent_stop(
                 permission_mode=effective_permission_mode,
                 depth=depth,
                 duration_ms=duration_ms,
+                job_id=job_id,
             ),
         )
     except Exception:  # pragma: no cover - observability must never break a subagent
@@ -188,6 +190,7 @@ def create_subagent_tool(
         effective_permission_mode: Optional[str],
         parent_depth: int = 0,
         session_id: Optional[str] = None,
+        job_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Execute the subagent and emit SUBAGENT_STOP on every terminal path.
 
@@ -215,6 +218,7 @@ def create_subagent_tool(
             depth=parent_depth + 1,
             duration_ms=(_time.monotonic() - started) * 1000.0,
             session_id=session_id,
+            job_id=job_id,
         )
         return result
 
@@ -378,9 +382,12 @@ def create_subagent_tool(
             # permission/tool scoping are captured in the closure below so
             # the backgrounded subagent runs under exactly the same
             # constraints as a synchronous one.
+            from uuid import uuid4
+
             from praisonaiagents.background.job_manager import get_job_manager
 
             job_manager = get_job_manager()
+            job_id = uuid4().hex[:12]
 
             def _job() -> Dict[str, Any]:
                 return _run_subagent(
@@ -392,6 +399,7 @@ def create_subagent_tool(
                     effective_permission_mode=effective_permission_mode,
                     parent_depth=parent_depth,
                     session_id=hook_session_id,
+                    job_id=job_id,
                 )
 
             # Capture origin/delivery context so a gateway can route the
@@ -441,8 +449,9 @@ def create_subagent_tool(
                     ):
                         job_on_complete = _messenger_delivery(messenger)
 
-            job_id = job_manager.start_job(
+            job_manager.start_job(
                 _job,
+                job_id=job_id,
                 on_complete=job_on_complete,
                 origin=origin,
             )

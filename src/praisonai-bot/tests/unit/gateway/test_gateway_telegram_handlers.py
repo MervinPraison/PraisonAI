@@ -218,21 +218,30 @@ def test_gateway_telegram_streams_and_sends_final_text_once(fake_ptb, monkeypatc
     from praisonai_bot.bots._streaming import StreamingConfig, StreamingMode
     from praisonaiagents.streaming.events import StreamEvent, StreamEventType
 
-    inbound = SimpleNamespace(sender=SimpleNamespace(user_id="777"), content="hello", thread_id=None)
+    inbound = SimpleNamespace(sender=SimpleNamespace(user_id="777"), content="hello", thread_id="99")
     monkeypatch.setattr(tg_mod, "process_inbound_telegram_message", AsyncMock(return_value=inbound))
 
     async def run():
         bot = TelegramBot(token="123:abc", config=BotConfig(token="123:abc", typing_indicator=False))
         bot.configure_streaming(StreamingConfig(mode=StreamingMode.DRAFT, min_interval=0, show_todos=True))
         bot.send_message = AsyncMock(return_value=SimpleNamespace(message_id="draft"))
-        bot.edit_message = AsyncMock()
+        edited = asyncio.Event()
+
+        async def edit(channel_id, message_id, text):
+            if "Plan" in text:
+                edited.set()
+
+        bot.edit_message = AsyncMock(side_effect=edit)
         bot._rate_limiter = None
         bot._session = MagicMock()
 
         async def chat(*args, stream_callback, **kwargs):
-            await stream_callback(StreamEvent(type=StreamEventType.TODO_UPDATED,
-                metadata={"todos": [{"task": "Plan", "status": "pending"}]}))
-            await asyncio.sleep(1.1)
+            await stream_callback(StreamEvent(
+                type=StreamEventType.TODO_UPDATED,
+                tool_call={"name": "todo_add"},
+                metadata={"todos": [{"id": 1, "task": "Plan", "status": "pending"}]},
+            ))
+            await asyncio.wait_for(edited.wait(), timeout=2)
             return "Answer"
 
         bot._session.chat = AsyncMock(side_effect=chat)
@@ -243,7 +252,7 @@ def test_gateway_telegram_streams_and_sends_final_text_once(fake_ptb, monkeypatc
         try:
             handler = next(h for h in fake_ptb.handlers if isinstance(h, MessageHandler)
                            and h.callback.__name__ == "handle_message")
-            message = MagicMock(voice=None, audio=None, chat_id=4242, message_id=7, message_thread_id=99)
+            message = MagicMock(voice=None, audio=None, chat_id=4242, message_id=7, is_topic_message=True)
             message.chat.type = "private"
             message.chat.id = 4242
             await handler.callback(SimpleNamespace(message=message), None)
@@ -259,6 +268,7 @@ def test_gateway_telegram_streams_and_sends_final_text_once(fake_ptb, monkeypatc
 
 
 def test_telegram_stream_sends_all_chunks_to_original_topic(fake_ptb):
+    from functools import partial
     from praisonai_bot.bots._streaming import DraftStreamer, StreamingConfig, StreamingMode
 
     async def run():
@@ -266,7 +276,10 @@ def test_telegram_stream_sends_all_chunks_to_original_topic(fake_ptb):
         bot._application = fake_ptb
         fake_ptb.bot.send_message = AsyncMock(return_value=SimpleNamespace(message_id=5))
         bot.edit_message = AsyncMock(side_effect=RuntimeError("edit failed"))
-        streamer = DraftStreamer(bot, "4242", StreamingConfig(mode=StreamingMode.DRAFT), reply_to="7", thread_id="99")
+        streamer = DraftStreamer(
+            bot, "4242", StreamingConfig(mode=StreamingMode.DRAFT),
+            send_message=partial(bot.send_message, reply_to="7", thread_id="99"),
+        )
         await streamer.start()
         await streamer.finalize("x" * 5000)
 

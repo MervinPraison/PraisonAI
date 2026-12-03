@@ -228,7 +228,6 @@ class SessionConfigSchema(BaseModel):
 class StreamingConfigSchema(BaseModel):
     """Schema for streaming reply configuration."""
     mode: str = "off"  # off | draft | progress | auto
-    show_todos: bool = True  # Show live todo snapshots when streaming
     min_interval: float = 1.5  # Minimum seconds between edits
     min_delta: int = 120  # Minimum character delta before edit
     placeholder_text: str = "🤔 Thinking..."
@@ -249,6 +248,10 @@ class StreamingConfigSchema(BaseModel):
     # of being silently dropped by the schema. Off by default.
     activity_status: Optional[Dict[str, Any]] = None
     activity_phrases: Optional[Dict[str, str]] = None
+    show_todos: bool = Field(
+        default=False,
+        description="Show transient task text for Telegram, Discord, or Slack bot start.",
+    )
     
     @field_validator("mode")
     @classmethod

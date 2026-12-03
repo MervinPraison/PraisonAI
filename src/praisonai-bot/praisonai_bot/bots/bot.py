@@ -256,13 +256,16 @@ class Bot:
 
         # Merge user kwargs (override defaults)
         init_kwargs.update(self._kwargs)
-        streaming = init_kwargs.pop("streaming", None) if callable(getattr(adapter_cls, "configure_streaming", None)) else None
+        streaming = None
+        if callable(getattr(adapter_cls, "configure_streaming", None)):
+            streaming = init_kwargs.pop("streaming", None)
 
         adapter = adapter_cls(**init_kwargs)
 
         if streaming is not None:
             from ._streaming import StreamingConfig
-            adapter.configure_streaming(StreamingConfig.from_dict(streaming))
+            config = StreamingConfig.from_dict(streaming) if isinstance(streaming, dict) else streaming
+            adapter.configure_streaming(config)
 
         self._verify_capability_contract(adapter)
 

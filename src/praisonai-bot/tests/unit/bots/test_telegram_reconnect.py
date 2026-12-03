@@ -201,3 +201,51 @@ async def test_supervisor_only_resets_backoff_after_stable_run(monkeypatch, upti
 def test_wrapped_telegram_network_error_is_recoverable():
     """PTB's NetworkError is transient even when its message has no known substring."""
     assert resilience.is_recoverable_error(NetworkError("opaque transport failure"), "telegram")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode,is_topic", [("draft", True), ("draft", False), ("off", True)])
+async def test_telegram_reply_delivery_with_and_without_streaming(polling, monkeypatch, mode, is_topic):
+    from praisonaiagents.bots import BotConfig, BotMessage
+    from praisonai_bot.bots import telegram as module
+    from praisonai_bot.bots._streaming import StreamingConfig, StreamingMode
+
+    bot = TelegramBot(token="123:synthetic", config=BotConfig(token="123:synthetic", typing_indicator=False))
+    bot.configure_streaming(StreamingConfig(mode=StreamingMode(mode)))
+    bot._agent = object()
+    bot._rate_limiter = SimpleNamespace(acquire=AsyncMock())
+    response = "😀" * 2200 if mode == "off" else "answer" * 750
+    monkeypatch.setattr(bot._session, "chat", AsyncMock(return_value=response))
+    monkeypatch.setattr(bot._debouncer, "debounce", AsyncMock(return_value=SimpleNamespace(final="help")))
+    message = BotMessage(content="help", thread_id="72")
+    monkeypatch.setattr(module, "process_inbound_telegram_message", AsyncMock(return_value=message))
+    native_message = SimpleNamespace(
+        chat_id=-100, message_id=21, message_thread_id=72, is_topic_message=is_topic,
+        from_user=None, voice=None, audio=None, photo=None, document=None, reply_text=AsyncMock(),
+    )
+    task = asyncio.create_task(bot.start())
+    try:
+        await asyncio.wait_for(polling.ready.wait(), 2)
+        handler = next(h for h in bot._application.handlers
+                       if isinstance(h, MessageHandler) and h.callback.__name__ == "handle_message")
+        telegram_api = bot._application.bot
+        telegram_api.send_message = AsyncMock(return_value=SimpleNamespace(message_id=22))
+        telegram_api.edit_message_text = AsyncMock(side_effect=RuntimeError("cannot edit placeholder"))
+        await handler.callback(SimpleNamespace(message=native_message), None)
+
+        native_message.reply_text.assert_not_awaited()
+        sends = [call.kwargs for call in telegram_api.send_message.await_args_list]
+        if mode == "off":
+            assert len(sends) == 2
+            assert "".join(send["text"] for send in sends) == response
+            assert all(len(send["text"].encode("utf-16-le")) // 2 <= 4096 for send in sends)
+            assert sends[0]["reply_to_message_id"] == 21
+            assert "reply_to_message_id" not in sends[1]
+            telegram_api.edit_message_text.assert_not_awaited()
+            return
+        assert len(sends) == 3
+        assert "".join(send["text"] for send in sends[1:]) == response
+        assert [send.get("message_thread_id") for send in sends] == [72 if is_topic else None] * 3
+    finally:
+        await bot.stop()
+        await asyncio.wait_for(task, 2)

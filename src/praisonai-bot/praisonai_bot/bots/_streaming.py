@@ -11,6 +11,7 @@ import asyncio
 import logging
 import re
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any, Dict, Optional, Protocol, TYPE_CHECKING
@@ -245,7 +246,7 @@ class StreamingConfig:
     # Empty/None => today's behaviour (renders "Running <tool>..."). Phrases are
     # the ONLY text surfaced; tool args/commands/URLs are never interpolated.
     activity_phrases: Optional[Dict[str, str]] = None
-    show_todos: bool = True  # Show agent-maintained todo snapshots during a turn
+    show_todos: bool = False  # Show tasks added during this turn.
     
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "StreamingConfig":
@@ -273,7 +274,6 @@ class StreamingConfig:
         
         return cls(
             mode=mode,
-            show_todos=data.get("show_todos", True),
             min_interval=data.get("min_interval", 1.5),
             min_delta=data.get("min_delta", 120),
             placeholder_text=data.get("placeholder_text", "🤔 Thinking..."),
@@ -286,6 +286,7 @@ class StreamingConfig:
             max_interval=data.get("max_interval", 30.0),
             strip_reasoning_tags=data.get("strip_reasoning_tags", True),
             activity_phrases=activity_phrases,
+            show_todos=data.get("show_todos") is True,
         )
 
 
@@ -359,20 +360,20 @@ class DraftStreamer:
         config: StreamingConfig,
         rate_limiter: Optional[Any] = None,
         platform: str = "",
-        reply_to: Optional[str] = None,
-        thread_id: Optional[str] = None,
+        *,
+        send_message: Optional[Callable[[str, str], Awaitable[Any]]] = None,
     ):
         self._adapter = adapter
         self._channel_id = channel_id
+        self._send_override = send_message
         self._config = config
         self._rate_limiter = rate_limiter
         self._platform = platform
-        self._reply_to = reply_to
-        self._thread_id = thread_id
         
         # State
         self._message_id: Optional[str] = None
         self._content_buffer = ""
+        self._todo_labels: dict[int, str] = {}
         self._todo_lines: list[str] = []
         self._todo_dirty = False
         self._last_edit_time = 0.0
@@ -502,15 +503,12 @@ class DraftStreamer:
         self._last_edit_time = time.monotonic()
         logger.debug("DraftStreamer started, placeholder sent with message_id=%s", self._message_id)
         return self._message_id
-
-    async def _send_message(self, content: str) -> Any:
-        kwargs = {}
-        if self._reply_to is not None:
-            kwargs["reply_to"] = self._reply_to
-        if self._thread_id is not None:
-            kwargs["thread_id"] = self._thread_id
-        return await self._adapter.send_message(self._channel_id, content, **kwargs)
     
+    async def _send_message(self, content: str) -> Any:
+        if self._send_override is not None:
+            return await self._send_override(self._channel_id, content)
+        return await self._adapter.send_message(self._channel_id, content)
+
     async def _push_status_text(self, text: str) -> None:
         """Push a textual status line; skips unchanged lines (no API cost).
 
@@ -568,15 +566,36 @@ class DraftStreamer:
         if event.type == StreamEventType.TODO_UPDATED:
             if not self._config.show_todos or self._config.activity_phrases:
                 return
-            icons = {"pending": "◻️", "in_progress": "⏳", "completed": "✅", "cancelled": "✕"}
-            todos = (event.metadata or {}).get("todos", [])
-            self._todo_lines = [
-                f"{icons.get(todo.get('status'), '◻️')} {todo.get('task', '')}"
+            tool_name = (event.tool_call or {}).get("name")
+            metadata = event.metadata or {}
+            todos = metadata.get("todos", [])
+            if tool_name not in ("todo_add", "todo_update") or not isinstance(todos, list):
+                return
+            if tool_name == "todo_add" and todos and isinstance(todos[-1], dict):
+                # TodoTools appends its new row under the store lock before emitting.
+                todo_id, task = todos[-1].get("id"), todos[-1].get("task")
+                if type(todo_id) is int and isinstance(task, str) and task:
+                    self._todo_labels[todo_id] = task
+            elif tool_name == "todo_update":
+                # Only the explicit rename belongs to this tool call; snapshot labels are shared.
+                update = metadata.get("task_update")
+                if isinstance(update, dict):
+                    todo_id, task = update.get("id"), update.get("task")
+                    if (
+                        type(todo_id) is int and todo_id in self._todo_labels
+                        and isinstance(task, str) and task
+                    ):
+                        self._todo_labels[todo_id] = task
+            icons = {"in_progress": "⏳", "completed": "✅", "cancelled": "✕"}
+            lines = [
+                f"{icons.get(str(todo.get('status')), '◻️')} {self._todo_labels[todo['id']]}"
                 for todo in todos
-                if isinstance(todo, dict) and todo.get('task')
+                if isinstance(todo, dict) and type(todo.get("id")) is int and todo["id"] in self._todo_labels
             ]
-            self._todo_dirty = True
-            await self._schedule_update()
+            if lines != self._todo_lines:
+                self._todo_lines = lines
+                self._todo_dirty = True
+                await self._schedule_update()
 
         elif event.type == StreamEventType.DELTA_TEXT and event.content:
             self._content_buffer += event.content
@@ -618,8 +637,13 @@ class DraftStreamer:
     
     async def _schedule_update(self) -> None:
         """Schedule a throttled update if conditions are met."""
-        if not self._progressive:
-            return  # Progressive edits disabled after repeated flood failures
+        if (
+            self._is_finalized
+            or not self._active
+            or not self._progressive
+            or self._config.mode == StreamingMode.OFF
+        ):
+            return
         if self._pending_update:
             return  # Update already scheduled
             
@@ -657,12 +681,8 @@ class DraftStreamer:
                 await asyncio.sleep(delay)
             await self._perform_update()
             self._pending_update = False
-            if self._todo_dirty and self._progressive:
+            if self._todo_dirty:
                 await self._schedule_update()
-        
-        # Cancel existing update task if any
-        if self._update_task and self._update_task is not asyncio.current_task() and not self._update_task.done():
-            self._update_task.cancel()
         
         # Schedule new update task
         self._update_task = asyncio.create_task(_delayed_update())
@@ -729,14 +749,12 @@ class DraftStreamer:
         content = redact_outbound_text(content, self._adapter)
         if self._todo_lines:
             todos = redact_outbound_text("\n".join(self._todo_lines), self._adapter)
-            if self._text_limit > 0 and _calculate_length(todos + "\n\n" + content, self._length_unit) > self._text_limit:
-                todo_budget = max(0, self._text_limit // 2 - 2)
-                todos = _fit_prefix(todos, todo_budget, self._length_unit)
-                content_budget = self._text_limit - _calculate_length(todos, self._length_unit) - (2 if todos else 0)
-                content = _fit_prefix(content, content_budget, self._length_unit)
+            if self._text_limit > 0:
+                # Keep most of the message budget available for the answer.
+                todos = _fit_prefix(todos, max(0, self._text_limit // 2 - 2), self._length_unit)
             if todos:
-                content = todos + "\n\n" + content
-        
+                content = f"{todos}\n\n{content}"
+
         # Apply text limit if configured
         if self._text_limit > 0 and _calculate_length(content, self._length_unit) > self._text_limit:
             content = _fit_prefix(content, max(1, self._text_limit - 3), self._length_unit) + "..."
@@ -770,7 +788,6 @@ class DraftStreamer:
             self._last_edit_time = time.monotonic()
             self._last_content_length = len(self._content_buffer)
             self._progress_dirty = False
-            self._todo_dirty = self._todo_lines != rendered_todos
             
             logger.debug(
                 "DraftStreamer updated message %s, content_length=%d", 
@@ -778,12 +795,11 @@ class DraftStreamer:
             )
             
         except Exception as e:  # noqa: BLE001 - adapter boundary; classify & back off
-            retry = self._handle_edit_failure(e)
-            self._todo_dirty = self._todo_dirty and (
-                retry or (self._progressive and self._todo_lines != rendered_todos)
-            )
+            self._handle_edit_failure(e)
+        finally:
+            self._todo_dirty = self._todo_lines != rendered_todos
     
-    def _handle_edit_failure(self, err: Exception) -> bool:
+    def _handle_edit_failure(self, err: Exception) -> None:
         """Adaptively back off on recoverable edit failures.
         
         On flood/429/transient errors, widen the edit interval (capped) and
@@ -815,11 +831,11 @@ class DraftStreamer:
                 )
         else:
             logger.warning("DraftStreamer update failed (non-recoverable): %s", err)
-            return False
-        return self._progressive
     
     async def abort(self) -> None:
-        """Stop pending updates and remove the placeholder without a final reply."""
+        """Stop pending updates and clear the draft without sending an answer."""
+        if self._is_finalized:
+            return
         self._is_finalized = True
         if self._update_task and not self._update_task.done():
             self._update_task.cancel()
@@ -827,10 +843,13 @@ class DraftStreamer:
                 await self._update_task
             except asyncio.CancelledError:
                 pass
-        if self._message_id and not self._status_text_only:
-            await self._adapter.delete_message(self._channel_id, self._message_id)
-        elif self._status_text_only and self._last_status_text:
-            await self._adapter.set_status_text(self._channel_id, "")
+        try:
+            if self._status_text_only and self._last_status_text:
+                await self._adapter.set_status_text(self._channel_id, "")
+            elif self._message_id and not self._status_text_only:
+                await self._adapter.delete_message(self._channel_id, self._message_id)
+        except Exception as exc:
+            logger.debug("DraftStreamer cleanup failed: %s", exc)
 
     async def finalize(self, final_content: str) -> None:
         """Finalize with the complete response content."""

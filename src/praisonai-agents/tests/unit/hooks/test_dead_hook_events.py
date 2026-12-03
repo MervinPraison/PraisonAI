@@ -165,6 +165,8 @@ def test_subagent_stop_fires_when_a_subagent_completes(fresh_default_registry):
     assert len(seen) == 1, "SUBAGENT_STOP hook never fired when the subagent finished"
     assert seen[0].agent_name == "helper"
     assert seen[0].session_id == "explicit-session"
+    assert seen[0].job_id is None
+    assert "job_id" not in seen[0].to_dict()
     assert seen[0].task == "summarise the log"
     assert seen[0].success is True
     assert seen[0].event_name == HookEvent.SUBAGENT_STOP.value
@@ -193,10 +195,14 @@ def test_subagent_stop_fires_when_a_subagent_fails(fresh_default_registry):
     assert "subagent exploded" in (seen[0].error or "")
 
 
-def test_subagent_stop_fires_for_a_background_subagent(fresh_default_registry):
+def test_subagent_stop_fires_for_a_background_subagent(fresh_default_registry, monkeypatch):
     from types import SimpleNamespace
 
     from praisonaiagents.agent.tool_execution import _active_turn_cancel
+    from praisonaiagents.background import job_manager
+
+    manager = job_manager.BackgroundJobManager()
+    monkeypatch.setattr(job_manager, "get_job_manager", lambda: manager)
 
     seen = []
     fresh_default_registry.register_function(
@@ -213,16 +219,20 @@ def test_subagent_stop_fires_for_a_background_subagent(fresh_default_registry):
 
     spawn = _subagent_tool(lambda **kw: _Agent())
     parent = SimpleNamespace(session_id=lambda: "parent-session")
-    token = _active_turn_cancel.set((parent, None))
     try:
-        handle = spawn(task="background work", background=True)
+        token = _active_turn_cancel.set((parent, None))
+        try:
+            handle = spawn(task="background work", background=True)
+        finally:
+            _active_turn_cancel.reset(token)
+        spawn._subagent_result(handle["job_id"], wait=True)
     finally:
-        _active_turn_cancel.reset(token)
-    collect = spawn._subagent_result
-    collect(handle["job_id"], wait=True)
+        manager.shutdown()
 
     assert len(seen) == 1, "SUBAGENT_STOP never fired for a background subagent"
     assert seen[0].session_id == "parent-session"
+    assert seen[0].job_id == handle["job_id"]
+    assert seen[0].to_dict()["job_id"] == handle["job_id"]
     assert seen[0].task == "background work"
     assert seen[0].success is True
 

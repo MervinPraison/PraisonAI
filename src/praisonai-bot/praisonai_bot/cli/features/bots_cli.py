@@ -21,6 +21,8 @@ import os
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, NoReturn, Optional
 
+from praisonai_bot.bots._streaming import StreamingConfig
+
 logger = logging.getLogger(__name__)
 
 
@@ -144,7 +146,6 @@ class BotCapabilities:
     # Streaming
     stream: bool = False  # Enable progressive streaming responses
     stream_edit_interval: int = 700  # Minimum interval between message edits (ms)
-    streaming_options: Optional[Dict[str, Any]] = None
     
     # Group behavior
     group_policy: str = "mention_only"  # respond_all, mention_only, command_only
@@ -166,6 +167,7 @@ class BotCapabilities:
     # Session
     session_id: Optional[str] = None
     user_id: Optional[str] = None
+    streaming_config: Optional[StreamingConfig] = None
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary."""
@@ -311,7 +313,6 @@ class BotHandler:
             auto_approve=agent_config_dict.get("auto_approve", False),
             stream=channel.streaming.mode != "off" if channel.streaming else False,
             stream_edit_interval=int(channel.streaming.min_interval * 1000) if channel.streaming else 700,
-            streaming_options=channel.streaming.model_dump() if channel.streaming else None,
             group_policy=channel.group_policy,
             allow_silence=channel.allow_silence,
             silence_token=channel.silence_token,
@@ -321,6 +322,9 @@ class BotHandler:
             bot_loop_protection=getattr(channel, "bot_loop_protection", None),
         )
         
+        if channel.streaming and channel.streaming.show_todos and capabilities.stream:
+            capabilities.streaming_config = StreamingConfig.from_dict(channel.streaming.model_dump())
+
         # Start bot based on platform
         if platform == "telegram":
             self.start_telegram(
@@ -451,8 +455,8 @@ class BotHandler:
             _fail(f"Error: Bot adapter import failed. {e}")
 
         kwargs: Dict[str, Any] = dict(extra)
-        if capabilities and capabilities.streaming_options is not None:
-            kwargs["streaming"] = capabilities.streaming_options
+        if capabilities and capabilities.streaming_config is not None:
+            kwargs.setdefault("streaming", capabilities.streaming_config)
         if channel is not None:
             # Forward the validated channel's adapter-specific configuration so
             # a ``bot start`` YAML routed through this generic facade reaches the
@@ -545,10 +549,9 @@ class BotHandler:
         )
         
         bot = TelegramBot(token=token, agent=agent, config=bot_config)
-        if capabilities and capabilities.streaming_options is not None:
-            from praisonai_bot.bots._streaming import StreamingConfig
-            bot.configure_streaming(StreamingConfig.from_dict(capabilities.streaming_options))
         
+        if capabilities and capabilities.streaming_config is not None:
+            bot.configure_streaming(capabilities.streaming_config)
         self._print_startup_info("Telegram", capabilities, policy_applied=True)
         
         _run_bot(bot)
@@ -601,10 +604,9 @@ class BotHandler:
         )
         
         bot = DiscordBot(token=token, agent=agent, config=bot_config)
-        if capabilities and capabilities.streaming_options is not None:
-            from praisonai_bot.bots._streaming import StreamingConfig
-            bot.configure_streaming(StreamingConfig.from_dict(capabilities.streaming_options))
         
+        if capabilities and capabilities.streaming_config is not None:
+            bot.configure_streaming(capabilities.streaming_config)
         self._print_startup_info("Discord", capabilities, policy_applied=True)
         
         _run_bot(bot)
@@ -682,10 +684,9 @@ class BotHandler:
         )
         
         bot = SlackBot(token=token, app_token=app_token, agent=agent, config=bot_config)
-        if capabilities and capabilities.streaming_options is not None:
-            from praisonai_bot.bots._streaming import StreamingConfig
-            bot.configure_streaming(StreamingConfig.from_dict(capabilities.streaming_options))
         
+        if capabilities and capabilities.streaming_config is not None:
+            bot.configure_streaming(capabilities.streaming_config)
         self._print_startup_info("Slack", capabilities, policy_applied=True)
         
         _run_bot(bot)
