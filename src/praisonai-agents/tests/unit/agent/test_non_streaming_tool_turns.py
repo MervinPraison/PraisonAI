@@ -172,6 +172,46 @@ async def test_guardrail_retry_appends_its_own_tool_turns(tmp_path, monkeypatch,
     ]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_async", [False, True], ids=["sync", "async"])
+async def test_second_guardrail_retry_replays_each_tool_round_once(tmp_path, monkeypatch, as_async):
+    """A retry that runs a tool is replayed exactly once by the next retry."""
+    def validate(output):
+        return (True, output) if output.raw == "Correct" else (False, "Try again")
+
+    client = _ScriptedClient(
+        _response(call_id="first", order_id="41"), _response("Wrong"),
+        _response(call_id="second", order_id="42"), _response("Still wrong"),
+        _response("Correct"),
+    )
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    agent = _agent(
+        client, "guardrail-twice", store,
+        guardrails=GuardrailConfig(validator=validate, max_retries=2),
+    )
+    monkeypatch.setattr(agent, "_guardrail_retry_delay", lambda attempt: 0)
+
+    assert await _chat(agent, "Where is order 42?", as_async) == "Correct"
+    second_retry = client.requests[-1]
+    assert [msg["role"] for msg in second_retry if msg["role"] != "system"] == [
+        "user",
+        "assistant", "tool", "assistant", "user",
+        "assistant", "tool", "assistant", "user",
+    ]
+    assert [msg["tool_call_id"] for msg in second_retry if msg["role"] == "tool"] == [
+        "first", "second",
+    ]
+
+    for history in (agent.chat_history, store.get_chat_history("guardrail-twice")):
+        assert [msg["role"] for msg in history] == [
+            "user", "assistant", "tool", "assistant", "tool", "assistant",
+        ]
+        assert [msg["tool_call_id"] for msg in history if msg["role"] == "tool"] == [
+            "first", "second",
+        ]
+        assert history[-1]["content"] == "Correct"
+
+
 def test_sync_reflection_persists_the_tool_exchange(tmp_path):
     client = _ScriptedClient(_response(call_id="reflected"), _response("Found order 42."))
     parsed = SimpleNamespace(reflection="Looks good", satisfactory="yes")
