@@ -328,7 +328,7 @@ def test_run_server_publishes_the_public_bind_host(monkeypatch):
     """The bind host the auth guard reads must reflect the --public override."""
     call_mod = pytest.importorskip("praisonai.api.call")
 
-    monkeypatch.setattr(call_mod, "OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     monkeypatch.setattr(call_mod, "setup_public_url", lambda port: "https://example.ngrok.app")
     monkeypatch.delenv("PRAISONAI_CALL_BIND_HOST", raising=False)
     # A public bind needs CALL_SERVER_TOKEN; without it run_server refuses to start.

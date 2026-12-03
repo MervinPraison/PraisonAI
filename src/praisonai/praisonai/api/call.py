@@ -26,20 +26,41 @@ def _maybe_load_dotenv() -> None:
     ``.env`` at import time surprises callers who deliberately unset variables
     and makes test isolation harder. Opt in with
     ``PRAISONAI_CALL_LOAD_DOTENV=true`` (or run the ``praisonai call`` CLI which
-    enables it explicitly).
+    enables it explicitly). Called from :func:`build_call_app`, never at import.
     """
     if os.getenv("PRAISONAI_CALL_LOAD_DOTENV", "").lower() == "true":
         from dotenv import find_dotenv, load_dotenv
         load_dotenv(find_dotenv(usecwd=True))
 
 
-_maybe_load_dotenv()
+# Configuration — read from the environment on every use so a host that
+# rotates secrets or loads ``.env`` after import sees the current values.
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, str(default)))
+    except ValueError:
+        logger.warning("Invalid %s=%r; using %d", name, os.getenv(name), default)
+        return default
 
-# Configuration
-OPENAI_API_KEY = os.getenv('OPENAI_API_KEY')  # requires OpenAI Realtime API Access
-PORT = int(os.getenv('PORT', 8090))
-NGROK_AUTH_TOKEN = os.getenv('NGROK_AUTH_TOKEN')
-PUBLIC = os.getenv('PUBLIC', 'false').lower() == 'true'
+
+def _openai_api_key() -> Optional[str]:
+    return os.getenv('OPENAI_API_KEY')  # requires OpenAI Realtime API Access
+
+
+def _call_server_token() -> Optional[str]:
+    return os.getenv('CALL_SERVER_TOKEN')
+
+
+# Legacy module constants, now resolved live through module ``__getattr__``.
+_LEGACY_ENV_ATTRS = {
+    "OPENAI_API_KEY": _openai_api_key,
+    "PORT": lambda: _env_int('PORT', 8090),
+    "NGROK_AUTH_TOKEN": lambda: os.getenv('NGROK_AUTH_TOKEN'),
+    "PUBLIC": lambda: os.getenv('PUBLIC', 'false').lower() == 'true',
+    "CALL_SERVER_TOKEN": _call_server_token,
+    "MAX_CONCURRENT_CONNECTIONS": lambda: _env_int('MAX_CONCURRENT_CONNECTIONS', 5),
+    "MAX_REQUESTS_PER_WINDOW": lambda: _env_int('MAX_REQUESTS_PER_WINDOW', 100),
+}
 
 
 def _resolve_realtime_endpoint():
@@ -53,7 +74,7 @@ def _resolve_realtime_endpoint():
       - ``PRAISONAI_REALTIME_API_KEY`` bearer key (falls back to OPENAI_API_KEY)
     """
     explicit_url = os.getenv('PRAISONAI_REALTIME_URL')
-    api_key = os.getenv('PRAISONAI_REALTIME_API_KEY') or OPENAI_API_KEY
+    api_key = os.getenv('PRAISONAI_REALTIME_API_KEY') or _openai_api_key()
     if explicit_url:
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         if "openai.com" in explicit_url:
@@ -88,9 +109,6 @@ LOG_EVENT_TYPES = [
 ]
 
 # Security and Rate Limiting
-CALL_SERVER_TOKEN = os.getenv('CALL_SERVER_TOKEN')
-MAX_CONCURRENT_CONNECTIONS = int(os.getenv('MAX_CONCURRENT_CONNECTIONS', '5'))
-MAX_REQUESTS_PER_WINDOW = int(os.getenv('MAX_REQUESTS_PER_WINDOW', '100'))
 RATE_LIMIT_WINDOW = 3600
 
 # One-shot, short-lived session tokens handed to the Twilio media-stream client
@@ -247,29 +265,6 @@ def _tokens_match(provided: Optional[str], expected: Optional[str]) -> bool:
     return hmac.compare_digest(provided, expected)
 
 
-def _refresh_env_globals() -> None:
-    """Re-read env-derived config into module globals.
-
-    These globals are captured once at import. When ``.env`` is loaded later
-    (e.g. explicitly in ``main()``), the request-time handlers would otherwise
-    keep reading the stale import-time values. Refreshing them keeps a
-    ``.env``-only ``OPENAI_API_KEY`` / ``CALL_SERVER_TOKEN`` / rate-limit
-    working, matching the pre-existing import-time ``load_dotenv`` behaviour.
-    """
-    global OPENAI_API_KEY, PORT, NGROK_AUTH_TOKEN, PUBLIC
-    global CALL_SERVER_TOKEN, MAX_CONCURRENT_CONNECTIONS, MAX_REQUESTS_PER_WINDOW
-    OPENAI_API_KEY = os.getenv('OPENAI_API_KEY')
-    PORT = int(os.getenv('PORT', 8090))
-    NGROK_AUTH_TOKEN = os.getenv('NGROK_AUTH_TOKEN')
-    PUBLIC = os.getenv('PUBLIC', 'false').lower() == 'true'
-    CALL_SERVER_TOKEN = os.getenv('CALL_SERVER_TOKEN')
-    MAX_CONCURRENT_CONNECTIONS = int(os.getenv('MAX_CONCURRENT_CONNECTIONS', '5'))
-    MAX_REQUESTS_PER_WINDOW = int(os.getenv('MAX_REQUESTS_PER_WINDOW', '100'))
-    # The included n8n invoke router now live-reads CALL_SERVER_TOKEN from the
-    # environment per request (agent_invoke._call_server_token), so no
-    # cross-module reach-in is needed to keep its auth consistent.
-
-
 # Set up logging
 logger = logging.getLogger(__name__)
 log_level = os.getenv("LOGLEVEL", "INFO").upper()
@@ -352,6 +347,7 @@ def build_call_app(*, load_local_tools: bool = False):
     """
     from fastapi import FastAPI
 
+    _maybe_load_dotenv()
     app = FastAPI()
     state = CallAppState()
     app.state.call_state = state
@@ -386,6 +382,8 @@ def __getattr__(name):
         if _app is None:
             _app = build_call_app()
         return _app
+    if name in _LEGACY_ENV_ATTRS:
+        return _LEGACY_ENV_ATTRS[name]()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -435,7 +433,8 @@ async def handle_incoming_call(request):
     from fastapi.responses import HTMLResponse
     from twilio.twiml.voice_response import VoiceResponse, Connect
 
-    if not CALL_SERVER_TOKEN:
+    server_token = _call_server_token()
+    if not server_token:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="CALL_SERVER_TOKEN is not configured",
@@ -455,7 +454,7 @@ async def handle_incoming_call(request):
                     token = decoded
             except Exception:
                 pass
-    if not _tokens_match(token, CALL_SERVER_TOKEN):
+    if not _tokens_match(token, server_token):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Unauthorized")
 
     # Build the outbound stream URL from server config, NEVER from
@@ -506,14 +505,15 @@ async def handle_media_stream(websocket):
     #    carried in the URL. Header-supplied secrets are compared in constant
     #    time. Absent a session token, a valid header token is accepted for
     #    direct/back-compat callers.
-    if not CALL_SERVER_TOKEN:
+    server_token = _call_server_token()
+    if not server_token:
         await websocket.close(code=4003, reason="CALL_SERVER_TOKEN not configured")
         return
     state = websocket.app.state.call_state
     session_token = websocket.query_params.get("session")
     header_token = websocket.headers.get("x-call-token")
     authorized = state.consume_stream_token(session_token or "") or _tokens_match(
-        header_token, CALL_SERVER_TOKEN
+        header_token, server_token
     )
     if not authorized:
         await websocket.close(code=4003, reason="Unauthorized")
@@ -525,7 +525,7 @@ async def handle_media_stream(websocket):
     now = time.time()
     async with state.ips_lock:
         window = state.touch_ip(client_ip, now)
-        if len(window) >= MAX_REQUESTS_PER_WINDOW:
+        if len(window) >= _env_int('MAX_REQUESTS_PER_WINDOW', 100):
             await websocket.close(code=4029, reason="Rate limit exceeded")
             return
         state.record_ip(client_ip, window, now)
@@ -533,7 +533,7 @@ async def handle_media_stream(websocket):
     # 3. Connection Limiting — atomically check-and-increment under the lock so
     #    MAX_CONCURRENT_CONNECTIONS is never over-committed.
     async with state.conn_lock:
-        if state.active_connections >= MAX_CONCURRENT_CONNECTIONS:
+        if state.active_connections >= _env_int('MAX_CONCURRENT_CONNECTIONS', 5):
             await websocket.close(code=1013, reason="Server busy")
             return
         state.active_connections += 1
@@ -695,8 +695,9 @@ async def send_session_update(state, openai_ws):
 def setup_public_url(port):
     from pyngrok import ngrok, conf
 
-    if NGROK_AUTH_TOKEN:
-        conf.get_default().auth_token = NGROK_AUTH_TOKEN
+    ngrok_token = os.getenv('NGROK_AUTH_TOKEN')
+    if ngrok_token:
+        conf.get_default().auth_token = ngrok_token
     public_url = ngrok.connect(addr=str(port)).public_url
     print(f"Praison AI Voice URL: {public_url}")
     return public_url
@@ -705,7 +706,7 @@ def run_server(port: int, host: str = "127.0.0.1", use_public: bool = False):
     """Run the FastAPI server using uvicorn."""
     import uvicorn
 
-    if not OPENAI_API_KEY:
+    if not _openai_api_key():
         raise ValueError('Missing the OpenAI API key. Please set it in the .env file or configure it through the GUI.')
     
     if use_public:
@@ -723,7 +724,7 @@ def run_server(port: int, host: str = "127.0.0.1", use_public: bool = False):
 
     # ngrok / 0.0.0.0 expose the call webhook; it is gated by CALL_SERVER_TOKEN.
     require_bind_token(
-        host, os.getenv("CALL_SERVER_TOKEN"), server="Praison AI Call Server",
+        host, _call_server_token(), server="Praison AI Call Server",
         hint="Set CALL_SERVER_TOKEN",
     )
     os.environ["PRAISONAI_CALL_BIND_HOST"] = host
@@ -737,13 +738,11 @@ def main(args=None):
     """Run the Praison AI Call Server."""
     # The ``praisonai call`` entry point runs a real server, so honour the
     # user's ``.env`` here (explicit run-time load, not an import-time side
-    # effect). Module globals were captured at import — before this load — so
-    # refresh the ones consumed at request time, otherwise a ``.env``-only
-    # ``OPENAI_API_KEY``/``CALL_SERVER_TOKEN``/rate-limit would be ignored.
+    # effect). Config is read live from the environment, so values loaded here
+    # are seen at request time.
     from dotenv import find_dotenv, load_dotenv
     load_dotenv(find_dotenv(usecwd=True))
-    _refresh_env_globals()
-    default_port = int(os.getenv('PORT', PORT))
+    default_port = _env_int('PORT', 8090)
     use_public_env = os.getenv('PUBLIC', 'false').lower() == 'true'
 
     parser = argparse.ArgumentParser(description="Run the Praison AI Call Server.")

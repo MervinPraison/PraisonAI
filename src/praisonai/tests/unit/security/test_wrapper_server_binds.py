@@ -66,7 +66,7 @@ def test_agentos_uses_shared_guard_and_keeps_runtime_error():
 def test_call_server_public_bind_needs_call_server_token(monkeypatch):
     from praisonai.api import call
 
-    monkeypatch.setattr(call, "OPENAI_API_KEY", "sk-test", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     with patch("uvicorn.run") as run:
         with pytest.raises(ValueError, match="CALL_SERVER_TOKEN"):
             call.run_server(port=1, host="0.0.0.0")
