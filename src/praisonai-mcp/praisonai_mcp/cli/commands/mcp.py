@@ -301,12 +301,35 @@ def mcp_import(
         output.print_info(f"Skipped {len(skipped)} existing server(s) (use --overwrite): {', '.join(skipped)}")
 
 
+def _stored_bearer(name: str, server) -> Optional[Dict[str, str]]:
+    """Return the ``mcp auth`` bearer for ``server`` as a header, mirroring ``mcp sync``.
+
+    An explicit ``Authorization`` header or ``oauth = false`` wins, and the
+    token is only used for the URL it was issued for (refreshed if expired).
+    """
+    hdrs = getattr(server, "headers", None) or {}
+    if getattr(server, "oauth", None) is False or any(k.lower() == "authorization" for k in hdrs):
+        return None
+    from praisonaiagents.paths import get_mcp_auth_path
+
+    if not get_mcp_auth_path().is_file():
+        return None
+    from praisonaiagents.mcp.oauth_provider import MCPOAuthProvider
+
+    token = MCPOAuthProvider(mcp_name=name, server_url=server.url, open_browser=False).get_valid_token()
+    return {"Authorization": f"Bearer {token}"} if token else None
+
+
 @app.command("test")
 def mcp_test(
     name: str = typer.Argument(..., help="Server name to test"),
     timeout: float = typer.Option(10.0, "--timeout", "-t", help="Timeout in seconds"),
 ):
-    """Test an MCP server connection using a real initialize + tools/list handshake."""
+    """Test an MCP server connection using a real initialize + tools/list handshake.
+
+    Remote servers use the token saved by ``praisonai mcp auth`` unless the
+    config sets an explicit ``Authorization`` header.
+    """
     _require_code()
     MCPRemoteConfig = configuration_schema().MCPRemoteConfig
     output = get_output_controller()
@@ -321,17 +344,19 @@ def mcp_test(
     from praisonai_mcp.connect import probe
     from praisonai_mcp.connect.catalog import ServerSpec
 
+    auth = None
     if isinstance(server, MCPRemoteConfig) or bool(getattr(server, "url", None)):
         output.print_info(f"Testing remote MCP server: {name}")
         output.print(f"  URL: {server.url}")
         hdrs = dict(server.headers) if getattr(server, "headers", None) else None
         spec = ServerSpec(name=name, url=server.url, headers=hdrs)
+        auth = _stored_bearer(name, server)
     else:
         output.print_info(f"Testing local MCP server: {name}")
         output.print(f"  Command: {server.command} {' '.join(server.args)}")
         spec = ServerSpec(name=name, command=server.command, args=tuple(server.args or ()))
 
-    result = probe.verify(spec, timeout=timeout)
+    result = probe.verify(spec, timeout=timeout, headers=auth)
     if result.ok:
         if output.is_json_mode:
             output.print_json({"name": name, "status": "ok", "tools": result.tools, "server": result.server})
