@@ -443,7 +443,7 @@ class GatewayClient:
         reply_type = data.get("type")
         
         if reply_type == "hello_ok":
-            self._adopt_hello(data)
+            self._adopt_hello(data, resume_fields)
         
         elif reply_type == "hello_error":
             # Modern gateway rejected the hello: classify terminal vs transient
@@ -463,12 +463,21 @@ class GatewayClient:
         
         elif reply_type == "joined":
             # Older gateway answered the hello frame with a bare joined reply.
-            self._adopt_legacy_join(data)
+            self._adopt_legacy_join(data, resume_fields)
         
         else:
             raise ConnectionError(f"Unexpected handshake reply: {reply_type}")
     
-    def _adopt_hello(self, data: Dict[str, Any]) -> None:
+    def _adopt_replay_cursor(
+        self, session_id: Optional[str], server_cursor: int, resume_fields: Dict[str, Any]
+    ) -> None:
+        self._session_id = session_id
+        self._cursor = server_cursor
+        # A resume acknowledgement arrives before the replay or snapshot.
+        if session_id and session_id == resume_fields.get("session_id"):
+            self._cursor = resume_fields.get("since", server_cursor)
+
+    def _adopt_hello(self, data: Dict[str, Any], resume_fields: Dict[str, Any]) -> None:
         """Adopt a negotiated ``hello_ok`` manifest (features + policy)."""
         hello = HelloResult(
             protocol=data.get("protocol", PROTOCOL_VERSION),
@@ -478,8 +487,7 @@ class GatewayClient:
             resumed=data.get("resumed", False),
             cursor=data.get("cursor", 0),
         )
-        self._session_id = hello.session_id
-        self._cursor = hello.cursor
+        self._adopt_replay_cursor(hello.session_id, hello.cursor, resume_fields)
         self._sequence = data.get("sequence", 0)
         self._expected_sequence = self._sequence + 1
         self._protocol_version = hello.protocol
@@ -515,7 +523,7 @@ class GatewayClient:
         if data.get("type") in ("error", "hello_error"):
             self._raise_for_connect_error(data, context="Join")
         elif data.get("type") == "joined":
-            self._adopt_legacy_join(data)
+            self._adopt_legacy_join(data, resume_fields)
         else:
             raise ConnectionError(f"Unexpected join reply: {data.get('type')}")
     
@@ -566,10 +574,9 @@ class GatewayClient:
         # No structured code at all: transient by default.
         raise ConnectionError(f"{context} failed: {error_msg}")
     
-    def _adopt_legacy_join(self, data: Dict[str, Any]) -> None:
+    def _adopt_legacy_join(self, data: Dict[str, Any], resume_fields: Dict[str, Any]) -> None:
         """Adopt a bare legacy ``joined`` reply (no features/policy manifest)."""
-        self._session_id = data.get("session_id")
-        self._cursor = data.get("cursor", 0)
+        self._adopt_replay_cursor(data.get("session_id"), data.get("cursor", 0), resume_fields)
         self._sequence = data.get("sequence", 0)
         self._expected_sequence = self._sequence + 1
         self._protocol_version = data.get("protocol_version", PROTOCOL_VERSION)

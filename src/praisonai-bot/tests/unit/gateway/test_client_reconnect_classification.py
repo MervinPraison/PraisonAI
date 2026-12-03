@@ -103,6 +103,39 @@ def _client_with_response(monkeypatch, response: dict) -> GatewayClient:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reply_type,server_cursor", [("hello_ok", 9), ("joined", 9), ("hello_ok", 2)])
+async def test_reconnect_retries_from_last_consumed_cursor(monkeypatch, reply_type, server_cursor):
+    client = _client_with_response(
+        monkeypatch, {"type": reply_type, "session_id": "session", "cursor": server_cursor, "sequence": 21}
+    )
+    client._session_id = "session"
+    client._cursor = 4
+
+    await client._connect_once()
+    # This socket drops after the handshake, before replay or snapshot arrives.
+    await client._ws.close()
+    await client._connect_once()
+    assert json.loads(client._ws.sent[0])["since"] == 4
+
+    if server_cursor > 4:
+        event = GatewayEvent(type="status", sequence=22, data={"cursor": 5})
+        frame = {"type": "replay", "event": event.to_dict()}
+        consumed_cursor = 5
+    else:
+        frame = {"type": "snapshot", "state": {"event_cursor": server_cursor, "sequence": 21}}
+        consumed_cursor = server_cursor
+
+    async def receive_last_frame():
+        await client._ws.close()
+        return json.dumps(frame)
+
+    monkeypatch.setattr(client._ws, "recv", receive_last_frame)
+    await client._receive_loop()
+    await client._connect_once()
+    assert json.loads(client._ws.sent[0])["since"] == consumed_cursor
+
+
+@pytest.mark.asyncio
 async def test_terminal_auth_error_raises_gateway_connect_error(monkeypatch):
     client = _client_with_response(
         monkeypatch,
