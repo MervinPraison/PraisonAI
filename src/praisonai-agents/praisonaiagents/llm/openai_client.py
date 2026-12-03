@@ -2473,11 +2473,17 @@ class OpenAIClient:
                         # Already an OpenAI object, keep as is
                         serializable_tool_calls.append(tc)
                 
-                messages.append({
+                assistant_message = {
                     "role": "assistant", 
                     "content": final_response.choices[0].message.content,
                     "tool_calls": serializable_tool_calls
-                })
+                }
+                # Thinking-mode providers (e.g. DeepSeek) reject the next
+                # request unless the reasoning they returned is passed back.
+                returned_reasoning = getattr(final_response.choices[0].message, "reasoning_content", None)
+                if returned_reasoning:
+                    assistant_message["reasoning_content"] = returned_reasoning
+                messages.append(assistant_message)
                 
                 # Collect media-bearing follow-ups to flush after all tool
                 # replies for this turn (keeps tool replies consecutive).
@@ -2756,11 +2762,17 @@ class OpenAIClient:
                             # Already an OpenAI object, keep as is
                             serializable_tool_calls.append(tc)
                     
-                    messages.append({
+                    assistant_message = {
                         "role": "assistant", 
                         "content": final_response.choices[0].message.content,
                         "tool_calls": serializable_tool_calls
-                    })
+                    }
+                    # Thinking-mode providers (e.g. DeepSeek) reject the next
+                    # request unless the reasoning they returned is passed back.
+                    returned_reasoning = getattr(final_response.choices[0].message, "reasoning_content", None)
+                    if returned_reasoning:
+                        assistant_message["reasoning_content"] = returned_reasoning
+                    messages.append(assistant_message)
                     
                     # Collect media-bearing follow-ups to flush after all tool
                     # replies for this turn (keeps tool replies consecutive).
