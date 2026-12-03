@@ -1895,7 +1895,9 @@ class BotOS:
             # retain ordinary interpolation and their original value shapes.
             resolved = {}
             for key, value in plat_cfg.items():
-                if key in ("token", "app_token", "verify_token") and value is not None:
+                if key in (
+                    "token", "app_token", "verify_token", "app_secret", "signing_secret",
+                ) and value is not None:
                     value = _resolve_platform_value(plat_name, key, value)
                     if value is None:
                         break

@@ -227,12 +227,22 @@ class TestBotOSFromConfigEnhanced:
         path.write_text(yaml.dump({
             "platforms": {
                 "telegram": {"token": {"source": "file", "id": str(secret)}},
+                "whatsapp": {
+                    "token": "whatsapp-token",
+                    "app_secret": {"source": "file", "id": str(secret)},
+                },
+                "linear": {
+                    "token": "linear-token",
+                    "signing_secret": {"source": "file", "id": str(secret)},
+                },
             },
         }))
         from praisonai_bot.bots.botos import BotOS
 
-        bot = BotOS.from_config(str(path)).get_bot("telegram")
-        assert bot.token == "file-token-123"
+        botos = BotOS.from_config(str(path))
+        assert botos.get_bot("telegram").token == "file-token-123"
+        assert botos.get_bot("whatsapp")._kwargs["app_secret"] == "file-token-123"
+        assert botos.get_bot("linear")._kwargs["signing_secret"] == "file-token-123"
 
     def test_missing_env_token_not_passed_literally(self, tmp_path, monkeypatch, caplog):
         """An unset ${VAR} token never reaches the SDK as the literal '${VAR}' (#6809)."""
