@@ -4762,6 +4762,7 @@ Respond with ONLY a valid JSON tool call in this format:
 
                         # Ollama can reference an earlier result in the same batch.
                         parallel_results = {}
+                        tool_timeout_ms = getattr(self, "tool_timeout_ms", None)
                         if parallel_tool_calls and not self._is_ollama_provider():
                             batch = []
                             batch_indices = []
@@ -4772,7 +4773,7 @@ Respond with ONLY a valid JSON tool call in this format:
                                 batch.append(ToolCall(name, args, call_id, iteration_index=iteration_count))
                                 batch_indices.append(index)
                             results = create_tool_call_executor(parallel=True).execute_batch(
-                                batch, dispatch_tool, timeout_ms=self.tool_timeout_ms,
+                                batch, dispatch_tool, timeout_ms=tool_timeout_ms,
                                 cancel_token=cancel_token,
                             )
                             parallel_results = dict(zip(batch_indices, results))
@@ -4807,11 +4808,11 @@ Respond with ONLY a valid JSON tool call in this format:
                                 if index in parallel_results:
                                     self._register_deferred_if_any(parallel_results[index])
                                     tool_result = parallel_results[index].result
-                                elif self.tool_timeout_ms and self.tool_timeout_ms > 0:
+                                elif tool_timeout_ms and tool_timeout_ms > 0:
                                     executed = run_single_tool_call(
                                         ToolCall(function_name, arguments, tool_call_id,
                                                  is_ollama, iteration_count),
-                                        dispatch_tool, timeout_ms=self.tool_timeout_ms,
+                                        dispatch_tool, timeout_ms=tool_timeout_ms,
                                         cancel_token=cancel_token,
                                     )
                                     self._register_deferred_if_any(executed)
@@ -6059,6 +6060,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 logger.warning(f"Tool '{name}' failed: {tool_error}")
                                 return {"error": str(tool_error)}
 
+                        tool_timeout_ms = getattr(self, "tool_timeout_ms", None)
                         for tool_call in tool_calls:
                             tool_call_count += 1
                             function_name, arguments, tool_call_id = (
@@ -6079,10 +6081,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 )
                                 arguments = self._validate_and_filter_ollama_arguments(
                                     function_name, arguments, tools)
-                            if self.tool_timeout_ms and self.tool_timeout_ms > 0:
+                            if tool_timeout_ms and tool_timeout_ms > 0:
                                 executed = run_single_tool_call(
                                     ToolCall(function_name, arguments, tool_call_id, is_ollama),
-                                    dispatch_tool, timeout_ms=self.tool_timeout_ms,
+                                    dispatch_tool, timeout_ms=tool_timeout_ms,
                                     cancel_token=cancel_token,
                                 )
                                 self._register_deferred_if_any(executed)
@@ -6205,6 +6207,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         **kwargs
     ) -> Union[str, tuple[str, TokenUsage]]:
         """Async version of get_response with identical functionality."""
+        dispatch_async = _dispatch_async_tool
+        tool_timeout_ms = getattr(self, "tool_timeout_ms", None)
+        if tool_timeout_ms and tool_timeout_ms > 0:
+            dispatch_async = partial(dispatch_async, timeout_ms=tool_timeout_ms)
         # G2: Cooperative cancellation - honour InterruptController between tool iterations
         # so /stop (and cancellation generally) halts mid-flight runs on every provider.
         cancel_token = kwargs.pop("cancel_token", None)
@@ -6239,9 +6245,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 # error after every sibling has settled, preserving the
                 # sequential path's fail-fast propagation semantics.
                 gathered = await asyncio.gather(*(
-                    _dispatch_async_tool(
-                        execute_tool_fn, fn, args, tc_id, iteration_index, self.tool_timeout_ms
-                    )
+                    dispatch_async(execute_tool_fn, fn, args, tc_id, iteration_index)
                     for (fn, args, tc_id) in dispatch_specs
                 ), return_exceptions=True)
                 # Register successful deferred siblings before re-raising, so a
@@ -6254,8 +6258,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 return results
             results = []
             for (fn, args, tc_id) in dispatch_specs:
-                results.append(self._unwrap_deferred_result(await _dispatch_async_tool(
-                    execute_tool_fn, fn, args, tc_id, iteration_index, self.tool_timeout_ms
+                results.append(self._unwrap_deferred_result(await dispatch_async(
+                    execute_tool_fn, fn, args, tc_id, iteration_index
                 ), fn, tc_id))
             return results
 
@@ -6824,13 +6828,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                         _call_plan.append(('call', function_name, arguments, tool_call_id))
                         if is_ollama and not parallel_tool_calls:
-                            _batch_results.append(self._unwrap_deferred_result(await _dispatch_async_tool(
+                            _batch_results.append(self._unwrap_deferred_result(await dispatch_async(
                                 execute_tool_fn,
                                 function_name,
                                 arguments,
                                 tool_call_id,
                                 iteration_count,
-                                self.tool_timeout_ms,
                             ), function_name, tool_call_id))
                             if _ollama_tool_result_is_successful(_batch_results[-1]):
                                 self._record_ollama_tool_result(
