@@ -556,7 +556,7 @@ class ContextCompactor:
             result.calculate_savings_pct()
             return messages, result, messages, 0
 
-        skip_low_savings = self._should_skip_low_savings(original_tokens)
+        skip_low_savings = not tokens_fit and self._should_skip_low_savings(original_tokens)
         if not has_image_overflow and skip_low_savings:
             result = CompactionResult(
                 original_tokens=original_tokens,
@@ -569,13 +569,16 @@ class ContextCompactor:
             result.calculate_savings_pct()
             return messages, result, messages, 0
 
-        processed_messages, tool_results_pruned = self._prepare_tool_results(messages)
+        image_cleanup_only = tokens_fit or skip_low_savings
+        processed_messages, tool_results_pruned = self._prepare_tool_results(
+            messages, prune_tool_text=not image_cleanup_only,
+        )
 
         # If we entered solely to enforce max_inline_images (tokens already fit),
         # or if the low-savings guard is active for expensive strategies, return
         # the deterministically cleaned messages without dropping dialogue or
         # burning the anti-thrashing allowance.
-        if tokens_fit or (has_image_overflow and skip_low_savings):
+        if image_cleanup_only:
             compacted_tokens = self.count_total_tokens(processed_messages)
             result = CompactionResult(
                 original_tokens=original_tokens,
@@ -584,7 +587,7 @@ class ContextCompactor:
                 messages_kept=len(processed_messages),
                 strategy_used=CompactionStrategy.PRUNE if tool_results_pruned else self.strategy,
                 tool_results_pruned=tool_results_pruned,
-                was_skipped_due_to_low_savings=bool(skip_low_savings and not tokens_fit),
+                was_skipped_due_to_low_savings=skip_low_savings,
             )
             result.calculate_savings_pct()
             return processed_messages, result, processed_messages, tool_results_pruned
@@ -597,17 +600,15 @@ class ContextCompactor:
 
         return None, None, processed_messages, tool_results_pruned
 
-    def _prepare_tool_results(self, messages):
+    def _prepare_tool_results(self, messages, *, prune_tool_text=True):
         image_cap = self.config.max_inline_images
-        if (not self.config.tool_prune_before_summarise and image_cap is None) or self.tool_pruner is None:
+        prune_text = prune_tool_text and self.config.tool_prune_before_summarise
+        if self.tool_pruner is None:
             return messages, 0
         if self.tool_pruner is not self._default_tool_pruner:
-            return self._prune_tool_results(messages)
+            return self._prune_tool_results(messages) if prune_text else (messages, 0)
 
-        prune_text = (
-            self.config.tool_prune_before_summarise
-            and self.strategy == CompactionStrategy.LLM_SUMMARIZE
-        )
+        prune_text = prune_text and self.strategy == CompactionStrategy.LLM_SUMMARIZE
         if not prune_text and image_cap is None:
             return messages, 0
 

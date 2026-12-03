@@ -294,6 +294,39 @@ def test_extra_images_in_preserve_recent_do_not_delete_older_dialogue():
     assert result.messages_removed == 0
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["compact", "compact_async"])
+async def test_image_only_cleanup_preserves_tool_text_and_low_savings_state(method):
+    from praisonaiagents.compaction import CompactionConfig, CompactionStrategy, ContextCompactor
+
+    compactor = ContextCompactor(
+        config=CompactionConfig(
+            max_tokens=8000,
+            target_tokens=6000,
+            preserve_recent=0,
+            max_inline_images=0,
+            max_tool_result_size=50,
+            max_consecutive_low_savings=2,
+        ),
+        strategy=CompactionStrategy.LLM_SUMMARIZE,
+    )
+    compactor._low_savings_streak = 2
+    compactor._low_savings_tokens = 1
+    tool_text = {"type": "text", "text": "tool output " * 30}
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,IMG"}}
+    messages = [{"role": "tool", "content": [tool_text, image]}]
+
+    if method == "compact_async":
+        compacted, result = await compactor.compact_async(messages)
+    else:
+        compacted, result = compactor.compact(messages)
+
+    assert compacted[0]["content"] == [tool_text, {"type": "text", "text": "[image offloaded]"}]
+    assert result.messages_removed == 0
+    assert compactor._low_savings_streak == 2
+    assert compactor._low_savings_tokens == 1
+
+
 def test_low_savings_guard_does_not_block_deterministic_image_cleanup(monkeypatch):
     from praisonaiagents.compaction import CompactionConfig, CompactionStrategy, ContextCompactor
 
