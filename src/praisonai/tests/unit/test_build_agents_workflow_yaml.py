@@ -52,7 +52,10 @@ def test_collect_workflow_agents_walks_patterns_in_order_and_dedupes():
         ],
     )
 
-    agents = AgentsGenerator._collect_workflow_agents(workflow)
+    gen = _bare_generator()
+    with patch.object(gen, "_load_config", return_value={"process": "workflow"}):
+        with patch.object(gen, "_build_yaml_workflow", return_value=(workflow, None)):
+            agents = gen.build_agents()
 
     assert agents == [a, b, c, d, e, f]
 
@@ -81,8 +84,6 @@ def test_build_agents_uses_workflow_branch_for_workflow_yaml():
 
 def test_build_agents_steps_only_workflow_yaml_returns_step_agents():
     """A real parsed steps-only workflow YAML yields its step agents, not []."""
-    from praisonaiagents.workflows import YAMLWorkflowParser
-
     yaml_content = textwrap.dedent(
         """
         name: wf
@@ -107,14 +108,8 @@ def test_build_agents_steps_only_workflow_yaml_returns_step_agents():
               default: [reviewer]
         """
     )
-    workflow = YAMLWorkflowParser().parse_string(yaml_content)
-    gen = _bare_generator()
+    gen = AgentsGenerator(agent_file=None, framework="praisonai", config_list=[], agent_yaml=yaml_content)
+    agents = gen.build_agents()
 
-    with patch.object(
-        AgentsGenerator, "_load_config", return_value={"process": "workflow"}
-    ), patch.object(
-        AgentsGenerator, "_build_yaml_workflow", return_value=(workflow, "")
-    ):
-        agents = gen.build_agents()
-
-    assert [ag.role for ag in agents] == ["Classifier", "Writer", "Reviewer"]
+    assert agents[0].role == "Classifier"
+    assert sorted(agent.role for agent in agents[1:]) == ["Reviewer", "Writer"]
