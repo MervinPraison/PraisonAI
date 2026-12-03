@@ -3575,22 +3575,15 @@ class WebSocketGateway:
         return merged
 
     def notify_inbound(self) -> None:
-        """Record inbound activity for idle tracking (cheap timestamp write).
-
-        Safe to call always. When no idle policy is configured this is a
-        no-op-cheap write; the idle loop also passively probes live session
-        state, so live traffic is reflected even without explicit calls.
-        """
+        """Refresh idle tracking and resume the gateway when traffic arrives."""
         self._last_inbound_ts = time.time()
+        if self._is_dormant:
+            logger.info("Gateway waking from dormancy")
+            self._is_dormant = False
 
     def _record_channel_inbound(self, channel_name: str) -> None:
         """Record inbound channel activity for metrics and idle tracking."""
         self.notify_inbound()
-        if self._is_dormant:
-            # Issue #6720: channel traffic ends dormancy too (not only /ws
-            # frames), so the idle loop re-arms and can quiesce again later.
-            self._is_dormant = False
-            logger.info("Gateway waking from dormancy (channel inbound)")
         self.record_metric(
             "messages_inbound_total",
             labels={"channel": channel_name},
@@ -3620,11 +3613,8 @@ class WebSocketGateway:
 
     async def wake(self) -> None:
         """Resume the gateway from dormancy. Idempotent (no-op when awake)."""
-        if not self._is_dormant:
-            return
-        logger.info("Gateway waking from dormancy")
-        self._is_dormant = False
-        self.notify_inbound()
+        if self._is_dormant:
+            self.notify_inbound()
 
     async def _quiesce(self, reason: str) -> None:
         """Mark the gateway dormant and drive an optional host-suspend hook.
@@ -4227,14 +4217,9 @@ class WebSocketGateway:
         """
         msg_type = data.get("type", "message")
 
-        # Issue #3021: record inbound activity for idle tracking and wake the
-        # gateway if it had quiesced. Cheap timestamp write + idempotent wake;
-        # both are no-ops when scale-to-zero is unconfigured. Doing this at the
-        # single client-frame entry point ensures a live handshake can never be
-        # quiesced mid-flight (closes the wake-tracking gap).
+        # A client frame refreshes the idle clock and wakes a dormant gateway,
+        # including while the peer is still handshaking (Issue #3021).
         self.notify_inbound()
-        if self._is_dormant:
-            await self.wake()
 
         # Issue #2798/#3911: any inbound frame is proof of life — refresh the
         # session's ``last_activity`` so the liveness reaper keeps a healthy
