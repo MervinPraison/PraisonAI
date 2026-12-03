@@ -6280,6 +6280,12 @@ Answer:"""
                 run with its context intact. When omitted (providers whose
                 message list the caller does not hold), the retry falls back to
                 re-asking the original prompt with the reason appended.
+            tool_turns: The tool-call and tool-result turns that produced
+                ``response_text``. They are replayed in the retry conversation
+                so a rejection of the answer *form* cannot make the model run
+                side-effecting tools again. Retries append their own tool turns
+                to this list instead of replacing it, so the caller still holds
+                the evidence behind the approved answer.
 
             response_format: Structured-output contract of the original call,
                 kept on retries so ``output_pydantic``/``output_json`` survive.
@@ -6293,6 +6299,7 @@ Answer:"""
         current_response = response_text
         # Own copy: _chat_completion rewrites its messages list in place.
         conversation = list(messages) if messages else None
+        seen_turns = 0
 
         while retry_count <= self.max_guardrail_retries:
             success, result, error = self._validate_with_guardrail(current_response)
@@ -6322,6 +6329,9 @@ Answer:"""
             try:
                 feedback = self._guardrail_retry_feedback(error)
                 if conversation is not None:
+                    seen_turns = self._replay_guardrail_tool_turns(
+                        conversation, tool_turns, seen_turns
+                    )
                     retry_messages = self._extend_guardrail_conversation(
                         conversation, current_response, feedback
                     )
@@ -6333,13 +6343,26 @@ Answer:"""
                 with _capture_tool_turns(enabled=tool_turns is not None) as captured:
                     response = self._chat_completion(list(retry_messages), temperature, tools, stream=False, task_name=task_name, task_description=task_description, task_id=task_id, cancel_token=cancel_token, response_format=response_format)
                 if tool_turns is not None:
-                    tool_turns[:] = _tool_turns_for_response(captured, response)
+                    # Append, never replace: a retry that makes no tool call must
+                    # not drop the evidence behind the answer it just corrected.
+                    tool_turns.extend(_tool_turns_for_response(captured, response))
                 current_response = self._completion_text(response).strip()
             except Exception as e:
                 logger.error(f"Agent {self.name}: Error during guardrail retry: {e}")
                 raise Exception(f"Agent {self.name} guardrail retry failed: {e}")
 
         return current_response
+
+    def _replay_guardrail_tool_turns(self, conversation, tool_turns, seen):
+        """Append the tool turns the retry conversation has not seen yet.
+
+        The turns are replayed in order, before the rejected answer and the
+        validator's reason, so the model can rewrite the answer from the tool
+        evidence instead of calling the tools again. Returns the new watermark.
+        """
+        turns = tool_turns or ()
+        conversation.extend(self._normalize_tool_turn(turn) for turn in turns[seen:])
+        return len(turns)
 
     async def _aapply_guardrail_with_retry(self, response_text, prompt, temperature=1.0, tools=None, task_name=None, task_description=None, task_id=None, messages=None, response_format=None, *, tool_turns=None):
         """Apply guardrail validation with retry logic (async version).
@@ -6352,6 +6375,7 @@ Answer:"""
         current_response = response_text
         # Own copy: the completion path rewrites its messages list in place.
         conversation = list(messages) if messages else None
+        seen_turns = 0
 
         while retry_count <= self.max_guardrail_retries:
             # A string/LLMGuardrail guardrail fires a *blocking* LLM call inside
@@ -6397,6 +6421,9 @@ Answer:"""
             try:
                 feedback = self._guardrail_retry_feedback(error)
                 if conversation is not None:
+                    seen_turns = self._replay_guardrail_tool_turns(
+                        conversation, tool_turns, seen_turns
+                    )
                     retry_messages = self._extend_guardrail_conversation(
                         conversation, current_response, feedback
                     )
@@ -6409,7 +6436,9 @@ Answer:"""
                 with _capture_tool_turns(enabled=tool_turns is not None) as captured:
                     response = await self._execute_unified_achat_completion(list(retry_messages), temperature, tools, stream=False, task_name=task_name, task_description=task_description, task_id=task_id, response_format=response_format)
                 if tool_turns is not None:
-                    tool_turns[:] = _tool_turns_for_response(captured, response)
+                    # Append, never replace: a retry that makes no tool call must
+                    # not drop the evidence behind the answer it just corrected.
+                    tool_turns.extend(_tool_turns_for_response(captured, response))
                 current_response = self._completion_text(response).strip()
             except Exception as e:
                 logger.error(f"Agent {self.name}: Error during guardrail retry: {e}")
