@@ -1211,7 +1211,9 @@ class MemoryMixin:
         except Exception as e:
             logger.warning("Auto-learning extraction failed for agent %s: %s", getattr(self, "name", None), e)
 
-    def _maybe_emit_nudge(self, user_message: str) -> Optional[str]:
+    def _maybe_emit_nudge(
+        self, user_message: str, *, tool_calls_count: Optional[int] = None,
+    ) -> Optional[str]:
         """Return a system note to append to the next user turn, or None.
         
         Implements the nudge mechanism for self-improving agents.
@@ -1237,7 +1239,8 @@ class MemoryMixin:
         # work" behaviour for task-oriented agents.
         min_iters = getattr(self._learn_config, 'nudge_min_tool_iters', 3)
         if min_iters > 0:
-            tool_calls_count = getattr(self, '_recent_tool_calls_count', 0)
+            if tool_calls_count is None:
+                tool_calls_count = getattr(self, '_recent_tool_calls_count', 0)
             if tool_calls_count < min_iters:
                 return None
             

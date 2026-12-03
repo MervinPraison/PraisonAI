@@ -7,7 +7,7 @@ from uuid import uuid4
 
 import pytest
 
-from praisonaiagents import Agent, ExecutionConfig, MemoryConfig
+from praisonaiagents import Agent, ExecutionConfig, LearnConfig, MemoryConfig
 from praisonaiagents.cli_backend.protocols import CliBackendResult
 from praisonaiagents.model_harness.scripted import ScriptedModel, ScriptedReply
 from praisonai_bot.scheduler.executor import ScheduledAgentExecutor
@@ -97,10 +97,10 @@ async def test_scheduled_wake_persistence(scenario, output, target, persists):
 
 @pytest.mark.asyncio
 async def test_older_core_warns_and_keeps_scheduler_running(scenario, monkeypatch, caplog):
-    from praisonaiagents.llm import llm
+    from praisonaiagents.agent import turn_history
 
     agent, _, executor, delivered, _ = scenario(["wake update"])
-    monkeypatch.delattr(llm, "bind_deferred_tool_history")
+    monkeypatch.delattr(turn_history, "chat_with_transcript_filter")
     job = Job(delivery=Delivery())
 
     assert (await executor._execute_one(job)).status == "succeeded"
@@ -145,6 +145,44 @@ async def test_shared_wake_counts_usage_on_the_original_agent(scenario, reply):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reply", ["NO_REPLY", "Visible update"])
+async def test_shared_wake_runs_memory_and_learning_only_for_visible_turns(scenario, monkeypatch, reply):
+    agent, _, executor, _, _ = scenario([reply])
+    monkeypatch.setattr(agent, "_auto_memory", True)
+    extract_memory = Mock()
+    extract_learning = Mock()
+    monkeypatch.setattr(agent, "_process_auto_memory", extract_memory)
+    monkeypatch.setattr(agent, "_process_auto_learning", extract_learning)
+    job = Job(delivery=Delivery())
+
+    assert (await executor._execute_one(job)).status == "succeeded"
+
+    if reply == "NO_REPLY":
+        extract_memory.assert_not_called()
+        extract_learning.assert_not_called()
+    else:
+        extract_memory.assert_called_once_with(job.message, reply)
+        extract_learning.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+async def test_visible_shared_wakes_advance_the_source_learning_nudge(scenario):
+    agent, _, executor, _, _ = scenario(["NO_REPLY", "First update", "Second update"])
+    agent._learn_config = LearnConfig(nudge_interval=2, nudge_min_tool_iters=0)
+    job = Job(delivery=Delivery())
+
+    for expected_count in (0, 1, 0):
+        assert (await executor._execute_one(job)).status == "succeeded"
+        assert getattr(agent, "_turns_since_nudge", 0) == expected_count
+
+    nudges = [
+        entry for entry in agent.chat_history
+        if entry["role"] == "system" and entry["content"].startswith("[System nudge]")
+    ]
+    assert len(nudges) == 1
+
+
+@pytest.mark.asyncio
 async def test_repeated_silent_wakes_share_the_original_agent_budget(scenario, monkeypatch):
     response = ScriptedReply(text="NO_REPLY", usage={"prompt_tokens": 23, "completion_tokens": 7})
     agent, worker, executor, delivered, _ = scenario(
@@ -162,6 +200,26 @@ async def test_repeated_silent_wakes_share_the_original_agent_budget(scenario, m
     assert "exceeded budget" in stopped.error
     assert worker.request_count == 2
     assert delivered == []
+
+
+@pytest.mark.asyncio
+async def test_shared_wake_reads_budget_spent_after_the_fork(scenario, monkeypatch):
+    agent, worker, executor, _, _ = scenario(
+        ["NO_REPLY"], prime=False, execution=ExecutionConfig(max_budget=1.0),
+    )
+    usage_sink = Agent._llm_usage_sink
+
+    def charge_source_before_request(fork, *args, **kwargs):
+        with agent._cost_lock:
+            agent._total_cost = 1.0
+        return usage_sink(fork, *args, **kwargs)
+
+    monkeypatch.setattr(Agent, "_llm_usage_sink", charge_source_before_request)
+    outcome = await executor._execute_one(Job(delivery=Delivery()))
+
+    assert outcome.status == "failed"
+    assert "exceeded budget" in outcome.error
+    assert worker.request_count == 0
 
 
 @pytest.mark.asyncio

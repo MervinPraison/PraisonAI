@@ -2855,9 +2855,7 @@ Your Role: {self.role}
     @property
     def total_cost(self) -> float:
         """Cumulative USD cost of all LLM calls in this agent run."""
-        # Thread-safe cost reading (Gap 1a fix)
-        with self._cost_lock:
-            return self._total_cost
+        return self._budget_cost()
 
     @property
     def cost_summary(self) -> dict:

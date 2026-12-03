@@ -566,8 +566,8 @@ class ScheduledAgentExecutor:
 
                 if isinstance(agent, Agent):
                     try:
-                        from praisonaiagents.agent.turn_lock import serial_turn
-                        from praisonaiagents.llm.llm import bind_deferred_tool_history
+                        from praisonaiagents.agent.turn_history import chat_with_transcript_filter
+                        from praisonaiagents.bots.silence import is_intentional_silence_response
                     except ImportError:
                         # Bot and Core are published independently. Older Core
                         # still runs the wake with its original history behavior.
@@ -576,7 +576,11 @@ class ScheduledAgentExecutor:
                             "to keep silent replies out of the transcript", job.id,
                         )
                     else:
-                        chat = partial(serial_turn(self._chat_shared_wake), agent, bind_deferred_tool_history)
+                        chat = partial(
+                            chat_with_transcript_filter,
+                            agent,
+                            should_commit=lambda reply: not is_intentional_silence_response(str(reply)),
+                        )
             result = await asyncio.to_thread(chat, message, **chat_kwargs)
             result_str = str(result)
         except Exception as e:
@@ -696,91 +700,6 @@ class ScheduledAgentExecutor:
         return job_result
 
     # ── command-action helpers ───────────────────────────────────────
-
-    @staticmethod
-    def _chat_shared_wake(agent, bind_deferred_tool_history, message, **kwargs):
-        """Stage a wake in a history fork until its reply is known."""
-        from praisonaiagents.bots.silence import is_intentional_silence_response
-
-        agent._init_db_session()
-        agent._init_session_store()
-        fork = agent._fork_history()
-        # The outer call owns the source Agent's synchronous turn lock.
-        fork.__dict__.pop("_turn_lock", None)
-        owned = []
-        writes = []
-        deferred = []
-        committed = None
-        end_turn = fork._end_turn_tracking
-
-        def collect_turn(token):
-            owned.extend(end_turn(token) or ())
-
-        def defer(write, *args, **kwargs):
-            if not fork._is_ephemeral():
-                writes.append(partial(write, *args, **kwargs))
-
-        def append_deferred(message):
-            with agent._auto_save_lock:
-                if committed is None:
-                    deferred.append(message)
-                elif committed:
-                    agent._append_to_chat_history(message)
-
-        def checkpoint(result, messages=None, compacted=None, captured=None, compactor=None):
-            # The SDK can validate an anchored checkpoint against the transcript
-            # at replay time. An unanchored checkpoint could hide a live turn.
-            if captured is not None:
-                defer(agent._persist_compaction_checkpoint, result, list(messages), list(compacted),
-                      captured, compactor)
-
-        def finalize(content):
-            if content:
-                defer(agent._persist_message, "assistant", content)
-
-        def noop(*args, **kwargs):
-            return None
-
-        fork._end_turn_tracking = collect_turn
-        fork._wire_deferred_history_callback = noop
-        fork._append_deferred_tool_message = append_deferred
-        fork._record_llm_usage = agent._record_llm_usage
-        fork._persist_message = partial(defer, agent._persist_message)
-        fork._persist_compaction_checkpoint = checkpoint
-        fork._persist_assistant_delta = noop
-        fork._discard_partial_assistant_turn = noop
-        fork._finalize_assistant_turn = finalize
-        fork._auto_save_session = noop
-        fork._persist_memory_turn = partial(defer, agent._persist_memory_turn)
-
-        try:
-            # Delegated chat can append history before the SDK opens its own
-            # tracking scope. Collect both scopes on the staging fork.
-            token = fork._begin_turn_tracking()
-            try:
-                with bind_deferred_tool_history(fork, append_deferred):
-                    reply = fork.chat(message, **kwargs)
-            finally:
-                fork._end_turn_tracking(token)
-            if is_intentional_silence_response(str(reply)):
-                return reply
-
-            owned_ids = {id(item) for item in owned}
-            messages = [item for item in fork.chat_history if id(item) in owned_ids]
-            with agent._auto_save_lock:
-                for write in writes:
-                    write()
-                with agent._history_lock:
-                    agent.chat_history.extend(messages)
-                    agent.chat_history.extend(deferred)
-                committed = True
-            agent._auto_save_session()
-            return reply
-        finally:
-            with agent._auto_save_lock:
-                if committed is None:
-                    committed = False
-                deferred.clear()
 
     async def _execute_backend(
         self, job: "ScheduleJob", backend_id: str, message: str, started: float,

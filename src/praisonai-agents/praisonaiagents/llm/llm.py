@@ -404,7 +404,7 @@ _deferred_history_owner = contextvars.ContextVar("praisonai_llm_deferred_history
 
 
 @contextmanager
-def bind_deferred_tool_history(agent, append):
+def _bind_deferred_tool_history(agent, append):
     """Route a turn's deferred tool results through its transcript callback."""
     token = _deferred_history_owner.set((agent, append))
     try:

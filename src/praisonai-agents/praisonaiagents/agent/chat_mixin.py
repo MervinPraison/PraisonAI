@@ -2841,6 +2841,10 @@ Your Role: {self.role}"""
             elif callable(self._on_budget_exceeded):
                 self._on_budget_exceeded(current_cost, self._max_budget)
 
+    def _budget_cost(self):
+        with self._cost_lock:
+            return self._total_cost
+
     @contextlib.contextmanager
     def _llm_usage_sink(self, llm=None, tally=None):
         """Route every call ``llm`` (default: the custom LLM) makes in this block into ``_record_llm_usage``.
@@ -2850,8 +2854,7 @@ Your Role: {self.role}"""
         so retrying after ``BudgetExceededError`` sends no further paid request.
         """
         if self._max_budget and self._on_budget_exceeded == "stop":
-            with self._cost_lock:
-                current_cost = self._total_cost
+            current_cost = self._budget_cost()
             if current_cost >= self._max_budget:
                 raise BudgetExceededError(
                     f"Agent '{self.name}' exceeded budget: ${current_cost:.4f} >= ${self._max_budget:.4f}",
@@ -2947,9 +2950,8 @@ Your Role: {self.role}"""
             _est_min_cost = self._estimate_min_call_cost(
                 messages, getattr(self, 'max_tokens', None)
             )
-            with self._cost_lock:
-                _projected_cost = self._total_cost + _est_min_cost
-                _current_cost = self._total_cost
+            _current_cost = self._budget_cost()
+            _projected_cost = _current_cost + _est_min_cost
             if _projected_cost >= self._max_budget:
                 raise BudgetExceededError(
                     f"Agent '{self.name}' would exceed budget before call: "
@@ -3719,9 +3721,8 @@ Your Role: {self.role}"""
             _est_min_cost = self._estimate_min_call_cost(
                 messages, getattr(self, 'max_tokens', None)
             )
-            with self._cost_lock:
-                _projected_cost = self._total_cost + _est_min_cost
-                _current_cost = self._total_cost
+            _current_cost = self._budget_cost()
+            _projected_cost = _current_cost + _est_min_cost
             if _projected_cost >= self._max_budget:
                 raise BudgetExceededError(
                     f"Agent '{self.name}' would exceed budget before call: "
@@ -7376,14 +7377,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             
             if not _compactor.needs_compaction(messages):
                 return False
-
-            history_snapshot = list(messages) if messages is self.chat_history else None
-            source = messages if history_snapshot is None else history_snapshot
                 
             # Execute BEFORE_COMPACTION hook
             try:
                 self._hook_runner.execute_sync(
-                    hook_event_class.BEFORE_COMPACTION, self._compaction_hook_payload(source)
+                    hook_event_class.BEFORE_COMPACTION, self._compaction_hook_payload(messages)
                 )
             except Exception as e:
                 logger.warning(f"BEFORE_COMPACTION hook failed: {e}")
@@ -7407,10 +7405,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # failure) — compaction never hard-fails the turn.
                     from ..utils.async_bridge import run_coroutine_from_any_context
                     compacted_msgs, _cr = run_coroutine_from_any_context(
-                        _compactor.compact_async(source)
+                        _compactor.compact_async(messages)
                     )
                 else:
-                    compacted_msgs, _cr = _compactor.compact(source)
+                    compacted_msgs, _cr = _compactor.compact(messages)
             
             messages[:] = compacted_msgs  # in-place update so callers see the change
             logger.info(
