@@ -3,10 +3,21 @@ Database configuration utilities for PraisonAI UI components.
 
 This module provides centralized database configuration functionality,
 particularly for handling the FORCE_SQLITE environment variable.
+
+Deprecated: PraisonAI no longer calls these helpers to configure its database.
+This module will be removed in a future release.
 """
 
 import os
+import warnings
 from typing import Optional, Tuple
+
+warnings.warn(
+    "praisonai.ui.database_config is deprecated and will be removed in a future "
+    "release. PraisonAI no longer uses it to configure its database.",
+    DeprecationWarning,
+    stacklevel=2,
+)
 
 
 def should_force_sqlite() -> bool:
