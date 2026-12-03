@@ -1,6 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { OpenAIService } from '../llm/openai';
+import { DEFAULT_OPENAI_SERVICE_MODEL, OpenAIService } from '../llm/openai';
 import { Logger } from '../utils/logger';
 import { randomUUID } from '../utils/uuid';
 import { notYetHonoured, unhonouredFor } from '../utils/parity-notice';
@@ -926,7 +926,7 @@ export class Agent {
         this.goal = config.goal;
         this.backstory = config.backstory;
         this.verbose = config.verbose || false;
-        this.llm = new OpenAIService(config.llm || 'gpt-5-nano');
+        this.llm = new OpenAIService(config.llm || undefined);
         this.markdown = config.markdown || true;
         this.result = '';
         Logger.debug(`Agent created: ${this.name}`, { config });
@@ -1024,7 +1024,7 @@ export class TaskAgentTeam {
         this.tasks = config.tasks;
         this.verbose = config.verbose || false;
         this.process = config.process || 'sequential';
-        this.manager_llm = config.manager_llm || 'gpt-5-nano';
+        this.manager_llm = config.manager_llm || DEFAULT_OPENAI_SERVICE_MODEL;
         Logger.debug('TaskAgentTeam initialized', { config });
     }
 

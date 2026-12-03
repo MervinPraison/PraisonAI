@@ -1,7 +1,7 @@
 import OpenAI from 'openai';
 import { buildOpenAIClientOptions, getEnv } from './openaiClientOptions';
 import { Logger } from '../utils/logger';
-import type { ChatCompletionTool, ChatCompletionToolChoiceOption, ChatCompletionMessageParam } from 'openai/resources/chat/completions';
+import type { ChatCompletionTool, ChatCompletionToolChoiceOption, ChatCompletionMessageParam, ChatCompletionReasoningEffort } from 'openai/resources/chat/completions';
 
 // The API-key check lives in getOpenAIClient(), where the client is actually
 // created — importing the package must not throw for users of non-OpenAI
@@ -158,12 +158,14 @@ export interface OpenAIServiceOptions {
     dangerouslyAllowBrowser?: boolean;
 }
 
+export const DEFAULT_OPENAI_SERVICE_MODEL = 'gpt-6-luna';
+
 export class OpenAIService {
     private model: string;
     private client: OpenAI | null = null;
     private options: OpenAIServiceOptions;
 
-    constructor(model: string = 'gpt-5-nano', options: OpenAIServiceOptions = {}) {
+    constructor(model: string = DEFAULT_OPENAI_SERVICE_MODEL, options: OpenAIServiceOptions = {}) {
         this.model = model;
         this.options = options;
         Logger.debug(`OpenAIService initialized with model: ${model}`);
@@ -193,15 +195,21 @@ export class OpenAIService {
         return this.client;
     }
 
-    // Reasoning-family models (gpt-5*, o1*, o3*, o4*) reject non-default
-    // temperature with a 400; omit the param for them unless caller-set
-    // temperature differs from the legacy 0.7 default.
-    private temperatureParam(temperature: number): { temperature?: number } {
-        const reasoningFamily = /^(gpt-5|o1|o3|o4)/.test(this.model);
-        if (reasoningFamily && temperature === 0.7) {
-            return {};
+    private samplingParams(temperature: number, hasTools = false): {
+        temperature?: number;
+        reasoning_effort?: ChatCompletionReasoningEffort;
+    } {
+        const customTemperature = temperature !== 0.7;
+        // Chat Completions only supports tools and custom temperature on Luna
+        // at reasoning effort "none". The installed SDK predates that value.
+        if (/^gpt-6-luna(?:$|-)/.test(this.model) && (hasTools || customTemperature)) {
+            return {
+                reasoning_effort: 'none' as ChatCompletionReasoningEffort,
+                ...(customTemperature ? { temperature } : {}),
+            };
         }
-        return { temperature };
+        const reasoningFamily = /^(gpt-5|gpt-6|o1|o3|o4)/.test(this.model);
+        return reasoningFamily && !customTemperature ? {} : { temperature };
     }
 
     async generateText(
@@ -231,7 +239,7 @@ export class OpenAIService {
             const completion = await this.getClient().then(client =>
                 client.chat.completions.create({
                     model: this.model,
-                    ...this.temperatureParam(temperature),
+                    ...this.samplingParams(temperature, Boolean(openAITools?.length)),
                     messages: openAIMessages,
                     tools: openAITools,
                     tool_choice,
@@ -286,7 +294,7 @@ export class OpenAIService {
             const completion = await this.getClient().then(client =>
                 client.chat.completions.create({
                     model: this.model,
-                    ...this.temperatureParam(temperature),
+                    ...this.samplingParams(temperature, Boolean(openAITools?.length)),
                     messages: openAIMessages,
                     tools: openAITools,
                     tool_choice,
@@ -350,7 +358,7 @@ export class OpenAIService {
             const stream = await this.getClient().then(client =>
                 client.chat.completions.create({
                     model: this.model,
-                    ...this.temperatureParam(temperature),
+                    ...this.samplingParams(temperature, Boolean(openAITools?.length)),
                     messages: openAIMessages,
                     stream: true,
                     tools: openAITools,
@@ -424,7 +432,7 @@ export class OpenAIService {
             const stream = await this.getClient().then(client =>
                 client.chat.completions.create({
                     model: this.model,
-                    ...this.temperatureParam(temperature),
+                    ...this.samplingParams(temperature),
                     messages: openAIMessages,
                     stream: true
                 }, { signal })
@@ -479,7 +487,7 @@ export class OpenAIService {
             const stream = await this.getClient().then(client =>
                 client.chat.completions.create({
                     model: this.model,
-                    ...this.temperatureParam(temperature),
+                    ...this.samplingParams(temperature, Boolean(openAITools?.length)),
                     messages: openAIMessages,
                     stream: true,
                     tools: openAITools,
@@ -567,7 +575,7 @@ export class OpenAIService {
             const completion = await this.getClient().then(client =>
                 client.chat.completions.create({
                     model: this.model,
-                    ...this.temperatureParam(temperature),
+                    ...this.samplingParams(temperature, Boolean(openAITools?.length)),
                     messages: openAIMessages,
                     tools: openAITools,
                     tool_choice
