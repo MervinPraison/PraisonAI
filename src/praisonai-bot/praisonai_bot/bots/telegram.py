@@ -871,6 +871,7 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                             config=self._streaming_config,
                             rate_limiter=self._rate_limiter,
                             platform="telegram",
+                            thread_id=message.thread_id if getattr(update.message, "is_topic_message", False) else None,
                         )
                         
                         # Start streaming (send placeholder)

@@ -314,7 +314,9 @@ class BotAdapter(Protocol):
         """Get channel capabilities."""
         ...
     
-    async def send_message(self, channel_id: str, content: str) -> Any:
+    async def send_message(
+        self, channel_id: str, content: str, *, thread_id: Optional[str] = None
+    ) -> Any:
         """Send a new message and return message info."""
         ...
     
@@ -357,9 +359,12 @@ class DraftStreamer:
         config: StreamingConfig,
         rate_limiter: Optional[Any] = None,
         platform: str = "",
+        *,
+        thread_id: Optional[str] = None,
     ):
         self._adapter = adapter
         self._channel_id = channel_id
+        self._thread_id = thread_id
         self._config = config
         self._rate_limiter = rate_limiter
         self._platform = platform
@@ -478,7 +483,7 @@ class DraftStreamer:
         
         # Send placeholder
         placeholder = self._config.placeholder_text
-        message_info = await self._adapter.send_message(self._channel_id, placeholder)
+        message_info = await self._send_message(placeholder)
         
         # Extract message ID - adapt to different bot adapter formats
         if hasattr(message_info, 'message_id'):
@@ -495,6 +500,11 @@ class DraftStreamer:
         logger.debug("DraftStreamer started, placeholder sent with message_id=%s", self._message_id)
         return self._message_id
     
+    async def _send_message(self, content: str) -> Any:
+        if self._thread_id is not None:
+            return await self._adapter.send_message(self._channel_id, content, thread_id=self._thread_id)
+        return await self._adapter.send_message(self._channel_id, content)
+
     async def _push_status_text(self, text: str) -> None:
         """Push a textual status line; skips unchanged lines (no API cost).
 
@@ -828,7 +838,7 @@ class DraftStreamer:
         # receives the completed answer regardless of the progressive path taken.
         if not delivered:
             try:
-                await self._adapter.send_message(self._channel_id, chunks[0])
+                await self._send_message(chunks[0])
                 delivered = True
             except Exception as send_exc:  # noqa: BLE001 - last-resort delivery fallback
                 logger.warning(
@@ -842,7 +852,7 @@ class DraftStreamer:
             if self._rate_limiter:
                 await self._rate_limiter.acquire(self._channel_id)
             try:
-                await self._adapter.send_message(self._channel_id, chunk)
+                await self._send_message(chunk)
             except Exception as chunk_exc:  # noqa: BLE001 - keep delivering remaining chunks
                 delivered = False
                 logger.warning("DraftStreamer follow-on chunk send failed: %s", chunk_exc)
