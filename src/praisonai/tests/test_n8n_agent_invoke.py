@@ -893,6 +893,47 @@ class TestInvokeIdempotency:
         finally:
             unregister_agent("idem-cancel")
 
+    def test_per_tenant_store_override_isolates_keys(self, tmp_path, monkeypatch):
+        """Two tenants' same-named agents don't share Idempotency-Key state."""
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from praisonai_bot.bots._idempotency import SqliteIdempotencyStore
+        import praisonai.api.agent_invoke as agent_invoke
+
+        monkeypatch.setenv("PRAISONAI_CALL_AUTH", "disabled")
+        monkeypatch.setenv("PRAISONAI_CALL_BIND_HOST", "127.0.0.1")
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+        monkeypatch.setattr(agent_invoke, "_invoke_idempotency_store", None)
+
+        clients, agents = [], []
+        for tenant in ("a", "b"):
+            registry = agent_invoke.AgentRegistry()
+            agent = Mock()
+            agent.start.return_value = "done"
+            registry.register("assistant", agent)
+            store = SqliteIdempotencyStore(tmp_path / f"{tenant}.db")
+            app = FastAPI()
+            app.include_router(agent_invoke.router)
+            app.dependency_overrides[agent_invoke._registry_dependency] = (
+                lambda r=registry: r)
+            app.dependency_overrides[agent_invoke._idempotency_store_dependency] = (
+                lambda s=store: s)
+            clients.append(TestClient(app))
+            agents.append(agent)
+
+        headers = {"Idempotency-Key": "req-1"}
+        for c in clients:
+            resp = c.post("/api/v1/agents/assistant/invoke",
+                          json={"message": "hi"}, headers=headers)
+            assert resp.status_code == 200
+        # Same tenant still deduplicates.
+        assert clients[0].post("/api/v1/agents/assistant/invoke",
+                               json={"message": "hi"},
+                               headers=headers).status_code == 409
+        assert [a.start.call_count for a in agents] == [1, 1]
+        # The process-default store was never built.
+        assert agent_invoke._invoke_idempotency_store is None
+
 
 def test_agent_invoke_smoke_test():
     """Smoke test to verify agent invoke module can be imported and used."""

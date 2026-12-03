@@ -207,6 +207,8 @@ def _registry_dependency() -> AgentRegistry:
     ``app.dependency_overrides[_registry_dependency] = ...`` so an ``AgentOS`` /
     ``serve`` host can bind its own registry per app instance and get real
     per-tenant isolation through the router (not just the free functions).
+    Override ``_idempotency_store_dependency`` alongside it so keyed invokes
+    are deduplicated per tenant as well.
     """
     return _default_registry
 
@@ -527,6 +529,17 @@ def _get_invoke_idempotency_store() -> Any:
         return _invoke_idempotency_store
 
 
+def _idempotency_store_dependency() -> Any:
+    """Which idempotency store dedups ``Idempotency-Key`` for this request?
+
+    ``None`` (the default) means the process-wide durable store. A host that
+    overrides ``_registry_dependency`` per tenant should override this too
+    (``app.dependency_overrides[_idempotency_store_dependency] = ...``) so two
+    tenants' agents sharing a name cannot answer each other's keys with 409.
+    """
+    return None
+
+
 def _supports_async_start(agent: Any) -> bool:
     """Return True if agent.astart is a coroutine function."""
     astart = getattr(agent, "astart", None)
@@ -550,6 +563,7 @@ if FASTAPI_AVAILABLE and APIRouter is not None:
         _: None = Depends(verify_token),
         registry: AgentRegistry = Depends(_registry_dependency),
         idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
+        tenant_idem_store: Any = Depends(_idempotency_store_dependency),
     ) -> Union[AgentInvokeResponse, ErrorResponse]:
         """
         Invoke a PraisonAI agent with a message.
@@ -608,7 +622,8 @@ if FASTAPI_AVAILABLE and APIRouter is not None:
         failed = False
         if idem_key:
             try:
-                store = _get_invoke_idempotency_store()
+                store = (tenant_idem_store if tenant_idem_store is not None
+                         else _get_invoke_idempotency_store())
                 admitted = await asyncio.to_thread(store.reserve, idem_key)
             except Exception as e:
                 await _safe_close_agent(agent)
