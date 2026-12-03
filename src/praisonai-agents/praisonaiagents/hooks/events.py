@@ -620,7 +620,8 @@ class SubagentStopInput(HookInput):
     spawns, and failures. ``success`` is False (with ``error`` populated) when
     the subagent raised.
 
-    ``agent_name`` on the base :class:`HookInput` carries the subagent name.
+    ``agent_name`` carries the subagent name. For background spawns, ``job_id``
+    matches the handle returned by ``spawn_subagent``.
     """
     task: str = ""
     success: bool = True
@@ -630,6 +631,7 @@ class SubagentStopInput(HookInput):
     permission_mode: Optional[str] = None
     depth: int = 0
     duration_ms: float = 0.0
+    job_id: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         base = super().to_dict()
@@ -643,4 +645,6 @@ class SubagentStopInput(HookInput):
             "depth": self.depth,
             "duration_ms": self.duration_ms,
         })
+        if self.job_id is not None:
+            base["job_id"] = self.job_id
         return base
