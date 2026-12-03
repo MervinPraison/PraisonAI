@@ -1766,6 +1766,30 @@ class BotOS:
                 )
             return val
 
+        def _resolve_platform_value(plat_name, key, val):
+            # Whole-value ``${VAR}`` and ``{source, id}`` refs go through the
+            # core SecretRef contract, matching the gateway loader (#6809).
+            from praisonaiagents.secrets import is_secret_ref, resolve_secret
+
+            whole_env = (
+                isinstance(val, str) and val.startswith("${") and val.endswith("}")
+            )
+            if not (whole_env or is_secret_ref(val)):
+                return _resolve_env(val)
+            result = resolve_secret(val)
+            if result.available and result.value:
+                return result.value
+            # Same partial-credential isolation as the gateway (#3159): skip
+            # this credential instead of handing the literal ref to the SDK.
+            logger.warning(
+                "BotOS: platform '%s' %s could not be resolved (%s) — "
+                "set it or remove the platform.",
+                plat_name,
+                key,
+                result.detail or result.status,
+            )
+            return ""
+
         # Build agent from config
         agent = None
         agent_cfg = raw.get("agent")
@@ -1868,8 +1892,11 @@ class BotOS:
         for plat_name, plat_cfg in platforms_cfg.items():
             if not isinstance(plat_cfg, dict):
                 plat_cfg = {}
-            # Resolve env vars in values
-            resolved = {k: _resolve_env(v) for k, v in plat_cfg.items()}
+            # Resolve ${ENV} and SecretRef values
+            resolved = {
+                k: _resolve_platform_value(plat_name, k, v)
+                for k, v in plat_cfg.items()
+            }
             token = resolved.pop("token", None)
             bots.append(Bot(plat_name, agent=agent, token=token, **resolved))
 

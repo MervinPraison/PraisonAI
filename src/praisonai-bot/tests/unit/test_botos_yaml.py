@@ -218,6 +218,38 @@ class TestBotOSFromConfigEnhanced:
             os.unlink(path)
             del os.environ["_TEST_BOT_TOKEN_XYZ"]
 
+    def test_secret_ref_file_source_resolved(self, tmp_path, monkeypatch):
+        """{source: file, id: ...} token resolves via the core SecretRef contract (#6809)."""
+        monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+        secret = tmp_path / "telegram_token"
+        secret.write_text("file-token-123\n")
+        path = tmp_path / "botos.yaml"
+        path.write_text(yaml.dump({
+            "platforms": {
+                "telegram": {"token": {"source": "file", "id": str(secret)}},
+            },
+        }))
+        from praisonai_bot.bots.botos import BotOS
+
+        bot = BotOS.from_config(str(path)).get_bot("telegram")
+        assert bot.token == "file-token-123"
+
+    def test_missing_env_token_not_passed_literally(self, tmp_path, monkeypatch, caplog):
+        """An unset ${VAR} token never reaches the SDK as the literal '${VAR}' (#6809)."""
+        monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+        monkeypatch.delenv("_TEST_MISSING_TG_TOKEN", raising=False)
+        path = tmp_path / "botos.yaml"
+        path.write_text(yaml.dump({
+            "platforms": {"telegram": {"token": "${_TEST_MISSING_TG_TOKEN}"}},
+        }))
+        from praisonai_bot.bots.botos import BotOS
+
+        with caplog.at_level("WARNING"):
+            bot = BotOS.from_config(str(path)).get_bot("telegram")
+        assert bot.token == ""
+        assert "telegram" in caplog.text
+        assert "_TEST_MISSING_TG_TOKEN" in caplog.text
+
     def test_invalid_yaml_raises(self):
         """Invalid YAML raises ValueError."""
         path = self._write_yaml(None)
