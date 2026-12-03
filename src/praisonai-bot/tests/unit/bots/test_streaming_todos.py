@@ -137,17 +137,29 @@ async def test_bot_session_renders_todo_from_native_tool_worker(tmp_path, monkey
         edits.append(text)
         draft_edited.set()
 
+    first_task_id = None
+
     async def start_agent(prompt, **kwargs):
-        result = await agent.execute_tool_async("todo_add", {"task": "Check inventory"})
+        nonlocal first_task_id
+        first_turn = first_task_id is None
+        if not first_turn:
+            result = await agent.execute_tool_async("todo_update", {
+                "todo_id": first_task_id, "status": "in_progress",
+            })
+            assert json.loads(result)["success"]
+        result = await agent.execute_tool_async("todo_add", {"task": prompt})
         added = json.loads(result)
         assert added["success"]
+        if first_task_id is None:
+            first_task_id = added["todo"]["id"]
         await asyncio.wait_for(draft_edited.wait(), timeout=1)
-        draft_edited.clear()
-        result = await agent.execute_tool_async("todo_update", {
-            "todo_id": added["todo"]["id"], "status": "completed",
-        })
-        assert json.loads(result)["success"]
-        await asyncio.wait_for(draft_edited.wait(), timeout=1)
+        if first_turn:
+            draft_edited.clear()
+            result = await agent.execute_tool_async("todo_update", {
+                "todo_id": added["todo"]["id"], "status": "completed",
+            })
+            assert json.loads(result)["success"]
+            await asyncio.wait_for(draft_edited.wait(), timeout=1)
         return "Answer"
 
     monkeypatch.setattr(agent, "astart", start_agent)
@@ -156,13 +168,15 @@ async def test_bot_session_renders_todo_from_native_tool_worker(tmp_path, monkey
         send_message=AsyncMock(return_value=SimpleNamespace(message_id="message")),
         edit_message=edit,
     )
-    streamer = DraftStreamer(adapter, "channel", StreamingConfig(StreamingMode.DRAFT, 0, show_todos=True))
-    await streamer.start()
     manager = BotSessionManager(platform="telegram")
-    reply = await manager.chat(agent, "operator", "Plan work", stream_callback=streamer.on_event)
-    await streamer.finalize(reply)
-    assert edits == [
-        "◻️ Check inventory\n\n🤔 Thinking...",
-        "✅ Check inventory\n\n🤔 Thinking...",
-        "Answer",
-    ]
+    for user_id, task in [("first-user", "Check inventory"), ("second-user", "Schedule delivery")]:
+        streamer = DraftStreamer(adapter, "channel", StreamingConfig(StreamingMode.DRAFT, 0, show_todos=True))
+        await streamer.start()
+        reply = await manager.chat(agent, user_id, task, stream_callback=streamer.on_event)
+        await streamer.finalize(reply)
+        expected_edits = [f"◻️ {task}\n\n🤔 Thinking..."]
+        if user_id == "first-user":
+            expected_edits.append(f"✅ {task}\n\n🤔 Thinking...")
+        assert edits == [*expected_edits, "Answer"]
+        edits.clear()
+        draft_edited.clear()

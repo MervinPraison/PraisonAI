@@ -1525,8 +1525,6 @@ class BotSessionManager:
                             if stream_callback:
                                 # Streaming path: bridge events via stream_emitter because
                                 # achat()/astart() do not accept stream_callback directly.
-                                from praisonaiagents.streaming.events import StreamEventType
-
                                 stream_turn = object()
                                 emitter = getattr(agent, "stream_emitter", None)
                                 if emitter is not None:
@@ -1545,7 +1543,7 @@ class BotSessionManager:
                                             logger.warning("Stream callback failed: %s", cb_exc)
 
                                     def bridged_stream_callback(event):
-                                        if getattr(event, "type", None) == StreamEventType.TODO_UPDATED and _ACTIVE_STREAM_TURN.get() is not stream_turn:
+                                        if _ACTIVE_STREAM_TURN.get() is not stream_turn:
                                             return
                                         loop.call_soon_threadsafe(deliver_stream_event, event)
 
