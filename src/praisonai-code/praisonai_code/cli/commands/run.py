@@ -1566,7 +1566,15 @@ def run_main(
     # is preserved. Skipped for file/agent/command flows where merging a piped
     # body into a YAML path or named definition would be meaningless.
     # `--approval stream` reserves stdin for approval replies.
-    if not (agent or command) and not _is_yaml_file(target) and approval != "stream":
+    stream_approval = str(approval).strip().lower() == "stream"
+    if stream_approval:
+        if output_mode not in (None, "stream-json") or output.mode not in (
+            OutputMode.TEXT, OutputMode.STREAM_JSON
+        ):
+            typer.echo("Error: --approval stream requires stream-json output.", err=True)
+            raise typer.Exit(1)
+        output_mode = "stream-json"
+    if not (agent or command) and not _is_yaml_file(target) and not stream_approval:
         from ..utils.stdin import resolve_cli_input
         target = resolve_cli_input(target)
 

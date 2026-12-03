@@ -462,23 +462,30 @@ class StreamApprovalBackend(InteractiveCLIApprovalBackend):
 
     def _read_replies(self) -> None:
         stream = self._replies or sys.stdin
-        for line in iter(stream.readline, ""):
-            try:
-                msg = json.loads(line)
-            except ValueError:
-                logger.debug("Ignoring non-JSON approval reply line")
-                continue
-            if not isinstance(msg, dict) or msg.get("type") != "approval.reply":
-                continue
+        try:
+            for line in iter(stream.readline, ""):
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    logger.debug("Ignoring non-JSON approval reply line")
+                    continue
+                if not isinstance(msg, dict) or msg.get("type") != "approval.reply":
+                    continue
+                request_id = msg.get("request_id")
+                if not isinstance(request_id, str):
+                    continue
+                with self._lock:
+                    waiter = self._waiters.get(request_id)
+                if waiter:
+                    self._resolve(waiter, msg)
+        except (OSError, ValueError):
+            logger.debug("Approval reply stream closed or unreadable")
+        finally:
             with self._lock:
-                waiter = self._waiters.get(msg.get("request_id"))
-            if waiter:
-                self._resolve(waiter, msg)
-        with self._lock:
-            self._eof = True
-            waiters = list(self._waiters.values())
-        for waiter in waiters:
-            self._resolve(waiter, None)
+                self._eof = True
+                waiters = list(self._waiters.values())
+            for waiter in waiters:
+                self._resolve(waiter, None)
 
     @staticmethod
     def _resolve(waiter: Any, msg: Optional[dict]) -> None:

@@ -24,6 +24,7 @@ class _Supervisor:
             reply = self.policy.get(event["data"]["tool"])
             if reply is not None:
                 self._lines.put("not json\n")
+                self._lines.put(json.dumps({"type": "approval.reply", "request_id": []}) + "\n")
                 self._lines.put(json.dumps({"type": "approval.reply", "request_id": "other"}) + "\n")
                 self._lines.put(json.dumps(
                     {"type": "approval.reply", "request_id": event["data"]["request_id"], **reply}
@@ -64,7 +65,9 @@ def test_allow_and_deny_with_steering(make_backend):
     })
     backend = make_backend(sup, sup)
 
-    allowed = asyncio.run(backend.request_approval(_req("bash", command="ls")))
+    allowed = asyncio.run(asyncio.wait_for(
+        backend.request_approval(_req("bash", command="ls")), timeout=2
+    ))
     denied = asyncio.run(backend.request_approval(_req("write", path="x.txt", content="hi")))
 
     assert allowed.approved
@@ -105,3 +108,15 @@ def test_cli_value_resolves_stream_backend(tmp_path, monkeypatch):
     from praisonai_code.cli.features._approval_bridge import resolve_approval_backend
 
     assert isinstance(resolve_approval_backend("stream"), StreamApprovalBackend)
+
+
+def test_reply_read_failure_denies_pending_request(make_backend):
+    replies = io.StringIO()
+    replies.close()
+    backend = make_backend(replies, io.StringIO())
+
+    decision = asyncio.run(asyncio.wait_for(
+        backend.request_approval(_req("write", path="x.txt")), timeout=2
+    ))
+
+    assert not decision.approved
