@@ -15,6 +15,7 @@ auth — or with pre-supplied client info/tokens — behave exactly as before.
 """
 
 import hmac
+import socket
 import sys
 import time
 import webbrowser
@@ -78,8 +79,16 @@ def _make_callback_server(handler: OAuthCallbackHandler, port: int) -> HTTPServe
                 detail = f"{error}: {error_desc}" if error_desc else error
                 status, body = 400, render_callback_html(False, detail)
             elif state and code:
-                handler.receive_callback(state, code)
-                status, body = 200, render_callback_html(True)
+                if handler.receive_callback(state, code):
+                    status, body = 200, render_callback_html(True)
+                else:
+                    # Nobody in this process is waiting for this state (flow
+                    # timed out, or the redirect reached the wrong process).
+                    status, body = 409, render_callback_html(
+                        False,
+                        "No PraisonAI login is waiting for this request. "
+                        "Run `praisonai mcp auth <name>` again.",
+                    )
             else:
                 status, body = 400, render_callback_html(False, "Missing code or state.")
             self.send_response(status)
@@ -90,7 +99,24 @@ def _make_callback_server(handler: OAuthCallbackHandler, port: int) -> HTTPServe
         def log_message(self, *args, **kwargs):  # silence default logging
             pass
 
-    return HTTPServer(("127.0.0.1", port), _Handler)
+    return _ExclusiveHTTPServer(("127.0.0.1", port), _Handler)
+
+
+class _ExclusiveHTTPServer(HTTPServer):
+    """Loopback server that refuses to share its port with another process.
+
+    On Windows ``SO_REUSEADDR`` lets a second process bind a port that is
+    already listening, so the browser redirect can reach a process that is not
+    waiting for that ``state``. Bind exclusively there so a second flow fails
+    fast instead.
+    """
+
+    allow_reuse_address = sys.platform != "win32"
+
+    def server_bind(self):
+        if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
 
 # One loopback callback server per process, shared by every in-flight flow.
@@ -108,7 +134,14 @@ def _acquire_callback() -> OAuthCallbackHandler:
     with _callback_lock:
         if _callback_server is None:
             handler = OAuthCallbackHandler()
-            server = _make_callback_server(handler, OAUTH_CALLBACK_PORT)
+            try:
+                server = _make_callback_server(handler, OAUTH_CALLBACK_PORT)
+            except OSError as exc:
+                raise RuntimeError(
+                    f"OAuth callback port {OAUTH_CALLBACK_PORT} is in use ({exc}). "
+                    "Another `praisonai mcp auth` (or a stale praisonai process) "
+                    "is probably running; stop it and retry."
+                ) from exc
             Thread(target=server.serve_forever, daemon=True).start()
             _callback_server, _callback_handler = server, handler
         _callback_refs += 1
@@ -412,6 +445,9 @@ class MCPOAuthProvider:
 
         callback = _acquire_callback()
         try:
+            # Register before the browser opens so an early redirect is
+            # recognised as expected (and gets the success page).
+            callback._register_waiter(pending.state)
             logger.debug(f"Opening browser for OAuth authorization: {pending.auth_url}")
             try:
                 opened = webbrowser.open(pending.auth_url)

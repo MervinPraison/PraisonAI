@@ -112,6 +112,7 @@ class TestCallbackErrorAndManualParsing:
                 handler.wait_for_callback("st-err", timeout=0.5)
 
             # 2. Success callback returns 200 HTML and delivers code.
+            handler._register_waiter("st-ok")
             ok_url = (
                 f"http://127.0.0.1:{port}{OAUTH_CALLBACK_PATH}"
                 "?state=st-ok&code=abc123"
@@ -121,6 +122,18 @@ class TestCallbackErrorAndManualParsing:
                 assert "text/html" in resp.headers.get("Content-Type", "")
                 assert "Authentication complete" in resp.read().decode("utf-8")
             assert handler.wait_for_callback("st-ok", timeout=0.5) == "abc123"
+
+            # 3. Callback for a state nobody waits on must not claim success.
+            stale_url = (
+                f"http://127.0.0.1:{port}{OAUTH_CALLBACK_PATH}"
+                "?state=st-stale&code=zzz"
+            )
+            with pytest.raises(HTTPError) as exc_info:
+                urlopen(stale_url, timeout=2)
+            assert exc_info.value.code == 409
+            body = exc_info.value.read().decode("utf-8")
+            assert "Authentication complete" not in body
+            assert "praisonai mcp auth" in body
         finally:
             server.shutdown()
             server.server_close()
@@ -288,6 +301,9 @@ class TestTwoPhaseOAuthAndCIMD:
         seen_timeouts = []
 
         class _FakeHandler:
+            def _register_waiter(self, state):
+                pass
+
             def wait_for_callback(self, state, timeout=300.0):
                 seen_timeouts.append(timeout)
                 return "code-1"
