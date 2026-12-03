@@ -706,19 +706,12 @@ def run_server(port: int, host: str = "127.0.0.1", use_public: bool = False):
     """Run the FastAPI server using uvicorn."""
     import uvicorn
 
+    _maybe_load_dotenv()
     if not _openai_api_key():
         raise ValueError('Missing the OpenAI API key. Please set it in the .env file or configure it through the GUI.')
-    
+
     if use_public:
-        setup_public_url(port)
         host = "0.0.0.0"  # ngrok needs all-interfaces
-    else:
-        print(f"Starting Praison AI Call Server on http://{host}:{port}")
-        
-    # Log warning if binding to all interfaces without public flag
-    if host == "0.0.0.0" and not use_public:
-        print("WARNING: Server is binding to all network interfaces (0.0.0.0). "
-              "This exposes the service to your local network.")
 
     from praisonaiagents.agent.launch_security import require_bind_token
 
@@ -727,6 +720,12 @@ def run_server(port: int, host: str = "127.0.0.1", use_public: bool = False):
         host, _call_server_token(), server="Praison AI Call Server",
         hint="Set CALL_SERVER_TOKEN",
     )
+    if use_public:
+        setup_public_url(port)
+    else:
+        print(f"Starting Praison AI Call Server on http://{host}:{port}")
+        if host == "0.0.0.0":
+            print("WARNING: This exposes the service to your local network.")
     os.environ["PRAISONAI_CALL_BIND_HOST"] = host
 
     # Build the app here (server entry point) — this is the only place local

@@ -68,6 +68,45 @@ def test_run_server_sees_key_set_after_import(monkeypatch, call_mod):
     assert seen["port"] == 9111
 
 
+def test_run_server_loads_opted_in_dotenv_before_startup(tmp_path, monkeypatch, call_mod):
+    from unittest.mock import Mock
+
+    pytest.importorskip("dotenv")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_CALL_LOAD_DOTENV", "true")
+    (tmp_path / ".env").write_text("OPENAI_API_KEY=sk-dotenv\nCALL_SERVER_TOKEN=call-dotenv\n")
+    for name in ("OPENAI_API_KEY", "CALL_SERVER_TOKEN"):
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+    monkeypatch.delenv("PRAISONAI_CALL_BIND_HOST", raising=False)
+    server = Mock()
+    tunnel = Mock()
+    monkeypatch.setitem(sys.modules, "uvicorn", server)
+    monkeypatch.setattr(call_mod, "build_call_app", lambda **kw: object())
+    monkeypatch.setattr(call_mod, "setup_public_url", tunnel)
+
+    call_mod.run_server(port=9111, use_public=True)
+
+    tunnel.assert_called_once_with(9111)
+    server.run.assert_called_once()
+    assert server.run.call_args.kwargs["host"] == "0.0.0.0"
+
+
+def test_run_server_requires_auth_before_opening_public_tunnel(monkeypatch, call_mod):
+    from unittest.mock import Mock
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.delenv("CALL_SERVER_TOKEN", raising=False)
+    monkeypatch.delenv("PRAISONAI_CALL_LOAD_DOTENV", raising=False)
+    tunnel = Mock()
+    monkeypatch.setattr(call_mod, "setup_public_url", tunnel)
+
+    with pytest.raises(ValueError, match="CALL_SERVER_TOKEN"):
+        call_mod.run_server(port=9111, use_public=True)
+
+    tunnel.assert_not_called()
+
+
 def test_incoming_call_auth_uses_rotated_token(monkeypatch, call_mod):
     fastapi = pytest.importorskip("fastapi")
     pytest.importorskip("twilio")
