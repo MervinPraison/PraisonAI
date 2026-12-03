@@ -28,7 +28,10 @@ import json
 from ..errors import AgentErrorKind, BudgetExceededError, FailoverDecision, IdleTimeoutBreaker, PraisonAIError, ToolExecutionError
 from ..model_harness.guard import check_model_request
 # Gap 2: Tool call execution imports
-from ..tools.call_executor import ToolCall, create_tool_call_executor
+from ..tools.call_executor import (
+    ToolCall, ToolCapacityError, ToolTimeoutError, _run_with_timeout,
+    create_tool_call_executor, run_single_tool_call,
+)
 from ..tools.schema import build_tool_definition
 from ._helpers import inject_steering, tool_parse_error_message, usage_detail, usage_value
 
@@ -317,21 +320,44 @@ async def _dispatch_async_tool(
     arguments: Dict[str, Any],
     tool_call_id: Optional[str],
     iteration_index: int,
+    timeout_ms: Optional[int] = None,
 ) -> Any:
     """Run sync or async tool callbacks without blocking the event loop."""
     call_kwargs = {
         "tool_call_id": tool_call_id,
         **_durable_iteration_kwargs(execute_tool_fn, iteration_index),
     }
-    if inspect.iscoroutinefunction(execute_tool_fn):
-        result = execute_tool_fn(function_name, arguments, **call_kwargs)
-    else:
-        result = await asyncio.to_thread(
-            execute_tool_fn, function_name, arguments, **call_kwargs
-        )
-    if inspect.isawaitable(result):
-        return await result
-    return result
+    def invoke():
+        return execute_tool_fn(function_name, arguments, **call_kwargs)
+
+    is_async = inspect.iscoroutinefunction(execute_tool_fn)
+    if not timeout_ms or timeout_ms <= 0:
+        result = invoke() if is_async else await asyncio.to_thread(invoke)
+        return await result if inspect.isawaitable(result) else result
+
+    timeout_s = timeout_ms / 1000
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    try:
+        if is_async:
+            result = invoke()
+        else:
+            # Keep a blocked sync callback out of asyncio's default executor.
+            # Otherwise loop shutdown would still wait for it after the timeout.
+            result = await asyncio.to_thread(_run_with_timeout, invoke, timeout_s)
+        if not inspect.isawaitable(result):
+            return result
+        task = asyncio.ensure_future(result)
+        try:
+            return await asyncio.wait_for(task, timeout_s - (loop.time() - started))
+        except asyncio.TimeoutError:
+            if not task.cancelled():
+                raise
+            raise ToolTimeoutError("tool timed out") from None
+    except ToolTimeoutError:
+        return {"error": "timeout", "timeout_ms": timeout_ms, "tool": function_name}
+    except ToolCapacityError:
+        return {"error": "capacity", "tool": function_name}
 # Display functions - lazy loaded to avoid importing rich at startup
 # These are only needed when output=verbose
 _display_module = None
@@ -4703,8 +4729,20 @@ Respond with ONLY a valid JSON tool call in this format:
                         # flushed only AFTER every tool reply for this assistant
                         # turn, keeping all tool replies consecutive (provider contract).
                         _deferred_media_followups: List[Dict[str, Any]] = []
-                        # Ollama can reference an earlier result in the same batch;
-                        # keep that provider sequential so chaining remains valid.
+                        # Preserve keyword-only tool_call_id and the sync error payload.
+                        def dispatch_tool(name, args, call_id, **kwargs):
+                            try:
+                                return execute_tool_fn(name, args, tool_call_id=call_id, **kwargs)
+                            except ToolExecutionError:
+                                raise
+                            except Exception as error:
+                                logger.warning(f"Tool '{name}' failed: {error}")
+                                return {"error": str(error)}
+
+                        if getattr(execute_tool_fn, "_accepts_durable_iteration", False):
+                            dispatch_tool._accepts_durable_iteration = True
+
+                        # Ollama can reference an earlier result in the same batch.
                         parallel_results = {}
                         if parallel_tool_calls and not self._is_ollama_provider():
                             batch = []
@@ -4715,21 +4753,10 @@ Respond with ONLY a valid JSON tool call in this format:
                                     continue
                                 batch.append(ToolCall(name, args, call_id, iteration_index=iteration_count))
                                 batch_indices.append(index)
-
-                            # Preserve the existing keyword-only tool_call_id contract
-                            # and error representation of this sync path.
-                            def _dispatch_parallel(name, args, call_id, **kwargs):
-                                try:
-                                    return execute_tool_fn(name, args, tool_call_id=call_id, **kwargs)
-                                except ToolExecutionError:
-                                    raise
-                                except Exception as error:
-                                    logger.warning(f"Tool '{name}' failed: {error}")
-                                    return {"error": str(error)}
-
-                            if getattr(execute_tool_fn, "_accepts_durable_iteration", False):
-                                _dispatch_parallel._accepts_durable_iteration = True
-                            results = create_tool_call_executor(parallel=True).execute_batch(batch, _dispatch_parallel)
+                            results = create_tool_call_executor(parallel=True).execute_batch(
+                                batch, dispatch_tool, timeout_ms=self.tool_timeout_ms,
+                                cancel_token=cancel_token,
+                            )
                             parallel_results = dict(zip(batch_indices, results))
 
                         for index, tool_call in enumerate(tool_calls):
@@ -4762,6 +4789,15 @@ Respond with ONLY a valid JSON tool call in this format:
                                 if index in parallel_results:
                                     self._register_deferred_if_any(parallel_results[index])
                                     tool_result = parallel_results[index].result
+                                elif self.tool_timeout_ms and self.tool_timeout_ms > 0:
+                                    executed = run_single_tool_call(
+                                        ToolCall(function_name, arguments, tool_call_id,
+                                                 is_ollama, iteration_count),
+                                        dispatch_tool, timeout_ms=self.tool_timeout_ms,
+                                        cancel_token=cancel_token,
+                                    )
+                                    self._register_deferred_if_any(executed)
+                                    tool_result = executed.result
                                 else:
                                     tool_result = self._unwrap_deferred_result(execute_tool_fn(
                                         function_name,
@@ -5998,6 +6034,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 "tool_calls": self._serialize_tool_calls(tool_calls),
                             })
 
+                        def dispatch_tool(name, args, _call_id):
+                            try:
+                                return execute_tool_fn(name, args)
+                            except Exception as tool_error:  # noqa: BLE001
+                                logger.warning(f"Tool '{name}' failed: {tool_error}")
+                                return {"error": str(tool_error)}
+
                         for tool_call in tool_calls:
                             tool_call_count += 1
                             function_name, arguments, tool_call_id = (
@@ -6018,14 +6061,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 )
                                 arguments = self._validate_and_filter_ollama_arguments(
                                     function_name, arguments, tools)
-                            try:
-                                tool_result = execute_tool_fn(function_name, arguments)
-                            except Exception as tool_error:  # noqa: BLE001
-                                # Report the failure to the model rather than
-                                # aborting the run, matching the streaming loop.
-                                logger.warning(
-                                    f"Tool '{function_name}' failed: {tool_error}")
-                                tool_result = {"error": str(tool_error)}
+                            if self.tool_timeout_ms and self.tool_timeout_ms > 0:
+                                executed = run_single_tool_call(
+                                    ToolCall(function_name, arguments, tool_call_id, is_ollama),
+                                    dispatch_tool, timeout_ms=self.tool_timeout_ms,
+                                    cancel_token=cancel_token,
+                                )
+                                self._register_deferred_if_any(executed)
+                                tool_result = executed.result
+                            else:
+                                tool_result = dispatch_tool(function_name, arguments, tool_call_id)
                             if is_ollama and _ollama_tool_result_is_successful(tool_result):
                                 self._record_ollama_tool_result(
                                     ollama_tool_result_mapping,
@@ -6176,7 +6221,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 # error after every sibling has settled, preserving the
                 # sequential path's fail-fast propagation semantics.
                 gathered = await asyncio.gather(*(
-                    _dispatch_async_tool(execute_tool_fn, fn, args, tc_id, iteration_index)
+                    _dispatch_async_tool(
+                        execute_tool_fn, fn, args, tc_id, iteration_index, self.tool_timeout_ms
+                    )
                     for (fn, args, tc_id) in dispatch_specs
                 ), return_exceptions=True)
                 # Register successful deferred siblings before re-raising, so a
@@ -6190,7 +6237,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             results = []
             for (fn, args, tc_id) in dispatch_specs:
                 results.append(self._unwrap_deferred_result(await _dispatch_async_tool(
-                    execute_tool_fn, fn, args, tc_id, iteration_index
+                    execute_tool_fn, fn, args, tc_id, iteration_index, self.tool_timeout_ms
                 ), fn, tc_id))
             return results
 
@@ -6765,6 +6812,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 arguments,
                                 tool_call_id,
                                 iteration_count,
+                                self.tool_timeout_ms,
                             ), function_name, tool_call_id))
                             if _ollama_tool_result_is_successful(_batch_results[-1]):
                                 self._record_ollama_tool_result(

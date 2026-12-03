@@ -1,0 +1,61 @@
+import asyncio
+import json
+import time
+
+import pytest
+
+from praisonaiagents.model_harness.scripted import ScriptedModel
+
+
+def lookup(value: int) -> int:
+    """Look up a value."""
+    return value
+
+
+@pytest.mark.parametrize("mode", ["sync", "stream-fallback", "async-sync", "async-coroutine", "async-factory"])
+@pytest.mark.parametrize("parallel", [False, True])
+@pytest.mark.parametrize("timeout_ms", [None, 20])
+def test_tool_timeout_reaches_chat_completions(mode, parallel, timeout_ms, monkeypatch):
+    model = ScriptedModel(
+        [ScriptedModel.tool_calls(
+            {"name": "lookup", "arguments": {"value": 1}},
+            {"name": "lookup", "arguments": {"value": 2}},
+        ), "finished"],
+        model="anthropic/claude-3-5-sonnet",
+        tool_timeout_ms=timeout_ms,
+    )
+
+    def execute(name, args, *, tool_call_id=None):
+        time.sleep(0.08)
+        return lookup(**args)
+
+    async def execute_async(name, args, *, tool_call_id):
+        await asyncio.sleep(0.08)
+        return lookup(**args)
+
+    def execute_factory(name, args, *, tool_call_id):
+        return execute_async(name, args, tool_call_id=tool_call_id)
+
+    options = dict(tools=[lookup], stream=False, parallel_tool_calls=parallel)
+    if mode == "sync":
+        model.get_response("look up both", execute_tool_fn=execute, **options)
+    elif mode == "stream-fallback":
+        monkeypatch.setattr(model, "_supports_streaming_tools", lambda: False)
+        options.pop("stream")
+        assert "".join(model.get_response_stream(
+            "look up both", execute_tool_fn=execute, **options
+        )) == "finished"
+    else:
+        callback = {
+            "async-sync": execute,
+            "async-coroutine": execute_async,
+            "async-factory": execute_factory,
+        }[mode]
+        asyncio.run(model.get_response_async("look up both", execute_tool_fn=callback, **options))
+
+    results = [msg["content"] for msg in model.requests[-1].messages if msg["role"] == "tool"]
+    if timeout_ms is None:
+        assert [json.loads(result) for result in results] == [1, 2]
+    else:
+        assert len(results) == 2
+        assert all(result.startswith("Error: timeout.") for result in results)

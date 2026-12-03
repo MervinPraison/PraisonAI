@@ -121,9 +121,8 @@ def _run_with_timeout(fn: Callable[[], Any], timeout_s: float) -> Any:
     box: Dict[str, Any] = {}
     done = threading.Event()
     # ``state`` transitions exactly once, under ``lock``, to either "completed"
-    # (worker finished first) or "charged" (timeout path claimed an orphan slot).
-    # Whichever side wins the transition owns releasing any slot, so a slot is
-    # never double-released nor leaked when the worker and the deadline race.
+    # (worker finished first), "charged" (orphan slot claimed), or
+    # "abandoned" (the slot pool was full). Only a charged worker releases a slot.
     lock = threading.Lock()
     state = {"value": None}
 
@@ -138,10 +137,15 @@ def _run_with_timeout(fn: Callable[[], Any], timeout_s: float) -> Any:
                     state["value"] = "completed"
                     done.set()
                     return
-                # Timeout path already charged an orphan slot for this worker;
-                # release it now that the worker has finally exited.
+                charged = state["value"] == "charged"
                 done.set()
-            _timeout_slots.release()
+            if charged:
+                _timeout_slots.release()
+            # An async caller normally awaits a raw coroutine on its event loop.
+            # After abandonment there is no caller left to await it.
+            result = box.get("result")
+            if inspect.iscoroutine(result):
+                result.close()
 
     threading.Thread(target=_target, daemon=True, name="tool-timeout").start()
     if not done.wait(timeout_s):
@@ -153,6 +157,7 @@ def _run_with_timeout(fn: Callable[[], Any], timeout_s: float) -> Any:
                 # saturated with hung workers, surface capacity exhaustion as a
                 # distinct error rather than abandoning yet another thread.
                 if not _timeout_slots.acquire(blocking=False):
+                    state["value"] = "abandoned"
                     raise ToolCapacityError(
                         "too many hung tool workers; refusing to abandon another"
                     )
