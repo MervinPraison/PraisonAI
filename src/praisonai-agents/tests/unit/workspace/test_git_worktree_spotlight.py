@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 from pathlib import Path
+
+import pytest
 
 from praisonaiagents.workspace.adapters.git_worktree import GitWorktreeAdapter
 
 
+@pytest.mark.skipif(shutil.which("git") is None, reason="Git is required to create a worktree")
 def test_git_worktree_marks_parent_no_spotlight_and_keeps_worktree_clean(tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     repo = tmp_path / "repo"
