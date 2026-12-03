@@ -2601,6 +2601,16 @@ class WebSocketGateway:
                 "message": f"Channel '{channel_name}' {'reconnected' if success else 'could not be reconnected'}"
             })
         
+        async def wake_handler(request) -> JSONResponse:
+            """POST /_wake — resume from scale-to-zero dormancy (Issue #6720).
+
+            The target for ``scale_to_zero.wake_url``: a host autostart proxy or
+            cron pinger calls it after a suspend. Idempotent.
+            """
+            was_dormant = self._is_dormant
+            await self.wake()
+            return JSONResponse({"status": "awake", "was_dormant": was_dormant})
+
         def _check_hook_auth(request, hook) -> Optional[JSONResponse]:
             """Authenticate an inbound hook request.
 
@@ -2809,6 +2819,7 @@ class WebSocketGateway:
             Route("/api/channels/{name}/pause", _guard(pause_channel_handler, OperatorScope.ADMIN), methods=["POST"]),
             Route("/api/channels/{name}/resume", _guard(resume_channel_handler, OperatorScope.ADMIN), methods=["POST"]),
             Route("/api/channels/{name}/reconnect", _guard(reconnect_channel_handler, OperatorScope.ADMIN), methods=["POST"]),
+            Route("/_wake", _guard(wake_handler, OperatorScope.ADMIN), methods=["POST"]),
             WebSocketRoute("/ws", websocket_endpoint),
         ]
 
@@ -3575,6 +3586,11 @@ class WebSocketGateway:
     def _record_channel_inbound(self, channel_name: str) -> None:
         """Record inbound channel activity for metrics and idle tracking."""
         self.notify_inbound()
+        if self._is_dormant:
+            # Issue #6720: channel traffic ends dormancy too (not only /ws
+            # frames), so the idle loop re-arms and can quiesce again later.
+            self._is_dormant = False
+            logger.info("Gateway waking from dormancy (channel inbound)")
         self.record_metric(
             "messages_inbound_total",
             labels={"channel": channel_name},
