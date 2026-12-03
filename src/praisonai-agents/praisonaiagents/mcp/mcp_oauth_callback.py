@@ -124,20 +124,25 @@ class OAuthCallbackHandler:
         self._events: Dict[str, threading.Event] = {}  # state -> event
         self._lock = threading.Lock()
     
-    def receive_callback(self, state: str, code: str) -> None:
+    def receive_callback(self, state: str, code: str) -> bool:
         """
         Receive an OAuth callback with authorization code.
-        
+
         Called by the callback server when it receives a redirect.
-        
+
         Args:
             state: OAuth state parameter
             code: Authorization code from the OAuth provider
+
+        Returns:
+            True if a flow is waiting for ``state``, else False.
         """
         with self._lock:
             self._callbacks[state] = code
             if state in self._events:
                 self._events[state].set()
+                return True
+            return False
 
     def receive_error(self, state: str, error: str, description: str = "") -> None:
         """Record an OAuth authorization error and wake any waiter immediately."""

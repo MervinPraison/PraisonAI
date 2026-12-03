@@ -38,6 +38,31 @@ _turn_loop_guard = contextvars.ContextVar("praisonai_turn_loop_guard", default=N
 # Agent whose streamed turn already records agent_start/agent_end, set while its
 # non-streaming chat() fallback runs so that turn is not recorded twice.
 _stream_traced_agent = contextvars.ContextVar("praisonai_stream_traced_agent", default=None)
+# Per-call ``(agent, tool_choice, seed)`` for the OpenAI-native route, bound around its
+# dispatch so the call arguments reach the dispatcher without being stored on a shared
+# Agent. Keyed by agent so a nested agent run from a tool does not inherit them.
+_native_call_options = contextvars.ContextVar("praisonai_native_call_options", default=None)
+
+
+@contextlib.contextmanager
+def _bind_native_call_options(agent, tool_choice, seed):
+    token = _native_call_options.set((agent, tool_choice or getattr(agent, '_yaml_tool_choice', None), seed))
+    try:
+        yield
+    finally:
+        _native_call_options.reset(token)
+
+
+def _native_call_kwargs(agent):
+    """Dispatcher kwargs for the ``tool_choice``/``seed`` bound to ``agent``'s current call."""
+    options = _native_call_options.get()
+    if options is None or options[0] is not agent:
+        return {"tool_choice": getattr(agent, 'tool_choice', None)}
+    _, tool_choice, seed = options
+    kwargs = {"tool_choice": tool_choice or getattr(agent, 'tool_choice', None)}
+    if seed is not None:
+        kwargs["seed"] = seed
+    return kwargs
 
 
 def _agent_end_status(db_status: str) -> str:
@@ -3530,11 +3555,11 @@ Your Role: {self.role}"""
                     cancel_token=cancel_token,
                     messages=messages,
                     tools=tools,
-                    tool_choice=getattr(self, 'tool_choice', None),
                     temperature=temperature,
                     max_tokens=getattr(self, 'max_tokens', None),
                     stream=True,  # Try streaming first
                     **self._native_reasoning_kwargs(getattr(self._unified_dispatcher, 'model', None)),
+                    **_native_call_kwargs(self),
                     response_format=response_format,
                     execute_tool_fn=self._durable_sync_tool_executor(
                         getattr(self, 'execute_tool', None)
@@ -3585,11 +3610,11 @@ Your Role: {self.role}"""
                 cancel_token=cancel_token,
                 messages=messages,
                 tools=tools,
-                tool_choice=getattr(self, 'tool_choice', None),
                 temperature=temperature,
                 max_tokens=getattr(self, 'max_tokens', None),
                 stream=stream,
                 **self._native_reasoning_kwargs(getattr(self._unified_dispatcher, 'model', None)),
+                **_native_call_kwargs(self),
                 response_format=response_format,
                 execute_tool_fn=self._durable_sync_tool_executor(
                     getattr(self, 'execute_tool', None)
@@ -3744,11 +3769,11 @@ Your Role: {self.role}"""
                 cancel_token=cancel_token,
                 messages=messages,
                 tools=tools,
-                tool_choice=getattr(self, 'tool_choice', None),
                 temperature=temperature,
                 max_tokens=getattr(self, 'max_tokens', None),
                 stream=stream,
                 **self._native_reasoning_kwargs(getattr(dispatcher, 'model', None)),
+                **_native_call_kwargs(self),
                 response_format=response_format,
                 execute_tool_fn=self._durable_async_tool_executor(
                     getattr(self, 'execute_tool_async', None)
@@ -4784,7 +4809,7 @@ Your Role: {self.role}"""
                         # implements the between-iteration checks; without this hop they
                         # are never armed, so /stop reports success while the remaining
                         # tool calls keep executing.
-                        with _capture_tool_turns() as captured:
+                        with _capture_tool_turns() as captured, _bind_native_call_options(self, tool_choice, seed):
                             response = self._chat_completion(messages, temperature=temperature, tools=tools, reasoning_steps=reasoning_steps, stream=stream, task_name=task_name, task_description=task_description, task_id=task_id, response_format=response_format, cancel_token=cancel_token)
                         if not response:
                             # Rollback chat history on response failure
@@ -5589,7 +5614,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             response_format = self._build_response_format(schema_model)
                         
                         # Use composition instead of runtime class mutation for safety
-                        with _capture_tool_turns() as captured:
+                        with _capture_tool_turns() as captured, _bind_native_call_options(self, tool_choice, seed):
                             response = await self._achat_completion_with_retry(
                                 messages=messages,
                                 temperature=temperature,

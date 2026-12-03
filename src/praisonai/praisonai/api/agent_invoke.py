@@ -9,6 +9,7 @@ from typing import Any, Dict, Optional, Union
 import inspect
 import json
 import logging
+from uuid import uuid4
 
 try:
     from fastapi import APIRouter, HTTPException, Depends, Header, Request
@@ -168,9 +169,11 @@ class AgentRegistry:
     isolated registry, and so concurrent unregisters are race-free.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, idempotency_namespace: Optional[str] = None) -> None:
+        """Use a stable tenant namespace to deduplicate across worker restarts."""
         self._agents: Dict[str, Any] = {}
         self._lock = threading.RLock()
+        self._idempotency_namespace = idempotency_namespace or uuid4().hex
 
     def register(self, agent_id: str, agent: Any) -> None:
         with self._lock:
@@ -207,6 +210,9 @@ def _registry_dependency() -> AgentRegistry:
     ``app.dependency_overrides[_registry_dependency] = ...`` so an ``AgentOS`` /
     ``serve`` host can bind its own registry per app instance and get real
     per-tenant isolation through the router (not just the free functions).
+    An overridden registry scopes keyed invokes to its own namespace. Give the
+    registry a stable tenant namespace when the tenant spans multiple workers
+    or requires deduplication across restarts.
     """
     return _default_registry
 
@@ -602,8 +608,13 @@ if FASTAPI_AVAILABLE and APIRouter is not None:
 
         import asyncio
         store = None
-        # JSON-encode the pair so ``:`` in either part can't make two agents' keys collide.
-        idem_key = json.dumps(["invoke", agent_id, idempotency_key]) if idempotency_key else None
+        idem_key = None
+        if idempotency_key:
+            # Preserve existing durable keys for the default registry.
+            parts = ["invoke", agent_id, idempotency_key]
+            if registry is not _default_registry:
+                parts.insert(1, registry._idempotency_namespace)
+            idem_key = json.dumps(parts)
         succeeded = False
         failed = False
         if idem_key:

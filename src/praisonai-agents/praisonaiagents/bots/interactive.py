@@ -391,7 +391,8 @@ class InteractiveRegistry:
             resolved = None
             if self._store is not None:
                 try:
-                    resolved = self._store.get(ref)
+                    aget = getattr(self._store, "aget", None)
+                    resolved = await aget(ref) if callable(aget) else self._store.get(ref)
                 except Exception as e:  # pragma: no cover - defensive
                     logger.error(f"Callback payload store lookup failed: {e}")
                     resolved = None

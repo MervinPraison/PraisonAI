@@ -84,6 +84,49 @@ def test_concurrent_flows_share_one_callback_server(provider_env, monkeypatch):
     assert oauth_provider._callback_server is None  # released after last flow
 
 
+def test_port_in_use_fails_fast_with_actionable_error(monkeypatch):
+    """A second process holding the callback port must not cause a silent 300s wait (#7004)."""
+    from praisonaiagents.mcp import oauth_provider
+
+    def busy(handler, port):
+        raise OSError(98, "Address already in use")
+
+    monkeypatch.setattr(oauth_provider, "_make_callback_server", busy)
+    with pytest.raises(RuntimeError, match="praisonai mcp auth"):
+        oauth_provider._acquire_callback()
+    assert oauth_provider._callback_server is None
+    assert oauth_provider._callback_refs == 0
+
+
+def test_real_port_conflict_is_detected():
+    """Binding the same loopback port twice must fail rather than share it."""
+    from praisonaiagents.mcp import oauth_provider
+    from praisonaiagents.mcp.mcp_oauth_callback import OAuthCallbackHandler
+
+    first = oauth_provider._make_callback_server(OAuthCallbackHandler(), 0)
+    try:
+        port = first.server_address[1]
+        with pytest.raises(OSError):
+            oauth_provider._make_callback_server(OAuthCallbackHandler(), port)
+    finally:
+        first.server_close()
+
+
+def test_redirect_before_wait_is_recognised(provider_env, monkeypatch):
+    """A redirect that arrives while the browser call is still running counts as expected."""
+    oauth_provider, storage, started = provider_env
+    acks = []
+
+    def fast_browser(url):
+        acks.append(started[0].receive_callback(_state_of(url), "early"))
+        return True
+
+    monkeypatch.setattr(oauth_provider.webbrowser, "open", fast_browser)
+    p = oauth_provider.MCPOAuthProvider("e", "https://e.example/mcp", storage=storage)
+    assert p._run_pkce_flow(METADATA, {"client_id": "c"}, None, timeout=5) == "tok-early"
+    assert acks == [True]
+
+
 def test_headless_prints_url_and_never_reads_stdin(provider_env, monkeypatch, capsys):
     """Headless consent completes via the loopback callback; host stdin is untouched."""
     oauth_provider, storage, started = provider_env

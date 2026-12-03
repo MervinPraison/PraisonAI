@@ -149,6 +149,8 @@ KNOWN_TOP_LEVEL_KEYS = {
     # http(s):// URLs) loaded alongside AGENTS.md/CLAUDE.md. List-valued, so the
     # resolver's list-concat merge layers them global -> user -> project.
     "instructions",
+    # Interactive TUI chord overrides ({action_id: key | [keys] | null}).
+    "keybindings",
 }
 
 # Reserved keys in the plugins section; any other key is a per-plugin option map.
@@ -1219,8 +1221,12 @@ class ConfigResolver:
                 
             if key in result:
                 if isinstance(result[key], dict) and isinstance(value, dict):
-                    # Recursive merge for nested dicts
-                    result[key] = self._deep_merge(result[key], value, replace_lists=replace_lists)
+                    # Each keybinding chord is an atomic value, even when
+                    # expressed as a list of keystrokes.
+                    result[key] = self._deep_merge(
+                        result[key], value,
+                        replace_lists=replace_lists or key == "keybindings",
+                    )
                 elif isinstance(result[key], list) and isinstance(value, list):
                     # Concatenate lists (or replace when enforcing policy).
                     result[key] = list(value) if replace_lists else result[key] + value
