@@ -419,7 +419,6 @@ class GatewayClient:
         resume_fields: Dict[str, Any] = {}
         if self._session_id:
             resume_fields["session_id"] = self._session_id
-        if self._cursor > 0:
             resume_fields["since"] = self._cursor
         
         # Modern path: send the capability-aware hello frame and let the

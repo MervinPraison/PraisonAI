@@ -103,24 +103,29 @@ def _client_with_response(monkeypatch, response: dict) -> GatewayClient:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reply_type,server_cursor", [("hello_ok", 9), ("joined", 9), ("hello_ok", 2)])
-async def test_reconnect_retries_from_last_consumed_cursor(monkeypatch, reply_type, server_cursor):
+@pytest.mark.parametrize("reply_type,server_cursor,requested_cursor", [
+    ("hello_ok", 9, 4),
+    ("joined", 9, 4),
+    ("hello_ok", 2, 4),
+    ("hello_ok", 9, 0),
+])
+async def test_reconnect_retries_from_last_consumed_cursor(monkeypatch, reply_type, server_cursor, requested_cursor):
     client = _client_with_response(
         monkeypatch, {"type": reply_type, "session_id": "session", "cursor": server_cursor, "sequence": 21}
     )
     client._session_id = "session"
-    client._cursor = 4
+    client._cursor = requested_cursor
 
     await client._connect_once()
     # This socket drops after the handshake, before replay or snapshot arrives.
     await client._ws.close()
     await client._connect_once()
-    assert json.loads(client._ws.sent[0])["since"] == 4
+    assert json.loads(client._ws.sent[0])["since"] == requested_cursor
 
-    if server_cursor > 4:
-        event = GatewayEvent(type="status", sequence=22, data={"cursor": 5})
+    if server_cursor > requested_cursor:
+        consumed_cursor = requested_cursor + 1
+        event = GatewayEvent(type="status", sequence=22, data={"cursor": consumed_cursor})
         frame = {"type": "replay", "event": event.to_dict()}
-        consumed_cursor = 5
     else:
         frame = {"type": "snapshot", "state": {"event_cursor": server_cursor, "sequence": 21}}
         consumed_cursor = server_cursor
@@ -133,6 +138,25 @@ async def test_reconnect_retries_from_last_consumed_cursor(monkeypatch, reply_ty
     await client._receive_loop()
     await client._connect_once()
     assert json.loads(client._ws.sent[0])["since"] == consumed_cursor
+
+
+@pytest.mark.asyncio
+async def test_initial_join_omits_replay_cursor_and_resync_requests_zero(monkeypatch):
+    client = _client_with_response(
+        monkeypatch, {"type": "hello_ok", "session_id": "session", "cursor": 9, "sequence": 21}
+    )
+    await client._connect_once()
+    initial_hello = json.loads(client._ws.sent[0])
+    assert "since" not in initial_hello
+    assert "session_id" not in initial_hello
+    assert client._cursor == 9
+
+    await client.resync()
+    assert client._ws.closed
+    await client._connect_once()
+    resume_hello = json.loads(client._ws.sent[0])
+    assert resume_hello["session_id"] == "session"
+    assert resume_hello["since"] == client._cursor == 0
 
 
 @pytest.mark.asyncio
