@@ -35,6 +35,59 @@ _active_stream_turn = contextvars.ContextVar("praisonai_tui_stream_turn", defaul
 
 # Sentinel marking a failed registry build so it is not retried every command.
 _REGISTRY_FAILED = object()
+_UNSET = object()
+
+# Default split-pane TUI chords keyed by action id. A ``keybindings`` config
+# section overrides them: a prompt_toolkit key ("c-k"), a list for a multi-key
+# chord (["escape", "p"]), or null/"" to unbind. Unknown ids are ignored.
+DEFAULT_KEYBINDINGS = {
+    "submit": "enter",
+    "interrupt": "c-c",
+    "exit_if_empty": "c-d",
+    "quit": "c-q",
+    "scroll_page_up": "pageup",
+    "scroll_page_down": "pagedown",
+    "scroll_up": "c-up",
+    "scroll_down": "c-down",
+    "scroll_top": "home",
+    "scroll_bottom": "end",
+    "command_palette": "f2",
+}
+
+
+def resolve_keybindings(overrides=None):
+    """Overlay user ``keybindings`` on the defaults as ``{action: keys}``.
+
+    Never raises: malformed sections, unknown actions and bad values are
+    logged and skipped so startup always succeeds.
+    """
+    result = {action: (chord,) for action, chord in DEFAULT_KEYBINDINGS.items()}
+    if overrides is None:
+        return result
+    if not isinstance(overrides, dict):
+        logger.warning("Ignoring 'keybindings' config: expected a mapping")
+        return result
+    for action, chord in overrides.items():
+        if action not in result:
+            logger.warning("Ignoring unknown keybinding action %r", action)
+            continue
+        if chord is None or chord == "" or chord == []:
+            del result[action]
+            continue
+        keys = (chord,) if isinstance(chord, str) else chord
+        if not isinstance(keys, (list, tuple)) or not all(
+            isinstance(k, str) and k for k in keys
+        ):
+            logger.warning("Ignoring invalid keybinding for %r: %r", action, chord)
+            continue
+        result[action] = tuple(keys)
+    return result
+
+
+def _fuzzy_match(query: str, name: str) -> bool:
+    """True when ``query`` characters appear in order within ``name``."""
+    it = iter(name.lower())
+    return all(ch in it for ch in query.lower())
 
 
 def _definitions_fingerprint(workspace=None):
@@ -1159,6 +1212,32 @@ class AsyncTUI:
         if self._registry is _REGISTRY_FAILED:
             return None
         return self._registry
+
+    @staticmethod
+    def _bind_keys(kb, handlers, overrides=_UNSET) -> None:
+        """Register ``{action: handler}`` on ``kb`` using configured chords.
+
+        ``overrides`` defaults to the resolved config's ``keybindings``
+        section. A chord prompt_toolkit rejects falls back to the default.
+        """
+        if overrides is _UNSET:
+            overrides = None
+            try:
+                from praisonai_code.cli.configuration.resolver import resolve_config
+
+                overrides = resolve_config().extra.get("keybindings")
+            except Exception as exc:  # pragma: no cover - defensive
+                logger.debug("Keybinding config unavailable: %s", exc)
+        bindings = resolve_keybindings(overrides)
+        for action, handler in handlers.items():
+            keys = bindings.get(action)
+            if keys is None:
+                continue
+            try:
+                kb.add(*keys)(handler)
+            except ValueError as exc:
+                logger.warning("Invalid keybinding %r for %r (%s); using default", keys, action, exc)
+                kb.add(DEFAULT_KEYBINDINGS[action])(handler)
 
     def _resume_session(self, session_id: Optional[str] = None) -> bool:
         """Restore a stored session's conversation into the TUI scrollback.
@@ -2827,15 +2906,15 @@ Example: /handoff code "refactor the auth module" """
         # e.g. code-review/security-review) and extend with discovered registry
         # commands — custom ``.praisonai/commands/*.md`` and installed skills —
         # so typing ``/`` offers them too. Degrades to built-ins on any failure.
-        commands = list(self._BUILTIN_COMMANDS.keys())
+        command_help = dict(self._BUILTIN_COMMANDS)
         registry = self._get_registry()
         if registry is not None:
             try:
                 for c in registry.list_commands():
-                    if c.name not in commands:
-                        commands.append(c.name)
+                    command_help.setdefault(c.name, c.description or "command")
             except Exception as exc:  # pragma: no cover - defensive
                 logger.debug("Skipping registry completions: %s", exc)
+        commands = list(command_help)
         workspace_files = self._workspace_files
         
         class PraisonCompleter(Completer):
@@ -2859,13 +2938,14 @@ Example: /handoff code "refactor the auth module" """
                 # Show all slash commands when "/" is typed
                 if current_word == "/":
                     for cmd in commands:
-                        yield Completion(f"/{cmd}", start_position=-1, display=f"/{cmd}", display_meta="command")
-                # Filter slash commands
+                        yield Completion(f"/{cmd}", start_position=-1, display=f"/{cmd}", display_meta=command_help[cmd])
+                # Filter slash commands: prefix matches first, then fuzzy
                 elif current_word.startswith("/"):
                     cmd_part = current_word[1:].lower()
-                    for cmd in commands:
-                        if cmd.lower().startswith(cmd_part):
-                            yield Completion(f"/{cmd}", start_position=-len(current_word), display=f"/{cmd}", display_meta="command")
+                    prefix = [c for c in commands if c.lower().startswith(cmd_part)]
+                    fuzzy = [c for c in commands if c not in prefix and _fuzzy_match(cmd_part, c)]
+                    for cmd in prefix + fuzzy:
+                        yield Completion(f"/{cmd}", start_position=-len(current_word), display=f"/{cmd}", display_meta=command_help[cmd])
                 
                 # Show all files when "@" is typed
                 elif current_word == "@":
@@ -2902,10 +2982,9 @@ Example: /handoff code "refactor the auth module" """
             complete_while_typing=True,  # Show completions as you type
         )
         
-        # Key bindings
+        # Key bindings: handlers keyed by action id, chords from config.
         kb = KeyBindings()
-        
-        @kb.add("enter")
+
         def handle_enter(event):
             user_input = input_buffer.text.strip()
             if not user_input:
@@ -2927,7 +3006,6 @@ Example: /handoff code "refactor the auth module" """
             # already-attached file contents and append unrequested files.
             self._queue_or_execute(user_input)
         
-        @kb.add("c-c")
         def handle_ctrl_c(event):
             # If a turn is in flight, request cooperative cancellation so the
             # core chat loop stops at its next step boundary while keeping the
@@ -2939,42 +3017,57 @@ Example: /handoff code "refactor the auth module" """
             else:
                 input_buffer.reset()
         
-        @kb.add("c-d")
         def handle_ctrl_d(event):
             if not input_buffer.text:
                 self._running = False
                 event.app.exit()
-        
-        @kb.add("c-q")
+
         def handle_ctrl_q(event):
             self._running = False
             event.app.exit()
-        
+
         # Scroll bindings for output
-        @kb.add("pageup")
         def handle_pageup(event):
             self._output_buffer.cursor_up(count=10)
-        
-        @kb.add("pagedown")
+
         def handle_pagedown(event):
             self._output_buffer.cursor_down(count=10)
-        
-        @kb.add("c-up")
+
         def handle_ctrl_up(event):
             self._output_buffer.cursor_up(count=3)
-        
-        @kb.add("c-down")
+
         def handle_ctrl_down(event):
             self._output_buffer.cursor_down(count=3)
-        
-        @kb.add("home")
+
         def handle_home(event):
             self._output_buffer.cursor_position = 0
-        
-        @kb.add("end")
+
         def handle_end(event):
             self._output_buffer.cursor_position = len(self._output_buffer.text)
-        
+
+        def handle_palette(event):
+            # Palette = the existing "/" completion menu over the registry;
+            # Enter then runs the chosen command through handle_enter.
+            if input_buffer.text:
+                return
+            input_buffer.text = "/"
+            input_buffer.cursor_position = 1
+            input_buffer.start_completion(select_first=False)
+
+        self._bind_keys(kb, {
+            "submit": handle_enter,
+            "interrupt": handle_ctrl_c,
+            "exit_if_empty": handle_ctrl_d,
+            "quit": handle_ctrl_q,
+            "scroll_page_up": handle_pageup,
+            "scroll_page_down": handle_pagedown,
+            "scroll_up": handle_ctrl_up,
+            "scroll_down": handle_ctrl_down,
+            "scroll_top": handle_home,
+            "scroll_bottom": handle_end,
+            "command_palette": handle_palette,
+        })
+
         # Style
         style = Style.from_dict({
             "output-area": "bg:#0d0d0d",
