@@ -292,6 +292,16 @@ def _delta_reasoning(chunk):
     return getattr(delta, "reasoning_content", None) or None
 
 
+def _tool_call_message(message, tool_calls):
+    assistant = {"role": "assistant", "content": message.content, "tool_calls": tool_calls}
+    # Some thinking-mode providers require the previous reasoning when
+    # continuing the same turn with tool results.
+    reasoning = getattr(message, "reasoning_content", None)
+    if isinstance(reasoning, str) and reasoning:
+        assistant["reasoning_content"] = reasoning
+    return assistant
+
+
 # Same bound as ParallelToolCallExecutor's default worker count.
 _NATIVE_PARALLEL_TOOL_WORKERS = 5
 
@@ -2439,11 +2449,7 @@ class OpenAIClient:
                         # Already an OpenAI object, keep as is
                         serializable_tool_calls.append(tc)
                 
-                messages.append({
-                    "role": "assistant", 
-                    "content": final_response.choices[0].message.content,
-                    "tool_calls": serializable_tool_calls
-                })
+                messages.append(_tool_call_message(final_response.choices[0].message, serializable_tool_calls))
                 
                 # Collect media-bearing follow-ups to flush after all tool
                 # replies for this turn (keeps tool replies consecutive).
@@ -2722,11 +2728,7 @@ class OpenAIClient:
                             # Already an OpenAI object, keep as is
                             serializable_tool_calls.append(tc)
                     
-                    messages.append({
-                        "role": "assistant", 
-                        "content": final_response.choices[0].message.content,
-                        "tool_calls": serializable_tool_calls
-                    })
+                    messages.append(_tool_call_message(final_response.choices[0].message, serializable_tool_calls))
                     
                     # Collect media-bearing follow-ups to flush after all tool
                     # replies for this turn (keeps tool replies consecutive).
