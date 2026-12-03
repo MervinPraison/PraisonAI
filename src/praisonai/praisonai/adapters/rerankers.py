@@ -5,7 +5,7 @@ Provides concrete implementations of RerankerProtocol:
 - LLMReranker: Uses LLM to rerank documents
 - CrossEncoderReranker: Uses sentence-transformers cross-encoder
 - CohereReranker: Uses Cohere rerank API
-- AssetFeedReranker: Uses the AssetFeed rerank API (no extra dependency)
+- AssetFeedReranker: Uses the AssetFeed rerank API
 """
 
 import asyncio
@@ -324,10 +324,8 @@ class AssetFeedReranker:
     """
     AssetFeed reranker using the AssetFeed rerank API (https://assetfeed.com/models/reranker).
 
-    Uses only the standard library. The API accepts up to 100 documents per
-    request, so larger candidate lists are scored in batches of 100 and the
-    scores are merged: every candidate is scored and ``top_k`` applies to the
-    merged ranking.
+    The API accepts up to 100 documents per request. Larger candidate lists are
+    scored in batches and ``top_k`` applies to the merged ranking.
 
     The service receives the query and candidate documents. AssetFeed may
     retain requests paid for with free-plan credits for up to 24 months and
@@ -394,15 +392,8 @@ class AssetFeedReranker:
         self, query: str, documents: List[str], top_k: Optional[int]
     ) -> list[tuple[int, float]]:
         """One API request for at most MAX_DOCUMENTS documents."""
-        import json
         import math
-        import urllib.error
-        import urllib.request
-
-        class RejectRedirect(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self, req, fp, code, msg, headers, newurl):
-                # Send the query, documents, and credential to the fixed endpoint only.
-                return None
+        from praisonaiagents.tools.url_safety import safe_fetch
 
         top_n = min(top_k, len(documents)) if top_k is not None else len(documents)
         payload = {
@@ -411,30 +402,29 @@ class AssetFeedReranker:
             "documents": documents,
             "top_n": top_n,
         }
-        # The API rejects the default Python-urllib User-Agent.
-        request = urllib.request.Request(
+        response = safe_fetch(
             self.API_URL,
-            data=json.dumps(payload).encode("utf-8"),
+            method="POST",
+            json=payload,
             headers={
                 "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json",
                 "Accept": "application/json",
                 "User-Agent": "praisonai-assetfeed-reranker",
             },
-            method="POST",
+            timeout=self.timeout,
+            allow_local=False,
+            max_redirects=0,
         )
-        opener = urllib.request.build_opener(RejectRedirect())
-        try:
-            with opener.open(request, timeout=self.timeout) as response:
-                body = json.load(response)
-        except urllib.error.HTTPError as e:
+        if not response.is_success:
             hint = {
                 401: "invalid or missing API key (https://assetfeed.com/api-keys)",
                 402: "not enough credits (https://assetfeed.com/pricing)",
                 429: "rate limit exceeded, retry later",
-            }.get(e.code, e.reason)
-            raise RuntimeError(f"AssetFeed rerank failed (HTTP {e.code}): {hint}") from e
-        except (UnicodeError, ValueError) as e:
+            }.get(response.status_code, response.reason_phrase)
+            raise RuntimeError(f"AssetFeed rerank failed (HTTP {response.status_code}): {hint}")
+        try:
+            body = response.json()
+        except ValueError as e:
             raise RuntimeError("AssetFeed rerank returned invalid JSON") from e
 
         results = body.get("results") if isinstance(body, dict) else None
