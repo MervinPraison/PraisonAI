@@ -10793,7 +10793,9 @@ class WebSocketGateway:
             return agent
 
     @staticmethod
-    def _inject_channel_prompt_hint(agent: "Agent", channel_type: str) -> None:
+    def _inject_channel_prompt_hint(
+        agent: "Agent", channel_type: str, override: Optional[str] = None
+    ) -> None:
         """Append a channel's ``system_prompt_hint`` to the agent prompt.
 
         Issue #3621: the ``ChannelDescriptor`` contract promises a channel's
@@ -10810,17 +10812,26 @@ class WebSocketGateway:
         latter) so the hint lands on the durable path used by the standard
         prompt builder.
 
-        No-op when the channel declares no hint (all built-ins) or the hint is
-        already present (idempotent across hot-reload / re-clone). Deterministic
-        ordering (single trailing append) keeps the prompt prefix cache-stable.
-        """
-        try:
-            from praisonai_bot.bots._registry import get_channel_system_prompt_hint
+        ``override`` is the per-channel ``system_prompt_hint`` from gateway.yaml
+        (Issue #7014): a string replaces the channel default and ``""`` opts out;
+        ``None`` keeps the default.
 
-            hint = (get_channel_system_prompt_hint(channel_type) or "").strip()
-        except Exception as exc:  # pragma: no cover — defensive, optional seam
-            logger.debug("Channel prompt-hint lookup skipped for %r: %s", channel_type, exc)
-            return
+        No-op when the resolved hint is empty or already present (idempotent
+        across hot-reload / re-clone). Deterministic ordering (single trailing
+        append) keeps the prompt prefix cache-stable.
+        """
+        if isinstance(override, str):
+            hint = override.strip()
+        else:
+            try:
+                from praisonai_bot.bots._registry import get_channel_system_prompt_hint
+
+                hint = (get_channel_system_prompt_hint(channel_type) or "").strip()
+            except Exception as exc:  # pragma: no cover — defensive, optional seam
+                logger.debug(
+                    "Channel prompt-hint lookup skipped for %r: %s", channel_type, exc
+                )
+                return
         if not hint:
             return
         backstory = getattr(agent, "backstory", "") or ""
@@ -10871,9 +10882,11 @@ class WebSocketGateway:
         # The core contract (ChannelDescriptor) names the agent prompt as a
         # consumer, and the helper already exists — this is the missing caller.
         # Appended once at construction on the cloned agent, so it is bounded and
-        # prompt-cache-stable. Built-in channels declare no hint and return ""
-        # (no-op), so only third-party channels that opt in are affected.
-        self._inject_channel_prompt_hint(agent, channel_type)
+        # prompt-cache-stable. Built-ins ship defaults (Issue #7014); a
+        # per-channel ``system_prompt_hint`` in gateway.yaml overrides ("" opts out).
+        self._inject_channel_prompt_hint(
+            agent, channel_type, (ch_cfg or {}).get("system_prompt_hint")
+        )
 
         if ch_cfg.get("allow_shell"):
             agent = enable_shell_tools(
@@ -10960,8 +10973,9 @@ class WebSocketGateway:
             # ``platform``/``token`` are wired explicitly above; ``adapter`` is a
             # loader-only YAML import ref (Issue #4104) that self-registers the
             # class — it must never reach the adapter constructor, whose
-            # signature does not accept it.
-            if key in ("platform", "token", "adapter"):
+            # signature does not accept it. ``system_prompt_hint`` is consumed
+            # by the gateway prompt injection (Issue #7014), not the adapter.
+            if key in ("platform", "token", "adapter", "system_prompt_hint"):
                 continue
             init_kwargs[key] = value
 

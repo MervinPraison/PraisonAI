@@ -90,6 +90,36 @@ _BUILTIN_CREDENTIAL_ENV: Dict[str, tuple] = {
     "whatsapp": ("WHATSAPP_ACCESS_TOKEN", "WHATSAPP_PHONE_NUMBER_ID"),
 }
 
+# Default ``system_prompt_hint`` for built-in channels without a descriptor
+# (Issue #7014). A descriptor hint wins; operators override per channel with
+# ``system_prompt_hint`` in gateway.yaml ("" opts out).
+_BUILTIN_PROMPT_HINTS: Dict[str, str] = {
+    "telegram": (
+        "You are replying on Telegram: keep replies concise and chat-sized; "
+        "avoid Markdown tables."
+    ),
+    "whatsapp": (
+        "You are replying on WhatsApp: keep replies short and conversational, "
+        "use plain text, and avoid Markdown tables, headings and long code blocks."
+    ),
+    "slack": (
+        "You are replying on Slack: keep replies concise, use Slack formatting "
+        "rather than Markdown tables, and keep follow-ups in the thread."
+    ),
+    "discord": (
+        "You are replying on Discord: keep replies concise (messages over 2000 "
+        "characters are split) and avoid Markdown tables."
+    ),
+    "email": (
+        "You are replying by email: write a complete, well-structured reply "
+        "in plain text, with no Markdown tables."
+    ),
+    "agentmail": (
+        "You are replying by email: write a complete, well-structured reply "
+        "in plain text, with no Markdown tables."
+    ),
+}
+
 
 class BotPlatformRegistry(PluginRegistry):
     """Registry for bot platform adapters with capability descriptors."""
@@ -582,7 +612,7 @@ def get_channel_system_prompt_hint(name: str) -> str:
     The gateway prompt assembly injects this whenever the channel is active so
     the agent knows which platform it is replying on and its constraints (e.g.
     "You are replying on IRC: plain text only, one short line."). Built-in
-    platforms without a descriptor return "" and are unaffected.
+    platforms without a descriptor hint fall back to ``_BUILTIN_PROMPT_HINTS``.
 
     Args:
         name: Platform identifier.
@@ -591,6 +621,5 @@ def get_channel_system_prompt_hint(name: str) -> str:
         The channel's ``system_prompt_hint``, or "" when not declared.
     """
     descriptor = get_platform_descriptor(name)
-    if descriptor is None:
-        return ""
-    return getattr(descriptor, "system_prompt_hint", "") or ""
+    hint = (getattr(descriptor, "system_prompt_hint", "") or "") if descriptor else ""
+    return hint or _BUILTIN_PROMPT_HINTS.get(name.lower(), "")

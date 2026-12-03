@@ -49,6 +49,52 @@ def test_registered_plugin_channel_is_launched_generically():
     assert bot.kwargs["nick"] == "praison"
 
 
+class _HintDescriptor:
+    config_fields = []
+    system_prompt_hint = "DEFAULT-HINT-7014"
+
+
+def test_channel_config_overrides_prompt_hint_and_is_not_an_adapter_kwarg():
+    """Issue #7014: a per-channel ``system_prompt_hint`` replaces the default."""
+    register_platform("hint_test_7014", _FakeChannelBot, descriptor=_HintDescriptor())
+    gateway = _gateway_with_agent()
+    ch_cfg = {"platform": "hint_test_7014", "system_prompt_hint": "Reply in Spanish."}
+
+    bot = gateway._create_bot(
+        "hint_test_7014", "tok", gateway._agents["default"], BotConfig(), ch_cfg
+    )
+
+    assert "Reply in Spanish." in bot.agent.backstory
+    assert "DEFAULT-HINT-7014" not in bot.agent.backstory
+    assert "system_prompt_hint" not in bot.kwargs
+
+
+def test_empty_channel_prompt_hint_opts_out():
+    """Issue #7014: ``system_prompt_hint: ""`` suppresses the channel default."""
+    register_platform("hint_off_7014", _FakeChannelBot, descriptor=_HintDescriptor())
+    gateway = _gateway_with_agent()
+    ch_cfg = {"platform": "hint_off_7014", "system_prompt_hint": ""}
+
+    bot = gateway._create_bot(
+        "hint_off_7014", "tok", gateway._agents["default"], BotConfig(), ch_cfg
+    )
+
+    assert "DEFAULT-HINT-7014" not in (bot.agent.backstory or "")
+
+
+def test_builtin_channel_default_hint_reaches_agent_prompt():
+    """Issue #7014: a built-in channel injects its default hint, once."""
+    from praisonai_bot.bots._registry import _BUILTIN_PROMPT_HINTS
+
+    agent = Agent(name="t", instructions="t")
+    WebSocketGateway._inject_channel_prompt_hint(agent, "whatsapp")
+    WebSocketGateway._inject_channel_prompt_hint(agent, "whatsapp")
+
+    hint = _BUILTIN_PROMPT_HINTS["whatsapp"]
+    assert agent.backstory.count(hint) == 1
+    assert hint in agent.system_prompt
+
+
 def test_unresolved_platform_records_degraded_and_returns_none():
     """An unresolvable platform is a visible degraded outcome, not a silent skip."""
     gateway = _gateway_with_agent()
