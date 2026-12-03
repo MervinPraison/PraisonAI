@@ -10,7 +10,10 @@ import base64
 import logging
 import mimetypes
 from praisonaiagents._logging import get_logger
-from ._helpers import _RequestLimitCancelled, _captured_tool_turns, inject_steering, usage_detail, usage_value
+from ._helpers import (
+    _RequestLimitCancelled, _StreamToolCalls, _captured_tool_turns,
+    inject_steering, usage_detail, usage_value,
+)
 import time
 import json
 import asyncio
@@ -334,9 +337,7 @@ def process_stream_chunks(chunks):
         
         content_list = []
         reasoning_list = []
-        # Tool-call deltas accumulated by index across the whole stream
-        tool_calls_by_index = {}
-        index_alias = {}  # provider index -> slot, when a server reuses an index
+        stream_tool_calls = _StreamToolCalls()
         finish_reason = None
 
         # First pass: Get initial tool call data
@@ -372,45 +373,10 @@ def process_stream_chunks(chunks):
             if hasattr(delta, "reasoning_content") and delta.reasoning_content:
                 reasoning_list.append(delta.reasoning_content)
             
-            # Handle tool calls: providers may send a full call in a single
-            # delta (Ollama/vLLM) or stream argument fragments addressed by
-            # index (parallel calls), so accumulate per index.
             for tool_call_delta in (getattr(delta, "tool_calls", None) or []):
-                idx = getattr(tool_call_delta, "index", None)
-                tc_id = getattr(tool_call_delta, "id", None)
-                if idx is None:
-                    # No index: a new id opens a call, otherwise continue the last one
-                    if tc_id or not tool_calls_by_index:
-                        idx = max(tool_calls_by_index, default=-1) + 1
-                    else:
-                        idx = max(tool_calls_by_index)
-                else:
-                    raw_idx = idx
-                    idx = index_alias.get(raw_idx, raw_idx)
-                    existing = tool_calls_by_index.get(idx)
-                    if tc_id and existing and existing["id"] and existing["id"] != tc_id:
-                        # Some servers reuse index 0 for every call; a new id
-                        # at a filled index is a new call, not a fragment.
-                        idx = index_alias[raw_idx] = max(tool_calls_by_index) + 1
-                slot = tool_calls_by_index.setdefault(idx, {
-                    "id": None,
-                    "type": "function",
-                    "function": {"name": "", "arguments": ""},
-                })
-                if tc_id:
-                    slot["id"] = tc_id
-                fn = getattr(tool_call_delta, "function", None)
-                if fn is not None:
-                    if getattr(fn, "name", None):
-                        slot["function"]["name"] = fn.name
-                    if getattr(fn, "arguments", None):
-                        slot["function"]["arguments"] += fn.arguments
+                stream_tool_calls.add(tool_call_delta)
 
-        # Drop incomplete tool calls
-        tool_calls = [
-            tool_calls_by_index[i] for i in sorted(tool_calls_by_index)
-            if tool_calls_by_index[i]["id"] and tool_calls_by_index[i]["function"]["name"]
-        ]
+        tool_calls = stream_tool_calls.complete()
 
         combined_content = "".join(content_list) if content_list else ""
         combined_reasoning = "".join(reasoning_list) if reasoning_list else None
