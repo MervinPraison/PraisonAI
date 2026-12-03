@@ -44,15 +44,22 @@ def test_agent_matches_the_canonical_resolver_for_unknown_names():
         assert agent._extract_provider_from_model(model) == resolve_provider(model or "")
 
 
-def test_provider_runtime_resolution_receives_the_detected_vendor():
-    seen = {}
+def test_provider_runtime_config_selects_the_configured_runtime():
+    """An unprefixed vendor model uses its ``provider_runtime_configs`` entry."""
+    from praisonaiagents.runtime import registry as runtime_registry
+    from praisonaiagents.runtime.config import AgentRuntimeConfig
 
-    class _Resolver:
-        def resolve_runtime_instance(self, context=None, **kwargs):
-            seen["provider"] = context.provider_name
-            raise RuntimeError("Runtime registry not initialized")
+    class _MarkerRuntime:
+        pass
 
-    agent = _agent("groq/llama-3.1-70b")
-    agent._runtime_resolver = _Resolver()
-    assert asyncio.run(agent._resolve_turn_runtime()) is None
-    assert seen["provider"] == "groq"
+    runtime_registry.register_runtime(
+        "ssot-test-runtime", lambda: _MarkerRuntime(), description="provider inference test"
+    )
+    try:
+        agent = _agent("mistral-large-latest")
+        agent._provider_runtime_configs = {
+            "mistral": AgentRuntimeConfig.from_runtime_id("ssot-test-runtime"),
+        }
+        assert isinstance(asyncio.run(agent._resolve_turn_runtime()), _MarkerRuntime)
+    finally:
+        runtime_registry.unregister_runtime("ssot-test-runtime")
