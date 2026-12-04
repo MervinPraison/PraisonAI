@@ -34,7 +34,7 @@ def test_history_resume_does_not_duplicate_transcript(tmp_path, monkeypatch):
         )
         agent._session_store = store
         with patch.object(agent, "_chat_completion", return_value=_fake_completion("A" + q[1:])):
-            agent.start(q)
+            agent.start(q, stream=False)
         contents = [m.content for m in store.get_session("s1").messages]
         assert len(contents) == 2 * run, contents
 
