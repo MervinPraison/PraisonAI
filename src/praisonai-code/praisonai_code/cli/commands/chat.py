@@ -233,6 +233,7 @@ def chat_main(
             model=resolved_model,
             verbose=verbose,
             profile_deep=profile_deep,
+            no_env=no_env,
             # Honour --tools/--toolset in profiled single-prompt mode too, so the
             # restriction is not silently dropped on this early-return path
             # (#5140). Resolved through the same ToolResolver path as the TUI.
@@ -360,6 +361,7 @@ def _run_profiled_chat(
     profile_deep: bool = False,
     tools: Optional[str] = None,
     toolset: Optional[str] = None,
+    no_env: bool = False,
 ):
     """Run chat with profiling enabled."""
     from praisonai_code.cli.features.cli_profiler import (
@@ -393,6 +395,11 @@ def _run_profiled_chat(
     }
     if model:
         agent_config["llm"] = model
+
+    # Profiling returns before the TUI config is built, so grounding is resolved
+    # here from the same flag / PRAISON_NO_ENV pair (issue #6890).
+    from .run import _environment_setting
+    agent_config["environment"] = _environment_setting(no_env)
 
     # Honour --tools/--toolset in profiled mode using the same resolver the TUI
     # uses, so a restriction supplied with --profile is not silently dropped

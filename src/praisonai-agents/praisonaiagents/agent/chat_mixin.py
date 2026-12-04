@@ -904,7 +904,7 @@ Your Role: {self.role}"""
         if getattr(self, "_environment_enabled", False):
             try:
                 from .environment import build_environment_block
-                environment_block = build_environment_block()
+                environment_block = build_environment_block(cwd=self._environment_cwd)
             except Exception as e:
                 logger.debug(f"Environment grounding failed: {e}", exc_info=True)
                 environment_block = ""

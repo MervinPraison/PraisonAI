@@ -873,7 +873,13 @@ class AsyncTUI:
                 environment_off = self.config.no_env or os.environ.get(
                     "PRAISON_NO_ENV", ""
                 ).strip().lower() in ("1", "true", "yes")
-                agent_config["environment"] = not environment_off
+                # `--workspace` moves the tools without changing the process
+                # cwd, so the block must name the workspace, not the shell's.
+                agent_config["environment"] = (
+                    False
+                    if environment_off
+                    else (self.config.workspace or True)
+                )
 
                 logger.debug(f"Agent config: model={self.config.model}, tools={len(tools) if tools else 0}")
                 agent = Agent(**agent_config)

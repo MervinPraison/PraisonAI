@@ -29,11 +29,13 @@ def _wire(**overrides):
     return config
 
 
-def test_grounding_is_on_for_the_cli_by_default():
+def test_grounding_is_on_for_the_cli_by_default(monkeypatch):
+    monkeypatch.delenv("PRAISON_NO_ENV", raising=False)
     assert _wire()["environment"] is True
 
 
-def test_no_env_turns_grounding_off():
+def test_no_env_turns_grounding_off(monkeypatch):
+    monkeypatch.delenv("PRAISON_NO_ENV", raising=False)
     assert _wire(no_env=True)["environment"] is False
 
 

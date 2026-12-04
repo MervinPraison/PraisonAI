@@ -650,7 +650,7 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         planning: Optional[Union[bool, str, 'PlanningConfig']] = False,
         reflection: Optional[Union[bool, str, 'ReflectionConfig']] = None,
         rules: Optional[Union[bool, 'RulesConfig']] = None,  # Auto-apply per-project rules (AGENTS.md, .praisonai/rules/)
-        environment: Optional[bool] = None,  # Opt-in workspace grounding (date, cwd, git, platform)
+        environment: Optional[Union[bool, str]] = None,  # Opt-in workspace grounding; a path overrides the cwd
         guardrails: Optional[Union[bool, str, Callable, 'GuardrailConfig']] = None,
         web: Optional[Union[bool, str, 'WebConfig']] = None,
         context: Optional[Union[bool, str, Dict[str, Any], 'ContextConfig', 'ContextManager']] = None,
@@ -727,7 +727,8 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
                 and dirty state (inside a repository) and the host platform.
                 Off by default so SDK prompts stay reproducible; the coding CLI
                 turns it on and exposes ``--no-env``. Accepts True to enable,
-                False/None to leave it off.
+                False/None to leave it off, and a directory path to report that
+                directory instead of the process cwd (``chat --workspace``).
             self_improve: Autonomous skill self-improvement loop (off by default).
                 After each task, runs a guarded review pass restricted to the
                 ``skill_manage`` tool that asks the agent to capture a reusable
@@ -1957,8 +1958,11 @@ Your Role: {self.role}
         self._rules_enabled = rules is not False
         # Workspace grounding is opt-in: an SDK prompt that silently gained a
         # date and a cwd would no longer be reproducible. The coding CLI turns
-        # it on per run (``--no-env`` opts out).
-        self._environment_enabled = environment is True
+        # it on per run (``--no-env`` opts out). A path is the directory to
+        # report, for a session whose tools work somewhere other than the
+        # process cwd (``chat --workspace``).
+        self._environment_cwd = environment if isinstance(environment, str) and environment else None
+        self._environment_enabled = environment is True or self._environment_cwd is not None
         
         # Handle web_search fallback: inject DuckDuckGo tool for unsupported models
         if web_search and not self._model_supports_web_search():

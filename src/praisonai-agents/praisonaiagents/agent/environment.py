@@ -23,6 +23,28 @@ from datetime import datetime
 # PATH without git, answers "no repository" after this bound.
 GIT_TIMEOUT_SECONDS = 1.0
 
+# ``git -C`` still reads these from the environment, and they point git at a
+# different repository than the one being reported. Dropped from the child env
+# so the block describes the directory it names.
+_GIT_LOCATION_VARIABLES = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+)
+
+
+def _git_env() -> dict[str, str]:
+    """The process environment without the variables that relocate the repository."""
+    return {
+        name: value
+        for name, value in os.environ.items()
+        if name not in _GIT_LOCATION_VARIABLES
+    }
+
 
 def _git_output(cwd: str, args: list[str]) -> str | None:
     """stdout of one ``git -C cwd`` call, or None when git is absent or says no."""
@@ -33,6 +55,7 @@ def _git_output(cwd: str, args: list[str]) -> str | None:
             text=True,
             timeout=GIT_TIMEOUT_SECONDS,
             check=False,
+            env=_git_env(),
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -47,20 +70,33 @@ def _git_summary(cwd: str) -> str | None:
     if inside is None or inside.strip() != "true":
         return None
 
-    branch = (_git_output(cwd, ["branch", "--show-current"]) or "").strip()
-    modified = 0
-    untracked = 0
-    for line in (_git_output(cwd, ["status", "--porcelain"]) or "").splitlines():
-        if line.startswith("??"):
-            untracked += 1
-        elif line.strip():
-            modified += 1
+    branch = _git_output(cwd, ["branch", "--show-current"])
+    status = _git_output(cwd, ["status", "--porcelain", "--untracked-files=all"])
 
-    parts = [f"branch {branch}" if branch else "detached HEAD"]
-    if modified:
-        parts.append(f"{modified} modified")
-    if untracked:
-        parts.append(f"{untracked} untracked")
+    # A failed lookup is not an empty one: an empty branch is a detached HEAD,
+    # and an empty status is a clean tree. Saying "clean" when git timed out
+    # would ground the model in the opposite of the truth.
+    if branch is None:
+        parts = ["branch unknown"]
+    elif branch.strip():
+        parts = [f"branch {branch.strip()}"]
+    else:
+        parts = ["detached HEAD"]
+
+    if status is None:
+        parts.append("status unavailable")
+    else:
+        modified = 0
+        untracked = 0
+        for line in status.splitlines():
+            if line.startswith("??"):
+                untracked += 1
+            elif line.strip():
+                modified += 1
+        if modified:
+            parts.append(f"{modified} modified")
+        if untracked:
+            parts.append(f"{untracked} untracked")
     return "repo (" + ", ".join(parts) + ")"
 
 

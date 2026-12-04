@@ -453,6 +453,16 @@ def _require_wrapper_for_default_run(
     raise typer.Exit(1)
 
 
+def _environment_setting(no_env: bool = False) -> bool:
+    """Workspace grounding for a CLI run: on unless --no-env / PRAISON_NO_ENV."""
+    disabled = no_env or os.environ.get("PRAISON_NO_ENV", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    return not disabled
+
+
 def _wire_run_agent_config(
     agent_config: Dict[str, Any],
     *,
@@ -547,12 +557,7 @@ def _wire_run_agent_config(
     # Environment grounding is on for the coding CLI by default; --no-env (or
     # PRAISON_NO_ENV) opts out (issue #6890). The SDK default stays off so
     # prompts stay reproducible.
-    environment_off = no_env or os.environ.get("PRAISON_NO_ENV", "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-    )
-    agent_config["environment"] = not environment_off
+    agent_config["environment"] = _environment_setting(no_env)
 
 
 def _parse_permissions(allow: Optional[List[str]], deny: Optional[List[str]], permissions_file: Optional[str], default: Optional[str]) -> Optional[dict]:
@@ -1929,6 +1934,7 @@ def run_main(
             approve_all_tools=approve_all_tools,
             approval_timeout=approval_timeout,
             no_rules=no_rules,
+            no_env=no_env,
             permissions_config=permissions_config,
             mcp=mcp_command,
             mcp_env=mcp_env,
@@ -2073,6 +2079,7 @@ def run_main(
                 fork=fork,
                 no_save=no_save,
                 no_rules=no_rules,
+                no_env=no_env,
                 instructions=merged_instructions,
                 approval=approval,
                 approve_all_tools=approve_all_tools,
@@ -3281,6 +3288,7 @@ def _run_custom_agent(
     thinking_budget: Optional[int] = None,
     subagents: Optional[str] = None,
     no_rules: bool = False,
+    no_env: bool = False,
     instructions: Optional[List[str]] = None,
 ):
     """Run a custom agent definition."""
@@ -3425,6 +3433,7 @@ def _run_custom_agent(
         _wire_subtree_context_hook(
             agent_config, no_rules=no_rules, instructions=instructions
         )
+        agent_config["environment"] = _environment_setting(no_env)
         agent = Agent(**agent_config)
         # Reasoning effort applied via the property setter (not a constructor
         # kwarg) so defaults are unchanged when --thinking is omitted.
@@ -3494,6 +3503,7 @@ def _run_prompt_profiled(
     fork: bool = False,
     no_save: bool = False,
     no_rules: bool = False,
+    no_env: bool = False,
     instructions: Optional[List[str]] = None,
     approval: Optional[str] = None,
     approve_all_tools: bool = False,
@@ -3587,6 +3597,7 @@ def _run_prompt_profiled(
     _wire_subtree_context_hook(
         agent_config, no_rules=no_rules, instructions=instructions
     )
+    agent_config["environment"] = _environment_setting(no_env)
     agent = Agent(**agent_config)
     if session_id or auto_save_name:
         apply_cli_session_continuity(agent, session_id or auto_save_name, auto_save=auto_save_name)
