@@ -1963,6 +1963,9 @@ Your Role: {self.role}
         # process cwd (``chat --workspace``).
         self._environment_cwd = environment if isinstance(environment, str) and environment else None
         self._environment_enabled = environment is True or self._environment_cwd is not None
+        # Filled off the event loop by ``achat`` for this turn, consumed by the
+        # prompt assembly below; None means "collect here".
+        self._environment_block = None
         
         # Handle web_search fallback: inject DuckDuckGo tool for unsupported models
         if web_search and not self._model_supports_web_search():
@@ -2563,6 +2566,11 @@ Your Role: {self.role}
             'base_url': getattr(self, 'base_url', None),
             'api_key': getattr(self, 'api_key', None),
             'auth': getattr(self, 'auth', None),
+            # A channel clone answers as the same agent, so it keeps the
+            # grounding setting: the workspace path when one was given, else the
+            # on/off flag.
+            'environment': getattr(self, '_environment_cwd', None)
+            or getattr(self, '_environment_enabled', False),
             
             # Shallow copy tools to avoid deepcopy issues with nested objects.
             # Drop framework-generated sandbox tools: they close over the source

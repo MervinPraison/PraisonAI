@@ -233,6 +233,7 @@ def chat_main(
             model=resolved_model,
             verbose=verbose,
             profile_deep=profile_deep,
+            workspace=workspace,
             no_env=no_env,
             # Honour --tools/--toolset in profiled single-prompt mode too, so the
             # restriction is not silently dropped on this early-return path
@@ -361,6 +362,7 @@ def _run_profiled_chat(
     profile_deep: bool = False,
     tools: Optional[str] = None,
     toolset: Optional[str] = None,
+    workspace: Optional[str] = None,
     no_env: bool = False,
 ):
     """Run chat with profiling enabled."""
@@ -397,9 +399,12 @@ def _run_profiled_chat(
         agent_config["llm"] = model
 
     # Profiling returns before the TUI config is built, so grounding is resolved
-    # here from the same flag / PRAISON_NO_ENV pair (issue #6890).
+    # here from the same flag / PRAISON_NO_ENV pair (issue #6890). The workspace
+    # is what the tools work in, so the block names it rather than the shell cwd.
     from .run import _environment_setting
-    agent_config["environment"] = _environment_setting(no_env)
+    agent_config["environment"] = (
+        (workspace or True) if _environment_setting(no_env) else False
+    )
 
     # Honour --tools/--toolset in profiled mode using the same resolver the TUI
     # uses, so a restriction supplied with --profile is not silently dropped

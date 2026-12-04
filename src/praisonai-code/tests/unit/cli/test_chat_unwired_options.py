@@ -449,7 +449,7 @@ class TestWiredToolOptions:
 
         def _fake_profiled(prompt, model=None, verbose=False,
                            profile_deep=False, tools=None, toolset=None,
-                           no_env=False):
+                           workspace=None, no_env=False):
             captured["tools"] = tools
             captured["toolset"] = toolset
             captured["no_env"] = no_env

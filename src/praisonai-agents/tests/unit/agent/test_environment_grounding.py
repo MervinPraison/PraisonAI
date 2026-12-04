@@ -1,11 +1,21 @@
 """Environment grounding: the block, its git summary, and the prompt injection."""
 
+import asyncio
 import subprocess
 from datetime import datetime
 
+import pytest
 from praisonaiagents import Agent
 from praisonaiagents.agent import environment as environment_module
 from praisonaiagents.agent.environment import build_environment_block
+
+
+@pytest.fixture
+def isolated(tmp_path, monkeypatch):
+    """A turn that reads the temp dir, not the developer's checkout (AGENTS.md 9.4)."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    return tmp_path
 
 
 def _git(cwd, *args):
@@ -109,8 +119,7 @@ def test_block_ignores_repository_overrides_in_the_environment(tmp_path, monkeyp
     assert "other-work" not in block
 
 
-def test_agent_injects_the_block_only_when_enabled(monkeypatch, tmp_path):
-    monkeypatch.chdir(tmp_path)
+def test_agent_injects_the_block_only_when_enabled(isolated):
     enabled = Agent(
         name="grounded", instructions="test", llm="gpt-4o-mini", environment=True
     )
@@ -120,9 +129,8 @@ def test_agent_injects_the_block_only_when_enabled(monkeypatch, tmp_path):
     assert "<environment>" not in disabled._append_system_prompt_turn_context("base")
 
 
-def test_agent_reports_the_configured_workspace(monkeypatch, tmp_path):
-    monkeypatch.chdir(tmp_path)
-    project = tmp_path / "project"
+def test_agent_reports_the_configured_workspace(isolated):
+    project = isolated / "project"
     project.mkdir()
     agent = Agent(
         name="grounded",
@@ -134,3 +142,37 @@ def test_agent_reports_the_configured_workspace(monkeypatch, tmp_path):
     assert f"Working directory: {project}" in agent._append_system_prompt_turn_context(
         "base"
     )
+
+
+def test_clone_for_channel_keeps_grounding(isolated):
+    enabled = Agent(
+        name="grounded", instructions="test", llm="gpt-4o-mini", environment=True
+    )
+    project = isolated / "project"
+    project.mkdir()
+    scoped = Agent(
+        name="scoped", instructions="test", llm="gpt-4o-mini", environment=str(project)
+    )
+
+    assert enabled.clone_for_channel()._environment_enabled is True
+    assert scoped.clone_for_channel()._environment_cwd == str(project)
+
+
+def test_async_turn_prefetches_the_block_once(isolated, monkeypatch):
+    """achat collects in a worker thread; prompt assembly consumes that value."""
+    calls = []
+
+    def fake_builder(**kwargs):
+        calls.append(kwargs)
+        return "<environment>\nprefetched\n</environment>"
+
+    monkeypatch.setattr(environment_module, "build_environment_block", fake_builder)
+    agent = Agent(
+        name="grounded", instructions="test", llm="gpt-4o-mini", environment=True
+    )
+
+    asyncio.run(agent._prefetch_environment_block())
+    prompt = agent._append_system_prompt_turn_context("base")
+
+    assert "prefetched" in prompt
+    assert len(calls) == 1

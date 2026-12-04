@@ -846,6 +846,21 @@ Your Role: {self.role}"""
 
         return self._append_system_prompt_turn_context(system_prompt, tools=tools)
 
+    async def _prefetch_environment_block(self):
+        """Collect the environment block for this async turn off the event loop."""
+        if not getattr(self, "_environment_enabled", False):
+            return
+        try:
+            from .environment import build_environment_block
+
+            self._environment_block = await asyncio.to_thread(
+                build_environment_block, cwd=self._environment_cwd
+            )
+        except Exception as e:
+            logger.debug(f"Environment grounding failed: {e}", exc_info=True)
+            self._environment_block = None
+
+
     def _append_system_prompt_turn_context(self, system_prompt, tools=None):
         """Append current-turn context to either a fresh or cached base prompt."""
         
@@ -902,15 +917,21 @@ Your Role: {self.role}"""
         # and the git state are the facts a model otherwise guesses from its
         # training cut-off or re-derives with an extra tool call (issue #6890).
         if getattr(self, "_environment_enabled", False):
-            try:
-                from .environment import build_environment_block
-                environment_block = build_environment_block(cwd=self._environment_cwd)
-            except Exception as e:
-                logger.debug(f"Environment grounding failed: {e}", exc_info=True)
-                environment_block = ""
+            # achat collects the block in a worker thread before the turn,
+            # because git status must not run on the event loop. A sync turn
+            # (or an early async return) collects it here.
+            environment_block = getattr(self, "_environment_block", None)
+            self._environment_block = None
+            if environment_block is None:
+                try:
+                    from .environment import build_environment_block
+                    environment_block = build_environment_block(cwd=self._environment_cwd)
+                except Exception as e:
+                    logger.debug(f"Environment grounding failed: {e}", exc_info=True)
+                    environment_block = ""
             if environment_block:
                 system_prompt += f"\n\n{environment_block}"
-        
+
         # Add tool usage instructions if tools are available
         # Use provided tools or fall back to self.tools
         tools_to_use = tools if tools is not None else self.tools
@@ -5112,6 +5133,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 'tool_choice': tool_choice,
             }
             return await self._adelegate_to_backend(prompt, **delegation_kwargs)
+
+        # Collect workspace grounding off the event loop for this turn; the
+        # prompt assembly consumes the value instead of running git inline.
+        await self._prefetch_environment_block()
 
         # Emit context trace event (zero overhead when not set)
         from ..trace.context_events import get_context_emitter
