@@ -106,6 +106,18 @@ describe('code-mode sandbox', () => {
     const result = await tool.execute({ code: 'await null; while (true) {}' });
     expect(result.success).toBe(false);
   });
+
+  test('an asynchronous timeout leaves the host event loop responsive', async () => {
+    const tool = codeMode({ timeoutMs: 200 });
+    let completed = false;
+    const run = tool.execute({ code: 'await null; while (true) {}' }).finally(() => {
+      completed = true;
+    });
+
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(completed).toBe(false);
+    expect(await run).toMatchObject({ success: false, error: expect.stringMatching(/timeout/i) });
+  });
 });
 
 describe('shell command hardening', () => {

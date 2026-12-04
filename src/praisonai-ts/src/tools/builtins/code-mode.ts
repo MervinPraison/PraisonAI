@@ -5,7 +5,7 @@
  * Allows writing code to a sandbox FS, importing tools, and running them.
  */
 
-import { createContext, runInContext, Script } from 'node:vm';
+import { Worker } from 'node:worker_threads';
 import type { ToolMetadata, PraisonTool, ToolExecutionContext } from '../registry/types';
 
 export const CODE_MODE_METADATA: ToolMetadata = {
@@ -81,6 +81,7 @@ function buildSetupSource(envJson: string, filesJson: string): string {
   var g = globalThis, toStr = String, parse = JSON.parse, stringify = JSON.stringify;
   var apply = Reflect.apply, then = Promise.prototype.then, define = Object.defineProperty, create = Object.create;
   var out = [], err = [], state = create(null);
+  Object.setPrototypeOf(g, Object.prototype);
   state.done = false;
   function text(v) { try { return toStr(v); } catch (e) { return '[unprintable]'; } }
   function line(args) { var s = ''; for (var i = 0; i < args.length; i++) s += (i ? ' ' : '') + text(args[i]); return s; }
@@ -111,6 +112,45 @@ function buildSetupSource(envJson: string, filesJson: string): string {
     return stringify(r);
   };
 })()`;
+}
+
+const CODE_WORKER_SOURCE = `
+const { parentPort, workerData } = require('node:worker_threads');
+const { createContext, runInContext } = require('node:vm');
+try {
+  const context = createContext(Object.create(null), {
+    codeGeneration: { strings: false, wasm: false },
+    microtaskMode: 'afterEvaluate',
+  });
+  const report = runInContext(workerData.setup, context);
+  runInContext(workerData.source, context);
+  parentPort.postMessage(report());
+} catch (error) {
+  parentPort.postMessage(JSON.stringify({
+    done: true, ok: false,
+    error: error instanceof Error ? error.message : 'Code execution failed',
+  }));
+}`;
+
+async function runCodeWorker(setup: string, source: string, timeoutMs: number): Promise<unknown> {
+  const worker = new Worker(CODE_WORKER_SOURCE, {
+    eval: true,
+    workerData: { setup, source },
+    env: {},
+    execArgv: [],
+  });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await new Promise((resolve, reject) => {
+      worker.once('message', resolve);
+      worker.once('error', reject);
+      worker.once('exit', () => reject(new Error('Code execution failed')));
+      timer = setTimeout(() => reject(new Error('Execution timeout')), timeoutMs);
+    });
+  } finally {
+    clearTimeout(timer);
+    await worker.terminate();
+  }
 }
 
 /**
@@ -210,19 +250,13 @@ export function codeMode(config?: CodeModeConfig): PraisonTool<CodeModeInput, Co
         output: '', stdout: '', stderr: message, exitCode: 1, success: false, error: message,
       });
       try {
-        const runOptions = { timeout: settings.timeoutMs, displayErrors: true };
-        const ctx = createContext(Object.create(null), {
-          codeGeneration: { strings: false, wasm: false },
-          microtaskMode: 'afterEvaluate',
-        });
-        const report = runInContext(
+        // Terminate the worker from the parent instead of interrupting the
+        // VM's microtask handling on the host event loop.
+        const raw = await runCodeWorker(
           buildSetupSource(JSON.stringify(env || {}), JSON.stringify(files || {})),
-          ctx,
-          runOptions,
-        ) as () => unknown;
-        new Script(`__praisonSettle((async function() { ${code} })());`).runInContext(ctx, runOptions);
-
-        const raw = report();
+          `__praisonSettle((async function() { ${code} })());`,
+          settings.timeoutMs,
+        );
         const state = typeof raw === 'string' ? JSON.parse(raw) : null;
         if (!state || typeof state !== 'object') return fail('Code execution failed');
         const stdout = typeof state.stdout === 'string' ? state.stdout : '';
