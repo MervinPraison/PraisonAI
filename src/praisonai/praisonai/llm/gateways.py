@@ -156,6 +156,41 @@ class LiteLLMProxyProvider(GatewayProvider):
                 self.config["base_url"] = self.DEFAULT_BASE_URL
 
 
+class OpenDesignGoProvider(GatewayProvider):
+    """OpenDesign Go gateway provider.
+
+    Provides access to models via an OpenAI-compatible API endpoint
+    (https://go.open-design.ai/).
+
+    Environment variables:
+    - OPENDESIGN_GO_API_KEY
+    - OPENDESIGN_GO_BASE_URL (default: https://amr-link.open-design.ai/v1)
+    """
+    DEFAULT_BASE_URL = "https://amr-link.open-design.ai/v1"
+
+    def __init__(self, model_id: str, config: Optional[Dict[str, Any]] = None):
+        """Initialize OpenDesign Go provider."""
+        super().__init__(model_id, config)
+        # Override provider_id to match registration key
+        self.provider_id = "opendesign-go"
+
+    def _setup_config(self):
+        """Setup OpenDesign Go configuration."""
+        if "api_key" not in self.config:
+            api_key = os.environ.get("OPENDESIGN_GO_API_KEY")
+            if api_key:
+                self.config["api_key"] = api_key
+
+        if "base_url" not in self.config:
+            self.config["base_url"] = (
+                os.environ.get("OPENDESIGN_GO_BASE_URL") or self.DEFAULT_BASE_URL
+            )
+
+        # Route through LiteLLM's OpenAI-compatible provider prefix
+        if not self.model_id.startswith("openai/"):
+            self.model_id = f"openai/{self.model_id}"
+
+
 class CustomGatewayProvider(GatewayProvider):
     """Custom gateway provider for any OpenAI-compatible endpoint.
     
@@ -203,6 +238,14 @@ def register_gateway_providers():
         override=True
     )
     
+    # Register OpenDesign Go
+    register_llm_provider(
+        "opendesign-go",
+        OpenDesignGoProvider,
+        aliases=["opendesign_go", "opendesign"],
+        override=True
+    )
+
     # Register custom gateway
     register_llm_provider(
         "custom-gateway",
