@@ -27,17 +27,21 @@ from ..sandbox.protocols import ResourceLimits
 logger = logging.getLogger(__name__)
 
 def _safe_getattr(obj, name, *default):
-    """getattr wrapper that blocks access to dunder attributes."""
+    """getattr wrapper that blocks private and frame/code introspection names."""
     if type(name) is not str:
         raise AttributeError(
             f"Attribute name must be a plain str, got {type(name).__name__}"
         )
-    if name.startswith('_'):
+    if name.startswith('_') or name.startswith(_SANDBOX_BLOCKED_PREFIXES):
         raise AttributeError(
             f"Access to private/protected attribute '{name}' is restricted"
         )
     return getattr(obj, name, *default) if default else getattr(obj, name)
 
+
+# Frame, code, generator, coroutine and traceback attribute families. getattr
+# names are built at runtime, so the AST deny-list cannot see them.
+_SANDBOX_BLOCKED_PREFIXES = ('f_', 'gi_', 'cr_', 'ag_', 'tb_', 'co_')
 
 _SANDBOX_BLOCKED_ATTRS = frozenset({
     '__subclasses__', '__bases__', '__mro__', '__globals__',
@@ -50,7 +54,8 @@ _SANDBOX_BLOCKED_ATTRS = frozenset({
     # Frame/code object introspection
     'gi_frame', 'gi_code', 'cr_frame', 'cr_code',
     'ag_frame', 'ag_code', 'tb_frame', 'tb_next',
-    'f_globals', 'f_locals', 'f_builtins', 'f_code',
+    'f_globals', 'f_locals', 'f_builtins', 'f_code', 'f_back',
+    'gi_yieldfrom', 'cr_await', 'ag_await',
     'co_consts', 'co_names',
     '__getattribute__', '__getattr__', '__setattr__', '__delattr__',
     '__dir__', '__get__', '__set__', '__delete__',
@@ -266,7 +271,7 @@ def safe_execute():
         def _safe_getattr(obj, name, *default):
             if type(name) is not str:
                 raise AttributeError(f"Attribute name must be a plain str, got {{type(name).__name__}}")
-            if name.startswith('_'):
+            if name.startswith('_') or name.startswith({_SANDBOX_BLOCKED_PREFIXES!r}):
                 raise AttributeError(f"Access to attribute '{{name}}' is restricted")
             return getattr(obj, name, *default) if default else getattr(obj, name)
         
