@@ -1890,6 +1890,7 @@ def run_main(
             thinking_budget=thinking_budget,
             subagents=subagents,
             no_rules=no_rules,
+            no_env=no_env,
             instructions=merged_instructions,
         )
         return
@@ -2142,6 +2143,7 @@ def run_main(
                 approve_all_tools=approve_all_tools,
                 approval_timeout=approval_timeout,
                 no_rules=no_rules,
+                no_env=no_env,
                 permissions_config=permissions_config,
                 mcp=mcp_command,
                 mcp_env=mcp_env,
@@ -2344,6 +2346,7 @@ def _run_prompt(
     approve_all_tools: bool = False,
     approval_timeout: Optional[str] = None,
     no_rules: bool = False,
+    no_env: bool = False,
     permissions_config: Optional[dict] = None,
     mcp: Optional[str] = None,
     mcp_env: Optional[str] = None,
