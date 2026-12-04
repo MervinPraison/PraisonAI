@@ -531,8 +531,11 @@ def is_reasoning_model(model_name: str) -> bool:
     Reasoning models require ``max_completion_tokens`` instead of ``max_tokens``
     and reject several sampling params (temperature, top_p, etc.).
 
-    Uses LiteLLM's ``supports_reasoning()`` as the primary check, with a
-    prefix-based fallback for models LiteLLM doesn't know about yet.
+    Matches o1/o3/o4/gpt-5 by name, then trusts LiteLLM's
+    ``supports_reasoning()`` only for providers whose reasoning models reject
+    sampling params. Hybrid-thinking models (Claude, Gemini, Mistral, ...) also
+    report ``supports_reasoning`` but accept temperature/top_p, so they are
+    not reasoning models here.
 
     Args:
         model_name: The name of the model to check (with or without provider prefix)
@@ -543,22 +546,25 @@ def is_reasoning_model(model_name: str) -> bool:
     if not model_name:
         return False
 
+    model = model_name.split('/')[-1].lower()
+    if model.startswith(('o1', 'o3', 'o4', 'gpt-5')):
+        return True
+
     try:
         litellm = _get_litellm()
         if litellm is not None and hasattr(litellm, 'supports_reasoning'):
             if litellm.supports_reasoning(model=model_name):
-                return True
+                provider = litellm.get_llm_provider(model=model_name)[1]
+                return provider in _SAMPLING_STRICT_REASONING_PROVIDERS
     except Exception:
         logger.debug("is_reasoning_model(%r): litellm lookup failed", model_name, exc_info=True)
+    return False
 
-    # Fallback prefix match for reasoning-class models (strip provider prefix)
-    model = model_name.split('/')[-1].lower()
-    return (
-        model.startswith('o1')
-        or model.startswith('o3')
-        or model.startswith('o4')
-        or model.startswith('gpt-5')
-    )
+
+# Providers whose LiteLLM "reasoning" models reject sampling params.
+_SAMPLING_STRICT_REASONING_PROVIDERS = frozenset(
+    {"openai", "azure", "azure_ai", "text-completion-openai", "xai"}
+)
 
 
 @lru_cache(maxsize=256)
