@@ -379,6 +379,38 @@ class TestSqlitePushStore:
         assert terminal and terminal[0] is not None
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("max_retries, remaining", [(1, []), (2, [2])])
+    async def test_retry_budget_survives_restart(self, tmp_path, max_retries, remaining):
+        from praisonai_bot.gateway.push_delivery import DeliveryGuaranteeManager
+        from praisonai_bot.gateway.push_polling import PollManager
+
+        db = tmp_path / "push.sqlite"
+        cfg = DeliveryConfig(store_backend="sqlite", ack_timeout=0, max_retries=max_retries)
+        gateway = MockGateway()
+        manager = DeliveryGuaranteeManager(gateway, cfg, sqlite_path=db)
+        event = GatewayEvent(type=EventType.CHANNEL_MESSAGE, data={})
+        await manager.track_delivery("c1", event)
+
+        with patch("praisonai_bot.gateway.push_delivery.asyncio.sleep", side_effect=[None, asyncio.CancelledError]):
+            await manager._run_sweeper()
+        assert [payload["_retry_count"] for _, payload in gateway._sent] == [1]
+
+        restarted_gateway = MockGateway()
+        restarted = DeliveryGuaranteeManager(restarted_gateway, cfg, sqlite_path=db)
+        restarted_gateway._delivery_mgr = restarted
+        poll = PollManager(restarted_gateway, PollingConfig())
+        registration = poll.register_client(client_id="c1")
+        messages = await poll.poll_messages(registration["poll_token"], timeout=0)
+        assert [message["event_id"] for message in messages] == ([event.event_id] if remaining else [])
+        if not remaining:
+            assert await restarted.retry_unacknowledged("c1") == 0
+        with patch("praisonai_bot.gateway.push_delivery.asyncio.sleep", side_effect=[None, None, asyncio.CancelledError]):
+            await restarted._run_sweeper()
+
+        assert [payload["_retry_count"] for _, payload in restarted_gateway._sent] == remaining
+        assert await restarted.get_unacknowledged("c1") == []
+
+    @pytest.mark.asyncio
     async def test_dead_letter_write_failure_keeps_delivery_pending(self, tmp_path):
         from praisonai_bot.gateway.push_delivery import DeliveryGuaranteeManager
 
