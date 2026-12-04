@@ -27,8 +27,9 @@ class MockGateway:
         self._delivery_mgr = None
         self._redis_pubsub = None
 
-    async def _send_to_client(self, client_id: str, data: dict) -> None:
+    async def _send_to_client(self, client_id: str, data: dict) -> bool:
         self._sent.append((client_id, data))
+        return True
 
 
 # ---------------------------------------------------------------------------
@@ -409,6 +410,30 @@ class TestSqlitePushStore:
 
         assert [payload["_retry_count"] for _, payload in restarted_gateway._sent] == remaining
         assert await restarted.get_unacknowledged("c1") == []
+
+    @pytest.mark.asyncio
+    async def test_polling_client_keeps_pending_event_when_websocket_retry_cannot_send(self, tmp_path):
+        from praisonai_bot.gateway.push_delivery import DeliveryGuaranteeManager
+        from praisonai_bot.gateway.push_polling import PollManager
+
+        cfg = DeliveryConfig(store_backend="sqlite", ack_timeout=0, max_retries=1)
+        db = tmp_path / "push.sqlite"
+        gateway = MockGateway()
+        gateway._send_to_client = AsyncMock(return_value=False)
+        manager = DeliveryGuaranteeManager(gateway, cfg, sqlite_path=db)
+        event = GatewayEvent(type=EventType.CHANNEL_MESSAGE, data={})
+        await manager.track_delivery("poll-client", event)
+
+        with patch("praisonai_bot.gateway.push_delivery.asyncio.sleep", side_effect=[None, asyncio.CancelledError]):
+            await manager._run_sweeper()
+
+        restarted = DeliveryGuaranteeManager(gateway, cfg, sqlite_path=db)
+        gateway._delivery_mgr = restarted
+        poll = PollManager(gateway, PollingConfig(long_poll_timeout=0))
+        token = poll.register_client(client_id="poll-client")["poll_token"]
+        messages = await poll.poll_messages(token, timeout=0)
+
+        assert [message["event_id"] for message in messages] == [event.event_id]
 
     @pytest.mark.asyncio
     async def test_dead_letter_write_failure_keeps_delivery_pending(self, tmp_path):

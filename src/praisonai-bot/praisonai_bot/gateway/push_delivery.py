@@ -489,6 +489,9 @@ class DeliveryGuaranteeManager:
                 with self._lock:
                     for cid, client_pending in list(self._pending_acks.items()):
                         for eid, pending in list(client_pending.items()):
+                            if now - pending.sent_at >= self._config.message_ttl:
+                                dead_letters.append((cid, eid, pending))
+                                continue
                             if now < pending.next_retry_at:
                                 continue
                             if pending.retry_count >= self._config.max_retries:
@@ -504,7 +507,10 @@ class DeliveryGuaranteeManager:
                     event_dict = pending.event.to_dict()
                     event_dict["_redelivered"] = True
                     event_dict["_retry_count"] = pending.retry_count + 1
-                    await self._gateway._send_to_client(cid, event_dict)
+                    if not await self._gateway._send_to_client(cid, event_dict):
+                        # A missing or unavailable WebSocket did not attempt
+                        # delivery. Keep the event available to HTTP polling.
+                        continue
 
                     with self._lock:
                         if self._pending_acks.get(cid, {}).get(eid) is not pending:

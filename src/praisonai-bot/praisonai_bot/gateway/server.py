@@ -20,7 +20,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Tuple, TYPE_CHECKING, Union
+from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Set, Tuple, TYPE_CHECKING, Union
 
 if TYPE_CHECKING:
     from praisonaiagents import Agent
@@ -5515,11 +5515,11 @@ class WebSocketGateway:
         pending_coros = []
         if owner_client:
             coro = self._offer_or_coro(owner_client, payload)
-            if coro is not None:
+            if not isinstance(coro, bool):
                 pending_coros.append(coro)
         for observer_id in observer_ids:
             coro = self._offer_or_coro(observer_id, dict(payload))
-            if coro is not None:
+            if not isinstance(coro, bool):
                 pending_coros.append(coro)
         if len(pending_coros) == 1:
             try:
@@ -6112,30 +6112,33 @@ class WebSocketGateway:
             # Add top-level sequence number for integrity checking
             data["seq"] = cursor
 
-    def _offer_or_coro(self, client_id: str, data: Dict[str, Any]):
+    def _offer_or_coro(
+        self, client_id: str, data: Dict[str, Any]
+    ) -> Union[bool, Awaitable[Optional[bool]]]:
         """Try to enqueue ``data`` synchronously on ``client_id``'s bounded queue.
 
-        Returns ``None`` when delivered synchronously (or when the client is
-        gone), or a coroutine to await for slow-consumer eviction or direct
-        ``ws.send_json`` fallback.
+        Returns whether the frame was accepted, or a coroutine to await for
+        slow-consumer eviction or direct ``ws.send_json`` fallback.
         """
         ws = self._clients.get(client_id)
         if not ws:
-            return None
+            return False
         conn = self._client_conns.get(client_id)
         if conn is not None:
             if conn.offer(dict(data)):
-                return None
+                return True
             return self._evict_slow_consumer(client_id)
         return self._direct_send_to_client(client_id, ws, data)
 
     async def _direct_send_to_client(
         self, client_id: str, ws: Any, data: Dict[str, Any]
-    ) -> None:
+    ) -> bool:
         try:
             await ws.send_json(data)
         except Exception as e:
             logger.error(f"Error sending to client {client_id}: {e}")
+            return False
+        return True
 
     @staticmethod
     def _has_replay_gap(
@@ -6345,18 +6348,20 @@ class WebSocketGateway:
                 if isinstance(replay_cursor, int):
                     cursor = replay_cursor
 
-    async def _send_to_client(self, client_id: str, data: Dict[str, Any]) -> None:
-        """Send data to a specific client through its bounded outbound queue."""
+    async def _send_to_client(self, client_id: str, data: Dict[str, Any]) -> bool:
+        """Send or enqueue a frame, returning whether the transport accepted it."""
         try:
             self._record_session_event(client_id, data)
         except Exception as e:
             logger.error(f"Error recording session event for {client_id}: {e}")
-        coro = self._offer_or_coro(client_id, data)
-        if coro is not None:
-            try:
-                await coro
-            except Exception as e:
-                logger.error(f"Error sending to client {client_id}: {e}")
+        outcome = self._offer_or_coro(client_id, data)
+        if isinstance(outcome, bool):
+            return outcome
+        try:
+            return bool(await outcome)
+        except Exception as e:
+            logger.error(f"Error sending to client {client_id}: {e}")
+            return False
 
     @property
     def request_channel(self) -> "_GatewayRequestChannel":
