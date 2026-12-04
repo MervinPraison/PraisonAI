@@ -717,6 +717,17 @@ def _bind_resume_workspace(args, console=None, session=None):
     os.environ["PRAISONAI_WORKSPACE"] = workspace
 
 
+def _interactive_workspace():
+    return os.environ.get("PRAISONAI_WORKSPACE") or os.environ.get("PRAISON_WORKSPACE") or os.getcwd()
+
+
+def _interactive_environment(self):
+    from praisonai_code.cli.commands.run import _environment_setting
+
+    no_env = getattr(getattr(self, "args", None), "no_env", False)
+    return _environment_setting(no_env, _interactive_workspace())
+
+
 def _load_interactive_tools(self):
     """
     Load tools for interactive mode using the canonical provider.
@@ -743,11 +754,7 @@ def _load_interactive_tools(self):
     # resume-into-session-directory) → legacy PRAISON_WORKSPACE → cwd. Previously
     # this hardcoded os.getcwd() and then overwrote config.workspace with it,
     # which silently discarded the --workspace flag (the flag was dead).
-    workspace = (
-        os.environ.get("PRAISONAI_WORKSPACE")
-        or os.environ.get("PRAISON_WORKSPACE")
-        or os.getcwd()
-    )
+    workspace = _interactive_workspace()
     
     try:
         from ..features.interactive_tools import get_interactive_tools, ToolConfig
@@ -1794,7 +1801,7 @@ def _start_execution_worker(self, tools_list, console, session_state):
                         # mutating tool, instead of silently falling back to the
                         # legacy interactive approval prompt. Mirrors the
                         # single-prompt path in _process_interactive_prompt.
-                        agent_extra_kwargs = {}
+                        agent_extra_kwargs = {"environment": _interactive_environment(self)}
                         _agent_approval = (
                             getattr(self.args, 'agent_approval', None)
                             if hasattr(self, 'args') else None
@@ -2042,10 +2049,7 @@ def _process_interactive_prompt(self, prompt, tools_list, console, show_profilin
         if agent_execution is not None:
             agent_kwargs['execution'] = agent_execution
         thinking_budget = getattr(self.args, 'thinking_budget', None) if hasattr(self, 'args') else None
-        from praisonai_code.cli.commands.run import _environment_setting
-
-        no_env = getattr(getattr(self, "args", None), "no_env", False)
-        agent_kwargs["environment"] = _environment_setting(no_env, os.environ.get("PRAISONAI_WORKSPACE"))
+        agent_kwargs["environment"] = _interactive_environment(self)
 
         # Show thinking indicator and create agent
         timings['agent_create_start'] = time.time()
