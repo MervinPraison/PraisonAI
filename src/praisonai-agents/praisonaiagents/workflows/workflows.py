@@ -296,6 +296,13 @@ def _call_handler(handler: Callable, context: Any) -> Any:
         result = run_coroutine_from_any_context(_await(result), timeout=None)
     return result
 
+def _step_output_schema(step: Any) -> Tuple[Any, Any]:
+    """Return (output_json, output_pydantic) declared on a workflow step."""
+    output_json = getattr(step, "output_json", None) or getattr(step, "_output_json", None)
+    output_pydantic = getattr(step, "output_pydantic", None) or getattr(step, "_output_pydantic", None)
+    return output_json, output_pydantic
+
+
 def _parse_json_output(output: Any, step_name: str = "step") -> Any:
     """
     Parse JSON from LLM output if it's a string.
@@ -2263,8 +2270,7 @@ class AgentFlow:
                                     step_attachments = [image_var] if isinstance(image_var, str) else image_var
                                     logger.debug(f"Passing image attachment to agent: {image_var}")
                             # Get structured output options from step
-                            step_output_json = getattr(step, '_output_json', None)
-                            step_output_pydantic = getattr(step, '_output_pydantic', None)
+                            step_output_json, step_output_pydantic = _step_output_schema(step)
                             
                             # Resolve Pydantic class from string reference (Option B)
                             # If output_pydantic is a string, try to resolve it from tools.py
@@ -2354,7 +2360,7 @@ class AgentFlow:
                         output = temp_agent.chat(action, stream=stream)
                         
                         # Parse JSON output if output_json was requested
-                        step_output_json = getattr(step, '_output_json', None)
+                        step_output_json, _ = _step_output_schema(step)
                         if step_output_json and output and isinstance(output, str):
                             output = _parse_json_output(output, step.name)
                         
@@ -2547,7 +2553,7 @@ class AgentFlow:
                     print(f"⚠️  WARNING: Step '{step.name}' output is None!")
             else:
                 # Check type against output_json schema if defined
-                expected_schema = getattr(step, '_output_json', None)
+                expected_schema, _ = _step_output_schema(step)
                 if expected_schema and isinstance(expected_schema, dict):
                     expected_type = expected_schema.get('type')
                     actual_type = type(output).__name__
@@ -3509,7 +3515,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                     agent, agent_class_name, action, normalized, all_variables, stream
                 )
                 # Parse JSON output if output_json was requested
-                step_output_json = getattr(normalized, '_output_json', None)
+                step_output_json, _ = _step_output_schema(normalized)
                 if step_output_json and out and isinstance(out, str):
                     out = _parse_json_output(out, normalized.name)
                 return out
@@ -3538,7 +3544,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                     action = f"{action}\n\nPrevious attempt feedback: {validation_feedback}"
 
                 out = temp_agent.chat(action, stream=stream)
-                step_output_json = getattr(normalized, '_output_json', None)
+                step_output_json, _ = _step_output_schema(normalized)
                 if step_output_json and out and isinstance(out, str):
                     out = _parse_json_output(out, normalized.name)
                 return out
@@ -4568,7 +4574,7 @@ CONCISE SUMMARY:"""
         
         # Check for type consistency
         if outputs and len(outputs) > 0:
-            expected_type = loop_step.step._output_json if hasattr(loop_step.step, '_output_json') else None
+            expected_type, _ = _step_output_schema(loop_step.step)
             if expected_type:
                 expected_schema_type = expected_type.get('type') if isinstance(expected_type, dict) else None
                 for i, o in enumerate(outputs):
