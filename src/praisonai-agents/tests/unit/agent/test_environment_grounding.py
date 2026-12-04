@@ -176,3 +176,19 @@ def test_async_turn_prefetches_the_block_once(isolated, monkeypatch):
 
     assert "prefetched" in prompt
     assert len(calls) == 1
+
+
+def test_sync_chat_drops_a_leftover_async_block(isolated, monkeypatch):
+    """A cancelled achat leaves a prefetched block; the next sync turn must not use it."""
+    agent = Agent(name="grounded", instructions="test", llm="gpt-4o-mini", environment=True)
+    agent._environment_block = "<environment>\nstale\n</environment>"
+    seen = {}
+
+    def fake_impl(*args, **kwargs):
+        seen["block"] = agent._environment_block
+        return "ok"
+
+    monkeypatch.setattr(agent, "_chat_impl", fake_impl)
+    agent.chat("hi")
+
+    assert seen["block"] is None

@@ -4230,6 +4230,11 @@ Your Role: {self.role}"""
             from .tools_placement import ensure_tools_placed
             ensure_tools_placed(self)
 
+        # A sync turn collects its own block. Drop one an earlier async turn
+        # prefetched but never consumed (a cancel or delegation exits before
+        # prompt assembly), so stale workspace facts cannot leak into it.
+        self._environment_block = None
+
         # Slash-command invocation: /skill-name [args] renders the skill
         # body before any backend/LLM call.
         prompt = self._resolve_skill_invocation(prompt)
@@ -6296,6 +6301,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
     @serial_stream_turn
     def _start_stream(self, prompt: str, **kwargs) -> Generator[str, None, None]:
         """Own the durable context for the complete streaming generator."""
+        # A sync stream collects its own block, like chat(); drop one an earlier
+        # async turn prefetched and never consumed.
+        self._environment_block = None
         # A stream is a turn too: give it its own loop guard (as chat/achat get
         # via _enter_turn) so overlapping streams on a shared agent neither
         # exhaust nor inherit each other's per-turn limits.
