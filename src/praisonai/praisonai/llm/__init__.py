@@ -20,6 +20,7 @@ _LAZY_ATTRS = {
     # Gateway providers
     "OpenRouterProvider":       lambda: __import__("praisonai.llm.gateways", fromlist=["OpenRouterProvider"]).OpenRouterProvider,
     "LiteLLMProxyProvider":     lambda: __import__("praisonai.llm.gateways", fromlist=["LiteLLMProxyProvider"]).LiteLLMProxyProvider,
+    "OpenDesignGoProvider":     lambda: __import__("praisonai.llm.gateways", fromlist=["OpenDesignGoProvider"]).OpenDesignGoProvider,
     "CustomGatewayProvider":    lambda: __import__("praisonai.llm.gateways", fromlist=["CustomGatewayProvider"]).CustomGatewayProvider,
     "register_gateway_providers": lambda: __import__("praisonai.llm.gateways", fromlist=["register_gateway_providers"]).register_gateway_providers,
 }
@@ -47,6 +48,7 @@ __all__ = [
     # Gateway providers
     "OpenRouterProvider",
     "LiteLLMProxyProvider",
+    "OpenDesignGoProvider",
     "CustomGatewayProvider",
     "register_gateway_providers",
 ]
