@@ -128,6 +128,33 @@ class TestSandboxEscapePrevention:
         result = sandbox.run("(1).__class__.__mro__")
         assert result["success"] is False
 
+    @pytest.mark.parametrize("code", [
+        "def g():\n    yield 1\nfr = getattr(g(), 'gi_' + 'frame')",
+        "def g():\n    yield 1\nc = getattr(g(), 'gi' + '_code')",
+        "def g():\n    yield 1\nfr = getattr(g(), 'gi_' + 'frame', None)",
+        "f = getattr(getattr, 'f' + '_back', None)",
+    ])
+    def test_runtime_built_frame_introspection_blocked(self, sandbox, code):
+        """Runtime-built frame/code names must not pass the getattr replacement."""
+        result = sandbox.run(code)
+        assert result["success"] is False
+        assert "restricted" in result["stderr"].lower()
+
+    def test_literal_f_back_blocked(self, sandbox):
+        """Walking up from a frame is rejected by the AST check."""
+        result = sandbox.run("x = 1\ny = x.f_back")
+        assert result["success"] is False
+        assert "restricted" in result["stderr"].lower()
+
+
+@pytest.mark.parametrize("name", ["gi_frame", "tb_frame", "f_back", "f_builtins", "cr_frame", "co_consts"])
+def test_in_process_safe_getattr_blocks_introspection_prefixes(name):
+    """The in-process getattr replacement rejects frame/code attribute families."""
+    from praisonaiagents.tools.python_tools import _safe_getattr
+
+    with pytest.raises(AttributeError, match="restricted"):
+        _safe_getattr(object(), name)
+
 
 # ── Legitimate Code (all must PASS) ─────────────────────────────────────────
 
