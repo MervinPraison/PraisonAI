@@ -5,7 +5,7 @@
  * Allows writing code to a sandbox FS, importing tools, and running them.
  */
 
-import { runInNewContext } from 'node:vm';
+import { Worker } from 'node:worker_threads';
 import type { ToolMetadata, PraisonTool, ToolExecutionContext } from '../registry/types';
 
 export const CODE_MODE_METADATA: ToolMetadata = {
@@ -71,7 +71,94 @@ export interface CodeModeResult {
 }
 
 /**
- * Create a Code Mode tool
+ * Source run inside the context before user code. It captures intrinsics so
+ * later tampering by user code cannot change how results are reported, and
+ * returns a reporter that yields a JSON string.
+ */
+function buildSetupSource(envJson: string, filesJson: string): string {
+  return `(function () {
+  'use strict';
+  var g = globalThis, toStr = String, parse = JSON.parse, stringify = JSON.stringify;
+  var apply = Reflect.apply, then = Promise.prototype.then, define = Object.defineProperty, create = Object.create;
+  var out = [], err = [], state = create(null);
+  Object.setPrototypeOf(g, Object.prototype);
+  state.done = false;
+  function text(v) { try { return toStr(v); } catch (e) { return '[unprintable]'; } }
+  function line(args) { var s = ''; for (var i = 0; i < args.length; i++) s += (i ? ' ' : '') + text(args[i]); return s; }
+  function lines(list) { var s = ''; for (var i = 0; i < list.length; i++) s += (i ? '\\n' : '') + list[i]; return s; }
+  g.console = {
+    log: function () { out[out.length] = line(arguments); },
+    error: function () { err[err.length] = line(arguments); },
+    warn: function () { err[err.length] = line(arguments); }
+  };
+  g.__dirname = '/sandbox';
+  g.__filename = '/sandbox/index.js';
+  g.env = parse(${JSON.stringify(envJson)});
+  g.files = parse(${JSON.stringify(filesJson)});
+  define(g, '__praisonSettle', { value: function (p) {
+    apply(then, p, [
+      function (v) { state.done = true; state.ok = true; state.value = (v === undefined || v === null) ? '' : text(v); },
+      function (e) {
+        var m;
+        try { m = e && typeof e === 'object' && 'message' in e ? e.message : e; } catch (x) { m = undefined; }
+        state.done = true; state.ok = false; state.error = text(m);
+      }
+    ]);
+  } });
+  return function () {
+    var r = create(null);
+    r.done = state.done; r.ok = state.ok === true; r.value = state.value; r.error = state.error;
+    r.stdout = lines(out); r.stderr = lines(err);
+    return stringify(r);
+  };
+})()`;
+}
+
+const CODE_WORKER_SOURCE = `
+const { parentPort, workerData } = require('node:worker_threads');
+const { createContext, runInContext } = require('node:vm');
+try {
+  const context = createContext(Object.create(null), {
+    codeGeneration: { strings: false, wasm: false },
+    microtaskMode: 'afterEvaluate',
+  });
+  const report = runInContext(workerData.setup, context);
+  runInContext(workerData.source, context);
+  parentPort.postMessage(report());
+} catch (error) {
+  parentPort.postMessage(JSON.stringify({
+    done: true, ok: false,
+    error: error instanceof Error ? error.message : 'Code execution failed',
+  }));
+}`;
+
+async function runCodeWorker(setup: string, source: string, timeoutMs: number): Promise<unknown> {
+  const worker = new Worker(CODE_WORKER_SOURCE, {
+    eval: true,
+    workerData: { setup, source },
+    env: {},
+    execArgv: [],
+  });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await new Promise((resolve, reject) => {
+      worker.once('message', resolve);
+      worker.once('error', reject);
+      worker.once('exit', () => reject(new Error('Code execution failed')));
+      timer = setTimeout(() => reject(new Error('Execution timeout')), timeoutMs);
+    });
+  } finally {
+    clearTimeout(timer);
+    await worker.terminate();
+  }
+}
+
+/**
+ * Create a Code Mode tool.
+ *
+ * Runs code in a Node.js `vm` context. This is a guard rail that reduces
+ * accidents, not an isolation boundary: use a `praisonai-sandbox` backend
+ * for untrusted code.
  */
 export function codeMode(config?: CodeModeConfig): PraisonTool<CodeModeInput, CodeModeResult> {
   const settings = {
@@ -156,59 +243,42 @@ export function codeMode(config?: CodeModeConfig): PraisonTool<CodeModeInput, Co
         }
       }
 
+      // Guard rail, not isolation (see SECURITY.md). No host-realm function or
+      // object enters the context: console, env and files are built inside it,
+      // only strings cross the boundary, and microtasks run under the timeout.
+      const fail = (message: string): CodeModeResult => ({
+        output: '', stdout: '', stderr: message, exitCode: 1, success: false, error: message,
+      });
       try {
-        const stdout: string[] = [];
-        const stderr: string[] = [];
-
-        const sandboxContext = {
-          console: {
-            log: (...args: unknown[]) => stdout.push(args.map(String).join(' ')),
-            error: (...args: unknown[]) => stderr.push(args.map(String).join(' ')),
-            warn: (...args: unknown[]) => stderr.push(args.map(String).join(' ')),
-          },
-          __dirname: '/sandbox',
-          __filename: '/sandbox/index.js',
-          env: env || {},
-          files: files || {},
-        };
-
-        const timeoutPromise = new Promise<never>((_, reject) => {
-          setTimeout(() => reject(new Error('Execution timeout')), settings.timeoutMs);
-        });
-
-        const executePromise = new Promise<string>((resolve, reject) => {
-          try {
-            const wrappedCode = `(async function() { ${code} })()`;
-            const result = runInNewContext(wrappedCode, sandboxContext, {
-              timeout: settings.timeoutMs,
-              displayErrors: true,
-            });
-            Promise.resolve(result)
-              .then((value) => resolve(String(value ?? '')))
-              .catch(reject);
-          } catch (error) {
-            reject(error);
-          }
-        });
-
-        const result = await Promise.race([executePromise, timeoutPromise]);
-
+        // Terminate the worker from the parent instead of interrupting the
+        // VM's microtask handling on the host event loop.
+        const raw = await runCodeWorker(
+          buildSetupSource(JSON.stringify(env || {}), JSON.stringify(files || {})),
+          `__praisonSettle((async function() { ${code} })());`,
+          settings.timeoutMs,
+        );
+        const state = typeof raw === 'string' ? JSON.parse(raw) : null;
+        if (!state || typeof state !== 'object') return fail('Code execution failed');
+        const stdout = typeof state.stdout === 'string' ? state.stdout : '';
+        const stderr = typeof state.stderr === 'string' ? state.stderr : '';
+        if (!state.done) {
+          return { ...fail('Execution did not complete: awaited a promise that never settles'), stdout };
+        }
+        if (!state.ok) {
+          const message = typeof state.error === 'string' ? state.error : 'Code execution failed';
+          return { ...fail(message), stdout, stderr: stderr ? `${stderr}\n${message}` : message };
+        }
         return {
-          output: result,
-          stdout: stdout.join('\n'),
-          stderr: stderr.join('\n'),
+          output: typeof state.value === 'string' ? state.value : '',
+          stdout,
+          stderr,
           exitCode: 0,
           success: true,
         };
       } catch (error) {
-        return {
-          output: '',
-          stdout: '',
-          stderr: error instanceof Error ? error.message : String(error),
-          exitCode: 1,
-          success: false,
-          error: error instanceof Error ? error.message : String(error),
-        };
+        // Only trust messages from host-realm errors (compile errors, timeouts);
+        // stringifying a value thrown from the context would run its code here.
+        return fail(error instanceof Error ? error.message : 'Code execution failed');
       }
     },
   };
