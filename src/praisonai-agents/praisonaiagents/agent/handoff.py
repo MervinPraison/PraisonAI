@@ -11,6 +11,7 @@ Unified Handoff System:
 """
 
 from typing import Optional, Any, Callable, Dict, List, Union, TYPE_CHECKING, Literal, TypeVar, Type, Generic
+import dataclasses
 from dataclasses import dataclass, field
 from enum import Enum
 import inspect
@@ -420,7 +421,8 @@ class Handoff:
         self.on_handoff = on_handoff
         self.input_type = input_type
         self.input_filter = input_filter
-        self.config = config or HandoffConfig()
+        # Own a copy so a HandoffConfig shared by several handoffs stays a template.
+        self.config = dataclasses.replace(config) if config is not None else HandoffConfig()
 
         # Instance-level concurrency control. Each Handoff enforces its own
         # max_concurrent instead of sharing one process-wide semaphore, so
@@ -430,10 +432,6 @@ class Handoff:
         # running loop on first use.
         self._semaphore: Optional[asyncio.Semaphore] = None
         self._semaphore_loop: Optional[asyncio.AbstractEventLoop] = None
-        
-        # Override config callback if on_handoff provided directly
-        if on_handoff and not self.config.on_handoff:
-            self.config.on_handoff = on_handoff
 
     def _get_semaphore(self) -> Optional[asyncio.Semaphore]:
         """Return this handoff's async semaphore, bound to the current loop.
@@ -1305,9 +1303,9 @@ def handoff(
         )
         ```
     """
-    # Build config from kwargs if not provided
-    if config is None:
-        config = HandoffConfig()
+    # Build config from kwargs; copy a passed-in config so shorthand kwargs
+    # never leak into other handoffs that share it.
+    config = dataclasses.replace(config) if config is not None else HandoffConfig()
     
     # Apply convenience kwargs to config
     if context_policy is not None:
