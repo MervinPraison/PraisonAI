@@ -867,18 +867,12 @@ class AsyncTUI:
                 # agent's cancellation wiring (set above) is preserved.
                 _apply_capability_options(agent_config, self.config)
 
-                # Ground the turn in the live workspace unless --no-env (or
-                # PRAISON_NO_ENV): an interactive session knows the repo it was
-                # started in, and `code` has no flag of its own for this.
-                environment_off = self.config.no_env or os.environ.get(
-                    "PRAISON_NO_ENV", ""
-                ).strip().lower() in ("1", "true", "yes")
                 # `--workspace` moves the tools without changing the process
                 # cwd, so the block must name the workspace, not the shell's.
-                agent_config["environment"] = (
-                    False
-                    if environment_off
-                    else (self.config.workspace or True)
+                from ..commands.run import _environment_setting
+
+                agent_config["environment"] = _environment_setting(
+                    self.config.no_env, self.config.workspace
                 )
 
                 logger.debug(f"Agent config: model={self.config.model}, tools={len(tools) if tools else 0}")

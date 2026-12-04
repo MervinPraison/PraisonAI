@@ -103,7 +103,7 @@ def test_failed_status_lookup_does_not_look_clean(tmp_path, monkeypatch):
     monkeypatch.setattr(environment_module, "_git_output", fake)
     block = build_environment_block(cwd=str(repo))
 
-    assert "status unavailable" in block
+    assert "Git:" not in block
     assert "modified" not in block
 
 

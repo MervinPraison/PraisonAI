@@ -18,6 +18,7 @@ import os
 import platform
 import subprocess
 from datetime import datetime
+from html import escape
 
 # A git lookup must never make a turn wait: a repository on a slow mount, or a
 # PATH without git, answers "no repository" after this bound.
@@ -50,7 +51,7 @@ def _git_output(cwd: str, args: list[str]) -> str | None:
     """stdout of one ``git -C cwd`` call, or None when git is absent or says no."""
     try:
         completed = subprocess.run(
-            ["git", "-C", cwd, *args],
+            ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", cwd, *args],
             capture_output=True,
             text=True,
             timeout=GIT_TIMEOUT_SECONDS,
@@ -66,37 +67,22 @@ def _git_output(cwd: str, args: list[str]) -> str | None:
 
 def _git_summary(cwd: str) -> str | None:
     """``repo (branch main, 3 modified, 1 untracked)``, or None outside a repository."""
-    inside = _git_output(cwd, ["rev-parse", "--is-inside-work-tree"])
-    if inside is None or inside.strip() != "true":
-        return None
-
-    branch = _git_output(cwd, ["branch", "--show-current"])
-    status = _git_output(cwd, ["status", "--porcelain", "--untracked-files=all"])
-
-    # A failed lookup is not an empty one: an empty branch is a detached HEAD,
-    # and an empty status is a clean tree. Saying "clean" when git timed out
-    # would ground the model in the opposite of the truth.
-    if branch is None:
-        parts = ["branch unknown"]
-    elif branch.strip():
-        parts = [f"branch {branch.strip()}"]
-    else:
-        parts = ["detached HEAD"]
-
+    status = _git_output(cwd, ["status", "--porcelain=v2", "--branch", "--untracked-files=all"])
     if status is None:
-        parts.append("status unavailable")
+        return None
+    lines = status.splitlines()
+    prefix = "# branch.head "
+    branch = next((line[len(prefix):] for line in lines if line.startswith(prefix)), "")
+    if branch == "(detached)":
+        parts = ["detached HEAD"]
     else:
-        modified = 0
-        untracked = 0
-        for line in status.splitlines():
-            if line.startswith("??"):
-                untracked += 1
-            elif line.strip():
-                modified += 1
-        if modified:
-            parts.append(f"{modified} modified")
-        if untracked:
-            parts.append(f"{untracked} untracked")
+        parts = [f"branch {escape(branch) if branch else 'unknown'}"]
+    modified = sum(line.startswith(("1 ", "2 ", "u ")) for line in lines)
+    untracked = sum(line.startswith("? ") for line in lines)
+    if modified:
+        parts.append(f"{modified} modified")
+    if untracked:
+        parts.append(f"{untracked} untracked")
     return "repo (" + ", ".join(parts) + ")"
 
 
@@ -121,10 +107,11 @@ def build_environment_block(
     the user is working in, which is what "today" means to them.
     """
     workdir = cwd or os.getcwd()
+    displayed_path = escape(workdir.replace("\r", r"\r").replace("\n", r"\n"))
     lines = [
         "<environment>",
         f"Date: {(now or datetime.now()).strftime('%Y-%m-%d')}",
-        f"Working directory: {workdir}",
+        f"Working directory: {displayed_path}",
     ]
 
     if include_git:

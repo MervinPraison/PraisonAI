@@ -402,9 +402,7 @@ def _run_profiled_chat(
     # here from the same flag / PRAISON_NO_ENV pair (issue #6890). The workspace
     # is what the tools work in, so the block names it rather than the shell cwd.
     from .run import _environment_setting
-    agent_config["environment"] = (
-        (workspace or True) if _environment_setting(no_env) else False
-    )
+    agent_config["environment"] = _environment_setting(no_env, workspace)
 
     # Honour --tools/--toolset in profiled mode using the same resolver the TUI
     # uses, so a restriction supplied with --profile is not silently dropped

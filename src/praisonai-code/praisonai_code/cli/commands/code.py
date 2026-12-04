@@ -145,6 +145,7 @@ def code_main(
     file: Optional[List[str]] = typer.Option(None, "--file", "-f", help="Attach file(s) to context"),
     no_acp: bool = typer.Option(False, "--no-acp", help="Disable ACP tools (file operations)"),
     no_lsp: bool = typer.Option(False, "--no-lsp", help="Disable LSP tools (code intelligence)"),
+    no_env: bool = typer.Option(False, "--no-env", help="Disable workspace grounding in the system prompt"),
     safe_mode: bool = typer.Option(True, "--safe/--no-safe", help="Safe mode (default ON): require approval for file writes and commands"),
     plan: bool = typer.Option(False, "--plan", help="Read-only planning mode: the agent may explore/read/search but every mutating tool is denied (no writes/edits/shell)"),
     dangerously_skip_approval: bool = typer.Option(False, "--dangerously-skip-approval", help="Skip all approval prompts and run dangerous tools unguarded (restores legacy behaviour)"),
@@ -435,6 +436,7 @@ def code_main(
             agent_profile=agent_profile,
             approval=headless_approval,
             max_steps=max_steps,
+            no_env=no_env,
         )
         return
 
@@ -448,6 +450,7 @@ def code_main(
             profile_deep=profile_deep,
             thinking_budget=thinking_budget,
             max_steps=max_steps,
+            no_env=no_env,
         )
         return
 
@@ -463,6 +466,7 @@ def code_main(
     args.tools = tools
     args.no_acp = no_acp
     args.no_lsp = no_lsp
+    args.no_env = no_env
     # `--no-autonomy` was declared here and dropped, while `chat` wires the
     # identical flag onto AsyncTUIConfig.autonomy_mode -- so `praisonai code
     # --no-autonomy` ran fully autonomous anyway. Both dispatch paths now read
@@ -582,6 +586,7 @@ def _run_resident_code(prompt, args, *, plan=False, session_id=None):
         plan_mode=plan,
         enable_acp=not getattr(args, "no_acp", False),
         enable_lsp=not getattr(args, "no_lsp", False),
+        no_env=getattr(args, "no_env", False),
         autonomy_mode=getattr(args, "autonomy", True),
         execution=getattr(args, "execution", None),
     )
@@ -649,6 +654,7 @@ def _run_print_code(
     agent_profile: Optional[dict] = None,
     approval: Optional[Any] = None,
     max_steps: Optional[int] = None,
+    no_env: bool = False,
 ):
     """Headless one-shot code run with clean stdout and a status exit code.
 
@@ -769,6 +775,9 @@ def _run_print_code(
     agent = None
     try:
         workspace = os.environ.get("PRAISONAI_WORKSPACE") or os.getcwd()
+        from .run import _environment_setting
+
+        agent_config["environment"] = _environment_setting(no_env, workspace)
         merged_tools = _get_headless_code_tools(
             groups=["acp", "edit", "search", "lsp", "mcp"],
             workspace=workspace,
@@ -895,8 +904,11 @@ def _run_profiled_code(
     profile_deep: bool = False,
     thinking_budget: Optional[int] = None,
     max_steps: Optional[int] = None,
+    no_env: bool = False,
 ):
     """Run code assistant with profiling enabled."""
+    import os
+
     from praisonai_code.cli.features.cli_profiler import (
         CLIProfileConfig,
         CLIProfiler,
@@ -921,6 +933,8 @@ def _run_profiled_code(
     
     # Agent initialization phase
     profiler.mark_init_start()
+    from .run import _environment_setting
+
     agent_config = {
         "name": "CodeAgent",
         "role": "Code Assistant",
@@ -929,6 +943,7 @@ def _run_profiled_code(
         # a legacy top-level ``verbose=`` kwarg is rejected. A minimal preset
         # keeps profiler stdout clean.
         "output": "verbose" if verbose else "minimal",
+        "environment": _environment_setting(no_env, os.environ.get("PRAISONAI_WORKSPACE")),
     }
     # Same coding-sized budget as the headless/interactive paths, so a profiled
     # single-prompt run does not silently keep the general-purpose core defaults

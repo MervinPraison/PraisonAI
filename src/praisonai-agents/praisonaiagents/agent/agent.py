@@ -117,7 +117,7 @@ from ..config.feature_configs import (
 from ..config.parse_utils import canonical_preset_key, validate_preset_string
 from ..config.agent_init import (
     _is_file_path, provider_llm_params, resolve_agent_approval, resolve_agent_caching,
-    resolve_agent_execution,
+    resolve_agent_environment, resolve_agent_execution,
     resolve_agent_guardrails, resolve_agent_history, resolve_agent_hooks, resolve_agent_knowledge,
     resolve_agent_learn, resolve_agent_llm_init_params, resolve_agent_llm_options,
     resolve_agent_local, resolve_agent_memory, resolve_agent_model, resolve_agent_output,
@@ -1961,11 +1961,8 @@ Your Role: {self.role}
         # it on per run (``--no-env`` opts out). A path is the directory to
         # report, for a session whose tools work somewhere other than the
         # process cwd (``chat --workspace``).
-        self._environment_cwd = environment if isinstance(environment, str) and environment else None
-        self._environment_enabled = environment is True or self._environment_cwd is not None
-        # Filled off the event loop by ``achat`` for this turn, consumed by the
-        # prompt assembly below; None means "collect here".
-        self._environment_block = None
+        if environment:
+            self._environment_enabled, self._environment_cwd = resolve_agent_environment(environment)
         
         # Handle web_search fallback: inject DuckDuckGo tool for unsupported models
         if web_search and not self._model_supports_web_search():

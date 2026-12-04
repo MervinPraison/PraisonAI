@@ -858,7 +858,7 @@ Your Role: {self.role}"""
             )
         except Exception as e:
             logger.debug(f"Environment grounding failed: {e}", exc_info=True)
-            self._environment_block = None
+            self._environment_block = ""
 
 
     def _append_system_prompt_turn_context(self, system_prompt, tools=None):
@@ -919,9 +919,8 @@ Your Role: {self.role}"""
         if getattr(self, "_environment_enabled", False):
             # achat collects the block in a worker thread before the turn,
             # because git status must not run on the event loop. A sync turn
-            # (or an early async return) collects it here.
+            # collects it here and reuses the same block during prompt assembly.
             environment_block = getattr(self, "_environment_block", None)
-            self._environment_block = None
             if environment_block is None:
                 try:
                     from .environment import build_environment_block
@@ -929,6 +928,7 @@ Your Role: {self.role}"""
                 except Exception as e:
                     logger.debug(f"Environment grounding failed: {e}", exc_info=True)
                     environment_block = ""
+                self._environment_block = environment_block
             if environment_block:
                 system_prompt += f"\n\n{environment_block}"
 

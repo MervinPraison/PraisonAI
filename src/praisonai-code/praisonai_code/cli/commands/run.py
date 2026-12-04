@@ -453,14 +453,14 @@ def _require_wrapper_for_default_run(
     raise typer.Exit(1)
 
 
-def _environment_setting(no_env: bool = False) -> bool:
+def _environment_setting(no_env: bool = False, workspace: Optional[str] = None) -> bool | str:
     """Workspace grounding for a CLI run: on unless --no-env / PRAISON_NO_ENV."""
     disabled = no_env or os.environ.get("PRAISON_NO_ENV", "").strip().lower() in (
         "1",
         "true",
         "yes",
     )
-    return not disabled
+    return False if disabled else (workspace or True)
 
 
 def _wire_run_agent_config(

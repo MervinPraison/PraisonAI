@@ -1017,11 +1017,10 @@ def handle_direct_prompt(self, prompt):
             agent_config["llm"] = responses_llm
         # Environment grounding: on for a direct prompt unless --no-env or
         # PRAISON_NO_ENV says otherwise (issue #6890). The SDK default is off.
-        no_env = getattr(self.args, "no_env", False) if hasattr(self, "args") else False
-        if no_env or os.environ.get("PRAISON_NO_ENV", "").strip().lower() in ("1", "true", "yes"):
-            agent_config["environment"] = False
-        else:
-            agent_config["environment"] = True
+        from praisonai_code.cli.commands.run import _environment_setting
+
+        no_env = getattr(getattr(self, "args", None), "no_env", False)
+        agent_config["environment"] = _environment_setting(no_env, os.environ.get("PRAISONAI_WORKSPACE"))
         agent = PraisonAgent(**agent_config)
 
         # Reasoning effort (mapped from --thinking on `run`/`code`) → core

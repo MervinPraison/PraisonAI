@@ -2042,6 +2042,10 @@ def _process_interactive_prompt(self, prompt, tools_list, console, show_profilin
         if agent_execution is not None:
             agent_kwargs['execution'] = agent_execution
         thinking_budget = getattr(self.args, 'thinking_budget', None) if hasattr(self, 'args') else None
+        from praisonai_code.cli.commands.run import _environment_setting
+
+        no_env = getattr(getattr(self, "args", None), "no_env", False)
+        agent_kwargs["environment"] = _environment_setting(no_env, os.environ.get("PRAISONAI_WORKSPACE"))
 
         # Show thinking indicator and create agent
         timings['agent_create_start'] = time.time()

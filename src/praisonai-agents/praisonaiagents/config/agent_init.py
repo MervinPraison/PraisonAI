@@ -25,6 +25,12 @@ from .presets import DEFAULT_OUTPUT_MODE, EXECUTION_PRESETS, OUTPUT_PRESETS
 logger = get_logger(__name__)
 
 
+def resolve_agent_environment(environment: Any) -> Tuple[bool, Optional[str]]:
+    """Resolve opt-in workspace grounding and its optional working directory."""
+    cwd = environment if isinstance(environment, str) and environment else None
+    return environment is True or cwd is not None, cwd
+
+
 def resolve_agent_caching(caching: Any) -> Tuple[Optional[CachingConfig], bool, Optional[bool]]:
     """``caching=`` -> ``(config, cache, prompt_caching)``.
 
