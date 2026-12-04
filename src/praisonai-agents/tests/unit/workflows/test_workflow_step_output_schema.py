@@ -1,10 +1,11 @@
 """Tests for Workflow step structured output (output_json / output_pydantic) forwarding."""
 
+import json
 from unittest.mock import patch
 from pydantic import BaseModel
 
 from praisonaiagents import Agent
-from praisonaiagents.workflows import Workflow, Task
+from praisonaiagents.workflows import Workflow, Task, parallel
 
 
 class _Report(BaseModel):
@@ -70,3 +71,23 @@ class TestWorkflowStepOutputSchema:
         assert len(calls) == 1
         assert calls[0].get("output_json") == schema
         assert result["output"] == {"title": "yaml-report", "score": 9}
+
+    def test_parallel_task_forwards_output_schema(self):
+        agent = Agent(name="writer", instructions="write")
+        task = Task(name="report", agent=agent, action="write", output_pydantic=_Report)
+
+        with patch.object(Agent, "chat", return_value=_Report(title="summary", score=7)) as chat:
+            Workflow(steps=[parallel([task])]).start("go")
+
+        assert chat.call_args.kwargs.get("output_pydantic") is _Report
+
+    def test_structured_output_file_is_valid_json(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("PRAISONAI_PROJECT_ROOT", str(tmp_path))
+        agent = Agent(name="writer", instructions="write")
+        task = Task(name="report", agent=agent, action="write", output_json=_Report, output_file="report.json")
+
+        with patch.object(Agent, "chat", return_value='{"title":"summary","score":7}'):
+            Workflow(steps=[task]).start("go")
+
+        assert json.loads((tmp_path / "report.json").read_text()) == {"title": "summary", "score": 7}

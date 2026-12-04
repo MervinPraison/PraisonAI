@@ -296,11 +296,23 @@ def _call_handler(handler: Callable, context: Any) -> Any:
         result = run_coroutine_from_any_context(_await(result), timeout=None)
     return result
 
+
 def _step_output_schema(step: Any) -> Tuple[Any, Any]:
     """Return (output_json, output_pydantic) declared on a workflow step."""
     output_json = getattr(step, "output_json", None) or getattr(step, "_output_json", None)
     output_pydantic = getattr(step, "output_pydantic", None) or getattr(step, "_output_pydantic", None)
     return output_json, output_pydantic
+
+
+def _step_output_text(step: Any, output: Any) -> str:
+    """Keep plain-text output and serialize structured output as JSON."""
+    if isinstance(output, str) or not any(_step_output_schema(step)):
+        return str(output)
+    from pydantic import BaseModel
+
+    if isinstance(output, BaseModel):
+        return output.model_dump_json()
+    return json.dumps(output, ensure_ascii=False, default=str)
 
 
 def _parse_json_output(output: Any, step_name: str = "step") -> Any:
@@ -2269,27 +2281,9 @@ class AgentFlow:
                                 if image_var:
                                     step_attachments = [image_var] if isinstance(image_var, str) else image_var
                                     logger.debug(f"Passing image attachment to agent: {image_var}")
-                            # Get structured output options from step
-                            step_output_json, step_output_pydantic = _step_output_schema(step)
-                            
-                            # Resolve Pydantic class from string reference (Option B)
-                            # If output_pydantic is a string, try to resolve it from tools.py
-                            if step_output_pydantic and isinstance(step_output_pydantic, str):
-                                resolved_class = self._resolve_pydantic_class(step_output_pydantic)
-                                if resolved_class:
-                                    step_output_pydantic = resolved_class
-                                else:
-                                    logger.warning(f"Could not resolve Pydantic class '{step_output_pydantic}' from tools.py")
-                                    step_output_pydantic = None
-                            
-                            # Build chat kwargs
-                            chat_kwargs = {"stream": stream}
+                            chat_kwargs = {"stream": stream, **self._step_output_kwargs(step)}
                             if step_attachments:
                                 chat_kwargs["attachments"] = step_attachments
-                            if step_output_json:
-                                chat_kwargs["output_json"] = step_output_json
-                            if step_output_pydantic:
-                                chat_kwargs["output_pydantic"] = step_output_pydantic
                             
                             # Pass tool_choice from YAML if specified (auto, required, none)
                             # This forces the LLM to use tools when tool_choice='required'
@@ -2300,7 +2294,7 @@ class AgentFlow:
                             output = step.agent.chat(action, **chat_kwargs)
                             
                             # Parse JSON output if output_json was requested and output is a string
-                            if step_output_json and output and isinstance(output, str):
+                            if chat_kwargs.get("output_json") and output and isinstance(output, str):
                                 output = _parse_json_output(output, step.name)
                             
                             # Handle output_pydantic if present
@@ -2357,7 +2351,7 @@ class AgentFlow:
                         if validation_feedback:
                             action = f"{action}\n\nPrevious attempt feedback: {validation_feedback}"
                         
-                        output = temp_agent.chat(action, stream=stream)
+                        output = temp_agent.chat(action, stream=stream, **self._step_output_kwargs(step))
                         
                         # Parse JSON output if output_json was requested
                         step_output_json, _ = _step_output_schema(step)
@@ -2482,14 +2476,14 @@ class AgentFlow:
             )
             
             # Handle output_file - save output to file
-            if hasattr(step, 'output_file') and step.output_file and output:
+            if getattr(step, 'output_file', None) and (output or (output is not None and any(_step_output_schema(step)))):
                 try:
                     from ..utils.output_file import write_output_file
                     output_path = step.output_file
                     # Substitute variables in path
                     for key, value in all_variables.items():
                         output_path = output_path.replace(f"{{{{{key}}}}}", str(value))
-                    if write_output_file(output_path, str(output)) and verbose:
+                    if write_output_file(output_path, _step_output_text(step, output)) and verbose:
                         print(f"📁 Saved output to: {output_path}")
                 except Exception as e:
                     logger.error(f"Failed to save output to file: {e}")
@@ -3009,6 +3003,19 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
             logger.error(f"Planning failed: {e}")
             return None
     
+    def _step_output_kwargs(self, step: 'Task') -> Dict[str, Any]:
+        output_json, output_pydantic = _step_output_schema(step)
+        if isinstance(output_pydantic, str):
+            ref = output_pydantic
+            output_pydantic = self._resolve_pydantic_class(ref)
+            if output_pydantic is None:
+                logger.warning("Could not resolve Pydantic class '%s' from tools.py", ref)
+        return {
+            key: value
+            for key, value in (("output_json", output_json), ("output_pydantic", output_pydantic))
+            if value
+        }
+
     def _execute_specialized_agent(
         self,
         agent: Any,
@@ -3127,7 +3134,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
         
         # Default: standard Agent with chat() method
         else:
-            return agent.chat(action, stream=stream)
+            return agent.chat(action, stream=stream, **self._step_output_kwargs(step))
     
     def _normalize_single_step(self, step: Any, index: int) -> 'Task':
         """Normalize a single step to Task.
@@ -3543,7 +3550,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                 if validation_feedback:
                     action = f"{action}\n\nPrevious attempt feedback: {validation_feedback}"
 
-                out = temp_agent.chat(action, stream=stream)
+                out = temp_agent.chat(action, stream=stream, **self._step_output_kwargs(normalized))
                 step_output_json, _ = _step_output_schema(normalized)
                 if step_output_json and out and isinstance(out, str):
                     out = _parse_json_output(out, normalized.name)
@@ -3698,13 +3705,15 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
             )
 
         # Handle output_file - save output to file
-        if hasattr(step, 'output_file') and step.output_file and output and not step_error:
+        if not step_error and getattr(step, 'output_file', None) and (
+            output or (output is not None and any(_step_output_schema(step)))
+        ):
             try:
                 from ..utils.output_file import write_output_file
                 output_path = step.output_file
                 for key, value in all_variables.items():
                     output_path = output_path.replace(f"{{{{{key}}}}}", str(value))
-                if write_output_file(output_path, str(output)) and verbose:
+                if write_output_file(output_path, _step_output_text(step, output)) and verbose:
                     print(f"📁 Saved output to: {output_path}")
             except Exception as e:
                 logger.error(f"Failed to save output to file: {e}")
