@@ -2,15 +2,23 @@
 
 import json
 from unittest.mock import patch
+
+import pytest
 from pydantic import BaseModel
 
 from praisonaiagents import Agent
-from praisonaiagents.workflows import Workflow, Task, parallel
+from praisonaiagents.workflows import Workflow, Task, include, parallel
 
 
 class _Report(BaseModel):
     title: str
     score: int
+
+
+@pytest.fixture(autouse=True)
+def _isolated_workflow_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
 
 
 class TestWorkflowStepOutputSchema:
@@ -80,6 +88,24 @@ class TestWorkflowStepOutputSchema:
             Workflow(steps=[parallel([task])]).start("go")
 
         assert chat.call_args.kwargs.get("output_pydantic") is _Report
+
+    @pytest.mark.parametrize("input_template", [None, "{{previous_output}}"])
+    def test_typed_task_output_becomes_json_input_for_included_workflow(self, input_template):
+        task = Task(name="report", action="write", output_pydantic=_Report)
+        inputs = []
+
+        def decode(ctx):
+            inputs.append(json.loads(ctx.input))
+            return "decoded"
+
+        child = Workflow(steps=[Task(name="decode", handler=decode)])
+
+        with patch.object(Agent, "chat", return_value=_Report(title="summary", score=7)):
+            result = Workflow(steps=[task, include(workflow=child, input=input_template)]).start("go")
+
+        assert result["status"] == "completed"
+        assert result["output"] == "decoded"
+        assert inputs == [{"title": "summary", "score": 7}]
 
     def test_structured_output_file_is_valid_json(self, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)

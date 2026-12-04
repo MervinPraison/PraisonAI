@@ -5124,19 +5124,25 @@ CONCISE SUMMARY:"""
     @staticmethod
     def _include_input(include_step, previous_output, input, all_variables):
         """Resolve the input for an included recipe/workflow."""
+        from pydantic import BaseModel
+
+        def as_text(value):
+            if isinstance(value, str):
+                return value
+            if isinstance(value, BaseModel):
+                return value.model_dump_json()
+            return json.dumps(value)
+
         recipe_input = include_step.input or previous_output or input
-        
-        # Convert non-string inputs to JSON string for variable substitution
-        if recipe_input and not isinstance(recipe_input, str):
-            recipe_input = json.dumps(recipe_input)
-        
-        # Substitute variables in the input (only if it's a string)
-        if recipe_input and isinstance(recipe_input, str):
+
+        if recipe_input:
+            recipe_input = as_text(recipe_input)
             for key, value in all_variables.items():
+                if key == "previous_output" and previous_output:
+                    continue
                 recipe_input = recipe_input.replace(f"{{{{{key}}}}}", str(value))
-            if previous_output:
-                prev_str = previous_output if isinstance(previous_output, str) else json.dumps(previous_output)
-                recipe_input = recipe_input.replace("{{previous_output}}", prev_str)
+            if previous_output and "{{previous_output}}" in recipe_input:
+                recipe_input = recipe_input.replace("{{previous_output}}", as_text(previous_output))
             recipe_input = recipe_input.replace("{{input}}", input)
         return recipe_input
 
