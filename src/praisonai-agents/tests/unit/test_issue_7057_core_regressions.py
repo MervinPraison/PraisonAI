@@ -112,3 +112,19 @@ def test_shared_handoff_config_does_not_leak():
     (h_b.config.on_handoff or h_b.on_handoff)()
     (h_a.config.on_handoff or h_a.on_handoff)()
     assert calls == ["b", "a"]
+
+
+def test_handoff_owns_its_nested_tool_policy():
+    from praisonaiagents.agent.handoff import HandoffConfig, HandoffToolPolicy, handoff
+
+    target = SimpleNamespace(name="target")
+    template = HandoffConfig(tool_policy=HandoffToolPolicy(blocked_tools=["fixture"]))
+    first = handoff(target, config=template, tool_policy_mode="passthrough")
+    second = handoff(target, config=template)
+
+    first.config.tool_policy.blocked_tools.append("first_only")
+    second.config.tool_policy.mode = "passthrough"
+
+    assert template.tool_policy.mode == "intersect"
+    assert template.tool_policy.blocked_tools == ["fixture"]
+    assert second.config.tool_policy.blocked_tools == ["fixture"]

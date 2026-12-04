@@ -422,7 +422,14 @@ class Handoff:
         self.input_type = input_type
         self.input_filter = input_filter
         # Own a copy so a HandoffConfig shared by several handoffs stays a template.
-        self.config = dataclasses.replace(config) if config is not None else HandoffConfig()
+        if config is None:
+            self.config = HandoffConfig()
+        else:
+            policy = config.tool_policy
+            self.config = dataclasses.replace(
+                config,
+                tool_policy=dataclasses.replace(policy, blocked_tools=list(policy.blocked_tools)),
+            )
 
         # Instance-level concurrency control. Each Handoff enforces its own
         # max_concurrent instead of sharing one process-wide semaphore, so
