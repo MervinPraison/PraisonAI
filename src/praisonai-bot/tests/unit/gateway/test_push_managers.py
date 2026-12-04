@@ -412,6 +412,37 @@ class TestSqlitePushStore:
         assert await restarted.get_unacknowledged("c1") == []
 
     @pytest.mark.asyncio
+    async def test_retry_count_write_recovers_without_resending(self, tmp_path):
+        from praisonai_bot.gateway.push_delivery import DeliveryGuaranteeManager
+
+        cfg = DeliveryConfig(store_backend="sqlite", ack_timeout=600, max_retries=2)
+        db = tmp_path / "push.sqlite"
+        gateway = MockGateway()
+        manager = DeliveryGuaranteeManager(gateway, cfg, sqlite_path=db)
+        event = GatewayEvent(type=EventType.CHANNEL_MESSAGE, data={})
+        await manager.track_delivery("c1", event)
+        manager._pending_acks["c1"][event.event_id].next_retry_at = 0
+        record_retry = manager._sqlite_store.record_retry
+        write_failures = iter([sqlite3.OperationalError("busy")])
+
+        def fail_once(*args):
+            failure = next(write_failures, None)
+            if failure:
+                raise failure
+            record_retry(*args)
+
+        with (
+            patch.object(manager._sqlite_store, "record_retry", side_effect=fail_once) as save,
+            patch("praisonai_bot.gateway.push_delivery.asyncio.sleep", side_effect=[None, None, asyncio.CancelledError]),
+        ):
+            await manager._run_sweeper()
+
+        assert [payload["_retry_count"] for _, payload in gateway._sent] == [1]
+        assert save.call_count == 2
+        restarted = DeliveryGuaranteeManager(gateway, cfg, sqlite_path=db)
+        assert restarted._pending_acks["c1"][event.event_id].retry_count == 1
+
+    @pytest.mark.asyncio
     async def test_polling_client_keeps_pending_event_when_websocket_retry_cannot_send(self, tmp_path):
         from praisonai_bot.gateway.push_delivery import DeliveryGuaranteeManager
         from praisonai_bot.gateway.push_polling import PollManager

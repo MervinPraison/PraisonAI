@@ -178,6 +178,7 @@ class PendingDelivery:
     sent_at: float = field(default_factory=time.time)
     retry_count: int = 0
     next_retry_at: float = 0.0
+    retry_count_dirty: bool = False
 
 
 class DeliveryGuaranteeManager:
@@ -476,6 +477,16 @@ class DeliveryGuaranteeManager:
             event_id, client_id, pending.retry_count,
         )
 
+    async def _flush_retry_count(self, client_id: str, event_id: str, pending: PendingDelivery) -> None:
+        if self._sqlite_store is None:
+            return
+        try:
+            await asyncio.to_thread(self._sqlite_store.record_retry, event_id, client_id, pending.retry_count)
+        except sqlite3.Error as exc:
+            logger.warning("Failed to save the retry count for %s: %s", event_id, exc)
+        else:
+            pending.retry_count_dirty = False
+
     async def _run_sweeper(self) -> None:
         """Background task that retries unacknowledged messages."""
         while True:
@@ -485,6 +496,7 @@ class DeliveryGuaranteeManager:
 
                 retry_targets: List[tuple] = []  # (client_id, event_id, PendingDelivery)
                 dead_letters: List[tuple] = []
+                dirty_counts: List[tuple] = []
 
                 with self._lock:
                     for cid, client_pending in list(self._pending_acks.items()):
@@ -492,12 +504,18 @@ class DeliveryGuaranteeManager:
                             if now - pending.sent_at >= self._config.message_ttl:
                                 dead_letters.append((cid, eid, pending))
                                 continue
+                            if pending.retry_count_dirty:
+                                dirty_counts.append((cid, eid, pending))
+                                continue
                             if now < pending.next_retry_at:
                                 continue
                             if pending.retry_count >= self._config.max_retries:
                                 dead_letters.append((cid, eid, pending))
                             else:
                                 retry_targets.append((cid, eid, pending))
+
+                for cid, eid, pending in dirty_counts:
+                    await self._flush_retry_count(cid, eid, pending)
 
                 # Process retries
                 for cid, eid, pending in retry_targets:
@@ -521,7 +539,8 @@ class DeliveryGuaranteeManager:
                         )
                         pending.next_retry_at = now + backoff
                     if self._sqlite_store is not None:
-                        await asyncio.to_thread(self._sqlite_store.record_retry, eid, cid, pending.retry_count)
+                        pending.retry_count_dirty = True
+                        await self._flush_retry_count(cid, eid, pending)
 
                     logger.debug(
                         "Retry %d for event %s to client %s",
