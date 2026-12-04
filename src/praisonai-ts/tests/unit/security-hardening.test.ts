@@ -46,6 +46,66 @@ describe('code-mode sandbox', () => {
     expect(result.success).toBe(false);
     expect(result.error).toContain('blocked');
   });
+
+  test('exposes no host-realm objects to the context', async () => {
+    const tool = codeMode();
+    const result = await tool.execute({
+      code: [
+        "const k = 'con' + 'structor';",
+        'const F = (() => 0)[k], O = ({})[k];',
+        'return [console.log[k] === F, console[k] === O, env[k] === O, files[k] === O, this[k] === O].join();',
+      ].join('\n'),
+      env: { A: '1' },
+      files: { 'a.txt': 'x' },
+    });
+    expect(result.success).toBe(true);
+    expect(result.output).toBe('true,true,true,true,true');
+  });
+
+  test('callback constructor cannot compile host code', async () => {
+    const tool = codeMode();
+    const result = await tool.execute({
+      code: "const k = 'con' + 'structor'; return typeof console.log[k][k]('return pro' + 'cess')();",
+    });
+    expect(result.success).toBe(false);
+  });
+
+  test('tampered Promise.prototype.then receives no host callbacks', async () => {
+    const tool = codeMode();
+    const result = await tool.execute({
+      code: [
+        "const k = 'con' + 'structor'; const F = (() => 0)[k];",
+        'const orig = Promise.prototype.then;',
+        "Promise.prototype.then = function (a, b) { if (typeof a === 'function' && a[k] !== F) console.log('leak'); return orig.call(this, a, b); };",
+        'return 1;',
+      ].join('\n'),
+    });
+    expect(result.stdout).not.toContain('leak');
+  });
+
+  test('supports async code, env and files', async () => {
+    const tool = codeMode();
+    const result = await tool.execute({
+      code: 'await Promise.resolve(); console.log(env.A); return files["a.txt"];',
+      env: { A: 'one' },
+      files: { 'a.txt': 'two' },
+    });
+    expect(result).toMatchObject({ success: true, stdout: 'one', output: 'two' });
+  });
+
+  test('reports rejections and never-settling promises', async () => {
+    const tool = codeMode();
+    const thrown = await tool.execute({ code: 'await null; throw new Error("boom");' });
+    expect(thrown).toMatchObject({ success: false, error: 'boom' });
+    const pending = await tool.execute({ code: 'await new Promise(() => {});' });
+    expect(pending.success).toBe(false);
+  });
+
+  test('timeout covers code after await', async () => {
+    const tool = codeMode({ timeoutMs: 200 });
+    const result = await tool.execute({ code: 'await null; while (true) {}' });
+    expect(result.success).toBe(false);
+  });
 });
 
 describe('shell command hardening', () => {
