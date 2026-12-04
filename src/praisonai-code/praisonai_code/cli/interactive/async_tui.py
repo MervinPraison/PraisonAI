@@ -160,6 +160,7 @@ class AsyncTUIConfig:
     autonomy_mode: bool = True  # Enable autonomous task delegation (aligned with InteractiveConfig)
     debug: bool = False  # Enable debug logging to file (~/.praisonai/async_tui_debug.log)
     no_rules: bool = False  # Disable auto-injection of project instruction files
+    no_env: bool = False  # Disable environment grounding (date, cwd, git state, platform)
     plan_mode: bool = False  # Read-only PLAN mode: deny writes/edits/shell until confirmed
     show_cost: bool = True  # Show running session cost in the status bar (hide for shared screens)
     enable_acp: bool = True  # Load ACP tools + start the ACP runtime (disable via --no-acp)
@@ -865,6 +866,14 @@ class AsyncTUI:
                 # Agent's own defaults. Hooks are additive so the read-only review
                 # agent's cancellation wiring (set above) is preserved.
                 _apply_capability_options(agent_config, self.config)
+
+                # `--workspace` moves the tools without changing the process
+                # cwd, so the block must name the workspace, not the shell's.
+                from ..commands.run import _environment_setting
+
+                agent_config["environment"] = _environment_setting(
+                    self.config.no_env, self.config.workspace
+                )
 
                 logger.debug(f"Agent config: model={self.config.model}, tools={len(tools) if tools else 0}")
                 agent = Agent(**agent_config)

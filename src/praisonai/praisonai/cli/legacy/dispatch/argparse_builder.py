@@ -178,6 +178,7 @@ def build_argument_parser(in_test_env: bool):
     # Rules arguments
     parser.add_argument("--include-rules", type=str, help="Include manual rules by name (comma-separated)")
     parser.add_argument("--no-rules", action="store_true", help="Disable automatic project rule injection")
+    parser.add_argument("--no-env", action="store_true", help="Disable environment grounding (date, working directory, git branch, platform) in the system prompt")
 
     # Workflow arguments (uses global --memory, --save, --verbose, --planning flags)
     parser.add_argument("--workflow", type=str, help="Run inline workflow steps (format: 'step1:action1,step2:action2')")

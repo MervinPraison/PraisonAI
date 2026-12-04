@@ -142,6 +142,7 @@ def chat_main(
     theme: str = typer.Option("default", "--theme", help="UI theme: default, dark, light, minimal"),
     compact: bool = typer.Option(False, "--compact", help="Compact output mode"),
     no_rules: bool = typer.Option(False, "--no-rules", help="Disable auto-injection of project instruction files"),
+    no_env: bool = typer.Option(False, "--no-env", help="Disable environment grounding (date, working directory, git branch, platform) in the system prompt"),
     pure: bool = typer.Option(False, "--pure", "--no-plugins", help="Skip discovery/loading of external plugins for this run only (equivalent to PRAISONAI_NO_PLUGINS=1); persisted enable/disable state is unchanged"),
 ):
     """
@@ -232,6 +233,8 @@ def chat_main(
             model=resolved_model,
             verbose=verbose,
             profile_deep=profile_deep,
+            workspace=workspace,
+            no_env=no_env,
             # Honour --tools/--toolset in profiled single-prompt mode too, so the
             # restriction is not silently dropped on this early-return path
             # (#5140). Resolved through the same ToolResolver path as the TUI.
@@ -311,6 +314,7 @@ def chat_main(
         debug=debug,
         autonomy_mode=autonomy,
         no_rules=no_rules,
+        no_env=no_env,
         # --no-acp/--no-lsp were parsed and dropped, so there was no way to
         # turn the ACP/LSP runtimes off from `chat` (`code` already passes
         # these through to the same config).
@@ -358,6 +362,8 @@ def _run_profiled_chat(
     profile_deep: bool = False,
     tools: Optional[str] = None,
     toolset: Optional[str] = None,
+    workspace: Optional[str] = None,
+    no_env: bool = False,
 ):
     """Run chat with profiling enabled."""
     from praisonai_code.cli.features.cli_profiler import (
@@ -391,6 +397,12 @@ def _run_profiled_chat(
     }
     if model:
         agent_config["llm"] = model
+
+    # Profiling returns before the TUI config is built, so grounding is resolved
+    # here from the same flag / PRAISON_NO_ENV pair (issue #6890). The workspace
+    # is what the tools work in, so the block names it rather than the shell cwd.
+    from .run import _environment_setting
+    agent_config["environment"] = _environment_setting(no_env, workspace)
 
     # Honour --tools/--toolset in profiled mode using the same resolver the TUI
     # uses, so a restriction supplied with --profile is not silently dropped

@@ -109,7 +109,8 @@ def test_code_print_defaults_to_json(monkeypatch):
     assert payload["result"] == "ok result"
 
 
-def test_code_print_uses_supported_agent_kwargs_and_workspace_tools(monkeypatch, tmp_path):
+@pytest.mark.parametrize("no_env", [False, True])
+def test_code_print_uses_supported_agent_kwargs_and_workspace_tools(monkeypatch, tmp_path, no_env):
     """The real constructor contract and coding-tool wiring must stay aligned."""
     import inspect
     import praisonaiagents
@@ -131,10 +132,12 @@ def test_code_print_uses_supported_agent_kwargs_and_workspace_tools(monkeypatch,
 
     monkeypatch.setattr(praisonaiagents, "Agent", _SpyAgent, raising=False)
     monkeypatch.setattr(code_module, "_get_headless_code_tools", fake_tools)
+    monkeypatch.delenv("PRAISON_NO_ENV", raising=False)
 
+    flags = ["--no-env"] if no_env else []
     result = CliRunner().invoke(
         app,
-        ["-p", "--workspace", str(tmp_path), "inspect the workspace"],
+        ["-p", "--workspace", str(tmp_path), *flags, "inspect the workspace"],
     )
 
     assert result.exit_code == 0, result.output
@@ -145,6 +148,7 @@ def test_code_print_uses_supported_agent_kwargs_and_workspace_tools(monkeypatch,
     assert captured["output"] == "minimal"
     assert captured["tools"]
     assert captured["workspace"] == str(tmp_path)
+    assert captured["environment"] == (False if no_env else str(tmp_path))
     # "mcp" joined the default groups in #4965, which made MCP tools reachable
     # from `code -p` like any other group. The list is pinned in full (rather
     # than loosened to a subset) so a group silently appearing or disappearing

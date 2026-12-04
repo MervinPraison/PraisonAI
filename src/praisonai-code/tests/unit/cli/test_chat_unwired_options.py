@@ -448,9 +448,11 @@ class TestWiredToolOptions:
         captured = {}
 
         def _fake_profiled(prompt, model=None, verbose=False,
-                           profile_deep=False, tools=None, toolset=None):
+                           profile_deep=False, tools=None, toolset=None,
+                           workspace=None, no_env=False):
             captured["tools"] = tools
             captured["toolset"] = toolset
+            captured["no_env"] = no_env
 
         monkeypatch.setattr(chat_module, "_run_profiled_chat", _fake_profiled)
         monkeypatch.setattr(

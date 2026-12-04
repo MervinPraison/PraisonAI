@@ -846,6 +846,21 @@ Your Role: {self.role}"""
 
         return self._append_system_prompt_turn_context(system_prompt, tools=tools)
 
+    async def _prefetch_environment_block(self):
+        """Collect the environment block for this async turn off the event loop."""
+        if not getattr(self, "_environment_enabled", False):
+            return
+        try:
+            from .environment import build_environment_block
+
+            self._environment_block = await asyncio.to_thread(
+                build_environment_block, cwd=self._environment_cwd
+            )
+        except Exception as e:
+            logger.debug(f"Environment grounding failed: {e}", exc_info=True)
+            self._environment_block = ""
+
+
     def _append_system_prompt_turn_context(self, system_prompt, tools=None):
         """Append current-turn context to either a fresh or cached base prompt."""
         
@@ -897,7 +912,26 @@ Your Role: {self.role}"""
             import logging
             logger.debug(f"Session context injection failed: {e}", exc_info=True)
             pass
-        
+
+        # Ground the turn in the live workspace. The date, the working directory
+        # and the git state are the facts a model otherwise guesses from its
+        # training cut-off or re-derives with an extra tool call (issue #6890).
+        if getattr(self, "_environment_enabled", False):
+            # achat collects the block in a worker thread before the turn,
+            # because git status must not run on the event loop. A sync turn
+            # collects it here and reuses the same block during prompt assembly.
+            environment_block = getattr(self, "_environment_block", None)
+            if environment_block is None:
+                try:
+                    from .environment import build_environment_block
+                    environment_block = build_environment_block(cwd=self._environment_cwd)
+                except Exception as e:
+                    logger.debug(f"Environment grounding failed: {e}", exc_info=True)
+                    environment_block = ""
+                self._environment_block = environment_block
+            if environment_block:
+                system_prompt += f"\n\n{environment_block}"
+
         # Add tool usage instructions if tools are available
         # Use provided tools or fall back to self.tools
         tools_to_use = tools if tools is not None else self.tools
@@ -4196,6 +4230,11 @@ Your Role: {self.role}"""
             from .tools_placement import ensure_tools_placed
             ensure_tools_placed(self)
 
+        # A sync turn collects its own block. Drop one an earlier async turn
+        # prefetched but never consumed (a cancel or delegation exits before
+        # prompt assembly), so stale workspace facts cannot leak into it.
+        self._environment_block = None
+
         # Slash-command invocation: /skill-name [args] renders the skill
         # body before any backend/LLM call.
         prompt = self._resolve_skill_invocation(prompt)
@@ -5099,6 +5138,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 'tool_choice': tool_choice,
             }
             return await self._adelegate_to_backend(prompt, **delegation_kwargs)
+
+        # Collect workspace grounding off the event loop for this turn; the
+        # prompt assembly consumes the value instead of running git inline.
+        await self._prefetch_environment_block()
 
         # Emit context trace event (zero overhead when not set)
         from ..trace.context_events import get_context_emitter
@@ -6258,6 +6301,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
     @serial_stream_turn
     def _start_stream(self, prompt: str, **kwargs) -> Generator[str, None, None]:
         """Own the durable context for the complete streaming generator."""
+        # A sync stream collects its own block, like chat(); drop one an earlier
+        # async turn prefetched and never consumed.
+        self._environment_block = None
         # A stream is a turn too: give it its own loop guard (as chat/achat get
         # via _enter_turn) so overlapping streams on a shared agent neither
         # exhaust nor inherit each other's per-turn limits.

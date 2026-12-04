@@ -4,6 +4,7 @@ Run command group for PraisonAI CLI.
 Provides agent execution commands.
 """
 
+import os
 from contextlib import contextmanager
 from typing import Any, Dict, Optional, List
 
@@ -452,6 +453,16 @@ def _require_wrapper_for_default_run(
     raise typer.Exit(1)
 
 
+def _environment_setting(no_env: bool = False, workspace: Optional[str] = None) -> bool | str:
+    """Workspace grounding for a CLI run: on unless --no-env / PRAISON_NO_ENV."""
+    disabled = no_env or os.environ.get("PRAISON_NO_ENV", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    return False if disabled else (workspace or True)
+
+
 def _wire_run_agent_config(
     agent_config: Dict[str, Any],
     *,
@@ -470,6 +481,7 @@ def _wire_run_agent_config(
     session_id: Optional[str],
     auto_save_name: Optional[str],
     no_rules: bool,
+    no_env: bool = False,
     instructions: Optional[List[str]],
     verbose: Any,
 ) -> None:
@@ -541,6 +553,11 @@ def _wire_run_agent_config(
     _wire_subtree_context_hook(
         agent_config, no_rules=no_rules, instructions=instructions
     )
+
+    # Environment grounding is on for the coding CLI by default; --no-env (or
+    # PRAISON_NO_ENV) opts out (issue #6890). The SDK default stays off so
+    # prompts stay reproducible.
+    agent_config["environment"] = _environment_setting(no_env)
 
 
 def _parse_permissions(allow: Optional[List[str]], deny: Optional[List[str]], permissions_file: Optional[str], default: Optional[str]) -> Optional[dict]:
@@ -1466,6 +1483,7 @@ def run_main(
     approve_all_tools: bool = typer.Option(False, "--approve-all-tools", help="Require approval for ALL tool calls, not just dangerous tools"),
     approval_timeout: Optional[str] = typer.Option(None, "--approval-timeout", help="Seconds to wait for approval. Use 'none' for indefinite wait"),
     no_rules: bool = typer.Option(False, "--no-rules", help="Disable auto-injection of project instruction files"),
+    no_env: bool = typer.Option(False, "--no-env", help="Disable environment grounding (date, working directory, git branch, platform) in the system prompt"),
     pure: bool = typer.Option(False, "--pure", "--no-plugins", help="Skip discovery/loading of external plugins for this run only (equivalent to PRAISONAI_NO_PLUGINS=1); persisted enable/disable state is unchanged"),
     instructions: Optional[List[str]] = typer.Option(None, "--instructions", help="Extra instruction/context source (file path, glob, or http(s):// URL) to load alongside AGENTS.md/CLAUDE.md. Repeatable; merges on top of config-declared 'instructions'."),
     # Permission flags for CI-safe declarative policies
@@ -1877,6 +1895,7 @@ def run_main(
             thinking_budget=thinking_budget,
             subagents=subagents,
             no_rules=no_rules,
+            no_env=no_env,
             instructions=merged_instructions,
         )
         return
@@ -1915,6 +1934,7 @@ def run_main(
             approve_all_tools=approve_all_tools,
             approval_timeout=approval_timeout,
             no_rules=no_rules,
+            no_env=no_env,
             permissions_config=permissions_config,
             mcp=mcp_command,
             mcp_env=mcp_env,
@@ -2059,6 +2079,7 @@ def run_main(
                 fork=fork,
                 no_save=no_save,
                 no_rules=no_rules,
+                no_env=no_env,
                 instructions=merged_instructions,
                 approval=approval,
                 approve_all_tools=approve_all_tools,
@@ -2129,6 +2150,7 @@ def run_main(
                 approve_all_tools=approve_all_tools,
                 approval_timeout=approval_timeout,
                 no_rules=no_rules,
+                no_env=no_env,
                 permissions_config=permissions_config,
                 mcp=mcp_command,
                 mcp_env=mcp_env,
@@ -2331,6 +2353,7 @@ def _run_prompt(
     approve_all_tools: bool = False,
     approval_timeout: Optional[str] = None,
     no_rules: bool = False,
+    no_env: bool = False,
     permissions_config: Optional[dict] = None,
     mcp: Optional[str] = None,
     mcp_env: Optional[str] = None,
@@ -2581,6 +2604,7 @@ def _run_prompt(
                 session_id=session_id,
                 auto_save_name=auto_save_name,
                 no_rules=no_rules,
+                no_env=no_env,
                 instructions=instructions,
                 verbose=verbose,
             )
@@ -3264,6 +3288,7 @@ def _run_custom_agent(
     thinking_budget: Optional[int] = None,
     subagents: Optional[str] = None,
     no_rules: bool = False,
+    no_env: bool = False,
     instructions: Optional[List[str]] = None,
 ):
     """Run a custom agent definition."""
@@ -3408,6 +3433,7 @@ def _run_custom_agent(
         _wire_subtree_context_hook(
             agent_config, no_rules=no_rules, instructions=instructions
         )
+        agent_config["environment"] = _environment_setting(no_env)
         agent = Agent(**agent_config)
         # Reasoning effort applied via the property setter (not a constructor
         # kwarg) so defaults are unchanged when --thinking is omitted.
@@ -3477,6 +3503,7 @@ def _run_prompt_profiled(
     fork: bool = False,
     no_save: bool = False,
     no_rules: bool = False,
+    no_env: bool = False,
     instructions: Optional[List[str]] = None,
     approval: Optional[str] = None,
     approve_all_tools: bool = False,
@@ -3570,6 +3597,7 @@ def _run_prompt_profiled(
     _wire_subtree_context_hook(
         agent_config, no_rules=no_rules, instructions=instructions
     )
+    agent_config["environment"] = _environment_setting(no_env)
     agent = Agent(**agent_config)
     if session_id or auto_save_name:
         apply_cli_session_continuity(agent, session_id or auto_save_name, auto_save=auto_save_name)

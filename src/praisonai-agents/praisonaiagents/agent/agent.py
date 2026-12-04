@@ -117,7 +117,7 @@ from ..config.feature_configs import (
 from ..config.parse_utils import canonical_preset_key, validate_preset_string
 from ..config.agent_init import (
     _is_file_path, provider_llm_params, resolve_agent_approval, resolve_agent_caching,
-    resolve_agent_execution,
+    resolve_agent_environment, resolve_agent_execution,
     resolve_agent_guardrails, resolve_agent_history, resolve_agent_hooks, resolve_agent_knowledge,
     resolve_agent_learn, resolve_agent_llm_init_params, resolve_agent_llm_options,
     resolve_agent_local, resolve_agent_memory, resolve_agent_model, resolve_agent_output,
@@ -650,6 +650,7 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         planning: Optional[Union[bool, str, 'PlanningConfig']] = False,
         reflection: Optional[Union[bool, str, 'ReflectionConfig']] = None,
         rules: Optional[Union[bool, 'RulesConfig']] = None,  # Auto-apply per-project rules (AGENTS.md, .praisonai/rules/)
+        environment: Optional[Union[bool, str]] = None,  # Opt-in workspace grounding; a path overrides the cwd
         guardrails: Optional[Union[bool, str, Callable, 'GuardrailConfig']] = None,
         web: Optional[Union[bool, str, 'WebConfig']] = None,
         context: Optional[Union[bool, str, Dict[str, Any], 'ContextConfig', 'ContextManager']] = None,
@@ -721,6 +722,13 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
                 - None/True: auto-discover and apply when instruction files exist (default)
                 - False: opt out (reproducible/sandboxed runs)
                 - RulesConfig: Custom configuration (char_budget, files, workspace_path)
+            environment: Prepend a small environment block to the system prompt on
+                every turn: today's date, the working directory, the git branch
+                and dirty state (inside a repository) and the host platform.
+                Off by default so SDK prompts stay reproducible; the coding CLI
+                turns it on and exposes ``--no-env``. Accepts True to enable,
+                False/None to leave it off, and a directory path to report that
+                directory instead of the process cwd (``chat --workspace``).
             self_improve: Autonomous skill self-improvement loop (off by default).
                 After each task, runs a guarded review pass restricted to the
                 ``skill_manage`` tool that asks the agent to capture a reusable
@@ -1948,6 +1956,13 @@ Your Role: {self.role}
         # runs pay no cost when no instruction file is present.
         self._rules_config = None if isinstance(rules, bool) else rules
         self._rules_enabled = rules is not False
+        # Workspace grounding is opt-in: an SDK prompt that silently gained a
+        # date and a cwd would no longer be reproducible. The coding CLI turns
+        # it on per run (``--no-env`` opts out). A path is the directory to
+        # report, for a session whose tools work somewhere other than the
+        # process cwd (``chat --workspace``).
+        if environment:
+            self._environment_enabled, self._environment_cwd = resolve_agent_environment(environment)
         
         # Handle web_search fallback: inject DuckDuckGo tool for unsupported models
         if web_search and not self._model_supports_web_search():
@@ -2548,6 +2563,11 @@ Your Role: {self.role}
             'base_url': getattr(self, 'base_url', None),
             'api_key': getattr(self, 'api_key', None),
             'auth': getattr(self, 'auth', None),
+            # A channel clone answers as the same agent, so it keeps the
+            # grounding setting: the workspace path when one was given, else the
+            # on/off flag.
+            'environment': getattr(self, '_environment_cwd', None)
+            or getattr(self, '_environment_enabled', False),
             
             # Shallow copy tools to avoid deepcopy issues with nested objects.
             # Drop framework-generated sandbox tools: they close over the source

@@ -5,8 +5,33 @@ Tests the canonical source of truth for default tools in interactive modes.
 """
 
 import os
+from io import StringIO
+from types import SimpleNamespace
+
 import pytest
 from unittest.mock import patch, MagicMock
+
+
+@pytest.mark.parametrize("no_env", [False, True])
+def test_legacy_prompt_uses_the_tools_workspace(tmp_path, monkeypatch, no_env):
+    from rich.console import Console
+
+    from praisonai.cli.legacy.interactive_legacy import _process_interactive_prompt
+
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PRAISONAI_WORKSPACE", raising=False)
+    monkeypatch.delenv("PRAISON_NO_ENV", raising=False)
+    monkeypatch.delenv("PRAISON_APPROVAL_MODE", raising=False)
+    monkeypatch.setenv("PRAISON_WORKSPACE", str(workspace))
+    cli = SimpleNamespace(args=SimpleNamespace(no_env=no_env))
+
+    with patch("praisonaiagents.Agent") as agent:
+        agent.return_value.iter_stream.return_value = iter(["done"])
+        _process_interactive_prompt(cli, "test", [], Console(file=StringIO()))
+
+    assert agent.call_args.kwargs["environment"] == (False if no_env else str(workspace))
 
 
 class TestToolGroups:
