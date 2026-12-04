@@ -80,6 +80,7 @@ describe('code-mode sandbox', () => {
         'return 1;',
       ].join('\n'),
     });
+    expect(result).toMatchObject({ success: true, output: '1' });
     expect(result.stdout).not.toContain('leak');
   });
 
