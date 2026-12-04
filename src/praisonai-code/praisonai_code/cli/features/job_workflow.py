@@ -337,6 +337,14 @@ class JobWorkflowExecutor:
             _check_attr_name(name)
             return hasattr(obj, name)
 
+        def _safe_type(obj):
+            # One-argument form only, and never a metaclass: building a class lets a
+            # script install existing callables as dunder hooks the AST check can't see
+            cls = type(obj)
+            if issubclass(cls, type):
+                raise TypeError("type() of a class is not allowed")
+            return cls
+
         # Safe builtins whitelist — no __import__, exec, eval, open, compile
         _SAFE_BUILTINS = {
             "True": True, "False": False, "None": None,
@@ -346,7 +354,7 @@ class JobWorkflowExecutor:
             "zip": zip, "map": map, "filter": filter,
             "sorted": sorted, "reversed": reversed,
             "min": min, "max": max, "sum": sum, "abs": abs, "round": round,
-            "isinstance": isinstance, "type": type,
+            "isinstance": isinstance, "type": _safe_type,
             "print": print, "repr": repr,
             "hasattr": _safe_hasattr, "getattr": _safe_getattr,
         }

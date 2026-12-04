@@ -26,6 +26,12 @@ def executor():
     "'{0.__globals__}'.format_map([getattr])",
     "str.format('{0.__globals__}', getattr)",
     "getattr('{0.__globals__}', 'format')(getattr)",
+    # class creation installs existing callables as dunder hooks (#6680)
+    "type('X', (), {})",
+    "type('X', (dict,), {'__getattr__': dict.get})()",
+    "type(int)('X', (), {})",
+    "type(type(1))",
+    "x = type(str)",
 ])
 def test_private_attribute_access_blocked(executor, code):
     result = executor._exec_inline_python(code, {}, {})
@@ -40,6 +46,8 @@ def test_private_attribute_access_blocked(executor, code):
     ("getattr('abc', 'upper')()", "ABC"),
     ("hasattr('abc', 'upper')", "True"),
     ("result = 1 + 2", "3"),
+    ("type(1)", "<class 'int'>"),
+    ("type('a') == str", "True"),
 ])
 def test_safe_expressions_still_work(executor, code, expected):
     result = executor._exec_inline_python(code, {}, {})
