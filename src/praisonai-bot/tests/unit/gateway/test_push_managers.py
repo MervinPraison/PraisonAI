@@ -398,7 +398,7 @@ class TestSqlitePushStore:
         restarted_gateway = MockGateway()
         restarted = DeliveryGuaranteeManager(restarted_gateway, cfg, sqlite_path=db)
         restarted_gateway._delivery_mgr = restarted
-        poll = PollManager(restarted_gateway, PollingConfig())
+        poll = PollManager(restarted_gateway, PollingConfig(long_poll_timeout=0))
         registration = poll.register_client(client_id="c1")
         messages = await poll.poll_messages(registration["poll_token"], timeout=0)
         assert [message["event_id"] for message in messages] == ([event.event_id] if remaining else [])
