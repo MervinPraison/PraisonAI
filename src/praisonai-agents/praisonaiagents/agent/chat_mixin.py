@@ -897,6 +897,19 @@ Your Role: {self.role}"""
             import logging
             logger.debug(f"Session context injection failed: {e}", exc_info=True)
             pass
+
+        # Ground the turn in the live workspace. The date, the working directory
+        # and the git state are the facts a model otherwise guesses from its
+        # training cut-off or re-derives with an extra tool call (issue #6890).
+        if getattr(self, "_environment_enabled", False):
+            try:
+                from .environment import build_environment_block
+                environment_block = build_environment_block()
+            except Exception as e:
+                logger.debug(f"Environment grounding failed: {e}", exc_info=True)
+                environment_block = ""
+            if environment_block:
+                system_prompt += f"\n\n{environment_block}"
         
         # Add tool usage instructions if tools are available
         # Use provided tools or fall back to self.tools

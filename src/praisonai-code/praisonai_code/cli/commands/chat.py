@@ -142,6 +142,7 @@ def chat_main(
     theme: str = typer.Option("default", "--theme", help="UI theme: default, dark, light, minimal"),
     compact: bool = typer.Option(False, "--compact", help="Compact output mode"),
     no_rules: bool = typer.Option(False, "--no-rules", help="Disable auto-injection of project instruction files"),
+    no_env: bool = typer.Option(False, "--no-env", help="Disable environment grounding (date, working directory, git branch, platform) in the system prompt"),
     pure: bool = typer.Option(False, "--pure", "--no-plugins", help="Skip discovery/loading of external plugins for this run only (equivalent to PRAISONAI_NO_PLUGINS=1); persisted enable/disable state is unchanged"),
 ):
     """
@@ -311,6 +312,7 @@ def chat_main(
         debug=debug,
         autonomy_mode=autonomy,
         no_rules=no_rules,
+        no_env=no_env,
         # --no-acp/--no-lsp were parsed and dropped, so there was no way to
         # turn the ACP/LSP runtimes off from `chat` (`code` already passes
         # these through to the same config).

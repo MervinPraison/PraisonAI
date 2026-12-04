@@ -24,6 +24,14 @@ waivers:
       which its response cache honours. Aligning the literal would turn caching ON in TS and diverge from
       Python's observable behaviour, so the difference is deliberate. Pinned by tests/unit/agent/parity-waiver-gaps.test.ts
       ("caching default").
+  Agent.__init__.environment:
+    issue: https://github.com/MervinPraison/PraisonAI/issues/6890
+    owner: praisonai-ts
+    reason: 'Python-only opt-in (default None/off) for workspace grounding: the block is assembled from
+      the running Python process (date, cwd, `git status`, `platform.system()`/`machine()`), and no
+      TypeScript Agent has an equivalent prompt-assembly seam to fill. Declaring the option in TS without
+      the implementation would accept a parameter that changes nothing, which the behaviour gate exists
+      to prevent, so the parameter stays Python-only until the TS prompt path grows the same block.'
   Agent.__init__.goal:
     owner: praisonai-ts
     reason: Same value, resolved at a different moment. TS stores `config.goal || config.instructions`

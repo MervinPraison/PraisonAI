@@ -4,6 +4,7 @@ Run command group for PraisonAI CLI.
 Provides agent execution commands.
 """
 
+import os
 from contextlib import contextmanager
 from typing import Any, Dict, Optional, List
 
@@ -470,6 +471,7 @@ def _wire_run_agent_config(
     session_id: Optional[str],
     auto_save_name: Optional[str],
     no_rules: bool,
+    no_env: bool = False,
     instructions: Optional[List[str]],
     verbose: Any,
 ) -> None:
@@ -541,6 +543,16 @@ def _wire_run_agent_config(
     _wire_subtree_context_hook(
         agent_config, no_rules=no_rules, instructions=instructions
     )
+
+    # Environment grounding is on for the coding CLI by default; --no-env (or
+    # PRAISON_NO_ENV) opts out (issue #6890). The SDK default stays off so
+    # prompts stay reproducible.
+    environment_off = no_env or os.environ.get("PRAISON_NO_ENV", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    agent_config["environment"] = not environment_off
 
 
 def _parse_permissions(allow: Optional[List[str]], deny: Optional[List[str]], permissions_file: Optional[str], default: Optional[str]) -> Optional[dict]:
@@ -1466,6 +1478,7 @@ def run_main(
     approve_all_tools: bool = typer.Option(False, "--approve-all-tools", help="Require approval for ALL tool calls, not just dangerous tools"),
     approval_timeout: Optional[str] = typer.Option(None, "--approval-timeout", help="Seconds to wait for approval. Use 'none' for indefinite wait"),
     no_rules: bool = typer.Option(False, "--no-rules", help="Disable auto-injection of project instruction files"),
+    no_env: bool = typer.Option(False, "--no-env", help="Disable environment grounding (date, working directory, git branch, platform) in the system prompt"),
     pure: bool = typer.Option(False, "--pure", "--no-plugins", help="Skip discovery/loading of external plugins for this run only (equivalent to PRAISONAI_NO_PLUGINS=1); persisted enable/disable state is unchanged"),
     instructions: Optional[List[str]] = typer.Option(None, "--instructions", help="Extra instruction/context source (file path, glob, or http(s):// URL) to load alongside AGENTS.md/CLAUDE.md. Repeatable; merges on top of config-declared 'instructions'."),
     # Permission flags for CI-safe declarative policies
@@ -2581,6 +2594,7 @@ def _run_prompt(
                 session_id=session_id,
                 auto_save_name=auto_save_name,
                 no_rules=no_rules,
+                no_env=no_env,
                 instructions=instructions,
                 verbose=verbose,
             )

@@ -650,6 +650,7 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         planning: Optional[Union[bool, str, 'PlanningConfig']] = False,
         reflection: Optional[Union[bool, str, 'ReflectionConfig']] = None,
         rules: Optional[Union[bool, 'RulesConfig']] = None,  # Auto-apply per-project rules (AGENTS.md, .praisonai/rules/)
+        environment: Optional[bool] = None,  # Opt-in workspace grounding (date, cwd, git, platform)
         guardrails: Optional[Union[bool, str, Callable, 'GuardrailConfig']] = None,
         web: Optional[Union[bool, str, 'WebConfig']] = None,
         context: Optional[Union[bool, str, Dict[str, Any], 'ContextConfig', 'ContextManager']] = None,
@@ -721,6 +722,12 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
                 - None/True: auto-discover and apply when instruction files exist (default)
                 - False: opt out (reproducible/sandboxed runs)
                 - RulesConfig: Custom configuration (char_budget, files, workspace_path)
+            environment: Prepend a small environment block to the system prompt on
+                every turn: today's date, the working directory, the git branch
+                and dirty state (inside a repository) and the host platform.
+                Off by default so SDK prompts stay reproducible; the coding CLI
+                turns it on and exposes ``--no-env``. Accepts True to enable,
+                False/None to leave it off.
             self_improve: Autonomous skill self-improvement loop (off by default).
                 After each task, runs a guarded review pass restricted to the
                 ``skill_manage`` tool that asks the agent to capture a reusable
@@ -1948,6 +1955,10 @@ Your Role: {self.role}
         # runs pay no cost when no instruction file is present.
         self._rules_config = None if isinstance(rules, bool) else rules
         self._rules_enabled = rules is not False
+        # Workspace grounding is opt-in: an SDK prompt that silently gained a
+        # date and a cwd would no longer be reproducible. The coding CLI turns
+        # it on per run (``--no-env`` opts out).
+        self._environment_enabled = environment is True
         
         # Handle web_search fallback: inject DuckDuckGo tool for unsupported models
         if web_search and not self._model_supports_web_search():
