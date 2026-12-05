@@ -518,17 +518,30 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         
         @self._app.event("message")
         async def handle_message(event, say):
+            _subtype = event.get("subtype")
+            if _subtype == "message_deleted":
+                # A deletion is not a turn: it must neither count as a hop nor
+                # reset the chain (the deleted author lives in previous_message,
+                # which the top-level lookup cannot read).
+                return
             if _slack_author_bot_id(event):
                 # Bot-authored: drop unless the channel opts in (#5062). When it
                 # does, the BotLoopGuard breaks a runaway A<->B reply loop. An
-                # edit of a bot message counts as bot-authored here too.
+                # edit of a bot message is recognised as bot-authored so it
+                # cannot reset the chain, but it is not a new turn: counting it
+                # would let one streamed answer exhaust the hop budget.
+                if _subtype == "message_changed":
+                    return
                 if not self._bot_sender_allowed(event):
                     return
             else:
-                # A human turn ends the bot chain in this conversation.
+                # A human turn ends the bot chain in this conversation. The
+                # method is absent on an older core the bot package still
+                # supports, so it is skipped rather than raising.
                 _guard = getattr(self, "_bot_loop_guard", None)
-                if _guard is not None:
-                    _guard.note_human(str(event.get("channel") or ""))
+                _note_human = getattr(_guard, "note_human", None) if _guard is not None else None
+                if _note_human is not None:
+                    _note_human(str(event.get("channel") or ""))
             
             bot_message = self._convert_event_to_message(event)
 
@@ -859,8 +872,9 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                     return
             else:
                 _guard = getattr(self, "_bot_loop_guard", None)
-                if _guard is not None:
-                    _guard.note_human(str(event.get("channel") or ""))
+                _note_human = getattr(_guard, "note_human", None) if _guard is not None else None
+                if _note_human is not None:
+                    _note_human(str(event.get("channel") or ""))
 
             bot_message = self._convert_event_to_message(event)
             bot_message._channel_type = "slack"
