@@ -506,6 +506,11 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 # does, the BotLoopGuard breaks a runaway A<->B reply loop.
                 if not self._bot_sender_allowed(event):
                     return
+            else:
+                # A human turn ends the bot chain in this conversation.
+                _guard = getattr(self, "_bot_loop_guard", None)
+                if _guard is not None:
+                    _guard.note_human(str(event.get("channel") or ""))
             
             bot_message = self._convert_event_to_message(event)
 
@@ -834,6 +839,10 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 # Bot-authored @mention: drop unless the channel opts in (#5062).
                 if not self._bot_sender_allowed(event):
                     return
+            else:
+                _guard = getattr(self, "_bot_loop_guard", None)
+                if _guard is not None:
+                    _guard.note_human(str(event.get("channel") or ""))
 
             bot_message = self._convert_event_to_message(event)
             bot_message._channel_type = "slack"
@@ -1512,7 +1521,11 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         if self_id and sender_bot_id == self_id:
             return False
         sender = BotUser(user_id=sender_bot_id, is_bot=True)
-        return self.bot_loop_allows(sender, self_bot_id=self_id)
+        return self.bot_loop_allows(
+            sender,
+            self_bot_id=self_id,
+            conversation_id=str(event.get("channel") or ""),
+        )
 
     def _convert_event_to_message(self, event: Dict[str, Any]) -> BotMessage:
         """Convert Slack event to BotMessage."""

@@ -288,6 +288,12 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         
         @self._client.event
         async def on_message(message):
+            _conversation_id = str(getattr(message.channel, "id", "") or "")
+            if not message.author.bot:
+                # A human turn ends the bot chain in this conversation.
+                _guard = getattr(self, "_bot_loop_guard", None)
+                if _guard is not None and _conversation_id:
+                    _guard.note_human(_conversation_id)
             if message.author.bot:
                 # Never react to ourselves. Other bots are dropped unless the
                 # channel opts into bot-authored messages (#5062); when it does,
@@ -298,6 +304,7 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 if not self.bot_loop_allows(
                     self._convert_message(message).sender,
                     self_bot_id=str(_self_id or ""),
+                    conversation_id=_conversation_id,
                 ):
                     return
             

@@ -127,3 +127,35 @@ def test_cli_policy_kwargs_defaults_omit_bot_fields():
     kwargs = BotHandler._policy_kwargs(BotCapabilities())
     assert "allow_bots" not in kwargs
     assert "bot_loop_protection" not in kwargs
+
+
+def test_chain_budget_runs_through_the_adapter():
+    adapter = _FakeAdapter(
+        BotConfig(
+            allow_bots=True,
+            bot_loop_protection={"max_events_per_window": 100, "max_hops": 1},
+        )
+    )
+    a = BotUser(user_id="botA", is_bot=True)
+    b = BotUser(user_id="botB", is_bot=True)
+
+    assert adapter.bot_loop_allows(a, self_bot_id="me", conversation_id="room")
+    assert not adapter.bot_loop_allows(b, self_bot_id="me", conversation_id="room")
+
+
+def test_human_turn_resets_the_chain_through_the_adapter():
+    adapter = _FakeAdapter(
+        BotConfig(
+            allow_bots=True,
+            bot_loop_protection={"max_events_per_window": 100, "max_hops": 1},
+        )
+    )
+    a = BotUser(user_id="botA", is_bot=True)
+    b = BotUser(user_id="botB", is_bot=True)
+    human = BotUser(user_id="u1", is_bot=False)
+
+    assert adapter.bot_loop_allows(a, self_bot_id="me", conversation_id="room")
+    assert not adapter.bot_loop_allows(b, self_bot_id="me", conversation_id="room")
+
+    assert adapter.bot_loop_allows(human, self_bot_id="me", conversation_id="room")
+    assert adapter.bot_loop_allows(b, self_bot_id="me", conversation_id="room")

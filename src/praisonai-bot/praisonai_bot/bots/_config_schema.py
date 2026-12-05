@@ -518,7 +518,9 @@ class ChannelConfigSchema(BaseModel):
     # are dropped as before. When ``allow_bots: true`` the channel accepts
     # bot-authored messages and the core ``BotLoopGuard`` auto-breaks a runaway
     # A<->B reply loop using ``bot_loop_protection``'s sliding-window pair budget
-    # (enabled / max_events_per_window / window_seconds / cooldown_seconds).
+    # (enabled / max_events_per_window / window_seconds / cooldown_seconds) and,
+    # when ``max_hops`` is set, a per-conversation chain budget that catches a
+    # rotating A->B->C->A loop. A human message resets the chain.
     allow_bots: bool = False
     bot_loop_protection: Optional[Dict[str, Any]] = None
     allowlist: List[str] = Field(default_factory=list)

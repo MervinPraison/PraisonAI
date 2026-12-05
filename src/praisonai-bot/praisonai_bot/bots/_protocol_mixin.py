@@ -302,6 +302,7 @@ class MessageHookMixin:
         sender: Any,
         *,
         self_bot_id: str = "",
+        conversation_id: str = "",
     ) -> bool:
         """Decide whether to dispatch a *bot-authored* inbound turn (#5062).
 
@@ -319,8 +320,13 @@ class MessageHookMixin:
         missing ``sender``) always returns ``True`` — the guard is a zero-cost
         no-op on the common path.
         """
-        # Human sender (or no sender): never gated by the bot-loop guard.
+        # Human sender (or no sender): never gated by the bot-loop guard, and
+        # a human turn resets the conversation's bot chain. Only touch an
+        # existing guard so the common path stays zero-cost.
         if sender is None or not getattr(sender, "is_bot", False):
+            guard = getattr(self, "_bot_loop_guard", None)
+            if guard is not None and conversation_id:
+                guard.note_human(conversation_id)
             return True
 
         # Bot-authored: honour the opt-in first. Default-off keeps today's
@@ -337,6 +343,7 @@ class MessageHookMixin:
             return guard.observe(
                 self_bot_id=str(self_bot_id or getattr(self, "_self_bot_id", "") or ""),
                 sender_bot_id=sender_bot_id,
+                conversation_id=conversation_id or None,
             )
         except Exception as e:  # pragma: no cover — never crash the inbound path
             logger.debug("BotLoopGuard.observe failed (allowing): %s", e)

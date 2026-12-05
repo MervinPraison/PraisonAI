@@ -2778,6 +2778,7 @@ async def process_inbound_telegram_message(
     if not bot.bot_loop_allows(
         message.sender,
         self_bot_id=str(getattr(bot._bot_user, "user_id", "") or "") if getattr(bot, "_bot_user", None) else "",
+        conversation_id=str(channel_id),
     ):
         logger.debug("Message dropped: bot-authored turn blocked by BotLoopGuard")
         return None
