@@ -207,7 +207,7 @@ async def achat_completion(
 
 def text_completion(
     prompt: str,
-    model: str = "gpt-3.5-turbo-instruct",
+    model: str = "gpt-5.6-terra",
     temperature: float = 1.0,
     max_tokens: Optional[int] = None,
     timeout: float = 600.0,
@@ -278,7 +278,7 @@ def text_completion(
 
 async def atext_completion(
     prompt: str,
-    model: str = "gpt-3.5-turbo-instruct",
+    model: str = "gpt-5.6-terra",
     temperature: float = 1.0,
     max_tokens: Optional[int] = None,
     timeout: float = 600.0,
