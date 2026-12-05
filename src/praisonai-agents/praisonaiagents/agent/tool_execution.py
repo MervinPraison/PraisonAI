@@ -569,6 +569,17 @@ def _fence_external_text(function_name: str, text: str) -> str:
         return text
 
 
+def _tool_has_name(tool, tool_name) -> bool:
+    """Match ``tool_name`` the same way dispatch (``_find_declared_tool``) does.
+
+    ``@tool(name=...)`` keeps the Python function name in ``__name__`` (via
+    ``functools.update_wrapper``), so the advertised ``.name`` must be checked
+    too; otherwise a renamed tool's declarations are never found.
+    """
+    return (getattr(tool, "name", None) == tool_name
+            or getattr(tool, "__name__", None) == tool_name)
+
+
 class ToolExecutionMixin:
     """Mixin providing toolexecution methods for the Agent class."""
     
@@ -4798,8 +4809,7 @@ class ToolExecutionMixin:
             # Override tools take precedence and are searched first.
             tools = list(tools_override) + list(tools)
         for tool in tools:
-            name_attr = getattr(tool, '__name__', None) or getattr(tool, 'name', None)
-            if name_attr == tool_name:
+            if _tool_has_name(tool, tool_name):
                 explicit = getattr(tool, 'idempotent', None)
                 if not isinstance(explicit, bool):
                     # ``restart_safe`` is the public replay-safety contract on
@@ -4841,8 +4851,7 @@ class ToolExecutionMixin:
         if not isinstance(tools, (list, tuple)):
             tools = []
         for tool in tools:
-            tool_name_attr = getattr(tool, '__name__', None) or getattr(tool, 'name', None)
-            if tool_name_attr == tool_name:
+            if _tool_has_name(tool, tool_name):
                 explicit = getattr(tool, 'idempotent', None)
                 if isinstance(explicit, bool):
                     return explicit
@@ -4905,9 +4914,8 @@ class ToolExecutionMixin:
         if not isinstance(tools, (list, tuple)):
             tools = []  # MCP or single tool instance - no tool-level policy lookup
         for tool in tools:
-            tool_name_attr = getattr(tool, '__name__', None) or getattr(tool, 'name', None)
             tool_policy = getattr(tool, 'retry_policy', None) if hasattr(tool, 'retry_policy') else None
-            if tool_name_attr == tool_name and tool_policy is not None:
+            if tool_policy is not None and _tool_has_name(tool, tool_name):
                 return tool_policy
 
         # Check for agent-level retry policy
