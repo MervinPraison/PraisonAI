@@ -10,7 +10,6 @@ using different transport methods:
 
 Protocol Revision: 2025-11-25
 """
-from .mcp import MCP
 from .._lazy import create_lazy_getattr
 
 
@@ -27,6 +26,8 @@ def _t(module_path: str, attr_name: str):
 
 # Lazy imports for optional components
 _LAZY_IMPORTS = {
+    # Client (lazy so lightweight helpers do not load the optional mcp SDK)
+    "MCP": _t("praisonaiagents.mcp.mcp", "MCP"),
     "WebSocketMCPClient": _t("praisonaiagents.mcp.mcp_websocket", "WebSocketMCPClient"),
     "SessionManager": _t("praisonaiagents.mcp.mcp_session", "SessionManager"),
     "SecurityConfig": _t("praisonaiagents.mcp.mcp_security", "SecurityConfig"),
