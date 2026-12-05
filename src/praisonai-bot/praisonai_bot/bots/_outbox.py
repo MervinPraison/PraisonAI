@@ -371,6 +371,35 @@ class OutboundQueue:
             
             return cur.rowcount > 0
     
+    async def save_chunk_progress(self, idempotency_key: str, chunks_sent: int) -> bool:
+        """Persist how many chunks of a split reply have been delivered.
+
+        A retry of the row resumes from this cursor instead of re-sending the
+        chunks the recipient already has. Only non-terminal rows are updated.
+        """
+        loop = asyncio.get_event_loop()
+        return await loop.run_in_executor(
+            None, self._sync_save_chunk_progress, idempotency_key, chunks_sent
+        )
+
+    def _sync_save_chunk_progress(self, idempotency_key: str, chunks_sent: int) -> bool:
+        with self._lock, closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT id, payload FROM outbound_queue WHERE idempotency_key = ? "
+                "AND status IN ('pending', 'sending', 'recovered', 'failed')",
+                (idempotency_key,),
+            ).fetchone()
+            if not row:
+                return False
+            payload = json.loads(row[1] or "{}")
+            payload["chunks_sent"] = int(chunks_sent)
+            conn.execute(
+                "UPDATE outbound_queue SET payload = ? WHERE id = ?",
+                (json.dumps(payload), row[0]),
+            )
+            conn.commit()
+            return True
+
     async def mark_failed(
         self,
         key: str,
