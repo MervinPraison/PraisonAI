@@ -211,6 +211,32 @@ describe('BaseLLM tool loop', () => {
     });
   });
 
+  it('echoes reasoning_content on the assistant tool-call turn (DeepSeek thinking mode)', async () => {
+    const reply: any = toolReply([{ id: 'c1', name: 'add', args: '{"a": 1, "b": 1}' }]);
+    reply.choices[0].message.reasoning_content = 'I should call add.';
+    mockCreate.mockResolvedValueOnce(reply).mockResolvedValueOnce(textReply('2'));
+    const llm = new BaseLLM({ model: 'deepseek-reasoner' });
+
+    await llm.generateWithTools([{ role: 'user', content: 'add 1 and 1' }], [add]);
+
+    const [second] = mockCreate.mock.calls[1] as [any];
+    const assistant = second.messages.find((m: any) => m.role === 'assistant');
+    expect(assistant.reasoning_content).toBe('I should call add.');
+  });
+
+  it('control: omits reasoning_content when the response has none', async () => {
+    mockCreate
+      .mockResolvedValueOnce(toolReply([{ id: 'c1', name: 'add', args: '{"a": 1, "b": 1}' }]))
+      .mockResolvedValueOnce(textReply('2'));
+    const llm = new BaseLLM({ model: 'gpt-4o-mini' });
+
+    await llm.generateWithTools([{ role: 'user', content: 'add 1 and 1' }], [add]);
+
+    const [second] = mockCreate.mock.calls[1] as [any];
+    const assistant = second.messages.find((m: any) => m.role === 'assistant');
+    expect(assistant).not.toHaveProperty('reasoning_content');
+  });
+
   it('accumulates usage across iterations', async () => {
     mockCreate
       .mockResolvedValueOnce({ ...toolReply([{ id: 'c1', name: 'add', args: '{"a":1,"b":2}' }]), usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } })
