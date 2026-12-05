@@ -159,3 +159,25 @@ def test_human_turn_resets_the_chain_through_the_adapter():
 
     assert adapter.bot_loop_allows(human, self_bot_id="me", conversation_id="room")
     assert adapter.bot_loop_allows(b, self_bot_id="me", conversation_id="room")
+
+
+def test_older_core_without_chain_budget_keeps_the_pair_budget():
+    """praisonai-bot may run against a core whose observe() has no conversation_id."""
+    from praisonaiagents.bots.silence import BotLoopGuard, BotLoopPolicy
+
+    adapter = _FakeAdapter(BotConfig(allow_bots=True))
+    inner = BotLoopGuard(BotLoopPolicy(max_events_per_window=2))
+
+    class _OldGuard:
+        def observe(self, *, self_bot_id, sender_bot_id, now=None):
+            return inner.observe(self_bot_id=self_bot_id, sender_bot_id=sender_bot_id, now=now)
+
+    adapter._bot_loop_guard = _OldGuard()
+    bot = BotUser(user_id="otherbot", is_bot=True)
+
+    verdicts = [
+        adapter.bot_loop_allows(bot, self_bot_id="me", conversation_id="room")
+        for _ in range(4)
+    ]
+
+    assert verdicts == [True, True, False, False]

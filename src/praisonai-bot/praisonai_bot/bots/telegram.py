@@ -2746,6 +2746,15 @@ async def process_inbound_telegram_message(
             logger.debug(f"Message dropped: user {user_id} not allowed by pairing system")
             return None
     
+    # A human turn ends the bot chain in this conversation. Done before group
+    # policy so an unmentioned message in a mention-only group still resets it
+    # (the person interrupted the bots even though no agent turn runs).
+    _guard = getattr(bot, "_bot_loop_guard", None)
+    if _guard is not None and not getattr(message.sender, "is_bot", False):
+        _note_human = getattr(_guard, "note_human", None)
+        if _note_human is not None:
+            _note_human(str(channel_id))
+
     # 3. Group policy enforcement
     if message.channel and message.channel.channel_type not in ("dm", "private"):
         # This is a group/channel message, check group policies
