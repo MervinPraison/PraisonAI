@@ -586,6 +586,16 @@ class _ClientConn:
         self.buffered_bytes = 0
 
 
+class _QueuedTurn(str):
+    """Inbox text that remembers the client's ``request_id`` (Issue #7076).
+
+    Stays a plain ``str`` for every existing inbox consumer, so the final
+    frame can be tagged and cached for replay on a deduped resend.
+    """
+
+    request_id: Optional[str] = None
+
+
 @dataclass
 class GatewaySession:
     """A gateway session tracking a conversation between client and agent."""
@@ -1498,6 +1508,10 @@ class WebSocketGateway:
         self._hook_coalescer: Any = None
         self._hook_idempotency_max = 10_000
         self._hook_idempotency_ttl = 86_400.0  # 24h
+        # Issue #7076: per-process receipts for ``message`` request ids:
+        # rid_key -> {"fingerprint": str, "final": Optional[dict]}. Bounded
+        # FIFO; a missing receipt (e.g. after restart) keeps the bare ack.
+        self._request_receipts: Dict[str, Dict[str, Any]] = {}
         # Backend selected by ``hooks.idempotency.store_backend`` in the parsed
         # YAML (``"memory"`` default, ``"sqlite"`` for restart durability). It is
         # captured in ``_apply_hooks_from_config`` — the only path that sees the
@@ -4738,18 +4752,26 @@ class WebSocketGateway:
                     request_id = data.get("request_id")
                     if request_id is not None:
                         rid_key = f"op:{session_id}:{request_id}"
+                        fingerprint = hashlib.sha256(
+                            str(content).encode("utf-8", "replace")
+                        ).hexdigest()
                         try:
                             fresh = self._get_hook_idem_store().reserve(rid_key)
                         except Exception:  # pragma: no cover - defensive
                             fresh = True
                         if not fresh:
-                            await self._send_to_client(client_id, {
-                                "type": "response",
-                                "status": "duplicate",
-                                "session_id": session_id,
-                                "request_id": request_id,
-                            })
+                            await self._send_to_client(
+                                client_id,
+                                self._duplicate_request_reply(
+                                    rid_key, fingerprint, session_id, request_id
+                                ),
+                            )
                             return True
+                        receipts = self._request_receipts
+                        receipts.pop(rid_key, None)
+                        receipts[rid_key] = {"fingerprint": fingerprint, "final": None}
+                        while len(receipts) > self._hook_idempotency_max:
+                            receipts.pop(next(iter(receipts)), None)
                     # Issue #3467: portable stop command. A chat/operator client
                     # can abort the in-flight turn by sending "/stop" (or "stop")
                     # instead of a dedicated abort frame.
@@ -4777,6 +4799,7 @@ class WebSocketGateway:
                         # the key is not permanently held.
                         if request_id is not None:
                             try:
+                                self._request_receipts.pop(rid_key, None)
                                 self._get_hook_idem_store().release(rid_key)
                             except Exception:  # pragma: no cover - defensive
                                 pass
@@ -4786,6 +4809,10 @@ class WebSocketGateway:
                         content=content,
                         sender_id=client_id,
                         session_id=session_id,
+                        metadata=(
+                            {"request_id": request_id}
+                            if request_id is not None else {}
+                        ),
                     )
                     session.add_message(message)
 
@@ -4797,6 +4824,7 @@ class WebSocketGateway:
                         # retry (once the agent is available) is not deduped away.
                         if request_id is not None:
                             try:
+                                self._request_receipts.pop(rid_key, None)
                                 self._get_hook_idem_store().release(rid_key)
                             except Exception:  # pragma: no cover - defensive
                                 pass
@@ -4817,6 +4845,7 @@ class WebSocketGateway:
                         # request_id is not deduped away as a phantom duplicate.
                         if request_id is not None:
                             try:
+                                self._request_receipts.pop(rid_key, None)
                                 self._get_hook_idem_store().release(rid_key)
                             except Exception:  # pragma: no cover - defensive
                                 pass
@@ -4975,7 +5004,11 @@ class WebSocketGateway:
         
         client_id = session.client_id
         content = message.content if isinstance(message.content, str) else str(message.content)
-        
+        request_id = (getattr(message, "metadata", None) or {}).get("request_id")
+        if request_id is not None:
+            content = _QueuedTurn(content)
+            content.request_id = request_id
+
         # Inbox & Stepper logic
         if session._is_executing:
             # Send an ephemeral status event
@@ -5318,6 +5351,9 @@ class WebSocketGateway:
                 content = session.get_next_message()
                 if not content:
                     break  # Queue is empty, exit loop
+                # Issue #7076: carry the client's request_id to the final frame.
+                turn_request_id = getattr(content, "request_id", None)
+                content = str(content)
 
                 # Issue #5129: snapshot the session stop epoch the instant this
                 # message leaves the inbox. A SESSION-scoped stop that lands in
@@ -5454,6 +5490,13 @@ class WebSocketGateway:
                     "outcome": outcome,
                     "session_id": session.session_id,
                 }
+                if turn_request_id is not None:
+                    final_frame["request_id"] = turn_request_id
+                    receipt = self._request_receipts.get(
+                        f"op:{session.session_id}:{turn_request_id}"
+                    )
+                    if receipt is not None:
+                        receipt["final"] = dict(final_frame)
                 await self._deliver_session_frame(
                     session, client_id, final_frame, OperatorScope.READ
                 )
@@ -6902,6 +6945,33 @@ class WebSocketGateway:
                 ttl_seconds=self._hook_idempotency_ttl,
             )
         return self._hook_idem
+
+    def _duplicate_request_reply(
+        self, rid_key: str, fingerprint: str, session_id: str, request_id: Any,
+    ) -> Dict[str, Any]:
+        """Answer a deduped ``message`` resend (Issue #7076).
+
+        Same id with different content is a typed conflict; a settled turn
+        replays its cached ``final`` frame; otherwise the bare ``duplicate``
+        ack stands and the original ``final`` (tagged with ``request_id``)
+        follows when the turn completes.
+        """
+        reply: Dict[str, Any] = {
+            "type": "response",
+            "status": "duplicate",
+            "session_id": session_id,
+            "request_id": request_id,
+        }
+        receipt = self._request_receipts.get(rid_key)
+        if receipt is None:
+            return reply
+        if receipt.get("fingerprint") != fingerprint:
+            reply.update(status="error", reason="request-conflict")
+            return reply
+        if receipt.get("final") is not None:
+            return {**receipt["final"], "replayed": True}
+        reply["in_flight"] = True
+        return reply
 
     def _hook_reserve(self, key: str) -> bool:
         """Atomically claim ``key`` for processing.
