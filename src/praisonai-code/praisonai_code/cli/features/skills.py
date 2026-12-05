@@ -8,9 +8,17 @@ Provides CLI commands for managing Agent Skills:
 - prompt: Generate prompt XML for skills
 """
 
+import keyword
 import os
 from pathlib import Path
 from typing import Optional, List
+
+
+def _script_function_name(name: str) -> str:
+    identifier = name.replace("-", "_")
+    if identifier.isidentifier() and not keyword.iskeyword(identifier):
+        return identifier
+    return f"skill_{identifier}"
 
 
 class SkillsHandler:
@@ -196,7 +204,7 @@ class SkillsHandler:
     ) -> str:
         """Generate template SKILL.md content."""
         title = name.replace('-', ' ').title()
-        func_name = name.replace('-', '_')
+        func_name = _script_function_name(name)
         
         script_section = ""
         if include_script:
@@ -257,7 +265,7 @@ Describe how to use this skill.
     
     def _generate_template_script(self, name: str, description: str) -> str:
         """Generate description-relevant scripts/skill.py content."""
-        func_name = name.replace('-', '_')
+        func_name = _script_function_name(name)
         
         # Analyze description to generate relevant code
         desc_lower = description.lower()

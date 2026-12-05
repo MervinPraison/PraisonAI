@@ -8,6 +8,9 @@ is only imported when a caller passes ``sources=`` to ``discover_skills``.
 
 Remote content is untrusted: callers re-run the existing skill validator on the
 returned directories before injecting anything into a prompt.
+
+Published revisions remain available to running sessions that hold their
+paths. Old revisions can be removed from the cache while PraisonAI is stopped.
 """
 
 import hashlib
@@ -25,6 +28,7 @@ from .discovery import skill_source_dirs, validated_skill_source
 logger = logging.getLogger(__name__)
 
 CACHE_SUBDIR = "remote-skills"
+_CURRENT_LINK = "current"
 _CURRENT_VERSION = "current-version"
 _FULL_SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", re.IGNORECASE)
 # Deadline for git calls so a stalled remote falls back to the cached copy.
@@ -49,7 +53,7 @@ def cached_skill_dir(base: Path) -> Optional[Path]:
     try:
         revision = (base / _CURRENT_VERSION).read_text(encoding="ascii").strip()
     except FileNotFoundError:
-        legacy = base / "current"
+        legacy = base / _CURRENT_LINK
         return legacy if legacy.is_dir() else None
     except (OSError, UnicodeError):
         return None
