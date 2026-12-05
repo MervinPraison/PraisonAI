@@ -95,6 +95,23 @@ _MAX_LIST_CHANNELS_PAGES = 50
 _LIST_CHANNELS_TIMEOUT = 30.0
 
 
+def _slack_author_bot_id(event: Dict[str, Any]) -> str:
+    """The ``bot_id`` of a Slack event's author, including an edited bot message.
+
+    Slack delivers an edit to a bot's own message as ``message_changed`` with
+    the original message nested and no top-level ``bot_id``. Reading only the
+    top level would classify that edit as a human turn, which resets the
+    BotLoopGuard chain a cooldown is supposed to hold.
+    """
+    message = event.get("message")
+    if isinstance(message, dict):
+        nested = message.get("bot_id")
+        if nested:
+            return str(nested)
+    top = event.get("bot_id")
+    return str(top) if top else ""
+
+
 class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
     """Slack bot runtime for PraisonAI agents.
     
@@ -501,9 +518,10 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         
         @self._app.event("message")
         async def handle_message(event, say):
-            if event.get("bot_id"):
+            if _slack_author_bot_id(event):
                 # Bot-authored: drop unless the channel opts in (#5062). When it
-                # does, the BotLoopGuard breaks a runaway A<->B reply loop.
+                # does, the BotLoopGuard breaks a runaway A<->B reply loop. An
+                # edit of a bot message counts as bot-authored here too.
                 if not self._bot_sender_allowed(event):
                     return
             else:
@@ -835,7 +853,7 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         
         @self._app.event("app_mention")
         async def handle_mention(event, say):
-            if event.get("bot_id"):
+            if _slack_author_bot_id(event):
                 # Bot-authored @mention: drop unless the channel opts in (#5062).
                 if not self._bot_sender_allowed(event):
                     return
@@ -1514,7 +1532,7 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         ``False`` (drop) unless the channel opted into bot-authored messages and
         the pair is still within the ``BotLoopGuard`` budget.
         """
-        sender_bot_id = str(event.get("bot_id") or event.get("user") or "")
+        sender_bot_id = _slack_author_bot_id(event) or str(event.get("user") or "")
         self_id = str(getattr(self, "_self_bot_id", "") or "")
         # Never react to ourselves: Slack echoes our own posts back with our
         # authenticated ``bot_id`` (#5062).
