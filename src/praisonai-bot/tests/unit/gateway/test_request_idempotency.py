@@ -177,6 +177,85 @@ def test_failed_turn_releases_reservation_for_retry():
 
 
 # ---------------------------------------------------------------------------
+# Server: resend replay and same-id/different-content conflict (Issue #7076)
+# ---------------------------------------------------------------------------
+
+def test_same_request_id_different_content_is_conflict():
+    async def go():
+        gw, session, calls, sent = _make_gateway_with_session()
+        await gw._handle_client_message(
+            "client-1", {"type": "message", "content": "a", "request_id": "r-c"}
+        )
+        await gw._handle_client_message(
+            "client-1", {"type": "message", "content": "b", "request_id": "r-c"}
+        )
+        assert calls == ["a"]
+        conflict = sent[-1]
+        assert conflict["status"] == "error"
+        assert conflict["reason"] == "request-conflict"
+        assert conflict["request_id"] == "r-c"
+
+    asyncio.run(go())
+
+
+def test_in_flight_resend_is_marked_in_flight():
+    async def go():
+        gw, session, calls, sent = _make_gateway_with_session()
+        frame = {"type": "message", "content": "x", "request_id": "r-i"}
+        await gw._handle_client_message("client-1", dict(frame))
+        await gw._handle_client_message("client-1", dict(frame))
+        assert sent[-1]["status"] == "duplicate"
+        assert sent[-1]["in_flight"] is True
+
+    asyncio.run(go())
+
+
+def test_resend_after_final_replays_cached_result():
+    async def go():
+        gw = WebSocketGateway()
+        sent = []
+        delivered = []
+
+        async def _fake_send(client_id, payload):
+            sent.append(payload)
+
+        async def _fake_deliver(session, client_id, payload, scope):
+            delivered.append(payload)
+
+        async def _fake_drive(session, agent, content, controller, timeout):
+            return f"answer to {content}"
+
+        gw._send_to_client = _fake_send  # type: ignore[assignment]
+        gw._deliver_session_frame = _fake_deliver  # type: ignore[assignment]
+        gw._drive_turn = _fake_drive  # type: ignore[assignment]
+        session = gw.create_session("agent-1", client_id="client-1")
+        gw._client_sessions["client-1"] = session.session_id
+        gw._agents[session.agent_id] = object()
+
+        frame = {"type": "message", "content": "q", "request_id": "r-f"}
+        await gw._handle_client_message("client-1", dict(frame))
+        for _ in range(20):
+            if delivered:
+                break
+            await asyncio.sleep(0)
+
+        # The original final frame is correlated by request_id.
+        assert delivered and delivered[0]["status"] == "final"
+        assert delivered[0]["request_id"] == "r-f"
+        assert delivered[0]["content"] == "answer to q"
+
+        # A resend after the lost final replays it instead of a bare ack.
+        await gw._handle_client_message("client-1", dict(frame))
+        replay = sent[-1]
+        assert replay["status"] == "final"
+        assert replay["replayed"] is True
+        assert replay["content"] == "answer to q"
+        assert replay["request_id"] == "r-f"
+
+    asyncio.run(go())
+
+
+# ---------------------------------------------------------------------------
 # Client: safe queue-and-flush with a stable request_id
 # ---------------------------------------------------------------------------
 
