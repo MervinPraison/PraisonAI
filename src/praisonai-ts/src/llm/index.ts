@@ -995,11 +995,17 @@ export class BaseLLM implements LLM {
         break;
       }
 
-      history.push({
+      const assistantTurn: Record<string, unknown> = {
         role: 'assistant',
         content: message.content ?? null,
         tool_calls: toolCalls,
-      } as ChatCompletionMessageParam);
+      };
+      // DeepSeek thinking mode rejects the follow-up request (400) unless the
+      // assistant turn echoes back the reasoning_content it returned.
+      if (typeof message.reasoning_content === 'string' && message.reasoning_content) {
+        assistantTurn.reasoning_content = message.reasoning_content;
+      }
+      history.push(assistantTurn as unknown as ChatCompletionMessageParam);
 
       for (const call of toolCalls) {
         const id: string = call.id ?? `call_${records.length}`;
