@@ -27,5 +27,38 @@ def test_one_bot_post_counts_once_across_listeners():
     event = {"channel": "C1", "event_ts": "123.4", "bot_id": "B1"}
 
     assert bot._slack_bot_turn_allowed(event)
-    assert bot._slack_bot_turn_allowed(dict(event))
+    # The second delivery of the same post is dropped, not admitted again.
+    assert bot._slack_bot_turn_allowed(dict(event)) is False
     assert len(calls) == 1
+
+
+def test_a_redelivered_bot_message_is_dropped():
+    """A retry of an already-admitted message must not bypass a later cooldown."""
+    from praisonai_bot.bots.slack import SlackBot
+
+    bot = object.__new__(SlackBot)
+    bot._bot_sender_allowed = lambda event: True
+
+    event = {"channel": "C1", "event_ts": "1.1", "bot_id": "B1"}
+
+    assert bot._slack_bot_turn_allowed(event)
+    assert bot._slack_bot_turn_allowed(dict(event)) is False
+
+
+def test_human_reset_runs_once_per_message():
+    from praisonai_bot.bots.slack import SlackBot
+
+    bot = object.__new__(SlackBot)
+    calls = []
+
+    class _Guard:
+        def note_human(self, conversation_id):
+            calls.append(conversation_id)
+
+    bot._bot_loop_guard = _Guard()
+    event = {"channel": "C1", "event_ts": "2.2"}
+
+    bot._slack_note_human_once(event)
+    bot._slack_note_human_once(dict(event))
+
+    assert calls == ["C1"]
