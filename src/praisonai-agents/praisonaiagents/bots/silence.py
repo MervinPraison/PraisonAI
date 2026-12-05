@@ -125,6 +125,10 @@ class BotLoopPolicy:
     max_events_per_window: int = 20
     window_seconds: float = 60.0
     cooldown_seconds: float = 60.0
+    # Consecutive bot-authored turns allowed in one conversation before the
+    # chain is put on cooldown. A human message resets the chain. 0 keeps the
+    # pair-only behaviour (a rotating A->B->C->A loop never trips a single pair).
+    max_hops: int = 0
 
     def __post_init__(self) -> None:
         # A budget below 1 would suppress the very first exchange for every
@@ -163,6 +167,7 @@ class BotLoopPolicy:
             max_events_per_window=_as_int(data.get("max_events_per_window", 20), 20),
             window_seconds=_as_float(data.get("window_seconds", 60.0), 60.0),
             cooldown_seconds=_as_float(data.get("cooldown_seconds", 60.0), 60.0),
+            max_hops=_as_int(data.get("max_hops", 0), 0),
         )
 
 
@@ -207,6 +212,10 @@ class BotLoopGuard:
         self._events: Dict[Tuple[str, str], Deque[float]] = {}
         # Per-pair cooldown expiry timestamps.
         self._cooldowns: Dict[Tuple[str, str], float] = {}
+        # Consecutive bot-authored turns per conversation (chain budget).
+        self._chains: Dict[str, int] = {}
+        # Per-conversation chain cooldown expiry timestamps.
+        self._chain_cooldowns: Dict[str, float] = {}
         # Guards shared state against concurrent inbound turns (async/threaded
         # gateways can observe the same pair from multiple workers).
         self._lock = threading.Lock()
@@ -222,6 +231,7 @@ class BotLoopGuard:
         self_bot_id: str,
         sender_bot_id: str,
         now: Optional[float] = None,
+        conversation_id: Optional[str] = None,
     ) -> bool:
         """Record a bot-authored exchange and decide whether to allow the reply.
 
@@ -274,10 +284,49 @@ class BotLoopGuard:
             if not window:
                 self._events.pop(key, None)
 
+            return self._chain_allows(conversation_id, now)
+
+    def _chain_allows(self, conversation_id: Optional[str], now: float) -> bool:
+        """Count this hop in its conversation and enforce the chain budget.
+
+        The pair budget above only sees one pair at a time, so a rotating
+        A->B->C->A loop never trips it. The chain budget counts consecutive
+        bot-authored turns in the conversation and puts the whole conversation
+        on cooldown once ``max_hops`` is exceeded; :meth:`note_human` clears it
+        again when a person speaks.
+        """
+        if not conversation_id or self._policy.max_hops <= 0:
             return True
 
+        # Already cooling down? Suppress without advancing the count.
+        cooldown_until = self._chain_cooldowns.get(conversation_id)
+        if cooldown_until is not None:
+            if now < cooldown_until:
+                return False
+            del self._chain_cooldowns[conversation_id]
+            self._chains.pop(conversation_id, None)
+
+        hops = self._chains.get(conversation_id, 0) + 1
+        if hops > self._policy.max_hops:
+            self._chain_cooldowns[conversation_id] = now + self._policy.cooldown_seconds
+            self._chains.pop(conversation_id, None)
+            return False
+
+        self._chains[conversation_id] = hops
+        return True
+
+    def note_human(self, conversation_id: str) -> None:
+        """A human-authored turn resets that conversation's bot chain."""
+        if not self._policy.enabled or not conversation_id:
+            return
+        with self._lock:
+            self._chains.pop(conversation_id, None)
+            self._chain_cooldowns.pop(conversation_id, None)
+
     def reset(self) -> None:
-        """Clear all tracked pairs and cooldowns (e.g. on gateway restart)."""
+        """Clear all tracked pairs, chains and cooldowns (e.g. on restart)."""
         with self._lock:
             self._events.clear()
             self._cooldowns.clear()
+            self._chains.clear()
+            self._chain_cooldowns.clear()
