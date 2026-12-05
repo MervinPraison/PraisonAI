@@ -101,7 +101,7 @@ class OpenAICompatProvider(BaseProvider):
                     "type": "object",
                     "properties": {
                         "prompt": {"type": "string"},
-                        "model": {"type": "string", "default": "gpt-3.5-turbo-instruct"},
+                        "model": {"type": "string", "default": "gpt-5.6-terra"},
                         "temperature": {"type": "number", "default": 1.0},
                         "max_tokens": {"type": "integer"}
                     },
@@ -246,7 +246,7 @@ class OpenAICompatProvider(BaseProvider):
         try:
             input_data = input_data or {}
             prompt = input_data.get("prompt", "")
-            model = input_data.get("model", "gpt-3.5-turbo-instruct")
+            model = input_data.get("model", "gpt-5.6-terra")
             temperature = input_data.get("temperature", 1.0)
             max_tokens = input_data.get("max_tokens")
             
@@ -504,7 +504,7 @@ class OpenAICompatProvider(BaseProvider):
             "id": result.id or f"cmpl-{uuid.uuid4().hex[:8]}",
             "object": "text_completion",
             "created": int(time.time()),
-            "model": result.model or "gpt-3.5-turbo-instruct",
+            "model": result.model or "gpt-5.6-terra",
             "choices": [
                 {
                     "index": 0,

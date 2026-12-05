@@ -119,7 +119,7 @@ def test_text_completion():
     
     try:
         response = client.completions.create(
-            model="gpt-3.5-turbo-instruct",
+            model="gpt-5.6-terra",
             prompt="Complete this sentence: The weather today is",
             max_tokens=20
         )
