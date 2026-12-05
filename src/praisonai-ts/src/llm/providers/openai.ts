@@ -96,6 +96,7 @@ export class OpenAIProvider extends BaseProvider {
         }, { signal: options.signal });
 
         let toolCalls: ToolCall[] = [];
+        const toolCallIndexToSlot = new Map<number, number>();
         let usageSent = false;
         let latestUsage: StreamChunk['usage'];
         
@@ -111,18 +112,38 @@ export class OpenAIProvider extends BaseProvider {
           
           if (delta?.tool_calls) {
             for (const tc of delta.tool_calls) {
-              if (tc.index !== undefined) {
-                if (!toolCalls[tc.index]) {
-                  toolCalls[tc.index] = {
+              let slot: ToolCall;
+              if (tc.index !== undefined && tc.index !== null) {
+                let slotIndex = toolCallIndexToSlot.get(tc.index);
+                if (
+                  slotIndex === undefined ||
+                  (tc.id && toolCalls[slotIndex].id && toolCalls[slotIndex].id !== tc.id)
+                ) {
+                  slotIndex = toolCalls.length;
+                  toolCalls.push({
+                    id: tc.id || '',
+                    type: 'function',
+                    function: { name: '', arguments: '' },
+                  });
+                  toolCallIndexToSlot.set(tc.index, slotIndex);
+                }
+                slot = toolCalls[slotIndex];
+              } else {
+                const last = toolCalls[toolCalls.length - 1];
+                if (!last || (tc.id && last.id && last.id !== tc.id)) {
+                  slot = {
                     id: tc.id || '',
                     type: 'function',
                     function: { name: '', arguments: '' },
                   };
+                  toolCalls.push(slot);
+                } else {
+                  slot = last;
                 }
-                if (tc.id) toolCalls[tc.index].id = tc.id;
-                if (tc.function?.name) toolCalls[tc.index].function.name = tc.function.name;
-                if (tc.function?.arguments) toolCalls[tc.index].function.arguments += tc.function.arguments;
               }
+              if (tc.id) slot.id = tc.id;
+              if (tc.function?.name) slot.function.name = tc.function.name;
+              if (tc.function?.arguments) slot.function.arguments += tc.function.arguments;
             }
           }
           
