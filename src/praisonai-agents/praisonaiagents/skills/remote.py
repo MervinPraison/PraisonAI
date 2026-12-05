@@ -13,16 +13,20 @@ returned directories before injecting anything into a prompt.
 import hashlib
 import logging
 import os
+import re
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 from typing import List, Optional
 
+from .discovery import skill_source_dirs, validated_skill_source
+
 logger = logging.getLogger(__name__)
 
 CACHE_SUBDIR = "remote-skills"
-_CURRENT_LINK = "current"
+_CURRENT_VERSION = "current-version"
+_FULL_SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", re.IGNORECASE)
 # Deadline for git calls so a stalled remote falls back to the cached copy.
 _GIT_TIMEOUT = 120
 
@@ -40,17 +44,19 @@ def _source_id(source: str) -> str:
     return digest
 
 
-def _has_skill(directory: Path) -> bool:
-    """True if ``directory`` or any child looks like a skill dir."""
-    if (directory / "SKILL.md").exists():
-        return True
+def cached_skill_dir(base: Path) -> Optional[Path]:
+    """Read the active cache directory, including caches made by older versions."""
     try:
-        for child in directory.iterdir():
-            if child.is_dir() and (child / "SKILL.md").exists():
-                return True
-    except OSError:
-        return False
-    return False
+        revision = (base / _CURRENT_VERSION).read_text(encoding="ascii").strip()
+    except FileNotFoundError:
+        legacy = base / "current"
+        return legacy if legacy.is_dir() else None
+    except (OSError, UnicodeError):
+        return None
+    if not _FULL_SHA.fullmatch(revision):
+        return None
+    versioned = base / revision
+    return versioned if versioned.is_dir() else None
 
 
 class GitRemoteSkillSource:
@@ -72,100 +78,66 @@ class GitRemoteSkillSource:
     def _cache_base(self, cache_dir: Path) -> Path:
         return cache_dir / _source_id(f"{self.url}@{self.ref or ''}")
 
-    def _last_good(self, cache_dir: Path) -> List[Path]:
-        base = self._cache_base(cache_dir)
-        current = base / _CURRENT_LINK
-        if current.exists():
-            return [current]
-        return []
-
     def fetch(self, cache_dir: Path) -> List[Path]:
+        try:
+            return self.refresh(cache_dir)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            logger.warning("Remote skill sync failed, using cached copy: %s", exc)
+            current = cached_skill_dir(self._cache_base(cache_dir))
+            return [current] if current is not None else []
+
+    def refresh(self, cache_dir: Path) -> List[Path]:
+        """Fetch and validate a fresh revision, raising on failure."""
         base = self._cache_base(cache_dir)
         base.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=base, prefix=".stage-") as temp:
+            staging = Path(temp)
+            clone_path = staging / "repo"
+            self.checkout(clone_path)
+            validated_skill_source(clone_path)
+            revision = _git("-C", str(clone_path), "rev-parse", "HEAD")
+            if not _FULL_SHA.fullmatch(revision):
+                raise ValueError("Git did not return an exact commit")
+            versioned = base / revision
+            if not versioned.is_dir():
+                shutil.rmtree(clone_path / ".git")
+                try:
+                    clone_path.rename(versioned)
+                except OSError:
+                    # A concurrent refresh may have already published this same checkout.
+                    if not versioned.is_dir():
+                        raise
+            pointer = staging / "version"
+            pointer.write_text(revision, encoding="ascii")
+            pointer.replace(base / _CURRENT_VERSION)
+        return [versioned]
 
-        tmp_clone: Optional[str] = None
-        try:
-            tmp_clone = tempfile.mkdtemp(prefix="praison-skill-clone-")
-            clone_path = Path(tmp_clone) / "repo"
-            cmd = ["git", "clone", "--depth=1"]
-            if self.ref:
-                cmd += ["--branch", self.ref]
-            cmd += [self.url, str(clone_path)]
-            proc = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=_GIT_TIMEOUT,
-                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-            )
-            if proc.returncode != 0:
-                logger.warning(
-                    "Remote skill sync failed for %s: %s; using cached copy.",
-                    self.url, proc.stderr.strip(),
-                )
-                return self._last_good(cache_dir)
+    def checkout(self, target: Path) -> None:
+        """Clone a named ref or fetch a full commit SHA into target."""
+        if self.ref and _FULL_SHA.fullmatch(self.ref):
+            _git("init", "--quiet", str(target))
+            _git("-C", str(target), "fetch", "--depth=1", "--", self.url, self.ref)
+            _git("-C", str(target), "checkout", "--quiet", "--detach", "FETCH_HEAD")
+            return
+        args = ["clone", "--depth=1"]
+        if self.ref:
+            args.extend(["--branch", self.ref])
+        _git(*args, "--", self.url, str(target))
 
-            version = self._resolve_version(clone_path)
-            versioned = base / version
-            current = base / _CURRENT_LINK
 
-            if not versioned.exists():
-                shutil.rmtree(clone_path / ".git", ignore_errors=True)
-                self._atomic_swap(clone_path, versioned, current)
-            else:
-                # Already have this version cached; just point current at it.
-                self._point_current(current, versioned)
-
-            self._prune_old(base, keep=versioned.name)
-            return [current] if current.exists() else [versioned]
-        except Exception as exc:  # noqa: BLE001 - offline-safe fallback
-            logger.warning(
-                "Remote skill sync error for %s: %s; using cached copy.",
-                self.url, exc,
-            )
-            return self._last_good(cache_dir)
-        finally:
-            if tmp_clone:
-                shutil.rmtree(tmp_clone, ignore_errors=True)
-
-    def _resolve_version(self, clone_path: Path) -> str:
-        proc = subprocess.run(
-            ["git", "-C", str(clone_path), "rev-parse", "HEAD"],
+def _git(*args: str) -> str:
+    try:
+        result = subprocess.run(
+            ["git", *args],
             capture_output=True, text=True, timeout=_GIT_TIMEOUT,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
         )
-        if proc.returncode == 0 and proc.stdout.strip():
-            return proc.stdout.strip()[:16]
-        return _source_id(str(clone_path))
-
-    def _atomic_swap(self, src: Path, versioned: Path, current: Path) -> None:
-        staging = versioned.parent / (versioned.name + ".tmp")
-        if staging.exists():
-            shutil.rmtree(staging, ignore_errors=True)
-        shutil.move(str(src), str(staging))
-        os.replace(staging, versioned)
-        self._point_current(current, versioned)
-
-    def _point_current(self, current: Path, versioned: Path) -> None:
-        try:
-            tmp_link = current.parent / (_CURRENT_LINK + ".tmp")
-            if tmp_link.exists() or tmp_link.is_symlink():
-                tmp_link.unlink()
-            tmp_link.symlink_to(versioned.name, target_is_directory=True)
-            os.replace(tmp_link, current)
-        except (OSError, NotImplementedError):
-            # Filesystems without symlink support: copy the tree instead.
-            if current.exists():
-                shutil.rmtree(current, ignore_errors=True)
-            shutil.copytree(versioned, current)
-
-    def _prune_old(self, base: Path, keep: str) -> None:
-        try:
-            for child in base.iterdir():
-                if child.name in (keep, _CURRENT_LINK):
-                    continue
-                if child.is_symlink():
-                    continue
-                if child.is_dir():
-                    shutil.rmtree(child, ignore_errors=True)
-        except OSError:
-            pass
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError("Git skill checkout timed out") from exc
+    if result.returncode:
+        # Git error output may include credentials from the configured remote URL.
+        raise ValueError("Git skill checkout failed. Check the source and requested ref.")
+    return result.stdout.strip()
 
 
 def _coerce_source(source) -> Optional[object]:
@@ -184,17 +156,20 @@ def _coerce_source(source) -> Optional[object]:
     return None
 
 
-def fetch_remote_skill_dirs(sources, cache_dir: Optional[Path] = None) -> List[Path]:
+def fetch_remote_skill_dirs(
+    sources, cache_dir: Optional[Path] = None, *, strict: bool = False
+) -> List[Path]:
     """Fetch all remote skill sources and return validated cache directories.
 
     Args:
         sources: Iterable of URL strings, ``{"url","ref"}`` dicts, or objects
             implementing ``fetch(cache_dir)``.
         cache_dir: Override cache root (defaults to the shared remote cache).
+        strict: Require a fresh Git checkout and raise for an unusable source.
 
     Returns:
         Existing local directories holding fetched skills. Directories with no
-        valid skill are dropped. Failures are logged and skipped, never raised.
+        valid skill are dropped. By default failures are logged and skipped.
     """
     root = cache_dir or get_remote_cache_root()
     root.mkdir(parents=True, exist_ok=True)
@@ -203,20 +178,19 @@ def fetch_remote_skill_dirs(sources, cache_dir: Optional[Path] = None) -> List[P
     for entry in sources or []:
         impl = _coerce_source(entry)
         if impl is None:
+            if strict:
+                raise ValueError("Invalid remote skill source")
             continue
         try:
-            for d in impl.fetch(root):
+            fetched = impl.refresh(root) if strict and isinstance(impl, GitRemoteSkillSource) else impl.fetch(root)
+            for d in fetched:
                 p = Path(d)
                 if not (p.exists() and p.is_dir()):
                     continue
-                # discover_skills scans the *children* of each returned dir for
-                # skill subdirectories, but also treats a returned dir that is
-                # *itself* a skill (SKILL.md at its root) as a single skill.
-                # So we always return the fetched dir as-is: never its parent,
-                # which for a root-level skill would also contain the versioned
-                # cache dir and its ``current`` alias and double-count the skill.
-                if _has_skill(p) and p not in dirs:
+                if skill_source_dirs(p) and p not in dirs:
                     dirs.append(p)
-        except Exception as exc:  # noqa: BLE001 - never break discovery
+        except Exception as exc:  # noqa: BLE001 - never break local discovery
+            if strict:
+                raise
             logger.warning("Remote skill source failed: %s", exc)
     return dirs

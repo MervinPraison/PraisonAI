@@ -976,7 +976,7 @@ provides-extras = ["server", "playwright", "all"]
 
 [[package]]
 name = "praisonaiagents"
-version = "1.8.8"
+version = "1.8.9"
 source = { directory = "../praisonai-agents" }
 dependencies = [
     { name = "aiohttp" },

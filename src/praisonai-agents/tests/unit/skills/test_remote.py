@@ -141,6 +141,60 @@ class TestGitRemoteSkillSource:
         dirs = source.fetch(tmp_path / "cache")
         assert dirs == []
 
+    def test_exact_pin_with_collection_layout(self, tmp_path, monkeypatch):
+        from praisonaiagents.skills.discovery import discover_skills
+        from praisonaiagents.skills.remote import GitRemoteSkillSource
+
+        repo = _make_git_repo(tmp_path, "legacy")
+        _make_skill(repo / "skills" / "portable", "portable")
+        _git(["add", "-A"], repo)
+        _git(["commit", "-m", "add collection"], repo)
+        revision = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+        cache = tmp_path / "remote-skills"
+        monkeypatch.setattr("praisonaiagents.skills.discovery.get_cache_dir", lambda: tmp_path)
+        monkeypatch.chdir(tmp_path)
+        source = GitRemoteSkillSource(repo.as_uri(), ref=revision)
+        folders = source.refresh(cache)
+        assert {skill.name for skill in discover_skills(folders, include_defaults=False)} == {"legacy", "portable"}
+        assert {"legacy", "portable"} <= {skill.name for skill in discover_skills()}
+
+    def test_invalid_refresh_keeps_previous_cache_and_fails_explicitly(self, tmp_path):
+        from praisonaiagents.skills.remote import GitRemoteSkillSource, fetch_remote_skill_dirs
+
+        repo = _make_git_repo(tmp_path, "portable")
+        cache = tmp_path / "cache"
+        source = GitRemoteSkillSource(repo.as_uri())
+        first = source.fetch(cache)
+        (repo / "portable" / "SKILL.md").write_text("---\nname: portable\n---\nInstructions.\n")
+        _git(["add", "-A"], repo)
+        _git(["commit", "-m", "invalid candidate"], repo)
+        with pytest.raises(ValueError, match="description"):
+            fetch_remote_skill_dirs([repo.as_uri()], cache_dir=cache, strict=True)
+        assert source.fetch(cache) == first
+        assert "description:" in (first[0] / "portable" / "SKILL.md").read_text()
+
+    def test_failed_pointer_update_preserves_previous_cache(self, tmp_path, monkeypatch):
+        from praisonaiagents.skills.remote import GitRemoteSkillSource
+
+        repo = _make_git_repo(tmp_path, "first")
+        cache = tmp_path / "cache"
+        source = GitRemoteSkillSource(repo.as_uri())
+        previous = source.fetch(cache)
+        _make_skill(repo / "second", "second")
+        _git(["add", "-A"], repo)
+        _git(["commit", "-m", "add second skill"], repo)
+
+        def fail_replace(*args):
+            raise PermissionError("simulated cache pointer failure")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "replace", fail_replace)
+            assert source.fetch(cache) == previous
+
+        refreshed = source.refresh(cache)
+        assert refreshed != previous
+        assert (refreshed[0] / "second" / "SKILL.md").is_file()
+
 
 class TestRootLevelSkillRepo:
     def test_root_skill_discovered_exactly_once(self, tmp_path):

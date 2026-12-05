@@ -120,12 +120,8 @@ class SkillsHandler:
         """
         # Validate name format
         import re
-        if not re.match(r'^[a-z][a-z0-9-]*[a-z0-9]$', name) and len(name) > 1:
-            if not re.match(r'^[a-z]$', name):
-                raise ValueError(
-                    f"Invalid skill name '{name}'. "
-                    "Must be lowercase, use hyphens, and not start/end with hyphen."
-                )
+        if len(name) > 64 or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name):
+            raise ValueError(f"Invalid skill name '{name}'. Use lowercase letters, digits, and hyphens.")
         
         base_dir = Path(output_dir or os.getcwd())
         skill_dir = base_dir / name
@@ -225,14 +221,21 @@ print(result)
 ```
 """
         
+        import yaml
+
+        frontmatter = yaml.safe_dump(
+            {
+                "name": name,
+                "description": description,
+                "license": license,
+                "compatibility": compatibility,
+                "metadata": {"author": author, "version": "1.0"},
+            },
+            sort_keys=False,
+            allow_unicode=True,
+        ).rstrip()
         return f"""---
-name: {name}
-description: {description}
-license: {license}
-compatibility: {compatibility}
-metadata:
-  author: {author}
-  version: "1.0"
+{frontmatter}
 ---
 
 # {title}
