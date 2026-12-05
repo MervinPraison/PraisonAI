@@ -19,6 +19,20 @@ runner = CliRunner()
 class TestConnectorsCatalog:
     """Built-in official remote MCP connector catalog invariants."""
 
+    def test_packaged_snapshot_preserves_catalog_contract(self):
+        from importlib.resources import files
+        from praisonai_mcp.connect import connectors_catalog
+
+        snapshot = json.loads(files("praisonai_mcp.connect").joinpath("connector-presets.json").read_text())
+        entries = {entry.id: entry for entry in connectors_catalog.list_connectors()}
+        assert list(entries)[:3] == ["github", "linear", "notion"]
+        assert entries.keys() == {item["id"] for item in snapshot["connectors"]}
+        for item in snapshot["connectors"]:
+            entry = entries[item["id"]]
+            assert (entry.label, entry.url, entry.oauth, entry.docs_url) == (
+                item["label"], item["url"], item["auth"] == "oauth", item["docs_url"],
+            )
+
     def test_catalog_entries_have_https_urls_and_case_insensitive_lookup(self):
         from praisonai_mcp.connect.connectors_catalog import (
             CONNECTOR_CATALOG,
