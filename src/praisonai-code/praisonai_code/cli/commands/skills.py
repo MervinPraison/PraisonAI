@@ -282,9 +282,10 @@ def skills_sync(
 ):
     """Force-refresh declarative remote skill sources into the local cache.
 
-    Syncs remote skills into a versioned cache under ~/.praisonai/cache so that
-    ``discover_skills`` (and every agent) picks up the latest without a manual
-    ``skills install``. Offline-safe: keeps the last-good cache on failure.
+    Updates each source independently and keeps its last usable cache on
+    failure. The last successful refresh for a URL selects its default
+    cached version. Set an explicit ref in config to keep that choice when
+    running sync from config again.
 
     Examples:
         praisonai skills sync https://github.com/org/skills-repo
@@ -303,7 +304,13 @@ def skills_sync(
     if url:
         sources = [{"url": url, "ref": ref} if ref else url]
     else:
-        sources = _load_configured_skill_sources()
+        if ref:
+            raise typer.BadParameter("Pass the source URL when using --ref.")
+        try:
+            sources = _load_configured_skill_sources()
+        except ValueError as exc:
+            typer.echo(f"Sync failed: {exc}", err=True)
+            raise typer.Exit(1) from exc
 
     if not sources:
         typer.echo(
@@ -312,11 +319,20 @@ def skills_sync(
         )
         raise typer.Exit(1)
 
-    try:
-        dirs = fetch_remote_skill_dirs(sources, strict=True)
-    except (OSError, ValueError) as exc:
-        typer.echo(f"Sync failed: {exc}", err=True)
-        raise typer.Exit(1) from exc
+    dirs = []
+    failed = False
+    for number, source in enumerate(sources, start=1):
+        try:
+            source_dirs = fetch_remote_skill_dirs([source], strict=True)
+            if not source_dirs:
+                raise ValueError("No usable skills found")
+        except (OSError, ValueError) as exc:
+            typer.echo(f"Source {number} could not be refreshed: {exc}", err=True)
+            failed = True
+        else:
+            dirs.extend(source_dirs)
+            if len(sources) > 1:
+                typer.echo(f"Source {number} refreshed.")
 
     skills = discover_skills([str(d) for d in dirs], include_defaults=False)
     if not skills:
@@ -325,6 +341,8 @@ def skills_sync(
     for skill in skills:
         typer.echo(f"  ✓ {skill.name}")
     typer.echo(f"Synced {len(skills)} skill(s) into the local cache.")
+    if failed:
+        raise typer.Exit(1)
 
 def _load_configured_skill_sources():
     """Read skills.urls / skills.sources from PraisonAI config, if present.
@@ -348,13 +366,17 @@ def _load_configured_skill_sources():
             data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
         except Exception:
             return []
+        if not isinstance(data, dict):
+            raise ValueError(f"{path}: expected a configuration mapping")
         skills_cfg = data.get("skills") or {}
         if not isinstance(skills_cfg, dict):
             return []
         srcs = skills_cfg.get("urls") or skills_cfg.get("sources") or []
         if isinstance(srcs, str):
             srcs = [srcs]
-        return list(srcs)
+        if not isinstance(srcs, list):
+            raise ValueError(f"{path}: skills.urls or skills.sources must be a list or URL")
+        return srcs
 
     candidates = []
     cwd = Path.cwd()

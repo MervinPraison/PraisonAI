@@ -30,6 +30,9 @@ logger = logging.getLogger(__name__)
 CACHE_SUBDIR = "remote-skills"
 _CURRENT_LINK = "current"
 _CURRENT_VERSION = "current-version"
+_ACTIVE_SOURCE = "active-source"
+_DEFAULT_SOURCE = "default-source"
+_CACHE_ID = re.compile(r"[0-9a-f]{16}")
 _FULL_SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", re.IGNORECASE)
 # Deadline for git calls so a stalled remote falls back to the cached copy.
 _GIT_TIMEOUT = 120
@@ -63,6 +66,36 @@ def cached_skill_dir(base: Path) -> Optional[Path]:
     return versioned if versioned.is_dir() else None
 
 
+def _cached_source_id(pointer: Path) -> Optional[str]:
+    try:
+        source = pointer.read_text(encoding="ascii").strip()
+    except (OSError, UnicodeError):
+        return None
+    return source if _CACHE_ID.fullmatch(source) else None
+
+
+def default_remote_skill_dirs(root: Path) -> List[Path]:
+    """Find the active revision for each URL, then the remaining legacy caches."""
+    active = []
+    legacy = []
+    for base in sorted(root.iterdir()):
+        if not base.is_dir():
+            continue
+        selected = _cached_source_id(base / _ACTIVE_SOURCE)
+        if selected:
+            current = cached_skill_dir(root / selected)
+            if current is not None:
+                active.append(current)
+                continue
+        default = _cached_source_id(base / _DEFAULT_SOURCE)
+        if default and _cached_source_id(root / default / _ACTIVE_SOURCE):
+            continue
+        current = cached_skill_dir(base)
+        if current is not None:
+            legacy.append(current)
+    return active + legacy
+
+
 class GitRemoteSkillSource:
     """Default remote skill source backed by a shallow git clone.
 
@@ -92,9 +125,14 @@ class GitRemoteSkillSource:
 
     def refresh(self, cache_dir: Path) -> List[Path]:
         """Fetch and validate a fresh revision, raising on failure."""
+        from ..session.store import FileLock
+
         base = self._cache_base(cache_dir)
+        default = cache_dir / _source_id(f"{self.url}@")
         base.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=base, prefix=".stage-") as temp:
+        with FileLock(str(default / _ACTIVE_SOURCE)), tempfile.TemporaryDirectory(
+            dir=base, prefix=".stage-"
+        ) as temp:
             staging = Path(temp)
             clone_path = staging / "repo"
             self.checkout(clone_path)
@@ -105,15 +143,16 @@ class GitRemoteSkillSource:
             versioned = base / revision
             if not versioned.is_dir():
                 shutil.rmtree(clone_path / ".git")
-                try:
-                    clone_path.rename(versioned)
-                except OSError:
-                    # A concurrent refresh may have already published this same checkout.
-                    if not versioned.is_dir():
-                        raise
+                clone_path.rename(versioned)
             pointer = staging / "version"
             pointer.write_text(revision, encoding="ascii")
             pointer.replace(base / _CURRENT_VERSION)
+            if base != default:
+                pointer.write_text(default.name, encoding="ascii")
+                pointer.replace(base / _DEFAULT_SOURCE)
+            if _cached_source_id(default / _ACTIVE_SOURCE) != base.name:
+                pointer.write_text(base.name, encoding="ascii")
+                pointer.replace(default / _ACTIVE_SOURCE)
         return [versioned]
 
     def checkout(self, target: Path) -> None:
@@ -152,11 +191,13 @@ def _coerce_source(source) -> Optional[object]:
     """
     if hasattr(source, "fetch"):
         return source
-    if isinstance(source, str):
+    if isinstance(source, str) and source.strip():
         return GitRemoteSkillSource(source)
-    if isinstance(source, dict) and source.get("url"):
-        return GitRemoteSkillSource(source["url"], source.get("ref"))
-    logger.warning("Ignoring unrecognised remote skill source: %r", source)
+    if isinstance(source, dict):
+        url, ref = source.get("url"), source.get("ref")
+        if isinstance(url, str) and url.strip() and (ref is None or isinstance(ref, str)):
+            return GitRemoteSkillSource(url, ref)
+    logger.warning("Ignoring remote skill source without a valid URL or ref")
     return None
 
 

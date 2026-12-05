@@ -4,8 +4,8 @@ import logging
 from pathlib import Path
 from typing import List, Optional
 
-from .parser import find_skill_md, parse_frontmatter, read_properties
-from .models import ParseError, SkillProperties
+from .parser import _properties_from_metadata, find_skill_md, parse_frontmatter, read_properties
+from .models import ParseError, SkillProperties, ValidationError
 from ..paths import get_skills_dir, get_project_data_dir, get_cache_dir
 
 logger = logging.getLogger(__name__)
@@ -45,12 +45,13 @@ def validated_skill_source(root: Path) -> List[tuple[str, Path]]:
         skill_file = find_skill_md(directory)
         try:
             metadata, _ = parse_frontmatter(skill_file.read_text(encoding="utf-8"))
-        except ParseError as exc:
+            props = _properties_from_metadata(metadata, directory)
+        except (ParseError, ValidationError, TypeError, OverflowError) as exc:
             raise ValueError(f"{skill_file}: {exc}") from exc
         errors = validate_metadata(metadata, directory if directory != root else None)
         if errors:
             raise ValueError(f"{skill_file}: {'; '.join(errors)}")
-        name = metadata["name"].strip()
+        name = props.name
         if name.casefold() in seen:
             raise ValueError(f"Duplicate skill name: {name}")
         seen.add(name.casefold())
@@ -108,12 +109,9 @@ def get_default_skill_dirs() -> List[Path]:
     remote_cache = get_cache_dir() / "remote-skills"
     if remote_cache.exists() and remote_cache.is_dir():
         try:
-            from .remote import cached_skill_dir
+            from .remote import default_remote_skill_dirs
 
-            for source_dir in remote_cache.iterdir():
-                current = cached_skill_dir(source_dir)
-                if current is not None and current not in dirs:
-                    dirs.append(current)
+            dirs.extend(default_remote_skill_dirs(remote_cache))
         except OSError:
             pass
 
@@ -154,19 +152,19 @@ def discover_skills(
             if path.exists() and path.is_dir():
                 all_dirs.append(path)
 
-    # Add default directories
-    if include_defaults:
-        all_dirs.extend(get_default_skill_dirs())
-
-    # Add remote sources last (lowest precedence; local always wins).
-    # Lazy import keeps zero cost when no remote sources are configured.
+    # Refresh explicit sources before reading the default cache selection.
+    remote_dirs = []
     if sources:
         try:
             from .remote import fetch_remote_skill_dirs
 
-            all_dirs.extend(fetch_remote_skill_dirs(sources))
+            remote_dirs = fetch_remote_skill_dirs(sources)
         except Exception as exc:  # noqa: BLE001 - never break local discovery
             logger.warning("Skipping remote skill sources: %s", exc)
+
+    if include_defaults:
+        all_dirs.extend(get_default_skill_dirs())
+    all_dirs.extend(remote_dirs)
 
     # Remove duplicates while preserving order
     seen = set()

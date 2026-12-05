@@ -137,12 +137,6 @@ class SkillsHandler:
         if skill_dir.exists():
             raise ValueError(f"Directory already exists: {skill_dir}")
         
-        # Create directory structure
-        skill_dir.mkdir(parents=True)
-        (skill_dir / "scripts").mkdir()
-        (skill_dir / "references").mkdir()
-        (skill_dir / "assets").mkdir()
-        
         # Set defaults
         author = author or "user"
         license = license or "Apache-2.0"
@@ -166,6 +160,26 @@ class SkillsHandler:
             )
             if self.verbose and use_ai and not template:
                 print("⚠ No API key found, using template")
+
+        from praisonaiagents.skills.models import ParseError, ValidationError
+        from praisonaiagents.skills.parser import _properties_from_metadata, parse_frontmatter
+        from praisonaiagents.skills.validator import validate_metadata
+
+        try:
+            metadata, body = parse_frontmatter(skill_md_content)
+            _properties_from_metadata(metadata, skill_dir)
+        except (ParseError, ValidationError, TypeError, OverflowError) as exc:
+            raise ValueError(f"Invalid skill template: {exc}") from exc
+        errors = validate_metadata(metadata, skill_dir)
+        if not body:
+            errors.append("Skill instructions are empty")
+        if errors:
+            raise ValueError("; ".join(errors))
+
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "scripts").mkdir()
+        (skill_dir / "references").mkdir()
+        (skill_dir / "assets").mkdir()
         
         (skill_dir / "SKILL.md").write_text(skill_md_content, encoding="utf-8")
         

@@ -15,16 +15,66 @@ def test_create_validate_and_install_collection(tmp_path, monkeypatch):
     skills = collection / "skills"
     skills.mkdir(parents=True)
     runner = CliRunner()
+    description = "Example: handle structured input --- including delimiters"
     made = runner.invoke(app, ["create", "portable", "--output-dir", str(skills),
-                               "--description", "Example: handle structured input"])
+                               "--description", description])
     assert made.exit_code == 0, made.output
     source = skills / "portable"
+    from praisonaiagents.skills.parser import read_properties
+
+    assert read_properties(source).description == description
     for args in ([str(source)], ["--path", str(source)]):
         checked = runner.invoke(app, ["validate", *args])
         assert checked.exit_code == 0, checked.output
     installed = runner.invoke(app, ["install", str(collection), "--dest", str(tmp_path / "installed")])
     assert installed.exit_code == 0, installed.output
     assert (tmp_path / "installed" / "portable" / "SKILL.md").is_file()
+
+
+def test_create_rejects_overlong_description_before_writing(tmp_path):
+    result = CliRunner().invoke(app, [
+        "create", "example", "--output-dir", str(tmp_path), "--description", "a" * 1025,
+    ])
+    assert result.exit_code == 1, result.output
+    assert "1024 character limit" in result.output
+    assert not (tmp_path / "example").exists()
+
+
+def test_create_rejects_ai_metadata_that_cannot_load(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        SkillsHandler,
+        "_generate_skill_content_with_ai",
+        lambda *_: {"skill_md": "---\nname: example\ndescription: Example\nuse-count: .inf\n---\nInstructions.\n"},
+    )
+    result = CliRunner().invoke(app, ["create", "example", "--output-dir", str(tmp_path), "--ai"])
+    assert result.exit_code == 1, result.output
+    assert "infinity" in result.output
+    assert not (tmp_path / "example").exists()
+
+
+def test_sync_reports_successful_and_failed_sources(monkeypatch, tmp_path):
+    import praisonaiagents.skills as skills
+    from praisonai_code.cli.commands import skills as commands
+
+    location = tmp_path / "first"
+    location.mkdir()
+    (location / "SKILL.md").write_text(
+        "---\nname: first\ndescription: Sample\n---\nInstructions.\n", encoding="utf-8",
+    )
+
+    def fetch(sources, *, strict):
+        assert strict
+        if sources == ["unavailable"]:
+            raise ValueError("Remote unavailable")
+        return [location]
+
+    monkeypatch.setattr(skills, "fetch_remote_skill_dirs", fetch)
+    monkeypatch.setattr(commands, "_load_configured_skill_sources", lambda: ["working", "unavailable"])
+    result = CliRunner().invoke(app, ["sync"])
+    assert result.exit_code == 1, result.output
+    assert "Source 1 refreshed" in result.output
+    assert "Source 2 could not be refreshed" in result.output
+    assert "Synced 1 skill(s)" in result.output
 
 
 @pytest.mark.parametrize("name", ["123-skill", "class"])
