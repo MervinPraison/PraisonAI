@@ -19,6 +19,23 @@ runner = CliRunner()
 class TestConnectorsCatalog:
     """Built-in official remote MCP connector catalog invariants."""
 
+    @pytest.mark.parametrize(
+        "replacement, message",
+        [({}, "Duplicate"), ({"auth": "unexpected"}, "Unsupported"), ({"transport": "stdio"}, "Unsupported")],
+    )
+    def test_invalid_packaged_snapshot_fails_at_ingestion(self, tmp_path, monkeypatch, replacement, message):
+        from importlib.resources import files
+        from praisonai_mcp.connect import connectors_catalog
+
+        resource = files("praisonai_mcp.connect").joinpath("connector-presets.json")
+        snapshot = json.loads(resource.read_text(encoding="utf-8"))
+        entry = snapshot["connectors"][0]
+        snapshot["connectors"] = [entry, dict(entry)] if not replacement else [{**entry, **replacement}]
+        (tmp_path / resource.name).write_text(json.dumps(snapshot), encoding="utf-8")
+        monkeypatch.setattr(connectors_catalog, "files", lambda _package: tmp_path)
+        with pytest.raises(ValueError, match=message):
+            connectors_catalog._load_catalog()
+
     def test_packaged_snapshot_preserves_catalog_contract(self):
         from importlib.resources import files
         from praisonai_mcp.connect import connectors_catalog

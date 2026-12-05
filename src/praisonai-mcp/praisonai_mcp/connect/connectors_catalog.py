@@ -27,13 +27,17 @@ def _load_catalog() -> Dict[str, ConnectorEntry]:
     snapshot = json.loads(resource.read_text(encoding="utf-8"))
     if snapshot["schema_version"] != 1:
         raise ValueError("Unsupported bundled connector catalog version")
-    entries = {
-        item["id"]: ConnectorEntry(
-            id=item["id"], label=item["label"], url=item["url"],
+    entries = {}
+    for item in snapshot["connectors"]:
+        connector_id = item["id"]
+        if connector_id in entries:
+            raise ValueError(f"Duplicate bundled connector ID: {connector_id}")
+        if item["transport"] != "streamable-http" or item["auth"] not in ("none", "oauth"):
+            raise ValueError(f"Unsupported transport or authentication for bundled connector: {connector_id}")
+        entries[connector_id] = ConnectorEntry(
+            id=connector_id, label=item["label"], url=item["url"],
             oauth=item["auth"] == "oauth", docs_url=item["docs_url"],
         )
-        for item in snapshot["connectors"]
-    }
     catalog = {name: entries.pop(name) for name in _LEGACY_ORDER if name in entries}
     catalog.update(entries)
     return catalog
