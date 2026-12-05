@@ -77,6 +77,24 @@ def test_sync_reports_successful_and_failed_sources(monkeypatch, tmp_path):
     assert "Synced 1 skill(s)" in result.output
 
 
+def test_project_skill_ref_takes_precedence_over_global_source(monkeypatch, tmp_path):
+    from praisonai_code.cli.commands.skills import _load_configured_skill_sources
+    from praisonaiagents import paths
+
+    project = tmp_path / "project"
+    project.mkdir()
+    global_config = tmp_path / "config.yaml"
+    url = "https://example.org/skills.git"
+    global_config.write_text(f"skills:\n  urls: [{url}]\n", encoding="utf-8")
+    (project / "praisonai.yaml").write_text(
+        f"skills:\n  sources:\n    - url: {url}\n      ref: stable\n", encoding="utf-8",
+    )
+    monkeypatch.chdir(project)
+    monkeypatch.setattr(paths, "get_config_path", lambda: global_config)
+
+    assert _load_configured_skill_sources() == [{"url": url, "ref": "stable"}]
+
+
 @pytest.mark.parametrize("name", ["123-skill", "class"])
 def test_template_with_script_uses_valid_function_name(tmp_path, name):
     path = Path(SkillsHandler(verbose=False).create_skill(

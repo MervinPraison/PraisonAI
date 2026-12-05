@@ -393,7 +393,11 @@ def _load_configured_skill_sources():
     seen = set()
     for path in candidates:
         for src in _extract(path):
-            key = src if isinstance(src, str) else repr(src)
+            if isinstance(src, dict) and isinstance(src.get("url"), str):
+                ref = src.get("ref")
+                key = src["url"] if ref is None or isinstance(ref, str) else repr(src)
+            else:
+                key = src if isinstance(src, str) else repr(src)
             if key not in seen:
                 seen.add(key)
                 ordered.append(src)
