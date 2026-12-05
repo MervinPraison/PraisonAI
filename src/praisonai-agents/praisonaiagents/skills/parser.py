@@ -42,15 +42,19 @@ def parse_frontmatter(content: str) -> Tuple[dict, str]:
     Raises:
         ParseError: If frontmatter is missing or invalid
     """
-    if not content.startswith("---"):
+    lines = content.splitlines(keepends=True)
+    if not lines or lines[0].rstrip(" \t\r\n") != "---":
         raise ParseError("SKILL.md must start with YAML frontmatter (---)")
 
-    parts = content.split("---", 2)
-    if len(parts) < 3:
+    end = next(
+        (index for index in range(1, len(lines)) if lines[index].rstrip(" \t\r\n") == "---"),
+        None,
+    )
+    if end is None:
         raise ParseError("SKILL.md frontmatter not properly closed with ---")
 
-    frontmatter_str = parts[1]
-    body = parts[2].strip()
+    frontmatter_str = "".join(lines[1:end])
+    body = "".join(lines[end + 1:]).strip()
 
     try:
         metadata = _parse_yaml(frontmatter_str)
@@ -113,7 +117,10 @@ def read_properties(skill_dir: Path) -> SkillProperties:
 
     content = skill_md.read_text(encoding="utf-8")
     metadata, _ = parse_frontmatter(content)
+    return _properties_from_metadata(metadata, skill_dir)
 
+
+def _properties_from_metadata(metadata: dict, skill_dir: Path) -> SkillProperties:
     if "name" not in metadata:
         raise ValidationError("Missing required field in frontmatter: name")
     if "description" not in metadata:

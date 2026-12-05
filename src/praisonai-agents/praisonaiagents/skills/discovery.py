@@ -4,11 +4,61 @@ import logging
 from pathlib import Path
 from typing import List, Optional
 
-from .parser import find_skill_md, read_properties
-from .models import SkillProperties
+from .parser import _properties_from_metadata, find_skill_md, parse_frontmatter, read_properties
+from .models import ParseError, SkillProperties, ValidationError
 from ..paths import get_skills_dir, get_project_data_dir, get_cache_dir
 
 logger = logging.getLogger(__name__)
+
+
+def skill_source_dirs(root: Path) -> List[Path]:
+    """Find a single skill, immediate child skills, or a repository's skills/ collection."""
+    if find_skill_md(root) is not None:
+        return [root]
+    directories = [item for item in sorted(root.iterdir()) if item.is_dir() and find_skill_md(item)]
+    collection = root / "skills"
+    if collection.is_dir() and collection not in directories:
+        directories.extend(
+            item for item in sorted(collection.iterdir()) if item.is_dir() and find_skill_md(item)
+        )
+    return directories
+
+
+def validated_skill_source(root: Path) -> List[tuple[str, Path]]:
+    """Validate every skill in an explicit installation source before copying it."""
+    import os
+
+    from .validator import validate_metadata
+
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError(f"Expected a skill directory: {root}")
+    skills = []
+    seen = set()
+    for directory in skill_source_dirs(root):
+        if directory.is_symlink() or (directory.parent != root and directory.parent.is_symlink()):
+            raise ValueError(f"Symbolic link in skill source: {directory}")
+        for parent, subdirs, files in os.walk(directory):
+            for name in subdirs + files:
+                path = Path(parent) / name
+                if path.is_symlink() or (not path.is_dir() and not path.is_file()):
+                    raise ValueError(f"Unsupported file in skill source: {path}")
+        skill_file = find_skill_md(directory)
+        try:
+            metadata, _ = parse_frontmatter(skill_file.read_text(encoding="utf-8"))
+            props = _properties_from_metadata(metadata, directory)
+        except (ParseError, ValidationError, TypeError, OverflowError) as exc:
+            raise ValueError(f"{skill_file}: {exc}") from exc
+        errors = validate_metadata(metadata, directory if directory != root else None)
+        if errors:
+            raise ValueError(f"{skill_file}: {'; '.join(errors)}")
+        name = props.name
+        if name.casefold() in seen:
+            raise ValueError(f"Duplicate skill name: {name}")
+        seen.add(name.casefold())
+        skills.append((name, directory))
+    if not skills:
+        raise ValueError(f"No SKILL.md found in {root}")
+    return skills
 
 
 def get_default_skill_dirs() -> List[Path]:
@@ -51,7 +101,7 @@ def get_default_skill_dirs() -> List[Path]:
         dirs.append(user_skills)
 
     # Remote skill cache populated by `praisonai skills sync` (declarative
-    # remote sources). Each source keeps a `current` alias pointing at its
+    # remote sources). Each source keeps a pointer to its
     # last-good versioned tree; adding those makes synced remote skills
     # discoverable by every agent without re-running install. Cheap: a couple
     # of `exists()` checks, no network and no YAML parsing. Lowest precedence
@@ -59,10 +109,9 @@ def get_default_skill_dirs() -> List[Path]:
     remote_cache = get_cache_dir() / "remote-skills"
     if remote_cache.exists() and remote_cache.is_dir():
         try:
-            for source_dir in remote_cache.iterdir():
-                current = source_dir / "current"
-                if current.exists() and current.is_dir() and current not in dirs:
-                    dirs.append(current)
+            from .remote import default_remote_skill_dirs
+
+            dirs.extend(default_remote_skill_dirs(remote_cache))
         except OSError:
             pass
 
@@ -103,19 +152,19 @@ def discover_skills(
             if path.exists() and path.is_dir():
                 all_dirs.append(path)
 
-    # Add default directories
-    if include_defaults:
-        all_dirs.extend(get_default_skill_dirs())
-
-    # Add remote sources last (lowest precedence; local always wins).
-    # Lazy import keeps zero cost when no remote sources are configured.
+    # Refresh explicit sources before reading the default cache selection.
+    remote_dirs = []
     if sources:
         try:
             from .remote import fetch_remote_skill_dirs
 
-            all_dirs.extend(fetch_remote_skill_dirs(sources))
+            remote_dirs = fetch_remote_skill_dirs(sources)
         except Exception as exc:  # noqa: BLE001 - never break local discovery
             logger.warning("Skipping remote skill sources: %s", exc)
+
+    if include_defaults:
+        all_dirs.extend(get_default_skill_dirs())
+    all_dirs.extend(remote_dirs)
 
     # Remove duplicates while preserving order
     seen = set()
@@ -126,36 +175,28 @@ def discover_skills(
             unique_dirs.append(d)
 
     skills = []
+    names = set()
 
     def _add_skill(item: Path) -> None:
-        # Check if this directory contains a SKILL.md
-        if find_skill_md(item) is None:
-            return
         try:
             props = read_properties(item)
         except Exception as exc:
             logger.warning("Skipping invalid skill %s: %s", item, exc)
             return
         # G9: log collisions so users can see which skill won
-        if any(p.name == props.name for p in skills):
+        if props.name in names:
             logger.info(
                 "Skill '%s' at %s shadowed by earlier entry (precedence).",
                 props.name, item,
             )
             return
         skills.append(props)
+        names.add(props.name)
 
     for parent_dir in unique_dirs:
-        # A returned dir may itself be a single skill (SKILL.md at its root,
-        # e.g. a remote repo cached as one skill) or a parent holding skill
-        # subdirectories. Handle both without double-counting.
-        if find_skill_md(parent_dir) is not None:
-            _add_skill(parent_dir)
-            continue
         try:
-            for item in parent_dir.iterdir():
-                if item.is_dir():
-                    _add_skill(item)
+            for item in skill_source_dirs(parent_dir):
+                _add_skill(item)
         except PermissionError as exc:
             logger.warning("Cannot read skills directory %s: %s", parent_dir, exc)
             continue

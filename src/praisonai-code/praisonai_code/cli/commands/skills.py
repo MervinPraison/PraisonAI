@@ -5,6 +5,8 @@ Provides skill management commands inspired by moltbot's skills CLI.
 Supports listing, checking eligibility, and managing skills.
 """
 
+from typing import Optional
+
 import typer
 
 app = typer.Typer(help="Skill management and inspection")
@@ -98,37 +100,57 @@ def skills_list(
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Show detailed info"),
 ):
     """List available skills."""
-    from praisonai_code._wrapper_bridge import run_wrapper_command
-    
-    argv = ['skills', 'list']
+    from ..features.skills import SkillsHandler
+
+    handler = SkillsHandler(verbose=not verbose)
+    entries = handler.list_skills()
     if verbose:
-        argv.append('--verbose')
-    
-    run_wrapper_command(argv, feature="skills")
+        for entry in entries:
+            typer.echo(f"{entry['name']}: {entry['description']} ({entry['path']})")
+        if not entries:
+            typer.echo("No skills found.")
+
+
+def _skill_argument(value: Optional[str], legacy_value: Optional[str], label: str) -> str:
+    if value and legacy_value and value != legacy_value:
+        raise typer.BadParameter(f"Provide one skill {label}.")
+    if not (value or legacy_value):
+        raise typer.BadParameter(f"Provide the skill {label}.")
+    return value or legacy_value
 
 
 @app.command("validate")
 def skills_validate(
-    path: str = typer.Argument(..., help="Skill directory path"),
+    path: Optional[str] = typer.Argument(None, help="Skill directory path"),
+    legacy_path: Optional[str] = typer.Option(None, "--path", help="Skill directory path"),
 ):
     """Validate a skill."""
-    from praisonai_code._wrapper_bridge import run_wrapper_command
-    
-    argv = ['skills', 'validate', path]
-    
-    run_wrapper_command(argv, feature="skills")
+    from ..features.skills import SkillsHandler
+
+    result = SkillsHandler().validate_skill(_skill_argument(path, legacy_path, "path"))
+    if not result["valid"]:
+        raise typer.Exit(1)
 
 
 @app.command("create")
 def skills_create(
-    name: str = typer.Argument(..., help="Skill name"),
+    name: Optional[str] = typer.Argument(None, help="Skill name"),
+    legacy_name: Optional[str] = typer.Option(None, "--name", help="Skill name"),
+    description: str = typer.Option("A custom skill", "--description"),
+    output_dir: Optional[str] = typer.Option(None, "--output-dir", "--output"),
+    template: bool = typer.Option(True, "--template/--ai", help="Start from a template or use an LLM"),
 ):
-    """Create a new skill."""
-    from praisonai_code._wrapper_bridge import run_wrapper_command
-    
-    argv = ['skills', 'create', name]
-    
-    run_wrapper_command(argv, feature="skills")
+    """Create a skill folder with a starter SKILL.md."""
+    from ..features.skills import SkillsHandler
+
+    try:
+        SkillsHandler().create_skill(
+            _skill_argument(name, legacy_name, "name"),
+            description=description, output_dir=output_dir, template=template,
+        )
+    except (OSError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
 
 
 @app.command("learn")
@@ -185,64 +207,54 @@ def skills_install(
     Git URL:     ``praisonai skills install https://github.com/org/repo``
     """
     import shutil
-    import subprocess
     import tempfile
     from pathlib import Path
 
     from praisonaiagents.paths import get_skills_dir
-    from praisonaiagents.skills import validate as validate_skill
+    from praisonaiagents.skills.discovery import validated_skill_source
+    from praisonaiagents.skills.remote import GitRemoteSkillSource
 
-    dest_root = Path(dest).expanduser() if dest else get_skills_dir()
-    dest_root.mkdir(parents=True, exist_ok=True)
+    destination = (Path(dest).expanduser() if dest else get_skills_dir()).resolve()
 
-    def _install_from_dir(src: Path) -> Path:
-        target = dest_root / src.name
-        if target.exists():
-            typer.echo(f"Error: {target} already exists; remove it first.", err=True)
-            raise typer.Exit(1)
-        shutil.copytree(src, target)
-        return target
+    def install_from(root: Path):
+        skills = validated_skill_source(root)
+        for name, directory in skills:
+            target = destination / name
+            if target.exists() or target.is_symlink():
+                raise ValueError(f"{target} already exists; remove it first.")
+            if destination.is_relative_to(directory.resolve()):
+                raise ValueError("The install destination must be outside the source skill.")
+        destination.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=destination, prefix=".skill-install-") as temp:
+            staging = Path(temp)
+            for name, directory in skills:
+                shutil.copytree(directory, staging / name, ignore=shutil.ignore_patterns(".git"))
+            installed = []
+            try:
+                for name, _ in skills:
+                    target = destination / name
+                    if target.exists() or target.is_symlink():
+                        raise ValueError(f"{target} already exists; remove it first.")
+                    (staging / name).rename(target)
+                    installed.append(target)
+            except (OSError, ValueError):
+                for target in installed:
+                    shutil.rmtree(target)
+                raise
+        for target in installed:
+            typer.echo(f"Installed: {target}")
 
-    src_path = Path(source).expanduser()
-    installed: Path
-    if source.startswith(("http://", "https://", "git@")):
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp) / "clone"
-            proc = subprocess.run(
-                ["git", "clone", "--depth=1", source, str(tmp_path)],
-                capture_output=True, text=True,
-            )
-            if proc.returncode != 0:
-                typer.echo(f"git clone failed: {proc.stderr.strip()}", err=True)
-                raise typer.Exit(1)
-            # If the clone contains a top-level SKILL.md, install as-is.
-            # Otherwise, install each direct subdirectory that looks like a skill.
-            if (tmp_path / "SKILL.md").exists():
-                installed = _install_from_dir(tmp_path)
-            else:
-                installed_any = False
-                for child in tmp_path.iterdir():
-                    if child.is_dir() and (child / "SKILL.md").exists():
-                        _install_from_dir(child)
-                        installed_any = True
-                if not installed_any:
-                    typer.echo("No SKILL.md found in clone.", err=True)
-                    raise typer.Exit(1)
-                typer.echo(f"Installed skills to {dest_root}")
-                return
-    elif src_path.exists() and src_path.is_dir():
-        installed = _install_from_dir(src_path)
-    else:
-        typer.echo(f"Unknown source (not a dir, not a URL): {source}", err=True)
-        raise typer.Exit(1)
-
-    errors = validate_skill(installed)
-    if errors:
-        typer.echo(f"Installed at {installed} but validation found issues:", err=True)
-        for e in errors:
-            typer.echo(f"  - {e}", err=True)
-        raise typer.Exit(1)
-    typer.echo(f"Installed: {installed}")
+    try:
+        if source.startswith(("http://", "https://", "git@", "file://")):
+            with tempfile.TemporaryDirectory() as temp:
+                root = Path(temp) / "repo"
+                GitRemoteSkillSource(source).checkout(root)
+                install_from(root)
+        else:
+            install_from(Path(source).expanduser())
+    except (OSError, ValueError) as exc:
+        typer.echo(f"Install failed: {exc}", err=True)
+        raise typer.Exit(1) from exc
 
 
 @app.command("add")
@@ -270,9 +282,10 @@ def skills_sync(
 ):
     """Force-refresh declarative remote skill sources into the local cache.
 
-    Syncs remote skills into a versioned cache under ~/.praisonai/cache so that
-    ``discover_skills`` (and every agent) picks up the latest without a manual
-    ``skills install``. Offline-safe: keeps the last-good cache on failure.
+    Updates each source independently and keeps its last usable cache on
+    failure. The last successful refresh for a URL selects its default
+    cached version. Set an explicit ref in config to keep that choice when
+    running sync from config again.
 
     Examples:
         praisonai skills sync https://github.com/org/skills-repo
@@ -282,7 +295,6 @@ def skills_sync(
         from praisonaiagents.skills import (
             fetch_remote_skill_dirs,
             discover_skills,
-            validate as validate_skill,
         )
     except ImportError as e:
         typer.echo(f"Error: {e}", err=True)
@@ -292,7 +304,13 @@ def skills_sync(
     if url:
         sources = [{"url": url, "ref": ref} if ref else url]
     else:
-        sources = _load_configured_skill_sources()
+        if ref:
+            raise typer.BadParameter("Pass the source URL when using --ref.")
+        try:
+            sources = _load_configured_skill_sources()
+        except ValueError as exc:
+            typer.echo(f"Sync failed: {exc}", err=True)
+            raise typer.Exit(1) from exc
 
     if not sources:
         typer.echo(
@@ -301,26 +319,30 @@ def skills_sync(
         )
         raise typer.Exit(1)
 
-    dirs = fetch_remote_skill_dirs(sources)
-    if not dirs:
-        typer.echo("Sync produced no skills (offline or empty source).", err=True)
-        raise typer.Exit(1)
-
-    # Re-use the canonical scanner so both layouts (skill-per-subdir and a
-    # single root-level skill) are handled and de-duplicated identically to
-    # normal discovery, instead of re-implementing the scan and double-counting.
-    skills = discover_skills([str(d) for d in dirs], include_defaults=False)
-
-    count = 0
-    for skill in skills:
-        errors = validate_skill(skill.path) if skill.path else ["missing path"]
-        if errors:
-            typer.echo(f"  ! {skill.name}: {'; '.join(errors)}", err=True)
+    dirs = []
+    failed = False
+    for number, source in enumerate(sources, start=1):
+        try:
+            source_dirs = fetch_remote_skill_dirs([source], strict=True)
+            if not source_dirs:
+                raise ValueError("No usable skills found")
+        except (OSError, ValueError) as exc:
+            typer.echo(f"Source {number} could not be refreshed: {exc}", err=True)
+            failed = True
         else:
-            count += 1
-            typer.echo(f"  ✓ {skill.name}")
-    typer.echo(f"Synced {count} skill(s) into the local cache.")
+            dirs.extend(source_dirs)
+            if len(sources) > 1:
+                typer.echo(f"Source {number} refreshed.")
 
+    skills = discover_skills([str(d) for d in dirs], include_defaults=False)
+    if not skills:
+        typer.echo("Sync produced no skills.", err=True)
+        raise typer.Exit(1)
+    for skill in skills:
+        typer.echo(f"  ✓ {skill.name}")
+    typer.echo(f"Synced {len(skills)} skill(s) into the local cache.")
+    if failed:
+        raise typer.Exit(1)
 
 def _load_configured_skill_sources():
     """Read skills.urls / skills.sources from PraisonAI config, if present.
@@ -344,13 +366,17 @@ def _load_configured_skill_sources():
             data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
         except Exception:
             return []
+        if not isinstance(data, dict):
+            raise ValueError(f"{path}: expected a configuration mapping")
         skills_cfg = data.get("skills") or {}
         if not isinstance(skills_cfg, dict):
             return []
         srcs = skills_cfg.get("urls") or skills_cfg.get("sources") or []
         if isinstance(srcs, str):
             srcs = [srcs]
-        return list(srcs)
+        if not isinstance(srcs, list):
+            raise ValueError(f"{path}: skills.urls or skills.sources must be a list or URL")
+        return srcs
 
     candidates = []
     cwd = Path.cwd()
@@ -367,7 +393,11 @@ def _load_configured_skill_sources():
     seen = set()
     for path in candidates:
         for src in _extract(path):
-            key = src if isinstance(src, str) else repr(src)
+            if isinstance(src, dict) and isinstance(src.get("url"), str):
+                ref = src.get("ref")
+                key = src["url"] if ref is None or isinstance(ref, str) else repr(src)
+            else:
+                key = src if isinstance(src, str) else repr(src)
             if key not in seen:
                 seen.add(key)
                 ordered.append(src)

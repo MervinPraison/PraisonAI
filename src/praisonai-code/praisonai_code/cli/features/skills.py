@@ -8,9 +8,17 @@ Provides CLI commands for managing Agent Skills:
 - prompt: Generate prompt XML for skills
 """
 
+import keyword
 import os
 from pathlib import Path
 from typing import Optional, List
+
+
+def _script_function_name(name: str) -> str:
+    identifier = name.replace("-", "_")
+    if identifier.isidentifier() and not keyword.iskeyword(identifier):
+        return identifier
+    return f"skill_{identifier}"
 
 
 class SkillsHandler:
@@ -120,24 +128,14 @@ class SkillsHandler:
         """
         # Validate name format
         import re
-        if not re.match(r'^[a-z][a-z0-9-]*[a-z0-9]$', name) and len(name) > 1:
-            if not re.match(r'^[a-z]$', name):
-                raise ValueError(
-                    f"Invalid skill name '{name}'. "
-                    "Must be lowercase, use hyphens, and not start/end with hyphen."
-                )
+        if len(name) > 64 or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name):
+            raise ValueError(f"Invalid skill name '{name}'. Use lowercase letters, digits, and hyphens.")
         
         base_dir = Path(output_dir or os.getcwd())
         skill_dir = base_dir / name
         
         if skill_dir.exists():
             raise ValueError(f"Directory already exists: {skill_dir}")
-        
-        # Create directory structure
-        skill_dir.mkdir(parents=True)
-        (skill_dir / "scripts").mkdir()
-        (skill_dir / "references").mkdir()
-        (skill_dir / "assets").mkdir()
         
         # Set defaults
         author = author or "user"
@@ -162,6 +160,26 @@ class SkillsHandler:
             )
             if self.verbose and use_ai and not template:
                 print("⚠ No API key found, using template")
+
+        from praisonaiagents.skills.models import ParseError, ValidationError
+        from praisonaiagents.skills.parser import _properties_from_metadata, parse_frontmatter
+        from praisonaiagents.skills.validator import validate_metadata
+
+        try:
+            metadata, body = parse_frontmatter(skill_md_content)
+            _properties_from_metadata(metadata, skill_dir)
+        except (ParseError, ValidationError, TypeError, OverflowError) as exc:
+            raise ValueError(f"Invalid skill template: {exc}") from exc
+        errors = validate_metadata(metadata, skill_dir)
+        if not body:
+            errors.append("Skill instructions are empty")
+        if errors:
+            raise ValueError("; ".join(errors))
+
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "scripts").mkdir()
+        (skill_dir / "references").mkdir()
+        (skill_dir / "assets").mkdir()
         
         (skill_dir / "SKILL.md").write_text(skill_md_content, encoding="utf-8")
         
@@ -200,7 +218,7 @@ class SkillsHandler:
     ) -> str:
         """Generate template SKILL.md content."""
         title = name.replace('-', ' ').title()
-        func_name = name.replace('-', '_')
+        func_name = _script_function_name(name)
         
         script_section = ""
         if include_script:
@@ -225,14 +243,21 @@ print(result)
 ```
 """
         
+        import yaml
+
+        frontmatter = yaml.safe_dump(
+            {
+                "name": name,
+                "description": description,
+                "license": license,
+                "compatibility": compatibility,
+                "metadata": {"author": author, "version": "1.0"},
+            },
+            sort_keys=False,
+            allow_unicode=True,
+        ).rstrip()
         return f"""---
-name: {name}
-description: {description}
-license: {license}
-compatibility: {compatibility}
-metadata:
-  author: {author}
-  version: "1.0"
+{frontmatter}
 ---
 
 # {title}
@@ -254,7 +279,7 @@ Describe how to use this skill.
     
     def _generate_template_script(self, name: str, description: str) -> str:
         """Generate description-relevant scripts/skill.py content."""
-        func_name = name.replace('-', '_')
+        func_name = _script_function_name(name)
         
         # Analyze description to generate relevant code
         desc_lower = description.lower()

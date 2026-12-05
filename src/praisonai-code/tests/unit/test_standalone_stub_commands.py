@@ -60,7 +60,6 @@ def test_run_wrapper_command_exits_one_without_traceback(monkeypatch):
         ("workflow", ["list"]),
         ("registry", ["list"]),
         ("memory", ["show"]),
-        ("skills", ["list"]),
         ("hooks", ["list"]),
         ("eval", ["accuracy", "agent", "--input", "x", "--expected", "y"]),
         ("package", ["list"]),
@@ -94,6 +93,7 @@ def test_stub_command_no_traceback_standalone(monkeypatch, module_name, argv):
 
 @pytest.mark.parametrize("module_name,argv", [
     ("rules", ["list"]),
+    ("skills", ["list"]),
 ])
 def test_natively_migrated_commands_work_without_the_wrapper(
     monkeypatch, tmp_path, module_name, argv
