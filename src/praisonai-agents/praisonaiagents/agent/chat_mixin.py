@@ -46,6 +46,14 @@ _stream_traced_agent = contextvars.ContextVar("praisonai_stream_traced_agent", d
 _native_call_options = contextvars.ContextVar("praisonai_native_call_options", default=None)
 
 
+def _mark_stream_committed(exc):
+    """Mark a streaming error as raised after the turn committed work."""
+    try:
+        exc._praisonai_stream_committed = True
+    except Exception:
+        logger.debug("Could not mark the streaming error as committed", exc_info=True)
+
+
 @contextlib.contextmanager
 def _bind_native_call_options(agent, tool_choice, seed):
     token = _native_call_options.set((agent, tool_choice or getattr(agent, '_yaml_tool_choice', None), seed))
@@ -6553,6 +6561,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # Rollback chat history on error
                     self._rollback_chat_history_to(chat_history_length)
                     logger.error(f"Custom LLM streaming error: {e}")
+                    if response_content:
+                        # Text already reached the caller: never replay the turn.
+                        _mark_stream_committed(e)
                     raise
                     
             else:
@@ -6627,6 +6638,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 # (emitter, start) of an llm_request with no llm_response yet,
                 # so a failed stream still closes its trace pair (F-11).
                 _open_llm_call = None
+                # Commit points of this turn: once text has been yielded or a
+                # tool has run locally, a failure must not replay the turn.
+                _yielded_text = False
+                _tools_ran = False
                 try:
                     # Check if OpenAI client is available
                     if self._openai_client is None:
@@ -6763,6 +6778,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             # debounced).
                             active_stream["text"] = response_text
                             self._persist_assistant_delta(response_text)
+                            _yielded_text = True
                             yield chunk_content
                         
                         # Handle tool calls (accumulate but don't yield as chunks)
@@ -6892,6 +6908,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                             else {}
                                         )
                                         _tool_started = time_module.perf_counter()
+                                        _tools_ran = True
                                         try:
                                             tool_result = executor(
                                                 tool_call['function']['name'],
@@ -7051,6 +7068,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     # (Issue #5407, debounced).
                                     active_stream["text"] = followup_text
                                     self._persist_assistant_delta(followup_text)
+                                    _yielded_text = True
                                     yield piece
                             if _followup_usage is not None:  # the follow-up is billed too (F-08)
                                 self._record_llm_usage(*self._extract_llm_usage(_followup_usage))
@@ -7130,9 +7148,19 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             finish_reason="error",
                             response_content=str(e),
                         )
+                    logger.error(f"OpenAI streaming error: {e}")
+                    if _tools_ran or _yielded_text:
+                        # The turn has committed work: tools ran locally or
+                        # text reached the caller. Replaying it through chat()
+                        # would re-run side-effecting tools and duplicate the
+                        # streamed text, so surface the error instead. Tool
+                        # turns that really ran stay in history.
+                        if not _tools_ran:
+                            self._rollback_chat_history_to(chat_history_length)
+                        _mark_stream_committed(e)
+                        raise
                     # Rollback chat history on error
                     self._rollback_chat_history_to(chat_history_length)
-                    logger.error(f"OpenAI streaming error: {e}")
                     # Fall back to simulated streaming
                     response = self._stream_fallback_chat(prompt, kwargs, e)
                     if response:
@@ -7154,7 +7182,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         except Exception as e:
             # Restore verbose mode on any error
             self.verbose = original_verbose
-            if getattr(e, '_praisonai_stream_fallback_exhausted', False):
+            if (getattr(e, '_praisonai_stream_fallback_exhausted', False)
+                    or getattr(e, '_praisonai_stream_committed', False)):
                 # The inner fallback already ran chat() and it failed too.
                 # Running it a second time would only bury the streaming
                 # error one level deeper; surface the chained failure as-is.
@@ -7183,6 +7212,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         cause is not lost.
         """
         import inspect
+
+        # A turn that already ran a tool or yielded text must never be
+        # replayed, whatever the error type.
+        if getattr(streaming_error, '_praisonai_stream_committed', False):
+            raise streaming_error
 
         # Replay-safety gate (#3860): reissuing chat() after a streaming failure
         # is still a provider replay. When the turn exposes tools and the
