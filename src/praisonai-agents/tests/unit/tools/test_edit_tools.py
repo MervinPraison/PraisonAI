@@ -727,9 +727,13 @@ class TestPostEditDiagnostics:
 class TestPostEditFormat:
     """Post-edit formatting hook, symmetric to post-edit diagnostics."""
 
-    def test_off_mode_is_default_and_never_formats(self, tmp_path, monkeypatch):
-        # Default mode is "off": no formatter command is ever resolved or run.
-        editor = EditTools()
+    def test_auto_mode_is_default(self):
+        assert EditTools()._post_edit_format == "auto"
+        assert EditTools(post_edit_format=None)._post_edit_format == "auto"
+
+    def test_off_mode_never_formats(self, tmp_path, monkeypatch):
+        # "off": no formatter command is ever resolved or run.
+        editor = EditTools(post_edit_format="off")
         assert editor._post_edit_format == "off"
 
         called = {"resolve": False, "apply": False}
@@ -864,6 +868,94 @@ class TestPostEditFormat:
         cmd = editor._format_command(str(tmp_path / "a.py"))
         assert cmd is not None
         assert cmd[0] == "local"
+
+    @staticmethod
+    def _all_on_path(monkeypatch):
+        # Deterministic: every formatter binary "exists" regardless of host PATH.
+        import shutil
+        monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/" + name)
+
+    def test_auto_without_marker_is_noop(self, tmp_path, monkeypatch):
+        # No project marker: nothing is imposed, even with formatters on PATH.
+        self._all_on_path(monkeypatch)
+        editor = EditTools(root=str(tmp_path))
+        for name in ("a.py", "a.ts", "a.go", "a.rs", "a.md"):
+            assert editor._format_command(str(tmp_path / name)) is None
+
+    def test_auto_without_marker_edit_is_byte_identical(self, tmp_path, monkeypatch):
+        self._all_on_path(monkeypatch)
+        import subprocess
+
+        def _never(*a, **k):
+            raise AssertionError("formatter must not run without a marker")
+
+        monkeypatch.setattr(subprocess, "run", _never)
+        editor = EditTools(root=str(tmp_path), post_edit_diagnostics="off")
+        p = tmp_path / "a.py"
+        _write(p, "x=1\n")
+        assert "Success" in editor.edit_file(str(p), "x=1", "x=2")
+        assert _read(p) == "x=2\n"
+
+    @pytest.mark.parametrize("marker,content,name,expected", [
+        ("ruff.toml", "", "a.py", "ruff"),
+        ("pyproject.toml", "[tool.ruff]\nline-length = 88\n", "a.py", "ruff"),
+        ("pyproject.toml", "[tool.black]\n", "a.py", "black"),
+        ("pyproject.toml", "[tool.ruff.lint]\n[tool.black]\n", "a.py", "black"),
+        ("pyproject.toml", "[tool.ruff.format]\n[tool.black]\n", "a.py", "ruff"),
+        ("biome.json", "{}", "a.ts", "biome"),
+        ("biome.jsonc", "{}", "a.json", "biome"),
+        ("go.mod", "module x\n", "a.go", "gofmt"),
+        ("rustfmt.toml", "", "a.rs", "rustfmt"),
+    ])
+    def test_auto_marker_selects_formatter(self, tmp_path, monkeypatch,
+                                           marker, content, name, expected):
+        self._all_on_path(monkeypatch)
+        (tmp_path / marker).write_text(content)
+        sub = tmp_path / "pkg"
+        sub.mkdir()
+        target = str(sub / name)
+        cmd = EditTools(root=str(tmp_path))._format_command(target)
+        assert cmd is not None
+        assert cmd[0] == expected
+        assert cmd[1][-1] == target
+
+    def test_pyproject_without_formatter_is_noop(self, tmp_path, monkeypatch):
+        self._all_on_path(monkeypatch)
+        (tmp_path / "pyproject.toml").write_text("[project]\nname = 'x'\n")
+        assert EditTools(root=str(tmp_path))._format_command(
+            str(tmp_path / "a.py")) is None
+
+    def test_cargo_edition_is_passed_to_rustfmt(self, tmp_path, monkeypatch):
+        self._all_on_path(monkeypatch)
+        (tmp_path / "Cargo.toml").write_text('[package]\nedition = "2021"\n')
+        cmd = EditTools(root=str(tmp_path))._format_command(str(tmp_path / "a.rs"))
+        assert cmd[1][:4] == ["rustfmt", "--quiet", "--edition", "2021"]
+
+    def test_marker_walk_stops_at_root(self, tmp_path, monkeypatch):
+        # A marker above the configured root is not picked up.
+        self._all_on_path(monkeypatch)
+        (tmp_path / "ruff.toml").write_text("")
+        inner = tmp_path / "inner"
+        inner.mkdir()
+        editor = EditTools(root=str(inner))
+        assert editor._format_command(str(inner / "a.py")) is None
+
+    def test_marker_with_missing_binary_degrades_silently(self, tmp_path, monkeypatch):
+        import shutil
+        monkeypatch.setattr(shutil, "which", lambda _name: None)
+        (tmp_path / "biome.json").write_text("{}")
+        editor = EditTools(root=str(tmp_path), post_edit_diagnostics="off")
+        p = tmp_path / "a.ts"
+        _write(p, "let x=1\n")
+        assert editor._format_command(str(p)) is None
+        assert "Success" in editor.edit_file(str(p), "x=1", "x=2")
+        assert _read(p) == "let x=2\n"
+
+    def test_on_mode_falls_back_without_marker(self, tmp_path, monkeypatch):
+        self._all_on_path(monkeypatch)
+        editor = EditTools(root=str(tmp_path), post_edit_format="on")
+        assert editor._format_command(str(tmp_path / "a.py"))[0] == "ruff"
+        assert editor._format_command(str(tmp_path / "a.md"))[0] == "prettier"
 
     def test_failing_formatter_does_not_corrupt_baseline(self, tmp_path, monkeypatch):
         # A non-zero formatter exit (possibly leaving partial output) must NOT
