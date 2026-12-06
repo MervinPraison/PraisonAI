@@ -38,12 +38,21 @@ _DIAGNOSTICS_TIMEOUT = 10
 # per language, instead of on every edit.
 _LSP_MISSING_WARNED = set()
 
+# Project markers that declare a formatter (read as text, never executed).
+_PYPROJECT_RUFF_FORMAT = re.compile(r"^\s*\[\s*tool\.ruff\.format\s*\]", re.M)
+_PYPROJECT_BLACK = re.compile(r"^\s*\[\s*tool\.black\s*\]", re.M)
+_PYPROJECT_RUFF = re.compile(r"^\s*\[\s*tool\.ruff\s*[\].]", re.M)
+_CARGO_EDITION = re.compile(r'^\s*edition\s*=\s*"(\d{4})"', re.M)
+_BIOME_EXTS = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts",
+               ".json", ".jsonc", ".css")
+_MARKER_READ_LIMIT = 256 * 1024
+
 
 class EditTools:
     """Tools for file editing and patching operations."""
     
     def __init__(self, workspace=None, post_edit_diagnostics: str = "auto",
-                 post_edit_format: str = "off", formatters: Optional[dict] = None,
+                 post_edit_format: str = "auto", formatters: Optional[dict] = None,
                  root: Optional[str] = None):
         """Initialize EditTools with optional workspace containment.
         
@@ -69,10 +78,18 @@ class EditTools:
             post_edit_format: When to run a configured, language-appropriate
                 formatter on a file after a successful edit/patch, then persist
                 the formatted result. Mirrors ``post_edit_diagnostics``. One of:
-                - ``"off"`` (default): never run a formatter (zero overhead;
-                  byte-for-byte identical to the pre-existing behaviour).
-                - ``"auto"`` / ``"on"``: run a formatter if one is detected for
-                  the file type, otherwise silently skip.
+                - ``"auto"`` (default): run a formatter only when the enclosing
+                  project declares it (``ruff.toml`` / ``[tool.ruff]`` → ruff,
+                  ``[tool.black]`` → black, ``biome.json(c)`` → biome,
+                  ``rustfmt.toml`` / ``Cargo.toml`` → rustfmt, ``go.mod`` →
+                  gofmt). With no marker the edit is left byte-for-byte as
+                  written, so no formatter is ever imposed. Prettier is not
+                  marker-gated because it runs with ``--no-config`` (project
+                  config may load JS plugins) and so cannot match house style.
+                - ``"on"``: as ``"auto"``, then fall back to any formatter found
+                  on PATH for the file type (ruff/black, prettier, gofmt,
+                  rustfmt) even without a project marker.
+                - ``"off"``: never run a formatter (zero overhead).
                 Formatters are auto-detected by file type and silently skipped
                 when unavailable; a missing or failing formatter never fails the
                 edit (the edit still succeeds, just unformatted).
@@ -103,7 +120,7 @@ class EditTools:
             mode = "auto"
         self._post_edit_diagnostics = mode
 
-        fmt_mode = (post_edit_format or "off")
+        fmt_mode = (post_edit_format or "auto")
         if isinstance(fmt_mode, str):
             fmt_mode = fmt_mode.lower()
         if fmt_mode not in ("auto", "on", "off"):
@@ -521,13 +538,76 @@ class EditTools:
     # unformatted).
     # ------------------------------------------------------------------
 
-    def _format_command(self, safe_path: str) -> Optional[Tuple[str, List[str]]]:
-        """Resolve a (tool_name, argv) formatter for ``safe_path`` by extension.
+    def _detect_project_formatter(self, safe_path: str) -> Optional[Tuple[str, List[str]]]:
+        """Return the formatter the project around ``safe_path`` declares.
 
-        Honours any caller-supplied ``formatters`` override first, then falls
-        back to built-in defaults.  Returns ``None`` when no formatter is
-        configured for the file type or the executable is not installed, so the
-        caller can silently skip.  Lazy-imports ``shutil``.
+        Walks up from the file's directory, stopping at the configured root, a
+        ``.git`` boundary or the filesystem root, and returns the formatter
+        named by the nearest matching marker. Marker files are only read as
+        text; nothing in the project is executed. Returns ``None`` when no
+        marker declares a formatter for this file type.
+        """
+        ext = os.path.splitext(safe_path)[1].lower()
+        if ext not in (".py", ".pyi", ".go", ".rs") and ext not in _BIOME_EXTS:
+            return None
+
+        def _read(path: str) -> Optional[str]:
+            try:
+                with open(path, "r", encoding="utf-8", errors="replace") as f:
+                    return f.read(_MARKER_READ_LIMIT)
+            except OSError:
+                return None
+
+        directory = os.path.dirname(os.path.realpath(safe_path))
+        while True:
+            def has(name: str) -> bool:
+                return os.path.isfile(os.path.join(directory, name))
+
+            if ext in (".py", ".pyi"):
+                text = _read(os.path.join(directory, "pyproject.toml")) or ""
+                ruff_file = has("ruff.toml") or has(".ruff.toml")
+                if _PYPROJECT_RUFF_FORMAT.search(text):
+                    choice = "ruff"
+                elif _PYPROJECT_BLACK.search(text):
+                    choice = "black"
+                elif ruff_file or _PYPROJECT_RUFF.search(text):
+                    choice = "ruff"
+                else:
+                    choice = None
+                if choice == "ruff":
+                    return "ruff", ["ruff", "format", "--quiet", "--no-cache", safe_path]
+                if choice == "black":
+                    return "black", ["black", "--quiet", safe_path]
+            elif ext in _BIOME_EXTS:
+                if has("biome.json") or has("biome.jsonc"):
+                    return "biome", ["biome", "format", "--write", safe_path]
+            elif ext == ".go":
+                if has("go.mod"):
+                    return "gofmt", ["gofmt", "-w", safe_path]
+            elif ext == ".rs":
+                if has("rustfmt.toml") or has(".rustfmt.toml") or has("Cargo.toml"):
+                    argv = ["rustfmt", "--quiet"]
+                    match = _CARGO_EDITION.search(
+                        _read(os.path.join(directory, "Cargo.toml")) or "")
+                    if match:
+                        argv += ["--edition", match.group(1)]
+                    return "rustfmt", argv + [safe_path]
+
+            parent = os.path.dirname(directory)
+            if (directory == self._root or parent == directory
+                    or os.path.exists(os.path.join(directory, ".git"))):
+                return None
+            directory = parent
+
+    def _format_command(self, safe_path: str) -> Optional[Tuple[str, List[str]]]:
+        """Resolve a (tool_name, argv) formatter for ``safe_path``.
+
+        Honours any caller-supplied ``formatters`` override first, then the
+        formatter the project declares (see ``_detect_project_formatter``).
+        Only in ``"on"`` mode does it fall back to any formatter on PATH for
+        the file type.  Returns ``None`` when nothing applies or the executable
+        is not installed, so the caller can silently skip.  Lazy-imports
+        ``shutil``.
         """
         import shutil
 
@@ -559,6 +639,12 @@ class EditTools:
             argv = _materialise(list(argv_template))
             if _resolvable(argv[0]):
                 return tool_name, argv
+            return None
+
+        detected = self._detect_project_formatter(safe_path)
+        if detected and shutil.which(detected[1][0]):
+            return detected
+        if self._post_edit_format != "on":
             return None
 
         candidates: List[Tuple[str, List[str]]] = []
@@ -1699,7 +1785,7 @@ def search_files(directory: str, pattern: str,
 
 
 def create_edit_tools(workspace=None, post_edit_diagnostics: str = "auto",
-                      post_edit_format: str = "off",
+                      post_edit_format: str = "auto",
                       formatters: Optional[dict] = None,
                       root: Optional[str] = None) -> EditTools:
     """Create EditTools instance with optional workspace containment.
@@ -1709,8 +1795,8 @@ def create_edit_tools(workspace=None, post_edit_diagnostics: str = "auto",
         post_edit_diagnostics: Diagnostics mode ("auto"|"on"|"off"); see
             ``EditTools.__init__`` for details.
         post_edit_format: Formatter mode ("off"|"auto"|"on"); see
-            ``EditTools.__init__`` for details. Defaults to ``"off"`` for
-            backward compatibility.
+            ``EditTools.__init__`` for details. Defaults to ``"auto"``, which
+            formats only when the project declares a formatter.
         formatters: Optional ext -> ``(tool_name, argv_template)`` override map;
             see ``EditTools.__init__`` for details.
         root: Optional base directory confining path resolution when no
