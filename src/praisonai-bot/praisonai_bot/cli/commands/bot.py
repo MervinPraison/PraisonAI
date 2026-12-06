@@ -107,6 +107,7 @@ def bot_start(
     The config file contains platform, token, and agent settings all in one place.
     Resolution order when ``--config`` is not given:
     ``./bot.yaml`` (back-compat) → ``~/.praisonai/bot.yaml`` (canonical).
+    A config with several channels starts all of them, as ``gateway start`` does.
 
     Examples:
         praisonai bot start                              # auto-detect
