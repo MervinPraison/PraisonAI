@@ -98,3 +98,60 @@ def test_store_long_term_stamps_configured_user_id():
     assert memory._stamp_user_id(meta) == {"user_id": "other"}
     assert meta == {"user_id": "other"}
     assert Memory({"provider": "sqlite"})._stamp_user_id({"k": 1}) == {"k": 1}
+
+
+def _session_agent(session_id, model):
+    return Agent(
+        name="recall", instructions="Answer questions about the project.", llm=model,
+        memory=MemoryConfig(backend="sqlite", user_id="u1", session_id=session_id),
+        output="silent",
+    )
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("tier", ["short_term", "long_term"])
+def test_manual_memory_is_searchable_in_its_session(tier, use_async):
+    writer = _session_agent("alpha", ScriptedModel([]))
+    metadata = {"topic": "project"}
+    if use_async:
+        asyncio.run(writer.astore_memory(FACT, memory_type=tier, metadata=metadata))
+    else:
+        writer.store_memory(FACT, memory_type=tier, metadata=metadata)
+
+    reader = _session_agent("alpha", ScriptedModel([]))
+    records = asyncio.run(reader.asearch_memory("codename", memory_type=tier))
+    assert len(records) == 1
+    assert records[0]["metadata"]["topic"] == "project"
+    assert metadata == {"topic": "project"}
+    other = _session_agent("beta", ScriptedModel([]))
+    assert asyncio.run(other.asearch_memory("codename", memory_type=tier)) == []
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+def test_scoped_manual_memory_reaches_the_next_agent_turn(use_async):
+    writer = _session_agent("alpha", ScriptedModel([]))
+    model = ScriptedModel(["(answer)"])
+    reader = _session_agent("alpha", model)
+    if use_async:
+        asyncio.run(writer.astore_memory(FACT, memory_type="long_term"))
+        asyncio.run(reader.achat(QUESTION))
+    else:
+        writer.store_memory(FACT, memory_type="long_term")
+        reader.chat(QUESTION)
+    assert _sent_to_model(model, "BLUEHERON")
+
+
+@pytest.mark.asyncio
+async def test_native_async_store_preserves_explicit_scope():
+    from unittest.mock import create_autospec
+    from praisonaiagents.memory.protocols import AsyncMemoryProtocol
+
+    agent = _session_agent("alpha", ScriptedModel([]))
+    backend = create_autospec(AsyncMemoryProtocol, instance=True)
+    agent._memory_instance = backend
+    metadata = {"session_id": "beta", "topic": "project"}
+    await agent.astore_memory(FACT, memory_type="long_term", metadata=metadata)
+    backend.astore_long_term.assert_awaited_once_with(
+        FACT, {"user_id": "u1", "session_id": "beta", "topic": "project"}
+    )
+    assert metadata == {"session_id": "beta", "topic": "project"}
