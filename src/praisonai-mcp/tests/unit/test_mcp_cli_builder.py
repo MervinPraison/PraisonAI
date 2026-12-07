@@ -256,6 +256,37 @@ class TestMcpSyncSharedBuilder:
 
 
 class TestMcpRunSharedBuilder:
+    @pytest.mark.parametrize("transport", ["sse", "stdio"])
+    def test_run_remote_config(self, transport):
+        from typer.testing import CliRunner
+        from praisonai_code.cli.configuration.schema import ConfigSchema, MCPConfig, MCPRemoteConfig
+
+        url = "http://127.0.0.1:19459/mcp"
+        server = MCPRemoteConfig(url=url, headers={"X-Client": "docs"})
+        loader = MagicMock()
+        loader.load.return_value = ConfigSchema(mcp=MCPConfig(servers={"docs": server}))
+        output = _FakeOutput()
+        tools_server = MagicMock()
+        calls, patches = _record_mcp_init()
+
+        with patch.object(mcp_cli, "get_config_loader", return_value=loader), \
+             patch.object(mcp_cli, "get_output_controller", return_value=output), \
+             patch("praisonaiagents.mcp.ToolsMCPServer", tools_server), \
+             patches[0], patches[1], patches[2], patches[3]:
+            result = CliRunner().invoke(mcp_cli.app, ["run", "docs", "--transport", transport])
+
+        if transport == "sse":
+            assert result.exit_code == 0, result.exception
+            assert len(calls) == 1
+            assert calls[0][0] == url
+            assert calls[0][2]["headers"] == {"X-Client": "docs"}
+            tools_server.return_value.run_sse.assert_called_once_with(host="127.0.0.1", port=8080)
+        else:
+            assert result.exit_code == 1
+            assert ("error", "Remote MCP servers require --transport sse.") in output.messages
+            assert calls == []
+            tools_server.assert_not_called()
+
     def test_sse_mode_preserves_args_with_spaces_and_does_not_expand_env(self, monkeypatch):
         from praisonai_code.cli.configuration.schema import MCPLocalConfig
 

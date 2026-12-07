@@ -615,9 +615,16 @@ def mcp_run(
     if transport not in ("stdio", "sse"):
         output.print_error(f"Invalid transport: {transport}. Use 'stdio' or 'sse'")
         raise typer.Exit(1)
+
+    remote_config = configuration_schema().MCPRemoteConfig
+    is_remote = isinstance(server, remote_config)
+    if transport == "stdio" and is_remote:
+        output.print_error("Remote MCP servers require --transport sse.")
+        raise typer.Exit(1)
     
     output.print_info(f"Starting MCP server: {name}")
-    output.print(f"  Command: {server.command} {' '.join(server.args)}")
+    if not is_remote:
+        output.print(f"  Command: {server.command} {' '.join(server.args)}")
     output.print(f"  Transport: {transport}")
     
     if transport == "sse":
@@ -625,17 +632,13 @@ def mcp_run(
     
     import subprocess
     import os
-    import sys
     
     try:
-        cmd = [server.command] + server.args
-        
-        # Build environment
-        env = os.environ.copy()
-        if server.env:
-            env.update(server.env)
-        
         if transport == "stdio":
+            cmd = [server.command] + server.args
+            env = os.environ.copy()
+            env.update(server.env)
+
             # Run in stdio mode - pass through stdin/stdout
             output.print_info("Running in stdio mode. Press Ctrl+C to stop.")
             proc = subprocess.Popen(
@@ -667,7 +670,7 @@ def mcp_run(
                 from praisonaiagents.mcp import MCP
 
                 # Shared builder keeps arguments intact; expand_env stays False.
-                mcp = MCP.from_config(_server_entry(server, 60), name=name)
+                mcp = MCP.from_config(_server_entry(server, 60, remote_config), name=name)
                 
                 # Get tools and expose via SSE
                 tools = mcp.get_tools()
@@ -691,8 +694,11 @@ def mcp_run(
                     except Exception:
                         pass
     
-    except FileNotFoundError:
-        output.print_error(f"Command not found: {server.command}")
+    except FileNotFoundError as e:
+        if transport == "stdio":
+            output.print_error(f"Command not found: {server.command}")
+        else:
+            output.print_error(f"Failed to start server: {e}")
         raise typer.Exit(1)
     except KeyboardInterrupt:
         output.print_info("\nServer stopped.")
