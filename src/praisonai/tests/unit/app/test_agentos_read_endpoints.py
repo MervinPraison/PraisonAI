@@ -294,3 +294,59 @@ class TestWebSocketStreaming:
             ws.send_json({"message": "hi"})
             assert ws.receive_json() == {"delta": "x"}
         assert closed.wait(5)
+
+
+def _sse_frames(response):
+    import json
+
+    assert response.headers["content-type"].startswith("text/event-stream")
+    return [
+        json.loads(line[len("data: "):])
+        for line in response.text.splitlines()
+        if line.startswith("data: ")
+    ]
+
+
+class TestHttpSseStreaming:
+    """POST /chat/stream is the SSE twin of the WebSocket route: same frames."""
+
+    def test_iter_stream_agent_sends_deltas_then_done(self):
+        client = _client(agents=[StreamingAgent("assistant")])
+        resp = client.post("/api/chat/stream", json={"message": "hi"})
+        assert resp.status_code == 200
+        assert _sse_frames(resp) == [{"delta": "he"}, {"delta": "llo"}, {"done": True}]
+
+    def test_guardrailed_agent_is_not_streamed(self):
+        agent = StreamingAgent("assistant")
+        agent.guardrail = lambda output: (True, output)
+        client = _client(agents=[agent])
+        resp = client.post("/api/chat/stream", json={"message": "hi"})
+        assert _sse_frames(resp) == [{"response": "echo:hi"}, {"done": True}]
+
+    def test_stream_error_is_reported(self):
+        class Broken(StreamingAgent):
+            def iter_stream(self, message):
+                yield "partial"
+                raise RuntimeError("boom")
+
+        client = _client(agents=[Broken("assistant")])
+        resp = client.post("/api/chat/stream", json={"message": "hi"})
+        assert _sse_frames(resp) == [{"delta": "partial"}, {"error": "boom"}]
+
+    def test_unknown_agent_is_404(self):
+        client = _client(agents=[StreamingAgent("assistant")])
+        resp = client.post("/api/chat/stream", json={"message": "hi", "agent_name": "ghost"})
+        assert resp.status_code == 404
+
+    def test_configured_key_is_enforced(self):
+        from praisonaiagents import AgentOSConfig
+
+        os_ = AgentOS(agents=[StreamingAgent("assistant")], config=AgentOSConfig(api_key="secret"))
+        client = TestClient(os_.get_app())
+        assert client.post("/api/chat/stream", json={"message": "hi"}).status_code == 401
+        resp = client.post(
+            "/api/chat/stream",
+            json={"message": "hi"},
+            headers={"Authorization": "Bearer secret"},
+        )
+        assert _sse_frames(resp)[-1] == {"done": True}
