@@ -2030,7 +2030,8 @@ def run_main(
             # Profiling for YAML file execution
             file_permissions = _parse_permissions(allow, deny, permissions, permission_default)
             _, _, file_permissions, _ = _apply_config_defaults(None, None, file_permissions)
-            _run_from_file_profiled(
+            _run_yaml_with_output(
+                _run_from_file_profiled,
                 target,
                 model=model,
                 framework=framework,
@@ -2087,7 +2088,8 @@ def run_main(
             file_permissions = _parse_permissions(allow, deny, permissions, permission_default)
             _, _, file_permissions, _ = _apply_config_defaults(None, None, file_permissions)
             # Run from file
-            _run_from_file(
+            _run_yaml_with_output(
+                _run_from_file,
                 run_target,
                 model=model,
                 framework=framework,
@@ -2145,6 +2147,29 @@ def run_main(
                 append_system_prompt=resolved_append_prompt,
                 image=image,
             )
+
+
+def _run_yaml_with_output(runner, file_path: str, *, output_mode: Optional[str], **kwargs):
+    """Reserve stdout for one JSON outcome while the legacy YAML runner prints."""
+    if output_mode != "json" or get_output_controller().mode in (
+        OutputMode.QUIET, OutputMode.STREAM_JSON,
+    ):
+        return runner(file_path, output_mode=output_mode, **kwargs)
+
+    import sys
+    from contextlib import redirect_stdout
+
+    try:
+        with redirect_stdout(sys.stderr):
+            result = runner(file_path, output_mode=output_mode, **kwargs)
+    except (typer.Exit, SystemExit):
+        _emit_json_outcome(True, "failed", None)
+        raise
+    except Exception as error:
+        typer.echo(str(error), err=True)
+        _emit_json_outcome(True, "failed", None)
+        raise typer.Exit(1) from error
+    _emit_json_outcome(True, "ok", result)
 
 
 def _run_from_file(
@@ -2296,6 +2321,7 @@ def _run_from_file(
         if result:
             if not output.is_json_mode:
                 output.print_success("Run completed")
+        return result
     
     except typer.Exit:
         # A deliberate non-zero exit (e.g. a classified run failure) must
@@ -3047,6 +3073,7 @@ def _run_from_file_profiled(
     # profiling output so the profile is still shown).
     if not _run_succeeded(result):
         _report_run_failure(get_output_controller())
+    return result
 
 
 def _wire_subagent_delegation(
