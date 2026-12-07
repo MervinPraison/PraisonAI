@@ -11,6 +11,9 @@ import logging
 import os
 import platform
 import re
+import subprocess
+import sys
+import tempfile
 from typing import Any, Dict, Optional
 
 logger = logging.getLogger(__name__)
@@ -37,6 +40,53 @@ def service_config_path(config_path: str) -> str:
     if _UNSAFE_SERVICE_PATH.search(abs_path):
         raise ValueError(f"Config path cannot be used in a service file: {abs_path!r}")
     return abs_path
+
+
+# Interpreters under these paths are caches that ``uvx`` / ``pipx run`` delete.
+_DISPOSABLE_PYTHON_MARKERS = ("/.cache/uv/", "/uv/cache/", "/pipx/.cache/")
+
+
+def service_python() -> str:
+    """Interpreter the service runs: the one running the installer.
+
+    A ``python3`` on PATH may be a different interpreter without the package.
+    """
+    return sys.executable
+
+
+def check_service_python(config_path: str) -> Optional[str]:
+    """Return an error if the service interpreter would fail at boot, else None."""
+    python = service_python()
+    if not python:
+        return "Cannot determine the Python interpreter for the service."
+    norm = os.path.abspath(python).replace("\\", "/")
+    tmp_dirs = {os.path.abspath(tempfile.gettempdir()), os.path.realpath(tempfile.gettempdir())}
+    in_tmp = any(norm.startswith(t.replace("\\", "/").rstrip("/") + "/") for t in tmp_dirs)
+    if in_tmp or any(m in norm for m in _DISPOSABLE_PYTHON_MARKERS):
+        return (
+            f"Refusing to install a service that runs a temporary interpreter ({python}); "
+            "it can be deleted after this session. Install praisonai-bot into a "
+            "persistent environment (for example a virtualenv or `pipx install`) "
+            "and run the install command from there."
+        )
+    # The service gets no PYTHONPATH and starts in the config's folder.
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    cwd = os.path.dirname(os.path.abspath(config_path))
+    try:
+        proc = subprocess.run(
+            [python, "-c", "import praisonai_bot"],
+            env=env, cwd=cwd if os.path.isdir(cwd) else None,
+            capture_output=True, timeout=60,
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return f"Cannot run the service interpreter {python}: {e}"
+    if proc.returncode != 0:
+        return (
+            f"{python} cannot import praisonai_bot without PYTHONPATH, so the service "
+            f"would fail at boot. Install it with `{python} -m pip install praisonai-bot` "
+            "and run the install command again."
+        )
+    return None
 
 
 def stop_timeout_seconds(config_path: str) -> int:
