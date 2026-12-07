@@ -15,7 +15,7 @@ import uuid
 # Decomposed agent functionality - real implementations in mixin files
 from .chat_mixin import ChatMixin, _deadline_scope
 from .execution_mixin import ExecutionMixin
-from .memory_mixin import MemoryMixin
+from .memory_mixin import MemoryMixin, _memory_write_metadata
 from .async_memory_mixin import AsyncMemoryMixin
 from .tool_execution import ToolExecutionMixin, BackoffPolicy
 from .chat_handler import ChatHandlerMixin
@@ -5360,6 +5360,10 @@ Summary:"""
         storage_success = False
         try:
             if action == "add":
+                if memory_type in ("short_term", "long_term"):
+                    metadata = _memory_write_metadata(getattr(self, "_memory_config", None), kwargs.get("metadata"))
+                    if metadata is not None:
+                        kwargs["metadata"] = metadata
                 # Use protocol names first (store_*), fallback to legacy names (add_*)
                 if memory_type == "short_term":
                     if hasattr(self._memory_instance, 'store_short_term'):
