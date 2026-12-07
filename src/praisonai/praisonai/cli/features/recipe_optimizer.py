@@ -237,17 +237,6 @@ class RecipeOptimizer:
         self.custom_rules = rules or []
         self.custom_criteria = criteria
     
-    def _get_litellm(self):
-        """Lazy import litellm."""
-        try:
-            import litellm
-            return litellm
-        except ImportError:
-            raise ImportError(
-                "litellm is required for recipe optimization. "
-                "Install with: pip install litellm"
-            )
-
     def _complete(self, prompt: str, temperature: float, max_tokens: int) -> str:
         """Generate text through the core LLM client (routing, retry, error mapping)."""
         from praisonaiagents.llm import LLM
@@ -255,7 +244,7 @@ class RecipeOptimizer:
         llm = LLM(model=self.model, max_tokens=max_tokens)
         return llm.response(
             prompt, temperature=temperature, stream=False, verbose=False,
-        ) or ""
+        )
 
     def should_continue(self, report: Any, iteration: int) -> bool:
         """
