@@ -202,3 +202,12 @@ def test_idle_conversations_expire_and_start_a_new_chain():
 def test_policy_from_dict_reads_max_hops():
     assert BotLoopPolicy.from_dict({"max_hops": 7}).max_hops == 7
     assert BotLoopPolicy.from_dict({"max_hops": "bad"}).max_hops == 0
+
+
+def test_first_chain_rejection_does_not_charge_a_different_conversation():
+    policy = BotLoopPolicy(enabled=True, max_events_per_window=1, max_hops=1)
+    guard = BotLoopGuard(policy)
+
+    assert guard.observe(self_bot_id="self", sender_bot_id="first", now=1, conversation_id="one")
+    assert not guard.observe(self_bot_id="self", sender_bot_id="second", now=2, conversation_id="one")
+    assert guard.observe(self_bot_id="self", sender_bot_id="second", now=3, conversation_id="two")

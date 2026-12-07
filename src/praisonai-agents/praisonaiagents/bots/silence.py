@@ -269,26 +269,25 @@ class BotLoopGuard:
                 self._events.pop(key, None)
 
             window = self._events.setdefault(key, deque())
-            window.append(now)
 
             # Evict events older than the sliding window.
             cutoff = now - self._policy.window_seconds
             while window and window[0] <= cutoff:
                 window.popleft()
 
-            if len(window) > self._policy.max_events_per_window:
+            if len(window) >= self._policy.max_events_per_window:
                 # Budget exceeded: open a cooldown and suppress this reply.
                 self._cooldowns[key] = now + self._policy.cooldown_seconds
                 self._events.pop(key, None)
                 return False
 
-            # Reclaim the deque if the window emptied out (a long-idle pair),
-            # so a gateway seeing many unique identities does not accumulate
-            # empty deques indefinitely.
-            if not window:
-                self._events.pop(key, None)
+            if not self._chain_allows(conversation_id, now):
+                if not window:
+                    self._events.pop(key, None)
+                return False
 
-            return self._chain_allows(conversation_id, now)
+            window.append(now)
+            return True
 
     def _chain_allows(self, conversation_id: Optional[str], now: float) -> bool:
         """Count this hop in its conversation and enforce the chain budget.
