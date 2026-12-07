@@ -4,8 +4,8 @@ import unicodedata
 from pathlib import Path
 from typing import Optional, List
 
-from .models import ParseError
-from .parser import find_skill_md, parse_frontmatter
+from .models import ParseError, ValidationError
+from .parser import _properties_from_metadata, find_skill_md, parse_frontmatter
 
 MAX_SKILL_NAME_LENGTH = 64
 MAX_DESCRIPTION_LENGTH = 1024
@@ -164,6 +164,12 @@ def validate_metadata(metadata: dict, skill_dir: Optional[Path] = None, strict: 
 
     if "compatibility" in metadata:
         errors.extend(_validate_compatibility(metadata["compatibility"]))
+
+    if not errors:
+        try:
+            _properties_from_metadata(metadata, skill_dir)
+        except (ValidationError, TypeError, OverflowError) as exc:
+            errors.append(str(exc))
 
     return errors
 

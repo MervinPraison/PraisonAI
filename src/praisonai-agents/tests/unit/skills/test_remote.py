@@ -84,24 +84,34 @@ class TestFetchRemoteSkillDirs:
         with pytest.raises(ValueError, match="Invalid remote skill source"):
             fetch_remote_skill_dirs([{"url": "file:///example", "ref": 123}], cache_dir=tmp_path, strict=True)
 
+    def test_strict_fetch_checks_each_source(self, tmp_path):
+        from praisonaiagents.skills.remote import fetch_remote_skill_dirs
+
+        valid = tmp_path / "valid"
+        _make_skill(valid, "valid")
+        with pytest.raises(ValueError, match="No usable skills"):
+            fetch_remote_skill_dirs(
+                [_FakeSource(valid), _FakeSource(tmp_path / "missing")],
+                cache_dir=tmp_path / "cache",
+                strict=True,
+            )
+
 
 class TestGitRemoteSkillSource:
-    def test_fetch_and_discover(self, tmp_path):
+    def test_fetch_and_discover(self, tmp_path, monkeypatch):
         from praisonaiagents.skills.remote import GitRemoteSkillSource
         from praisonaiagents.skills.discovery import discover_skills
 
         repo = _make_git_repo(tmp_path, "remote-skill")
-        cache = tmp_path / "cache"
+        cache = tmp_path / "remote-skills"
+        monkeypatch.setattr("praisonaiagents.paths.get_cache_dir", lambda: tmp_path)
 
         source = GitRemoteSkillSource(repo.as_uri())
         dirs = source.fetch(cache)
         assert dirs, "expected at least one cache dir"
 
         skills = discover_skills(sources=[repo.as_uri()], include_defaults=False)
-        # discover with cache override isn't exposed, so validate via direct scan
-        names = {s.name for s in discover_skills(
-            [str(d) for d in dirs], include_defaults=False)}
-        assert "remote-skill" in names
+        assert [skill.name for skill in skills] == ["remote-skill"]
 
     def test_offline_fallback_to_cache(self, tmp_path):
         from praisonaiagents.skills.remote import GitRemoteSkillSource
@@ -145,7 +155,7 @@ class TestGitRemoteSkillSource:
     def test_missing_source_returns_empty_when_no_cache(self, tmp_path):
         from praisonaiagents.skills.remote import GitRemoteSkillSource
 
-        source = GitRemoteSkillSource("https://invalid.invalid/nope.git")
+        source = GitRemoteSkillSource((tmp_path / "missing.git").as_uri())
         dirs = source.fetch(tmp_path / "cache")
         assert dirs == []
 
@@ -154,12 +164,17 @@ class TestGitRemoteSkillSource:
         from praisonaiagents.skills.remote import GitRemoteSkillSource
 
         repo = _make_git_repo(tmp_path, "legacy")
+        (repo / "legacy").rename(repo / "legacy-folder")
         _make_skill(repo / "skills" / "portable", "portable")
         _git(["add", "-A"], repo)
         _git(["commit", "-m", "add collection"], repo)
         revision = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+        _make_skill(repo / "extra", "extra")
+        _git(["add", "-A"], repo)
+        _git(["commit", "-m", "advance default branch"], repo)
         cache = tmp_path / "remote-skills"
         monkeypatch.setattr("praisonaiagents.skills.discovery.get_cache_dir", lambda: tmp_path)
+        monkeypatch.setattr("praisonaiagents.skills.discovery.get_skills_dir", lambda: tmp_path / "none")
         monkeypatch.chdir(tmp_path)
         source = GitRemoteSkillSource(repo.as_uri(), ref=revision)
         folders = source.refresh(cache)
@@ -252,7 +267,7 @@ class TestGitRemoteSkillSource:
         assert "new-only" in {skill.name for skill in discover_skills()}
 
     def test_failed_pointer_update_preserves_previous_cache(self, tmp_path, monkeypatch):
-        from praisonaiagents.skills.remote import GitRemoteSkillSource
+        from praisonaiagents.skills.remote import GitRemoteSkillSource, cached_skill_dir
 
         repo = _make_git_repo(tmp_path, "first")
         cache = tmp_path / "cache"
@@ -272,6 +287,34 @@ class TestGitRemoteSkillSource:
         refreshed = source.refresh(cache)
         assert refreshed != previous
         assert (refreshed[0] / "second" / "SKILL.md").is_file()
+        assert cached_skill_dir(source._cache_base(cache)) == refreshed[0]
+
+    def test_explicit_sources_do_not_use_another_revision_offline(self, tmp_path, monkeypatch):
+        from praisonaiagents.skills.discovery import discover_skills
+        from praisonaiagents.skills.remote import GitRemoteSkillSource
+
+        repo = _make_git_repo(tmp_path, "portable")
+        url = repo.as_uri()
+        old = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+        cache = tmp_path / "remote-skills"
+        monkeypatch.setattr("praisonaiagents.paths.get_cache_dir", lambda: tmp_path)
+        monkeypatch.setattr("praisonaiagents.skills.discovery.get_cache_dir", lambda: tmp_path)
+        monkeypatch.setattr("praisonaiagents.skills.discovery.get_skills_dir", lambda: tmp_path / "none")
+        monkeypatch.chdir(tmp_path)
+        pinned, = GitRemoteSkillSource(url, old).refresh(cache)
+
+        _make_skill(repo / "default-only", "default-only")
+        _git(["add", "-A"], repo)
+        _git(["commit", "-m", "advance default"], repo)
+        GitRemoteSkillSource(url).refresh(cache)
+        assert "default-only" in {skill.name for skill in discover_skills()}
+        shutil.rmtree(repo)
+
+        explicit = {skill.name: skill.path for skill in discover_skills(sources=[{"url": url, "ref": old}])}
+        assert "default-only" not in explicit
+        assert explicit["portable"] == pinned / "portable"
+        missing = {skill.name for skill in discover_skills(sources=[{"url": url, "ref": "unknown"}])}
+        assert {"portable", "default-only"}.isdisjoint(missing)
 
 
 class TestRootLevelSkillRepo:

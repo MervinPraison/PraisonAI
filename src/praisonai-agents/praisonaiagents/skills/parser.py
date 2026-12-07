@@ -120,7 +120,7 @@ def read_properties(skill_dir: Path) -> SkillProperties:
     return _properties_from_metadata(metadata, skill_dir)
 
 
-def _properties_from_metadata(metadata: dict, skill_dir: Path) -> SkillProperties:
+def _properties_from_metadata(metadata: dict, skill_dir: Optional[Path]) -> SkillProperties:
     if "name" not in metadata:
         raise ValidationError("Missing required field in frontmatter: name")
     if "description" not in metadata:

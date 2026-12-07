@@ -390,17 +390,26 @@ def _load_configured_skill_sources():
         pass
 
     ordered = []
-    seen = set()
+    seen_urls = set()
     for path in candidates:
+        file_urls = set()
+        file_entries = set()
         for src in _extract(path):
-            if isinstance(src, dict) and isinstance(src.get("url"), str):
-                ref = src.get("ref")
-                key = src["url"] if ref is None or isinstance(ref, str) else repr(src)
+            if (
+                isinstance(src, dict)
+                and isinstance(src.get("url"), str)
+                and isinstance(src.get("ref"), (str, type(None)))
+            ):
+                url = src["url"]
+                key = (url, src.get("ref") or "")
             else:
-                key = src if isinstance(src, str) else repr(src)
-            if key not in seen:
-                seen.add(key)
+                url = src if isinstance(src, str) else repr(src)
+                key = (url, "")
+            if url not in seen_urls and key not in file_entries:
+                file_urls.add(url)
+                file_entries.add(key)
                 ordered.append(src)
+        seen_urls.update(file_urls)
     return ordered
 
 

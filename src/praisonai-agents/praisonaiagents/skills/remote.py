@@ -74,12 +74,15 @@ def _cached_source_id(pointer: Path) -> Optional[str]:
     return source if _CACHE_ID.fullmatch(source) else None
 
 
-def default_remote_skill_dirs(root: Path) -> List[Path]:
+def default_remote_skill_dirs(root: Path, excluded_ids: Optional[set[str]] = None) -> List[Path]:
     """Find the active revision for each URL, then the remaining legacy caches."""
     active = []
     legacy = []
     for base in sorted(root.iterdir()):
-        if not base.is_dir():
+        if not base.is_dir() or (excluded_ids and base.name in excluded_ids):
+            continue
+        default = _cached_source_id(base / _DEFAULT_SOURCE)
+        if excluded_ids and default in excluded_ids:
             continue
         selected = _cached_source_id(base / _ACTIVE_SOURCE)
         if selected:
@@ -87,7 +90,6 @@ def default_remote_skill_dirs(root: Path) -> List[Path]:
             if current is not None:
                 active.append(current)
                 continue
-        default = _cached_source_id(base / _DEFAULT_SOURCE)
         if default and _cached_source_id(root / default / _ACTIVE_SOURCE):
             continue
         current = cached_skill_dir(base)
@@ -140,16 +142,18 @@ class GitRemoteSkillSource:
             revision = _git("-C", str(clone_path), "rev-parse", "HEAD")
             if not _FULL_SHA.fullmatch(revision):
                 raise ValueError("Git did not return an exact commit")
+            if self.ref and _FULL_SHA.fullmatch(self.ref) and revision != self.ref.lower():
+                raise ValueError("Git did not check out the requested commit")
             versioned = base / revision
             if not versioned.is_dir():
                 shutil.rmtree(clone_path / ".git")
                 clone_path.rename(versioned)
             pointer = staging / "version"
-            pointer.write_text(revision, encoding="ascii")
-            pointer.replace(base / _CURRENT_VERSION)
             if base != default:
                 pointer.write_text(default.name, encoding="ascii")
                 pointer.replace(base / _DEFAULT_SOURCE)
+            pointer.write_text(revision, encoding="ascii")
+            pointer.replace(base / _CURRENT_VERSION)
             if _cached_source_id(default / _ACTIVE_SOURCE) != base.name:
                 pointer.write_text(base.name, encoding="ascii")
                 pointer.replace(default / _ACTIVE_SOURCE)
@@ -158,7 +162,10 @@ class GitRemoteSkillSource:
     def checkout(self, target: Path) -> None:
         """Clone a named ref or fetch a full commit SHA into target."""
         if self.ref and _FULL_SHA.fullmatch(self.ref):
-            _git("init", "--quiet", str(target))
+            if len(self.ref) == 64:
+                _git("init", "--quiet", "--object-format=sha256", str(target))
+            else:
+                _git("init", "--quiet", str(target))
             _git("-C", str(target), "fetch", "--depth=1", "--", self.url, self.ref)
             _git("-C", str(target), "checkout", "--quiet", "--detach", "FETCH_HEAD")
             return
@@ -201,6 +208,19 @@ def _coerce_source(source) -> Optional[object]:
     return None
 
 
+def remote_default_ids(sources) -> set[str]:
+    """Identify default cache groups overridden by explicitly selected sources."""
+    urls = []
+    for source in sources:
+        if isinstance(source, GitRemoteSkillSource):
+            urls.append(source.url)
+        elif isinstance(source, str):
+            urls.append(source)
+        elif isinstance(source, dict) and isinstance(source.get("url"), str):
+            urls.append(source["url"])
+    return {_source_id(f"{url}@") for url in urls}
+
+
 def fetch_remote_skill_dirs(
     sources, cache_dir: Optional[Path] = None, *, strict: bool = False
 ) -> List[Path]:
@@ -228,12 +248,16 @@ def fetch_remote_skill_dirs(
             continue
         try:
             fetched = impl.refresh(root) if strict and isinstance(impl, GitRemoteSkillSource) else impl.fetch(root)
+            usable = []
             for d in fetched:
                 p = Path(d)
                 if not (p.exists() and p.is_dir()):
                     continue
-                if skill_source_dirs(p) and p not in dirs:
-                    dirs.append(p)
+                if skill_source_dirs(p):
+                    usable.append(p)
+            if strict and not usable:
+                raise ValueError("No usable skills found in remote source")
+            dirs.extend(path for path in usable if path not in dirs)
         except Exception as exc:  # noqa: BLE001 - never break local discovery
             if strict:
                 raise

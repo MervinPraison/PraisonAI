@@ -4,8 +4,8 @@ import logging
 from pathlib import Path
 from typing import List, Optional
 
-from .parser import _properties_from_metadata, find_skill_md, parse_frontmatter, read_properties
-from .models import ParseError, SkillProperties, ValidationError
+from .parser import find_skill_md, parse_frontmatter, read_properties
+from .models import ParseError, SkillProperties
 from ..paths import get_skills_dir, get_project_data_dir, get_cache_dir
 
 logger = logging.getLogger(__name__)
@@ -45,13 +45,13 @@ def validated_skill_source(root: Path) -> List[tuple[str, Path]]:
         skill_file = find_skill_md(directory)
         try:
             metadata, _ = parse_frontmatter(skill_file.read_text(encoding="utf-8"))
-            props = _properties_from_metadata(metadata, directory)
-        except (ParseError, ValidationError, TypeError, OverflowError) as exc:
+        except ParseError as exc:
             raise ValueError(f"{skill_file}: {exc}") from exc
-        errors = validate_metadata(metadata, directory if directory != root else None)
+        # Legacy child directories were discovered by frontmatter name.
+        errors = validate_metadata(metadata, directory if directory.parent == root / "skills" else None)
         if errors:
             raise ValueError(f"{skill_file}: {'; '.join(errors)}")
-        name = props.name
+        name = metadata["name"].strip()
         if name.casefold() in seen:
             raise ValueError(f"Duplicate skill name: {name}")
         seen.add(name.casefold())
@@ -73,6 +73,10 @@ def get_default_skill_dirs() -> List[Path]:
     Returns:
         List of existing skill directories
     """
+    return _default_skill_dirs([], set())
+
+
+def _default_skill_dirs(remote_dirs: List[Path], excluded_remote_ids: set[str]) -> List[Path]:
     dirs = []
     cwd = Path.cwd()
 
@@ -106,12 +110,13 @@ def get_default_skill_dirs() -> List[Path]:
     # discoverable by every agent without re-running install. Cheap: a couple
     # of `exists()` checks, no network and no YAML parsing. Lowest precedence
     # (appended after user skills) so local always wins.
+    dirs.extend(remote_dirs)
     remote_cache = get_cache_dir() / "remote-skills"
     if remote_cache.exists() and remote_cache.is_dir():
         try:
             from .remote import default_remote_skill_dirs
 
-            dirs.extend(default_remote_skill_dirs(remote_cache))
+            dirs.extend(default_remote_skill_dirs(remote_cache, excluded_remote_ids))
         except OSError:
             pass
 
@@ -154,17 +159,20 @@ def discover_skills(
 
     # Refresh explicit sources before reading the default cache selection.
     remote_dirs = []
+    excluded_remote_ids = set()
     if sources:
         try:
-            from .remote import fetch_remote_skill_dirs
+            from .remote import fetch_remote_skill_dirs, remote_default_ids
 
+            excluded_remote_ids = remote_default_ids(sources)
             remote_dirs = fetch_remote_skill_dirs(sources)
         except Exception as exc:  # noqa: BLE001 - never break local discovery
             logger.warning("Skipping remote skill sources: %s", exc)
 
     if include_defaults:
-        all_dirs.extend(get_default_skill_dirs())
-    all_dirs.extend(remote_dirs)
+        all_dirs.extend(_default_skill_dirs(remote_dirs, excluded_remote_ids))
+    else:
+        all_dirs.extend(remote_dirs)
 
     # Remove duplicates while preserving order
     seen = set()

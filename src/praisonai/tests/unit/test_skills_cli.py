@@ -131,7 +131,10 @@ class TestSkillsAIGeneration:
         # Mock the LLM call
         with patch.object(handler, '_generate_skill_content_with_ai') as mock_ai:
             mock_ai.return_value = {
-                "skill_md": "# AI Generated\n\nAI content here",
+                "skill_md": (
+                    "---\nname: ai-skill\ndescription: An AI-generated skill\n---\n\n"
+                    "# AI Generated\n\nAI content here"
+                ),
                 "skill_py": "def process():\n    pass"
             }
             
@@ -146,8 +149,8 @@ class TestSkillsAIGeneration:
                     )
                     
                     # Should have called AI generation
-                    if hasattr(handler, '_generate_skill_content_with_ai'):
-                        mock_ai.assert_called_once()
+                    mock_ai.assert_called_once()
+                    assert "AI content here" in (Path(skill_path) / "SKILL.md").read_text()
     
     def test_fallback_to_template_without_api_key(self):
         """Test fallback to template when no API key."""

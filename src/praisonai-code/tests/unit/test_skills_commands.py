@@ -86,13 +86,15 @@ def test_project_skill_ref_takes_precedence_over_global_source(monkeypatch, tmp_
     global_config = tmp_path / "config.yaml"
     url = "https://example.org/skills.git"
     global_config.write_text(f"skills:\n  urls: [{url}]\n", encoding="utf-8")
-    (project / "praisonai.yaml").write_text(
-        f"skills:\n  sources:\n    - url: {url}\n      ref: stable\n", encoding="utf-8",
-    )
+    entries = "".join(f"    - url: {url}\n      ref: {ref}\n" for ref in ("stable", "preview", "stable"))
+    (project / "praisonai.yaml").write_text(f"skills:\n  sources:\n{entries}", encoding="utf-8")
     monkeypatch.chdir(project)
     monkeypatch.setattr(paths, "get_config_path", lambda: global_config)
 
-    assert _load_configured_skill_sources() == [{"url": url, "ref": "stable"}]
+    assert _load_configured_skill_sources() == [
+        {"url": url, "ref": "stable"},
+        {"url": url, "ref": "preview"},
+    ]
 
 
 @pytest.mark.parametrize("name", ["123-skill", "class"])

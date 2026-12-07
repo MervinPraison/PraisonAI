@@ -161,14 +161,13 @@ class SkillsHandler:
             if self.verbose and use_ai and not template:
                 print("⚠ No API key found, using template")
 
-        from praisonaiagents.skills.models import ParseError, ValidationError
-        from praisonaiagents.skills.parser import _properties_from_metadata, parse_frontmatter
+        from praisonaiagents.skills.models import ParseError
+        from praisonaiagents.skills.parser import parse_frontmatter
         from praisonaiagents.skills.validator import validate_metadata
 
         try:
             metadata, body = parse_frontmatter(skill_md_content)
-            _properties_from_metadata(metadata, skill_dir)
-        except (ParseError, ValidationError, TypeError, OverflowError) as exc:
+        except ParseError as exc:
             raise ValueError(f"Invalid skill template: {exc}") from exc
         errors = validate_metadata(metadata, skill_dir)
         if not body:
