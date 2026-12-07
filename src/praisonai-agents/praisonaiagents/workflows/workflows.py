@@ -3169,17 +3169,6 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
             # Use yaml_action if set, otherwise fall back to previous_output/input
             default_action = "{{previous_output}}" if index > 0 else "{{input}}"
             action = yaml_action if yaml_action else default_action
-            # Build output config with all structured output options
-            output_config = {}
-            if yaml_output_variable:
-                output_config["variable"] = yaml_output_variable
-            if yaml_output_json:
-                output_config["json_model"] = yaml_output_json
-            if yaml_output_pydantic:
-                output_config["pydantic_model"] = yaml_output_pydantic
-            # Only pass output_config if it has values
-            output_json_model = output_config.get('json_model') if output_config else None
-            output_pydantic_model = output_config.get('pydantic_model') if output_config else None
             # Extract remaining YAML step-level attributes (previously dead stores)
             yaml_guardrail = getattr(step, '_yaml_guardrail', None)
             yaml_max_retries = getattr(step, '_yaml_max_retries', None)
@@ -3197,8 +3186,9 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                 agent=step,
                 tools=agent_tools,
                 action=action,
-                output_json=output_json_model,
-                output_pydantic=output_pydantic_model,
+                output_variable=yaml_output_variable,
+                output_json=yaml_output_json,
+                output_pydantic=yaml_output_pydantic,
             )
             if yaml_guardrail is not None:
                 task_kwargs['guardrails'] = yaml_guardrail
