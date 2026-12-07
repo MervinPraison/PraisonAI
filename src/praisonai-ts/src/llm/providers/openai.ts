@@ -95,8 +95,11 @@ export class OpenAIProvider extends BaseProvider {
             : undefined,
         }, { signal: options.signal });
 
-        let toolCalls: ToolCall[] = [];
-        const toolCallIndexToSlot = new Map<number, number>();
+        const toolCalls: ToolCall[] = [];
+        const indexedCalls = new Map<number, ToolCall>();
+        const identifiedCalls = new Map<string, ToolCall>();
+        let activeCall: ToolCall | undefined;
+        let activeIndex: number | undefined;
         let usageSent = false;
         let latestUsage: StreamChunk['usage'];
         
@@ -112,38 +115,29 @@ export class OpenAIProvider extends BaseProvider {
           
           if (delta?.tool_calls) {
             for (const tc of delta.tool_calls) {
-              let slot: ToolCall;
-              if (tc.index !== undefined && tc.index !== null) {
-                let slotIndex = toolCallIndexToSlot.get(tc.index);
-                if (
-                  slotIndex === undefined ||
-                  (tc.id && toolCalls[slotIndex].id && toolCalls[slotIndex].id !== tc.id)
-                ) {
-                  slotIndex = toolCalls.length;
-                  toolCalls.push({
-                    id: tc.id || '',
-                    type: 'function',
-                    function: { name: '', arguments: '' },
-                  });
-                  toolCallIndexToSlot.set(tc.index, slotIndex);
-                }
-                slot = toolCalls[slotIndex];
-              } else {
-                const last = toolCalls[toolCalls.length - 1];
-                if (!last || (tc.id && last.id && last.id !== tc.id)) {
-                  slot = {
-                    id: tc.id || '',
-                    type: 'function',
-                    function: { name: '', arguments: '' },
-                  };
-                  toolCalls.push(slot);
-                } else {
-                  slot = last;
-                }
+              const index = tc.index ?? undefined;
+              const indexed = index === undefined ? undefined : indexedCalls.get(index);
+              const fallback = indexed ?? (index === undefined || activeIndex === undefined ? activeCall : undefined);
+              let call = tc.id ? identifiedCalls.get(tc.id) : undefined;
+              if (!call && fallback && (!tc.id || !fallback.id || tc.id === fallback.id)) {
+                call = fallback;
               }
-              if (tc.id) slot.id = tc.id;
-              if (tc.function?.name) slot.function.name = tc.function.name;
-              if (tc.function?.arguments) slot.function.arguments += tc.function.arguments;
+              if (!call) {
+                call = { id: '', type: 'function', function: { name: '', arguments: '' } };
+                toolCalls.push(call);
+              }
+              if (call !== activeCall) activeIndex = undefined;
+              if (index !== undefined) {
+                indexedCalls.set(index, call);
+                activeIndex = index;
+              }
+              activeCall = call;
+              if (tc.id) {
+                call.id = tc.id;
+                identifiedCalls.set(tc.id, call);
+              }
+              if (tc.function?.name) call.function.name = tc.function.name;
+              if (tc.function?.arguments) call.function.arguments += tc.function.arguments;
             }
           }
           
@@ -159,9 +153,13 @@ export class OpenAIProvider extends BaseProvider {
           const usage = !usageSent && hasTerminalUsage ? latestUsage : undefined;
           if (usage) usageSent = true;
           if (finishReason) {
+            // Keep protocol index order when every call has a distinct index.
+            const ordered = indexedCalls.size === toolCalls.length && new Set(indexedCalls.values()).size === toolCalls.length
+              ? [...indexedCalls.entries()].sort(([a], [b]) => a - b).map(([, call]) => call)
+              : toolCalls;
             yield {
               finishReason,
-              toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
+              toolCalls: ordered.length > 0 ? ordered : undefined,
               usage,
             };
           } else if (usage) {

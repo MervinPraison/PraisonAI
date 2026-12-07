@@ -25,6 +25,41 @@ async function streamToolCalls(chunks: unknown[]): Promise<StreamChunk[]> {
 }
 
 describe('OpenAIProvider.streamText tool calls', () => {
+  it('keeps one call when its first fragment has no index and a later fragment gains one', async () => {
+    const chunks = [
+      { id: 'call_1', function: { name: 'get_weather', arguments: '{"city":' } },
+      { index: 0, function: { arguments: '"Madrid"' } },
+      { index: null, id: 'call_1', function: { arguments: '}' } },
+    ].map(toolCall => ({ choices: [{ delta: { tool_calls: [toolCall] }, finish_reason: null }] }));
+    const output = await streamToolCalls([
+      ...chunks,
+      { choices: [{ delta: {}, finish_reason: 'tool_calls' }] },
+    ]);
+
+    expect(output[0].toolCalls).toEqual([{
+      id: 'call_1',
+      type: 'function',
+      function: { name: 'get_weather', arguments: '{"city":"Madrid"}' },
+    }]);
+  });
+
+  it('does not emit a second call when the same ID appears at another index', async () => {
+    const chunks = [
+      { index: 1, id: 'call_1', function: { name: 'get_weather', arguments: '{"city":' } },
+      { index: 0, id: 'call_1', function: { arguments: '"Madrid"}' } },
+    ].map(toolCall => ({ choices: [{ delta: { tool_calls: [toolCall] }, finish_reason: null }] }));
+    const output = await streamToolCalls([
+      ...chunks,
+      { choices: [{ delta: {}, finish_reason: 'tool_calls' }] },
+    ]);
+
+    expect(output[0].toolCalls).toEqual([{
+      id: 'call_1',
+      type: 'function',
+      function: { name: 'get_weather', arguments: '{"city":"Madrid"}' },
+    }]);
+  });
+
   it('accumulates streamed tool calls when deltas omit index', async () => {
     const output = await streamToolCalls([
       {
@@ -180,16 +215,16 @@ describe('OpenAIProvider.streamText tool calls', () => {
             delta: {
               tool_calls: [
                 {
-                  index: 0,
-                  id: 'call_0',
-                  type: 'function',
-                  function: { name: 'first', arguments: '{"a":' },
-                },
-                {
                   index: 1,
                   id: 'call_1',
                   type: 'function',
                   function: { name: 'second', arguments: '{"b":' },
+                },
+                {
+                  index: 0,
+                  id: 'call_0',
+                  type: 'function',
+                  function: { name: 'first', arguments: '{"a":' },
                 },
               ],
             },
