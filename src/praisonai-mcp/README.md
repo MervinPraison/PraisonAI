@@ -33,8 +33,9 @@ Full capability registry requires `praisonai` co-install (`_wrapper_bridge`).
 `praisonai mcp sync` and `praisonai connectors sync` now exit with status 1
 instead of 0 if any server fails, even when other servers succeed or `--json`
 is enabled. Both commands still process the rest of the batch. In JSON mode,
-the summary retains successful results alongside the failure details, so
-scripts can check the exit status for failure and still use the partial results.
+stdout contains the `synced_servers` and `failed_servers` name lists and
+`total_tools` for successful syncs. Per-server error messages go to stderr.
+Scripts can check the exit status and still use the partial results.
 
 ## Connect your editor or agent
 
