@@ -654,8 +654,23 @@ class Handoff:
             _get_handoff_depth(),
         )
         with self._seed_target_history(prior_messages):
-            return self.agent.chat(prompt, tools=effective_tools)
-    
+            response = self.agent.chat(prompt, tools=effective_tools)
+            return self._raise_if_target_failed(response)
+
+    def _raise_if_target_failed(self, response: Any) -> Any:
+        """Re-raise the target's failed turn so every caller reports failure.
+
+        ``chat()``/``achat()`` return None and keep the cause on
+        ``agent._last_error`` when the LLM call fails; treating that as a
+        successful handoff hid the failure from the source agent.
+        """
+        if response is not None:
+            return response
+        err = getattr(self.agent, '_last_error', None)
+        if isinstance(err, BaseException):
+            raise err
+        raise RuntimeError("The target turn produced no response")
+
     async def _execute_with_runtime_resolution_async(
         self, 
         source_agent: 'Agent', 
@@ -675,11 +690,13 @@ class Handoff:
         async with self._seed_target_history_async(prior_messages):
             async_chat = getattr(self.agent, 'achat', None)
             if callable(async_chat) and inspect.iscoroutinefunction(async_chat):
-                return await async_chat(prompt, tools=effective_tools)
-            loop = asyncio.get_running_loop()
-            return await loop.run_in_executor(
-                None, lambda: self.agent.chat(prompt, tools=effective_tools)
-            )
+                response = await async_chat(prompt, tools=effective_tools)
+            else:
+                loop = asyncio.get_running_loop()
+                response = await loop.run_in_executor(
+                    None, lambda: self.agent.chat(prompt, tools=effective_tools)
+                )
+            return self._raise_if_target_failed(response)
     
     def _trace_handoff(self, source_agent: 'Agent', context: Optional[Dict[str, Any]], reason: Optional[str] = None) -> None:
         """Record the hand-off on the replay trace (no-op when tracing is off)."""
@@ -1740,9 +1757,12 @@ class TypedHandoff(Handoff, Generic[T]):
             
             logger.info(f"Typed handoff to {self.agent.name} with validated payload")
             
-            # Execute with timeout if sync
-            with self._seed_target_history(handoff_data.messages):
-                response = self.agent.chat(full_prompt)
+            # Same path as Handoff: applies the tool policy and surfaces a
+            # failed target turn as an error instead of success.
+            response = self._execute_with_runtime_resolution(
+                source_agent, full_prompt, self._compute_effective_tools(source_agent),
+                kwargs, prior_messages=handoff_data.messages,
+            )
             
             result = HandoffResult(
                 success=True,
@@ -1855,14 +1875,10 @@ class TypedHandoff(Handoff, Generic[T]):
                 
                 logger.info(f"Async typed handoff to {self.agent.name}")
                 
-                # Execute - check for async chat method
-                with self._seed_target_history(handoff_data.messages):
-                    if hasattr(self.agent, 'achat'):
-                        response = await self.agent.achat(full_prompt)
-                    else:
-                        # Run sync chat in executor
-                        loop = asyncio.get_event_loop()
-                        response = await loop.run_in_executor(None, self.agent.chat, full_prompt)
+                response = await self._execute_with_runtime_resolution_async(
+                    source_agent, full_prompt, self._compute_effective_tools(source_agent),
+                    kwargs, prior_messages=handoff_data.messages,
+                )
                 
                 return HandoffResult(
                     success=True,
