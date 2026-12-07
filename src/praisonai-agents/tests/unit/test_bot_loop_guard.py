@@ -132,3 +132,82 @@ def test_zero_budget_is_clamped_to_one():
 def test_from_dict_clamps_zero_budget():
     policy = BotLoopPolicy.from_dict({"max_events_per_window": 0})
     assert policy.max_events_per_window == 1
+
+
+def test_chain_budget_catches_a_rotating_loop():
+    """A->B->C->A never re-triggers one pair, so the chain budget must catch it."""
+    guard = BotLoopGuard(
+        BotLoopPolicy(max_events_per_window=100, max_hops=3, cooldown_seconds=30)
+    )
+    now = 1000.0
+    assert guard.observe(self_bot_id="A", sender_bot_id="B", now=now, conversation_id="room")
+    assert guard.observe(self_bot_id="B", sender_bot_id="C", now=now + 1, conversation_id="room")
+    assert guard.observe(self_bot_id="C", sender_bot_id="A", now=now + 2, conversation_id="room")
+    assert not guard.observe(self_bot_id="A", sender_bot_id="B", now=now + 3, conversation_id="room")
+
+
+def test_human_turn_resets_the_chain():
+    guard = BotLoopGuard(BotLoopPolicy(max_events_per_window=100, max_hops=2))
+    now = 1000.0
+    guard.observe(self_bot_id="A", sender_bot_id="B", now=now, conversation_id="room")
+    guard.observe(self_bot_id="B", sender_bot_id="C", now=now + 1, conversation_id="room")
+    assert not guard.observe(self_bot_id="C", sender_bot_id="A", now=now + 2, conversation_id="room")
+
+    guard.note_human("room")
+
+    assert guard.observe(self_bot_id="C", sender_bot_id="A", now=now + 3, conversation_id="room")
+
+
+def test_chain_cooldown_recovers():
+    guard = BotLoopGuard(
+        BotLoopPolicy(max_events_per_window=100, max_hops=1, cooldown_seconds=30)
+    )
+    now = 1000.0
+    assert guard.observe(self_bot_id="A", sender_bot_id="B", now=now, conversation_id="room")
+    assert not guard.observe(self_bot_id="B", sender_bot_id="C", now=now + 1, conversation_id="room")
+    assert not guard.observe(self_bot_id="B", sender_bot_id="C", now=now + 10, conversation_id="room")
+    assert guard.observe(self_bot_id="B", sender_bot_id="C", now=now + 40, conversation_id="room")
+
+
+def test_chain_budget_is_per_conversation():
+    guard = BotLoopGuard(BotLoopPolicy(max_events_per_window=100, max_hops=1))
+    now = 1000.0
+    assert guard.observe(self_bot_id="A", sender_bot_id="B", now=now, conversation_id="one")
+    assert guard.observe(self_bot_id="A", sender_bot_id="B", now=now + 1, conversation_id="two")
+
+
+def test_chain_budget_is_off_by_default():
+    guard = BotLoopGuard(BotLoopPolicy(max_events_per_window=100))
+    now = 1000.0
+    for i in range(50):
+        assert guard.observe(self_bot_id="A", sender_bot_id="B", now=now + i, conversation_id="room")
+
+
+def test_chain_cooldown_does_not_spend_pair_budget_in_other_conversations():
+    guard = BotLoopGuard(BotLoopPolicy(max_events_per_window=2, max_hops=1))
+    assert guard.observe(self_bot_id="A", sender_bot_id="B", now=1000, conversation_id="one")
+    assert not guard.observe(self_bot_id="A", sender_bot_id="C", now=1001, conversation_id="one")
+    assert not guard.observe(self_bot_id="A", sender_bot_id="B", now=1002, conversation_id="one")
+    assert guard.observe(self_bot_id="A", sender_bot_id="B", now=1003, conversation_id="two")
+
+
+def test_idle_conversations_expire_and_start_a_new_chain():
+    guard = BotLoopGuard(BotLoopPolicy(max_events_per_window=20, window_seconds=5, max_hops=1))
+    assert guard.observe(self_bot_id="A", sender_bot_id="B", now=1000, conversation_id="finished")
+    assert guard.observe(self_bot_id="A", sender_bot_id="B", now=1001, conversation_id="reused")
+    assert guard.observe(self_bot_id="A", sender_bot_id="B", now=1006, conversation_id="reused")
+    assert "finished" not in guard._chains
+
+
+def test_policy_from_dict_reads_max_hops():
+    assert BotLoopPolicy.from_dict({"max_hops": 7}).max_hops == 7
+    assert BotLoopPolicy.from_dict({"max_hops": "bad"}).max_hops == 0
+
+
+def test_first_chain_rejection_does_not_charge_a_different_conversation():
+    policy = BotLoopPolicy(enabled=True, max_events_per_window=1, max_hops=1)
+    guard = BotLoopGuard(policy)
+
+    assert guard.observe(self_bot_id="self", sender_bot_id="first", now=1, conversation_id="one")
+    assert not guard.observe(self_bot_id="self", sender_bot_id="second", now=2, conversation_id="one")
+    assert guard.observe(self_bot_id="self", sender_bot_id="second", now=3, conversation_id="two")
