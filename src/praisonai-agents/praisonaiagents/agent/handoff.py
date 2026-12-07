@@ -210,19 +210,25 @@ def _tool_pair_safe_tail(messages: List[Any], n: int) -> List[Any]:
     def _is_tool(msg: Any) -> bool:
         return isinstance(msg, dict) and msg.get('role') == 'tool'
 
-    response_ids = {m.get('tool_call_id') for m in tail if _is_tool(m)}
-    dropped: set = set()
     kept = []
+    pending = []
+    missing_ids: set = set()
     for msg in tail:
-        ids = _call_ids(msg)
-        if ids and not ids <= response_ids:
-            dropped |= ids
+        if _is_tool(msg):
+            call_id = msg.get('tool_call_id')
+            if call_id in missing_ids:
+                missing_ids.remove(call_id)
+                pending.append(msg)
+                if not missing_ids:
+                    kept.extend(pending)
             continue
-        kept.append(msg)
-    call_ids = set().union(*(_call_ids(m) for m in kept))
-    return [m for m in kept
-            if not (_is_tool(m) and (m.get('tool_call_id') in dropped
-                                     or m.get('tool_call_id') not in call_ids))]
+        # A new turn ends the previous exchange, even if a later call reuses its ID.
+        missing_ids = _call_ids(msg)
+        if missing_ids:
+            pending = [msg]
+        else:
+            kept.append(msg)
+    return kept
 
 def _push_handoff(agent_name: str) -> None:
     """Push agent to handoff chain.
@@ -1363,9 +1369,9 @@ class handoff_filters:
     
     @staticmethod
     def keep_last_n_messages(n: int) -> Callable[[HandoffInputData], HandoffInputData]:
-        """Keep only the last n messages in the history."""
+        """Keep up to the last n messages, dropping incomplete tool exchanges."""
         def filter_func(data: HandoffInputData) -> HandoffInputData:
-            data.messages = data.messages[-n:]
+            data.messages = _tool_pair_safe_tail(data.messages, n)
             return data
         return filter_func
     
