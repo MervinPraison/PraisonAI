@@ -637,7 +637,8 @@ def mcp_run(
         if transport == "stdio":
             cmd = [server.command] + server.args
             env = os.environ.copy()
-            env.update(server.env)
+            if server.env:
+                env.update(server.env)
 
             # Run in stdio mode - pass through stdin/stdout
             output.print_info("Running in stdio mode. Press Ctrl+C to stop.")

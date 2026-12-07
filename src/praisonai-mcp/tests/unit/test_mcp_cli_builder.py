@@ -256,6 +256,25 @@ class TestMcpSyncSharedBuilder:
 
 
 class TestMcpRunSharedBuilder:
+    def test_local_stdio_accepts_null_env(self):
+        from typer.testing import CliRunner
+        from praisonai_code.cli.configuration.schema import ConfigSchema
+
+        loader = MagicMock()
+        loader.load.return_value = ConfigSchema.from_dict({
+            "mcp": {"servers": {"local": {"command": "server", "args": ["arg"], "env": None}}},
+        })
+        with (
+            patch.object(mcp_cli, "get_config_loader", return_value=loader),
+            patch.object(mcp_cli, "get_output_controller", return_value=_FakeOutput()),
+            patch("subprocess.Popen") as popen,
+        ):
+            result = CliRunner().invoke(mcp_cli.app, ["run", "local"])
+
+        assert result.exit_code == 0, result.exception
+        assert popen.call_args.args == (["server", "arg"],)
+        popen.return_value.wait.assert_called_once_with()
+
     @pytest.mark.parametrize("transport", ["sse", "stdio"])
     def test_run_remote_config(self, transport):
         from typer.testing import CliRunner
