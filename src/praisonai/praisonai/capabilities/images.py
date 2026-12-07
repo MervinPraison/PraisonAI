@@ -102,8 +102,15 @@ def _finalize_image_kwargs(call_kwargs: Dict[str, Any], model: str) -> None:
         call_kwargs.pop('response_format', None)
     # Bare OpenAI image names newer than LiteLLM's model map (e.g.
     # gpt-image-2.6-flare) otherwise fail with "LLM Provider NOT provided".
-    if '/' not in model and model.lower().startswith(('gpt-image', 'dall-e')):
-        call_kwargs.setdefault('custom_llm_provider', 'openai')
+    # Prefix the model rather than set custom_llm_provider: aimage_generation
+    # resolves the provider from the model name alone.
+    if ('/' not in model and 'custom_llm_provider' not in call_kwargs
+            and model.lower().startswith(('gpt-image', 'dall-e'))):
+        import litellm
+        try:
+            litellm.get_llm_provider(model=model, api_base=call_kwargs.get('api_base'))
+        except Exception:
+            call_kwargs['model'] = f'openai/{model}'
     call_kwargs.setdefault('drop_params', True)
 
 
