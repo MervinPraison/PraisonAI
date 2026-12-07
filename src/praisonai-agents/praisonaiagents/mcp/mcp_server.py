@@ -204,17 +204,16 @@ class ToolsMCPServer:
         
         # Create wrapper that preserves signature
         if asyncio.iscoroutinefunction(func):
-            @mcp.tool(name=tool_name, description=description)
             async def tool_wrapper(**kwargs):
                 return await func(**kwargs)
         else:
-            @mcp.tool(name=tool_name, description=description)
             def tool_wrapper(**kwargs):
                 return func(**kwargs)
         
         # Copy signature for proper schema generation
         tool_wrapper.__signature__ = inspect.signature(func)
         tool_wrapper.__annotations__ = getattr(func, '__annotations__', {})
+        mcp.tool(name=tool_name, description=description)(tool_wrapper)
     
     def run(self, transport: str = "stdio") -> None:
         """Run the MCP server.

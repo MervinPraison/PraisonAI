@@ -30,6 +30,31 @@ STATUS_SCHEMA = {
 CALL_ARGUMENTS = {"domain": "example.com", "from": "7d"}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arguments", [{}, {"message": "pong"}])
+async def test_tools_mcp_server_registers_the_wrapped_tool_signature(arguments):
+    pytest.importorskip("mcp")
+    from praisonaiagents.mcp import MCP, ToolsMCPServer
+
+    client = object.__new__(MCP)
+    client._call_stdio_tool = MagicMock(return_value="pong")
+    tool = client._create_tool_wrapper(SimpleNamespace(
+        name="ping",
+        description="A loopback test tool",
+        inputSchema={
+            "type": "object",
+            "properties": {name: {"type": "string"} for name in arguments},
+            "required": list(arguments),
+        },
+    ))
+    server = ToolsMCPServer(tools=[tool]).get_fastmcp()
+
+    registered, = await server.list_tools()
+    assert set(registered.inputSchema["properties"]) == set(arguments)
+    await server.call_tool("ping", arguments)
+    client._call_stdio_tool.assert_called_once_with("ping", arguments)
+
+
 class TestBuildToolSignature:
     def test_plain_schema_keeps_named_parameters(self):
         """Ordinary property names stay named parameters with their types and defaults."""
