@@ -318,6 +318,11 @@ class TestHttpSseStreaming:
         assert resp.status_code == 200
         assert _sse_frames(resp) == [{"delta": "he"}, {"delta": "llo"}, {"done": True}]
 
+    def test_openapi_declares_event_stream(self):
+        schema = _client().app.openapi()
+        response = schema["paths"]["/api/chat/stream"]["post"]["responses"]["200"]
+        assert set(response["content"]) == {"text/event-stream"}
+
     @pytest.mark.asyncio
     async def test_first_frame_is_sent_before_completion_and_disconnect_closes_worker(self):
         import asyncio

@@ -560,6 +560,8 @@ class AgentOS:
                 slots.release()
 
         class _ChatStreamingResponse(StreamingResponse):
+            media_type = "text/event-stream"
+
             async def stream_response(self, send):
                 try:
                     await super().stream_response(send)
@@ -568,7 +570,9 @@ class AgentOS:
                     # suspended at a yield. Close it before the request exits.
                     await self.body_iterator.aclose()
 
-        @app.post(f"{self.config.api_prefix}/chat/stream")
+        @app.post(
+            f"{self.config.api_prefix}/chat/stream", response_class=_ChatStreamingResponse,
+        )
         async def chat_stream_http(request: ChatRequest):
             # Server-Sent Events twin of the WebSocket route below, for HTTP-only
             # clients (curl, serverless, mobile). Same frames; same API-key
@@ -587,7 +591,6 @@ class AgentOS:
 
             return _ChatStreamingResponse(
                 sse(),
-                media_type="text/event-stream",
                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
             )
 
