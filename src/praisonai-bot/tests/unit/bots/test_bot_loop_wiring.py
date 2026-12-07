@@ -181,3 +181,21 @@ def test_older_core_without_chain_budget_keeps_the_pair_budget():
     ]
 
     assert verdicts == [True, True, False, False]
+
+
+def test_older_core_without_note_human_allows_human_turns():
+    """A missing note_human must not raise AttributeError on a human turn."""
+
+    class _OldGuard:
+        def observe(self, *, self_bot_id, sender_bot_id, now=None):
+            return True
+
+    adapter = _FakeAdapter(BotConfig(allow_bots=True))
+    adapter._bot_loop_guard = _OldGuard()
+    human = BotUser(user_id="u1", is_bot=False)
+
+    assert not hasattr(adapter._bot_loop_guard, "note_human")
+    assert (
+        adapter.bot_loop_allows(human, self_bot_id="me", conversation_id="room")
+        is True
+    )
