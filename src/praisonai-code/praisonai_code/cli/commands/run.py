@@ -2034,10 +2034,13 @@ def run_main(
     if profile or profile_deep:
         if is_file:
             # Profiling for YAML file execution
-            file_permissions = _parse_permissions(allow, deny, permissions, permission_default)
-            _, _, file_permissions, _ = _apply_config_defaults(None, None, file_permissions)
+            def run_profiled_yaml(file_path, **kwargs):
+                file_permissions = _parse_permissions(allow, deny, permissions, permission_default)
+                _, _, file_permissions, _ = _apply_config_defaults(None, None, file_permissions)
+                return _run_from_file_profiled(file_path, permissions_config=file_permissions, **kwargs)
+
             _run_yaml_with_output(
-                _run_from_file_profiled,
+                run_profiled_yaml,
                 target,
                 model=model,
                 framework=framework,
@@ -2052,7 +2055,6 @@ def run_main(
                 approval_timeout=approval_timeout,
                 output_mode=output_mode,
                 max_tokens=max_tokens,
-                permissions_config=file_permissions,
             )
         else:
             # Profiling for direct prompt

@@ -143,6 +143,7 @@ def test_no_metrics_output_without_flag(mock_endpoint, tmp_path, capsys):
     (["run"], [], False),
     ([], [], False),
     (["run"], ["--profile"], False),
+    (["run"], ["--profile", "--permissions", "missing.yaml"], False),
     (["run"], ["--verbose", "--worktree"], False),
     (["run"], ["--worktree", "--keep"], True),
 ])
@@ -177,6 +178,8 @@ def test_yaml_run_json_stdout(mock_endpoint, tmp_path, monkeypatch, command, ext
 
     assert run.returncode == int(fail), run.stderr
     payload = json.loads(run.stdout)
+    if "--permissions" in extra_args:
+        assert "Failed to load permissions file" in run.stderr
     if fail:
         assert payload == {"result": None, "status": "failed"}
     else:
