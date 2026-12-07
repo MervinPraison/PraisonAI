@@ -106,12 +106,26 @@ def test_search_without_terms_uses_all():
 def test_gmail_archive_sends_all_mail_as_one_mailbox_name():
     fake = mock.Mock()
     fake.search.return_value = ("OK", [b"7"])
+    fake.copy.return_value = ("OK", [b"Copied"])
     with mock.patch.object(email_tools, "_imap_connect", return_value=(fake, "me@gmail.com")):
         result = email_tools._smtp_archive_email("a@b.c")
     ((uid, mailbox), _), = fake.copy.call_args_list
     assert uid == b"7"
     assert _tokens((mailbox,)) == ["[Gmail]/All Mail"]
     assert "archived successfully" in result
+
+
+def test_gmail_archive_leaves_inbox_message_when_copy_fails():
+    fake = mock.Mock()
+    fake.search.return_value = ("OK", [b"7"])
+    fake.copy.return_value = ("NO", [b"Mailbox unavailable"])
+    with mock.patch.object(email_tools, "_imap_connect", return_value=(fake, "me@gmail.com")):
+        result = email_tools._smtp_archive_email("a@b.c")
+
+    assert result.startswith("Failed to archive email")
+    fake.store.assert_not_called()
+    fake.expunge.assert_not_called()
+    fake.logout.assert_called_once_with()
 
 
 # --- guard: every IMAP search in the repo quotes through _imap_quote ------------

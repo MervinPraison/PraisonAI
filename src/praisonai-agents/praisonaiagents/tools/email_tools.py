@@ -616,7 +616,10 @@ def _smtp_archive_email(message_id: str) -> str:
         domain = email_addr.split("@")[-1].lower()
         if domain in ("gmail.com", "googlemail.com") or os.environ.get("EMAIL_IMAP_SERVER", "").endswith("gmail.com"):
             # imaplib sends arguments as-is, so a name with a space needs quotes.
-            mail.copy(uid, _imap_quote("[Gmail]/All Mail"))
+            status, _ = mail.copy(uid, _imap_quote("[Gmail]/All Mail"))
+            if status != "OK":
+                mail.logout()
+                return "Failed to archive email: Gmail did not copy the message to All Mail."
             mail.store(uid, "+FLAGS", "\\Deleted")
         else:
             mail.store(uid, "+FLAGS", "(\\Seen \\Deleted)")
