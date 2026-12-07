@@ -7,10 +7,33 @@ success and exiting 0. A genuine (non-empty) result still exits 0 with unchanged
 text output.
 """
 
+from types import SimpleNamespace
+
 import pytest
 import typer
 
 from praisonai_code.cli.commands import run as run_cmd
+
+
+def test_failed_auto_checkpoint_keeps_stdout_clear(monkeypatch, capsys):
+    from praisonai_code.cli.features import checkpoints
+
+    def fail_checkpoint(**kwargs):
+        raise OSError("checkpoint unavailable")
+
+    monkeypatch.setattr(checkpoints, "CheckpointsHandler", fail_checkpoint)
+    monkeypatch.setattr(run_cmd, "_checkpoints_auto_enabled", lambda: True)
+    monkeypatch.setattr(run_cmd, "_checkpoints_storage_dir", lambda: None)
+    monkeypatch.setattr(
+        run_cmd, "get_output_controller",
+        lambda: SimpleNamespace(is_verbose=True, print_info=print),
+    )
+
+    run_cmd._auto_checkpoint("before run", no_checkpoint=False)
+
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert "Auto-checkpoint skipped: checkpoint unavailable" in output.err
 
 
 class _RecordingOutput:

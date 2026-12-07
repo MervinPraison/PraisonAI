@@ -5460,6 +5460,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 
             if use_streaming:
                 # Real-time streaming approach with tool call support
+                stream_committed = False
+
+                def _commit_stream():
+                    nonlocal stream_committed
+                    stream_committed = True
+
                 try:
                     tool_calls = []
                     response_text = ""
@@ -5479,7 +5485,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             **{k: v for k, v in kwargs.items() if k != 'reasoning_steps'},
                         )
                         _responses_text, _, _responses_final = yield from self._stream_responses_api_events(
-                            responses_params, verbose=verbose)
+                            responses_params, verbose=verbose, on_text_delta=_commit_stream)
                         if _responses_final is not None:
                             self._track_token_usage(_responses_final, self.model)
                         if _responses_text and _responses_text.strip():
@@ -5513,6 +5519,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     
                                     # Yield content chunks in real-time as they arrive
                                     if delta.content:
+                                        _commit_stream()
                                         yield delta.content
                                 
                                 # Reset consecutive error counter only after successful chunk processing
@@ -5633,6 +5640,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # here; use a distinct alias.
                         from time import perf_counter as _perf_counter
                         _batch_started = _perf_counter()
+                        if tool_calls_batch:
+                            _commit_stream()
                         if is_ollama and not parallel_tool_calls:
                             # Ollama models commonly emit a later call whose
                             # argument is the name of an earlier call. Execute
@@ -5938,6 +5947,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 except BudgetExceededError:
                     raise
                 except Exception as e:
+                    if stream_committed:
+                        # The caller received text or a local tool may have run.
+                        raise
                     error_msg = str(e).lower()
                     
                     # Provide more specific error messages based on the error type
@@ -8553,6 +8565,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         stream_callback: Optional[Callable] = None,
         emit_events: bool = False,
         current_time: Optional[float] = None,
+        on_text_delta: Optional[Callable[[], None]] = None,
     ):
         """
         Stream a Responses API call, accumulating text and tool calls, and yield
@@ -8625,6 +8638,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             is_reasoning=False,
                         ))
                     if delta_text:
+                        if on_text_delta is not None:
+                            on_text_delta()
                         yield delta_text
 
                 # ── Reasoning delta ─────────────────────────────────────

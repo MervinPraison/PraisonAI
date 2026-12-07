@@ -4791,24 +4791,15 @@ class ToolExecutionMixin:
         Without this an override-only ``restart_safe=False`` tool would be missed
         here and silently retried.
         """
-        tools = getattr(self, 'tools', [])
-        if not isinstance(tools, (list, tuple)):
-            tools = []
+        tools = self._dispatch_tools()
         if isinstance(tools_override, (list, tuple)):
-            # Override tools take precedence and are searched first.
-            tools = list(tools_override) + list(tools)
-        for tool in tools:
-            name_attr = getattr(tool, '__name__', None) or getattr(tool, 'name', None)
-            if name_attr == tool_name:
-                explicit = getattr(tool, 'idempotent', None)
-                if not isinstance(explicit, bool):
-                    # ``restart_safe`` is the public replay-safety contract on
-                    # ``@tool`` (FunctionTool) and ``BaseTool``: ``False`` marks an
-                    # effectful tool that must never be silently re-executed.
-                    explicit = getattr(tool, 'restart_safe', None)
-                if isinstance(explicit, bool):
-                    return not explicit
-                return False
+            tools = list(tools_override) + tools
+        tool = self._find_declared_tool(tool_name, tools)
+        if tool is not None:
+            explicit = getattr(tool, 'idempotent', None)
+            if not isinstance(explicit, bool):
+                explicit = getattr(tool, 'restart_safe', None)
+            return explicit is False
         # A tool from the process-global registry (only reachable under
         # ToolConfig(allow_global_tools=True)) can carry its own declaration;
         # ``_is_tool_idempotent`` consults it, so this must too.
@@ -4837,16 +4828,13 @@ class ToolExecutionMixin:
         read-only/mutating name registry (reused from the escalation loop guard).
         Unknown tools default to NOT idempotent (safe: surface the timeout once).
         """
-        tools = getattr(self, 'tools', [])
-        if not isinstance(tools, (list, tuple)):
-            tools = []
-        for tool in tools:
-            tool_name_attr = getattr(tool, '__name__', None) or getattr(tool, 'name', None)
-            if tool_name_attr == tool_name:
-                explicit = getattr(tool, 'idempotent', None)
-                if isinstance(explicit, bool):
-                    return explicit
-                break
+        tool = self._find_declared_tool(tool_name)
+        if tool is not None:
+            explicit = getattr(tool, 'idempotent', None)
+            if not isinstance(explicit, bool):
+                explicit = getattr(tool, 'restart_safe', None)
+            if isinstance(explicit, bool):
+                return explicit
         # A tool from the process-global registry (only reachable when
         # ToolConfig(allow_global_tools=True)) can carry its own explicit
         # ``idempotent`` flag even when its name is absent from the shared
@@ -4899,16 +4887,10 @@ class ToolExecutionMixin:
         """
         from ..tools.retry import RetryPolicy
 
-        # Check for tool-level retry policy first
-        tools = getattr(self, 'tools', [])
-        # Handle non-iterable tools (e.g., single MCP instance)
-        if not isinstance(tools, (list, tuple)):
-            tools = []  # MCP or single tool instance - no tool-level policy lookup
-        for tool in tools:
-            tool_name_attr = getattr(tool, '__name__', None) or getattr(tool, 'name', None)
-            tool_policy = getattr(tool, 'retry_policy', None) if hasattr(tool, 'retry_policy') else None
-            if tool_name_attr == tool_name and tool_policy is not None:
-                return tool_policy
+        tool = self._find_declared_tool(tool_name)
+        tool_policy = getattr(tool, 'retry_policy', None)
+        if tool_policy is not None:
+            return tool_policy
 
         # Check for agent-level retry policy
         agent_policy = getattr(self, '_tool_retry_policy', None)
