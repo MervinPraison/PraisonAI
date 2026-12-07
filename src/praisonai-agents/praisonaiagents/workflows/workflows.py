@@ -371,17 +371,15 @@ def _parse_json_output(output: Any, step_name: str = "step") -> Any:
     logger.debug(f"Could not parse JSON from step '{step_name}' output")
     return output
 
-def _substitute_action_variables(
-    action: str, all_variables: dict, previous_output: Any, task_input: str, *,
-    append_context: bool = True,
-) -> str:
+def _substitute_action_variables(action: str, all_variables: dict, previous_output: Any, task_input: str) -> str:
     """
     Substitute templating placeholders in a prompt/action string.
 
     Performs, in order:
     - ``{{key}}`` substitution for each key/value in ``all_variables``
     - ``{{previous_output}}`` in-place replacement when present, otherwise
-      appending a "Context from previous step" section when requested
+      appending a "Context from previous step" section (only if there is a
+      previous output)
     - ``{{input}}`` substitution
 
     Returns the rendered action string.
@@ -391,10 +389,38 @@ def _substitute_action_variables(
     if previous_output:
         if "{{previous_output}}" in action:
             action = action.replace("{{previous_output}}", str(previous_output))
-        elif append_context:
+        else:
             # Auto-append context if not explicitly referenced
             action = f"{action}\n\nContext from previous step:\n{previous_output}"
     return action.replace("{{input}}", task_input)
+
+
+_AUDIO_OPERATION_WORD = re.compile(r"\b(speech|transcribe)\b", re.IGNORECASE)
+_AUDIO_ACTION_VARIABLE = re.compile(r"\{\{([^{}]+)\}\}")
+
+
+def _audio_step_operation(instruction: str, variables: dict, previous_output: Any) -> Optional[str]:
+    """Find the first declared operation, leaving text payloads out of method selection."""
+    instruction = instruction.strip()
+
+    def selector_value(slot):
+        name = slot.group(1)
+        value = previous_output if name == "previous_output" else variables.get(name)
+        if not isinstance(value, str):
+            return " "
+        value = value.strip()
+        if slot.group() == instruction:
+            # A whole variable supplies the instruction, including for a bare agent.
+            return value
+        if name in ("input", "previous_output", "text") or not _AUDIO_OPERATION_WORD.fullmatch(value):
+            return " "
+        # Other embedded variables can explicitly supply a method name.
+        return value
+
+    words = _AUDIO_ACTION_VARIABLE.sub(selector_value, instruction)
+    operation = _AUDIO_OPERATION_WORD.search(words)
+    return operation.group().lower() if operation else None
+
 
 def _extract_from_schema_echo(data: dict) -> Any:
     """
@@ -3047,43 +3073,28 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
         Returns:
             Output from the agent execution
         """
-        # AudioAgent - TTS (speech) or STT (transcribe)
         if agent_class_name == 'AudioAgent':
-            # Dispatch from the step's instruction. The rendered prompt may also
-            # contain unrelated operation names from earlier steps or retries.
             instruction = getattr(step, 'action', None) or getattr(agent, '_yaml_action', None) or action
-            operation = re.sub(r'\{\{[^{}]+\}\}', '', instruction).lower()
-            if 'speech' not in operation and 'transcribe' not in operation:
-                operation = _substitute_action_variables(
-                    instruction, variables, previous_output, str(variables.get('input', '')),
-                    append_context=False,
-                ).lower()
-            if 'speech' in operation:
-                # Text-to-Speech
-                text = variables.get('text', action)
-                output_file = variables.get('output') or variables.get('audio_output') or 'output.mp3'
-                voice = variables.get('voice', 'alloy')
-                result = agent.speech(text, output=output_file, voice=voice)
-                # Store the output file path in variables for next step
-                variables['_last_audio_file'] = output_file
-                return result
-            elif 'transcribe' in operation:
-                # Speech-to-Text - check multiple variable names for input file
+            operation = _audio_step_operation(instruction, variables, previous_output)
+            if operation == 'transcribe':
                 input_file = (
-                    variables.get('audio_file') or 
-                    variables.get('audio') or 
-                    variables.get('_last_audio_file') or  # From previous TTS step
+                    variables.get('audio_file') or
+                    variables.get('audio') or
+                    variables.get('_last_audio_file') or
                     variables.get('input')
                 )
-                # If input is empty string or template, use default
                 if not input_file or input_file == '{{input}}' or 'Context from previous' in str(input_file):
-                    input_file = 'output.mp3'  # Default TTS output
+                    input_file = 'output.mp3'
                 language = variables.get('language', 'en')
                 return agent.transcribe(input_file, language=language)
-            else:
-                # Default to speech if action contains text
-                return agent.speech(action, output=variables.get('output', 'output.mp3'))
-        
+
+            text = variables.get('text', action) if operation == 'speech' else action
+            output_file = variables.get('output') or variables.get('audio_output') or 'output.mp3'
+            voice = variables.get('voice', 'alloy')
+            result = agent.speech(text, output=output_file, voice=voice)
+            variables['_last_audio_file'] = output_file
+            return result
+
         # VideoAgent - generate
         elif agent_class_name == 'VideoAgent':
             prompt = variables.get('prompt', action)

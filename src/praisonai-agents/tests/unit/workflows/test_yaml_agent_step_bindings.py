@@ -131,6 +131,7 @@ steps:
         ("{{input}}", "speech recording ready", "transcribe", False),
         ("{{previous_output}}", "transcribe", "transcribe", False),
         ("{{operation}}", "speech recording ready", "transcribe", False),
+        ("{{operation}} the speech recording", "speech recording ready", "transcribe", False),
         ("Please {{operation}} the {{subject}}", "speech recording ready", "transcribe", False),
         ("Please {{operation}} the {{subject}}", "speech recording ready", "transcribe", True),
         ("{{previous_output}}: transcribe this file", "speech recording ready", "transcribe", False),
@@ -168,3 +169,54 @@ def test_audio_step_selects_method_independently_of_prompt_context(
         speech.assert_called_once()
         assert previous in speech.call_args.args[0]
         transcribe.assert_not_called()
+
+
+def test_transcribed_is_content_when_a_variable_selects_speech(monkeypatch):
+    from unittest.mock import Mock
+
+    from praisonaiagents.agent.audio_agent import AudioAgent
+
+    speech = Mock(return_value="spoken")
+    transcribe = Mock(return_value="transcript")
+    monkeypatch.setattr(AudioAgent, "speech", speech)
+    monkeypatch.setattr(AudioAgent, "transcribe", transcribe)
+    workflow = YAMLWorkflowParser().parse_string("""
+agents:
+  audio: {agent: AudioAgent}
+variables:
+  operation: speech
+steps:
+  - agent: audio
+    action: "{{operation}} the transcribed text"
+""")
+    assert workflow.start("seed")["output"] == "spoken"
+    assert speech.call_args.args == ("speech the transcribed text",)
+    transcribe.assert_not_called()
+
+
+@pytest.mark.parametrize("text", ["transcribe this", "transcribe", "meeting notes"])
+def test_implicit_speech_reads_the_input_and_hands_off_its_file(monkeypatch, text):
+    from unittest.mock import Mock
+
+    from praisonaiagents.agent.audio_agent import AudioAgent
+
+    speech = Mock(return_value="saved")
+    transcribe = Mock(return_value="transcript")
+    monkeypatch.setattr(AudioAgent, "speech", speech)
+    monkeypatch.setattr(AudioAgent, "transcribe", transcribe)
+    workflow = YAMLWorkflowParser().parse_string("""
+agents:
+  audio: {agent: AudioAgent}
+variables:
+  audio_output: narration.mp3
+  voice: nova
+  text: text for an explicit speech operation
+steps:
+  - {agent: audio, name: narrate, action: "Read {{input}} aloud"}
+  - {agent: audio, name: listen, action: transcribe}
+""")
+    result = workflow.start(text)
+    speech.assert_called_once_with(f"Read {text} aloud", output="narration.mp3", voice="nova")
+    transcribe.assert_called_once_with("narration.mp3", language="en")
+    assert result["output"] == "transcript"
+    assert result["variables"]["_last_audio_file"] == "narration.mp3"
