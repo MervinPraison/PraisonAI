@@ -101,16 +101,19 @@ def get_praisonai_deploy_dir() -> Path:
 
 def run(cmd: list[str], cwd: Optional[Path] = None, check: bool = True, silent: bool = False) -> subprocess.CompletedProcess:
     """Run a command and print it."""
+    # flush=True everywhere: in CI stdout is a pipe (block-buffered) while
+    # stderr is not, so without it a command's error text lands far above
+    # the "$ cmd" line and the failure looks like it printed nothing.
     if not silent:
-        print(f"$ {' '.join(cmd)}")
+        print(f"$ {' '.join(cmd)}", flush=True)
     result = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
     if not silent:
         if result.stdout:
-            print(result.stdout)
+            print(result.stdout, flush=True)
         if result.stderr:
-            print(result.stderr, file=sys.stderr)
+            print(result.stderr, file=sys.stderr, flush=True)
     if check and result.returncode != 0:
-        print(f"❌ Command failed with exit code {result.returncode}")
+        print(f"❌ Command failed with exit code {result.returncode}: {' '.join(cmd)}", flush=True)
         sys.exit(1)
     return result
 
