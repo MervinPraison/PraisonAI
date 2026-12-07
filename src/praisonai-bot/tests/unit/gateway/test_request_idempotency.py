@@ -26,7 +26,7 @@ sys.path.insert(0, str(REPO_ROOT / "src" / "praisonai"))
 sys.path.insert(0, str(REPO_ROOT / "src" / "praisonai-agents"))
 sys.path.insert(0, str(REPO_ROOT / "src" / "praisonai-bot"))
 
-from praisonaiagents.gateway.protocols import MessageParams
+from praisonaiagents.gateway.protocols import InMemoryIdempotencyStore, MessageParams, OperatorScope
 from praisonai_bot.gateway.server import WebSocketGateway
 
 
@@ -198,59 +198,120 @@ def test_same_request_id_different_content_is_conflict():
     asyncio.run(go())
 
 
-def test_in_flight_resend_is_marked_in_flight():
+def test_in_flight_resend_does_not_return_a_final():
     async def go():
         gw, session, calls, sent = _make_gateway_with_session()
         frame = {"type": "message", "content": "x", "request_id": "r-i"}
         await gw._handle_client_message("client-1", dict(frame))
         await gw._handle_client_message("client-1", dict(frame))
         assert sent[-1]["status"] == "duplicate"
-        assert sent[-1]["in_flight"] is True
+        assert len(calls) == 1
+        assert "replayed" not in sent[-1]
 
     asyncio.run(go())
 
 
-def test_resend_after_final_replays_cached_result():
+def test_resend_after_final_replays_only_retained_results_to_readers():
     async def go():
         gw = WebSocketGateway()
         sent = []
-        delivered = []
+        final_ready = asyncio.Event()
 
-        async def _fake_send(client_id, payload):
-            sent.append(payload)
-
-        async def _fake_deliver(session, client_id, payload, scope):
-            delivered.append(payload)
+        def _capture_offer(client_id, payload):
+            sent.append((client_id, payload))
+            if payload.get("status") == "final":
+                final_ready.set()
+            return True
 
         async def _fake_drive(session, agent, content, controller, timeout):
             return f"answer to {content}"
 
-        gw._send_to_client = _fake_send  # type: ignore[assignment]
-        gw._deliver_session_frame = _fake_deliver  # type: ignore[assignment]
-        gw._drive_turn = _fake_drive  # type: ignore[assignment]
+        gw._offer_or_coro = _capture_offer
+        gw._drive_turn = _fake_drive
         session = gw.create_session("agent-1", client_id="client-1")
         gw._client_sessions["client-1"] = session.session_id
         gw._agents[session.agent_id] = object()
 
         frame = {"type": "message", "content": "q", "request_id": "r-f"}
         await gw._handle_client_message("client-1", dict(frame))
-        for _ in range(20):
-            if delivered:
-                break
-            await asyncio.sleep(0)
+        await asyncio.wait_for(final_ready.wait(), timeout=1)
+        original = sent[-1][1]
+        assert original["status"] == "final"
+        assert original["request_id"] == "r-f"
+        assert original["content"] == "answer to q"
 
-        # The original final frame is correlated by request_id.
-        assert delivered and delivered[0]["status"] == "final"
-        assert delivered[0]["request_id"] == "r-f"
-        assert delivered[0]["content"] == "answer to q"
-
-        # A resend after the lost final replays it instead of a bare ack.
+        cursor = session._event_cursor
         await gw._handle_client_message("client-1", dict(frame))
-        replay = sent[-1]
+        replay = sent[-1][1]
         assert replay["status"] == "final"
         assert replay["replayed"] is True
         assert replay["content"] == "answer to q"
         assert replay["request_id"] == "r-f"
+        assert session._event_cursor == cursor
+
+        gw._client_sessions["write-only"] = session.session_id
+        gw._client_scopes["write-only"] = {OperatorScope.WRITE.value}
+        await gw._handle_client_message("write-only", dict(frame))
+        assert sent[-1][0] == "write-only"
+        assert sent[-1][1]["status"] == "duplicate"
+        assert "content" not in sent[-1][1]
+
+        session._events.clear()
+        await gw._handle_client_message("client-1", dict(frame))
+        assert sent[-1][1]["status"] == "duplicate"
+        assert "content" not in sent[-1][1]
+
+    asyncio.run(go())
+
+
+def test_evicted_reservation_cannot_assign_its_final_to_a_new_receipt():
+    async def go():
+        gw = WebSocketGateway()
+        gw._hook_idem = InMemoryIdempotencyStore(max_entries=1)
+        first_started = asyncio.Event()
+        release_first = asyncio.Event()
+        new_started = asyncio.Event()
+        release_new = asyncio.Event()
+        sent = []
+
+        def capture_offer(client_id, payload):
+            sent.append(payload)
+            return True
+
+        async def drive(session, agent, content, controller, timeout):
+            if content == "first":
+                first_started.set()
+                await release_first.wait()
+            elif content == "new":
+                new_started.set()
+                await release_new.wait()
+            return content
+
+        gw._offer_or_coro = capture_offer
+        gw._drive_turn = drive
+        session = gw.create_session("agent-1", client_id="client-1")
+        gw._client_sessions["client-1"] = session.session_id
+        gw._agents[session.agent_id] = object()
+
+        async def send(content, request_id):
+            await gw._handle_client_message(
+                "client-1", {"type": "message", "content": content, "request_id": request_id}
+            )
+
+        await send("first", "reused")
+        await asyncio.wait_for(first_started.wait(), timeout=1)
+        try:
+            await send("intermediate", "other")
+            await send("new", "reused")
+            release_first.set()
+            await asyncio.wait_for(new_started.wait(), timeout=1)
+
+            await send("new", "reused")
+            assert sent[-1]["status"] == "duplicate"
+            assert "content" not in sent[-1]
+        finally:
+            release_first.set()
+            release_new.set()
 
     asyncio.run(go())
 
