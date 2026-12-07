@@ -7,16 +7,32 @@ classes keep their stdlib parents (``ValueError``, ``RuntimeError``,
 unaffected.
 """
 
-from praisonaiagents.errors import PraisonAIError
+import abc
+import sys
 
 
-class _WrapperError(PraisonAIError):
+class _WrapperError(Exception, metaclass=abc.ABCMeta):
     """Base for wrapper errors; keeps plain ``str(e)`` and original ``args``."""
 
     def __init__(self, *args):
-        PraisonAIError.__init__(self, str(args[0]) if args else "")
+        super().__init__(str(args[0]) if args else "")
         self.args = args
 
-    # Core's __str__ decorates with category/agent/run id; wrapper errors are
-    # shown verbatim to CLI users, so keep the stdlib formatting.
-    __str__ = Exception.__str__
+
+_SDK_BASE_JOINED = False
+
+
+def _join_sdk_hierarchy() -> None:
+    global _SDK_BASE_JOINED
+    if _SDK_BASE_JOINED:
+        return
+    sdk_errors = sys.modules.get("praisonaiagents.errors")
+    if sdk_errors is None:
+        return
+    sdk_errors.PraisonAIError.register(_WrapperError)
+    _SDK_BASE_JOINED = True
+
+
+# if ``praisonaiagents.errors``` was already imported before `praisonai._errors`
+# join immediately without the extra import cost
+_join_sdk_hierarchy()

@@ -13,7 +13,8 @@ from typing import Literal, Protocol, runtime_checkable, Optional, Dict, Any, ge
 from dataclasses import dataclass, field
 import uuid
 import warnings
-
+import abc
+import sys
 
 # Closed error taxonomy for typed failure classification
 AgentErrorKind = Literal[
@@ -76,7 +77,7 @@ class ErrorContextProtocol(Protocol):
     error_category: AgentErrorKind
 
 
-class PraisonAIError(Exception):
+class PraisonAIError(Exception, metaclass=abc.ABCMeta):
     """
     Base error class with structured context for PraisonAI SDK.
     
@@ -508,3 +509,10 @@ __all__ = [
     "HandoffValidationError",
     "PraisonAIConfigError"
 ]
+
+# If the wrapper's ``_errors`` module was already imported before the core SDK,
+# register ``_WrapperError`` as a virtual subclass so ``except PraisonAIError``
+# catches wrapper exceptions without forcing an eager SDK import.
+_wrapper_errors = sys.modules.get("praisonai._errors")
+if _wrapper_errors is not None and hasattr(_wrapper_errors, "_join_sdk_hierarchy"):
+    _wrapper_errors._join_sdk_hierarchy()
