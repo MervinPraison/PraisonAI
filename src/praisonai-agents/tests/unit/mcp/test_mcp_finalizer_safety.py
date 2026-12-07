@@ -139,19 +139,20 @@ def test_websocket_close_before_connect_does_not_create_a_loop():
     assert client._closed
 
 
-def test_finalizer_does_not_wait_for_the_http_stream_close():
-    import asyncio
+def _bare_http_stream(loop):
     from praisonaiagents.mcp.mcp_http_stream import HTTPStreamMCPClient
 
-    loop = asyncio.new_event_loop()
-    client = HTTPStreamMCPClient.__new__(HTTPStreamMCPClient)
-    client._closed = False
-    client._loop = loop
-    scheduled = []
+    c = HTTPStreamMCPClient.__new__(HTTPStreamMCPClient)
+    c._closed, c._loop = False, loop
+    return c
 
-    async def aclose():
-        scheduled.append(True)
 
+def test_finalizer_does_not_wait_for_the_http_stream_close():
+    import asyncio
+
+    loop, scheduled = asyncio.new_event_loop(), []
+    client = _bare_http_stream(loop)
+    async def aclose(): scheduled.append(True)
     client.aclose = aclose
     m = _bare_mcp(("fin-http",))
     m.http_stream_client = client
@@ -166,20 +167,15 @@ def test_finalizer_does_not_wait_for_the_http_stream_close():
 
 def test_http_stream_close_uses_the_sessions_loop_from_another_thread():
     import asyncio
-    from praisonaiagents.mcp import mcp_http_stream as hs
 
-    owner = asyncio.new_event_loop()
+    owner, ready, closed = asyncio.new_event_loop(), threading.Event(), threading.Event()
+    owner.call_soon_threadsafe(ready.set)
     t = threading.Thread(target=owner.run_forever, daemon=True)
     t.start()
+    assert ready.wait(2.0), "owner loop did not start"
     try:
-        client = hs.HTTPStreamMCPClient.__new__(hs.HTTPStreamMCPClient)
-        client._closed = False
-        client._loop = owner
-        closed = threading.Event()
-
-        async def aclose():
-            closed.set()
-
+        client = _bare_http_stream(owner)
+        async def aclose(): closed.set()
         client.aclose = aclose
         threading.Thread(target=lambda: client.close(wait=False), daemon=True).start()
         assert closed.wait(3.0), "cleanup was not scheduled on the session's loop"
@@ -190,10 +186,6 @@ def test_http_stream_close_uses_the_sessions_loop_from_another_thread():
 
 
 def test_http_stream_close_before_connect_does_not_create_a_loop():
-    from praisonaiagents.mcp import mcp_http_stream as hs
-
-    client = hs.HTTPStreamMCPClient.__new__(hs.HTTPStreamMCPClient)
-    client._closed = False
-    client._loop = None
+    client = _bare_http_stream(None)
     client.close(wait=False)
     assert client._closed

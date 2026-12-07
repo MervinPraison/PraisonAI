@@ -6,6 +6,7 @@ over HTTP Stream transport, implementing the Streamable HTTP transport protocol.
 
 import asyncio
 import atexit
+import concurrent.futures
 import logging
 import os
 import sys
@@ -788,39 +789,65 @@ class HTTPStreamMCPClient:
         self._closed = True
         await self._cleanup_contexts()
     
+    _CLOSE_WAIT_TIMEOUT = 5
+
+    def _on_close_task_done(self, done_task):
+        if getattr(self, "_close_task", None) is done_task:
+            self._close_task = None
+        if not done_task.cancelled() and done_task.exception() is not None:
+            logger.debug("HTTP-stream MCP: async close task failed", exc_info=done_task.exception())
+
+    def _wait_close_future(self, future):
+        try:
+            future.result(timeout=self._CLOSE_WAIT_TIMEOUT)
+        except (TimeoutError, concurrent.futures.TimeoutError):
+            logger.debug("HTTP-stream MCP: synchronous close timed out; cleanup continues on owner loop")
+
     def close(self, wait: bool = True):
         """Synchronous cleanup. ``wait=False`` only schedules it (finalizers)."""
-        if self._closed:
-            return
         if sys.is_finalizing():
             self._closed = True
             return
 
-        future = None
+        coro = None
         try:
             loop = getattr(self, "_loop", None)
+            future = getattr(self, "_close_future", None)
+            if future is not None and not future.done():
+                if loop is not None and not loop.is_closed():
+                    if wait and get_running_loop_or_none() is None and loop.is_running():
+                        self._wait_close_future(future)
+                    return
+                self._force_cleanup()
+                return
+            if self._closed:
+                return
             if loop is None:
                 self._closed = True
                 return
             if not loop.is_closed():
-                if wait:
-                    if not loop.is_running():
-                        self._closed = True
-                        return
-                    if get_running_loop_or_none() is loop:
-                        task = loop.create_task(self.aclose())
-                        self._close_task = task
-                        task.add_done_callback(lambda _t: setattr(self, "_close_task", None))
-                        return
-                    future = asyncio.run_coroutine_threadsafe(self.aclose(), loop)
-                    future.result(timeout=5)
+                running_loop = get_running_loop_or_none()
+                if running_loop is loop:
+                    task = getattr(self, "_close_task", None)
+                    if task is None or task.done():
+                        self._close_task = loop.create_task(self.aclose())
+                        self._close_task.add_done_callback(self._on_close_task_done)
                     return
-
+                if wait and running_loop is None and not loop.is_running():
+                    self._closed = True
+                    return
                 # Schedule cleanup without blocking - add callback for fallback
-                future = asyncio.run_coroutine_threadsafe(self.aclose(), loop)
+                coro = self.aclose()
+                future = asyncio.run_coroutine_threadsafe(coro, loop)
+                coro = None
+                self._close_future = future
                 
                 # Add a completion callback for fallback cleanup if async fails
                 def _cleanup_callback(fut):
+                    if getattr(self, "_close_future", None) is fut:
+                        self._close_future = None
+                    if fut.cancelled():
+                        return
                     try:
                         fut.result()  # This will raise if aclose() failed
                     except Exception:
@@ -831,13 +858,14 @@ class HTTPStreamMCPClient:
                             pass
                 
                 future.add_done_callback(_cleanup_callback)
+                if wait and running_loop is None:
+                    self._wait_close_future(future)
             else:
                 # Event loop is closed, use force cleanup immediately
                 self._force_cleanup()
         except Exception:
-            if future is not None:
-                future.cancel()
-                self._closed = True
+            if coro is not None:
+                coro.close()
             logger.debug("HTTP-stream MCP: synchronous close failed", exc_info=True)
             self._force_cleanup()
     
@@ -853,12 +881,16 @@ class HTTPStreamMCPClient:
         if self._closed:
             return
 
+        loop = getattr(self, "_loop", None)
+        future = getattr(self, "_close_future", None)
+        if not sys.is_finalizing() and future is not None and not future.done() and loop is not None and not loop.is_closed() and loop.is_running():
+            return
+
         if not sys.is_finalizing() and (
             getattr(self, '_session_context', None) is not None
             or getattr(self, '_streams_context', None) is not None
         ):
             try:
-                loop = getattr(self, "_loop", None)
                 if loop is not None and not loop.is_closed() and loop.is_running():
                     asyncio.run_coroutine_threadsafe(self._cleanup_contexts(), loop)
             except Exception:
