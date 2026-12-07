@@ -7,29 +7,60 @@ classes keep their stdlib parents (``ValueError``, ``RuntimeError``,
 unaffected.
 """
 
-import abc
 import sys
+import threading
 
-
-class _WrapperError(Exception, metaclass=abc.ABCMeta):
-    """Base for wrapper errors; keeps plain ``str(e)`` and original ``args``."""
-
-    def __init__(self, *args):
-        super().__init__(str(args[0]) if args else "")
-        self.args = args
-
-
+_JOIN_LOCK = threading.Lock()
 _SDK_BASE_JOINED = False
 
 
+class _WrapperErrorBase(Exception):
+    """Pure-Python intermediate base giving identical C slot layout to PraisonAIError."""
+
+
+class _WrapperError(_WrapperErrorBase):
+    """Base for wrapper errors; keeps plain ``str(e)`` and original ``args``."""
+
+    agent_id = "unknown"
+    run_id = None
+    error_category = "unknown"
+    is_retryable = False
+
+    def __init__(self, *args):
+        super().__init__(str(args[0]) if args else "")
+        self.message = str(args[0]) if args else ""
+        self.args = args
+
+    def __getattr__(self, name):
+        if name == "context":
+            self.context = {}
+            return self.context
+        raise AttributeError(
+            f"{type(self).__name__!r} object has no attribute {name!r}"
+        )
+
+    # Core's __str__ decorates with category/agent/run id; wrapper errors are
+    # shown verbatim to CLI users, so keep the stdlib formatting even after
+    # PraisonAIError is spliced into __bases__.
+    __str__ = Exception.__str__
+
+
 def _join_sdk_hierarchy() -> None:
+    """Splice ``praisonaiagents.errors.PraisonAIError`` into ``_WrapperError.__bases__``
+    once ``praisonaiagents.errors`` is already loaded in ``sys.modules``.
+    """
     global _SDK_BASE_JOINED
     if _SDK_BASE_JOINED:
         return
+    with _JOIN_LOCK:
+        if _SDK_BASE_JOINED:
+            return
     sdk_errors = sys.modules.get("praisonaiagents.errors")
-    if sdk_errors is None:
+    sdk_cls = getattr(sdk_errors, "PraisonAIError", None)
+    if sdk_cls is None:
         return
-    sdk_errors.PraisonAIError.register(_WrapperError)
+    if sdk_cls not in _WrapperError.__mro__:
+        _WrapperError.__bases__ = (sdk_cls,)
     _SDK_BASE_JOINED = True
 
 

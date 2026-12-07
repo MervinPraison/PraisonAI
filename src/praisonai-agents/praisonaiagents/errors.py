@@ -13,7 +13,6 @@ from typing import Literal, Protocol, runtime_checkable, Optional, Dict, Any, ge
 from dataclasses import dataclass, field
 import uuid
 import warnings
-import abc
 import sys
 
 # Closed error taxonomy for typed failure classification
@@ -77,7 +76,7 @@ class ErrorContextProtocol(Protocol):
     error_category: AgentErrorKind
 
 
-class PraisonAIError(Exception, metaclass=abc.ABCMeta):
+class PraisonAIError(Exception):
     """
     Base error class with structured context for PraisonAI SDK.
     
