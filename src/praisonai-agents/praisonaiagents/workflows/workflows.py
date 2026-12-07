@@ -372,38 +372,31 @@ def _parse_json_output(output: Any, step_name: str = "step") -> Any:
     return output
 
 
-def _previous_step_output(variables: dict, previous_output: Any) -> Any:
-    """Use the inherited output until the included workflow produces its own."""
-    return previous_output if previous_output is not None else variables.get("previous_output")
+_ACTION_VARIABLE = re.compile(r"\{\{([^{}]+)\}\}")
+
+
+def _action_variable_value(name: str, variables: dict, previous_output: Any, default: Any = None) -> Any:
+    """Look up a slot in the current step, including a parent workflow's initial output."""
+    if name == "previous_output" and previous_output is not None:
+        return previous_output
+    return variables.get(name, default)
 
 
 def _substitute_action_variables(action: str, all_variables: dict, previous_output: Any, task_input: str) -> str:
-    """
-    Substitute templating placeholders in a prompt/action string.
+    """Render the original action once and append context when it has no previous-output slot."""
 
-    Performs, in order:
-    - ``{{key}}`` substitution for ordinary variables in ``all_variables``
-    - ``{{previous_output}}`` in-place replacement when present, otherwise
-      appending a "Context from previous step" section (only if there is a
-      previous output)
-    - ``{{input}}`` substitution
+    def replace(slot):
+        name = slot.group(1)
+        default = task_input if name == "input" else slot.group()
+        return str(_action_variable_value(name, all_variables, previous_output, default))
 
-    Returns the rendered action string.
-    """
-    for key, value in all_variables.items():
-        if key != "previous_output":
-            action = action.replace(f"{{{{{key}}}}}", str(value))
-    if "{{previous_output}}" in action:
-        value = _previous_step_output(all_variables, previous_output)
-        if value is not None or "previous_output" in all_variables:
-            action = action.replace("{{previous_output}}", str(value))
-    elif previous_output:
-        action = f"{action}\n\nContext from previous step:\n{previous_output}"
-    return action.replace("{{input}}", task_input)
+    rendered = _ACTION_VARIABLE.sub(replace, action)
+    if previous_output and "{{previous_output}}" not in action:
+        rendered = f"{rendered}\n\nContext from previous step:\n{previous_output}"
+    return rendered
 
 
 _AUDIO_OPERATION_WORD = re.compile(r"\b(speech|transcribe)\b", re.IGNORECASE)
-_AUDIO_ACTION_VARIABLE = re.compile(r"\{\{([^{}]+)\}\}")
 
 
 def _audio_step_operation(instruction: str, variables: dict, previous_output: Any) -> Optional[str]:
@@ -412,10 +405,7 @@ def _audio_step_operation(instruction: str, variables: dict, previous_output: An
 
     def selector_value(slot):
         name = slot.group(1)
-        value = (
-            _previous_step_output(variables, previous_output)
-            if name == "previous_output" else variables.get(name)
-        )
+        value = _action_variable_value(name, variables, previous_output)
         if not isinstance(value, str):
             return " "
         value = value.strip()
@@ -427,7 +417,7 @@ def _audio_step_operation(instruction: str, variables: dict, previous_output: An
         # Other embedded variables can explicitly supply a method name.
         return value
 
-    words = _AUDIO_ACTION_VARIABLE.sub(selector_value, instruction)
+    words = _ACTION_VARIABLE.sub(selector_value, instruction)
     operation = _AUDIO_OPERATION_WORD.search(words)
     return operation.group().lower() if operation else None
 

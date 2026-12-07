@@ -394,8 +394,24 @@ class TestSubstituteActionVariables:
         )
         assert result == f"Result: {output}"
 
-    def test_implicit_append_runs_before_input_substitution(self):
-        """The appended context block precedes the final {{input}} replacement."""
+    @pytest.mark.parametrize("previous, context", [
+        (None, ""),
+        ("next {{input}}", "\n\nContext from previous step:\nnext {{input}}"),
+    ])
+    def test_placeholders_in_inserted_values_remain_literal(self, previous, context):
+        from praisonaiagents.workflows.workflows import _substitute_action_variables
+
+        variables = {
+            "previous_output": "parent",
+            "payload": "literal {{previous_output}} {{name}} {{input}}",
+            "name": "Ada",
+        }
+        result = _substitute_action_variables(
+            "Show {{payload}} to {{name}} ({{unknown}})", variables, previous, "seed"
+        )
+        assert result == "Show literal {{previous_output}} {{name}} {{input}} to Ada ({{unknown}})" + context
+
+    def test_implicit_append_and_input_substitution(self):
         from praisonaiagents.workflows.workflows import _substitute_action_variables
 
         result = _substitute_action_variables(
