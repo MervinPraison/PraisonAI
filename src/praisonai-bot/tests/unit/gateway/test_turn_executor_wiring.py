@@ -145,5 +145,55 @@ async def test_default_inprocess_still_runs_turn_on_loop():
     assert result == "r:m"
 
 
+def test_trace_hook_defaults_to_null():
+    """Issue #7127: no hook supplied keeps the zero-cost no-op default."""
+    from praisonaiagents.gateway.protocols import NULL_GATEWAY_TRACE_HOOK
+
+    assert WebSocketGateway()._trace is NULL_GATEWAY_TRACE_HOOK
+
+
+@pytest.mark.asyncio
+async def test_drive_turn_fires_agent_run_trace_stage():
+    """Issue #7127: a supplied ``GatewayTraceHook`` sees an ``agent.run`` span
+    around the turn, carrying the session and the active correlation id."""
+    from contextlib import contextmanager
+
+    from praisonaiagents.agent.interrupt import InterruptController
+    from praisonaiagents.gateway.protocols import GatewayTraceHook
+    from praisonai_bot.bots._correlation import use_correlation_id
+
+    events = []
+
+    class _Recorder:
+        @contextmanager
+        def stage(self, name, *, correlation_id=None, parent_carrier=None, **attrs):
+            events.append(("enter", name, correlation_id, attrs.get("session")))
+            try:
+                yield
+            finally:
+                events.append(("exit", name))
+
+        def inject_context(self, carrier):
+            return None
+
+        def extract_carrier(self, carrier):
+            return None
+
+    rec = _Recorder()
+    assert isinstance(rec, GatewayTraceHook)
+    gw = WebSocketGateway(trace_hook=rec)
+
+    with use_correlation_id("cid-42"):
+        result = await gw._drive_turn(
+            _session("s7"), _Agent("r"), "m", InterruptController(), 0.0
+        )
+
+    assert result == "r:m"
+    assert events == [
+        ("enter", "agent.run", "cid-42", "s7"),
+        ("exit", "agent.run"),
+    ]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
