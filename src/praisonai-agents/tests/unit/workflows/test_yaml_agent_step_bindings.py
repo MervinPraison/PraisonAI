@@ -194,29 +194,42 @@ steps:
     transcribe.assert_not_called()
 
 
-@pytest.mark.parametrize("text", ["transcribe this", "transcribe", "meeting notes"])
-def test_implicit_speech_reads_the_input_and_hands_off_its_file(monkeypatch, text):
+@pytest.mark.parametrize("text, workflow_voice, expected_voice", [
+    ("transcribe this", "shimmer", "shimmer"),
+    ("transcribe", None, "nova"),
+    ("meeting notes", None, "nova"),
+])
+def test_implicit_speech_reads_the_input_and_hands_off_its_file(text, workflow_voice, expected_voice):
+    from types import SimpleNamespace
     from unittest.mock import Mock
 
-    from praisonaiagents.agent.audio_agent import AudioAgent
+    import yaml
 
-    speech = Mock(return_value="saved")
-    transcribe = Mock(return_value="transcript")
-    monkeypatch.setattr(AudioAgent, "speech", speech)
-    monkeypatch.setattr(AudioAgent, "transcribe", transcribe)
-    workflow = YAMLWorkflowParser().parse_string("""
-agents:
-  audio: {agent: AudioAgent}
-variables:
-  audio_output: narration.mp3
-  voice: nova
-  text: text for an explicit speech operation
-steps:
-  - {agent: audio, name: narrate, action: "Read {{input}} aloud"}
-  - {agent: audio, name: listen, action: transcribe}
-""")
+    variables = {"audio_output": "narration.mp3", "text": "text for an explicit speech operation"}
+    if workflow_voice:
+        variables["voice"] = workflow_voice
+    workflow = YAMLWorkflowParser().parse_string(yaml.safe_dump({
+        "agents": {"audio": {"agent": "AudioAgent", "audio": {"voice": "nova"}}},
+        "variables": variables,
+        "steps": [
+            {"agent": "audio", "name": "narrate", "action": "Read {{input}} aloud"},
+            {"agent": "audio", "name": "listen", "action": "transcribe"},
+        ],
+    }))
+
+    def transcribe(file, **kwargs):
+        assert file.name == "narration.mp3"
+        assert file.read() == b"narration"
+        return SimpleNamespace(text="transcript")
+
+    provider = Mock()
+    provider.speech.return_value = SimpleNamespace(stream_to_file=lambda path: path.write_bytes(b"narration"))
+    provider.transcription.side_effect = transcribe
+    workflow.steps[0].agent._litellm = provider
     result = workflow.start(text)
-    speech.assert_called_once_with(f"Read {text} aloud", output="narration.mp3", voice="nova")
-    transcribe.assert_called_once_with("narration.mp3", language="en")
+    provider.speech.assert_called_once()
+    assert provider.speech.call_args.kwargs["input"] == f"Read {text} aloud"
+    assert provider.speech.call_args.kwargs["voice"] == expected_voice
+    provider.transcription.assert_called_once()
     assert result["output"] == "transcript"
     assert result["variables"]["_last_audio_file"] == "narration.mp3"

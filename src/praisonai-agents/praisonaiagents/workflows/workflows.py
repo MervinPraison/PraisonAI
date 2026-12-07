@@ -3090,7 +3090,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
 
             text = variables.get('text', action) if operation == 'speech' else action
             output_file = variables.get('output') or variables.get('audio_output') or 'output.mp3'
-            voice = variables.get('voice', 'alloy')
+            voice = variables.get('voice')
             result = agent.speech(text, output=output_file, voice=voice)
             variables['_last_audio_file'] = output_file
             return result
