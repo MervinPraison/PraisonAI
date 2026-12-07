@@ -467,6 +467,8 @@ def _build_execution_context(agents_instance, task_id, skip_memory_init=False):
     if executor_agent is None and getattr(task, 'agent_config', None):
         executor_agent = agents_instance._create_agent_from_config(task.agent_config)
         task.agent = executor_agent
+        from ..agent._branch import _register_history_agent
+        _register_history_agent(executor_agent)
     
     # Validate executor agent exists
     if executor_agent is None:
@@ -498,6 +500,11 @@ def _build_execution_context(agents_instance, task_id, skip_memory_init=False):
         from ..agent.tools_placement import ensure_tools_placed
 
         ensure_tools_placed(executor_agent)
+
+    # Resolve this run/branch's private history fork after tool placement so the
+    # fork inherits bridged tools while isolating chat_history across runs/rows.
+    from ..agent._branch import _branch_agent
+    executor_agent = _branch_agent(executor_agent)
 
     # Ensure tools are available from both task and agent (create copy to avoid mutation)
     tools = list(task.tools or [])
@@ -1983,6 +1990,46 @@ class AgentTeam(SpawnAnnounceProtocol):
                 raise result
         return results
 
+    def _collect_run_agents(self):
+        """Return all forkable Agent instances attached to this team or its tasks."""
+        seen = set()
+        found = []
+        candidates = list(getattr(self, "agents", None) or [])
+        tasks = getattr(self, "tasks", None) or {}
+        for task in tasks.values():
+            agent = getattr(task, "agent", None)
+            if agent is not None:
+                candidates.append(agent)
+        for agent in candidates:
+            if agent is not None and id(agent) not in seen and hasattr(agent, "_fork_history"):
+                seen.add(id(agent))
+                found.append(agent)
+        return found
+
+    async def _gather_async_batch(self, pending):
+        """Gather a batch of ``(task_id, coro)`` pairs, isolating shared agents."""
+        if len(pending) > 1:
+            agent_counts: Dict[int, int] = {}
+            agent_by_id: Dict[int, Any] = {}
+            for tid, _ in pending:
+                agent = getattr(self.tasks.get(tid), "agent", None)
+                if agent is not None and hasattr(agent, "_fork_history"):
+                    aid = id(agent)
+                    agent_counts[aid] = agent_counts.get(aid, 0) + 1
+                    agent_by_id[aid] = agent
+            shared = [agent_by_id[aid] for aid, count in agent_counts.items() if count > 1]
+            if shared:
+                from ..agent._branch import _branch_scope
+
+                async def _run_isolated(coro):
+                    with _branch_scope(shared):
+                        return await coro
+
+                return await self._gather_with_isolation(
+                    [_run_isolated(coro) for _, coro in pending]
+                )
+        return await self._gather_with_isolation([coro for _, coro in pending])
+
     @staticmethod
     def _order_tasks_by_dependencies(tasks):
         """Return ``tasks`` in a stable topological order of ``context``/``depends_on``.
@@ -2131,7 +2178,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                     # pending in the current batch, flush first so its context
                     # is available before this one reads it.
                     if self._depends_on_pending(task, tasks_to_run):
-                        await self._gather_with_isolation([c for _, c in tasks_to_run])
+                        await self._gather_async_batch(tasks_to_run)
                         tasks_to_run = []
                     # The predecessor may have run synchronously (no batch),
                     # or may just have finished in the batch flushed above.
@@ -2142,7 +2189,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                 else:
                     # If we encounter a sync task, we must wait for the previous async tasks to finish.
                     if tasks_to_run:
-                        await self._gather_with_isolation([c for _, c in tasks_to_run])
+                        await self._gather_async_batch(tasks_to_run)
                         tasks_to_run = []
                     if self._deps_failed(task_id) and not self._should_continue_on_dep_failure(task_id):
                         task.status = "failed"
@@ -2155,7 +2202,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                     await loop.run_in_executor(None, copy_context_to_callable(lambda tid=task_id: self.run_task(tid)))
 
             if tasks_to_run:
-                await self._gather_with_isolation([c for _, c in tasks_to_run])
+                await self._gather_async_batch(tasks_to_run)
                 
         elif self.process == "sequential":
             async_tasks_to_run = []  # list of (task_id, coroutine)
@@ -2164,7 +2211,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                 """Execute all pending async tasks"""
                 nonlocal async_tasks_to_run
                 if async_tasks_to_run:
-                    await self._gather_with_isolation([c for _, c in async_tasks_to_run])
+                    await self._gather_async_batch(async_tasks_to_run)
                     async_tasks_to_run = []
 
             async for task_id in process.asequential():
@@ -2438,10 +2485,12 @@ class AgentTeam(SpawnAnnounceProtocol):
                     task.context.append(content)
                     self._injected_content.append((task, content))
 
-        if self.planning:
-            await self._arun_with_planning()
-        else:
-            await self.arun_all_tasks()
+        from ..agent._branch import _history_scope
+        with _history_scope(self._collect_run_agents()):
+            if self.planning:
+                await self._arun_with_planning()
+            else:
+                await self.arun_all_tasks()
 
         # When planning ran, results live in the executed plan-step tasks
         # (self.tasks is restored to the user's original set for reuse).
@@ -2940,11 +2989,13 @@ class AgentTeam(SpawnAnnounceProtocol):
             self.on_task_complete = composed_on_task_complete
             
             # Use proper process orchestration with verbose callbacks
+            from ..agent._branch import _history_scope
             try:
-                if self.planning:
-                    self._run_with_planning()
-                else:
-                    self.run_all_tasks()
+                with _history_scope(self._collect_run_agents()):
+                    if self.planning:
+                        self._run_with_planning()
+                    else:
+                        self.run_all_tasks()
             finally:
                 # Restore original callbacks
                 self.on_task_start = original_on_task_start
@@ -2961,10 +3012,12 @@ class AgentTeam(SpawnAnnounceProtocol):
             console.print()
         else:
             # Silent mode: Run tasks without display
-            if self.planning:
-                self._run_with_planning()
-            else:
-                self.run_all_tasks()
+            from ..agent._branch import _history_scope
+            with _history_scope(self._collect_run_agents()):
+                if self.planning:
+                    self._run_with_planning()
+                else:
+                    self.run_all_tasks()
         
         # Auto-display token metrics if any agent has metrics=True
         metrics_enabled = any(getattr(agent, 'metrics', False) for agent in self.agents)

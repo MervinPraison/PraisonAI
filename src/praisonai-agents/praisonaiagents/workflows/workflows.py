@@ -204,10 +204,14 @@ def _rebuild_isolated(value: Any, memo: dict) -> Any:
     return value
 
 
-# Per-branch agent clones for concurrent fan-out (Parallel / Loop(parallel=True)).
-# Maps id(shared agent) -> that branch's clone (created lazily), or None if unset.
-_BRANCH_AGENTS: "contextvars.ContextVar[Optional[dict]]" = contextvars.ContextVar(
-    "praisonai_workflow_branch_agents", default=None
+# Shared ContextVar-backed per-run / per-branch agent isolation (re-exported
+# here for backward compatibility with existing imports and tests).
+from ..agent._branch import (
+    _BRANCH_AGENTS,
+    _branch_agent,
+    _branch_scope,
+    _enter_branch,
+    _history_scope,
 )
 
 
@@ -228,36 +232,13 @@ def _step_agents(step: Any, _seen: Optional[set] = None) -> List[Any]:
         children = [*step.routes.values(), step.default]
     elif isinstance(step, If):
         children = [step.then_steps, step.else_steps]
+    elif isinstance(step, Discussion):
+        children = list(step.agents)
     elif isinstance(step, (Parallel, Loop, Repeat)):
         children = [getattr(step, "step", None), getattr(step, "steps", None)]
     else:
         return []
     return [a for child in children for a in _step_agents(child, seen)]
-
-
-def _enter_branch(shared_agents) -> "contextvars.Token":
-    """Mark ``shared_agents`` for per-branch cloning in the current context."""
-    clones = dict(_BRANCH_AGENTS.get() or {})
-    for agent in shared_agents:
-        clones[id(agent)] = None
-    return _BRANCH_AGENTS.set(clones)
-
-
-def _branch_agent(agent: Any) -> Any:
-    """Return this branch's private clone of ``agent`` if it is shared across
-    concurrent branches, otherwise ``agent`` itself.
-
-    One Agent instance appends every call to its own ``chat_history``, so
-    running it from several threads at once leaks sibling prompts into each
-    request. The fork shares config, tools and memory but owns its history.
-    """
-    clones = _BRANCH_AGENTS.get()
-    if not clones or id(agent) not in clones or not hasattr(agent, "_fork_history"):
-        return agent
-    clone = clones[id(agent)]
-    if clone is None:
-        clone = clones[id(agent)] = agent._fork_history()
-    return clone
 
 
 def _isolate_scope(variables: dict) -> dict:
@@ -1692,20 +1673,21 @@ class AgentFlow:
             from ..trace.context_events import _workflow_scope
             _process = "hierarchical" if self.process == "hierarchical" else "flow"
             with _workflow_scope("flow", self.name, _process, graph_fn=self._replay_graph) as _run:
-                if self.tools_run_on is None:
-                    result = self._run_impl(input, llm, verbose, stream)
-                else:
-                    # One sandbox for the whole run; torn down even if a step raises.
-                    with self._shared_compute() as shared:
-                        shared.attach(self._collect_agents())
-                        # Expose the live sandbox so agents created *during* the run
-                        # (e.g. an action-only step's temporary agent) can be attached
-                        # too, instead of silently executing tools locally.
-                        self._active_shared_compute = shared
-                        try:
-                            result = self._run_impl(input, llm, verbose, stream)
-                        finally:
-                            self._active_shared_compute = None
+                with _history_scope(self._collect_agents()):
+                    if self.tools_run_on is None:
+                        result = self._run_impl(input, llm, verbose, stream)
+                    else:
+                        # One sandbox for the whole run; torn down even if a step raises.
+                        with self._shared_compute() as shared:
+                            shared.attach(self._collect_agents())
+                            # Expose the live sandbox so agents created *during* the run
+                            # (e.g. an action-only step's temporary agent) can be attached
+                            # too, instead of silently executing tools locally.
+                            self._active_shared_compute = shared
+                            try:
+                                result = self._run_impl(input, llm, verbose, stream)
+                            finally:
+                                self._active_shared_compute = None
                 if _run is not None and isinstance(result, dict) and result.get("status") == "failed":
                     _run["status"] = "failed"
                 return result
@@ -2240,17 +2222,20 @@ class AgentFlow:
                             output = str(result)
                             
                     elif step.agent:
-                        # Direct agent with tools
+                        # Resolve the run/branch-scoped clone so repeated runs
+                        # and loop items never leak chat_history across units
+                        # of work while steps in one run still share history.
+                        agent = _branch_agent(step.agent)
                         # Propagate context management to existing agent if workflow has it enabled
-                        if self.context and hasattr(step.agent, '_context_manager_initialized'):
-                            if not step.agent._context_manager_initialized:
-                                step.agent._context_param = self.context
+                        if self.context and hasattr(agent, '_context_manager_initialized'):
+                            if not agent._context_manager_initialized:
+                                agent._context_param = self.context
                             # Share session deduplication cache for cross-agent deduplication
                             if self._session_dedup_cache:
-                                step.agent._session_dedup_cache = self._session_dedup_cache
+                                agent._session_dedup_cache = self._session_dedup_cache
                                 # Also set on existing context manager if already initialized
-                                if step.agent._context_manager and hasattr(step.agent._context_manager, '_session_cache'):
-                                    step.agent._context_manager._session_cache = self._session_dedup_cache
+                                if agent._context_manager and hasattr(agent._context_manager, '_session_cache'):
+                                    agent._context_manager._session_cache = self._session_dedup_cache
                         
                         # Substitute variables in action
                         action = step.action or input
@@ -2265,11 +2250,11 @@ class AgentFlow:
                             action = f"{action}\n\nPrevious attempt feedback: {validation_feedback}"
                         
                         # Check if this is a specialized agent (AudioAgent, VideoAgent, ImageAgent, OCRAgent)
-                        agent_class_name = step.agent.__class__.__name__
+                        agent_class_name = agent.__class__.__name__
                         if agent_class_name in ('AudioAgent', 'VideoAgent', 'ImageAgent', 'OCRAgent', 'DeepResearchAgent'):
                             # Use specialized agent dispatch
                             output = self._execute_specialized_agent(
-                                step.agent, agent_class_name, action, step, all_variables, stream
+                                agent, agent_class_name, action, step, all_variables, stream
                             )
                         else:
                             # Standard Agent with chat() method
@@ -2287,11 +2272,11 @@ class AgentFlow:
                             
                             # Pass tool_choice from YAML if specified (auto, required, none)
                             # This forces the LLM to use tools when tool_choice='required'
-                            yaml_tool_choice = getattr(step.agent, '_yaml_tool_choice', None)
+                            yaml_tool_choice = getattr(agent, '_yaml_tool_choice', None)
                             if yaml_tool_choice:
                                 chat_kwargs["tool_choice"] = yaml_tool_choice
                             
-                            output = step.agent.chat(action, **chat_kwargs)
+                            output = agent.chat(action, **chat_kwargs)
                             
                             # Parse JSON output if output_json was requested and output is a string
                             if chat_kwargs.get("output_json") and output and isinstance(output, str):
@@ -4535,24 +4520,26 @@ CONCISE SUMMARY:"""
                                 control_saved[key] = all_variables[key]
                     all_variables.update(control)
 
-                    # Execute all steps sequentially within this iteration
+                    # Execute all steps sequentially within this iteration.
+                    # Isolate agent chat_history per item, matching parallel=True.
                     iteration_output = previous_output
                     iteration_stopped = False
-                    for step_idx, step in enumerate(steps_to_run):
-                        step_result = self._execute_single_step_internal(
-                            step, iteration_output, input, all_variables, model, verbose, step_idx, stream=stream, depth=depth+1
-                        )
-                        iteration_output = step_result.get("output")
-                        # Update variables if step set any. The step writes into the
-                        # dict it was handed, so guard against self-update.
-                        step_vars = step_result.get("variables")
-                        if step_vars and step_vars is not all_variables:
-                            all_variables.update(step_vars)
-                        # A failed step with on_error="stop" signals a stop; halt this
-                        # iteration instead of feeding later steps the error forward.
-                        if step_result.get("stop"):
-                            iteration_stopped = True
-                            break
+                    with _history_scope(_step_agents(steps_to_run)):
+                        for step_idx, step in enumerate(steps_to_run):
+                            step_result = self._execute_single_step_internal(
+                                step, iteration_output, input, all_variables, model, verbose, step_idx, stream=stream, depth=depth+1
+                            )
+                            iteration_output = step_result.get("output")
+                            # Update variables if step set any. The step writes into the
+                            # dict it was handed, so guard against self-update.
+                            step_vars = step_result.get("variables")
+                            if step_vars and step_vars is not all_variables:
+                                all_variables.update(step_vars)
+                            # A failed step with on_error="stop" signals a stop; halt this
+                            # iteration instead of feeding later steps the error forward.
+                            if step_result.get("stop"):
+                                iteration_stopped = True
+                                break
 
                     results.append({"step": f"loop_{idx}", "output": iteration_output})
                     outputs.append(iteration_output)

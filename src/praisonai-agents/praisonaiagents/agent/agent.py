@@ -21,6 +21,7 @@ from .tool_execution import ToolExecutionMixin, BackoffPolicy
 from .chat_handler import ChatHandlerMixin
 from .session_manager import SessionManagerMixin
 from .async_safety import AsyncSafeState, DualLock
+from ._branch import _scoped_history_state
 # NOTE: UnifiedExecutionMixin's *public* methods are deprecated and unused by
 # any production path (Issue #2644); it is kept in the MRO for backward
 # compatibility during the deprecation cycle and will be removed afterwards.
@@ -2502,17 +2503,27 @@ Your Role: {self.role}
                     return original_backstory
         return self.backstory
 
-    def _fork_history(self) -> "Agent":
+    def _fork_history(
+        self,
+        *,
+        initial_history: Optional[List[Dict[str, Any]]] = None,
+    ) -> "Agent":
         """Shallow copy that shares all config, tools and memory but has its
-        own ``chat_history`` (seeded with the current one).
+        own ``chat_history``.
 
-        Used by concurrent workflow branches so one shared agent does not
-        leak sibling prompts between threads, without the config loss of
-        rebuilding it through the constructor.
+        By default the fork is seeded with a copy of ``self.chat_history``.
+        Pass ``initial_history`` (e.g. ``[]`` or a captured run-start snapshot)
+        to seed the fork from a specific baseline instead.
+
+        Used by orchestrator runs, batch rows, loops and concurrent workflow
+        branches so one shared agent does not leak prompts across isolated
+        units of work, without the config loss of rebuilding it through the
+        constructor.
         """
         import copy
         fork = copy.copy(self)
-        fork.__chat_history_state = AsyncSafeState(list(self.chat_history))
+        seed = list(self.chat_history) if initial_history is None else list(initial_history)
+        fork.__chat_history_state = AsyncSafeState(seed)
         return fork
 
     def clone_for_channel(self) -> "Agent":
@@ -2701,21 +2712,33 @@ Your Role: {self.role}
             self.__telemetry_initialized = True
         return self.__telemetry
 
+    def _baseline_chat_history(self) -> List[Dict[str, Any]]:
+        """Return a shallow copy of this agent's unscoped baseline chat_history."""
+        return list(self.__chat_history_state.get())
+
+    def _active_chat_history_state(self):
+        """Return the active AsyncSafeState for chat_history in this context."""
+        scoped = _scoped_history_state(self)
+        if scoped is not None:
+            return scoped
+        return self.__chat_history_state
+
     @property
     def chat_history(self):
         """Get chat history (read-only access, use context managers for modifications)."""
-        return self.__chat_history_state.get()
+        return self._active_chat_history_state().get()
     
     @chat_history.setter
     def chat_history(self, value):
         """Set chat history (updates the underlying async-safe state with lock)."""
-        with self.__chat_history_state.lock():
-            self.__chat_history_state.value = value
+        state = self._active_chat_history_state()
+        with state.lock():
+            state.value = value
     
     @property
     def _history_lock(self):
         """Get appropriate lock for chat history based on execution context."""
-        return self.__chat_history_state
+        return self._active_chat_history_state()
     
     def _append_to_chat_history(self, message: dict):
         """Thread-safe append to chat history using proper locking.
