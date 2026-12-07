@@ -161,11 +161,9 @@ class TestHTTPStreamTransportSessionTermination:
     @pytest.mark.parametrize("status,expect_warning", [(404, False), (405, False), (410, False), (500, True)])
     async def test_terminate_session_status_logging(self, status, expect_warning, caplog):
         from praisonaiagents.mcp import mcp_http_stream as mod
-
         class _Resp:
             async def __aenter__(self): return type("_R", (), {"status": status})()
             async def __aexit__(self, *a): return False
-
         transport = mod.HTTPStreamTransport("https://api.example.com/mcp", session_id="sid-1")
         transport._session = type("_S", (), {"delete": lambda self, url, headers=None: _Resp()})()
         with caplog.at_level(logging.DEBUG, logger=mod.logger.name):
@@ -182,7 +180,6 @@ class TestHTTPStreamClientTeardown:
     @pytest.mark.parametrize("status,expect_warning", [(404, False), (410, False), (401, True), (500, True)])
     async def test_cleanup_contexts_downgrades_only_benign_teardown_statuses(self, status, expect_warning, caplog):
         from praisonaiagents.mcp import mcp_http_stream as mod
-
         sdk_logger = logging.getLogger("mcp.client.streamable_http")
         before = len(sdk_logger.filters)
         async def _exit(self, *a): sdk_logger.warning(f"Session termination failed: {status}")
@@ -202,8 +199,7 @@ class TestHTTPStreamClientTeardown:
         t = threading.Thread(target=owner.run_forever, daemon=True)
         t.start()
         assert ready.wait(2.0), "owner loop did not start"
-        try:
-            yield owner
+        try: yield owner
         finally:
             owner.call_soon_threadsafe(owner.stop)
             t.join(2)
@@ -219,16 +215,16 @@ class TestHTTPStreamClientTeardown:
     def test_close_waits_for_aclose_and_guards_loops(self):
         def _bind(c, done_ev, gate=None, started_ev=None):
             async def _aclose():
+                c._closed = True
                 if started_ev: started_ev.set()
                 if gate: await gate
-                c._closed = True
                 done_ev.set()
             c.aclose = _aclose
             return c
 
         with self._owner_loop() as owner:
-            gate, other_gate = owner.create_future(), owner.create_future()
-            started, finished, same_done, other_done = (threading.Event() for _ in range(4))
+            gate, same_gate, other_gate = owner.create_future(), owner.create_future(), owner.create_future()
+            started, finished, same_started, same_done, other_done = (threading.Event() for _ in range(5))
             client = _bind(self._client(owner), finished, gate, started)
             releaser = threading.Thread(target=lambda: started.wait(2.0) and owner.call_soon_threadsafe(gate.set_result, None), daemon=True)
             releaser.start()
@@ -236,9 +232,15 @@ class TestHTTPStreamClientTeardown:
             assert finished.is_set(), "close(wait=True) returned before aclose() finished"
             releaser.join(2.0)
 
-            same = _bind(self._client(owner), same_done)
-            owner.call_soon_threadsafe(lambda: same.close(wait=True))
-            assert same_done.wait(2.0), "close(wait=True) on owner loop did not complete"
+            same = _bind(self._client(owner), same_done, same_gate, same_started)
+            try:
+                owner.call_soon_threadsafe(lambda: same.close(wait=True))
+                assert same_started.wait(2.0) and same._closed and not same_done.is_set()
+                owner.call_soon_threadsafe(same_gate.set_result, None)
+                same.close(wait=True)
+                assert same_done.is_set(), "sync close(wait=True) did not wait for owner-loop close task"
+            finally:
+                if not same_gate.done(): owner.call_soon_threadsafe(same_gate.set_result, None)
 
             other = _bind(self._client(owner), other_done, other_gate)
             async def close_from_other_loop():
@@ -255,7 +257,6 @@ class TestHTTPStreamClientTeardown:
 
     def test_close_skips_finalization_and_finishes_cleanup_after_wait_timeout(self, monkeypatch):
         from praisonaiagents.mcp import mcp_http_stream as mod
-
         with closing(asyncio.new_event_loop()) as loop:
             client, scheduled = self._client(loop), []
             with monkeypatch.context() as m:
@@ -263,14 +264,12 @@ class TestHTTPStreamClientTeardown:
                 m.setattr(mod.asyncio, "run_coroutine_threadsafe", lambda coro, lp: scheduled.append(coro))
                 client.close(wait=False)
             assert client._closed and scheduled == []
-
         def _ctx(name, out, done_ev, gate=None):
             async def _aexit(self, *a):
                 if gate is not None: await gate
                 out.append(name)
                 if len(out) == 2: done_ev.set()
             return type("_Ctx", (), {"__aexit__": _aexit})()
-
         with self._owner_loop() as owner:
             exited_slow, done_slow, slow_gate = [], threading.Event(), owner.create_future()
             def release_slow():
@@ -284,9 +283,7 @@ class TestHTTPStreamClientTeardown:
                 owner.call_soon_threadsafe(release_slow)
                 slow.close(wait=True)
                 assert done_slow.is_set() and exited_slow == ["session", "streams"] and slow._closed
-            finally:
-                owner.call_soon_threadsafe(release_slow)
-
+            finally: owner.call_soon_threadsafe(release_slow)
             exited_busy, done_busy, entered, resume = [], threading.Event(), threading.Event(), threading.Event()
             try:
                 monkeypatch.setattr(mod.HTTPStreamMCPClient, "_CLOSE_WAIT_TIMEOUT", 0.05)
@@ -296,8 +293,7 @@ class TestHTTPStreamClientTeardown:
                 busy.close(wait=True)
                 busy._force_cleanup()
                 assert not busy._closed and exited_busy == []
-            finally:
-                resume.set()
+            finally: resume.set()
             assert done_busy.wait(2.0) and exited_busy == ["session", "streams"] and busy._closed
 
 

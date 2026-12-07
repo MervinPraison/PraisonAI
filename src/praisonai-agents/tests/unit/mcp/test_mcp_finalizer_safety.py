@@ -141,7 +141,6 @@ def test_websocket_close_before_connect_does_not_create_a_loop():
 
 def _bare_http_stream(loop):
     from praisonaiagents.mcp.mcp_http_stream import HTTPStreamMCPClient
-
     c = HTTPStreamMCPClient.__new__(HTTPStreamMCPClient)
     c._closed, c._loop = False, loop
     return c
@@ -149,7 +148,6 @@ def _bare_http_stream(loop):
 
 def test_finalizer_does_not_wait_for_the_http_stream_close():
     import asyncio
-
     loop, scheduled = asyncio.new_event_loop(), []
     client = _bare_http_stream(loop)
     async def aclose(): scheduled.append(True)
@@ -160,14 +158,12 @@ def test_finalizer_does_not_wait_for_the_http_stream_close():
         assert _run_with_timeout(m.__del__, seconds=2.0), "MCP.__del__ waited on HTTP stream close"
         loop.run_until_complete(asyncio.sleep(0.05))
         assert scheduled == [True], "finalizer skipped HTTP stream cleanup"
-    finally:
-        loop.close()
+    finally: loop.close()
     assert "fin-http" not in MCP.list_active_server_names()
 
 
 def test_http_stream_close_uses_the_sessions_loop_from_another_thread():
     import asyncio
-
     owner, ready, closed = asyncio.new_event_loop(), threading.Event(), threading.Event()
     owner.call_soon_threadsafe(ready.set)
     t = threading.Thread(target=owner.run_forever, daemon=True)

@@ -791,11 +791,18 @@ class HTTPStreamMCPClient:
     
     _CLOSE_WAIT_TIMEOUT = 5
 
-    def _on_close_task_done(self, done_task):
-        if getattr(self, "_close_task", None) is done_task:
-            self._close_task = None
-        if not done_task.cancelled() and done_task.exception() is not None:
-            logger.debug("HTTP-stream MCP: async close task failed", exc_info=done_task.exception())
+    def _on_close_task_done(self, done_task, future):
+        if getattr(self, "_close_task", None) is done_task: self._close_task = None
+        if getattr(self, "_close_future", None) is future: self._close_future = None
+        if done_task.cancelled():
+            future.cancel()
+            return
+        exc = done_task.exception()
+        if exc is not None:
+            logger.debug("HTTP-stream MCP: async close task failed", exc_info=exc)
+            if not future.done(): future.set_exception(exc)
+        elif not future.done():
+            future.set_result(done_task.result())
 
     def _wait_close_future(self, future):
         try:
@@ -828,10 +835,11 @@ class HTTPStreamMCPClient:
             if not loop.is_closed():
                 running_loop = get_running_loop_or_none()
                 if running_loop is loop:
-                    task = getattr(self, "_close_task", None)
-                    if task is None or task.done():
-                        self._close_task = loop.create_task(self.aclose())
-                        self._close_task.add_done_callback(self._on_close_task_done)
+                    coro = self.aclose()
+                    task = self._close_task = loop.create_task(coro)
+                    coro = None
+                    future = self._close_future = concurrent.futures.Future()
+                    task.add_done_callback(lambda t, f=future: self._on_close_task_done(t, f))
                     return
                 if wait and running_loop is None and not loop.is_running():
                     self._closed = True
