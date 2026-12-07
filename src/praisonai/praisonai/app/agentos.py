@@ -147,6 +147,7 @@ class AgentOS:
     def _register_routes(self, app: Any) -> None:
         """Register API routes."""
         from fastapi import HTTPException, Query, WebSocket, WebSocketDisconnect
+        from fastapi.responses import StreamingResponse
         from pydantic import BaseModel
         
         class ChatRequest(BaseModel):
@@ -558,13 +559,20 @@ class AgentOS:
                 stop.set()
                 slots.release()
 
+        class _ChatStreamingResponse(StreamingResponse):
+            async def stream_response(self, send):
+                try:
+                    await super().stream_response(send)
+                finally:
+                    # A disconnect can interrupt send() while the generator is
+                    # suspended at a yield. Close it before the request exits.
+                    await self.body_iterator.aclose()
+
         @app.post(f"{self.config.api_prefix}/chat/stream")
         async def chat_stream_http(request: ChatRequest):
             # Server-Sent Events twin of the WebSocket route below, for HTTP-only
             # clients (curl, serverless, mobile). Same frames; same API-key
             # middleware and session isolation as POST /chat.
-            from fastapi.responses import StreamingResponse
-
             agent = _resolve_chat_agent(request)
 
             async def sse():
@@ -577,7 +585,11 @@ class AgentOS:
                 finally:
                     await frames.aclose()
 
-            return StreamingResponse(sse(), media_type="text/event-stream")
+            return _ChatStreamingResponse(
+                sse(),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
 
         @app.websocket(f"{self.config.api_prefix}/chat/stream")
         async def chat_stream(ws: WebSocket):

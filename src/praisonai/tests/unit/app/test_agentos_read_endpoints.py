@@ -300,6 +300,8 @@ def _sse_frames(response):
     import json
 
     assert response.headers["content-type"].startswith("text/event-stream")
+    assert response.headers["cache-control"] == "no-cache"
+    assert response.headers["x-accel-buffering"] == "no"
     return [
         json.loads(line[len("data: "):])
         for line in response.text.splitlines()
@@ -315,6 +317,62 @@ class TestHttpSseStreaming:
         resp = client.post("/api/chat/stream", json={"message": "hi"})
         assert resp.status_code == 200
         assert _sse_frames(resp) == [{"delta": "he"}, {"delta": "llo"}, {"done": True}]
+
+    @pytest.mark.asyncio
+    async def test_first_frame_is_sent_before_completion_and_disconnect_closes_worker(self):
+        import asyncio
+        import threading
+
+        resume_worker = threading.Event()
+        worker_closed = threading.Event()
+        worker_continued = threading.Event()
+        first_frame = asyncio.Event()
+        frames = []
+
+        class Paused(StreamingAgent):
+            def iter_stream(self, message):
+                try:
+                    yield "first"
+                    if resume_worker.wait(5):
+                        yield "later"
+                        worker_continued.set()
+                finally:
+                    worker_closed.set()
+
+        app = AgentOS(agents=[Paused("assistant")]).get_app()
+        scope = {
+            "type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "method": "POST", "path": "/api/chat/stream", "query_string": b"",
+            "headers": [(b"content-type", b"application/json")],
+        }
+        requests = asyncio.Queue()
+        requests.put_nowait({"type": "http.request", "body": b'{"message":"hi"}'})
+
+        async def receive():
+            return await requests.get()
+
+        async def send(message):
+            if message["type"] == "http.response.body":
+                frames.append(message["body"])
+                first_frame.set()
+                await asyncio.Future()  # the disconnected transport cannot drain
+
+        try:
+            request = asyncio.create_task(app(scope, receive, send))
+            try:
+                await asyncio.wait_for(first_frame.wait(), 2)
+                assert frames == [b'data: {"delta": "first"}\n\n']
+                assert not worker_closed.is_set()
+                requests.put_nowait({"type": "http.disconnect"})
+                await asyncio.wait_for(request, 2)
+            finally:
+                if not request.done():
+                    request.cancel()
+                    await asyncio.gather(request, return_exceptions=True)
+        finally:
+            resume_worker.set()
+        assert await asyncio.to_thread(worker_closed.wait, 2)
+        assert not worker_continued.is_set()
 
     def test_guardrailed_agent_is_not_streamed(self):
         agent = StreamingAgent("assistant")
