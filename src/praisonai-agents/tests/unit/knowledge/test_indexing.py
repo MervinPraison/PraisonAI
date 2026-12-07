@@ -313,7 +313,7 @@ class TestKnowledgeIndex:
                 f.write("Test content for indexing")
             
             knowledge = Knowledge()
-            result = knowledge.index(tmpdir)
+            result = knowledge.index(tmpdir, user_id="test_user")
             
             assert isinstance(result, IndexResult)
             assert result.files_indexed >= 1
@@ -331,11 +331,11 @@ class TestKnowledgeIndex:
             knowledge = Knowledge()
             
             # First index
-            result1 = knowledge.index(tmpdir, incremental=True)
+            result1 = knowledge.index(tmpdir, user_id="test_user", incremental=True)
             assert result1.files_indexed == 1
             
             # Second index (no changes)
-            result2 = knowledge.index(tmpdir, incremental=True)
+            result2 = knowledge.index(tmpdir, user_id="test_user", incremental=True)
             assert result2.files_indexed == 0
             assert result2.files_skipped == 1
             
@@ -344,7 +344,7 @@ class TestKnowledgeIndex:
                 f.write("New content")
             
             # Third index (one new file)
-            result3 = knowledge.index(tmpdir, incremental=True)
+            result3 = knowledge.index(tmpdir, user_id="test_user", incremental=True)
             assert result3.files_indexed == 1
             assert result3.files_skipped == 1
     

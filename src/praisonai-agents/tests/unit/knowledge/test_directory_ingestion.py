@@ -24,6 +24,14 @@ requires_knowledge = pytest.mark.skipif(
 
 
 @pytest.fixture(autouse=True)
+def _isolated_knowledge_store(tmp_path, monkeypatch):
+    """Knowledge() persists to <cwd>/.praisonai/knowledge/chroma. The 256-dim
+    stub vectors below would otherwise land in that shared store and make every
+    later real-embedding test fail with a dimension mismatch."""
+    monkeypatch.chdir(tmp_path)
+
+
+@pytest.fixture(autouse=True)
 def _offline_embeddings(monkeypatch):
     """Deterministic bag-of-words embeddings, so ingestion and search run offline.
 

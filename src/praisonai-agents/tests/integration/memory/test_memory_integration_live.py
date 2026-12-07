@@ -118,7 +118,7 @@ class TestLongTermMemoryLive:
         agent = Agent(
             name="LongTermMemoryAgent",
             instructions="You are an assistant with excellent long-term memory. Build understanding over time.",
-            memory=MemoryConfig(use_long_term=True),
+            memory=MemoryConfig(),
             llm="gpt-4o-mini"
         )
         
