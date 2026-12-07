@@ -405,7 +405,8 @@ def _audio_step_operation(instruction: str, variables: dict, previous_output: An
 
     def selector_value(slot):
         name = slot.group(1)
-        value = previous_output if name == "previous_output" else variables.get(name)
+        # Included workflows carry the parent's previous_output in their variable scope.
+        value = variables.get(name, previous_output if name == "previous_output" else None)
         if not isinstance(value, str):
             return " "
         value = value.strip()

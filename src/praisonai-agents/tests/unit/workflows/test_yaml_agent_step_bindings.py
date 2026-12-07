@@ -233,3 +233,28 @@ def test_implicit_speech_reads_the_input_and_hands_off_its_file(text, workflow_v
     provider.transcription.assert_called_once()
     assert result["output"] == "transcript"
     assert result["variables"]["_last_audio_file"] == "narration.mp3"
+
+
+def test_included_audio_step_uses_the_parent_output_as_its_instruction(monkeypatch):
+    from unittest.mock import Mock
+
+    from praisonaiagents.agent.audio_agent import AudioAgent
+    from praisonaiagents.workflows import Task, include
+
+    speech = Mock(return_value="spoken")
+    transcribe = Mock(return_value="transcript")
+    monkeypatch.setattr(AudioAgent, "speech", speech)
+    monkeypatch.setattr(AudioAgent, "transcribe", transcribe)
+    child = YAMLWorkflowParser().parse_string("""
+agents:
+  audio: {agent: AudioAgent}
+variables:
+  audio_file: clip.wav
+steps:
+  - {agent: audio, action: "{{previous_output}}"}
+""")
+    choose = Task(name="choose", handler=lambda ctx: "transcribe")
+    result = Workflow(steps=[choose, include(workflow=child)]).start("speech")
+    assert result["output"] == "transcript"
+    transcribe.assert_called_once_with("clip.wav", language="en")
+    speech.assert_not_called()
