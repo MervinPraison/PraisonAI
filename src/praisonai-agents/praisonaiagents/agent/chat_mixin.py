@@ -6748,8 +6748,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         if isinstance(reasoning, str) and reasoning:
                             response_reasoning.append(reasoning)
                         
-                        # Handle text content
-                        if delta.content is not None:
+                        # Ignore empty opening deltas when tracking emitted text.
+                        if delta.content:
                             chunk_content = delta.content
                             response_text += chunk_content
                             last_content_time = time_module.perf_counter()

@@ -110,13 +110,17 @@ def test_stream_dying_mid_answer_does_not_duplicate_text(monkeypatch):
     assert fallback_calls == []
 
 
-def test_failure_before_any_commit_still_falls_back(monkeypatch):
-    agent, _, fallback_calls = _agent(monkeypatch, [RuntimeError("context too long")])
+@pytest.mark.parametrize("content_delta", [None, ""], ids=["no_delta", "empty_delta"])
+def test_failure_before_any_commit_still_falls_back(monkeypatch, content_delta):
+    error = RuntimeError("context too long")
+    stream = error if content_delta is None else _dies_after([_chunk(content=content_delta)], error)
+    agent, _, fallback_calls = _agent(monkeypatch, [stream])
 
-    text = "".join(agent.start("hi", stream=True))
+    chunks = list(agent.start("hi", stream=True))
 
     assert fallback_calls == ["hi"]
-    assert text.strip() == "replayed answer"
+    assert all(chunks)
+    assert "".join(chunks).strip() == "replayed answer"
 
 
 @pytest.mark.parametrize("supports_responses", [False, True])
