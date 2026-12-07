@@ -17,13 +17,15 @@ _SCRIPT = textwrap.dedent('''
     import json, sys
     import praisonaiagents.mcp.trust
     import praisonaiagents.mcp.protocols
-    before = {"client": "praisonaiagents.mcp.mcp" in sys.modules, "sdk": "mcp" in sys.modules}
     import praisonaiagents.mcp as pkg
-    from praisonaiagents.mcp.mcp import MCP as real
+    visible = "MCP" in dir(pkg)
+    before = {"client": "praisonaiagents.mcp.mcp" in sys.modules, "sdk": "mcp" in sys.modules}
     from praisonaiagents.mcp import MCP
+    from praisonaiagents.mcp.mcp import MCP as real
     import praisonaiagents
     print(json.dumps({"before": before, "same": MCP is real and pkg.MCP is real
-                      and praisonaiagents.MCP is real, "in_all": "MCP" in pkg.__all__}))
+                      and praisonaiagents.MCP is real, "in_all": "MCP" in pkg.__all__,
+                      "visible": visible}))
 ''')
 
 
@@ -33,4 +35,5 @@ def test_mcp_helpers_do_not_import_client_and_mcp_stays_importable(tmp_path):
                           cwd=str(tmp_path), env=env, timeout=120)
     assert proc.returncode == 0, proc.stderr[-2000:]
     out = json.loads(proc.stdout.strip().splitlines()[-1])
-    assert out == {"before": {"client": False, "sdk": False}, "same": True, "in_all": True}
+    assert out == {"before": {"client": False, "sdk": False}, "same": True, "in_all": True,
+                   "visible": True}

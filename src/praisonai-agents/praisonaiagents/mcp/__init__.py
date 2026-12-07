@@ -116,3 +116,7 @@ __all__ = [
     "MCPOAuthProvider",
     "InteractiveAuthRequired",
 ]
+
+
+def __dir__():
+    return sorted(set(globals()) | set(__all__))
