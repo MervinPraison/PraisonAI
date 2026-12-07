@@ -25,6 +25,8 @@ logger = logging.getLogger(__name__)
 
 CACHE_SUBDIR = "remote-skills"
 _CURRENT_LINK = "current"
+_PREVIOUS_LINK = "current.previous"
+_SNAPSHOT_STAGE_PREFIX = ".snapshot-"
 _CACHE_VERSION = re.compile(r"[0-9a-f]{16}")
 # Deadline for git calls so a stalled remote falls back to the cached copy.
 _GIT_TIMEOUT = 120
@@ -77,11 +79,12 @@ class GitRemoteSkillSource:
 
     def _last_good(self, cache_dir: Path) -> List[Path]:
         base = self._cache_base(cache_dir)
-        current = base / _CURRENT_LINK
-        if _has_skill(current) or _has_skill(current / "skills"):
-            return [current]
+        for name in (_CURRENT_LINK, _PREVIOUS_LINK):
+            candidate = base / name
+            if _has_skill(candidate) or _has_skill(candidate / "skills"):
+                return [candidate]
 
-        # Published snapshots can still be used if current is missing or empty.
+        # Published snapshots can still be used if both entries are unusable.
         for _, snapshot in sorted(self._snapshots(base), reverse=True):
             if _has_skill(snapshot) or _has_skill(snapshot / "skills"):
                 logger.debug("Using remote skill cache snapshot %s", snapshot)
@@ -121,6 +124,9 @@ class GitRemoteSkillSource:
 
             # Syncs for the same source share its version dirs and current.
             with FileLock(current):
+                # No other publisher can be using these staging directories.
+                for staging in base.glob(f"{_SNAPSHOT_STAGE_PREFIX}*"):
+                    shutil.rmtree(staging, ignore_errors=True)
                 if not versioned.exists():
                     shutil.rmtree(clone_path / ".git", ignore_errors=True)
                     self._publish_snapshot(clone_path, versioned)
@@ -149,13 +155,17 @@ class GitRemoteSkillSource:
 
     def _publish_snapshot(self, src: Path, versioned: Path) -> None:
         with tempfile.TemporaryDirectory(
-            prefix=".snapshot-", dir=versioned.parent, ignore_cleanup_errors=True,
+            prefix=_SNAPSHOT_STAGE_PREFIX, dir=versioned.parent, ignore_cleanup_errors=True,
         ) as directory:
             staging = Path(directory) / versioned.name
             shutil.move(str(src), str(staging))
             os.replace(staging, versioned)
 
     def _point_current(self, current: Path, versioned: Path) -> None:
+        backup = current.with_name(_PREVIOUS_LINK)
+        if not os.path.lexists(current) and os.path.lexists(backup):
+            os.replace(backup, current)
+
         try:
             matches = current.resolve(strict=True) == versioned.resolve(strict=True)
         except (OSError, RuntimeError):
@@ -163,6 +173,7 @@ class GitRemoteSkillSource:
         if matches:
             method = "symlink" if current.is_symlink() else "junction"
             logger.debug("Remote skill cache repoint skipped for %s (method=%s)", current, method)
+            self._discard_backup(backup)
             return
 
         with tempfile.TemporaryDirectory(
@@ -182,9 +193,9 @@ class GitRemoteSkillSource:
             except OSError:
                 if not os.path.lexists(current):
                     raise
-                # Some filesystems refuse to replace an existing directory.
-                # Move it aside without following links or junctions.
-                backup = staged.with_name("previous")
+                # Keep the backup outside the staging directory so it survives
+                # a failed restore. Rename the entry without following links.
+                self._discard_backup(backup)
                 os.replace(current, backup)
                 try:
                     os.replace(staged, current)
@@ -192,9 +203,20 @@ class GitRemoteSkillSource:
                     os.replace(backup, current)
                     raise
 
+        self._discard_backup(backup)
         logger.debug(
             "Repointed remote skill cache %s -> %s (method=%s)", current, versioned.name, method,
         )
+
+    @staticmethod
+    def _discard_backup(backup: Path) -> None:
+        try:
+            if not backup.is_symlink() and backup.is_dir():
+                shutil.rmtree(backup)
+            else:
+                backup.unlink(missing_ok=True)
+        except OSError:
+            logger.debug("Could not remove remote skill cache backup %s", backup, exc_info=True)
 
     @staticmethod
     def _snapshots(base: Path) -> Iterator[tuple[int, Path]]:
