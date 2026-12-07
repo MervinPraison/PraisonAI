@@ -37,8 +37,8 @@ class CheckpointConfig:
     storage_dir: Optional[str] = None
     enabled: bool = True
     # Advisory flag for hosts that drive the service. CheckpointService does
-    # not act on it and Agent does not snapshot automatically; call save()
-    # yourself (for example from a before_tool hook) to checkpoint edits.
+    # not act on it and Agent does not snapshot automatically. Await save(message)
+    # in the host before mutating the workspace.
     auto_checkpoint: bool = True
     max_checkpoints: int = 100  # In-memory view limit; shadow git keeps every commit
     user_name: str = field(default_factory=lambda: os.getenv("PRAISONAI_GIT_USER_NAME", "PraisonAI Checkpoints"))
