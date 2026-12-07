@@ -25,6 +25,12 @@ _ATTACHMENT_KEYS = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _isolate_gateway_environment(monkeypatch, tmp_path):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setenv("GATEWAY_AUTH_TOKEN", "test-attachment-policy-token")
+
+
 class _CaptureWS:
     def __init__(self) -> None:
         self.sent: List[Dict[str, Any]] = []
