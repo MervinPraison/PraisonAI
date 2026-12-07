@@ -168,9 +168,6 @@ class TestRetryWaitCap:
         )
         return slept
 
-    def test_default_cap(self):
-        assert BasePlatformAdapter.max_retry_wait == 120.0
-
     def test_long_retry_after_returned_not_slept(self, monkeypatch):
         slept = self._record_sleeps(monkeypatch)
         bot = RecordingBot(fail_times=99, retry_after=600)
@@ -192,9 +189,8 @@ class TestRetryWaitCap:
         slept = self._record_sleeps(monkeypatch)
         bot = RecordingBot(fail_times=99)
         bot.retry_base_delay = 1000
-        bot.max_retry_wait = 3
         run(bot.deliver("c1", "hi"))
-        assert slept and all(d <= 3 for d in slept)
+        assert slept == [120.0] * (bot.max_retries - 1)
 
 
 class TestEditDelete:

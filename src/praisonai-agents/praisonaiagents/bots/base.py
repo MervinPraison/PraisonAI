@@ -64,6 +64,8 @@ from .protocols import HealthResult, PlatformCapabilities, ProbeResult
 
 logger = logging.getLogger(__name__)
 
+_MAX_INLINE_RETRY_WAIT = 120.0
+
 __all__ = [
     "SendErrorKind",
     "SendStatus",
@@ -493,11 +495,6 @@ class BasePlatformAdapter(ABC):
     max_retries: int = 3
     #: Base backoff (seconds) for exponential retry when no ``retry_after``.
     retry_base_delay: float = 0.5
-    #: Longest in-path wait (seconds) between retries. A longer platform
-    #: ``retry_after`` is not slept; the retryable result is returned so the
-    #: caller can defer it. Backoff delays are clamped to this value.
-    max_retry_wait: float = 120.0
-
     # ------------------------------------------------------------------ #
     # Required contract — subclasses MUST implement these four primitives. #
     # ------------------------------------------------------------------ #
@@ -928,11 +925,10 @@ class BasePlatformAdapter(ABC):
             if not result.retryable:
                 return result
             if attempt < attempts - 1:
-                cap = max(0.0, float(self.max_retry_wait))
                 delay = result.retry_after
                 if delay is None:
-                    delay = min(self.retry_base_delay * (2 ** attempt), cap)
-                elif delay > cap:
+                    delay = min(self.retry_base_delay * (2 ** attempt), _MAX_INLINE_RETRY_WAIT)
+                elif delay > _MAX_INLINE_RETRY_WAIT:
                     # Platform asked for a longer wait than we hold a delivery
                     # coroutine for: hand back the retryable result (carrying
                     # ``retry_after``) so the caller can defer it.
