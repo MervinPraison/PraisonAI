@@ -273,6 +273,8 @@ def skills_sync(
     Syncs remote skills into a versioned cache under ~/.praisonai/cache so that
     ``discover_skills`` (and every agent) picks up the latest without a manual
     ``skills install``. Offline-safe: keeps the last-good cache on failure.
+    On Windows, Developer Mode is optional. Sync stages a local copy when
+    it cannot create a symlink.
 
     Examples:
         praisonai skills sync https://github.com/org/skills-repo
