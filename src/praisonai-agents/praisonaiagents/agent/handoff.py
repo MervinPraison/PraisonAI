@@ -649,7 +649,7 @@ class Handoff:
         )
         with self._seed_target_history(prior_messages):
             response = self.agent.chat(prompt, tools=effective_tools)
-        return self._raise_if_target_failed(response)
+            return self._raise_if_target_failed(response)
 
     def _raise_if_target_failed(self, response: Any) -> Any:
         """Re-raise the target's failed turn so every caller reports failure.
@@ -658,10 +658,12 @@ class Handoff:
         ``agent._last_error`` when the LLM call fails; treating that as a
         successful handoff hid the failure from the source agent.
         """
+        if response is not None:
+            return response
         err = getattr(self.agent, '_last_error', None)
-        if response is None and isinstance(err, BaseException):
+        if isinstance(err, BaseException):
             raise err
-        return response
+        raise RuntimeError("The target turn produced no response")
 
     async def _execute_with_runtime_resolution_async(
         self, 
@@ -688,7 +690,7 @@ class Handoff:
                 response = await loop.run_in_executor(
                     None, lambda: self.agent.chat(prompt, tools=effective_tools)
                 )
-        return self._raise_if_target_failed(response)
+            return self._raise_if_target_failed(response)
     
     def _trace_handoff(self, source_agent: 'Agent', context: Optional[Dict[str, Any]], reason: Optional[str] = None) -> None:
         """Record the hand-off on the replay trace (no-op when tracing is off)."""

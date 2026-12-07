@@ -38,18 +38,17 @@ def _tool_names(tools):
     return sorted(getattr(t, "__name__", str(t)) for t in tools)
 
 
-def _pair(fail: bool):
-    source = Agent(name="Src", instructions="route", tools=[search])
+def _pair(failure=None):
+    source = Agent(name="Src", instructions="route", tools=[search, shell_exec])
     target = Agent(name="Tgt", instructions="work", tools=[search, shell_exec])
     seen = {}
 
     def chat(prompt, tools=None, **kwargs):
         seen["tools"] = tools
         target._last_error = None
-        if fail:
+        if failure == "provider":
             target._last_error = RuntimeError("401 invalid api key")
-            return None
-        return "done"
+        return "done" if failure is None else None
 
     async def achat(prompt, tools=None, **kwargs):
         return chat(prompt, tools=tools, **kwargs)
@@ -89,15 +88,19 @@ PATHS = ["handoff_sync", "handoff_async", "handoff_tool", "typed_sync", "typed_a
 
 @pytest.mark.parametrize("path", PATHS)
 def test_tool_policy_applied_on_every_path(path):
-    source, target, seen = _pair(fail=False)
+    source, target, seen = _pair()
     ok, err = _run(path, source, target)
     assert ok, err
     assert _tool_names(seen["tools"]) == ["search"]
 
 
 @pytest.mark.parametrize("path", PATHS)
-def test_failed_target_turn_reported_as_failure(path):
-    source, target, _ = _pair(fail=True)
+@pytest.mark.parametrize(
+    ("failure", "expected_error"),
+    [("provider", "401 invalid api key"), ("blocked", "The target turn produced no response")],
+)
+def test_failed_target_turn_reported_as_failure(path, failure, expected_error):
+    source, target, _ = _pair(failure)
     ok, err = _run(path, source, target)
     assert ok is False
-    assert "401 invalid api key" in (err or "")
+    assert expected_error in (err or "")
