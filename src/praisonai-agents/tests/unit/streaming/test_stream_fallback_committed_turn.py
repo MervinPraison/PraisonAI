@@ -8,6 +8,7 @@ twice and the caller received duplicated text. These tests drive the real
 """
 
 import types
+from unittest.mock import Mock
 
 import pytest
 
@@ -116,3 +117,55 @@ def test_failure_before_any_commit_still_falls_back(monkeypatch):
 
     assert fallback_calls == ["hi"]
     assert text.strip() == "replayed answer"
+
+
+@pytest.mark.parametrize("supports_responses", [False, True])
+def test_custom_llm_does_not_replay_after_yielding_text(monkeypatch, supports_responses):
+    import litellm
+
+    agent = Agent(name="A", instructions="x", llm="openai/gpt-4o-mini")
+    chat = Mock(return_value=_dies_after([_chunk(content="The c")], RuntimeError("interrupted")))
+    event = {"type": "response.output_text.delta", "delta": "The c"}
+    responses = Mock(return_value=_dies_after([event], RuntimeError("interrupted")))
+    fallback = Mock()
+    monkeypatch.setattr(agent.llm_instance, "_supports_responses_api", lambda: supports_responses)
+    monkeypatch.setattr(agent.llm_instance, "_completion_with_retry", chat)
+    monkeypatch.setattr(litellm, "responses", responses)
+    monkeypatch.setattr(agent, "chat", fallback)
+
+    stream = iter(agent.start("capital of France?", stream=True))
+    assert next(stream) == "The c"
+    with pytest.raises(RuntimeError, match="interrupted"):
+        next(stream)
+
+    assert chat.call_count == int(not supports_responses)
+    assert responses.call_count == int(supports_responses)
+    fallback.assert_not_called()
+
+
+def test_custom_llm_does_not_replay_after_dispatch_without_text(monkeypatch):
+    recorded = []
+
+    def record_city(city: str) -> str:
+        """Add a city to the list."""
+        recorded.append(city)
+        return "ok"
+
+    agent = Agent(name="A", instructions="x", llm="openai/gpt-4o-mini", tools=[record_city])
+    tool_call = _tool_call_delta("call_1", "record_city", '{"city": "Paris"}')
+    tool_message = types.SimpleNamespace(content=None, tool_calls=[tool_call])
+    reply = types.SimpleNamespace(choices=[types.SimpleNamespace(message=tool_message)])
+    requests = Mock(side_effect=[reply, RuntimeError("upstream 500")])
+    fallback = Mock()
+    # This also exercises providers that implement agent streaming through
+    # non-streaming requests when tools are enabled.
+    monkeypatch.setattr(agent.llm_instance, "_supports_streaming_tools", lambda: False)
+    monkeypatch.setattr(agent.llm_instance, "_completion_with_retry", requests)
+    monkeypatch.setattr(agent, "chat", fallback)
+
+    with pytest.raises(RuntimeError, match="upstream 500"):
+        list(agent.start("remember Paris", stream=True))
+
+    assert recorded == ["Paris"]
+    assert requests.call_count == 2
+    fallback.assert_not_called()
