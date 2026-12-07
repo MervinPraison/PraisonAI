@@ -934,12 +934,12 @@ praisonai agents.yaml
 | **Execution** | `praisonai`, `--auto`, `--interactive`, `--chat` |
 | **Research** | `research`, `--query-rewrite`, `--deep-research` |
 | **Planning** | `--planning`, `--planning-tools`, `--planning-reasoning` |
-| **Workflows** | `workflow run`, `workflow list`, `workflow auto` |
+| **Workflows** | `workflow run`, `workflow list`, `workflow create`, `workflow validate` |
 | **Memory** | `memory show`, `memory add`, `memory search`, `memory clear` |
 | **Knowledge** | `knowledge add`, `knowledge query`, `knowledge list` |
 | **Sessions** | `session list`, `session resume`, `session delete` |
 | **Tools** | `tools list`, `tools info`, `tools search` |
-| **MCP** | `mcp list`, `mcp create`, `mcp enable` |
+| **MCP** | `mcp list`, `mcp add` |
 | **Development** | `commit`, `docs`, `checkpoint`, `hooks` |
 | **Scheduling** | `schedule start`, `schedule list`, `schedule stop` |
 
@@ -1006,7 +1006,7 @@ praisonai agents.yaml
 |---------|:----:|:----:|
 | Memory (Short & Long Term) | [Example](examples/python/general/memory_example.py) | [📖](https://praison.ai/docs/concepts/memory) |
 | File-Based Memory | [Example](examples/python/general/memory_example.py) | [📖](https://praison.ai/docs/concepts/memory) |
-| Claude Memory Tool | [Example](examples/python/memory/claude_memory_example.py) | [📖](https://praison.ai/docs/features/claude-memory-tool) |
+| Claude Memory Tool | — | [📖](https://praison.ai/docs/features/claude-memory-tool) |
 | Add Custom Knowledge | [Example](examples/python/concepts/knowledge-agents.py) | [📖](https://praison.ai/docs/concepts/knowledge) |
 | RAG Agents | [Example](examples/python/concepts/rag-agents.py) | [📖](https://praison.ai/docs/concepts/rag) |
 | Chat with PDF Agents | [Example](examples/python/concepts/chat-with-pdf.py) | [📖](https://praison.ai/docs/features/chat-with-pdf) |
@@ -1025,11 +1025,11 @@ praisonai agents.yaml
 | Feature | Code | Docs |
 |---------|:----:|:----:|
 | Deep Research Agents | [Example](examples/python/agents/research-agent.py) | [📖](https://praison.ai/docs/agents/deep-research) |
-| Query Rewriter Agent | [Example](examples/python/agents/query-rewriter-agent.py) | [📖](https://praison.ai/docs/agents/query-rewriter) |
+| Query Rewriter Agent | — | [📖](https://praison.ai/docs/agents/query-rewriter) |
 | Native Web Search | [Example](examples/python/agents/websearch-agent.py) | [📖](https://praison.ai/docs/agents/websearch) |
 | Built-in Search Tools | [Example](examples/python/agents/websearch-agent.py) | [📖](https://praison.ai/docs/tools/tavily) |
 | Unified Web Search | [Example](examples/python/web_search_example.py) | [📖](https://praison.ai/docs/tools/web-search) |
-| Web Fetch (Anthropic) | [Example](examples/python/agents/web-fetch-agent.py) | [📖](https://praison.ai/docs/features/model-capabilities) |
+| Web Fetch (Anthropic) | — | [📖](https://praison.ai/docs/features/model-capabilities) |
 
 </details>
 
@@ -1060,7 +1060,7 @@ praisonai agents.yaml
 | Programming Agent | [Example](examples/python/agents/programming-agent.py) | [📖](https://praison.ai/docs/agents/programming) |
 | Math Agents | [Example](examples/python/agents/math-agent.py) | [📖](https://praison.ai/docs/features/mathagent) |
 | Markdown Agent | [Example](examples/python/agents/markdown-agent.py) | [📖](https://praison.ai/docs/agents/markdown) |
-| Prompt Expander Agent | [Example](examples/python/agents/prompt-expander-agent.py) | [📖](https://praison.ai/docs/agents/prompt-expander) |
+| Prompt Expander Agent | — | [📖](https://praison.ai/docs/agents/prompt-expander) |
 
 </details>
 
@@ -1114,7 +1114,7 @@ praisonai agents.yaml
 | Autonomous Workflow | [Example](examples/python/general/autonomous-agent.py) | [📖](https://praison.ai/docs/concepts/autonomy) |
 | Structured Output Agents | [Example](examples/python/general/structured_agents_example.py) | [📖](https://praison.ai/docs/features/structured) |
 | Model Router | [Example](examples/python/agents/router-agent-cost-optimization.py) | [📖](https://praison.ai/docs/features/model-router) |
-| Prompt Caching | [Example](examples/python/agents/prompt-caching-agent.py) | [📖](https://praison.ai/docs/features/model-capabilities) |
+| Prompt Caching | [Example](https://github.com/MervinPraison/PraisonAI/blob/main/examples/caching/00_agent_caching_basic.py) | [📖](https://praison.ai/docs/features/model-capabilities) |
 | Fast Context | [Example](examples/context/00_agent_fast_context_basic.py) | [📖](https://praison.ai/docs/features/fast-context) |
 
 </details>
@@ -1128,16 +1128,16 @@ praisonai agents.yaml
 | YAML Configuration | [Example](examples/cookbooks/yaml/secondary_market_research_agents.yaml) | [📖](https://praison.ai/docs/developers/agents-playbook) |
 | 100+ LLM Support | [Example](examples/python/providers/openai/openai_gpt4_example.py) | [📖](https://praison.ai/docs/models) |
 | Callback Agents | [Example](examples/python/general/advanced-callback-systems.py) | [📖](https://praison.ai/docs/concepts/hooks) |
-| Hooks | [Example](examples/python/hooks/hooks_example.py) | [📖](https://praison.ai/docs/concepts/hooks) |
+| Hooks | [Example](https://github.com/MervinPraison/PraisonAI/blob/main/examples/hooks/basic_hooks.py) | [📖](https://praison.ai/docs/concepts/hooks) |
 | Middleware System | [Example](examples/middleware/basic_middleware.py) | [📖](https://praison.ai/docs/features/middleware) |
 | Configurable Model | [Example](examples/middleware/configurable_model.py) | [📖](https://praison.ai/docs/features/configurable-model) |
 | Rate Limiter | [Example](examples/middleware/rate_limiter.py) | [📖](https://praison.ai/docs/features/rate-limiter) |
 | Injected Tool State | [Example](examples/middleware/injected_state.py) | [📖](https://praison.ai/docs/features/injected-state) |
-| Shadow Git Checkpoints | [Example](examples/checkpoints/basic_checkpoint.py) | [📖](https://praison.ai/docs/features/checkpoints) |
+| Shadow Git Checkpoints | [Example](https://github.com/MervinPraison/PraisonAI/blob/main/examples/checkpoints/basic_checkpoints.py) | [📖](https://praison.ai/docs/features/checkpoints) |
 | Background Tasks | [Example](examples/background/basic_background.py) | [📖](https://praison.ai/docs/features/background-tasks) |
 | Policy Engine | [Example](examples/policy/basic_policy.py) | [📖](https://praison.ai/docs/features/policy-engine) |
 | Thinking Budgets | [Example](examples/thinking/basic_thinking.py) | [📖](https://praison.ai/docs/features/thinking-budgets) |
-| Output Styles | [Example](examples/output/basic_output.py) | [📖](https://praison.ai/docs/features/output-styles) |
+| Output Styles | [Example](https://github.com/MervinPraison/PraisonAI/blob/main/examples/output_ux/basic_output_example.py) | [📖](https://praison.ai/docs/features/output-styles) |
 | Context Compaction | [Example](examples/compaction/basic_compaction.py) | [📖](https://praison.ai/docs/features/context-compaction) |
 
 </details>
