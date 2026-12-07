@@ -2,7 +2,7 @@
 
 A remote skill source is fetched at discovery time, cached under
 ``~/.praisonai/cache/remote-skills/<source-id>/`` in a versioned directory, and
-atomically swapped in when the remote changes. Sync is opt-in, offline-safe
+published when the remote changes. Sync is opt-in, offline-safe
 (falls back to the last-good cache), and adds zero import-time cost — the module
 is only imported when a caller passes ``sources=`` to ``discover_skills``.
 
@@ -13,16 +13,19 @@ returned directories before injecting anything into a prompt.
 import hashlib
 import logging
 import os
+import re
 import shutil
+import stat
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import List, Optional
+from typing import Iterator, List, Optional
 
 logger = logging.getLogger(__name__)
 
 CACHE_SUBDIR = "remote-skills"
 _CURRENT_LINK = "current"
+_CACHE_VERSION = re.compile(r"[0-9a-f]{16}")
 # Deadline for git calls so a stalled remote falls back to the cached copy.
 _GIT_TIMEOUT = 120
 
@@ -75,8 +78,14 @@ class GitRemoteSkillSource:
     def _last_good(self, cache_dir: Path) -> List[Path]:
         base = self._cache_base(cache_dir)
         current = base / _CURRENT_LINK
-        if current.exists():
+        if _has_skill(current) or _has_skill(current / "skills"):
             return [current]
+
+        # Published snapshots can still be used if current is missing or empty.
+        for _, snapshot in sorted(self._snapshots(base), reverse=True):
+            if _has_skill(snapshot) or _has_skill(snapshot / "skills"):
+                logger.debug("Using remote skill cache snapshot %s", snapshot)
+                return [snapshot]
         return []
 
     def fetch(self, cache_dir: Path) -> List[Path]:
@@ -96,31 +105,35 @@ class GitRemoteSkillSource:
                 env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
             )
             if proc.returncode != 0:
+                cached = self._last_good(cache_dir)
                 logger.warning(
-                    "Remote skill sync failed for %s: %s; using cached copy.",
+                    "Remote skill sync failed for %s: %s; %s.",
                     self.url, proc.stderr.strip(),
+                    "using cached copy" if cached else "no usable cache",
                 )
-                return self._last_good(cache_dir)
+                return cached
 
             version = self._resolve_version(clone_path)
             versioned = base / version
             current = base / _CURRENT_LINK
 
-            if not versioned.exists():
-                shutil.rmtree(clone_path / ".git", ignore_errors=True)
-                self._atomic_swap(clone_path, versioned, current)
-            else:
-                # Already have this version cached; just point current at it.
-                self._point_current(current, versioned)
+            from ..storage import FileLock
 
-            self._prune_old(base, keep=versioned.name)
-            return [current] if current.exists() else [versioned]
+            # Syncs for the same source share its version dirs and current.
+            with FileLock(current):
+                if not versioned.exists():
+                    shutil.rmtree(clone_path / ".git", ignore_errors=True)
+                    self._publish_snapshot(clone_path, versioned)
+                self._point_current(current, versioned)
+                self._prune_old(base, keep=versioned.name)
+            return [current]
         except Exception as exc:  # noqa: BLE001 - offline-safe fallback
+            cached = self._last_good(cache_dir)
             logger.warning(
-                "Remote skill sync error for %s: %s; using cached copy.",
-                self.url, exc,
+                "Remote skill sync error for %s: %s; %s.",
+                self.url, exc, "using cached copy" if cached else "no usable cache",
             )
-            return self._last_good(cache_dir)
+            return cached
         finally:
             if tmp_clone:
                 shutil.rmtree(tmp_clone, ignore_errors=True)
@@ -134,35 +147,72 @@ class GitRemoteSkillSource:
             return proc.stdout.strip()[:16]
         return _source_id(str(clone_path))
 
-    def _atomic_swap(self, src: Path, versioned: Path, current: Path) -> None:
-        staging = versioned.parent / (versioned.name + ".tmp")
-        if staging.exists():
-            shutil.rmtree(staging, ignore_errors=True)
-        shutil.move(str(src), str(staging))
-        os.replace(staging, versioned)
-        self._point_current(current, versioned)
+    def _publish_snapshot(self, src: Path, versioned: Path) -> None:
+        with tempfile.TemporaryDirectory(
+            prefix=".snapshot-", dir=versioned.parent, ignore_cleanup_errors=True,
+        ) as directory:
+            staging = Path(directory) / versioned.name
+            shutil.move(str(src), str(staging))
+            os.replace(staging, versioned)
 
     def _point_current(self, current: Path, versioned: Path) -> None:
         try:
-            tmp_link = current.parent / (_CURRENT_LINK + ".tmp")
-            if tmp_link.exists() or tmp_link.is_symlink():
-                tmp_link.unlink()
-            tmp_link.symlink_to(versioned.name, target_is_directory=True)
-            os.replace(tmp_link, current)
-        except (OSError, NotImplementedError):
-            # Filesystems without symlink support: copy the tree instead.
-            if current.exists():
-                shutil.rmtree(current, ignore_errors=True)
-            shutil.copytree(versioned, current)
+            matches = current.resolve(strict=True) == versioned.resolve(strict=True)
+        except (OSError, RuntimeError):
+            matches = False
+        if matches:
+            method = "symlink" if current.is_symlink() else "junction"
+            logger.debug("Remote skill cache repoint skipped for %s (method=%s)", current, method)
+            return
+
+        with tempfile.TemporaryDirectory(
+            prefix=".current-", dir=current.parent, ignore_cleanup_errors=True,
+        ) as directory:
+            staged = Path(directory) / current.name
+            try:
+                # The link resolves from current.parent once it is published.
+                staged.symlink_to(versioned.name, target_is_directory=True)
+                method = "symlink"
+            except (OSError, NotImplementedError):
+                shutil.copytree(versioned, staged, symlinks=True)
+                method = "copy"
+
+            try:
+                os.replace(staged, current)
+            except OSError:
+                if not os.path.lexists(current):
+                    raise
+                # Some filesystems refuse to replace an existing directory.
+                # Move it aside without following links or junctions.
+                backup = staged.with_name("previous")
+                os.replace(current, backup)
+                try:
+                    os.replace(staged, current)
+                except BaseException:
+                    os.replace(backup, current)
+                    raise
+
+        logger.debug(
+            "Repointed remote skill cache %s -> %s (method=%s)", current, versioned.name, method,
+        )
+
+    @staticmethod
+    def _snapshots(base: Path) -> Iterator[tuple[int, Path]]:
+        """Yield the modification time and path of each published snapshot."""
+        for child in base.iterdir():
+            if not _CACHE_VERSION.fullmatch(child.name):
+                continue
+            try:
+                info = child.lstat()
+            except OSError:
+                continue
+            if stat.S_ISDIR(info.st_mode) and not getattr(info, "st_reparse_tag", 0):
+                yield info.st_mtime_ns, child
 
     def _prune_old(self, base: Path, keep: str) -> None:
         try:
-            for child in base.iterdir():
-                if child.name in (keep, _CURRENT_LINK):
-                    continue
-                if child.is_symlink():
-                    continue
-                if child.is_dir():
+            for _, child in self._snapshots(base):
+                if child.name != keep:
                     shutil.rmtree(child, ignore_errors=True)
         except OSError:
             pass
