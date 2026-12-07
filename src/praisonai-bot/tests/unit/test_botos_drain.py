@@ -93,6 +93,60 @@ def test_drain_waits_then_completes_when_turn_finishes():
     assert abandoned == 0
 
 
+def test_drain_waits_for_in_flight_scheduled_job(monkeypatch):
+    """A running cron/scheduled job counts as in-flight work (#7126).
+
+    Before the fix the schedule loop ran jobs outside the turn counters,
+    so drain saw zero turns and teardown cancelled the job mid-run.
+    """
+    from types import SimpleNamespace
+
+    from praisonaiagents import scheduler
+    from praisonaiagents.tools import schedule_tools
+
+    botos = BotOS(drain_timeout=5)
+    job = SimpleNamespace(id="j1", name="nightly")
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    async def _execute(job, **kwargs):
+        started.set()
+        await release.wait()
+        return ("done", False)
+
+    botos._execute_schedule_job = _execute
+    botos._apply_schedule_quota_hold = lambda *a, **k: None
+    claims = [[job]]
+    runner = SimpleNamespace(
+        supports_atomic_claim=lambda: False,
+        claim_due_jobs=lambda *a, **k: claims.pop() if claims else [],
+        complete_run=lambda *a: None,
+        mark_run=lambda *a, **k: None,
+    )
+    monkeypatch.setattr(scheduler, "ScheduleRunner", lambda store: runner)
+    monkeypatch.setattr(schedule_tools, "_get_store", lambda: None)
+
+    async def _run():
+        loop_task = asyncio.create_task(botos._run_schedule_loop())
+        await asyncio.wait_for(started.wait(), timeout=2)
+        assert botos._probe_activity()[0] == 1
+
+        async def _finish_soon():
+            await asyncio.sleep(0.6)
+            release.set()
+
+        finisher = asyncio.create_task(_finish_soon())
+        abandoned = await botos.drain(timeout=5)
+        await finisher
+        loop_task.cancel()
+        await asyncio.gather(loop_task, return_exceptions=True)
+        return abandoned
+
+    assert asyncio.run(_run()) == 0
+    assert release.is_set()  # drain returned only after the job finished
+    assert botos._running_turns == 0
+
+
 def test_drain_timeout_from_constructor_used_by_default():
     botos = BotOS(drain_timeout=1)
     botos._bots = {"fake": _FakeBot(_FakeSession(active_runs={"u1": object()}))}

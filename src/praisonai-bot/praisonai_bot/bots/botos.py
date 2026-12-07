@@ -771,6 +771,9 @@ class BotOS:
                     _error = None
                     _exc: Optional[Exception] = None
                     _delivered = False
+                    # Count the run as an in-flight turn so a graceful drain
+                    # waits for it instead of cancelling it (#7126).
+                    self._running_turns = getattr(self, "_running_turns", 0) + 1
                     try:
                         _result, _delivered = await self._execute_schedule_job(
                             job, followups=followups
@@ -781,6 +784,7 @@ class BotOS:
                         _exc = e
                         logger.warning(f"BotOS: schedule job {job.name} failed: {e}")
                     finally:
+                        self._running_turns = max(0, self._running_turns - 1)
                         # Release the lease so it does not linger until expiry.
                         if atomic_claim:
                             try:
