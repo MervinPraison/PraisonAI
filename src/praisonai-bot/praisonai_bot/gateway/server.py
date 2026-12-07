@@ -597,9 +597,14 @@ class _QueuedTurn(str):
     receipt: Optional["_RequestReceipt"] = None
 
 
+_MAX_REQUEST_ID_LENGTH = 256
+_MAX_REQUEST_RECEIPTS = 128
+
+
 @dataclass
 class _RequestReceipt:
     fingerprint: str
+    principal: Optional[str] = None
     cursor: Optional[int] = None
 
 
@@ -805,6 +810,14 @@ class GatewaySession:
             "protocol_version": self._protocol_version,
             "capabilities": list(self._capabilities),
             "events": [e.to_dict() for e in self._events[-100:]],  # Keep last 100 events
+            "request_receipts": {
+                request_id: {
+                    "fingerprint": receipt.fingerprint,
+                    "principal": receipt.principal,
+                    "cursor": receipt.cursor,
+                }
+                for request_id, receipt in self._request_receipts.items()
+            },
             "pending_inbox": pending_inbox,
             "is_executing": self._is_executing,
             "channel_target": self._channel_target,
@@ -850,6 +863,28 @@ class GatewaySession:
         for event_data in data.get("events", []):
             event = GatewayEvent.from_dict(event_data)
             session._events.append(event)
+
+        # Only receipt metadata is saved. The final frame stays in the existing
+        # event buffer and may have aged out by the time a client reconnects.
+        receipts = data.get("request_receipts", {})
+        if isinstance(receipts, dict):
+            for request_id, receipt in list(receipts.items())[-_MAX_REQUEST_RECEIPTS:]:
+                if (
+                    not isinstance(request_id, str)
+                    or len(request_id) > _MAX_REQUEST_ID_LENGTH
+                    or not isinstance(receipt, dict)
+                ):
+                    continue
+                fingerprint = receipt.get("fingerprint")
+                principal = receipt.get("principal")
+                cursor = receipt.get("cursor")
+                if not isinstance(fingerprint, str) or len(fingerprint) != 64:
+                    continue
+                if principal is not None and (not isinstance(principal, str) or len(principal) > 64):
+                    continue
+                if cursor is not None and (type(cursor) is not int or not 0 < cursor <= session._event_cursor):
+                    continue
+                session._request_receipts[request_id] = _RequestReceipt(fingerprint, principal, cursor)
         
         # Restore pending inbox messages
         for message in data.get("pending_inbox", []):
@@ -4755,10 +4790,10 @@ class WebSocketGateway:
                     # legacy fire-and-forget behaviour untouched.
                     request_id = data.get("request_id")
                     if request_id is not None:
-                        if not isinstance(request_id, str) or len(request_id) > 256:
+                        if not isinstance(request_id, str) or len(request_id) > _MAX_REQUEST_ID_LENGTH:
                             await self._send_to_client(client_id, {
                                 "type": "error", "code": "invalid_request_id",
-                                "message": "request_id must be a string of up to 256 characters",
+                                "message": f"request_id must be a string of up to {_MAX_REQUEST_ID_LENGTH} characters",
                             })
                             return True
                         rid_key = f"op:{session_id}:{request_id}"
@@ -4779,8 +4814,10 @@ class WebSocketGateway:
                             return True
                         receipts = session._request_receipts
                         receipts.pop(request_id, None)
-                        receipts[request_id] = _RequestReceipt(fingerprint)
-                        if len(receipts) > 128:
+                        receipts[request_id] = _RequestReceipt(
+                            fingerprint, principal=self._client_principals.get(client_id)
+                        )
+                        if len(receipts) > _MAX_REQUEST_RECEIPTS:
                             receipts.pop(next(iter(receipts)))
                     # Issue #3467: portable stop command. A chat/operator client
                     # can abort the in-flight turn by sending "/stop" (or "stop")
@@ -6967,15 +7004,25 @@ class WebSocketGateway:
             "request_id": request_id,
         }
         receipt = session._request_receipts.get(request_id)
-        if receipt is None or not self._client_has_scope(client_id, OperatorScope.READ):
+        if receipt is None:
+            return reply
+        can_read = self._client_has_scope(client_id, OperatorScope.READ)
+        principal = self._client_principals.get(client_id)
+        owns_request = principal is not None and principal == receipt.principal
+        if not (can_read or owns_request):
             return reply
         if receipt.fingerprint != fingerprint:
             reply.update(status="error", reason="request-conflict")
             return reply
-        if receipt.cursor is None:
+        if not can_read or receipt.cursor is None:
             return reply
         for event in session.get_events_since(receipt.cursor - 1):
-            if event.data.get("cursor") == receipt.cursor:
+            if (
+                event.type == "response"
+                and event.data.get("status") == "final"
+                and event.data.get("request_id") == request_id
+                and event.data.get("cursor") == receipt.cursor
+            ):
                 frame = {**event.data, "replayed": True}
                 frame.pop("cursor", None)
                 frame.pop("seq", None)

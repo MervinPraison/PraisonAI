@@ -21,6 +21,8 @@ import asyncio
 import sys
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[5]
 sys.path.insert(0, str(REPO_ROOT / "src" / "praisonai"))
 sys.path.insert(0, str(REPO_ROOT / "src" / "praisonai-agents"))
@@ -28,6 +30,13 @@ sys.path.insert(0, str(REPO_ROOT / "src" / "praisonai-bot"))
 
 from praisonaiagents.gateway.protocols import InMemoryIdempotencyStore, MessageParams, OperatorScope
 from praisonai_bot.gateway.server import WebSocketGateway
+
+
+@pytest.fixture(autouse=True)
+def _isolated_gateway_home(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.delenv("GATEWAY_AUTH_TOKEN", raising=False)
 
 
 # ---------------------------------------------------------------------------
@@ -260,6 +269,34 @@ def test_resend_after_final_replays_only_retained_results_to_readers():
         await gw._handle_client_message("client-1", dict(frame))
         assert sent[-1][1]["status"] == "duplicate"
         assert "content" not in sent[-1][1]
+
+    asyncio.run(go())
+
+
+def test_write_only_sender_detects_conflict_without_reading_replayed_response():
+    async def go():
+        gw, session, calls, sent = _make_gateway_with_session()
+        gw.create_session(session.agent_id, session_id=session.session_id, visibility="shared")
+        for name in ("write-only", "another-writer"):
+            gw.attach(session.session_id, name, "member")
+            gw._client_scopes[name] = {OperatorScope.WRITE.value}
+            gw._client_principals[name] = f"token:{name}"
+
+        frame = {"type": "message", "content": "original", "request_id": "write-rid"}
+        await gw._handle_client_message("write-only", dict(frame))
+        await gw._handle_client_message("write-only", dict(frame))
+        assert sent[-1]["status"] == "duplicate"
+        assert "content" not in sent[-1]
+
+        changed = {**frame, "content": "replacement"}
+        await gw._handle_client_message("write-only", changed)
+        assert sent[-1]["reason"] == "request-conflict"
+        assert "content" not in sent[-1]
+
+        await gw._handle_client_message("another-writer", changed)
+        assert sent[-1]["status"] == "duplicate"
+        assert "content" not in sent[-1]
+        assert calls == ["original"]
 
     asyncio.run(go())
 
