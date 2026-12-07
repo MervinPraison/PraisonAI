@@ -178,12 +178,13 @@ class TestFormatJudgeReport:
 class TestRecipeJudgeWithMockedLLM:
     """Test recipe judge with mocked LLM calls."""
     
-    @patch('praisonai.replay.judge.ContextEffectivenessJudge._get_litellm')
-    def test_judge_agent_returns_score(self, mock_litellm):
+    @patch('praisonaiagents.llm.LLM._completion_with_retry', autospec=True)
+    def test_judge_agent_returns_score(self, mock_complete, monkeypatch):
         """_judge_agent should return ContextEffectivenessScore."""
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
         from praisonai.replay.judge import ContextEffectivenessJudge, ContextEffectivenessScore
         
-        # Mock LLM response
+        # Mock core LLM response
         mock_response = MagicMock()
         mock_response.choices = [MagicMock()]
         mock_response.choices[0].message.content = """TASK_SCORE: 8
@@ -197,7 +198,7 @@ REASONING: Good performance
 SUGGESTIONS:
 - Improve error handling
 """
-        mock_litellm.return_value.completion.return_value = mock_response
+        mock_complete.return_value = mock_response
         
         judge = ContextEffectivenessJudge()
         

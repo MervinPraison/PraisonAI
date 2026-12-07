@@ -261,12 +261,13 @@ class TestEnhancedJudgeReport:
 class TestJudgeTraceWithEnhancements:
     """Test judge_trace with all enhancements."""
     
-    @patch('praisonai.replay.judge.ContextEffectivenessJudge._get_litellm')
-    def test_judge_trace_passes_previous_scores(self, mock_litellm):
+    @patch('praisonaiagents.llm.LLM._completion_with_retry', autospec=True)
+    def test_judge_trace_passes_previous_scores(self, mock_complete, monkeypatch):
         """judge_trace should pass previous agent scores to subsequent agents."""
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
         from praisonai.replay.judge import ContextEffectivenessJudge
         
-        # Mock litellm response
+        # Mock core LLM response
         mock_response = MagicMock()
         mock_response.choices = [MagicMock()]
         mock_response.choices[0].message.content = """TASK_SCORE: 5
@@ -280,7 +281,7 @@ REASONING: Test
 SUGGESTIONS:
 - Test suggestion
 """
-        mock_litellm.return_value.completion.return_value = mock_response
+        mock_complete.return_value = mock_response
         
         judge = ContextEffectivenessJudge()
         

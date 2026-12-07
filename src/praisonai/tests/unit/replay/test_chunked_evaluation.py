@@ -188,12 +188,13 @@ class TestContextEffectivenessJudgeChunked:
 class TestChunkedEvaluationIntegration:
     """Integration tests for chunked evaluation."""
     
-    @patch('praisonai.replay.judge.ContextEffectivenessJudge._get_litellm')
-    def test_large_output_uses_chunked_evaluation(self, mock_litellm):
+    @patch('praisonaiagents.llm.LLM._completion_with_retry', autospec=True)
+    def test_large_output_uses_chunked_evaluation(self, mock_complete, monkeypatch):
         """Large outputs should trigger chunked evaluation when enabled."""
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
         from praisonai.replay.judge import ContextEffectivenessJudge
         
-        # Mock LLM response
+        # Mock core LLM response
         mock_response = MagicMock()
         mock_response.choices = [MagicMock()]
         mock_response.choices[0].message.content = """
@@ -206,7 +207,7 @@ ERROR_SCORE: 8
 FAILURE_DETECTED: false
 REASONING: Good performance
 """
-        mock_litellm.return_value.completion.return_value = mock_response
+        mock_complete.return_value = mock_response
         
         judge = ContextEffectivenessJudge(
             mode="context",
@@ -229,7 +230,7 @@ REASONING: Good performance
         score = judge._judge_agent("test_agent", agent_info)
         
         # Should have called LLM multiple times for chunks
-        assert mock_litellm.return_value.completion.call_count >= 1
+        assert mock_complete.call_count >= 1
 
 
 class TestChunkMetadata:
