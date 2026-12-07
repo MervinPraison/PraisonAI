@@ -24,6 +24,7 @@ logger = get_logger("mcp-sse")
 # Import shared utilities for thread-safe event loop and schema fixing
 from ..trace.redact import redact_string
 from .mcp_schema_utils import ThreadLocalEventLoop, build_openai_tool_dict, build_tool_signature, get_running_loop_or_none, remote_tool_error
+from .mcp_utils import list_all_tools
 
 # Thread-local event loop for async operations (thread-safe)
 _event_loop_manager = ThreadLocalEventLoop()
@@ -162,8 +163,7 @@ class SSEMCPClient:
         
         # List available tools
         logger.debug("Listing tools...")
-        response = await self.session.list_tools()
-        tools_data = response.tools
+        tools_data = await list_all_tools(self.session)
         logger.debug(f"Found {len(tools_data)} tools: {[tool.name for tool in tools_data]}")
         
         # Create tool wrappers

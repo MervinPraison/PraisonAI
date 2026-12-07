@@ -18,6 +18,34 @@ import inspect
 from typing import Any, Callable, Dict, List, Union, get_type_hints, get_origin, get_args
 
 
+async def list_all_tools(session: Any) -> list[Any]:
+    """Return the tools from every page of a server's ``tools/list``.
+
+    A repeated ``nextCursor`` ends the loop, so a server that does not advance
+    its cursor cannot hang discovery.
+
+    Args:
+        session: An initialized MCP ``ClientSession``
+
+    Returns:
+        List of MCP tools from all pages
+    """
+    result = await session.list_tools()
+    tools = list(result.tools)
+    seen = set()
+    cursor = getattr(result, "nextCursor", None)
+    while isinstance(cursor, str) and cursor not in seen:
+        from mcp import types
+
+        seen.add(cursor)
+        result = await session.list_tools(
+            params=types.PaginatedRequestParams(cursor=cursor)
+        )
+        tools.extend(result.tools)
+        cursor = getattr(result, "nextCursor", None)
+    return tools
+
+
 def python_type_to_json_schema(python_type: Any) -> Dict[str, Any]:
     """Convert a Python type annotation to JSON Schema.
     

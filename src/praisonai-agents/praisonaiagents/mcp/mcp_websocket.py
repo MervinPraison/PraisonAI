@@ -28,6 +28,7 @@ logger = get_logger("mcp-websocket")
 # Import shared utilities for thread-safe event loop and schema fixing
 from ..trace.redact import redact_string
 from .mcp_schema_utils import ThreadLocalEventLoop, build_openai_tool_dict, build_tool_signature, get_running_loop_or_none, remote_tool_error
+from .mcp_utils import list_all_tools
 
 def is_websocket_url(url: str) -> bool:
     """
@@ -441,8 +442,7 @@ class WebSocketMCPClient:
         
         # Discover tools
         logger.debug("Listing tools...")
-        response = await self.session.list_tools()
-        tools_data = response.tools
+        tools_data = await list_all_tools(self.session)
         logger.debug(f"Found {len(tools_data)} tools: {[t.name for t in tools_data]}")
         
         # Create tool wrappers
