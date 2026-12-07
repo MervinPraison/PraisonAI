@@ -52,3 +52,30 @@ def test_renamed_tool_retry_policy_wins():
 
     agent = Agent(instructions="x", tools=[_fetch_impl], tool_config=FAST)
     assert agent._effective_tool_retry_policy("fetch") is policy
+
+
+def test_turn_tool_declarations_take_precedence():
+    inherited_policy = RetryPolicy(max_attempts=2, initial_delay_ms=0)
+    turn_policy = RetryPolicy(max_attempts=1, initial_delay_ms=0)
+
+    @tool(name="lookup", restart_safe=True, retry_policy=inherited_policy)
+    def inherited(q: str) -> str:
+        """Look up a shared entry."""
+        return q
+
+    @tool(name="lookup", restart_safe=False, retry_policy=turn_policy)
+    def for_turn(q: str) -> str:
+        """Look up a turn-specific entry."""
+        return q
+
+    agent = Agent(instructions="x", tools=[inherited])
+    scope = agent._enter_turn_tool_scope([for_turn])
+    try:
+        assert agent._find_declared_tool("lookup") is for_turn
+        assert agent._tool_declares_not_idempotent("lookup") is True
+        assert agent._is_tool_idempotent("lookup") is False
+        assert agent._effective_tool_retry_policy("lookup") is turn_policy
+    finally:
+        agent._exit_turn_tool_scope(scope)
+
+    assert agent._effective_tool_retry_policy("lookup") is inherited_policy
