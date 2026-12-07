@@ -9,10 +9,8 @@ authors = [
     { name = "Mervin Praison" }
 ]
 dependencies = [
-    # 1.7.6 provides BotLoopGuard.observe (the pair budget). note_human and
-    # conversation_id are newer; _protocol_mixin.py keeps an older-core
-    # fallback until the first core release after 1.8.9 ships them.
-    "praisonaiagents>=1.7.6",
+    # 1.7.9 provides both the bot-loop BotConfig fields and pair protection.
+    "praisonaiagents>=1.7.9",
     "rich>=13.7",
     "typer>=0.12.0",
     "click>=8.4.2",
