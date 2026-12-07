@@ -12,7 +12,7 @@ import logging
 import os
 import re
 import time
-from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING, Union
+from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING, Tuple, Union
 
 if TYPE_CHECKING:
     from praisonaiagents import Agent
@@ -110,6 +110,17 @@ def _slack_author_bot_id(event: Dict[str, Any]) -> str:
             return str(nested)
     top = event.get("bot_id")
     return str(top) if top else ""
+
+
+def _slack_message_key(event: Dict[str, Any]) -> Tuple[str, str]:
+    """Use the post timestamp shared across Slack event types and retries."""
+    return str(event.get("channel") or ""), str(event.get("ts") or event.get("event_ts") or "")
+
+
+def _slack_conversation_id(event: Dict[str, Any]) -> str:
+    channel = str(event.get("channel") or "")
+    thread = event.get("thread_ts")
+    return f"{channel}:{thread}" if channel and thread else channel
 
 
 class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
@@ -524,7 +535,8 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 # reset the chain (the deleted author lives in previous_message,
                 # which the top-level lookup cannot read).
                 return
-            if _slack_author_bot_id(event):
+            bot_author = _slack_author_bot_id(event)
+            if bot_author:
                 # Bot-authored: drop unless the channel opts in (#5062). When it
                 # does, the BotLoopGuard breaks a runaway A<->B reply loop. An
                 # edit of a bot message is recognised as bot-authored so it
@@ -534,10 +546,6 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                     return
                 if not self._slack_bot_turn_allowed(event):
                     return
-            elif _subtype != "message_changed":
-                # A new human turn ends the bot chain. An edit of a human
-                # message is not a new turn, so it must not clear the chain.
-                self._slack_note_human_once(event)
             
             bot_message = self._convert_event_to_message(event)
 
@@ -574,6 +582,9 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 user_allowed = await UnknownUserHandler.handle(bot_message, self._bot_context)
                 if not user_allowed:
                     return
+
+            if _subtype != "message_changed" and event.get("user") and not bot_author:
+                self._slack_note_human_once(event)
             
             # Use the (possibly redacted) content from the inbound gate rather
             # than the raw Slack event so a MESSAGE_RECEIVED hook that rewrites
@@ -862,13 +873,11 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         
         @self._app.event("app_mention")
         async def handle_mention(event, say):
-            if _slack_author_bot_id(event):
+            bot_author = _slack_author_bot_id(event)
+            if bot_author:
                 # Bot-authored @mention: drop unless the channel opts in (#5062).
                 if not self._slack_bot_turn_allowed(event):
                     return
-            else:
-                self._slack_note_human_once(event)
-
             bot_message = self._convert_event_to_message(event)
             bot_message._channel_type = "slack"
 
@@ -888,6 +897,9 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 user_allowed = await UnknownUserHandler.handle(bot_message, self._bot_context)
                 if not user_allowed:
                     return
+
+            if event.get("user") and not bot_author:
+                self._slack_note_human_once(event)
 
             # Gateway routing (shell opt-in, per-route agents) runs via on_message
             # handlers — mirror the regular message path so @mentions are not stuck
@@ -1535,25 +1547,19 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         Slack can deliver one human mention to both listeners; a second reset
         could remove a bot chain that started between the two callbacks.
         """
-        message = event.get("message")
-        ts = str(
-            event.get("event_ts")
-            or event.get("ts")
-            or (message.get("ts") if isinstance(message, dict) else "")
-            or ""
-        )
-        key = (str(event.get("channel") or ""), ts)
-        seen = self.__dict__.setdefault("_slack_human_seen", set())
+        key = _slack_message_key(event)
+        ts = key[1]
+        seen = self.__dict__.setdefault("_slack_human_seen", {})
         if ts and key in seen:
             return
         guard = getattr(self, "_bot_loop_guard", None)
         note_human = getattr(guard, "note_human", None) if guard is not None else None
         if note_human is not None:
-            note_human(str(event.get("channel") or ""))
+            note_human(_slack_conversation_id(event))
         if ts:
-            seen.add(key)
+            seen[key] = None
             if len(seen) > 1024:
-                seen.pop()
+                del seen[next(iter(seen))]
 
     def _slack_bot_turn_allowed(self, event: Dict[str, Any]) -> bool:
         """Admit a bot-authored event, counting each Slack message once.
@@ -1562,24 +1568,18 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         ``app_mention`` listeners. Recounting it would spend two chain hops on
         one turn, so the same message identity is admitted once per adapter.
         """
-        message = event.get("message")
-        ts = str(
-            event.get("event_ts")
-            or event.get("ts")
-            or (message.get("ts") if isinstance(message, dict) else "")
-            or ""
-        )
-        key = (str(event.get("channel") or ""), ts)
-        seen = self.__dict__.setdefault("_slack_loop_seen", set())
+        key = _slack_message_key(event)
+        ts = key[1]
+        seen = self.__dict__.setdefault("_slack_loop_seen", {})
         if ts and key in seen:
             # A redelivery of a message already admitted. Allow it again and a
             # retry would bypass a cooldown the chain has since entered.
             return False
         allowed = self._bot_sender_allowed(event)
         if allowed and ts:
-            seen.add(key)
+            seen[key] = None
             if len(seen) > 1024:
-                seen.pop()
+                del seen[next(iter(seen))]
         return allowed
 
     def _bot_sender_allowed(self, event: Dict[str, Any]) -> bool:
@@ -1602,7 +1602,7 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         return self.bot_loop_allows(
             sender,
             self_bot_id=self_id,
-            conversation_id=str(event.get("channel") or ""),
+            conversation_id=_slack_conversation_id(event),
         )
 
     def _convert_event_to_message(self, event: Dict[str, Any]) -> BotMessage:

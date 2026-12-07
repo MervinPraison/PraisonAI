@@ -183,6 +183,22 @@ def test_chain_budget_is_off_by_default():
         assert guard.observe(self_bot_id="A", sender_bot_id="B", now=now + i, conversation_id="room")
 
 
+def test_chain_cooldown_does_not_spend_pair_budget_in_other_conversations():
+    guard = BotLoopGuard(BotLoopPolicy(max_events_per_window=2, max_hops=1))
+    assert guard.observe(self_bot_id="A", sender_bot_id="B", now=1000, conversation_id="one")
+    assert not guard.observe(self_bot_id="A", sender_bot_id="C", now=1001, conversation_id="one")
+    assert not guard.observe(self_bot_id="A", sender_bot_id="B", now=1002, conversation_id="one")
+    assert guard.observe(self_bot_id="A", sender_bot_id="B", now=1003, conversation_id="two")
+
+
+def test_idle_conversations_expire_and_start_a_new_chain():
+    guard = BotLoopGuard(BotLoopPolicy(max_events_per_window=20, window_seconds=5, max_hops=1))
+    assert guard.observe(self_bot_id="A", sender_bot_id="B", now=1000, conversation_id="finished")
+    assert guard.observe(self_bot_id="A", sender_bot_id="B", now=1001, conversation_id="reused")
+    assert guard.observe(self_bot_id="A", sender_bot_id="B", now=1006, conversation_id="reused")
+    assert "finished" not in guard._chains
+
+
 def test_policy_from_dict_reads_max_hops():
     assert BotLoopPolicy.from_dict({"max_hops": 7}).max_hops == 7
     assert BotLoopPolicy.from_dict({"max_hops": "bad"}).max_hops == 0

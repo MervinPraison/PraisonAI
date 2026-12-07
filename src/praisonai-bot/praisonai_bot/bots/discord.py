@@ -289,14 +289,6 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         @self._client.event
         async def on_message(message):
             _conversation_id = str(getattr(message.channel, "id", "") or "")
-            if not message.author.bot:
-                # A human turn ends the bot chain in this conversation. The
-                # method may be absent on an older core the bot package still
-                # supports, so it is skipped rather than raising.
-                _guard = getattr(self, "_bot_loop_guard", None)
-                _note_human = getattr(_guard, "note_human", None) if _guard is not None else None
-                if _note_human is not None and _conversation_id:
-                    _note_human(_conversation_id)
             if message.author.bot:
                 # Never react to ourselves. Other bots are dropped unless the
                 # channel opts into bot-authored messages (#5062); when it does,
@@ -331,6 +323,9 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 user_allowed = await UnknownUserHandler.handle(bot_message, self._bot_context)
                 if not user_allowed:
                     return
+
+            if not message.author.bot:
+                self.bot_loop_allows(bot_message.sender, conversation_id=_conversation_id)
 
             # Issue #5929: transcribe an inbound voice note so the turn reaches
             # the agent (placeholder on disable/failure, never dropped). Runs

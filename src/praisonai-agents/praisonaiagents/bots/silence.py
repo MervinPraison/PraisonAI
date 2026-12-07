@@ -212,10 +212,11 @@ class BotLoopGuard:
         self._events: Dict[Tuple[str, str], Deque[float]] = {}
         # Per-pair cooldown expiry timestamps.
         self._cooldowns: Dict[Tuple[str, str], float] = {}
-        # Consecutive bot-authored turns per conversation (chain budget).
-        self._chains: Dict[str, int] = {}
+        # Consecutive bot-authored turns and idle expiry per conversation.
+        self._chains: Dict[str, Tuple[int, float]] = {}
         # Per-conversation chain cooldown expiry timestamps.
         self._chain_cooldowns: Dict[str, float] = {}
+        self._chain_sweep_at = 0.0
         # Guards shared state against concurrent inbound turns (async/threaded
         # gateways can observe the same pair from multiple workers).
         self._lock = threading.Lock()
@@ -254,6 +255,9 @@ class BotLoopGuard:
         key = _pair_key(self_bot_id, sender_bot_id)
 
         with self._lock:
+            if conversation_id and now < self._chain_cooldowns.get(conversation_id, now):
+                return False
+
             # Still cooling down? Suppress without recording, so a persistent
             # flood cannot keep resetting/extending the window mid-cooldown.
             cooldown_until = self._cooldowns.get(key)
@@ -298,21 +302,21 @@ class BotLoopGuard:
         if not conversation_id or self._policy.max_hops <= 0:
             return True
 
-        # Already cooling down? Suppress without advancing the count.
-        cooldown_until = self._chain_cooldowns.get(conversation_id)
-        if cooldown_until is not None:
-            if now < cooldown_until:
-                return False
-            del self._chain_cooldowns[conversation_id]
-            self._chains.pop(conversation_id, None)
+        # Reclaim old conversations once per window without a background task.
+        if now >= self._chain_sweep_at:
+            self._chains = {key: value for key, value in self._chains.items() if now < value[1]}
+            self._chain_cooldowns = {key: end for key, end in self._chain_cooldowns.items() if now < end}
+            self._chain_sweep_at = now + self._policy.window_seconds
 
-        hops = self._chains.get(conversation_id, 0) + 1
+        self._chain_cooldowns.pop(conversation_id, None)
+        previous_hops, expiry = self._chains.get(conversation_id, (0, now))
+        hops = previous_hops + 1 if now < expiry else 1
         if hops > self._policy.max_hops:
             self._chain_cooldowns[conversation_id] = now + self._policy.cooldown_seconds
             self._chains.pop(conversation_id, None)
             return False
 
-        self._chains[conversation_id] = hops
+        self._chains[conversation_id] = hops, now + self._policy.window_seconds
         return True
 
     def note_human(self, conversation_id: str) -> None:
@@ -330,3 +334,4 @@ class BotLoopGuard:
             self._cooldowns.clear()
             self._chains.clear()
             self._chain_cooldowns.clear()
+            self._chain_sweep_at = 0.0

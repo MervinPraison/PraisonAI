@@ -520,7 +520,7 @@ class ChannelConfigSchema(BaseModel):
     # A<->B reply loop using ``bot_loop_protection``'s sliding-window pair budget
     # (enabled / max_events_per_window / window_seconds / cooldown_seconds) and,
     # when ``max_hops`` is set, a per-conversation chain budget that catches a
-    # rotating A->B->C->A loop. A human message resets the chain.
+    # rotating A->B->C->A loop. A human message or a full idle window resets it.
     allow_bots: bool = False
     bot_loop_protection: Optional[Dict[str, Any]] = None
     allowlist: List[str] = Field(default_factory=list)

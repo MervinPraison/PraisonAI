@@ -24,11 +24,11 @@ def test_one_bot_post_counts_once_across_listeners():
     calls = []
     bot._bot_sender_allowed = lambda event: calls.append(event) or True
 
-    event = {"channel": "C1", "event_ts": "123.4", "bot_id": "B1"}
+    event = {"channel": "C1", "ts": "123.4", "event_ts": "123.5", "bot_id": "B1"}
 
     assert bot._slack_bot_turn_allowed(event)
     # The second delivery of the same post is dropped, not admitted again.
-    assert bot._slack_bot_turn_allowed(dict(event)) is False
+    assert bot._slack_bot_turn_allowed({**event, "event_ts": "123.6"}) is False
     assert len(calls) == 1
 
 
@@ -56,9 +56,9 @@ def test_human_reset_runs_once_per_message():
             calls.append(conversation_id)
 
     bot._bot_loop_guard = _Guard()
-    event = {"channel": "C1", "event_ts": "2.2"}
+    event = {"channel": "C1", "ts": "2.2", "event_ts": "2.3", "thread_ts": "2.0"}
 
     bot._slack_note_human_once(event)
-    bot._slack_note_human_once(dict(event))
+    bot._slack_note_human_once({**event, "event_ts": "2.4"})
 
-    assert calls == ["C1"]
+    assert calls == ["C1:2.0"]
