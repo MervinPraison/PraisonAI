@@ -2268,7 +2268,7 @@ wheels = [
 
 [[package]]
 name = "praisonai-train"
-version = "0.2.6"
+version = "0.2.7"
 source = { editable = "." }
 dependencies = [
     { name = "click" },
@@ -2350,7 +2350,7 @@ provides-extras = ["llm", "vision", "all"]
 
 [[package]]
 name = "praisonaiagents"
-version = "1.8.8"
+version = "1.8.9"
 source = { directory = "../praisonai-agents" }
 dependencies = [
     { name = "aiohttp" },
