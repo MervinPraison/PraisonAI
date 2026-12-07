@@ -2004,7 +2004,9 @@ Write the complete compiled report:"""
     async def _execute_tool_async_impl(self, function_name: str, arguments: Dict[str, Any], tool_call_id: Optional[str] = None, tools_override: Optional[List] = None) -> Any:
         """Internal async tool execution implementation"""
         from ..errors import ToolExecutionError
-        from .tool_execution import _CALLER_ERROR_TYPES, _raised_retry_verdict
+        from .tool_execution import (
+            _CALLER_ERROR_TYPES, _class_tool_arguments, _class_tool_method, _raised_retry_verdict,
+        )
         _holder = _model_facing_holder.get()
         if _holder is not None:
             _holder.clear()  # a retried attempt must not inherit an earlier view
@@ -2205,18 +2207,22 @@ Write the complete compiled report:"""
             breaker_saw_outcome = {"done": False}
 
             try:
-                # BaseTool instances (plugin system, e.g. BrowserBaseTool) are not
-                # directly callable — dispatch to their .run() method like the sync path.
-                call_target = func.run if isinstance(func, BaseTool) else func
+                method_name = _class_tool_method(func)
+                if method_name:
+                    call_target = getattr(func, method_name)
+                elif isinstance(func, BaseTool):
+                    call_target = func.run
+                else:
+                    call_target = func
                 try:
                     from .durable import get_durable_idempotency_key
 
                     durable_key = get_durable_idempotency_key()
                 except ImportError:
                     durable_key = None
-                call_arguments = arguments
+                call_arguments = _class_tool_arguments(call_target, arguments) if method_name else arguments
                 if hasattr(self, "_cast_arguments"):  # sync-path parity
-                    call_arguments = self._cast_arguments(call_target, arguments)
+                    call_arguments = self._cast_arguments(call_target, call_arguments)
                 if durable_key:
                     sig_target = (
                         func._signature_target() if isinstance(func, BaseTool) else call_target
@@ -2227,7 +2233,7 @@ Write the complete compiled report:"""
                         parameters = ()
                     if any(
                         parameter.name == "idempotency_key"
-                        or parameter.kind == inspect.Parameter.VAR_KEYWORD
+                        or (method_name is None and parameter.kind == inspect.Parameter.VAR_KEYWORD)
                         for parameter in parameters
                     ):
                         call_arguments = dict(call_arguments)
@@ -2258,7 +2264,7 @@ Write the complete compiled report:"""
                     # dispatch so both propagate into the executor thread via contextvars,
                     # mirroring the sync execute_tool path.
                     _scope_cm = get_approval_registry().active_scope(_approval_scope)
-                    if inspect.iscoroutinefunction(call_target):
+                    if method_name is None and inspect.iscoroutinefunction(call_target):
                         logger.debug(f"Executing async function: {function_name}")
                         if _inject_state is not None:
                             with _scope_cm, with_injection_context(_inject_state), tool_progress_channel(_progress_sink):
@@ -2268,10 +2274,13 @@ Write the complete compiled report:"""
                     logger.debug(f"Executing sync function in executor: {function_name}")
                     from ..trace.context_events import copy_context_to_callable
 
+                    def call():
+                        # Construct class tools inside the worker and its timeout.
+                        target = getattr(func(), method_name) if method_name else call_target
+                        return target(**call_arguments)
+
                     async def _invoke_sync():
-                        result = await _run_sync(
-                            copy_context_to_callable(lambda: call_target(**call_arguments))
-                        )
+                        result = await _run_sync(copy_context_to_callable(call))
                         # Sync wrappers such as FunctionTool.run can return an awaitable.
                         return await result if inspect.isawaitable(result) else result
 
