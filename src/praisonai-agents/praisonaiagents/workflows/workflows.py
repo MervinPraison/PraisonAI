@@ -371,15 +371,17 @@ def _parse_json_output(output: Any, step_name: str = "step") -> Any:
     logger.debug(f"Could not parse JSON from step '{step_name}' output")
     return output
 
-def _substitute_action_variables(action: str, all_variables: dict, previous_output: Any, task_input: str) -> str:
+def _substitute_action_variables(
+    action: str, all_variables: dict, previous_output: Any, task_input: str, *,
+    append_context: bool = True,
+) -> str:
     """
     Substitute templating placeholders in a prompt/action string.
 
     Performs, in order:
     - ``{{key}}`` substitution for each key/value in ``all_variables``
     - ``{{previous_output}}`` in-place replacement when present, otherwise
-      appending a "Context from previous step" section (only if there is a
-      previous output)
+      appending a "Context from previous step" section when requested
     - ``{{input}}`` substitution
 
     Returns the rendered action string.
@@ -389,7 +391,7 @@ def _substitute_action_variables(action: str, all_variables: dict, previous_outp
     if previous_output:
         if "{{previous_output}}" in action:
             action = action.replace("{{previous_output}}", str(previous_output))
-        else:
+        elif append_context:
             # Auto-append context if not explicitly referenced
             action = f"{action}\n\nContext from previous step:\n{previous_output}"
     return action.replace("{{input}}", task_input)
@@ -3049,12 +3051,13 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
         if agent_class_name == 'AudioAgent':
             # Dispatch from the step's instruction. The rendered prompt may also
             # contain unrelated operation names from earlier steps or retries.
-            operation = getattr(step, 'action', None) or getattr(agent, '_yaml_action', None) or action
-            if operation == '{{previous_output}}':
-                operation = previous_output
-            elif operation.startswith('{{') and operation.endswith('}}'):
-                operation = variables.get(operation[2:-2], operation)
-            operation = str(operation).lower()
+            instruction = getattr(step, 'action', None) or getattr(agent, '_yaml_action', None) or action
+            operation = re.sub(r'\{\{[^{}]+\}\}', '', instruction).lower()
+            if 'speech' not in operation and 'transcribe' not in operation:
+                operation = _substitute_action_variables(
+                    instruction, variables, previous_output, str(variables.get('input', '')),
+                    append_context=False,
+                ).lower()
             if 'speech' in operation:
                 # Text-to-Speech
                 text = variables.get('text', action)
@@ -3111,7 +3114,6 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
             source = variables.get('source') or variables.get('url') or variables.get('document')
             # If no explicit source variable, try to extract URL from action text
             if not source:
-                import re
                 url_pattern = r'https?://[^\s<>"{}|\\^`\[\]]+'
                 urls = re.findall(url_pattern, action)
                 source = urls[0] if urls else action

@@ -131,6 +131,9 @@ steps:
         ("{{input}}", "speech recording ready", "transcribe", False),
         ("{{previous_output}}", "transcribe", "transcribe", False),
         ("{{operation}}", "speech recording ready", "transcribe", False),
+        ("Please {{operation}} the {{subject}}", "speech recording ready", "transcribe", False),
+        ("Please {{operation}} the {{subject}}", "speech recording ready", "transcribe", True),
+        ("{{previous_output}}: transcribe this file", "speech recording ready", "transcribe", False),
     ],
 )
 def test_audio_step_selects_method_independently_of_prompt_context(
@@ -151,7 +154,7 @@ def test_audio_step_selects_method_independently_of_prompt_context(
         audio_step = {"if": {"condition": "True", "then": [audio_step]}}
     workflow = YAMLWorkflowParser().parse_string(yaml.safe_dump({
         "agents": {"writer": {"role": "Writer"}, "audio": {"agent": "AudioAgent"}},
-        "variables": {"audio_file": "clip.wav", "operation": "transcribe"},
+        "variables": {"audio_file": "clip.wav", "operation": "transcribe", "subject": "recording"},
         "steps": [{"agent": "writer", "action": "Prepare the recording"}, audio_step],
     }))
 
