@@ -119,3 +119,49 @@ steps:
 """)
     assert workflow.start("seed")["output"] == "answer 2"
     assert calls == ["seed", "answer 1"]
+
+
+@pytest.mark.parametrize(
+    "action, previous, method, nested",
+    [
+        ("transcribe", "speech recording ready", "transcribe", False),
+        ("transcribe", "speech recording ready", "transcribe", True),
+        ("speech", "transcribe the following recording", "speech", False),
+        ("Read this note aloud", "transcribe the following recording", "speech", False),
+        ("{{input}}", "speech recording ready", "transcribe", False),
+        ("{{previous_output}}", "transcribe", "transcribe", False),
+        ("{{operation}}", "speech recording ready", "transcribe", False),
+    ],
+)
+def test_audio_step_selects_method_independently_of_prompt_context(
+    monkeypatch, action, previous, method, nested,
+):
+    from unittest.mock import Mock
+
+    import yaml
+    from praisonaiagents.agent.audio_agent import AudioAgent
+
+    speech = Mock(return_value="spoken")
+    transcribe = Mock(return_value="transcript")
+    monkeypatch.setattr(Agent, "chat", lambda self, prompt, **kwargs: previous)
+    monkeypatch.setattr(AudioAgent, "speech", speech)
+    monkeypatch.setattr(AudioAgent, "transcribe", transcribe)
+    audio_step = {"agent": "audio", "action": action}
+    if nested:
+        audio_step = {"if": {"condition": "True", "then": [audio_step]}}
+    workflow = YAMLWorkflowParser().parse_string(yaml.safe_dump({
+        "agents": {"writer": {"role": "Writer"}, "audio": {"agent": "AudioAgent"}},
+        "variables": {"audio_file": "clip.wav", "operation": "transcribe"},
+        "steps": [{"agent": "writer", "action": "Prepare the recording"}, audio_step],
+    }))
+
+    result = workflow.start("transcribe")
+    if method == "transcribe":
+        assert result["output"] == "transcript"
+        transcribe.assert_called_once_with("clip.wav", language="en")
+        speech.assert_not_called()
+    else:
+        assert result["output"] == "spoken"
+        speech.assert_called_once()
+        assert previous in speech.call_args.args[0]
+        transcribe.assert_not_called()

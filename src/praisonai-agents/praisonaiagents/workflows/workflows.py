@@ -2269,7 +2269,8 @@ class AgentFlow:
                         if agent_class_name in ('AudioAgent', 'VideoAgent', 'ImageAgent', 'OCRAgent', 'DeepResearchAgent'):
                             # Use specialized agent dispatch
                             output = self._execute_specialized_agent(
-                                step.agent, agent_class_name, action, step, all_variables, stream
+                                step.agent, agent_class_name, action, step, all_variables, stream,
+                                previous_output=previous_output,
                             )
                         else:
                             # Standard Agent with chat() method
@@ -3023,7 +3024,8 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
         action: str,
         step: 'Task',
         variables: Dict[str, Any],
-        stream: bool
+        stream: bool,
+        previous_output: Any = None,
     ) -> Any:
         """
         Execute a specialized agent (AudioAgent, VideoAgent, ImageAgent, OCRAgent).
@@ -3038,16 +3040,22 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
             step: The workflow step containing additional config
             variables: Current workflow variables
             stream: Whether to stream output
+            previous_output: Value of an audio step's `{{previous_output}}` action
             
         Returns:
             Output from the agent execution
         """
-        # Get yaml_action which specifies the method to call
-        yaml_action = getattr(agent, '_yaml_action', None) or action
-        
         # AudioAgent - TTS (speech) or STT (transcribe)
         if agent_class_name == 'AudioAgent':
-            if yaml_action == 'speech' or 'speech' in yaml_action.lower():
+            # Dispatch from the step's instruction. The rendered prompt may also
+            # contain unrelated operation names from earlier steps or retries.
+            operation = getattr(step, 'action', None) or getattr(agent, '_yaml_action', None) or action
+            if operation == '{{previous_output}}':
+                operation = previous_output
+            elif operation.startswith('{{') and operation.endswith('}}'):
+                operation = variables.get(operation[2:-2], operation)
+            operation = str(operation).lower()
+            if 'speech' in operation:
                 # Text-to-Speech
                 text = variables.get('text', action)
                 output_file = variables.get('output') or variables.get('audio_output') or 'output.mp3'
@@ -3056,7 +3064,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                 # Store the output file path in variables for next step
                 variables['_last_audio_file'] = output_file
                 return result
-            elif yaml_action == 'transcribe' or 'transcribe' in yaml_action.lower():
+            elif 'transcribe' in operation:
                 # Speech-to-Text - check multiple variable names for input file
                 input_file = (
                     variables.get('audio_file') or 
@@ -3509,7 +3517,8 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                 # Check if this is a specialized agent (AudioAgent, VideoAgent, ImageAgent, OCRAgent)
                 agent_class_name = agent.__class__.__name__
                 out = self._execute_specialized_agent(
-                    agent, agent_class_name, action, normalized, all_variables, stream
+                    agent, agent_class_name, action, normalized, all_variables, stream,
+                    previous_output=previous_output,
                 )
                 # Parse JSON output if output_json was requested
                 step_output_json, _ = _step_output_schema(normalized)
