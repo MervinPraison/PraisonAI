@@ -210,10 +210,8 @@ steps:
         parser = YAMLWorkflowParser()
         workflow = parser.parse_string(yaml_content)
         
-        agent = parser._agents['speaker']
-        # Verify action is stored
-        assert hasattr(agent, '_yaml_action')
-        assert agent._yaml_action == 'speech'
+        assert workflow.steps[0].agent is parser._agents['speaker']
+        assert workflow.steps[0].action == 'speech'
     
     def test_audio_agent_transcribe_action(self):
         """Test that action: transcribe maps to AudioAgent.transcribe()."""
@@ -235,9 +233,8 @@ steps:
         parser = YAMLWorkflowParser()
         workflow = parser.parse_string(yaml_content)
         
-        agent = parser._agents['transcriber']
-        assert hasattr(agent, '_yaml_action')
-        assert agent._yaml_action == 'transcribe'
+        assert workflow.steps[0].agent is parser._agents['transcriber']
+        assert workflow.steps[0].action == 'transcribe'
     
     def test_video_agent_generate_action(self):
         """Test that action: generate maps to VideoAgent.generate()."""
@@ -259,9 +256,8 @@ steps:
         parser = YAMLWorkflowParser()
         workflow = parser.parse_string(yaml_content)
         
-        agent = parser._agents['creator']
-        assert hasattr(agent, '_yaml_action')
-        assert agent._yaml_action == 'generate'
+        assert workflow.steps[0].agent is parser._agents['creator']
+        assert workflow.steps[0].action == 'generate'
     
     def test_image_agent_generate_action(self):
         """Test that action: generate maps to ImageAgent.generate()."""
@@ -283,9 +279,8 @@ steps:
         parser = YAMLWorkflowParser()
         workflow = parser.parse_string(yaml_content)
         
-        agent = parser._agents['artist']
-        assert hasattr(agent, '_yaml_action')
-        assert agent._yaml_action == 'generate'
+        assert workflow.steps[0].agent is parser._agents['artist']
+        assert workflow.steps[0].action == 'generate'
     
     def test_ocr_agent_extract_action(self):
         """Test that action: extract maps to OCRAgent.extract()."""
@@ -306,9 +301,8 @@ steps:
         parser = YAMLWorkflowParser()
         workflow = parser.parse_string(yaml_content)
         
-        agent = parser._agents['reader']
-        assert hasattr(agent, '_yaml_action')
-        assert agent._yaml_action == 'extract'
+        assert workflow.steps[0].agent is parser._agents['reader']
+        assert workflow.steps[0].action == 'extract'
 
 
 class TestMultiAgentPipeline:
@@ -419,5 +413,4 @@ steps:
         assert len(workflow.steps) == 2
         
         # Verify the second step has the action with template
-        artist = parser._agents['artist']
-        assert '{{previous_output}}' in artist._yaml_action
+        assert '{{previous_output}}' in workflow.steps[1].action
