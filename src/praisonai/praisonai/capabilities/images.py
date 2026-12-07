@@ -100,6 +100,10 @@ def _finalize_image_kwargs(call_kwargs: Dict[str, Any], model: str) -> None:
     """
     if _model_rejects_response_format(model):
         call_kwargs.pop('response_format', None)
+    # Bare OpenAI image names newer than LiteLLM's model map (e.g.
+    # gpt-image-2.6-flare) otherwise fail with "LLM Provider NOT provided".
+    if '/' not in model and model.lower().startswith(('gpt-image', 'dall-e')):
+        call_kwargs.setdefault('custom_llm_provider', 'openai')
     call_kwargs.setdefault('drop_params', True)
 
 
