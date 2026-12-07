@@ -258,3 +258,39 @@ steps:
     assert result["output"] == "transcript"
     transcribe.assert_called_once_with("clip.wav", language="en")
     speech.assert_not_called()
+
+
+def test_included_steps_use_the_childs_latest_output_for_text_and_audio(monkeypatch):
+    from unittest.mock import Mock
+
+    from praisonaiagents.agent.audio_agent import AudioAgent
+    from praisonaiagents.workflows import Task, include
+
+    prompts = []
+
+    def reply(self, prompt, **kwargs):
+        prompts.append(prompt)
+        return "transcribe" if len(prompts) == 1 else prompt
+
+    monkeypatch.setattr(Agent, "chat", reply)
+    transcribe = Mock(return_value="transcript")
+    speech = Mock(return_value="spoken")
+    monkeypatch.setattr(AudioAgent, "transcribe", transcribe)
+    monkeypatch.setattr(AudioAgent, "speech", speech)
+    child = YAMLWorkflowParser().parse_string("""
+agents:
+  writer: {role: Writer}
+  audio: {agent: AudioAgent}
+variables:
+  audio_file: clip.wav
+steps:
+  - {agent: writer, name: choose, action: "Choose audio operation"}
+  - {agent: writer, name: relay, action: "{{previous_output}}"}
+  - {agent: audio, action: "{{previous_output}}"}
+""")
+    parent = Task(name="choose_parent", handler=lambda ctx: "speech")
+    result = Workflow(steps=[parent, include(workflow=child)]).start("seed")
+    assert prompts == ["Choose audio operation", "transcribe"]
+    assert result["output"] == "transcript"
+    transcribe.assert_called_once_with("clip.wav", language="en")
+    speech.assert_not_called()

@@ -385,6 +385,15 @@ class TestSubstituteActionVariables:
         )
         assert result == "Do the task\n\nContext from previous step:\nprior result"
 
+    @pytest.mark.parametrize("output", ["", 0, False])
+    def test_explicit_previous_output_keeps_a_falsey_local_result(self, output):
+        from praisonaiagents.workflows.workflows import _substitute_action_variables
+
+        result = _substitute_action_variables(
+            "Result: {{previous_output}}", {"previous_output": "parent"}, output, ""
+        )
+        assert result == f"Result: {output}"
+
     def test_implicit_append_runs_before_input_substitution(self):
         """The appended context block precedes the final {{input}} replacement."""
         from praisonaiagents.workflows.workflows import _substitute_action_variables

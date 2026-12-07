@@ -371,12 +371,18 @@ def _parse_json_output(output: Any, step_name: str = "step") -> Any:
     logger.debug(f"Could not parse JSON from step '{step_name}' output")
     return output
 
+
+def _previous_step_output(variables: dict, previous_output: Any) -> Any:
+    """Use the inherited output until the included workflow produces its own."""
+    return previous_output if previous_output is not None else variables.get("previous_output")
+
+
 def _substitute_action_variables(action: str, all_variables: dict, previous_output: Any, task_input: str) -> str:
     """
     Substitute templating placeholders in a prompt/action string.
 
     Performs, in order:
-    - ``{{key}}`` substitution for each key/value in ``all_variables``
+    - ``{{key}}`` substitution for ordinary variables in ``all_variables``
     - ``{{previous_output}}`` in-place replacement when present, otherwise
       appending a "Context from previous step" section (only if there is a
       previous output)
@@ -385,13 +391,14 @@ def _substitute_action_variables(action: str, all_variables: dict, previous_outp
     Returns the rendered action string.
     """
     for key, value in all_variables.items():
-        action = action.replace(f"{{{{{key}}}}}", str(value))
-    if previous_output:
-        if "{{previous_output}}" in action:
-            action = action.replace("{{previous_output}}", str(previous_output))
-        else:
-            # Auto-append context if not explicitly referenced
-            action = f"{action}\n\nContext from previous step:\n{previous_output}"
+        if key != "previous_output":
+            action = action.replace(f"{{{{{key}}}}}", str(value))
+    if "{{previous_output}}" in action:
+        value = _previous_step_output(all_variables, previous_output)
+        if value is not None or "previous_output" in all_variables:
+            action = action.replace("{{previous_output}}", str(value))
+    elif previous_output:
+        action = f"{action}\n\nContext from previous step:\n{previous_output}"
     return action.replace("{{input}}", task_input)
 
 
@@ -405,8 +412,10 @@ def _audio_step_operation(instruction: str, variables: dict, previous_output: An
 
     def selector_value(slot):
         name = slot.group(1)
-        # Included workflows carry the parent's previous_output in their variable scope.
-        value = variables.get(name, previous_output if name == "previous_output" else None)
+        value = (
+            _previous_step_output(variables, previous_output)
+            if name == "previous_output" else variables.get(name)
+        )
         if not isinstance(value, str):
             return " "
         value = value.strip()
