@@ -137,3 +137,63 @@ def test_websocket_close_before_connect_does_not_create_a_loop():
     client._loop = None
     client.close(wait=False)
     assert client._closed
+
+
+def test_finalizer_does_not_wait_for_the_http_stream_close():
+    import asyncio
+    from praisonaiagents.mcp.mcp_http_stream import HTTPStreamMCPClient
+
+    loop = asyncio.new_event_loop()
+    client = HTTPStreamMCPClient.__new__(HTTPStreamMCPClient)
+    client._closed = False
+    client._loop = loop
+    scheduled = []
+
+    async def aclose():
+        scheduled.append(True)
+
+    client.aclose = aclose
+    m = _bare_mcp(("fin-http",))
+    m.http_stream_client = client
+    try:
+        assert _run_with_timeout(m.__del__, seconds=2.0), "MCP.__del__ waited on HTTP stream close"
+        loop.run_until_complete(asyncio.sleep(0.05))
+        assert scheduled == [True], "finalizer skipped HTTP stream cleanup"
+    finally:
+        loop.close()
+    assert "fin-http" not in MCP.list_active_server_names()
+
+
+def test_http_stream_close_uses_the_sessions_loop_from_another_thread():
+    import asyncio
+    from praisonaiagents.mcp import mcp_http_stream as hs
+
+    owner = asyncio.new_event_loop()
+    t = threading.Thread(target=owner.run_forever, daemon=True)
+    t.start()
+    try:
+        client = hs.HTTPStreamMCPClient.__new__(hs.HTTPStreamMCPClient)
+        client._closed = False
+        client._loop = owner
+        closed = threading.Event()
+
+        async def aclose():
+            closed.set()
+
+        client.aclose = aclose
+        threading.Thread(target=lambda: client.close(wait=False), daemon=True).start()
+        assert closed.wait(3.0), "cleanup was not scheduled on the session's loop"
+    finally:
+        owner.call_soon_threadsafe(owner.stop)
+        t.join(2)
+        owner.close()
+
+
+def test_http_stream_close_before_connect_does_not_create_a_loop():
+    from praisonaiagents.mcp import mcp_http_stream as hs
+
+    client = hs.HTTPStreamMCPClient.__new__(hs.HTTPStreamMCPClient)
+    client._closed = False
+    client._loop = None
+    client.close(wait=False)
+    assert client._closed

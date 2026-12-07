@@ -254,6 +254,69 @@ class TestMcpSyncSharedBuilder:
         assert calls[0][2]["headers"] == {"X": "${SOME_SECRET}"}
         assert "s3cret-value" not in repr(calls)
 
+    def test_batch_remote_sync_tears_down_sequentially_without_404_warning(self, caplog):
+        import asyncio
+        import logging
+        from praisonai_code.cli.configuration import schema as schema_mod
+        from praisonaiagents.mcp import mcp_http_stream
+
+        sdk_logger = logging.getLogger("mcp.client.streamable_http")
+        timeline: list[tuple[str, str]] = []
+
+        class _FakeSession:
+            async def __aenter__(self): return self
+            async def __aexit__(self, *a): return None
+            async def initialize(self): return None
+            async def list_tools(self):
+                return types.SimpleNamespace(tools=[types.SimpleNamespace(name="ping", description="Ping", inputSchema={})])
+
+        class _FakeStreams:
+            def __init__(self, url: str): self.url = url
+            async def __aenter__(self):
+                timeline.append(("enter", self.url))
+                return (None, None, None)
+            async def __aexit__(self, *a):
+                await asyncio.sleep(0.03)
+                if "sentry" in self.url or "linear" in self.url:
+                    sdk_logger.warning("Session termination failed: 404")
+                timeline.append(("exit", self.url))
+
+        urls = [f"https://mcp.{n}.example/mcp" for n in ("sentry", "notion", "linear")]
+        servers = {n: schema_mod.MCPRemoteConfig(url=u) for n, u in zip(("sentry", "notion", "linear"), urls)}
+        loader = MagicMock(load=MagicMock(return_value=types.SimpleNamespace(mcp=types.SimpleNamespace(servers=servers))))
+        output = _FakeOutput(json_mode=True)
+        with caplog.at_level(logging.WARNING), \
+             patch.object(mcp_cli, "_require_code", lambda: None), \
+             patch.object(mcp_cli, "get_config_loader", return_value=loader), \
+             patch.object(mcp_cli, "get_output_controller", return_value=output), \
+             patch.object(mcp_cli, "configuration_schema", return_value=schema_mod), \
+             patch.object(mcp_http_stream, "streamablehttp_client", lambda url, **kw: _FakeStreams(url)), \
+             patch.object(mcp_http_stream, "ClientSession", lambda r, w: _FakeSession()):
+            mcp_cli.mcp_sync(server=None, timeout=15.0)
+
+        assert timeline == [ev for u in urls for ev in (("enter", u), ("exit", u))]
+        assert not [r for r in caplog.records if "Session termination failed: 404" in r.getMessage()]
+        assert _json_result(output) == {"synced_servers": ["sentry", "notion", "linear"], "failed_servers": [], "total_tools": 3}
+
+    def test_sync_still_shuts_down_when_stdout_flush_fails(self, monkeypatch):
+        from praisonai_code.cli.configuration import schema as schema_mod
+        from praisonaiagents.mcp import MCP
+
+        servers = {"api": schema_mod.MCPRemoteConfig(url="https://mcp.example/mcp")}
+        loader = MagicMock(load=MagicMock(return_value=types.SimpleNamespace(mcp=types.SimpleNamespace(servers=servers))))
+        shutdown_called = []
+        monkeypatch.setattr(mcp_cli.sys, "stdout", type("_BadOut", (), {"flush": lambda self: (_ for _ in ()).throw(ValueError("closed"))})())
+        with patch.object(mcp_cli, "_require_code", lambda: None), \
+             patch.object(mcp_cli, "get_config_loader", return_value=loader), \
+             patch.object(mcp_cli, "get_output_controller", return_value=_FakeOutput(json_mode=True)), \
+             patch.object(mcp_cli, "configuration_schema", return_value=schema_mod), \
+             patch.object(MCP, "__init__", lambda self, *a, **kw: None), \
+             patch.object(MCP, "get_tools", return_value=[]), \
+             patch.object(MCP, "to_openai_tool", return_value=[]), \
+             patch.object(MCP, "shutdown", lambda self: shutdown_called.append(True)):
+            mcp_cli.mcp_sync(server=None, timeout=15.0)
+        assert shutdown_called == [True]
+
 
 class TestMcpRunSharedBuilder:
     def test_sse_mode_preserves_args_with_spaces_and_does_not_expand_env(self, monkeypatch):

@@ -4,6 +4,7 @@ MCP command group for PraisonAI CLI.
 Provides MCP (Model Context Protocol) server management.
 """
 
+import sys
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
@@ -441,6 +442,11 @@ def mcp_sync(
             failed_servers.append(srv)
         finally:
             if mcp is not None:
+                try:
+                    if sys.stdout is not None:
+                        sys.stdout.flush()
+                except (OSError, ValueError, AttributeError):
+                    pass
                 try:
                     mcp.shutdown()
                 except Exception:

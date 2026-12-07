@@ -1684,7 +1684,10 @@ class MCP:
                 if hasattr(self.http_stream_client, 'shutdown'):
                     self.http_stream_client.shutdown()
                 elif hasattr(self.http_stream_client, 'close'):
-                    self.http_stream_client.close()
+                    if wait:
+                        self.http_stream_client.close()
+                    else:
+                        self.http_stream_client.close(wait=False)
             except Exception:
                 pass
         

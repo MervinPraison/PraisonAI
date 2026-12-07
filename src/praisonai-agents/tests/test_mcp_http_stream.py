@@ -152,6 +152,131 @@ class TestHTTPStreamTransportSessionTermination:
         result = await transport.terminate_session()
         assert result is False
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status,expect_warning", [(404, False), (405, False), (410, False), (500, True)])
+    async def test_terminate_session_status_logging(self, status, expect_warning, caplog):
+        import logging
+        from praisonaiagents.mcp import mcp_http_stream as mod
+
+        class _Resp:
+            async def __aenter__(self): return type("_R", (), {"status": status})()
+            async def __aexit__(self, *a): return False
+
+        transport = mod.HTTPStreamTransport("https://api.example.com/mcp", session_id="sid-1")
+        transport._session = type("_S", (), {"delete": lambda self, url, headers=None: _Resp()})()
+        with caplog.at_level(logging.DEBUG, logger=mod.logger.name):
+            assert await transport.terminate_session() is False
+        assert bool([r for r in caplog.records if r.levelno >= logging.WARNING]) is expect_warning
+        if status in (404, 410):
+            assert transport.session_id is None and "Mcp-Session-Id" not in transport.headers
+
+
+class TestHTTPStreamClientTeardown:
+    """Test HTTPStreamMCPClient benign 404/410 teardown and synchronous close()."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status,expect_warning", [(404, False), (410, False), (401, True), (500, True)])
+    async def test_cleanup_contexts_downgrades_only_benign_teardown_statuses(self, status, expect_warning, caplog):
+        import logging
+        from praisonaiagents.mcp import mcp_http_stream as mod
+
+        sdk_logger = logging.getLogger("mcp.client.streamable_http")
+        before = len(sdk_logger.filters)
+
+        class _StreamsCtx:
+            async def __aexit__(self, *a):
+                sdk_logger.warning(f"Session termination failed: {status}")
+
+        client = object.__new__(mod.HTTPStreamMCPClient)
+        client._session_context, client._streams_context = None, _StreamsCtx()
+        with caplog.at_level(logging.DEBUG), caplog.at_level(logging.DEBUG, logger=mod.logger.name):
+            await client._cleanup_contexts()
+        assert len(sdk_logger.filters) == before
+        assert bool([r for r in caplog.records if r.levelno >= logging.WARNING]) is expect_warning
+        if not expect_warning:
+            assert any(f"Session termination failed: {status}" in r.getMessage() for r in caplog.records)
+
+    def test_close_waits_for_aclose_and_guards_same_thread_and_idle_loop(self):
+        import asyncio
+        import threading
+        from praisonaiagents.mcp import mcp_http_stream as mod
+
+        owner = asyncio.new_event_loop()
+        t = threading.Thread(target=owner.run_forever, daemon=True)
+        t.start()
+        try:
+            finished, same_done = threading.Event(), threading.Event()
+            client = object.__new__(mod.HTTPStreamMCPClient)
+            client._closed, client._loop = False, owner
+
+            async def delayed_aclose():
+                await asyncio.sleep(0.05)
+                client._closed = True
+                finished.set()
+
+            client.aclose = delayed_aclose
+            client.close()
+            assert finished.is_set(), "close(wait=True) returned before aclose() finished"
+
+            same = object.__new__(mod.HTTPStreamMCPClient)
+            same._closed, same._loop = False, owner
+
+            async def same_aclose():
+                same._closed = True
+                same_done.set()
+
+            same.aclose = same_aclose
+
+            async def close_on_owner():
+                same.close(wait=True)
+
+            asyncio.run_coroutine_threadsafe(close_on_owner(), owner).result(timeout=2.0)
+            assert same_done.wait(2.0), "close(wait=True) on owner loop did not complete"
+        finally:
+            owner.call_soon_threadsafe(owner.stop)
+            t.join(2)
+            owner.close()
+
+        idle = asyncio.new_event_loop()
+        try:
+            idle_client = object.__new__(mod.HTTPStreamMCPClient)
+            idle_client._closed, idle_client._loop = False, idle
+            idle_client.close(wait=True)
+            assert idle_client._closed
+        finally:
+            idle.close()
+
+    def test_close_skips_scheduling_during_finalization_and_cancels_on_timeout(self, monkeypatch):
+        import asyncio
+        from unittest.mock import MagicMock
+        from praisonaiagents.mcp import mcp_http_stream as mod
+
+        loop = asyncio.new_event_loop()
+        try:
+            client = object.__new__(mod.HTTPStreamMCPClient)
+            client._closed, client._loop = False, loop
+            scheduled = []
+            monkeypatch.setattr(mod.sys, "is_finalizing", lambda: True)
+            monkeypatch.setattr(mod.asyncio, "run_coroutine_threadsafe", lambda coro, lp: scheduled.append(coro))
+            client.close(wait=False)
+            assert client._closed and scheduled == []
+        finally:
+            loop.close()
+
+        monkeypatch.setattr(mod.sys, "is_finalizing", lambda: False)
+        fake_loop = MagicMock(is_closed=MagicMock(return_value=False), is_running=MagicMock(return_value=True))
+        fake_future = MagicMock()
+        fake_future.result.side_effect = TimeoutError("stalled")
+        monkeypatch.setattr(mod.asyncio, "run_coroutine_threadsafe", lambda coro, lp: (coro.close(), fake_future)[1])
+        c = object.__new__(mod.HTTPStreamMCPClient)
+        c._closed, c._loop, c._session_context, c._streams_context = False, fake_loop, object(), object()
+        seen = []
+        orig_force = c._force_cleanup
+        c._force_cleanup = lambda: (seen.append(c._closed), orig_force())
+        c.close(wait=True)
+        fake_future.cancel.assert_called_once()
+        assert c._closed and seen == [True]
+
 
 class TestHTTPStreamTransportAutoDetection:
     """Test transport auto-detection in MCP class."""
