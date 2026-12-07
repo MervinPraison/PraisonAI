@@ -210,19 +210,25 @@ def _tool_pair_safe_tail(messages: List[Any], n: int) -> List[Any]:
     def _is_tool(msg: Any) -> bool:
         return isinstance(msg, dict) and msg.get('role') == 'tool'
 
-    response_ids = {m.get('tool_call_id') for m in tail if _is_tool(m)}
-    dropped: set = set()
     kept = []
+    pending = []
+    missing_ids: set = set()
     for msg in tail:
-        ids = _call_ids(msg)
-        if ids and not ids <= response_ids:
-            dropped |= ids
+        if _is_tool(msg):
+            call_id = msg.get('tool_call_id')
+            if call_id in missing_ids:
+                missing_ids.remove(call_id)
+                pending.append(msg)
+                if not missing_ids:
+                    kept.extend(pending)
             continue
-        kept.append(msg)
-    call_ids = set().union(*(_call_ids(m) for m in kept))
-    return [m for m in kept
-            if not (_is_tool(m) and (m.get('tool_call_id') in dropped
-                                     or m.get('tool_call_id') not in call_ids))]
+        # A new turn ends the previous exchange, even if a later call reuses its ID.
+        missing_ids = _call_ids(msg)
+        if missing_ids:
+            pending = [msg]
+        else:
+            kept.append(msg)
+    return kept
 
 def _push_handoff(agent_name: str) -> None:
     """Push agent to handoff chain.
@@ -648,8 +654,23 @@ class Handoff:
             _get_handoff_depth(),
         )
         with self._seed_target_history(prior_messages):
-            return self.agent.chat(prompt, tools=effective_tools)
-    
+            response = self.agent.chat(prompt, tools=effective_tools)
+            return self._raise_if_target_failed(response)
+
+    def _raise_if_target_failed(self, response: Any) -> Any:
+        """Re-raise the target's failed turn so every caller reports failure.
+
+        ``chat()``/``achat()`` return None and keep the cause on
+        ``agent._last_error`` when the LLM call fails; treating that as a
+        successful handoff hid the failure from the source agent.
+        """
+        if response is not None:
+            return response
+        err = getattr(self.agent, '_last_error', None)
+        if isinstance(err, BaseException):
+            raise err
+        raise RuntimeError("The target turn produced no response")
+
     async def _execute_with_runtime_resolution_async(
         self, 
         source_agent: 'Agent', 
@@ -669,11 +690,13 @@ class Handoff:
         async with self._seed_target_history_async(prior_messages):
             async_chat = getattr(self.agent, 'achat', None)
             if callable(async_chat) and inspect.iscoroutinefunction(async_chat):
-                return await async_chat(prompt, tools=effective_tools)
-            loop = asyncio.get_running_loop()
-            return await loop.run_in_executor(
-                None, lambda: self.agent.chat(prompt, tools=effective_tools)
-            )
+                response = await async_chat(prompt, tools=effective_tools)
+            else:
+                loop = asyncio.get_running_loop()
+                response = await loop.run_in_executor(
+                    None, lambda: self.agent.chat(prompt, tools=effective_tools)
+                )
+            return self._raise_if_target_failed(response)
     
     def _trace_handoff(self, source_agent: 'Agent', context: Optional[Dict[str, Any]], reason: Optional[str] = None) -> None:
         """Record the hand-off on the replay trace (no-op when tracing is off)."""
@@ -1363,9 +1386,9 @@ class handoff_filters:
     
     @staticmethod
     def keep_last_n_messages(n: int) -> Callable[[HandoffInputData], HandoffInputData]:
-        """Keep only the last n messages in the history."""
+        """Keep up to the last n messages, dropping incomplete tool exchanges."""
         def filter_func(data: HandoffInputData) -> HandoffInputData:
-            data.messages = data.messages[-n:]
+            data.messages = _tool_pair_safe_tail(data.messages, n)
             return data
         return filter_func
     
@@ -1734,9 +1757,12 @@ class TypedHandoff(Handoff, Generic[T]):
             
             logger.info(f"Typed handoff to {self.agent.name} with validated payload")
             
-            # Execute with timeout if sync
-            with self._seed_target_history(handoff_data.messages):
-                response = self.agent.chat(full_prompt)
+            # Same path as Handoff: applies the tool policy and surfaces a
+            # failed target turn as an error instead of success.
+            response = self._execute_with_runtime_resolution(
+                source_agent, full_prompt, self._compute_effective_tools(source_agent),
+                kwargs, prior_messages=handoff_data.messages,
+            )
             
             result = HandoffResult(
                 success=True,
@@ -1849,14 +1875,10 @@ class TypedHandoff(Handoff, Generic[T]):
                 
                 logger.info(f"Async typed handoff to {self.agent.name}")
                 
-                # Execute - check for async chat method
-                with self._seed_target_history(handoff_data.messages):
-                    if hasattr(self.agent, 'achat'):
-                        response = await self.agent.achat(full_prompt)
-                    else:
-                        # Run sync chat in executor
-                        loop = asyncio.get_event_loop()
-                        response = await loop.run_in_executor(None, self.agent.chat, full_prompt)
+                response = await self._execute_with_runtime_resolution_async(
+                    source_agent, full_prompt, self._compute_effective_tools(source_agent),
+                    kwargs, prior_messages=handoff_data.messages,
+                )
                 
                 return HandoffResult(
                     success=True,

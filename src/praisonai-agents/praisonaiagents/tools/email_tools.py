@@ -603,24 +603,27 @@ def _smtp_search_emails(
 
 def _smtp_archive_email(message_id: str) -> str:
     try:
-        import imaplib
         mail, email_addr = _imap_connect(readonly=False)
-        search_id = message_id if message_id.startswith("<") else f"<{message_id}>"
-        status, data = mail.search(None, "HEADER", "Message-ID", _imap_quote(search_id))
-        if status != "OK" or not data[0]:
-            mail.logout()
-            return f"Email not found: {message_id}"
-        uid = data[0].split()[0]
-        # Gmail: copy to All Mail, then delete from INBOX
-        # Other: just mark as \Seen and \Deleted
         domain = email_addr.split("@")[-1].lower()
-        if domain in ("gmail.com", "googlemail.com") or os.environ.get("EMAIL_IMAP_SERVER", "").endswith("gmail.com"):
-            mail.copy(uid, "[Gmail]/All Mail")
-            mail.store(uid, "+FLAGS", "\\Deleted")
-        else:
-            mail.store(uid, "+FLAGS", "(\\Seen \\Deleted)")
-        mail.expunge()
-        mail.logout()
+        is_gmail = domain in ("gmail.com", "googlemail.com") or os.environ.get("EMAIL_IMAP_SERVER", "").endswith("gmail.com")
+        with mail:
+            search_id = message_id if message_id.startswith("<") else f"<{message_id}>"
+            status, data = mail.uid("SEARCH", None, "HEADER", "Message-ID", _imap_quote(search_id))
+            if status != "OK" or not data or not data[0]:
+                return f"Email not found: {message_id}"
+            uid = data[0].split()[0]
+            if is_gmail:
+                status, _ = mail.uid("COPY", uid, _imap_quote("[Gmail]/All Mail"))
+                if status != "OK":
+                    return "Failed to archive email: Gmail did not copy the message to All Mail."
+            flags = r"(\Deleted)" if is_gmail else r"(\Seen \Deleted)"
+            status, _ = mail.uid("STORE", uid, "+FLAGS.SILENT", flags)
+            if status != "OK":
+                return "Failed to archive email: the server did not mark the message for removal."
+            # Gmail supports UIDPLUS, so expunge only the selected message.
+            status, _ = mail.uid("EXPUNGE", uid) if is_gmail else mail.expunge()
+            if status != "OK":
+                return "Failed to archive email: the server did not confirm removal from the inbox."
         logger.info(f"Email archived: {message_id}")
         return f"Email archived successfully (ID: {message_id})"
     except ValueError as e:

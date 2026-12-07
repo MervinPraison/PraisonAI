@@ -925,6 +925,12 @@ export class BaseLLM implements LLM {
     }
   }
 
+  /** Preserve reasoning alongside assistant history for compatible providers such as DeepSeek. */
+  private static assistantReasoning(message?: { reasoning_content?: unknown }): { reasoning_content?: string } {
+    const reasoning = message?.reasoning_content;
+    return typeof reasoning === 'string' && reasoning ? { reasoning_content: reasoning } : {};
+  }
+
   /**
    * Python parity: `_finalise_on_limit`. One extra call with tools disabled
    * and the wrap-up nudge; falls back to the last text, then to the fixed
@@ -999,7 +1005,8 @@ export class BaseLLM implements LLM {
         role: 'assistant',
         content: message.content ?? null,
         tool_calls: toolCalls,
-      } as ChatCompletionMessageParam);
+        ...BaseLLM.assistantReasoning(message),
+      });
 
       for (const call of toolCalls) {
         const id: string = call.id ?? `call_${records.length}`;
@@ -1049,7 +1056,11 @@ export class BaseLLM implements LLM {
 
     const response = this.toResponse(finalCompletion);
     const finalMessage = finalCompletion?.choices?.[0]?.message;
-    history.push({ role: 'assistant', content: finalMessage?.content ?? '' });
+    history.push({
+      role: 'assistant',
+      content: finalMessage?.content ?? '',
+      ...BaseLLM.assistantReasoning(finalMessage),
+    });
     return {
       ...response,
       ...(sawUsage ? { usage } : {}),

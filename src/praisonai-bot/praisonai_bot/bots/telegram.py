@@ -2746,6 +2746,15 @@ async def process_inbound_telegram_message(
             logger.debug(f"Message dropped: user {user_id} not allowed by pairing system")
             return None
     
+    # A human turn ends the bot chain in this conversation. Done before group
+    # policy so an unmentioned message in a mention-only group still resets it
+    # (the person interrupted the bots even though no agent turn runs).
+    thread_id = getattr(message, "thread_id", None)
+    conversation_id = f"{channel_id}:{thread_id}" if channel_id and thread_id else str(channel_id)
+    is_bot = bool(getattr(message.sender, "is_bot", False))
+    if not is_bot:
+        bot.bot_loop_allows(message.sender, conversation_id=conversation_id)
+
     # 3. Group policy enforcement
     if message.channel and message.channel.channel_type not in ("dm", "private"):
         # This is a group/channel message, check group policies
@@ -2775,9 +2784,10 @@ async def process_inbound_telegram_message(
     # breaks a runaway A<->B reply loop. Human senders are a zero-cost no-op.
     # Enforced here in the shared pipeline so the gateway polling path gets the
     # same protection as the standalone adapter.
-    if not bot.bot_loop_allows(
+    if is_bot and not bot.bot_loop_allows(
         message.sender,
         self_bot_id=str(getattr(bot._bot_user, "user_id", "") or "") if getattr(bot, "_bot_user", None) else "",
+        conversation_id=conversation_id,
     ):
         logger.debug("Message dropped: bot-authored turn blocked by BotLoopGuard")
         return None

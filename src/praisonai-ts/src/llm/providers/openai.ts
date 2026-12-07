@@ -95,7 +95,11 @@ export class OpenAIProvider extends BaseProvider {
             : undefined,
         }, { signal: options.signal });
 
-        let toolCalls: ToolCall[] = [];
+        const toolCalls: ToolCall[] = [];
+        const indexedCalls = new Map<number, ToolCall>();
+        const identifiedCalls = new Map<string, ToolCall>();
+        let activeCall: ToolCall | undefined;
+        let activeIndex: number | undefined;
         let usageSent = false;
         let latestUsage: StreamChunk['usage'];
         
@@ -111,18 +115,29 @@ export class OpenAIProvider extends BaseProvider {
           
           if (delta?.tool_calls) {
             for (const tc of delta.tool_calls) {
-              if (tc.index !== undefined) {
-                if (!toolCalls[tc.index]) {
-                  toolCalls[tc.index] = {
-                    id: tc.id || '',
-                    type: 'function',
-                    function: { name: '', arguments: '' },
-                  };
-                }
-                if (tc.id) toolCalls[tc.index].id = tc.id;
-                if (tc.function?.name) toolCalls[tc.index].function.name = tc.function.name;
-                if (tc.function?.arguments) toolCalls[tc.index].function.arguments += tc.function.arguments;
+              const index = tc.index ?? undefined;
+              const indexed = index === undefined ? undefined : indexedCalls.get(index);
+              const fallback = indexed ?? (index === undefined || activeIndex === undefined ? activeCall : undefined);
+              let call = tc.id ? identifiedCalls.get(tc.id) : undefined;
+              if (!call && fallback && (!tc.id || !fallback.id || tc.id === fallback.id)) {
+                call = fallback;
               }
+              if (!call) {
+                call = { id: '', type: 'function', function: { name: '', arguments: '' } };
+                toolCalls.push(call);
+              }
+              if (call !== activeCall) activeIndex = undefined;
+              if (index !== undefined) {
+                indexedCalls.set(index, call);
+                activeIndex = index;
+              }
+              activeCall = call;
+              if (tc.id) {
+                call.id = tc.id;
+                identifiedCalls.set(tc.id, call);
+              }
+              if (tc.function?.name) call.function.name = tc.function.name;
+              if (tc.function?.arguments) call.function.arguments += tc.function.arguments;
             }
           }
           
@@ -138,9 +153,13 @@ export class OpenAIProvider extends BaseProvider {
           const usage = !usageSent && hasTerminalUsage ? latestUsage : undefined;
           if (usage) usageSent = true;
           if (finishReason) {
+            // Keep protocol index order when every call has a distinct index.
+            const ordered = indexedCalls.size === toolCalls.length && new Set(indexedCalls.values()).size === toolCalls.length
+              ? [...indexedCalls.entries()].sort(([a], [b]) => a - b).map(([, call]) => call)
+              : toolCalls;
             yield {
               finishReason,
-              toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
+              toolCalls: ordered.length > 0 ? ordered : undefined,
               usage,
             };
           } else if (usage) {

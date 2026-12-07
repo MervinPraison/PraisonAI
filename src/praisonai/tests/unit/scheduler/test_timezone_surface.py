@@ -173,3 +173,33 @@ def test_schedule_add_cli_passes_timezone(monkeypatch):
 
     assert result.exit_code == 0, result.stdout
     assert captured["tz"] == "America/New_York"
+
+
+def test_schedule_update_cli_preserves_cron_timezone(monkeypatch, tmp_path):
+    from typer.testing import CliRunner
+
+    import praisonaiagents.tools.schedule_tools as tools
+    from praisonai.cli.commands.schedule import app
+    from praisonaiagents.scheduler.config_store import ConfigYamlScheduleStore
+    from praisonaiagents.scheduler.due import next_fire_time
+
+    config_path = str(tmp_path / "config.yaml")
+    store = ConfigYamlScheduleStore(config_path)
+    monkeypatch.setattr(tools, "_get_store", lambda: store)
+    runner = CliRunner()
+    added = runner.invoke(app, [
+        "add", "brief", "-s", "cron:0 8 * * *", "--tz", "America/New_York", "-m", "brief",
+    ])
+    assert added.exit_code == 0, added.output
+
+    updated = runner.invoke(app, ["update", "brief", "-s", "cron:0 9 * * *"])
+    assert updated.exit_code == 0, updated.output
+    schedule = ConfigYamlScheduleStore(config_path).get_by_name("brief").schedule
+    assert schedule.tz == "America/New_York"
+    assert next_fire_time(schedule.cron_expr, _epoch(2026, 12, 7, 10), schedule.tz) == _epoch(
+        2026, 12, 7, 14,
+    )
+
+    updated = runner.invoke(app, ["update", "brief", "-s", "cron:0 9 * * *", "--tz", "UTC"])
+    assert updated.exit_code == 0, updated.output
+    assert ConfigYamlScheduleStore(config_path).get_by_name("brief").schedule.tz == "UTC"

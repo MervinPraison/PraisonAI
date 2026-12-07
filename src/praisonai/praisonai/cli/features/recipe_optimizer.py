@@ -5,8 +5,8 @@ Iteratively optimizes recipes using LLM-as-judge feedback.
 Runs the recipe, judges the output, proposes improvements, and applies them.
 
 DRY: Reuses ContextEffectivenessJudge from replay module.
-     Reuses SDK knowledge and tool categories from recipe_creator.
      Reuses image reading and URL crawling from judge module.
+     Text generation goes through the core praisonaiagents LLM client.
 """
 
 import os
@@ -14,9 +14,6 @@ import re
 import logging
 from pathlib import Path
 from typing import Optional, List, Tuple, Any, Dict
-
-# DRY: Import SDK knowledge from shared modules
-from .sdk_knowledge import get_sdk_knowledge_prompt
 
 # DRY: Reuse image reading and URL crawling from the canonical judge module
 # instead of maintaining verbatim copies here.
@@ -240,17 +237,15 @@ class RecipeOptimizer:
         self.custom_rules = rules or []
         self.custom_criteria = criteria
     
-    def _get_litellm(self):
-        """Lazy import litellm."""
-        try:
-            import litellm
-            return litellm
-        except ImportError:
-            raise ImportError(
-                "litellm is required for recipe optimization. "
-                "Install with: pip install litellm"
-            )
-    
+    def _complete(self, prompt: str, temperature: float, max_tokens: int) -> str:
+        """Generate text through the core LLM client (routing, retry, error mapping)."""
+        from praisonaiagents.llm import LLM
+
+        llm = LLM(model=self.model, max_tokens=max_tokens)
+        return llm.response(
+            prompt, temperature=temperature, stream=False, verbose=False,
+        )
+
     def should_continue(self, report: Any, iteration: int) -> bool:
         """
         Determine if optimization should continue.
@@ -489,8 +484,6 @@ class RecipeOptimizer:
         Returns:
             List of improvement suggestions
         """
-        litellm = self._get_litellm()
-        
         # Read current agents.yaml
         agents_yaml = (recipe_path / "agents.yaml").read_text()
         
@@ -531,9 +524,6 @@ class RecipeOptimizer:
         
         recommendations = getattr(report, 'recommendations', [])
         overall_score = getattr(report, 'overall_score', 5.0)
-        
-        # Get SDK knowledge for comprehensive context (used in prompt)
-        _sdk_knowledge = get_sdk_knowledge_prompt()  # Reserved for future use
         
         # Extract input context from YAML variables (image_path, url, etc.)
         input_context = ""
@@ -739,14 +729,7 @@ IMPORTANT: The AFTER value must be the EXACT text to use in the YAML file.
 """
         
         try:
-            response = litellm.completion(
-                model=self.model,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0.2,
-                max_tokens=2500,
-            )
-            
-            improvements_text = response.choices[0].message.content or ""
+            improvements_text = self._complete(prompt, temperature=0.2, max_tokens=2500)
             
             # Parse structured improvements
             improvements = self._parse_structured_improvements(improvements_text)
@@ -962,8 +945,6 @@ IMPORTANT: The AFTER value must be the EXACT text to use in the YAML file.
         Returns:
             True if improvements were applied
         """
-        litellm = self._get_litellm()
-        
         # Read current agents.yaml
         agents_yaml_path = recipe_path / "agents.yaml"
         current_yaml = agents_yaml_path.read_text()
@@ -1017,14 +998,8 @@ Output the complete, updated agents.yaml file now:
 """
         
         try:
-            response = litellm.completion(
-                model=self.model,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0.1,  # Lower temperature for more consistent output
-                max_tokens=4000,
-            )
-            
-            new_yaml = response.choices[0].message.content or ""
+            # Lower temperature for more consistent output
+            new_yaml = self._complete(prompt, temperature=0.1, max_tokens=4000)
             
             # Clean up any markdown
             new_yaml = new_yaml.strip()
