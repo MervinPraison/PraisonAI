@@ -1079,7 +1079,7 @@ def _auto_checkpoint(label: str, *, no_checkpoint: bool, workspace_dir: Optional
         asyncio.run(handler.save(label, allow_empty=False, quiet=True))
     except Exception as e:  # pragma: no cover - defensive, never block the run
         if getattr(output, "is_verbose", False):
-            output.print_info(f"Auto-checkpoint skipped: {e}")
+            typer.echo(f"Auto-checkpoint skipped: {e}", err=True)
 
 
 def _restore_checkpoint(ref: str, workspace_dir: Optional[str] = None) -> None:
