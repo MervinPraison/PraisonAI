@@ -150,62 +150,34 @@ class TestDeclaredPlatformWins:
         assert "discord" in config.channels
 
 
-# ── Issue #7102: multi-channel config must start every channel ──────────
+@pytest.mark.parametrize("has_agent_map", [False, True])
+def test_multi_channel_config_warns_without_changing_standalone_start(
+    clean_env, tmp_path, caplog, has_agent_map,
+):
+    config_file = tmp_path / "my bot.yaml"
+    config_file.write_text(
+        "agent:\n"
+        "  name: My Assistant\n"
+        "channels:\n"
+        "  telegram:\n"
+        "    token: tg-token\n"
+        "  slack:\n"
+        "    token: xoxb-token\n"
+        "    app_token: xapp-token\n"
+        + ("agents:\n  default:\n    name: My Assistant\n" if has_agent_map else "")
+    )
+    dispatched = []
+    clean_env.setattr(
+        BotHandler, "start_telegram", lambda self, **kwargs: dispatched.append(kwargs),
+    )
 
+    BotHandler().start_from_config(str(config_file))
 
-_MULTI_CHANNEL_YAML = (
-    "agent:\n"
-    "  name: My Assistant\n"
-    "  instructions: Be helpful.\n"
-    "channels:\n"
-    "  telegram:\n"
-    "    token: tg-token\n"
-    "  slack:\n"
-    "    token: xoxb-token\n"
-    "    app_token: xapp-token\n"
-)
-
-
-class TestMultiChannelBotStart:
-    def _stub_single_starts(self, monkeypatch, dispatched):
-        for platform in ("telegram", "discord", "slack", "whatsapp", "email", "agentmail"):
-            monkeypatch.setattr(
-                BotHandler,
-                f"start_{platform}",
-                lambda self, *a, _p=platform, **kw: dispatched.append(_p),
-            )
-
-    def test_multi_channel_config_runs_through_gateway(self, clean_env, tmp_path):
-        from praisonai_bot.cli.features import gateway as gateway_feature
-
-        config_file = tmp_path / "bot.yaml"
-        config_file.write_text(_MULTI_CHANNEL_YAML)
-        dispatched: list[str] = []
-        self._stub_single_starts(clean_env, dispatched)
-        gateway_calls: list[dict] = []
-        clean_env.setattr(
-            gateway_feature.GatewayHandler,
-            "start",
-            lambda self, **kw: gateway_calls.append(kw) or 0,
-        )
-
-        BotHandler().start_from_config(str(config_file))
-
-        assert dispatched == []
-        assert [c["config_file"] for c in gateway_calls] == [str(config_file)]
-
-    def test_gateway_failure_exits_non_zero(self, clean_env, tmp_path):
-        from praisonai_bot.cli.features import gateway as gateway_feature
-
-        config_file = tmp_path / "bot.yaml"
-        config_file.write_text(_MULTI_CHANNEL_YAML)
-        clean_env.setattr(
-            gateway_feature.GatewayHandler, "start", lambda self, **kw: 78
-        )
-
-        with pytest.raises(BotStartupError) as exc:
-            BotHandler().start_from_config(str(config_file))
-        assert exc.value.code == 78
+    assert len(dispatched) == 1
+    assert dispatched[0]["token"] == "tg-token"
+    assert "Skipping slack" in caplog.text
+    assert f"praisonai gateway start --config '{config_file}'" in caplog.text
+    assert ("Add an `agents:` mapping" in caplog.text) is not has_agent_map
 
 
 # ── Defect 2: bot slack must be able to start ───────────────────────────

@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import shlex
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, NoReturn, Optional
 
@@ -241,23 +242,6 @@ class BotHandler:
                 except Exception as e:
                     logger.debug(f"Could not load .env: {e}")
     
-    def _start_multi_channel(self, config_file: str, channel_names: List[str]) -> None:
-        """Serve every channel of *config_file* via the gateway runtime."""
-        from praisonai_bot.cli.features.gateway import GatewayHandler
-
-        try:
-            port = int(os.environ.get("GATEWAY_PORT", "8765"))
-        except ValueError:
-            port = 8765
-        print(
-            f"Config declares {len(channel_names)} channels "
-            f"({', '.join(channel_names)}); starting all of them "
-            "(same as `praisonai gateway start`)."
-        )
-        code = GatewayHandler().start(port=port, config_file=config_file)
-        if code:
-            raise BotStartupError(f"Gateway exited with code {code}", code=code)
-
     def start_from_config(self, config_file: str) -> None:
         """Start a bot from a single YAML config file.
         
@@ -298,14 +282,17 @@ class BotHandler:
         if not validated_config.channels:
             _fail("Error: No channels configured in bot config")
 
-        # Issue #7102: a multi-channel config (as written by ``onboard``) used
-        # to start only its first channel and silently drop the rest. Run it
-        # through the gateway runtime, the same as ``praisonai gateway start``.
-        if len(validated_config.channels) > 1:
-            self._start_multi_channel(config_file, list(validated_config.channels))
-            return
+        channel_name, *other_channels = validated_config.channels
+        if other_channels:
+            gateway_command = shlex.join(["praisonai", "gateway", "start", "--config", config_file])
+            hint = f"Run `{gateway_command}` to start all channels."
+            if not validated_config.agents:
+                hint = f"Add an `agents:` mapping, then run `{gateway_command}` to start all channels."
+            logger.warning(
+                "bot start only starts channel %s. Skipping %s. %s",
+                channel_name, ", ".join(other_channels), hint,
+            )
 
-        channel_name = next(iter(validated_config.channels))
         channel = validated_config.channels[channel_name]
         
         platform = channel.platform or channel_name
