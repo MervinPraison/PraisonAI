@@ -139,20 +139,35 @@ def test_no_metrics_output_without_flag(mock_endpoint, tmp_path, capsys):
     assert "TOTAL" not in out and "latency_s" not in out
 
 
-@pytest.mark.parametrize(("extra_args", "fail"), [([], False), (["--profile"], False), ([], True)])
-def test_yaml_run_json_stdout(mock_endpoint, tmp_path, monkeypatch, extra_args, fail):
+@pytest.mark.parametrize(("command", "extra_args", "fail"), [
+    (["run"], [], False),
+    ([], [], False),
+    (["run"], ["--profile"], False),
+    (["run"], ["--verbose", "--worktree"], False),
+    (["run"], ["--worktree", "--keep"], True),
+])
+def test_yaml_run_json_stdout(mock_endpoint, tmp_path, monkeypatch, command, extra_args, fail):
     config = _config(tmp_path)
     config["roles"].pop("reviewer")
     source = "roles: [\n" if fail else yaml.safe_dump(config)
     (tmp_path / "agents.yaml").write_text(source, encoding="utf-8")
+    if fail:
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+        subprocess.run(
+            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false",
+             "commit", "-qm", "Initialize", "--allow-empty"],
+            cwd=tmp_path,
+            check=True,
+        )
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("PRAISONAI_CONFIG_CONTENT", "agent: {model: openai/gpt-4o-mini}")
     monkeypatch.setenv("PRAISONAI_NO_UPDATE_CHECK", "1")
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "true")
     monkeypatch.setenv("OPENAI_API_BASE", f"http://127.0.0.1:{mock_endpoint.server_port}/v1")
 
     run = subprocess.run(
-        [sys.executable, "-I", "-X", "utf8", "-m", "praisonai", "run", "--output", "json",
+        [sys.executable, "-I", "-X", "utf8", "-m", "praisonai", *command, "--output", "json",
          *extra_args, "agents.yaml"],
         cwd=tmp_path,
         capture_output=True,

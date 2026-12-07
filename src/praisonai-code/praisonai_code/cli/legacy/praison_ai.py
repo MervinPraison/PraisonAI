@@ -1418,26 +1418,11 @@ class PraisonAI:
                         or os.path.exists(first)
                     )
                 )
-                if is_yaml_target and os.environ.get("PRAISONAI_IN_MODERN_RUN"):
-                    # We are already *inside* a modern ``run`` invocation
-                    # (``commands/run.py`` delegated the YAML to this legacy
-                    # executor). Re-dispatching to ``run_app`` would re-enter the
-                    # same Typer app and recurse forever ("maximum recursion depth
-                    # exceeded", issue #5597). Execute the YAML directly instead:
-                    # set it as the agent file and fall through to the normal
-                    # legacy execution path below.
-                    #
-                    # Prefer the constructor-provided ``agent_file`` over the
-                    # relative ``sys.argv`` token: the modern runner resolves the
-                    # target to an absolute path *before* a ``--worktree`` chdir
-                    # and passes it here (``self.agent_file`` is still pristine at
-                    # this point), so an untracked/ignored YAML absent from the
-                    # fresh worktree still loads. Fall back to ``first`` only when
-                    # no explicit path was supplied (default ``agents.yaml``
-                    # sentinel from ``__init__``).
-                    if self.agent_file and self.agent_file != "agents.yaml":
-                        pass  # keep the resolved constructor path
-                    else:
+                if os.environ.get("PRAISONAI_IN_MODERN_RUN"):
+                    # The modern YAML runner already selected the agent file.
+                    # Its flags may precede the path in unknown_args, and the
+                    # original relative path may be absent in a Git worktree.
+                    if is_yaml_target and self.agent_file == "agents.yaml":
                         self.agent_file = first
                     args.command = None
                 elif is_yaml_target:

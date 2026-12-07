@@ -1410,9 +1410,7 @@ def _worktree_isolation(enabled: bool, name: str, *, keep: bool = False):
                     f"Worktree kept at {path} (branch '{branch}'). "
                     "Review/merge then remove with: git worktree remove."
                 )
-            return
-
-        if changed:
+        elif changed:
             # Never destroy the agent's output. Persist every change (tracked +
             # untracked) as a commit on the isolated branch and retain the
             # branch; only the worktree checkout directory is pruned.
@@ -1428,16 +1426,14 @@ def _worktree_isolation(enabled: bool, name: str, *, keep: bool = False):
                         f"Could not commit isolated changes; worktree kept at "
                         f"{path} (branch '{branch}') for manual review."
                     )
-                return
-            # ``worktree remove`` deletes the checkout but leaves the branch
-            # intact for review/merge (unlike ``adapter.remove`` which also
-            # force-deletes the branch and would lose the committed work).
-            _git("worktree", "remove", "--force", path, cwd=original_cwd)
-            if not output.is_json_mode:
-                output.print_info(
-                    f"Committed changes to branch '{branch}'. "
-                    f"Review/merge with: git merge {branch}"
-                )
+            else:
+                # Remove the checkout while retaining the committed branch.
+                _git("worktree", "remove", "--force", path, cwd=original_cwd)
+                if not output.is_json_mode:
+                    output.print_info(
+                        f"Committed changes to branch '{branch}'. "
+                        f"Review/merge with: git merge {branch}"
+                    )
         else:
             # No output produced: safe to remove worktree and branch entirely.
             adapter.remove(unique_name)
@@ -1643,6 +1639,14 @@ def run_main(
         output.print_error("Cannot use both --continue and --session together")
         raise typer.Exit(1)
 
+    is_yaml_target = bool(target and _is_yaml_file(target))
+
+    def report_model_info(message):
+        if is_yaml_target and _yaml_json_stdout(output_mode, output):
+            typer.echo(message, err=True)
+        else:
+            output.print_info(message)
+
     # Resolve the effective model BEFORE the credential/local-endpoint gate so a
     # resumed session (or config) model is honoured rather than being shadowed
     # by the keyless local-first fallback (Issue #3685). Precedence:
@@ -1653,11 +1657,11 @@ def run_main(
             if config.agent.model:
                 model = config.agent.model
                 if verbose:
-                    output.print_info(f"Using model from config: {model}")
+                    report_model_info(f"Using model from config: {model}")
         except (ValueError, OSError) as e:
             # Continue if config resolution fails, but log in verbose mode
             if verbose:
-                output.print_info(f"Skipping config-based model fallback: {e}")
+                report_model_info(f"Skipping config-based model fallback: {e}")
 
     # Restore the resumed session's model when none was explicitly chosen
     # (Issue #3685). Without this, resume re-resolves the *current* default, so
@@ -1675,7 +1679,7 @@ def run_main(
                 recorded = find_session_model(resumed_id)
                 if recorded:
                     model = recorded
-                    output.print_info(f"Restored session model: {model}")
+                    report_model_info(f"Restored session model: {model}")
         except Exception:
             # Model restore is best-effort; fall back to default resolution.
             pass
@@ -1698,7 +1702,7 @@ def run_main(
                     restored = thinking_to_budget(recorded_effort)
                     if restored is not None:
                         thinking_budget = restored
-                        output.print_info(
+                        report_model_info(
                             f"Restored session reasoning effort: {recorded_effort}"
                         )
         except Exception:
@@ -1715,7 +1719,6 @@ def run_main(
     # max_tokens), so leave their raw option untouched and let the YAML
     # generator resolve each agent against its own ceiling. Prompt/custom-agent
     # paths use the resolved top-level model here.
-    is_yaml_target = bool(target and _is_yaml_file(target))
     # Loading a named custom definition performs a complete discovery pass
     # (including opt-in local tool modules). Keep the preview result so the
     # execution path does not discover and execute the same definitions twice.
@@ -1754,7 +1757,10 @@ def run_main(
                 # definitions; preview is only for model-aware budgeting.
                 pass
 
-        _headless = (not sys.stdin.isatty()) or output.is_json_mode
+        _headless = (
+            not sys.stdin.isatty() or output.is_json_mode
+            or (is_yaml_target and _yaml_json_stdout(output_mode, output))
+        )
         # A frontmatter model is used for credential checks and budget
         # resolution, but must not be passed as a synthetic ``--model``
         # override: doing so replaces a mapping-valued LLM spec and discards
@@ -2077,83 +2083,84 @@ def run_main(
         import os as _os_ff
         run_target = _os_ff.path.abspath(target)
 
-    # Provision a per-run git worktree/branch when --worktree is set and the cwd
-    # is a git repo; otherwise this is a transparent no-op. The agent runs with
-    # its cwd redirected into the isolated worktree for the duration of the run.
+    if is_file:
+        def run_yaml(file_path, **kwargs):
+            with _worktree_isolation(worktree, target, keep=keep):
+                file_permissions = _parse_permissions(allow, deny, permissions, permission_default)
+                _, _, file_permissions, _ = _apply_config_defaults(None, None, file_permissions)
+                return _run_from_file(file_path, permissions_config=file_permissions, **kwargs)
+
+        _run_yaml_with_output(
+            run_yaml,
+            run_target,
+            model=model,
+            framework=framework,
+            interactive=interactive,
+            verbose=verbose,
+            stream=stream,
+            trace=trace,
+            memory=memory,
+            tools=tools,
+            max_tokens=max_tokens,
+            output_mode=output_mode,
+            continue_session=continue_session,
+            session=session,
+            fork=fork,
+            no_save=no_save,
+            approval=approval,
+            approve_all_tools=approve_all_tools,
+            approval_timeout=approval_timeout,
+        )
+        return
+
     with _worktree_isolation(worktree, target, keep=keep):
-        if is_file:
-            # Resolve permission rules (CLI flags + project config) so YAML
-            # workflows are permission-gated on the same declarative rules as
-            # single-agent `run`, instead of bypassing the approval gate.
-            file_permissions = _parse_permissions(allow, deny, permissions, permission_default)
-            _, _, file_permissions, _ = _apply_config_defaults(None, None, file_permissions)
-            # Run from file
-            _run_yaml_with_output(
-                _run_from_file,
-                run_target,
-                model=model,
-                framework=framework,
-                interactive=interactive,
-                verbose=verbose,
-                stream=stream,
-                trace=trace,
-                memory=memory,
-                tools=tools,
-                max_tokens=max_tokens,
-                output_mode=output_mode,
-                continue_session=continue_session,
-                session=session,
-                fork=fork,
-                no_save=no_save,
-                approval=approval,
-                approve_all_tools=approve_all_tools,
-                approval_timeout=approval_timeout,
-                permissions_config=file_permissions,
-            )
-        else:
-            # Run as prompt
-            permissions_config = _parse_permissions(allow, deny, permissions, permission_default)
-            mcp_command, mcp_env, permissions_config, mcp_servers = _apply_config_defaults(
-                None, None, permissions_config
-            )
-            _run_prompt(
-                target,
-                model=model,
-                verbose=verbose,
-                stream=stream,
-                trace=trace,
-                memory=memory,
-                tools=tools,
-                toolset=toolset,
-                max_tokens=max_tokens,
-                output_mode=output_mode,
-                approval=approval,
-                approve_all_tools=approve_all_tools,
-                approval_timeout=approval_timeout,
-                no_rules=no_rules,
-                permissions_config=permissions_config,
-                mcp=mcp_command,
-                mcp_env=mcp_env,
-                mcp_servers=mcp_servers,
-                continue_session=continue_session,
-                session=session,
-                fork=fork,
-                no_save=no_save,
-                attach_session=attach,
-                thinking_budget=thinking_budget,
-                allow_local_tools=allow_local_tools,
-                isolated=worktree,
-                instructions=merged_instructions,
-                append_system_prompt=resolved_append_prompt,
-                image=image,
-            )
+        # Run as prompt
+        permissions_config = _parse_permissions(allow, deny, permissions, permission_default)
+        mcp_command, mcp_env, permissions_config, mcp_servers = _apply_config_defaults(
+            None, None, permissions_config
+        )
+        _run_prompt(
+            target,
+            model=model,
+            verbose=verbose,
+            stream=stream,
+            trace=trace,
+            memory=memory,
+            tools=tools,
+            toolset=toolset,
+            max_tokens=max_tokens,
+            output_mode=output_mode,
+            approval=approval,
+            approve_all_tools=approve_all_tools,
+            approval_timeout=approval_timeout,
+            no_rules=no_rules,
+            permissions_config=permissions_config,
+            mcp=mcp_command,
+            mcp_env=mcp_env,
+            mcp_servers=mcp_servers,
+            continue_session=continue_session,
+            session=session,
+            fork=fork,
+            no_save=no_save,
+            attach_session=attach,
+            thinking_budget=thinking_budget,
+            allow_local_tools=allow_local_tools,
+            isolated=worktree,
+            instructions=merged_instructions,
+            append_system_prompt=resolved_append_prompt,
+            image=image,
+        )
+
+
+def _yaml_json_stdout(output_mode, output):
+    return output_mode == "json" and output.mode not in (
+        OutputMode.QUIET, OutputMode.STREAM_JSON,
+    )
 
 
 def _run_yaml_with_output(runner, file_path: str, *, output_mode: Optional[str], **kwargs):
     """Reserve stdout for one JSON outcome while the legacy YAML runner prints."""
-    if output_mode != "json" or get_output_controller().mode in (
-        OutputMode.QUIET, OutputMode.STREAM_JSON,
-    ):
+    if not _yaml_json_stdout(output_mode, get_output_controller()):
         return runner(file_path, output_mode=output_mode, **kwargs)
 
     import sys
