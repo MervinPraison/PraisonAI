@@ -294,3 +294,122 @@ class TestWebSocketStreaming:
             ws.send_json({"message": "hi"})
             assert ws.receive_json() == {"delta": "x"}
         assert closed.wait(5)
+
+
+def _sse_frames(response):
+    import json
+
+    assert response.headers["content-type"].startswith("text/event-stream")
+    assert response.headers["cache-control"] == "no-cache"
+    assert response.headers["x-accel-buffering"] == "no"
+    return [
+        json.loads(line[len("data: "):])
+        for line in response.text.splitlines()
+        if line.startswith("data: ")
+    ]
+
+
+class TestHttpSseStreaming:
+    """POST /chat/stream is the SSE twin of the WebSocket route: same frames."""
+
+    def test_iter_stream_agent_sends_deltas_then_done(self):
+        client = _client(agents=[StreamingAgent("assistant")])
+        resp = client.post("/api/chat/stream", json={"message": "hi"})
+        assert resp.status_code == 200
+        assert _sse_frames(resp) == [{"delta": "he"}, {"delta": "llo"}, {"done": True}]
+
+    def test_openapi_declares_event_stream(self):
+        schema = _client().app.openapi()
+        response = schema["paths"]["/api/chat/stream"]["post"]["responses"]["200"]
+        assert set(response["content"]) == {"text/event-stream"}
+
+    @pytest.mark.asyncio
+    async def test_first_frame_is_sent_before_completion_and_disconnect_closes_worker(self):
+        import asyncio
+        import threading
+
+        resume_worker = threading.Event()
+        worker_closed = threading.Event()
+        worker_continued = threading.Event()
+        first_frame = asyncio.Event()
+        frames = []
+
+        class Paused(StreamingAgent):
+            def iter_stream(self, message):
+                try:
+                    yield "first"
+                    if resume_worker.wait(5):
+                        yield "later"
+                        worker_continued.set()
+                finally:
+                    worker_closed.set()
+
+        app = AgentOS(agents=[Paused("assistant")]).get_app()
+        scope = {
+            "type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "method": "POST", "path": "/api/chat/stream", "query_string": b"",
+            "headers": [(b"content-type", b"application/json")],
+        }
+        requests = asyncio.Queue()
+        requests.put_nowait({"type": "http.request", "body": b'{"message":"hi"}'})
+
+        async def receive():
+            return await requests.get()
+
+        async def send(message):
+            if message["type"] == "http.response.body":
+                frames.append(message["body"])
+                first_frame.set()
+                await asyncio.Future()  # the disconnected transport cannot drain
+
+        try:
+            request = asyncio.create_task(app(scope, receive, send))
+            try:
+                await asyncio.wait_for(first_frame.wait(), 2)
+                assert frames == [b'data: {"delta": "first"}\n\n']
+                assert not worker_closed.is_set()
+                requests.put_nowait({"type": "http.disconnect"})
+                await asyncio.wait_for(request, 2)
+            finally:
+                if not request.done():
+                    request.cancel()
+                    await asyncio.gather(request, return_exceptions=True)
+        finally:
+            resume_worker.set()
+        assert await asyncio.to_thread(worker_closed.wait, 2)
+        assert not worker_continued.is_set()
+
+    def test_guardrailed_agent_is_not_streamed(self):
+        agent = StreamingAgent("assistant")
+        agent.guardrail = lambda output: (True, output)
+        client = _client(agents=[agent])
+        resp = client.post("/api/chat/stream", json={"message": "hi"})
+        assert _sse_frames(resp) == [{"response": "echo:hi"}, {"done": True}]
+
+    def test_stream_error_is_reported(self):
+        class Broken(StreamingAgent):
+            def iter_stream(self, message):
+                yield "partial"
+                raise RuntimeError("boom")
+
+        client = _client(agents=[Broken("assistant")])
+        resp = client.post("/api/chat/stream", json={"message": "hi"})
+        assert _sse_frames(resp) == [{"delta": "partial"}, {"error": "boom"}]
+
+    def test_unknown_agent_is_404(self):
+        client = _client(agents=[StreamingAgent("assistant")])
+        resp = client.post("/api/chat/stream", json={"message": "hi", "agent_name": "ghost"})
+        assert resp.status_code == 404
+
+    def test_configured_key_is_enforced(self):
+        from praisonaiagents import AgentOSConfig
+
+        os_ = AgentOS(agents=[StreamingAgent("assistant")], config=AgentOSConfig(api_key="secret"))
+        client = TestClient(os_.get_app())
+        assert client.post("/api/chat/stream", json={"message": "hi"}).status_code == 401
+        resp = client.post(
+            "/api/chat/stream",
+            json={"message": "hi"},
+            headers={"Authorization": "Bearer secret"},
+        )
+        assert _sse_frames(resp)[-1] == {"done": True}
