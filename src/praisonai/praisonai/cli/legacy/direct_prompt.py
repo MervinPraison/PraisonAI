@@ -1331,11 +1331,16 @@ Now, {final_instruction.lower()}:"""
                     "model": model_name or 'unknown',
                     "request_count": agent_metrics.get('llm_calls', 0),
                 }
-                print(json.dumps(metrics_out))
             except Exception as exc:
-                print(f"\\[metrics-json] warning: could not extract metrics: {exc}", file=sys.stderr)
-                # CRITICAL: Always emit JSON when --metrics-json is set
-                print(json.dumps({"cost_usd": 0.0, "tokens_in": 0, "tokens_out": 0, "model": "unknown", "request_count": 0}))
+                sys.stderr.write(f"[metrics-json] warning: could not extract metrics: {exc}\n")
+                metrics_out = {
+                    "cost_usd": 0.0,
+                    "tokens_in": 0,
+                    "tokens_out": 0,
+                    "model": "unknown",
+                    "request_count": 0,
+                }
+            sys.stdout.write(json.dumps(metrics_out) + "\n")
         
         return result
     elif _availability_flag("CREWAI_AVAILABLE") or _availability_flag("AUTOGEN_AVAILABLE"):
