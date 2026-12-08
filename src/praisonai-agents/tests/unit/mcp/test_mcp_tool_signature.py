@@ -12,10 +12,10 @@ import asyncio
 import importlib
 import inspect
 from types import SimpleNamespace
-from typing import TypedDict
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from pydantic import BaseModel
 
 from praisonaiagents.mcp.mcp_schema_utils import build_tool_signature
 
@@ -56,13 +56,13 @@ async def test_tools_mcp_server_registers_the_wrapped_tool_signature(arguments):
     client._call_stdio_tool.assert_called_once_with("ping", arguments)
 
 
-class Payload(TypedDict):
+class Payload(BaseModel):
     text: str
 
 
 def send(payload: "Payload") -> str:
     """Send a payload."""
-    return payload["text"]
+    return payload.text
 
 
 @pytest.mark.asyncio
