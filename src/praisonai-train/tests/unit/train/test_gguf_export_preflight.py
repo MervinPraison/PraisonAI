@@ -346,19 +346,43 @@ def test_qwen_moe_fallback_is_chatml_with_im_end_stop(tmp_path, monkeypatch, nam
     assert "<|im_start|>assistant" in template and "<|im_end|>" in template
     assert "<|start_header_id|>" not in template
     assert "<|im_end|>" in _stops(content)
-    assert "<think>" not in template
+    # The trained template writes an empty think block on the reply prompt
+    # with thinking off, so the served one does too: on each generation
+    # prompt, never inside an assistant turn that has content.
+    gen = template.split('ne .Role "assistant") $last }}', 1)[1]
+    assert gen.startswith("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+    assert template.count("<think>") == 2  # messages branch + legacy .Prompt branch
+    assert "{{ if .Content }}{{ .Content }}" in template
 
 
-def test_unsloth_think_block_is_removed_when_thinking_off(tmp_path, monkeypatch):
-    _no_unsloth(monkeypatch, 'FROM out\nTEMPLATE """{{ range .Messages }}<|im_start|>'
+UNSLOTH_QWEN = ('FROM out\nTEMPLATE """{{ range .Messages }}<|im_start|>'
                 '{{ .Role }}\n{{ .Content }}<|im_end|>\n{{ end }}<|im_start|>assistant\n'
                 '<think>\n\n</think>\n\n"""\nPARAMETER stop "<|endoftext|>"\n')
+PLAIN_CHATML = ("{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n"
+                "{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}")
+
+
+def test_think_block_follows_the_saved_template(tmp_path, monkeypatch):
+    """Lead: the served format matches training. The template decides, not a
+    hard-coded rule: it writes the block -> kept once; it does not -> removed."""
+    _no_unsloth(monkeypatch, UNSLOTH_QWEN)
     content = _qwen(tmp_path).prepare_modelfile_content()
-    assert "<think>" not in content and "</think>" not in content
+    assert content.count("<think>") == 1
+    assert "<|im_start|>assistant\n<think>\n\n</think>\n\n" in content
     assert "<|im_end|>" in _stops(content)
-    # Thinking on: the template is left alone.
-    on = _qwen(tmp_path, enable_thinking=True).prepare_modelfile_content()
-    assert "<think>" in on
+    plain = _qwen(tmp_path)
+    plain.hf_tokenizer = types.SimpleNamespace(chat_template=PLAIN_CHATML)
+    assert "<think>" not in plain.prepare_modelfile_content()
+
+
+def test_unrenderable_template_falls_back_to_enable_thinking(tmp_path, monkeypatch):
+    _no_unsloth(monkeypatch, UNSLOTH_QWEN)
+    tm = _qwen(tmp_path)
+    tm.hf_tokenizer = types.SimpleNamespace(chat_template="{% broken")
+    assert "<think>" not in tm.prepare_modelfile_content()
+    on = _qwen(tmp_path, enable_thinking=True)
+    on.hf_tokenizer = types.SimpleNamespace(chat_template="{% broken")
+    assert "<think>" in on.prepare_modelfile_content()
 
 
 def test_non_chatml_unsloth_modelfile_is_replaced_for_qwen(tmp_path, monkeypatch):

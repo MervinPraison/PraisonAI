@@ -8,6 +8,7 @@ Extra debug logging is added to help trace the root cause of errors.
 """
 
 import os
+import logging
 import re
 import sys
 import yaml
@@ -41,6 +42,8 @@ from praisonai_train.train.llm.model_compat import (
     unwrap_tokenizer,
     wants_own_template,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _debug(*args, **kwargs):
@@ -1984,16 +1987,61 @@ class TrainModel:
         except ValueError:
             return False
 
+    _ASSISTANT_OPEN = "<|im_start|>assistant\n"
+    # A generation prompt in an Ollama Go template: the assistant opener with
+    # no content after it before the block ends (or the legacy .Response slot).
+    _GEN_PROMPT = re.compile(r"(<\|im_start\|>assistant\n)(?=\s*(\{\{-?\s*end\b|"
+                             r"\{\{-?\s*\.Response\b|$))")
+
+    def _generation_prefix(self):
+        """What the trained chat template writes after ``<|im_start|>assistant``
+        when it prompts for a reply (e.g. an empty <think></think> block with
+        thinking off, or nothing). Read from the saved template so the served
+        format matches the trained one; None when it cannot be rendered."""
+        tok = getattr(self, "chat_tokenizer", None) or getattr(self, "hf_tokenizer", None)
+        tok = unwrap_tokenizer(tok) if tok is not None else None
+        try:
+            kwargs = chat_template_kwargs(self.config)
+        except ValueError:
+            kwargs = {}
+        messages = [{"role": "user", "content": "x"}]
+        try:
+            if callable(getattr(tok, "apply_chat_template", None)):
+                text = tok.apply_chat_template(messages, tokenize=False,
+                                               add_generation_prompt=True, **kwargs)
+            elif isinstance(getattr(tok, "chat_template", None), str):
+                from jinja2.sandbox import ImmutableSandboxedEnvironment
+                text = ImmutableSandboxedEnvironment().from_string(tok.chat_template).render(
+                    messages=messages, add_generation_prompt=True, **kwargs)
+            else:
+                return None
+        except Exception as exc:  # a template we cannot render: fall back to the config
+            logger.warning("Could not render the chat template for the Modelfile: %s", exc)
+            return None
+        if not isinstance(text, str) or self._ASSISTANT_OPEN not in text:
+            return None
+        return text.rsplit(self._ASSISTANT_OPEN, 1)[1]
+
     def _check_chatml_modelfile(self, content):
-        """Make a ChatML Modelfile safe to serve: <|im_end|> is a stop token and,
-        with thinking off, no empty <think></think> block is injected into the
-        assistant turn (the model would be prompted into a format it never
-        produced). Returns the fixed content."""
+        """Make a ChatML Modelfile safe to serve: <|im_end|> is a stop token and
+        the reply prompt matches training. The saved chat template is rendered
+        with add_generation_prompt; when it writes an empty <think></think>
+        block (thinking off), the Modelfile's generation prompt gets the same
+        block, and when it writes none, an injected one is removed. If the
+        template cannot be rendered, ``enable_thinking: false`` removes it."""
         head, sep, rest = content.partition('TEMPLATE """')
         if sep:
             template, sep2, tail = rest.partition('"""')
-            if self._thinking_off():
-                template = re.sub(r"<think>\s*</think>\s*", "", template)
+            prefix = self._generation_prefix()
+            empty_think = re.compile(r"<think>\s*</think>\s*")
+            if prefix is None:
+                if self._thinking_off():
+                    template = empty_think.sub("", template)
+            elif empty_think.fullmatch(prefix) or not prefix.strip():
+                template = empty_think.sub("", template)
+                if prefix.strip():
+                    template = self._GEN_PROMPT.sub(
+                        lambda m: m.group(1) + prefix, template)
             content = head + sep + template + sep2 + tail
         if not re.search(r'^PARAMETER\s+stop\s+"?<\|im_end\|>"?\s*$', content, re.M):
             content = content.rstrip() + '\nPARAMETER stop "<|im_end|>"\n'
