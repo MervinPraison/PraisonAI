@@ -615,7 +615,7 @@ def rag_serve(
             from typing import List as TypingList, Optional as TypingOptional
         except ImportError:
             console.print("[red]Error:[/red] FastAPI/uvicorn not installed")
-            console.print("Install with: pip install 'praisonai\\[rag-api]'")
+            console.print("Install with: pip install 'praisonai\\[api]'")
             raise typer.Exit(1)
         
         try:

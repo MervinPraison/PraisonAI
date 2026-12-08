@@ -658,7 +658,7 @@ def unified(
         import uvicorn
     except ImportError as exc:
         console.print(f"[red]Error: Missing optional dependencies for unified dashboard.[/red]")
-        console.print(f"[yellow]Install with: pip install 'praisonai\\[api]'[/yellow]")
+        console.print("[yellow]Install with: pip install 'praisonai\\[api]'[/yellow]")
         console.print(f"[dim]Error details: {exc}[/dim]")
         raise typer.Abort()
     
