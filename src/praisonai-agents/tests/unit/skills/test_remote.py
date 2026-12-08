@@ -4,8 +4,10 @@ import os
 import shutil
 import subprocess
 import sys
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from contextlib import suppress
 from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -201,6 +203,47 @@ class TestCurrentPointer:
         assert (current / "cached-skill" / "SKILL.md").is_file()
         assert len(list(source._snapshots(current.parent))) == 1
         assert "Remote skill sync error" not in caplog.text
+
+    def test_concurrent_sync_cannot_publish_an_older_checkout(
+        self, tmp_path, without_symlinks, monkeypatch,
+    ):
+        from praisonaiagents.skills import remote
+
+        old_checkout_ready = Event()
+        finish_old_checkout = Event()
+        source = remote.GitRemoteSkillSource("https://example.invalid/skills")
+        cache = tmp_path / "cache"
+
+        def git(command, **kwargs):
+            if command[1] == "clone":
+                destination = Path(command[-1])
+                version = "b" if old_checkout_ready.is_set() else "a"
+                _make_skill(destination, version)
+                (destination / "revision").write_text(version * 40)
+                if version == "a":
+                    old_checkout_ready.set()
+                    assert finish_old_checkout.wait(5)
+                return subprocess.CompletedProcess(command, 0, "", "")
+            revision = (Path(command[2]) / "revision").read_text()
+            return subprocess.CompletedProcess(command, 0, revision, "")
+
+        monkeypatch.setattr(remote.subprocess, "run", git)
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            older = executor.submit(source.fetch, cache)
+            try:
+                assert old_checkout_ready.wait(5)
+                newer = executor.submit(source.fetch, cache)
+                # A concurrent checkout would finish first and let the old one
+                # overwrite it. A serialized checkout waits for the first one.
+                with suppress(TimeoutError):
+                    newer.result(timeout=0.5)
+            finally:
+                finish_old_checkout.set()
+            older.result(timeout=5)
+            newer.result(timeout=5)
+
+        current, = source._last_good(cache)
+        assert (current / "revision").read_text() == "b" * 40
 
     def test_partial_copy_keeps_current_and_allows_retry(
         self, tmp_path, without_symlinks, monkeypatch,

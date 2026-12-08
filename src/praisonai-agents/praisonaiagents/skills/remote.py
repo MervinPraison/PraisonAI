@@ -97,33 +97,33 @@ class GitRemoteSkillSource:
 
         tmp_clone: Optional[str] = None
         try:
-            tmp_clone = tempfile.mkdtemp(prefix="praison-skill-clone-")
-            clone_path = Path(tmp_clone) / "repo"
-            cmd = ["git", "clone", "--depth=1"]
-            if self.ref:
-                cmd += ["--branch", self.ref]
-            cmd += [self.url, str(clone_path)]
-            proc = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=_GIT_TIMEOUT,
-                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-            )
-            if proc.returncode != 0:
-                cached = self._last_good(cache_dir)
-                logger.warning(
-                    "Remote skill sync failed for %s: %s; %s.",
-                    self.url, proc.stderr.strip(),
-                    "using cached copy" if cached else "no usable cache",
+            from ..session.store import FileLock
+
+            # Lock refresh before cloning so an earlier checkout cannot replace
+            # a newer one. A busy source falls back to its cache on lock timeout.
+            with FileLock(str(base / "refresh")):
+                tmp_clone = tempfile.mkdtemp(prefix="praison-skill-clone-")
+                clone_path = Path(tmp_clone) / "repo"
+                cmd = ["git", "clone", "--depth=1"]
+                if self.ref:
+                    cmd += ["--branch", self.ref]
+                cmd += [self.url, str(clone_path)]
+                proc = subprocess.run(
+                    cmd, capture_output=True, text=True, timeout=_GIT_TIMEOUT,
+                    env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
                 )
-                return cached
+                if proc.returncode != 0:
+                    cached = self._last_good(cache_dir)
+                    logger.warning(
+                        "Remote skill sync failed for %s: %s; %s.",
+                        self.url, proc.stderr.strip(),
+                        "using cached copy" if cached else "no usable cache",
+                    )
+                    return cached
 
-            version = self._resolve_version(clone_path)
-            versioned = base / version
-            current = base / _CURRENT_LINK
-
-            from ..storage import FileLock
-
-            # Syncs for the same source share its version dirs and current.
-            with FileLock(current):
+                version = self._resolve_version(clone_path)
+                versioned = base / version
+                current = base / _CURRENT_LINK
                 # No other publisher can be using these staging directories.
                 for staging in base.glob(f"{_SNAPSHOT_STAGE_PREFIX}*"):
                     shutil.rmtree(staging, ignore_errors=True)
