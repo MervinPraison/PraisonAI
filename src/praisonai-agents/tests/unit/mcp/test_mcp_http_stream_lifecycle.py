@@ -1,6 +1,7 @@
 """The HTTP transport and protocol session must exit on their owning task."""
 
 import asyncio
+from concurrent.futures import Future
 from contextlib import asynccontextmanager
 from threading import Event, Thread, get_ident
 from types import SimpleNamespace
@@ -24,6 +25,8 @@ def http_lifecycle(monkeypatch):
     stream_closed = Event()
     exited = []
     stall = False
+    exit_gate = None
+    exit_started = Future()
     caller = get_ident()
     owner.call_soon(owner_ready.set)
     thread = Thread(target=owner.run_forever, daemon=True)
@@ -34,6 +37,9 @@ def http_lifecycle(monkeypatch):
     async def fake_stream(**kwargs):
         with anyio.CancelScope():
             yield None, None, None
+            if exit_gate is not None:
+                exit_started.set_result(None)
+                await asyncio.wrap_future(exit_gate)
         exited.append("stream")
         stream_closed.set()
 
@@ -55,13 +61,14 @@ def http_lifecycle(monkeypatch):
     monkeypatch.setattr(transport, "streamablehttp_client", fake_stream)
     monkeypatch.setattr(transport, "ClientSession", fake_session)
 
-    def connect(*, stall_initialize=False):
-        nonlocal stall
+    def connect(*, stall_initialize=False, pause_exit=None):
+        nonlocal stall, exit_gate
         stall = stall_initialize
+        exit_gate = pause_exit
         return transport.HTTPStreamMCPClient("https://unused.invalid/mcp", options={"oauth": False})
 
     try:
-        yield connect, stream_closed, exited, initialize_started
+        yield connect, stream_closed, exited, initialize_started, exit_started
     finally:
         owner.call_soon_threadsafe(owner.stop)
         thread.join(3)
@@ -71,7 +78,7 @@ def http_lifecycle(monkeypatch):
 
 @pytest.mark.parametrize("close_mode", ["thread", "async", "client_finalizer", "mcp_finalizer"])
 def test_stream_cleanup_exits_both_scopes(http_lifecycle, close_mode):
-    connect, stream_closed, exited, _ = http_lifecycle
+    connect, stream_closed, exited, _, _ = http_lifecycle
     client = connect()
     if close_mode == "thread":
         worker = Thread(target=client.close, daemon=True)
@@ -100,12 +107,36 @@ def test_stream_cleanup_exits_both_scopes(http_lifecycle, close_mode):
     assert exited == ["session", "stream"]
 
 
+def test_cancelled_close_waiter_leaves_shared_cleanup_running(http_lifecycle):
+    connect, stream_closed, exited, _, exit_started = http_lifecycle
+    allow_exit = Future()
+    client = connect(pause_exit=allow_exit)
+
+    async def close_with_two_waiters():
+        first = asyncio.create_task(client.aclose())
+        try:
+            await asyncio.wait_for(asyncio.wrap_future(exit_started), 3)
+            second = asyncio.create_task(client.aclose())
+            await asyncio.sleep(0)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            assert not second.done()
+        finally:
+            allow_exit.set_result(None)
+        await asyncio.wait_for(second, 3)
+
+    asyncio.run(close_with_two_waiters())
+    assert stream_closed.is_set()
+    assert exited == ["session", "stream"]
+
+
 def test_startup_timeout_exits_entered_contexts(http_lifecycle, monkeypatch):
     from concurrent.futures import TimeoutError as StartupTimeoutError
 
     from praisonaiagents.mcp import mcp_http_stream as transport
 
-    connect, stream_closed, exited, initialize_started = http_lifecycle
+    connect, stream_closed, exited, initialize_started, _ = http_lifecycle
     wait_for_startup = transport.wait_for_mcp_startup
 
     def timeout_after_entering_session(future, timeout):
