@@ -4,6 +4,7 @@ Unit tests for Incremental Indexing + Ignore Patterns (Phase 2).
 Tests IndexResult, CorpusStats, incremental indexing, and .praisonignore support.
 """
 
+import importlib.util
 import os
 import tempfile
 
@@ -284,11 +285,18 @@ class TestFileTracker:
             assert tracker2.has_changed(test_file) is False
 
 
+requires_chonkie = pytest.mark.skipif(
+    importlib.util.find_spec("chonkie") is None,
+    reason="Knowledge.index() chunks with the optional chonkie package.",
+)
+
+
 class TestKnowledgeIndex:
     """Tests for Knowledge.index() method.
 
     Embeddings come from the offline stub in this directory's conftest, and
-    each test runs in its own directory, so these run in the default suite.
+    each test runs in its own directory, so these run in the default suite
+    wherever chonkie (the knowledge extra) is installed.
     """
     
     def test_knowledge_has_index_method(self):
@@ -297,6 +305,7 @@ class TestKnowledgeIndex:
         
         assert hasattr(Knowledge, "index")
     
+    @requires_chonkie
     def test_index_returns_result(self):
         """Knowledge.index() should return IndexResult."""
         from praisonaiagents.knowledge import Knowledge
@@ -313,6 +322,7 @@ class TestKnowledgeIndex:
             assert isinstance(result, IndexResult)
             assert result.files_indexed >= 1
     
+    @requires_chonkie
     def test_incremental_index(self):
         """Knowledge.index() should support incremental indexing."""
         from praisonaiagents.knowledge import Knowledge
@@ -342,6 +352,7 @@ class TestKnowledgeIndex:
             assert result3.files_indexed == 1
             assert result3.files_skipped == 1
     
+    @requires_chonkie
     def test_index_respects_ignore_patterns(self):
         """Knowledge.index() should respect exclude_glob patterns."""
         from praisonaiagents.knowledge import Knowledge
@@ -367,6 +378,7 @@ class TestKnowledgeIndex:
             # Should only index main.txt (*.log files excluded)
             assert result.files_indexed == 1
     
+    @requires_chonkie
     def test_index_with_include_exclude_globs(self):
         """Knowledge.index() should support include/exclude globs."""
         from praisonaiagents.knowledge import Knowledge
@@ -402,6 +414,7 @@ class TestKnowledgeIndex:
             )
             assert result.files_indexed == 1
     
+    @requires_chonkie
     def test_get_corpus_stats(self):
         """Knowledge should provide corpus stats."""
         from praisonaiagents.knowledge import Knowledge
