@@ -191,6 +191,10 @@ Provide a concise analysis that will help in creating an implementation plan.'''
                 tools=self.tools,
                 output="verbose" if self.verbose > 0 else "silent"
             )
+        # Enroll in any active run/batch history scope so planning turns stay
+        # isolated across runs even when the internal agent is created lazily.
+        from ..agent._branch import _register_history_agent
+        _register_history_agent(self._agent)
         return self._agent
     
     def _format_agents_info(self, agents: List['Agent']) -> str:

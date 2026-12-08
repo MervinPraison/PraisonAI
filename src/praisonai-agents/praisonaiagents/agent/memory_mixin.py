@@ -84,6 +84,7 @@ def _exchange_spans(history: list) -> list:
 
 # Shared lazy display helpers (cached, thread-safe; avoid circular imports)
 from ._lazy_display import _get_console, _get_live, _get_display_functions
+from ._branch import _peek_scoped_history_state
 
 logger = logging.getLogger(__name__)
 
@@ -526,6 +527,7 @@ class MemoryMixin:
         # ``tool_calls`` and tool-result turns keep their ``tool_call_id``
         # (Issue #3089 parity for the DB path). Plain turns stay minimal.
         if history:
+            entries = []
             for msg in history:
                 entry = {"role": msg.role, "content": msg.content}
                 tool_calls = getattr(msg, "tool_calls", None)
@@ -539,7 +541,24 @@ class MemoryMixin:
                     entry["tool_calls"] = self._normalize_restored_tool_calls(tool_calls)
                 if getattr(msg, "tool_call_id", None):
                     entry["tool_call_id"] = msg.tool_call_id
-                self.chat_history.append(entry)
+                entries.append(entry)
+            get_baseline = getattr(self, "_baseline_chat_history_state", None)
+            if get_baseline is not None:
+                # Restored DB history belongs to the agent's baseline so it
+                # survives exiting a scoped team/workflow run.
+                baseline_state = get_baseline()
+                with baseline_state.lock():
+                    baseline_state.value.extend(entries)
+                scoped_state = _peek_scoped_history_state(self)
+                if scoped_state is not None and scoped_state is not baseline_state:
+                    with scoped_state.lock():
+                        scoped_state.value[:0] = [dict(e) for e in entries]
+                        scoped_state._auto_save_last_index = (
+                            getattr(scoped_state, "_auto_save_last_index", 0)
+                            + len(entries)
+                        )
+            else:
+                self.chat_history.extend(entries)
             logger.info(f"Resumed session {self._session_id} with {len(history)} messages")
 
     def _async_db_hook(self, name: str) -> Optional[Callable[..., Awaitable[Any]]]:
@@ -654,10 +673,56 @@ class MemoryMixin:
             if not history and info_saved is False:
                 raise OSError("session could not be read")
             if history:
-                # Only restore if chat_history is empty (avoid duplicates), or on
-                # a retry, ahead of the turns run while the store was unreadable.
-                if not self.chat_history or getattr(self, "_session_resume_pending", False):
-                    key = lambda m: (m.get("role"), m.get("content"))
+                # Only restore if baseline history is empty (avoid duplicates),
+                # or on a retry, ahead of the turns run while the store was
+                # unreadable. Restored turns belong to the unscoped baseline so
+                # they survive exiting a team/workflow history scope.
+                key = lambda m: (m.get("role"), m.get("content"))
+                resume_pending = getattr(self, "_session_resume_pending", False)
+                get_baseline = getattr(self, "_baseline_chat_history_state", None)
+                if get_baseline is not None:
+                    baseline_state = get_baseline()
+                    restored_count = 0
+                    with baseline_state.lock():
+                        base_hist = baseline_state.value
+                        if not base_hist or resume_pending:
+                            to_add = history
+                            n = len(base_hist)
+                            if n and list(map(key, to_add[-n:])) == list(map(key, base_hist)):
+                                to_add = to_add[:-n]  # those turns were already stored
+                            # The store returns LLM-shaped dicts (to_llm_message), so
+                            # keep tool_calls / tool_call_id intact (#6217).
+                            base_hist[:0] = [dict(msg) for msg in to_add]
+                            restored_count = len(to_add)
+                            # Restored turns already live in the auto-save session:
+                            # move the cursor past them so they are not re-appended.
+                            auto_save = getattr(self, "auto_save", None)
+                            if auto_save and auto_save == self._session_id:
+                                baseline_state._auto_save_last_index = (
+                                    getattr(baseline_state, "_auto_save_last_index", 0)
+                                    + restored_count
+                                )
+                    scoped_state = _peek_scoped_history_state(self)
+                    if (
+                        scoped_state is not None
+                        and scoped_state is not baseline_state
+                        and (restored_count or resume_pending)
+                    ):
+                        with scoped_state.lock():
+                            scoped_hist = scoped_state.value
+                            to_add = history
+                            n = len(scoped_hist)
+                            if n and list(map(key, to_add[-n:])) == list(map(key, scoped_hist)):
+                                to_add = to_add[:-n]
+                            if to_add:
+                                scoped_hist[:0] = [dict(msg) for msg in to_add]
+                                scoped_state._auto_save_last_index = (
+                                    getattr(scoped_state, "_auto_save_last_index", 0)
+                                    + len(to_add)
+                                )
+                    if restored_count:
+                        logger.info(f"Restored session {self._session_id} with {restored_count} messages from JSON store")
+                elif not self.chat_history or resume_pending:
                     n = len(self.chat_history)
                     if n and list(map(key, history[-n:])) == list(map(key, self.chat_history)):
                         history = history[:-n]  # those turns were already stored

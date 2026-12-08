@@ -10,10 +10,19 @@ via the shared ``ContextVar`` branch scope, while preserving:
 """
 
 import asyncio
+import gc
 import threading
+from types import SimpleNamespace
 
 import pytest
 from openai.types.chat import ChatCompletion
+
+
+@pytest.fixture(autouse=True)
+def _isolate_home_and_cwd(tmp_path, monkeypatch):
+    """Isolate PRAISONAI_HOME and working directory per test."""
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
 
 
 @pytest.fixture
@@ -382,3 +391,332 @@ class TestStandaloneAndBranchHelpers:
         assert team.start("run 1", output="silent") == "ok#1"
         assert team.start("run 2", output="silent") == "ok#2"
         assert agent.calls == 2
+
+
+class TestReviewFollowUpFixes:
+    def test_loop_setup_before_parallel_preserves_item_history_and_isolates_items(self, recorded):
+        from praisonaiagents import Loop, Parallel, Task, Workflow
+
+        agent = _agent("LoopParallel")
+        wf = Workflow(
+            steps=[
+                Loop(
+                    steps=[
+                        Task(name="setup", agent=agent, action="Setup {{item}}"),
+                        Parallel(steps=[
+                            Task(name="branch_a", agent=agent, action="BranchA {{item}}"),
+                            Task(name="branch_b", agent=agent, action="BranchB {{item}}"),
+                        ]),
+                    ],
+                    over="items",
+                    parallel=False,
+                )
+            ],
+            variables={"items": ["ITEM-1", "ITEM-2"]},
+        )
+
+        wf.start("go")
+
+        assert len(recorded) == 6
+        by_prefix = {me.splitlines()[0]: prior for me, prior in recorded}
+        assert by_prefix["Setup ITEM-1"] == []
+        assert by_prefix["Setup ITEM-2"] == []
+
+        for branch in ("BranchA ITEM-1", "BranchB ITEM-1"):
+            prior = by_prefix[branch]
+            assert any("Setup ITEM-1" in m for m in prior), prior
+            assert all("ITEM-2" not in m for m in prior), prior
+            assert all("BranchA" not in m and "BranchB" not in m for m in prior), prior
+
+        for branch in ("BranchA ITEM-2", "BranchB ITEM-2"):
+            prior = by_prefix[branch]
+            assert any("Setup ITEM-2" in m for m in prior), prior
+            assert all("ITEM-1" not in m for m in prior), prior
+            assert all("BranchA" not in m and "BranchB" not in m for m in prior), prior
+
+        assert agent.chat_history == []
+
+    def test_team_async_batch_inherits_prior_task_history_within_run(self, recorded):
+        from praisonaiagents import AgentTeam, Task
+
+        agent = _agent("BatchAfterSetup")
+        t_setup = Task(
+            name="setup",
+            description="Establish context",
+            expected_output="ctx",
+            agent=agent,
+            async_execution=False,
+        )
+        t_a = Task(
+            name="branch_a",
+            description="Async branch A",
+            expected_output="a",
+            agent=agent,
+            async_execution=True,
+        )
+        t_b = Task(
+            name="branch_b",
+            description="Async branch B",
+            expected_output="b",
+            agent=agent,
+            async_execution=True,
+        )
+        team = AgentTeam(agents=[agent], tasks=[t_setup, t_a, t_b], process="sequential")
+
+        async def _run():
+            await team.astart("RUN-ALPHA")
+            await team.astart("RUN-BETA")
+
+        asyncio.run(_run())
+
+        assert len(recorded) == 6
+        run1, run2 = recorded[:3], recorded[3:]
+        assert run1[0][1] == []
+        for _, prior in run1[1:]:
+            assert len(prior) == 1 and "RUN-ALPHA" in prior[0]
+            assert all("Async branch" not in m for m in prior)
+        assert run2[0][1] == []
+        for _, prior in run2[1:]:
+            assert len(prior) == 1 and "RUN-BETA" in prior[0]
+            assert all("RUN-ALPHA" not in m for m in prior)
+            assert all("Async branch" not in m for m in prior)
+        assert agent.chat_history == []
+
+    def test_session_store_restore_survives_scoped_run_and_does_not_duplicate(self, recorded):
+        from praisonaiagents import Agent, MemoryConfig, Workflow
+        from praisonaiagents.agent._branch import _history_scope
+        from praisonaiagents.session import get_default_session_store
+
+        store = get_default_session_store()
+        store.add_user_message("saved-sess", "Saved fact: pin is 9999")
+        store.add_assistant_message("saved-sess", "Noted.")
+
+        agent = Agent(
+            name="Resumer",
+            instructions="Be concise",
+            model="gpt-4o-mini",
+            output="silent",
+            memory=MemoryConfig(history=True, session_id="saved-sess"),
+        )
+        wf = Workflow(steps=[agent])
+
+        wf.start("Run 1 question")
+        wf.start("Run 2 question")
+        agent.chat("Standalone question")
+
+        assert len(recorded) == 3
+        for idx, (_, prior) in enumerate(recorded):
+            saved_hits = [m for m in prior if "Saved fact: pin is 9999" in m]
+            assert len(saved_hits) == 1, f"call {idx} prior={prior}"
+        assert all("Run 1 question" not in m for m in recorded[1][1])
+        assert all("Run 1 question" not in m and "Run 2 question" not in m for m in recorded[2][1])
+
+        # Also verify when scoped history state was already materialized before restore.
+        agent2 = Agent(
+            name="ResumerPreMaterialized",
+            instructions="Be concise",
+            model="gpt-4o-mini",
+            output="silent",
+            memory=MemoryConfig(history=True, session_id="saved-sess"),
+        )
+        with _history_scope([agent2]):
+            assert agent2.chat_history == []  # materializes scoped state before restore
+            agent2.chat("Pre-materialized question")
+        assert any("Saved fact: pin is 9999" in m for m in recorded[3][1])
+        assert any(m.get("content") == "Saved fact: pin is 9999" for m in agent2.chat_history)
+
+    def test_db_session_restore_survives_scoped_run_and_does_not_duplicate(self, recorded):
+        from praisonaiagents import Workflow
+
+        class _FakeDb:
+            def __init__(self):
+                self.start_calls = 0
+
+            def on_agent_start(self, **kwargs):
+                self.start_calls += 1
+                return [
+                    SimpleNamespace(role="user", content="DB fact: code 4242"),
+                    SimpleNamespace(role="assistant", content="Stored."),
+                ]
+
+            def on_run_start(self, **kwargs):
+                return None
+
+            def on_run_end(self, **kwargs):
+                return None
+
+            def on_message(self, **kwargs):
+                return None
+
+        fake_db = _FakeDb()
+        agent = _agent("DbResumer")
+        agent._db = fake_db
+        agent._session_id = "db-sess"
+        wf = Workflow(steps=[agent])
+
+        wf.start("DB run 1")
+        wf.start("DB run 2")
+        agent.chat("DB standalone")
+
+        assert fake_db.start_calls == 1
+        assert len(recorded) == 3
+        for idx, (_, prior) in enumerate(recorded):
+            hits = [m for m in prior if "DB fact: code 4242" in m]
+            assert len(hits) == 1, f"call {idx} prior={prior}"
+        assert all("DB run 1" not in m for m in recorded[1][1])
+        assert all("DB run 1" not in m and "DB run 2" not in m for m in recorded[2][1])
+
+    def test_planning_agent_internal_history_is_isolated_across_runs(self, recorded):
+        from praisonaiagents import AgentTeam, Task
+        from praisonaiagents.config.feature_configs import MultiAgentPlanningConfig
+
+        def lookup_doc(query: str) -> str:
+            """Read-only lookup tool to enable PlanningAgent's internal Agent."""
+            return f"doc:{query}"
+
+        worker = _agent("PlanWorker")
+        task = Task(
+            name="plan_task",
+            description="Handle customer {{customer}}",
+            expected_output="done",
+            agent=worker,
+        )
+        team = AgentTeam(
+            agents=[worker],
+            tasks=[task],
+            process="sequential",
+            planning=MultiAgentPlanningConfig(tools=[lookup_doc], auto_approve=True),
+        )
+
+        team.start("Request for ALICE-111", output="silent")
+        team.start("Request for BOB-222", output="silent")
+
+        planner_calls = [
+            (me, prior)
+            for me, prior in recorded
+            if "expert planning specialist" in me
+        ]
+        assert len(planner_calls) == 2
+        assert planner_calls[0][1] == []
+        assert planner_calls[1][1] == []
+        assert team._planning_agent is not None
+        assert team._planning_agent._agent is not None
+        assert team._planning_agent._agent.chat_history == []
+
+    def test_astart_sync_callbacks_see_scoped_chat_history(self, recorded):
+        from praisonaiagents import AgentTeam, Task
+        from praisonaiagents.config.feature_configs import MultiAgentHooksConfig
+
+        agent = _agent("CallbackWorker")
+        t1 = Task(
+            name="first",
+            description="First async step",
+            expected_output="one",
+            agent=agent,
+            async_execution=True,
+        )
+        t2 = Task(
+            name="second",
+            description="Second async step",
+            expected_output="two",
+            agent=agent,
+            context=[t1],
+            async_execution=True,
+        )
+        seen_on_start = {}
+        seen_on_complete = {}
+
+        def on_start(task, task_id):
+            seen_on_start[task.name] = list(task.agent.chat_history)
+
+        def on_complete(task, task_output):
+            seen_on_complete[task.name] = list(task.agent.chat_history)
+
+        team = AgentTeam(
+            agents=[agent],
+            tasks=[t1, t2],
+            process="sequential",
+            hooks=MultiAgentHooksConfig(
+                on_task_start=on_start,
+                on_task_complete=on_complete,
+            ),
+        )
+
+        asyncio.run(team.astart())
+
+        assert len(seen_on_start["first"]) == 0
+        assert len(seen_on_complete["first"]) == 2
+        assert len(seen_on_start["second"]) == 2
+        assert len(seen_on_complete["second"]) == 4
+        assert agent.chat_history == []
+
+    def test_auto_save_cursor_isolated_per_scope_and_skips_baseline(self, recorded, tmp_path):
+        from praisonaiagents import Agent, MemoryConfig
+        from praisonaiagents.agent._branch import _history_scope
+        from praisonaiagents.session.store import DefaultSessionStore
+
+        store = DefaultSessionStore(session_dir=str(tmp_path / "auto_sessions"))
+        agent = Agent(
+            name="AutoSaver",
+            instructions="Be concise",
+            model="gpt-4o-mini",
+            output="silent",
+            memory=MemoryConfig(auto_save="auto-sess"),
+        )
+        agent._session_store = store
+        # Pre-seed baseline messages that must NOT be re-saved by scoped runs.
+        agent.chat_history = [
+            {"role": "user", "content": "baseline-user"},
+            {"role": "assistant", "content": "baseline-asst"},
+        ]
+
+        # Scope 1: two turns — step 1 saved once, step 2 saved once, baseline skipped.
+        with _history_scope([agent]):
+            agent.run("Step1 RUN1")
+            agent.run("Step2 RUN1")
+
+        # Scope 2: fresh cursor starting at len(baseline) saves both new turns once.
+        with _history_scope([agent]):
+            agent.run("Step1 RUN2")
+            agent.run("Step2 RUN2")
+
+        saved = store.get_chat_history("auto-sess")
+        contents = [m["content"] for m in saved]
+        assert all("baseline-" not in c for c in contents), contents
+        user_contents = [m["content"] for m in saved if m["role"] == "user"]
+        assert len(user_contents) == 4, user_contents
+        assert sum("Step1 RUN1" in c for c in user_contents) == 1
+        assert sum("Step2 RUN1" in c for c in user_contents) == 1
+        assert sum("Step1 RUN2" in c for c in user_contents) == 1
+        assert sum("Step2 RUN2" in c for c in user_contents) == 1
+        assert len(saved) == 8
+
+    def test_fork_gc_does_not_close_original_memory_or_release_approval_scope(self):
+        from praisonaiagents.approval import get_approval_registry
+
+        class _FakeMemory:
+            def __init__(self):
+                self.closed_count = 0
+
+            def close_connections(self):
+                self.closed_count += 1
+
+        agent = _agent("ResourceOwner")
+        fake_memory = _FakeMemory()
+        agent._memory_instance = fake_memory
+        registry = get_approval_registry()
+        registry.auto_approve_tool("demo_tool", agent._approval_scope_id)
+        assert registry.is_auto_approved("demo_tool", agent._approval_scope_id)
+
+        fork = agent._fork_history()
+        assert fork._closed is False
+        del fork
+        gc.collect()
+
+        assert fake_memory.closed_count == 0
+        assert registry.is_auto_approved("demo_tool", agent._approval_scope_id)
+
+        # Explicit close() on the original still closes shared resources.
+        agent.close()
+        assert fake_memory.closed_count == 1
+        assert not registry.is_auto_approved("demo_tool", agent._approval_scope_id)

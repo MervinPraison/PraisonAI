@@ -1863,8 +1863,13 @@ class AgentTeam(SpawnAnnounceProtocol):
                 if asyncio.iscoroutinefunction(self.on_task_start):
                     await self.on_task_start(task, task_id)
                 else:
+                    from ..trace.context_events import copy_context_to_callable
                     loop = asyncio.get_running_loop()
-                    await loop.run_in_executor(None, self.on_task_start, task, task_id)
+                    # Copy context so sync callbacks see the run's scoped chat_history.
+                    await loop.run_in_executor(
+                        None,
+                        copy_context_to_callable(lambda: self.on_task_start(task, task_id)),
+                    )
             except Exception as e:
                 logger.error(f"Error in on_task_start callback: {e}")
 
@@ -1877,8 +1882,13 @@ class AgentTeam(SpawnAnnounceProtocol):
                 if asyncio.iscoroutinefunction(self.on_task_complete):
                     await self.on_task_complete(task, task_output)
                 else:
+                    from ..trace.context_events import copy_context_to_callable
                     loop = asyncio.get_running_loop()
-                    await loop.run_in_executor(None, self.on_task_complete, task, task_output)
+                    # Copy context so sync callbacks see the run's scoped chat_history.
+                    await loop.run_in_executor(
+                        None,
+                        copy_context_to_callable(lambda: self.on_task_complete(task, task_output)),
+                    )
             except Exception as e:
                 logger.error(f"Error in on_task_complete callback: {e}")
 
@@ -2000,6 +2010,12 @@ class AgentTeam(SpawnAnnounceProtocol):
             agent = getattr(task, "agent", None)
             if agent is not None:
                 candidates.append(agent)
+        # Include the cached planner's internal agent so planning prompts do not
+        # leak across runs or batch rows.
+        planner = getattr(self, "_planning_agent", None)
+        planner_agent = getattr(planner, "_agent", None) if planner is not None else None
+        if planner_agent is not None:
+            candidates.append(planner_agent)
         for agent in candidates:
             if agent is not None and id(agent) not in seen and hasattr(agent, "_fork_history"):
                 seen.add(id(agent))

@@ -256,6 +256,8 @@ class AsyncSafeState:
         result._activity_lock = threading.Lock()
         result._async_holders = 0
         result._copying = False
+        if hasattr(self, "_auto_save_last_index"):
+            result._auto_save_last_index = self._auto_save_last_index
         return result
         
     @contextmanager 

@@ -2446,6 +2446,9 @@ Your Role: {self.role}
                 # A copy is a separate approval scope, like clone_for_channel:
                 # one user's "this session" grant must not cover another's copy.
                 object.__setattr__(result, k, f"{self.name}:{uuid.uuid4().hex}")
+            elif k == "_is_history_fork":
+                # A deep copy owns its own resources rather than borrowing them.
+                continue
             else:
                 object.__setattr__(result, k, copy.deepcopy(v, memo))
         if rebuild_context_manager:
@@ -2523,7 +2526,14 @@ Your Role: {self.role}
         import copy
         fork = copy.copy(self)
         seed = list(self.chat_history) if initial_history is None else list(initial_history)
-        fork.__chat_history_state = AsyncSafeState(seed)
+        fork_state = AsyncSafeState(seed)
+        # Seeded messages already belong to the parent/enclosing scope; start
+        # the fork's auto-save cursor after them so they are not re-saved.
+        fork_state._auto_save_last_index = len(seed)
+        fork.__chat_history_state = fork_state
+        # Shallow forks borrow the original agent's memory/approval resources;
+        # mark non-ownership so GC/close on a fork never tears them down.
+        fork._is_history_fork = True
         return fork
 
     def clone_for_channel(self) -> "Agent":
@@ -2712,6 +2722,10 @@ Your Role: {self.role}
             self.__telemetry_initialized = True
         return self.__telemetry
 
+    def _baseline_chat_history_state(self):
+        """Return this agent's unscoped baseline AsyncSafeState for chat_history."""
+        return self.__chat_history_state
+
     def _baseline_chat_history(self) -> List[Dict[str, Any]]:
         """Return a shallow copy of this agent's unscoped baseline chat_history."""
         return list(self.__chat_history_state.get())
@@ -2722,6 +2736,15 @@ Your Role: {self.role}
         if scoped is not None:
             return scoped
         return self.__chat_history_state
+
+    @property
+    def _auto_save_last_index(self) -> int:
+        """Auto-save cursor bound to the active chat_history state."""
+        return getattr(self._active_chat_history_state(), "_auto_save_last_index", 0)
+
+    @_auto_save_last_index.setter
+    def _auto_save_last_index(self, value: int) -> None:
+        self._active_chat_history_state()._auto_save_last_index = value
 
     @property
     def chat_history(self):
@@ -7010,6 +7033,9 @@ Answer:"""
         """Synchronously close the agent and clean up resources."""
         if getattr(self, '_closed', False):
             return
+        if getattr(self, '_is_history_fork', False):
+            self._closed = True
+            return
 
         # Memory cleanup
         try:
@@ -7127,6 +7153,8 @@ Answer:"""
         blocking on the registry lock: a GC finalizer must neither write a
         ContextVar nor wait on a lock (see ``ApprovalRegistry.release_scope``).
         """
+        if getattr(self, '_is_history_fork', False):
+            return
         scope_id = getattr(self, '_approval_scope_id', None)
         if not scope_id:
             return
@@ -7151,6 +7179,9 @@ Answer:"""
     
     async def aclose(self) -> None:
         """Async version of close() for async context managers."""
+        if getattr(self, '_is_history_fork', False):
+            self._closed = True
+            return
         try:
             # Close memory connections asynchronously if supported
             if hasattr(self, 'memory') and self.memory:
@@ -7303,6 +7334,10 @@ Answer:"""
     
     def __del__(self):
         """Lightweight cleanup that only closes resources if not already closed."""
+        # Forks borrow memory, artifacts and approval scope from the original
+        # agent, so GC of a fork must not close or release those shared objects.
+        if getattr(self, '_is_history_fork', False):
+            return
         if not getattr(self, '_closed', False):
             # Only close connections, skip anything that could fail during GC
             try:

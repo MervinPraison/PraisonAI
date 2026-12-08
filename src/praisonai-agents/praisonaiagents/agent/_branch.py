@@ -67,22 +67,32 @@ def _branch_agent(agent: Any) -> Any:
     One Agent instance appends every call to its own ``chat_history``, so
     running it from several threads/tasks at once leaks sibling prompts into
     each request. The fork shares config, tools and memory while owning an
-    isolated ``chat_history`` seeded from the agent's run-start baseline.
+    isolated ``chat_history`` seeded from the enclosing scope's active history
+    (or the agent's baseline when unscoped).
     """
     clones = _BRANCH_AGENTS.get()
     if not clones or id(agent) not in clones or not hasattr(agent, "_fork_history"):
         return agent
     clone = clones[id(agent)]
     if clone is None:
-        baseline = (
-            agent._baseline_chat_history()
-            if hasattr(agent, "_baseline_chat_history")
-            else None
-        )
-        if baseline is not None:
-            clone = clones[id(agent)] = agent._fork_history(initial_history=baseline)
+        # Preserve history accumulated earlier in the enclosing run/loop item
+        # (e.g. a setup step before Parallel or a prior task before an async
+        # batch) while keeping sibling branches isolated from each other.
+        scoped_state = _scoped_history_state(agent)
+        if scoped_state is not None:
+            with scoped_state.lock():
+                seed = list(scoped_state.value)
+            clone = clones[id(agent)] = agent._fork_history(initial_history=seed)
         else:
-            clone = clones[id(agent)] = agent._fork_history()
+            baseline = (
+                agent._baseline_chat_history()
+                if hasattr(agent, "_baseline_chat_history")
+                else None
+            )
+            if baseline is not None:
+                clone = clones[id(agent)] = agent._fork_history(initial_history=baseline)
+            else:
+                clone = clones[id(agent)] = agent._fork_history()
     return clone
 
 
@@ -132,6 +142,14 @@ def _register_history_agent(agent: Any) -> None:
         scoped[id(agent)] = None
 
 
+def _peek_scoped_history_state(agent: Any) -> Any:
+    """Return an already-materialized scoped ``AsyncSafeState`` for ``agent``, or None."""
+    scoped = _SCOPED_HISTORIES.get()
+    if not scoped:
+        return None
+    return scoped.get(id(agent))
+
+
 def _scoped_history_state(agent: Any) -> Any:
     """Return this context's private ``AsyncSafeState`` for ``agent``, or None."""
     scoped = _SCOPED_HISTORIES.get()
@@ -146,5 +164,9 @@ def _scoped_history_state(agent: Any) -> Any:
             if hasattr(agent, "_baseline_chat_history")
             else []
         )
-        state = scoped[id(agent)] = AsyncSafeState(baseline)
+        state = AsyncSafeState(baseline)
+        # Baseline messages predate this scope; start auto-save after them so
+        # each scope saves only its own new messages once.
+        state._auto_save_last_index = len(baseline)
+        scoped[id(agent)] = state
     return state
