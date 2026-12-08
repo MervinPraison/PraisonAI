@@ -13,8 +13,9 @@ user-visible contracts depend on those characters staying:
 
 Each test here failed on origin/main. Expected values are derived, not restated:
 the extra names come from ``src/praisonai/pyproject.toml``, the menu keys from the
-``input()`` prompts in the same module, and the telemetry marker from the
-``--metrics-json`` flag declaration.
+``input()`` prompts in the same module, the telemetry marker from the ``--metrics-json``
+flag declaration, and the one intentional-markup rule (a ``[name]`` is styling only when
+``[/name]`` appears in the same literal and Rich can parse the name) comes from Rich.
 """
 
 import ast
@@ -24,6 +25,7 @@ from pathlib import Path
 
 import pytest
 from rich.console import Console
+from rich.style import Style
 
 PKG = Path(__file__).resolve().parents[3]          # <repo>/src/praisonai
 SRC = Path(__file__).resolve().parents[4]          # <repo>/src
@@ -158,8 +160,70 @@ def test_metrics_json_marker_survives():
         )
 
 
+_OPEN_TAG = re.compile(r"\[([a-z#/@][^\[\]]*)\]")
+_CLOSE_TAG = re.compile(r"\[/([a-z#/@][^\[\]]*)\]")
+
+# The usage lines that only make sense with their brackets: an optional argument is
+# spelled [like this], so these three names must be part of what the test below sees.
+USAGE_PLACEHOLDERS = ("short|all", "name", "args...")
+
+
+def _unstyled_tags(value):
+    """Bracket tokens in a literal that the message cannot mean as styling.
+
+    Rich reads any ``[a-z#/@]...`` as a tag, so the only tokens allowed to disappear are
+    the ones opening a styled run -- a name Rich can parse whose ``[/name]`` closer is in
+    the same literal. Anything else is text the reader needs.
+    """
+    closers = set(_CLOSE_TAG.findall(value))
+    for match in _OPEN_TAG.finditer(value):
+        name = match.group(1)
+        if name.startswith("/"):
+            continue
+        if name in closers:
+            try:
+                Style.parse(name)
+            except Exception:
+                pass
+            else:
+                continue
+        yield name
+
+
+def test_no_unstyled_bracket_token_is_dropped():
+    """The invariant the escapes restore, over every literal in the three modules.
+
+    Covers install hints, option-menu keys, the telemetry marker and the usage lines
+    without naming a site, so removing any one escape fails here.
+    """
+    broken = []
+    seen = set()
+    for path in MODULES:
+        for lineno, value in _literal_prints(path):
+            shown = None
+            for name in _unstyled_tags(value):
+                seen.add(name)
+                if shown is None:
+                    shown = _render(value)
+                if f"[{name}]" not in shown:
+                    broken.append(
+                        f"{path.name}:{lineno} prints {value.strip()!r} but shows "
+                        f"{shown.strip()!r} -- [{name}] was never meant as markup"
+                    )
+    missing = [name for name in USAGE_PLACEHOLDERS if name not in seen]
+    assert not missing, (
+        f"usage placeholders {missing} are no longer printed by these modules -- the scan "
+        f"went narrower than the change it guards, so update it on purpose"
+    )
+    assert not broken, (
+        "Rich ate brackets a user needs:\n  " + "\n  ".join(broken)
+    )
+
+
 def test_control_probe_the_detector_actually_detects():
     """The escape is what makes the difference -- an unescaped hint must still fail."""
     assert "[ui]" in _render('pip install "praisonai\\[ui]"')
     assert "[ui]" not in _render('pip install "praisonai[ui]"')
     assert "[y]" not in _render("  [y] Use this message and commit")
+    assert "[short|all]" not in _render("praisonai memory clear [short|all]")
+    assert "[short|all]" in _render("praisonai memory clear \\[short|all]")
