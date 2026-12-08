@@ -2,6 +2,7 @@
 
 from unittest.mock import MagicMock
 
+import pytest
 from openai.types.responses import (
     Response,
     ResponseOutputMessage,
@@ -59,3 +60,13 @@ def test_clarify_skips_reasoning_item_before_message():
 
     assert result == "- What is your time frame?"
     mock_client.responses.create.assert_called_once()
+
+
+@pytest.mark.parametrize("method", ["clarify", "rewrite_query"])
+def test_default_helper_model_is_not_a_retiring_snapshot(method):
+    response = _make_reasoning_then_message_response("ok")
+    agent, mock_client = _make_agent_with_mock_openai(response)
+
+    getattr(agent, method)("quantum computing")
+
+    assert mock_client.responses.create.call_args.kwargs["model"] == "gpt-6-luna"
