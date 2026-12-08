@@ -12,6 +12,7 @@ import asyncio
 import importlib
 import inspect
 from types import SimpleNamespace
+from typing import TypedDict
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -31,7 +32,7 @@ CALL_ARGUMENTS = {"domain": "example.com", "from": "7d"}
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("arguments", [{}, {"message": "pong"}])
+@pytest.mark.parametrize("arguments", [{}, {"message": "pong"}, {"_id": "42"}])
 async def test_tools_mcp_server_registers_the_wrapped_tool_signature(arguments):
     pytest.importorskip("mcp")
     from praisonaiagents.mcp import MCP, ToolsMCPServer
@@ -53,6 +54,28 @@ async def test_tools_mcp_server_registers_the_wrapped_tool_signature(arguments):
     assert set(registered.inputSchema["properties"]) == set(arguments)
     await server.call_tool("ping", arguments)
     client._call_stdio_tool.assert_called_once_with("ping", arguments)
+
+
+class Payload(TypedDict):
+    text: str
+
+
+def send(payload: "Payload") -> str:
+    """Send a payload."""
+    return payload["text"]
+
+
+@pytest.mark.asyncio
+async def test_tools_mcp_server_resolves_string_annotations_in_the_tool_module():
+    pytest.importorskip("mcp")
+    from praisonaiagents.mcp import ToolsMCPServer
+
+    server = ToolsMCPServer(tools=[send]).get_fastmcp()
+
+    registered, = await server.list_tools()
+    assert set(registered.inputSchema["properties"]) == {"payload"}
+    content, _ = await server.call_tool("send", {"payload": {"text": "hi"}})
+    assert content[0].text == "hi"
 
 
 class TestBuildToolSignature:

@@ -210,9 +210,31 @@ class ToolsMCPServer:
             def tool_wrapper(**kwargs):
                 return func(**kwargs)
         
-        # Copy signature for proper schema generation
-        tool_wrapper.__signature__ = inspect.signature(func)
-        tool_wrapper.__annotations__ = getattr(func, '__annotations__', {})
+        # Copy signature for proper schema generation. Annotations are resolved
+        # in the tool's own namespace, since FastMCP would resolve string
+        # annotations against this module. FastMCP rejects parameter names
+        # starting with "_", so those are exposed under a field alias that
+        # keeps the original name on the wire and when calling the tool.
+        from typing import Annotated, Any
+        from pydantic import Field
+
+        signature = inspect.signature(func, eval_str=True)
+        params = [
+            param.replace(
+                name=f"field{param.name}",
+                annotation=Annotated[
+                    Any if param.annotation is param.empty else param.annotation,
+                    Field(alias=param.name),
+                ],
+            )
+            if param.name.startswith("_")
+            else param
+            for param in signature.parameters.values()
+        ]
+        tool_wrapper.__signature__ = signature.replace(parameters=params)
+        tool_wrapper.__annotations__ = {
+            param.name: param.annotation for param in params if param.annotation is not param.empty
+        }
         mcp.tool(name=tool_name, description=description)(tool_wrapper)
     
     def run(self, transport: str = "stdio") -> None:
