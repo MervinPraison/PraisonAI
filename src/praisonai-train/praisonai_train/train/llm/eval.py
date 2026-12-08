@@ -5,18 +5,13 @@ Everything here is pure (no torch, no transformers): the model is a
 with a real model on a GPU box and with a fake one in unit tests. The CLI
 (``praisonai-train eval``) loads the models and calls :func:`evaluate`.
 
-Metrics, per row and averaged:
-
-* ``exact_match``             -- output == reference after stripping ends.
-* ``normalised_exact_match``  -- after case-folding, removing punctuation and
-  collapsing whitespace (NFKC first, so full-width and composed forms match).
-* ``cer``                     -- character error rate, edit distance divided by
-  the reference length (lower is better; can exceed 1).
-* ``token_f1``                -- SQuAD-style overlap of normalised whitespace
-  tokens.
-* JSON references only: ``json_valid`` (the output parses, strictly; a
-  markdown fence around it is a failure), ``json_exact`` (parsed values equal)
-  and per-field accuracy over the reference's leaf paths (``a.b``, ``a[0]``).
+Metrics come from ``praisonai_train.train.eval_metrics`` (shared with the
+vision trainer): exact / normalised exact match, corpus and mean character
+error rate, token F1 and, for JSON references, valid-JSON %, JSON exact and
+per-field accuracy. This module holds only what is specific to text
+fine-tunes: rows to (prompt, reference), held-out selection, the run loop and
+the eval.json report. Text eval scores JSON over the JSON-reference rows of a
+mixed set (``json_subset``) and pools list positions (``items.*.name``).
 """
 from __future__ import annotations
 
@@ -24,171 +19,15 @@ import json
 import logging
 import math
 import random
-import re
-import unicodedata
 
 # Light at import time: trainer.py defers torch/unsloth to _lazy_import_training_deps.
 from praisonai_train.train.llm.trainer import TrainModel as _TrainModel
 from praisonai_train.train.llm.trainer import row_conversation
+from praisonai_train.train import eval_metrics
 
 logger = logging.getLogger(__name__)
 
 TRUNCATE = 500
-LOWER_IS_BETTER = {"cer"}
-
-
-# --------------------------------------------------------------------------
-# Text metrics
-# --------------------------------------------------------------------------
-def normalise(text) -> str:
-    """Case-fold, drop punctuation and symbols, collapse whitespace."""
-    text = unicodedata.normalize("NFKC", text or "").casefold()
-    kept = "".join(" " if unicodedata.category(ch)[0] in "PS" else ch for ch in text)
-    return " ".join(kept.split())
-
-
-def exact_match(pred, ref) -> float:
-    return float((pred or "").strip() == (ref or "").strip())
-
-
-def normalised_exact_match(pred, ref) -> float:
-    return float(normalise(pred) == normalise(ref))
-
-
-def edit_distance(a, b) -> int:
-    """Levenshtein distance between two sequences (two-row DP)."""
-    if len(a) < len(b):
-        a, b = b, a
-    previous = list(range(len(b) + 1))
-    for i, ca in enumerate(a, 1):
-        current = [i]
-        for j, cb in enumerate(b, 1):
-            current.append(min(previous[j] + 1, current[j - 1] + 1,
-                               previous[j - 1] + (ca != cb)))
-        previous = current
-    return previous[-1]
-
-
-def char_error_rate(pred, ref) -> float:
-    """Edits to turn the output into the reference, per reference character.
-
-    An empty reference scores 0.0 against an empty output and 1.0 otherwise
-    (the ratio is undefined there).
-    """
-    pred, ref = (pred or "").strip(), (ref or "").strip()
-    if not ref:
-        return 0.0 if not pred else 1.0
-    return edit_distance(pred, ref) / len(ref)
-
-
-def token_f1(pred, ref) -> float:
-    """Token overlap F1 on normalised words. Both empty is a match."""
-    p, r = normalise(pred).split(), normalise(ref).split()
-    if not p and not r:
-        return 1.0
-    if not p or not r:
-        return 0.0
-    remaining = {}
-    for tok in r:
-        remaining[tok] = remaining.get(tok, 0) + 1
-    common = 0
-    for tok in p:
-        if remaining.get(tok, 0) > 0:
-            remaining[tok] -= 1
-            common += 1
-    if common == 0:
-        return 0.0
-    precision, recall = common / len(p), common / len(r)
-    return 2 * precision * recall / (precision + recall)
-
-
-# --------------------------------------------------------------------------
-# JSON metrics
-# --------------------------------------------------------------------------
-_MISSING = object()
-
-
-def parse_json(text):
-    """The parsed JSON object/array in `text`, or _MISSING. Strict: the whole
-    stripped text must parse, and only objects/arrays count (a bare number
-    or string is not a structured answer)."""
-    try:
-        value = json.loads((text or "").strip())
-    except (ValueError, TypeError):
-        return _MISSING
-    return value if isinstance(value, (dict, list)) else _MISSING
-
-
-def flatten_json(value, prefix=""):
-    """Leaf paths of a parsed JSON value: {"a": {"b": [1]}} -> {"a.b[0]": 1}.
-    An empty object or list is a leaf of its own."""
-    out = {}
-    if isinstance(value, dict) and value:
-        for key, item in value.items():
-            out.update(flatten_json(item, f"{prefix}.{key}" if prefix else str(key)))
-    elif isinstance(value, list) and value:
-        for i, item in enumerate(value):
-            out.update(flatten_json(item, f"{prefix}[{i}]"))
-    else:
-        out[prefix or "$"] = value
-    return out
-
-
-def json_scores(pred, ref):
-    """JSON scores for one row, or None when the reference is not JSON."""
-    ref_value = parse_json(ref)
-    if ref_value is _MISSING:
-        return None
-    pred_value = parse_json(pred)
-    ref_fields = flatten_json(ref_value)
-    pred_fields = {} if pred_value is _MISSING else flatten_json(pred_value)
-    fields = {path: pred_fields.get(path, _MISSING) == want
-              for path, want in ref_fields.items()}
-    return {"json_valid": float(pred_value is not _MISSING),
-            "json_exact": float(pred_value is not _MISSING and pred_value == ref_value),
-            "fields": fields}
-
-
-def score_row(pred, ref):
-    """Every metric for one output against its reference."""
-    scores = {"exact_match": exact_match(pred, ref),
-              "normalised_exact_match": normalised_exact_match(pred, ref),
-              "cer": char_error_rate(pred, ref),
-              "token_f1": token_f1(pred, ref)}
-    js = json_scores(pred, ref)
-    if js is not None:
-        scores.update(js)
-    return scores
-
-
-def aggregate(row_scores):
-    """Means over rows; JSON means over JSON-reference rows only, plus a
-    per-field table and micro-averaged field accuracy."""
-    n = len(row_scores)
-    agg = {"n": n}
-    for key in ("exact_match", "normalised_exact_match", "cer", "token_f1"):
-        agg[key] = sum(s[key] for s in row_scores) / n if n else None
-    json_rows = [s for s in row_scores if "json_valid" in s]
-    agg["json_rows"] = len(json_rows)
-    if json_rows:
-        agg["json_valid"] = sum(s["json_valid"] for s in json_rows) / len(json_rows)
-        agg["json_exact"] = sum(s["json_exact"] for s in json_rows) / len(json_rows)
-        table = {}
-        for s in json_rows:
-            for path, ok in s["fields"].items():
-                # Field paths keyed without list indices so "items[3].name"
-                # rows add up under one "items[].name" line.
-                key = re.sub(r"\[\d+\]", "[]", path)
-                cell = table.setdefault(key, {"correct": 0, "total": 0})
-                cell["correct"] += int(ok)
-                cell["total"] += 1
-        for cell in table.values():
-            cell["accuracy"] = cell["correct"] / cell["total"]
-        total = sum(c["total"] for c in table.values())
-        agg["field_accuracy"] = (sum(c["correct"] for c in table.values()) / total
-                                 if total else None)
-        agg["fields"] = dict(sorted(table.items()))
-    return agg
 
 
 # --------------------------------------------------------------------------
@@ -384,14 +223,30 @@ def reference_budget(reference, count_tokens=None, floor=32, ceiling=4096):
     return max(floor, min(ceiling, 2 * n + 16))
 
 
-def evaluate(examples, generate, *, max_new_tokens=None, count_tokens=None):
+def score(outputs, references, *, allow_fence=True):
+    """Aggregate scores over a run, as text eval reports them."""
+    return eval_metrics.compute_metrics(outputs, references, allow_fence=allow_fence,
+                                        json_subset=True, group_list_items=True)
+
+
+_ROW_KEYS = ("exact_match", "normalized_exact_match", "cer", "token_f1",
+             "json_valid", "json_exact", "field_accuracy")
+
+
+def score_row(output, reference, *, allow_fence=True):
+    """The same metrics for one row (for eval.json)."""
+    one = score([output], [reference], allow_fence=allow_fence)
+    return {k: one[k] for k in _ROW_KEYS if k in one}
+
+
+def evaluate(examples, generate, *, max_new_tokens=None, count_tokens=None, allow_fence=True):
     """Run `generate(messages, max_new_tokens)` over `examples`; returns
     {"outputs": [...], "scores": [...], "errors": [...], "aggregate": {...}}.
 
     A row whose generation raises scores as an empty output and is listed in
     `errors` (logged), so one bad row does not lose the run.
     """
-    outputs, scores, errors = [], [], []
+    outputs, errors = [], []
     for i, ex in enumerate(examples):
         budget = max_new_tokens or reference_budget(ex["reference"], count_tokens)
         try:
@@ -401,10 +256,11 @@ def evaluate(examples, generate, *, max_new_tokens=None, count_tokens=None):
             errors.append({"row": i, "error": f"{type(exc).__name__}: {exc}"})
             out = ""
         outputs.append(out or "")
-        scores.append(score_row(out or "", ex["reference"]))
-    agg = aggregate(scores)
+    refs = [ex["reference"] for ex in examples]
+    agg = score(outputs, refs, allow_fence=allow_fence)
     agg["errors"] = len(errors)
-    return {"outputs": outputs, "scores": scores, "errors": errors, "aggregate": agg}
+    return {"outputs": outputs, "errors": errors, "aggregate": agg,
+            "scores": [score_row(o, r, allow_fence=allow_fence) for o, r in zip(outputs, refs)]}
 
 
 def _cut(text, limit=TRUNCATE):
@@ -413,59 +269,26 @@ def _cut(text, limit=TRUNCATE):
 
 
 def build_report(examples, results, *, source, warnings=()):
-    """The eval.json body: aggregates per model, then each row (truncated)."""
+    """The eval.json body: aggregates per model, base -> tuned changes, then
+    each row (truncated)."""
     rows = []
     for i, ex in enumerate(examples):
         row = {"row": i,
                "prompt": _cut(ex["messages"][-1]["content"]),
                "reference": _cut(ex["reference"])}
         for name, res in results.items():
-            s = dict(res["scores"][i])
-            s.pop("fields", None)
-            row[name] = {"output": _cut(res["outputs"][i]), **s}
+            row[name] = {"output": _cut(res["outputs"][i]), **res["scores"][i]}
         rows.append(row)
-    return {"source": source, "n": len(examples), "warnings": list(warnings),
-            "models": {name: res["aggregate"] for name, res in results.items()},
-            "errors": {name: res["errors"] for name, res in results.items() if res["errors"]},
-            "rows": rows}
-
-
-METRIC_LABELS = (("exact_match", "exact match"),
-                 ("normalised_exact_match", "normalised exact match"),
-                 ("cer", "char error rate (lower better)"),
-                 ("token_f1", "token F1"),
-                 ("json_valid", "valid JSON"),
-                 ("json_exact", "JSON exact"),
-                 ("field_accuracy", "JSON field accuracy"))
+    models = {name: res["aggregate"] for name, res in results.items()}
+    report = {"source": source, "n": len(examples), "warnings": list(warnings),
+              "models": models,
+              "errors": {name: res["errors"] for name, res in results.items() if res["errors"]},
+              "rows": rows}
+    if "base" in models and "tuned" in models:
+        report["change"] = eval_metrics.compare_metrics(models["base"], models["tuned"])
+    return report
 
 
 def format_report(models):
-    """Human table: one metric per line, base -> tuned with the change."""
-    names = list(models)
-    lines = []
-    for key, label in METRIC_LABELS:
-        vals = [models[m].get(key) for m in names]
-        if all(v is None for v in vals):
-            continue
-        cells = ["   -  " if v is None else f"{v:6.3f}" for v in vals]
-        line = f"  {label:<32}" + " -> ".join(cells)
-        if len(vals) == 2 and None not in vals:
-            delta = vals[1] - vals[0]
-            better = delta < 0 if key in LOWER_IS_BETTER else delta > 0
-            mark = "" if abs(delta) < 1e-12 else ("  better" if better else "  worse")
-            line += f"   ({delta:+.3f}{mark})"
-        lines.append(line)
-    tuned = models[names[-1]]
-    if tuned.get("fields"):
-        lines.append("")
-        lines.append("  JSON field accuracy" + (" (" + " -> ".join(names) + ")"
-                                                if len(names) > 1 else ""))
-        for path in tuned["fields"]:
-            cells = []
-            for m in names:
-                cell = (models[m].get("fields") or {}).get(path)
-                cells.append("  -  " if cell is None
-                             else f"{cell['correct']}/{cell['total']} {cell['accuracy']:.2f}")
-            lines.append(f"    {path:<30}" + " -> ".join(cells))
-    header = "  " + " " * 32 + " -> ".join(f"{m:>6}" for m in names)
-    return "\n".join([header] + lines)
+    """The shared table: base -> tuned per metric (tuned alone without --base)."""
+    return eval_metrics.format_report(models["tuned"], models.get("base"))

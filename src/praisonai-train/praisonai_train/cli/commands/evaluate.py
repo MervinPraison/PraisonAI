@@ -10,7 +10,8 @@ scores them against the reference answers.
     praisonai-train eval -c config.yaml -d lora_model --base -n 100
     praisonai-train eval -c config.yaml --data heldout.jsonl --system "Route tickets."
 
-Metrics live in ``praisonai_train.train.llm.eval`` (pure functions).
+Metrics live in ``praisonai_train.train.eval_metrics`` (shared with the
+vision trainer); the row and report flow in ``praisonai_train.train.llm.eval``.
 """
 from __future__ import annotations
 
@@ -90,6 +91,10 @@ def eval_command(
     load_in_4bit: Optional[bool] = typer.Option(
         None, "--load-in-4bit/--no-load-in-4bit",
         help="Override the precision. Default: the training config's."),
+    strict_json: bool = typer.Option(
+        False, "--strict-json",
+        help="Score a ```json fenced answer as invalid JSON (for a model trained to "
+             "emit bare JSON). Default: the fence is allowed."),
     out: Path = typer.Option(Path("eval.json"), "--out", "-o", help="Where to write the report."),
 ):
     """Score a fine-tune on held-out rows (and the base model with --base)."""
@@ -144,7 +149,8 @@ def eval_command(
             raise typer.Exit(1) from exc
         try:
             results[name] = ev.evaluate(examples, generate, max_new_tokens=budget,
-                                        count_tokens=count_tokens)
+                                        count_tokens=count_tokens,
+                                        allow_fence=not strict_json)
         finally:
             close()
 

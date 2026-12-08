@@ -7,78 +7,6 @@ import pytest
 from praisonai_train.train.llm import eval as ev
 
 
-# --- metrics -----------------------------------------------------------------
-def test_exact_and_normalised_match():
-    assert ev.exact_match(" Paris \n", "Paris") == 1.0
-    assert ev.exact_match("paris", "Paris") == 0.0
-    assert ev.normalised_exact_match("paris!!", "  Paris.") == 1.0
-    assert ev.normalised_exact_match("", "") == 1.0
-    # NFKC + casefold: full-width letters and German sharp s match.
-    assert ev.normalised_exact_match("ＳＴＲＡＳＳＥ", "straße") == 1.0
-
-
-def test_char_error_rate_edges():
-    assert ev.char_error_rate("", "") == 0.0
-    assert ev.char_error_rate("x", "") == 1.0
-    assert ev.char_error_rate("", "abcd") == 1.0
-    assert ev.char_error_rate("abcd", "abcd") == 0.0
-    assert ev.char_error_rate("abXd", "abcd") == pytest.approx(0.25)
-    # Unicode counts per character, not per byte: one Tamil letter swapped.
-    assert ev.char_error_rate("வணக்கம்", "வணக்கம") == pytest.approx(1 / 6)
-    # Longer than the reference: can exceed 1.
-    assert ev.char_error_rate("abcdef", "ab") == pytest.approx(2.0)
-
-
-def test_edit_distance():
-    assert ev.edit_distance("kitten", "sitting") == 3
-    assert ev.edit_distance("", "abc") == 3
-    assert ev.edit_distance("abc", "") == 3
-
-
-def test_token_f1():
-    assert ev.token_f1("", "") == 1.0
-    assert ev.token_f1("a", "") == 0.0
-    assert ev.token_f1("", "a") == 0.0
-    assert ev.token_f1("The cat sat.", "the cat SAT") == 1.0
-    # 2 shared of 3 predicted and 4 reference tokens: P=2/3, R=1/2.
-    assert ev.token_f1("cat sat down", "the cat sat here") == pytest.approx(4 / 7)
-    # Repeats only count as often as the reference has them.
-    assert ev.token_f1("a a a", "a") == pytest.approx(0.5)
-
-
-def test_json_scores_nested_and_invalid():
-    ref = json.dumps({"intent": "refund", "slots": {"order": "A1", "items": [1, 2]}})
-    good = json.dumps({"slots": {"items": [1, 2], "order": "A1"}, "intent": "refund"})
-    partial = json.dumps({"intent": "refund", "slots": {"order": "B9", "items": [1]}})
-    s = ev.json_scores(good, ref)
-    assert s["json_valid"] == 1.0 and s["json_exact"] == 1.0 and all(s["fields"].values())
-    s = ev.json_scores(partial, ref)
-    assert s["json_valid"] == 1.0 and s["json_exact"] == 0.0
-    assert s["fields"] == {"intent": True, "slots.order": False,
-                           "slots.items[0]": True, "slots.items[1]": False}
-    s = ev.json_scores('```json\n{"intent": "refund"}\n```', ref)
-    assert s["json_valid"] == 0.0 and not any(s["fields"].values())
-    # Not a JSON reference: no JSON scores at all.
-    assert ev.json_scores("{}", "plain text") is None
-    assert ev.json_scores("1", "42") is None
-    assert ev.flatten_json({"a": {}, "b": []}) == {"a": {}, "b": []}
-
-
-def test_aggregate_field_table_and_empty():
-    assert ev.aggregate([])["exact_match"] is None
-    ref = json.dumps({"label": "x", "tags": ["a", "b"]})
-    rows = [ev.score_row(ref, ref),
-            ev.score_row(json.dumps({"label": "y", "tags": ["a", "c"]}), ref),
-            ev.score_row("hello", "hello")]
-    agg = ev.aggregate(rows)
-    assert agg["n"] == 3 and agg["json_rows"] == 2
-    assert agg["json_valid"] == 1.0 and agg["json_exact"] == 0.5
-    assert agg["fields"]["label"] == {"correct": 1, "total": 2, "accuracy": 0.5}
-    assert agg["fields"]["tags[]"] == {"correct": 3, "total": 4, "accuracy": 0.75}
-    assert agg["field_accuracy"] == pytest.approx(4 / 6)
-    assert agg["exact_match"] == pytest.approx(2 / 3)
-
-
 # --- rows -> prompt / reference -----------------------------------------------
 def test_split_messages_row_uses_last_assistant_turn():
     row = {"messages": [{"role": "system", "content": "S"},
@@ -187,8 +115,27 @@ def test_evaluate_with_a_fake_generator_and_errors():
     assert budgets == [36, 36]
     assert res["aggregate"]["exact_match"] == 0.5 and res["aggregate"]["errors"] == 1
     assert res["errors"][0]["row"] == 1 and "too long" in res["errors"][0]["error"]
+    assert res["scores"][1]["exact_match"] == 0.0 and res["scores"][0]["token_f1"] == 1.0
     ev.evaluate(examples[:1], gen, max_new_tokens=7)
     assert budgets[-1] == 7
+
+
+def test_text_eval_scores_json_rows_of_a_mixed_set_and_pools_list_items():
+    ref = json.dumps({"label": "x", "tags": ["a", "b"]})
+    examples = [{"messages": [{"role": "user", "content": "q"}], "reference": r}
+                for r in (ref, ref, "hello")]
+    outs = iter([ref, json.dumps({"label": "y", "tags": ["a", "c"]}), "hello"])
+    agg = ev.evaluate(examples, lambda m, k: next(outs))["aggregate"]
+    assert agg["json_rows"] == 2 and agg["json_valid"] == 1.0 and agg["json_exact"] == 0.5
+    assert agg["per_field"] == {"label": 0.5, "tags.*": 0.75}
+    assert agg["exact_match"] == pytest.approx(2 / 3, abs=1e-6)
+
+
+def test_strict_json_counts_a_fenced_answer_as_invalid():
+    examples = [{"messages": [{"role": "user", "content": "q"}], "reference": '{"a": 1}'}]
+    fenced = lambda m, k: '```json\n{"a": 1}\n```'  # noqa: E731
+    assert ev.evaluate(examples, fenced)["aggregate"]["json_valid"] == 1.0
+    assert ev.evaluate(examples, fenced, allow_fence=False)["aggregate"]["json_valid"] == 0.0
 
 
 def test_base_vs_tuned_report():
@@ -199,15 +146,17 @@ def test_base_vs_tuned_report():
     report = ev.build_report(examples, results, source="s")
     assert report["models"]["base"]["json_valid"] == 0.0
     assert report["models"]["tuned"]["json_valid"] == 1.0
+    assert report["change"]["json_valid"] == 1.0 and report["change"]["cer"] < 0
     row = report["rows"][0]
     assert row["prompt"].endswith("[+400 chars]") and row["tuned"]["exact_match"] == 1.0
+    json.dumps(report)
     text = ev.format_report(report["models"])
-    assert "base ->  tuned" in text
-    line = next(l for l in text.splitlines() if "valid JSON" in l)
-    assert "0.000 ->  1.000" in line and "+1.000  better" in line
-    cer = next(l for l in text.splitlines() if "char error rate" in l)
-    assert "better" in cer and "-" in cer.split("(")[-1]
-    assert "label" in text and "0/1 0.00 -> 1/1 1.00" in text
+    assert "base" in text.splitlines()[1]
+    line = next(l for l in text.splitlines() if l.startswith("json_valid"))
+    assert line.split()[1:] == ["0.0000", "1.0000", "+1.0000"]
+    field = next(l for l in text.splitlines() if l.strip().startswith("label"))
+    assert field.split()[1:] == ["0.0000", "1.0000", "+1.0000"]
+    assert "base" not in ev.format_report({"tuned": report["models"]["tuned"]}).splitlines()[1]
 
 
 # --- CLI ----------------------------------------------------------------------
@@ -276,10 +225,10 @@ def test_eval_cli_runs_base_then_tuned_and_writes_json(tmp_path, monkeypatch):
     assert all(l["budgets"] == [9, 9, 9] for l in FakeTM.loads)
     report = json.loads(out.read_text())
     assert report["n"] == 3 and report["base_model"] == "org/base"
-    assert report["models"]["base"]["normalised_exact_match"] == 0.0
-    assert report["models"]["tuned"]["normalised_exact_match"] == 1.0
+    assert report["models"]["base"]["normalized_exact_match"] == 0.0
+    assert report["models"]["tuned"]["normalized_exact_match"] == 1.0
     assert report["rows"][0]["tuned"]["output"] == "paris."
-    assert "normalised exact match" in res.output and "better" in res.output
+    assert "normalized_exact_match" in res.output and "+1.0000" in res.output
 
 
 def test_eval_cli_tuned_only_defaults_and_options(tmp_path, monkeypatch):
@@ -293,7 +242,7 @@ def test_eval_cli_tuned_only_defaults_and_options(tmp_path, monkeypatch):
     cmd = typer.main.get_command(app).commands["eval"]
     opts = {o for p in cmd.params for o in getattr(p, "opts", [])}
     assert {"-c", "-d", "--base", "--data", "--split", "-n", "--system", "--out",
-            "--sample", "--seed", "--max-new-tokens"} <= opts
+            "--sample", "--seed", "--max-new-tokens", "--strict-json"} <= opts
 
     monkeypatch.setattr(trainer_mod, "TrainModel", FakeTM)
     FakeTM.loads, FakeTM.templated = [], []
@@ -326,3 +275,28 @@ def test_eval_cli_missing_model_dir_fails(tmp_path):
     cfg.write_text(yaml.safe_dump({"model_name": "x"}))
     res = CliRunner().invoke(app, ["eval", "-c", str(cfg), "-d", str(tmp_path / "nope")])
     assert res.exit_code == 1
+
+
+def test_eval_cli_strict_json_flag(tmp_path, monkeypatch):
+    import yaml
+    from typer.testing import CliRunner
+    from praisonai_train.cli.app import app
+    import praisonai_train.train.llm.trainer as trainer_mod
+
+    monkeypatch.setattr(trainer_mod, "TrainModel", FakeTM)
+    tuned = tmp_path / "m"
+    tuned.mkdir()
+    FakeTM.loads, FakeTM.templated = [], []
+    FakeTM.answers = {str(tuned): '```json\n{"a": 1}\n```'}
+    data = tmp_path / "d.jsonl"
+    data.write_text(json.dumps({"prompt": "q", "response": '{"a": 1}'}))
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text(yaml.safe_dump({"model_name": "org/base"}))
+    valid = {}
+    for flag in ([], ["--strict-json"]):
+        out = tmp_path / f"e{len(flag)}.json"
+        res = CliRunner().invoke(app, ["eval", "-c", str(cfg), "-d", str(tuned), "--data",
+                                       str(data), "--out", str(out), *flag])
+        assert res.exit_code == 0, res.output
+        valid[bool(flag)] = json.loads(out.read_text())["models"]["tuned"]["json_valid"]
+    assert valid == {False: 1.0, True: 0.0}

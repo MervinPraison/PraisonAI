@@ -12,10 +12,23 @@ Metrics (``compute_metrics``):
 * ``cer``: character error rate over the whole set, total edit distance /
   total reference characters (the usual corpus CER). ``mean_cer`` is the
   per-sample average.
+* ``token_f1``: SQuAD-style overlap of normalised words, averaged per sample.
 * JSON targets (every reference parses as a JSON object or array):
   ``json_valid`` (share of predictions that parse), ``json_exact`` (parsed
   value equals the reference value) and ``field_accuracy`` / ``per_field``
   (each leaf field of the reference, by dotted path, compared exactly).
+
+Options where callers differ (defaults keep the vision trainer's behaviour):
+
+* ``allow_fence`` (default True): a ```json fence around a prediction still
+  parses. False scores a fenced answer as invalid JSON, for a model trained to
+  emit bare JSON.
+* ``json_subset`` (default False): JSON metrics only when EVERY reference is
+  JSON. True scores them over the JSON-reference rows of a mixed set and adds
+  ``json_rows``.
+* ``group_list_items`` (default False): ``per_field`` per list position
+  (``items.0.name``). True pools positions (``items.*.name``) so a list of
+  any length reads as one line per field.
 """
 
 from __future__ import annotations
@@ -27,7 +40,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 __all__ = [
     "normalize_text", "exact_match", "normalized_exact_match", "edit_distance",
-    "char_error_rate", "parse_json", "flatten_fields", "field_matches",
+    "char_error_rate", "token_f1", "parse_json", "flatten_fields", "field_matches",
     "compute_metrics", "compare_metrics", "format_report",
 ]
 
@@ -91,14 +104,37 @@ def char_error_rate(pred: Any, ref: Any) -> float:
     return edit_distance(p, r) / len(r)
 
 
-def parse_json(text: Any) -> Tuple[bool, Any]:
-    """(parsed?, value). A ```json fence around the text is allowed."""
+def token_f1(pred: Any, ref: Any) -> float:
+    """Overlap F1 of normalised words; a repeated word counts as often as the
+    reference has it. Both empty is a match, one empty scores 0.0."""
+    p, r = normalize_text(pred).split(), normalize_text(ref).split()
+    if not p and not r:
+        return 1.0
+    if not p or not r:
+        return 0.0
+    remaining: Dict[str, int] = {}
+    for tok in r:
+        remaining[tok] = remaining.get(tok, 0) + 1
+    common = 0
+    for tok in p:
+        if remaining.get(tok, 0) > 0:
+            remaining[tok] -= 1
+            common += 1
+    if not common:
+        return 0.0
+    precision, recall = common / len(p), common / len(r)
+    return 2 * precision * recall / (precision + recall)
+
+
+def parse_json(text: Any, allow_fence: bool = True) -> Tuple[bool, Any]:
+    """(parsed?, value). A ```json fence around the text is allowed unless
+    `allow_fence` is False."""
     if isinstance(text, (dict, list)):
         return True, text
     if not isinstance(text, str):
         return False, None
     s = text.strip()
-    m = _FENCE.match(s)
+    m = _FENCE.match(s) if allow_fence else None
     if m:
         s = m.group(1).strip()
     try:
@@ -124,6 +160,20 @@ def flatten_fields(value: Any, prefix: str = "") -> Dict[str, Any]:
     return out
 
 
+def _grouped_paths(value: Any, path: str = "", grouped: str = "") -> Dict[str, str]:
+    """Each leaf's dotted path -> the same path with list positions as ``*``."""
+    out: Dict[str, str] = {}
+    if isinstance(value, dict) and value:
+        for k, v in value.items():
+            out.update(_grouped_paths(v, f"{path}{k}.", f"{grouped}{k}."))
+    elif isinstance(value, list) and value:
+        for i, v in enumerate(value):
+            out.update(_grouped_paths(v, f"{path}{i}.", f"{grouped}*."))
+    else:
+        out[path[:-1] if path else "$"] = grouped[:-1] if grouped else "$"
+    return out
+
+
 def _same(a: Any, b: Any) -> bool:
     # 1 == 1.0 is fine; True == 1 is not (bool is an int subclass).
     if isinstance(a, bool) or isinstance(b, bool):
@@ -143,8 +193,11 @@ def _ratio(num: float, den: float) -> Optional[float]:
     return round(num / den, 6) if den else None
 
 
-def compute_metrics(predictions: Sequence[Any], references: Sequence[Any]) -> Dict[str, Any]:
-    """Scores for paired predictions and references (same length)."""
+def compute_metrics(predictions: Sequence[Any], references: Sequence[Any], *,
+                    allow_fence: bool = True, json_subset: bool = False,
+                    group_list_items: bool = False) -> Dict[str, Any]:
+    """Scores for paired predictions and references (same length).
+    The keyword options are described in the module docstring."""
     if len(predictions) != len(references):
         raise ValueError(f"{len(predictions)} predictions for {len(references)} references.")
     n = len(references)
@@ -165,31 +218,39 @@ def compute_metrics(predictions: Sequence[Any], references: Sequence[Any]) -> Di
         normalized_exact_match=_ratio(nem, n),
         cer=_ratio(dist, ref_chars) if ref_chars else round(sum(per_cer) / n, 6),
         mean_cer=round(sum(per_cer) / n, 6),
+        token_f1=round(sum(token_f1(p, r) for p, r in zip(predictions, references)) / n, 6),
     )
     refs_json = [parse_json(r) for r in references]
-    if all(ok and isinstance(v, (dict, list)) for ok, v in refs_json):
+    is_json = [ok and isinstance(v, (dict, list)) for ok, v in refs_json]
+    rows = [i for i in range(n) if is_json[i]]
+    if rows and (json_subset or len(rows) == n):
         valid = exact = 0
         hits: Dict[str, List[int]] = {}
-        for p, (_, ref_v) in zip(predictions, refs_json):
-            ok, pred_v = parse_json(p)
+        for i in rows:
+            ref_v = refs_json[i][1]
+            ok, pred_v = parse_json(predictions[i], allow_fence=allow_fence)
             valid += ok
             exact += ok and pred_v == ref_v
+            names = _grouped_paths(ref_v) if group_list_items else {}
             for path, hit in field_matches(pred_v if ok else None, ref_v).items():
-                hits.setdefault(path, [0, 0])
-                hits[path][0] += hit
-                hits[path][1] += 1
+                key = names.get(path, path)
+                hits.setdefault(key, [0, 0])
+                hits[key][0] += hit
+                hits[key][1] += 1
         total_hit = sum(h for h, _ in hits.values())
         total = sum(c for _, c in hits.values())
+        if json_subset:
+            out["json_rows"] = len(rows)
         out.update(
-            json_valid=_ratio(valid, n),
-            json_exact=_ratio(exact, n),
+            json_valid=_ratio(valid, len(rows)),
+            json_exact=_ratio(exact, len(rows)),
             field_accuracy=_ratio(total_hit, total),
             per_field={k: _ratio(h, c) for k, (h, c) in sorted(hits.items())},
         )
     return out
 
 
-_HIGHER_IS_BETTER = ("exact_match", "normalized_exact_match", "json_valid",
+_HIGHER_IS_BETTER = ("exact_match", "normalized_exact_match", "token_f1", "json_valid",
                      "json_exact", "field_accuracy")
 _LOWER_IS_BETTER = ("cer", "mean_cer")
 
@@ -203,7 +264,7 @@ def compare_metrics(base: Dict[str, Any], tuned: Dict[str, Any]) -> Dict[str, fl
 
 def format_report(tuned: Dict[str, Any], base: Optional[Dict[str, Any]] = None) -> str:
     """A small fixed-width table: metric, (base,) tuned (, change)."""
-    keys = [k for k in (*_HIGHER_IS_BETTER[:2], *_LOWER_IS_BETTER, *_HIGHER_IS_BETTER[2:])
+    keys = [k for k in (*_HIGHER_IS_BETTER[:3], *_LOWER_IS_BETTER, *_HIGHER_IS_BETTER[3:])
             if tuned.get(k) is not None]
     head = f"{'metric':<24}" + (f"{'base':>10}" if base else "") + f"{'tuned':>10}" \
         + (f"{'change':>10}" if base else "")
@@ -216,6 +277,17 @@ def format_report(tuned: Dict[str, Any], base: Optional[Dict[str, Any]] = None) 
         row += f"{tuned[k]:>10.4f}"
         if base and isinstance(base.get(k), (int, float)):
             row += f"{tuned[k] - base[k]:>+10.4f}"
+        lines.append(row)
+    if tuned.get("per_field"):
+        lines.append("per field (reference leaf, by path):")
+    for path, value in (tuned.get("per_field") or {}).items():
+        row = f"  {path:<22}"
+        if base:
+            b = (base.get("per_field") or {}).get(path)
+            row += f"{b:>10.4f}" if isinstance(b, (int, float)) else f"{'-':>10}"
+        row += f"{value:>10.4f}" if isinstance(value, (int, float)) else f"{'-':>10}"
+        if base and isinstance(b, (int, float)) and isinstance(value, (int, float)):
+            row += f"{value - b:>+10.4f}"
         lines.append(row)
     lines.append("(cer: lower is better; the rest: higher is better)")
     return "\n".join(lines)
