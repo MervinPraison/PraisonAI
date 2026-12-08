@@ -268,7 +268,7 @@ def format_report(tuned: Dict[str, Any], base: Optional[Dict[str, Any]] = None) 
             if tuned.get(k) is not None]
     head = f"{'metric':<24}" + (f"{'base':>10}" if base else "") + f"{'tuned':>10}" \
         + (f"{'change':>10}" if base else "")
-    lines = [f"Eval on {tuned.get('n', 0)} held-out rows", head]
+    lines = [f"Eval on {tuned.get('n', 0)} rows", head]
     for k in keys:
         row = f"{k:<24}"
         if base:

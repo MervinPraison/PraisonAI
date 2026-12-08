@@ -1,10 +1,8 @@
 """``praisonai-train eval`` -- did the fine-tune get better, measured.
 
-``infer`` shows one answer and ``benchmark`` measures speed; neither says
-whether the trained model answers the held-out rows better than the model it
-started from. This runs both on the same rows, through the same generation
-path as ``infer`` (the training chat template, its stop tokens, greedy), and
-scores them against the reference answers.
+Compare base and tuned models on the same evaluation rows and score them
+against the reference answers. Generation uses the training chat template,
+its stop tokens and greedy decoding.
 
     praisonai-train eval -c config.yaml
     praisonai-train eval -c config.yaml -d lora_model --base -n 100
@@ -74,14 +72,15 @@ def eval_command(
     base: bool = typer.Option(False, "--base",
                               help="Also run the base model (model_name) and print base -> tuned."),
     data: Optional[str] = typer.Option(
-        None, "--data", help="Held-out rows: a JSON/JSONL file or a Hugging Face dataset name. "
+        None, "--data", help="Evaluation rows from a JSON/JSONL file or a Hugging Face dataset. "
                              "Default: the config's dataset."),
     split: Optional[str] = typer.Option(
-        None, "--split", help="Dataset split to read and treat as held out (e.g. test)."),
+        None, "--split", help="Dataset split to read (e.g. test)."),
     n: int = typer.Option(50, "-n", "--n", min=1, help="Rows to evaluate."),
     sample: bool = typer.Option(False, "--sample",
-                                help="A seeded random sample instead of the first/last rows."),
-    seed: Optional[int] = typer.Option(None, "--seed", help="Default: the config's seed, else 3407."),
+                                help="Random sample from --data, --split, or a config without val_split_ratio."),
+    seed: Optional[int] = typer.Option(
+        None, "--seed", help="Sampling seed. A reconstructed validation split uses the training seed."),
     system: Optional[str] = typer.Option(
         None, "--system", "-s", help="System message to send first (as in infer)."),
     max_new_tokens: Optional[int] = typer.Option(
@@ -97,7 +96,7 @@ def eval_command(
              "emit bare JSON). Default: the fence is allowed."),
     out: Path = typer.Option(Path("eval.json"), "--out", "-o", help="Where to write the report."),
 ):
-    """Score a fine-tune on held-out rows (and the base model with --base)."""
+    """Score a fine-tune on evaluation rows, optionally against its base model."""
     import yaml
 
     from praisonai_train.cli.commands.run import base_model_of
@@ -118,9 +117,10 @@ def eval_command(
         cfg["load_in_4bit"] = load_in_4bit
     if not cfg.get("model_name"):
         cfg["model_name"] = base_model_of(tuned_dir)
-    if base and not cfg.get("model_name"):
-        _out().print_error("--base needs the base model",
-                           remediation="Set model_name in the config.")
+    base_source = cfg["model_name"]
+    if base and (not base_source or Path(base_source).expanduser().resolve() == tuned_dir.resolve()):
+        _out().print_error("--base needs a checkpoint distinct from the tuned model",
+                           remediation="Set model_name to the original base checkpoint in the config.")
         raise typer.Exit(1)
 
     try:
@@ -137,7 +137,7 @@ def eval_command(
     typer.echo(f"Evaluating {len(examples)} rows from {source}.")
 
     budget = max_new_tokens or cfg.get("max_new_tokens")
-    plan = ([("base", cfg["model_name"], True)] if base else []) + [("tuned", tuned_dir, False)]
+    plan = ([("base", base_source, True)] if base else []) + [("tuned", tuned_dir, False)]
     results = {}
     for name, weights, is_base in plan:
         typer.echo(f"Loading {name}: {weights}")
@@ -156,7 +156,7 @@ def eval_command(
 
     report = ev.build_report(examples, results, source=source, warnings=warnings)
     report.update(config=str(config), model_dir=str(tuned_dir),
-                  base_model=cfg["model_name"] if base else None)
+                  base_model=base_source if base else None)
     out.write_text(json.dumps(report, indent=2, ensure_ascii=False))
     typer.echo(ev.format_report(report["models"]))
     typer.echo(f"\nWrote {out}")

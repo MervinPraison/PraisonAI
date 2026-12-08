@@ -65,6 +65,8 @@ def test_select_rows_tail_sample_and_split_are_deterministic():
     assert held == [4, 13, 5, 0]
     with pytest.raises(ValueError):
         ev.heldout_indices(3, 3, 1)
+    with pytest.raises(ValueError):
+        ev.heldout_indices(3, 1.0, 1)
 
 
 def test_heldout_indices_match_datasets_train_test_split():
@@ -83,12 +85,48 @@ def test_eval_examples_reads_config_like_training(tmp_path):
     ex, source, warnings = ev.eval_examples(cfg, n=2)
     assert [e["reference"] for e in ex] == ["a6", "a7"]
     assert "TRAINING data" in warnings[0] and "last 2" in source
-    cfg["val_split_ratio"] = 0.25
+    cfg["val_split_ratio"] = "0.25"  # The trainer accepts a quoted fraction.
     ex, source, warnings = ev.eval_examples(cfg, n=10)
-    assert len(ex) == 2 and not warnings and "held-out split" in source
+    assert len(ex) == 2 and "candidate validation split" in source
+    assert "unverified" in warnings[0]
     ex, _, _ = ev.eval_examples({}, n=3, data=str(data), reader=lambda name, **k: [
         {"prompt": "p", "response": "r"}, {"prompt": "p"}, {"prompt": "p2", "response": "r2"}])
     assert [e["reference"] for e in ex] == ["r", "r2"]
+
+
+def test_eval_seed_does_not_replace_training_split_seed():
+    rows = [{"prompt": f"q{i}", "response": f"a{i}"} for i in range(10)]
+    config = {"dataset": [{"name": "fixture"}], "val_split_ratio": 0.2, "seed": 3407}
+
+    examples, source, warnings = ev.eval_examples(config, seed=1, reader=lambda *a, **kw: rows)
+
+    assert [row["reference"] for row in examples] == ["a5", "a8"]
+    assert "seed=3407" in source and "candidate validation split" in source
+    assert "unverified" in warnings[0]
+
+
+def test_eval_uses_training_rows_when_validation_ratio_is_quoted_zero():
+    rows = [{"prompt": "q", "response": "a"}]
+    config = {"dataset": [{"name": "fixture"}], "val_split_ratio": "0"}
+
+    examples, source, warnings = ev.eval_examples(config, reader=lambda *a, **kw: rows)
+
+    assert examples[0]["reference"] == "a"
+    assert "last 1" in source and "No val_split_ratio" in warnings[0]
+
+
+@pytest.mark.parametrize("data", [None, "external"])
+def test_eval_reports_training_overlap_for_explicit_split(data):
+    config = {"dataset": [{"name": "fixture"}], "val_split_ratio": 0.2}
+
+    def read_fixture(name, *, split, **kwargs):
+        assert split == "train"
+        return [{"prompt": "q", "response": "a"}]
+
+    examples, source, warnings = ev.eval_examples(config, data=data, split="train", reader=read_fixture)
+
+    assert examples[0]["reference"] == "a"
+    assert "train" in source and "unverified" in warnings[0]
 
 
 def test_read_rows_json_list_and_jsonl(tmp_path):
@@ -195,7 +233,8 @@ class FakeTM:
         return FakeTM.answers[self.config["final_model_dir"]]
 
 
-def test_eval_cli_runs_base_then_tuned_and_writes_json(tmp_path, monkeypatch):
+@pytest.mark.parametrize("base_source", ["config", "adapter"])
+def test_eval_cli_runs_base_then_tuned_and_writes_json(tmp_path, monkeypatch, base_source):
     import yaml
     from typer.testing import CliRunner
     from praisonai_train.cli.app import app
@@ -211,8 +250,12 @@ def test_eval_cli_runs_base_then_tuned_and_writes_json(tmp_path, monkeypatch):
     tuned.mkdir()
     FakeTM.answers = {"org/base": "London", str(tuned): "paris."}
     cfg = tmp_path / "c.yaml"
-    cfg.write_text(yaml.safe_dump({"model_name": "org/base", "load_in_8bit": True,
-                                   "dataset": [{"name": "unused"}]}))
+    config = {"load_in_8bit": True, "dataset": [{"name": "unused"}]}
+    if base_source == "config":
+        config["model_name"] = "org/base"
+    else:
+        (tuned / "adapter_config.json").write_text(json.dumps({"base_model_name_or_path": "org/base"}))
+    cfg.write_text(yaml.safe_dump(config))
     out = tmp_path / "eval.json"
     res = CliRunner().invoke(app, ["eval", "-c", str(cfg), "-d", str(tuned), "--base",
                                    "--data", str(data), "-n", "3", "--system", "Be brief",
@@ -228,6 +271,8 @@ def test_eval_cli_runs_base_then_tuned_and_writes_json(tmp_path, monkeypatch):
     assert report["models"]["base"]["normalized_exact_match"] == 0.0
     assert report["models"]["tuned"]["normalized_exact_match"] == 1.0
     assert report["rows"][0]["tuned"]["output"] == "paris."
+    assert "unverified" in report["warnings"][0] and "unverified" in res.output
+    assert "Eval on 3 rows" in res.output
     assert "normalized_exact_match" in res.output and "+1.0000" in res.output
 
 
@@ -275,6 +320,39 @@ def test_eval_cli_missing_model_dir_fails(tmp_path):
     cfg.write_text(yaml.safe_dump({"model_name": "x"}))
     res = CliRunner().invoke(app, ["eval", "-c", str(cfg), "-d", str(tmp_path / "nope")])
     assert res.exit_code == 1
+
+
+@pytest.mark.parametrize("base_source", ["inferred", "path_alias"])
+def test_eval_cli_rejects_tuned_model_as_base(tmp_path, monkeypatch, base_source):
+    import yaml
+    from typer.testing import CliRunner
+    from praisonai_train.cli.app import app
+    from praisonai_train.cli.commands import evaluate
+
+    tuned = tmp_path / "merged"
+    tuned.mkdir()
+    (tuned / "config.json").write_text("{}")
+    config = {}
+    if base_source == "path_alias":
+        config["model_name"] = str(tuned / ".." / tuned.name)
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(yaml.safe_dump(config))
+    data = tmp_path / "rows.jsonl"
+    data.write_text(json.dumps({"prompt": "q", "response": "a"}))
+    loads = []
+
+    def load_generator(config, weights, *, base):
+        loads.append(weights)
+        return lambda messages, budget: "a", lambda text: 1, lambda: None
+
+    monkeypatch.setattr(evaluate, "load_generator", load_generator)
+    out = tmp_path / "eval.json"
+    result = CliRunner().invoke(app, ["eval", "--base", "-c", str(cfg), "-d", str(tuned),
+                                     "--data", str(data), "--out", str(out)])
+
+    assert result.exit_code == 1, result.output
+    assert "distinct from the tuned model" in result.output
+    assert not loads and not out.exists()
 
 
 def test_eval_cli_strict_json_flag(tmp_path, monkeypatch):

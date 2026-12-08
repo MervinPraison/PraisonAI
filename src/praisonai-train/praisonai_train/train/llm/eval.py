@@ -1,4 +1,4 @@
-"""Quality eval for a text fine-tune: base vs tuned on held-out rows.
+"""Quality eval for a text fine-tune: base vs tuned on evaluation rows.
 
 Everything here is pure (no torch, no transformers): the model is a
 ``generate(messages, max_new_tokens) -> str`` callable, so the same code runs
@@ -72,7 +72,7 @@ def _permutation(n, seed):
 def heldout_indices(n, test_size, seed):
     """The row indices `Dataset.train_test_split(test_size, seed=seed)` puts
     in "test", in that order (a float is a fraction, an int a count)."""
-    if isinstance(test_size, float) and test_size < 1:
+    if isinstance(test_size, float):
         n_test = math.ceil(test_size * n)
     else:
         n_test = int(test_size)
@@ -85,14 +85,14 @@ def heldout_indices(n, test_size, seed):
 def select_rows(rows, n, *, val_split_ratio=None, seed=3407, sample=False, tail=True):
     """Pick up to `n` evaluation rows; returns (rows, how they were chosen).
 
-    * `val_split_ratio`: the rows training held out (same split, same seed).
+    * `val_split_ratio`: candidate validation rows split with the given seed.
     * `sample`: a seeded random sample, in dataset order.
     * otherwise the last `n` rows (`tail`) or the first `n`.
     """
     total = len(rows)
     if val_split_ratio:
         idx = heldout_indices(total, val_split_ratio, seed)[:n]
-        how = f"held-out split (val_split_ratio={val_split_ratio}, seed={seed})"
+        how = f"candidate validation split (val_split_ratio={val_split_ratio}, seed={seed})"
     elif sample:
         idx = sorted(random.Random(seed).sample(range(total), min(n, total)))
         how = f"seeded sample (seed={seed})"
@@ -166,20 +166,15 @@ def training_rows(dataset_info, config, *, reader=read_rows, split=None):
 
 def eval_examples(config, *, n=50, data=None, split=None, system=None, sample=False,
                   seed=None, reader=read_rows):
-    """Held-out (prompt, reference) examples for `config`; returns
-    (examples, a note saying where they came from, warnings).
-
-    `data` (a file or hub name) is taken as held out whole. Otherwise the
-    config's datasets are read; with val_split_ratio the training split's
-    held-out rows are used, with `split` that split is taken as held out,
-    else the last `n` rows -- which training saw, and the warning says so.
-    """
-    seed = int(seed if seed is not None else config.get("seed", 3407))
+    """Return evaluation examples, their source, and warnings about training overlap."""
+    configured_seed = config.get("seed", 3407)
+    sample_seed = int(seed if seed is not None else configured_seed)
+    ratio = 0.0 if data or split else float(config.get("val_split_ratio") or 0.0)
     warnings = []
     if data:
         rows = reader(data, split=split or "train")
-        rows, how = select_rows(rows, n, seed=seed, sample=sample, tail=False)
-        source = f"{data} ({how})"
+        rows, how = select_rows(rows, n, seed=sample_seed, sample=sample, tail=False)
+        source_name = data
     else:
         entries = config.get("dataset") or []
         if not entries:
@@ -187,16 +182,25 @@ def eval_examples(config, *, n=50, data=None, split=None, system=None, sample=Fa
         rows = []
         for info in entries:
             rows.extend(training_rows(info, config, reader=reader, split=split))
-        # Training drops rows that format to nothing before it splits.
+        # Approximate the empty-row filter. The training template can drop more rows.
         rows = [r for r in rows if row_has_turns(r)]
-        ratio = None if split else config.get("val_split_ratio")
-        rows, how = select_rows(rows, n, val_split_ratio=ratio, seed=seed,
+        rows, how = select_rows(rows, n, val_split_ratio=ratio,
+                                seed=int(configured_seed) if ratio else sample_seed,
                                 sample=sample, tail=not split)
-        source = f"config dataset ({how})"
-        if not ratio and not split:
-            warnings.append("No val_split_ratio in the config: these rows were in the "
-                            "TRAINING data, so the scores show fit, not generalisation. "
-                            "Pass --data with held-out rows for a fair test.")
+        source_name = "config dataset"
+
+    if split:
+        how = f"requested split={split!r}, {how}"
+    source = f"{source_name} ({how})"
+    if ratio:
+        warnings.append("Validation rows were reconstructed from the config. Membership is unverified "
+                        "and these rows may overlap the TRAINING data. Use --data with independently "
+                        "held-out rows to measure generalisation.")
+    elif data or split:
+        warnings.append("Training exclusion is unverified for the selected rows. They may include training examples.")
+    else:
+        warnings.append("No val_split_ratio in the config: evaluation uses the configured TRAINING data. "
+                        "Use --data with independently held-out rows to measure generalisation.")
     examples, skipped = [], 0
     for row in rows:
         ex = split_example(row, system=system)
