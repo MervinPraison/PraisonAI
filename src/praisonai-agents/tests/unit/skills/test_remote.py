@@ -200,10 +200,12 @@ class TestGitRemoteSkillSource:
         assert manager.get_instructions("new-skill") == "# new-skill"
 
         manifest = collection / "second-skill" / "skill.md"
+        assert manager.get_instructions("second-skill") == "# second-skill"
         manifest.write_text(manifest.read_text() + "\nUpdated instructions.\n")
         _git(["commit", "-am", "update catalog instructions"], repo)
         _bundle(repo)
         assert {s.name for s in discovery.discover_skills(sources=[source])} == after_refresh
+        assert manager.get_instructions("second-skill") == "# second-skill"
         assert "second-skill" in manager.reload()["changed"]
         assert "Updated instructions." in manager.get_instructions("second-skill")
         Path(source.url).unlink()

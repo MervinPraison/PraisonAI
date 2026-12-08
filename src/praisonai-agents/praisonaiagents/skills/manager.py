@@ -1052,6 +1052,8 @@ version: 1.0.0
             self._write_skill_atomically(skill_file, previous)
 
             self._refresh_written_manifest(skill, previous)
+            if skill.is_activated:
+                self._refresh_mtime_baseline(skill)
 
             return {"success": True, "skill": name}
 
@@ -1187,6 +1189,10 @@ version: 1.0.0
             props = skill.properties
             props.use_count = (props.use_count or 0) + 1
             props.last_used = self._now_iso()
+            # Keep the discovery baseline when a sync or external edit
+            # changed the manifest. Reload still needs to detect that change.
+            if skill._source_mtime is not None and self._current_mtime(props) != skill._source_mtime:
+                return
             self._update_frontmatter_fields(
                 props.path,
                 {"use-count": props.use_count, "last-used": props.last_used},
