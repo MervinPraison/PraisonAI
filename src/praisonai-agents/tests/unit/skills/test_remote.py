@@ -114,6 +114,7 @@ class TestGitRemoteSkillSource:
         collection.mkdir()
         (repo / "portable-skill").rename(collection / "portable-skill")
         _make_skill(collection / "second-skill", "second-skill")
+        (collection / "second-skill" / "SKILL.md").rename(collection / "second-skill" / "skill.md")
         _git(["add", "-A"], repo)
         _git(["commit", "-m", "add skills catalog"], repo)
 

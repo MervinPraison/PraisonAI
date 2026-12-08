@@ -47,11 +47,13 @@ def _source_id(source: str) -> str:
 
 def _has_skill(directory: Path) -> bool:
     """True if ``directory`` or any child looks like a skill dir."""
-    if (directory / "SKILL.md").exists():
+    from .parser import find_skill_md
+
+    if find_skill_md(directory) is not None:
         return True
     try:
         for child in directory.iterdir():
-            if child.is_dir() and (child / "SKILL.md").exists():
+            if child.is_dir() and find_skill_md(child) is not None:
                 return True
     except OSError:
         return False
@@ -292,8 +294,8 @@ def fetch_remote_skill_dirs(sources, cache_dir: Optional[Path] = None) -> List[P
         cache_dir: Override cache root (defaults to the shared remote cache).
 
     Returns:
-        Existing local directories holding fetched skills. Directories with no
-        valid skill are dropped. Failures are logged and skipped, never raised.
+        Existing local checkout directories and skill directories from nested
+        catalogs. Failures are logged and skipped, never raised.
     """
     root = cache_dir or get_remote_cache_root()
     root.mkdir(parents=True, exist_ok=True)
@@ -306,7 +308,9 @@ def fetch_remote_skill_dirs(sources, cache_dir: Optional[Path] = None) -> List[P
         try:
             for d in impl.fetch(root):
                 p = Path(d)
-                if _has_skill(p) and p not in dirs:
+                if not p.is_dir():
+                    continue
+                if p not in dirs:
                     dirs.append(p)
                 dirs.extend(skill for skill in _catalog_skill_dirs(p) if skill not in dirs)
         except Exception as exc:  # noqa: BLE001 - never break discovery
