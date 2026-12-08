@@ -194,7 +194,8 @@ class SpeechTrainer:
         from datasets import load_dataset
         path = common.local_dataset_path(self.config)
         if path and os.path.isdir(path):
-            ds = load_dataset("audiofolder", data_dir=path, split="train")
+            _, split = common.dataset_source(self.config)
+            ds = load_dataset("audiofolder", data_dir=path, split=split or "train")
             if self.config.get("max_samples"):
                 ds = ds.select(range(min(int(self.config["max_samples"]), len(ds))))
         else:

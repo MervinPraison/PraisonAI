@@ -35,7 +35,7 @@ def load_waveform(value, sample_rate: int, audio_dir: Optional[str] = None):
             src = io.BytesIO(value["bytes"])
         else:
             src = value.get("path") if isinstance(value, Mapping) else value
-            if audio_dir and not os.path.isabs(str(src)) and not os.path.exists(str(src)):
+            if audio_dir and not os.path.isabs(str(src)):
                 src = os.path.join(audio_dir, str(src))
         wav, sr = sf.read(src, dtype="float32")
     wav = np.asarray(wav, dtype=np.float32)

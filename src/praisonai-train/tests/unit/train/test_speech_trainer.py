@@ -169,6 +169,7 @@ def test_collator_pads_with_minus_100_and_drops_the_start_token(tmp_path):
 def test_tiny_real_training_run_writes_model_and_eval(tmp_path, monkeypatch, lora):
     """A random 1-layer Whisper learns to say "low tone" / "high tone" from sine waves."""
     transformers = _needs_stack()
+    pytest.importorskip("scipy")
     if lora:
         pytest.importorskip("peft")
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
