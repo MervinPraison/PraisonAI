@@ -123,6 +123,10 @@ RESPONSE_MARKERS = {
     "gemma4": ("<|turn>user\n", "<|turn>model\n"),
     "mistral": ("[INST]", "[/INST]"),
     "phi": ("<|user|>\n", "<|assistant|>\n"),
+    # Phi-4 writes the role then <|im_sep|>, never a newline; ChatML markers
+    # matched nothing in it. gpt-oss (harmony) answers on the final channel.
+    "phi4": ("<|im_start|>user<|im_sep|>", "<|im_start|>assistant<|im_sep|>"),
+    "gptoss": ("<|start|>user<|message|>", "<|start|>assistant<|channel|>final<|message|>"),
     "zephyr": ("<|user|>\n", "<|assistant|>\n"),
 }
 
@@ -137,7 +141,8 @@ TEMPLATE_TO_MARKERS = {
     # Qwen3.5 and Qwen4 own templates are ChatML (Qwen4's reference encoder
     # writes <|im_start|>assistant\n<think></think>... with thinking off).
     "qwen3.5": "chatml", "qwen35": "chatml", "qwen4": "chatml",
-    "phi-4": "chatml", "gptoss": "chatml", "gpt-oss": "chatml",
+    "phi-4": "phi4", "phi4": "phi4", "gptoss": "gptoss", "gpt-oss": "gptoss",
+    "lfm-2": "chatml", "lfm2": "chatml",
     "yi-chat": "chatml", "unsloth": "chatml",
     "gemma": "gemma", "gemma2": "gemma", "gemma-3": "gemma", "gemma3": "gemma",
     "gemma-3n": "gemma", "gemma3n": "gemma", "gemma-4": "gemma4", "gemma4": "gemma4",
