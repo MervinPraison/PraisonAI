@@ -803,11 +803,17 @@ class TrainModel:
                 return True
         return False
 
-    def _supports_assistant_mask(self):
+    def _supports_assistant_mask(self, dataset_columns=("text",)):
         """True iff assistant-only loss will actually produce a usable mask for this
         tokenizer (mirrors TRL's runtime check), so we can auto-enable it without
         risking TRL's "no assistant tokens" RuntimeError on templates that lack the
         `{% generation %}` markers (most stock templates do)."""
+        # TRL applies assistant_only_loss only to a CONVERSATIONAL dataset and
+        # raises "the dataset is not conversational" otherwise (TRL 1.15
+        # sft_trainer.py). The SFT path here hands TRL the flattened `text`
+        # column, so the route is unusable and marker masking must take over.
+        if not ({"messages", "conversations", "prompt"} & set(dataset_columns or ())):
+            return False
         tok = self.hf_tokenizer
         template = getattr(tok, "chat_template", None)
         # Without a {% generation %} block transformers can only warn and return
@@ -1303,7 +1309,8 @@ class TrainModel:
 
             mask_setting = self.config.get(
                 "assistant_only_loss", self.config.get("train_on_responses_only", "auto"))
-            supports_mask = self._supports_assistant_mask()
+            supports_mask = self._supports_assistant_mask(
+                getattr(raw_dataset, "column_names", None) or ("text",))
             # `auto` means "mask if we can". Keying it off `supports_mask` alone sent
             # every unsloth template (which lacks {% generation %}) down the unmasked
             # path even when valid turn markers were available -- defeating the whole

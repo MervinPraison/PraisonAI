@@ -227,7 +227,7 @@ def test_enable_thinking_false_reaches_formatting_probe_and_eos_probe(monkeypatc
     tm, _, _ = _trainer({"enable_thinking": False}, LLAMA_CFG, monkeypatch, tok=tok)
     tm.hf_tokenizer = tok
     tm.model = _Model()
-    tm._supports_assistant_mask()
+    tm._supports_assistant_mask(["messages"])
     tm.finalize_for_generation()
     assert len(tok.calls) == 3
     assert all(c.get("enable_thinking") is False for c in tok.calls)
@@ -464,3 +464,20 @@ def test_debug_quiet_by_default_and_token_redacted(monkeypatch, tmp_path, capsys
     tm.load_config(str(cfg))
     out = capsys.readouterr().out
     assert "DEBUG: Loaded config" in out and "hf_SECRET123" not in out and "***" in out
+
+
+def test_text_dataset_never_takes_trl_assistant_only_loss(monkeypatch):
+    """TRL refuses assistant_only_loss on a non-conversational dataset, and the
+    SFT path flattens rows to `text` -- so a template whose probe yields a mask
+    (Qwen4) must still fall back to turn-marker masking."""
+    class _MaskTok(_ChatMLTok):
+        def apply_chat_template(self, convo, tokenize=False, add_generation_prompt=False, **kw):
+            if tokenize:
+                return {"input_ids": [1, 2], "assistant_masks": [0, 1]}
+            return super().apply_chat_template(convo, tokenize, add_generation_prompt, **kw)
+
+    tm, _, _ = _trainer({}, QWEN4_CFG, monkeypatch, tok=_MaskTok(chat_template="{% generation %}"))
+    tm.hf_tokenizer = tm.chat_tokenizer = _MaskTok(chat_template="{% generation %}")
+    assert tm._supports_assistant_mask(["messages"]) is True
+    assert tm._supports_assistant_mask() is False
+    assert tm._supports_assistant_mask(["text"]) is False
