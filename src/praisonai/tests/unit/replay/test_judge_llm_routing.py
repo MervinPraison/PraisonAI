@@ -26,7 +26,7 @@ def test_supported_older_sdk_keeps_judge_completion(monkeypatch, prompt):
     from praisonaiagents.llm import LLM
     from praisonai.replay.judge import _complete
 
-    monkeypatch.delattr(LLM, "ensure_configured")
+    monkeypatch.delattr(LLM, "_ensure_configured")
     with patch.object(litellm, "completion", return_value=_model_answer("provider response")) as complete:
         result = _complete(prompt, model="gpt-4o-mini", max_tokens=25)
 
@@ -299,7 +299,7 @@ def test_first_use_setup_runs_once_while_another_llm_is_built(monkeypatch):
     monkeypatch.setattr(litellm, "success_callback", [app_logger])
     monkeypatch.setattr(litellm, "_async_success_callback", [])
 
-    LLM.ensure_configured(keep_callbacks=True)
+    LLM._ensure_configured(keep_callbacks=True)
     other["thread"].join(timeout=5)
 
     assert not other["thread"].is_alive()

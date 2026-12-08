@@ -270,7 +270,7 @@ _TIMEOUT_UNSET = object()
 # in ``_setup_event_tracking`` so concurrent instances don't corrupt them.
 _EVENT_TRACKING_LOCK = threading.Lock()
 
-# Serializes the one-time LiteLLM setup in ``LLM.ensure_configured`` so two
+# Serializes the one-time LiteLLM setup in ``LLM._ensure_configured`` so two
 # first instances cannot reset the global callback lists in turn.
 _CONFIGURE_LOCK = threading.Lock()
 
@@ -738,7 +738,7 @@ Respond with ONLY a valid JSON tool call in this format:
             pass
 
     @staticmethod
-    def ensure_configured(*, keep_callbacks: bool = False) -> None:
+    def _ensure_configured(*, keep_callbacks: bool = False) -> None:
         """Run first-use LiteLLM setup, optionally keeping application callbacks."""
         if LLM._logging_configured:
             return
@@ -851,7 +851,7 @@ Respond with ONLY a valid JSON tool call in this format:
         **extra_settings
     ):
         # Configure logging only once at the class level
-        LLM.ensure_configured()
+        LLM._ensure_configured()
 
         # Use cached LiteLLM module or import once (avoids repeated import overhead)
         if LLM._litellm_module is None:

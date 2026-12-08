@@ -30,7 +30,7 @@ def _complete(
     """Run a non-streaming completion through the core LLM client."""
     from praisonaiagents.llm import LLM
 
-    configure = getattr(LLM, "ensure_configured", None)
+    configure = getattr(LLM, "_ensure_configured", None)
     if configure is None:
         # Supported older SDKs reset application callbacks on first use.
         # Preserve the judge's prior completion path until those SDKs age out.
