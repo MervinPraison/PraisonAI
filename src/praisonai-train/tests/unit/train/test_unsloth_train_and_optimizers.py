@@ -62,6 +62,9 @@ class _Unsloth(_Trainer):
 class _DS(list):
     column_names = ["text"]
 
+    def select(self, idx):  # main samples raw_dataset.select(...)["text"]
+        return {"text": [self[i]["text"] for i in idx]}
+
 
 class _Model:
     generation_config = None
@@ -167,6 +170,15 @@ def test_q_galore_refused_where_unsloth_has_no_qgaloreconfig(monkeypatch, tmp_pa
 def test_other_methods_refuse_the_keys_before_any_download(method, key, value):
     with pytest.raises(ValueError, match=f"{key}.*{method}"):
         trainer_mod.unsloth_optimizer_options({"method": method, key: value})
+
+
+@pytest.mark.parametrize("method", ["sft", "cpt"])
+def test_loraplus_with_q_galore_refused_before_any_download(method):
+    # unsloth raises _LORAPLUS_WITH_Q_GALORE only in UnslothTrainingArguments,
+    # after the model is loaded; refuse the pair at validate time instead.
+    with pytest.raises(ValueError, match="loraplus_lr_ratio.*q_galore_config"):
+        trainer_mod.unsloth_optimizer_options(
+            {"method": method, "loraplus_lr_ratio": 16, "q_galore_config": True})
 
 
 def test_optimizer_keys_are_known_keys():

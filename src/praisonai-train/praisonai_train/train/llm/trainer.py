@@ -268,6 +268,11 @@ def unsloth_optimizer_options(config):
         raise ValueError(f"{', '.join(found)} need unsloth's UnslothTrainer, which runs "
                          f"method: sft and cpt only; method: {method} uses {trainer}. "
                          f"Remove the key or use method: sft.")
+    if "loraplus_lr_ratio" in found and "q_galore_config" in found:
+        # unsloth's UnslothTrainingArguments refuses the pair, but only after
+        # the model is loaded; say so before any download.
+        raise ValueError("loraplus_lr_ratio cannot be combined with q_galore_config: the "
+                         "Q-GaLore optimizer would ignore it. Remove one of them.")
     return found
 
 
