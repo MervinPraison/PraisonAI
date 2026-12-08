@@ -44,7 +44,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 __all__ = [
     "normalize_text", "exact_match", "normalized_exact_match", "edit_distance",
-    "char_error_rate", "word_error_rate", "token_f1", "parse_json", "flatten_fields",
+    "char_error_rate", "word_error_rate", "error_rates", "token_f1", "parse_json", "flatten_fields",
     "field_matches", "compute_metrics", "compare_metrics", "format_report", "prf",
     "classification_metrics",
 ]
@@ -116,6 +116,24 @@ def word_error_rate(pred: Any, ref: Any) -> float:
     if not r:
         return 0.0 if not p else 1.0
     return edit_distance(p, r) / len(r)
+
+
+def error_rates(predictions: Sequence[Any], references: Sequence[Any],
+                normalize: bool = True) -> Dict[str, float]:
+    """Corpus ``wer`` and ``cer`` (total edits / total reference words or
+    characters), the usual speech-recognition scores; lower is better.
+    Text is ``normalize_text``-ed first unless ``normalize`` is False."""
+    if len(predictions) != len(references):
+        raise ValueError("predictions and references differ in length.")
+    w_err = w_ref = c_err = c_ref = 0
+    for pred, ref in zip(predictions, references):
+        p, r = ((normalize_text(pred), normalize_text(ref)) if normalize
+                else (_text(pred).strip(), _text(ref).strip()))
+        w_err += edit_distance(p.split(), r.split())
+        w_ref += len(r.split())
+        c_err += edit_distance(p, r)
+        c_ref += len(r)
+    return {"wer": w_err / max(w_ref, 1), "cer": c_err / max(c_ref, 1)}
 
 
 def token_f1(pred: Any, ref: Any) -> float:
