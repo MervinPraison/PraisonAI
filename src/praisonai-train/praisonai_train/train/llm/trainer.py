@@ -698,6 +698,18 @@ class TrainModel:
         config["method"] = method
         return method
 
+    @staticmethod
+    def _check_cuda_arch():
+        """Refuse a PyTorch build with no kernels for this GPU (cu126 on Blackwell)."""
+        cuda = torch.cuda
+        if not (hasattr(cuda, "get_device_capability") and hasattr(cuda, "get_arch_list")):
+            return
+        from praisonai_train.preflight import cuda_arch_problem
+        problem = cuda_arch_problem(cuda.get_device_capability(), cuda.get_arch_list(),
+                                    getattr(torch, "__version__", None))
+        if problem:
+            raise ValueError(problem)
+
     def validate_config(self):
         self.resolve_method(self.config)
 
@@ -754,6 +766,8 @@ class TrainModel:
                                if s.get("mlx") is not False and not s.get("unavailable"))
             raise ValueError(f"method: {method} does not run on Apple Silicon (MLX) yet; "
                              f"there use one of {on_mlx}, or train {method} on an NVIDIA GPU.")
+        if self._flag(self.config.get("train"), default=True) and self.backend == "cuda":
+            self._check_cuda_arch()
         # Shape checks for the multimodal/MoE keys, before any download.
         choose_loader(self.config)
         chat_template_kwargs(self.config)
