@@ -60,6 +60,13 @@ seed: 3407
 output_dir: "outputs"
 
 quantization_method: "q4_k_m"     # GGUF quant, used only when exporting
+# GGUF export route. unsloth (default) writes a 16-bit merge AND a full BF16 GGUF
+# before quantizing (~2.4x the model on disk). direct converts the merge with
+# llama.cpp straight to q8_0, then llama-quantize (needs LLAMA_CPP_DIR). Disk and
+# memory are checked first; unset switches to direct only when unsloth won't fit.
+# gguf_route: direct
+# model_size_gb: 70               # only if the model size can't be read
+# export_check_memory: true       # refuse a merge that won't fit in RAM
 
 # =====================================================================
 # Optional flexibility (all safe to omit — sensible defaults apply).

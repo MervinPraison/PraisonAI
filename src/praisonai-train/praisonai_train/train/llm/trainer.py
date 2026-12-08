@@ -8,6 +8,7 @@ Extra debug logging is added to help trace the root cause of errors.
 """
 
 import os
+import re
 import sys
 import yaml
 import shutil
@@ -591,6 +592,10 @@ class TrainModel:
         "target_parameters", "init_lora_weights",
         # Offline merged export; merged weights could only be PUSHED before.
         "merged_save_dir", "imatrix_file",
+        # GGUF export: route (unsloth's BF16 intermediate vs llama.cpp direct),
+        # the direct route's intermediate type, and the resource preflight.
+        "gguf_route", "gguf_intermediate", "gguf_merged_dir", "keep_merged",
+        "model_size_gb", "export_check_memory",
         "hf_model_name", "ollama_model", "quantization_method", "remove_unused_columns",
         # quantization / precision
         "dtype", "load_in_8bit", "full_finetuning",
@@ -1810,9 +1815,108 @@ class TrainModel:
         except HfHubHTTPError as exc:
             self._raise_hf_push_error(exc, repo)
 
+    # ---------------------------------------------------------------- GGUF export
+    def _gguf_preflight(self, target_dir):
+        """Check disk and memory before a GGUF export and pick the route.
+
+        Returns "unsloth" or "direct" (see _export_preflight.choose_route); raises
+        RuntimeError with the numbers when the export cannot fit.
+        """
+        from .. import _export_preflight as pre
+        from .._llamacpp import direct_route_available
+
+        quant = self.config.get("quantization_method", "q4_k_m")
+        model_bytes = pre.model_bytes_16bit(
+            getattr(self, "model", None),
+            [self.config.get("final_model_dir"), self.config.get("model_name")],
+            self.config.get("model_size_gb"),
+        )
+        requested = self.config.get("gguf_route")
+        route = pre.choose_route(
+            requested, model_bytes, quant, pre.free_bytes(target_dir), target_dir,
+            direct_route_available(),
+            intermediate=self.config.get("gguf_intermediate", "q8_0"),
+        )
+        if self._flag(self.config.get("export_check_memory"), default=True):
+            for warning in pre.check_merge_memory(
+                    model_bytes, pre.memory_info(), pre.gpu_processes()):
+                print(f"WARNING: {warning}")
+        return route
+
+    def _gguf_name(self, out_dir):
+        base = self.config.get("ollama_model") or self.config.get("model_name") or out_dir
+        return os.path.basename(os.path.normpath(str(base)).replace(":", "-")) or "model"
+
+    def _existing_gguf(self, out_dir):
+        quant = str(self.config.get("quantization_method", "q4_k_m")).upper()
+        if not os.path.isdir(out_dir):
+            return None
+        hits = sorted(
+            (os.path.join(out_dir, f) for f in os.listdir(out_dir)
+             if f.endswith(".gguf") and quant in f.upper() and "intermediate" not in f),
+            key=os.path.getmtime)
+        return hits[-1] if hits else None
+
+    def _write_modelfile_beside(self, gguf_path):
+        """Write a Modelfile next to the GGUF whose FROM points at it."""
+        content = self.prepare_modelfile_content()
+        lines = content.splitlines()
+        for i, line in enumerate(lines):
+            if line.strip().upper().startswith("FROM "):
+                lines[i] = f"FROM ./{os.path.basename(gguf_path)}"
+                break
+        path = os.path.join(os.path.dirname(os.path.abspath(gguf_path)), "Modelfile")
+        with open(path, "w") as f:
+            f.write("\n".join(lines).rstrip() + "\n")
+        return path
+
+    def _save_gguf_direct(self, out_dir):
+        """Merged 16-bit folder -> convert_hf_to_gguf.py -> llama-quantize.
+
+        Skips unsloth's full BF16 GGUF. The merged folder is removed afterwards
+        unless keep_merged: true (or gguf_merged_dir names your own folder).
+        """
+        from .._llamacpp import export_gguf_direct
+
+        quant = self.config.get("quantization_method", "q4_k_m")
+        merged = self.config.get("gguf_merged_dir") or os.path.join(out_dir, "merged_16bit")
+        self.model.save_pretrained_merged(merged, self._saver(), save_method="merged_16bit")
+        try:
+            path = export_gguf_direct(
+                merged, out_dir, quant, name=self._gguf_name(out_dir),
+                intermediate=self.config.get("gguf_intermediate", "q8_0"))
+        finally:
+            keep = self._flag(self.config.get("keep_merged")) or self.config.get("gguf_merged_dir")
+            if not keep and os.path.isdir(merged):
+                shutil.rmtree(merged)
+        self._write_modelfile_beside(path)
+        print(f"GGUF written to {path}")
+        return str(path)
+
+    def _upload_gguf(self, repo, gguf_path):
+        """Upload a locally built GGUF (+ its Modelfile) to a Hub repo."""
+        from huggingface_hub import HfApi
+        kw = self.hub_push_kwargs()
+        api = HfApi(token=kw.get("token"))
+        api.create_repo(repo, private=kw.get("private", True), exist_ok=True)
+        for path in (gguf_path, os.path.join(os.path.dirname(gguf_path), "Modelfile")):
+            if os.path.isfile(path):
+                api.upload_file(path_or_fileobj=path, path_in_repo=os.path.basename(path),
+                                repo_id=repo,
+                                commit_message=kw.get("commit_message") or "Upload GGUF")
+
     def push_model_gguf(self):
         from huggingface_hub.utils import HfHubHTTPError
         repo = self.config["hf_model_name"]
+        if self._gguf_preflight(repo) == "direct":
+            gguf = self._existing_gguf(repo) or self._save_gguf_direct(repo)
+            try:
+                self._upload_gguf(repo, gguf)
+            except HfHubHTTPError as exc:
+                self._raise_hf_push_error(exc, repo)
+            print(f"Pushed {os.path.basename(gguf)} to {repo}. Run it with: "
+                  f"ollama run hf.co/{repo}")
+            return
         try:
             self.model.push_to_hub_gguf(
                 repo,
@@ -1824,10 +1928,15 @@ class TrainModel:
             )
         except HfHubHTTPError as exc:
             self._raise_hf_push_error(exc, repo)
+        print(f"Pushed GGUF to {repo}. Run it with: ollama run hf.co/{repo}")
 
-    def save_model_gguf(self):
+    def save_model_gguf(self, target=None):
+        """Write a local GGUF. Returns its path on the direct route, else None."""
+        target = target or self.config["hf_model_name"]
+        if self._gguf_preflight(target) == "direct":
+            return self._save_gguf_direct(target)
         self.model.save_pretrained_gguf(
-            self.config["hf_model_name"],
+            target,
             self._saver(),
             quantization_method=self.config.get("quantization_method", "q4_k_m"),
         )
@@ -1853,11 +1962,57 @@ class TrainModel:
             return None
         return str(content).rstrip() + "\n"
 
+    def _is_chatml(self):
+        """True when the served format is ChatML (<|im_start|> / <|im_end|>):
+        the tokenizer's own template says so, or the configured chat_template /
+        model name maps to the ChatML markers (Qwen, Qwen3.5, Qwen4 ...)."""
+        tok = getattr(self, "hf_tokenizer", None)
+        template = getattr(tok, "chat_template", None) if tok is not None else None
+        if isinstance(template, str) and "<|im_start|>" in template:
+            return True
+        tpl = self.config.get("chat_template")
+        source = None if wants_own_template(tpl) else tpl
+        try:
+            markers = resolve_response_markers(source, self.config.get("model_name", ""))
+        except (ValueError, KeyError):
+            markers = None
+        return bool(markers) and markers[1] == RESPONSE_MARKERS["chatml"][1]
+
+    def _thinking_off(self):
+        try:
+            return chat_template_kwargs(self.config).get("enable_thinking") is False
+        except ValueError:
+            return False
+
+    def _check_chatml_modelfile(self, content):
+        """Make a ChatML Modelfile safe to serve: <|im_end|> is a stop token and,
+        with thinking off, no empty <think></think> block is injected into the
+        assistant turn (the model would be prompted into a format it never
+        produced). Returns the fixed content."""
+        head, sep, rest = content.partition('TEMPLATE """')
+        if sep:
+            template, sep2, tail = rest.partition('"""')
+            if self._thinking_off():
+                template = re.sub(r"<think>\s*</think>\s*", "", template)
+            content = head + sep + template + sep2 + tail
+        if not re.search(r'^PARAMETER\s+stop\s+"?<\|im_end\|>"?\s*$', content, re.M):
+            content = content.rstrip() + '\nPARAMETER stop "<|im_end|>"\n'
+        return content
+
     def prepare_modelfile_content(self):
+        content = self._prepare_modelfile_content()
+        if self._is_chatml():
+            content = self._check_chatml_modelfile(content)
+        return content
+
+    def _prepare_modelfile_content(self):
         output_model = self.config["hf_model_name"]
         from_unsloth = self._unsloth_modelfile(output_model)
-        if from_unsloth:
+        if from_unsloth and (not self._is_chatml() or "<|im_start|>" in from_unsloth):
             return from_unsloth
+        if from_unsloth:
+            print("WARNING: unsloth's Modelfile is not ChatML for a ChatML model; "
+                  "using the built-in ChatML template instead.")
         model_name = self.config["model_name"].lower()
         # Mapping from model name keywords to their default TEMPLATE and stop tokens (and optional SYSTEM/num_ctx)
         mapping = {
@@ -1947,7 +2102,9 @@ class TrainModel:
     {{ end }}{{ .Response }}{{ if .Response }}<|im_end|>{{ end }}""",
                 "system": "You are Qwen, created by Alibaba Cloud. You are a helpful assistant.",
                 "num_ctx": 32768,
-                "stop_tokens": ["<|endoftext|>"]
+                # <|im_end|> ends every ChatML turn; without it the model runs on
+                # into an invented next turn.
+                "stop_tokens": ["<|im_end|>", "<|im_start|>", "<|endoftext|>"]
             },
             "mistral": {
                 "template": "[INST] {{ if .System }}{{ .System }} {{ end }}{{ .Prompt }} [/INST]",
@@ -2064,6 +2221,10 @@ class TrainModel:
             if key in model_name or key.replace("-", "") in squashed:
                 chosen = mapping[key]
                 break
+        if chosen is None and self._is_chatml():
+            # A ChatML tokenizer under an unrecognised name: serve ChatML, not
+            # the generic Llama template (no Qwen-branded SYSTEM line).
+            chosen = {k: v for k, v in mapping["qwen"].items() if k != "system"}
         if chosen is None:
             # No known family matched the model name — the generic Llama-style
             # template below may format prompts or stop tokens incorrectly for this
@@ -2110,8 +2271,36 @@ class TrainModel:
             f"{system_line}{num_ctx_line}{stop_params}\n"
         )
 
+    def _hf_gguf_repo(self):
+        """The Hub repo a GGUF is pushed to in this run, or None."""
+        repo = self.config.get("hf_model_name")
+        if (repo and "/" in str(repo).strip("/") and not os.path.isabs(str(repo))
+                and self._flag(self.config.get("huggingface_save_gguf"))):
+            return repo
+        return None
+
+    def _ollama_missing_export(self):
+        """No ``ollama`` binary: still write the GGUF + Modelfile, then print the
+        exact ``ollama create`` (and ``ollama run hf.co/...``) lines."""
+        from .._ollama import ollama_missing_note
+
+        name = str(self.config["hf_model_name"])
+        out = self.config.get("gguf_dir") or (
+            os.path.join(name, "gguf") if os.path.isdir(name) else name)
+        gguf = self.save_model_gguf(out)
+        if not gguf:  # unsloth's route: find what it wrote
+            gguf = self._existing_gguf(out) or self._existing_gguf(f"{out}_gguf")
+        if not gguf:
+            raise RuntimeError(f"GGUF export finished but no .gguf was found in '{out}'.")
+        modelfile = self._write_modelfile_beside(gguf)
+        tag = f"{self.config['ollama_model']}:{self.config.get('model_parameters', 'latest')}"
+        print(ollama_missing_note(tag, modelfile, None, self._hf_gguf_repo()))
+        return gguf
+
     def create_and_push_ollama_model(self):
-        from .._ollama import create_and_push_ollama_model
+        from .._ollama import create_and_push_ollama_model, ollama_cli_available
+        if not ollama_cli_available():
+            return self._ollama_missing_export()
         modelfile_content = self.prepare_modelfile_content()
         # Pass the configured quantization so `ollama create` quantizes on the way in
         # (an unquantized f16 model can be many GB larger). None -> no --quantize.

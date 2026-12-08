@@ -18,7 +18,7 @@ def test_unsloth_modelfile_is_used_when_available(monkeypatch):
 
     def create_ollama_modelfile(tokenizer, base_model_name, model_location):
         seen.update(tok=tokenizer, base=base_model_name, loc=model_location)
-        return 'FROM out_model\nTEMPLATE """X"""\nPARAMETER stop "<|im_end|>"'
+        return 'FROM out_model\nTEMPLATE """<|im_start|>X"""\nPARAMETER stop "<|im_end|>"'
 
     save = types.ModuleType("unsloth.save")
     save.create_ollama_modelfile = create_ollama_modelfile
@@ -26,7 +26,7 @@ def test_unsloth_modelfile_is_used_when_available(monkeypatch):
     monkeypatch.setitem(sys.modules, "unsloth.save", save)
     tok = object()
     content = _tm("unsloth/Qwen3.5-4B", tok).prepare_modelfile_content()
-    assert content.startswith("FROM out_model") and 'TEMPLATE """X"""' in content
+    assert content.startswith("FROM out_model") and 'TEMPLATE """<|im_start|>X"""' in content
     assert seen == {"tok": tok, "base": "unsloth/Qwen3.5-4B", "loc": "out_model"}
 
 
