@@ -213,7 +213,7 @@ def up_start(
 
             except Exception as e:
                 console.print(f"[red]Failed to start Langfuse: {e}[/red]")
-                console.print("[yellow]Try: pip install 'praisonai[langfuse]'[/yellow]")
+                console.print("[yellow]Try: pip install 'praisonai\\[langfuse]'[/yellow]")
                 if not no_langflow:
                     console.print("[cyan]Continuing with Langflow only...[/cyan]")
         
@@ -244,7 +244,7 @@ def up_start(
 
             except Exception as e:
                 console.print(f"[red]Failed to start Langflow: {e}[/red]")
-                console.print("[yellow]Try: pip install 'praisonai[flow]'[/yellow]")
+                console.print("[yellow]Try: pip install 'praisonai\\[flow]'[/yellow]")
         
         if not services_started:
             console.print("[red]No services started successfully[/red]")

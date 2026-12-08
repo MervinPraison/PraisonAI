@@ -558,7 +558,7 @@ def langfuse_test():
         import time
     except ImportError as e:
         console.print(f"[red]❌ Import error: {e}[/red]")
-        console.print("[yellow]Install with: pip install praisonai[langfuse][/yellow]")
+        console.print("[yellow]Install with: pip install 'praisonai\\[langfuse]'[/yellow]")
         raise typer.Abort()
     
     # Load configuration from env vars and ~/.praisonai/langfuse.env if present
@@ -650,7 +650,7 @@ def langfuse_version():
         console.print(f"[bold]Langfuse SDK[/bold]: {langfuse.__version__}")
     except ImportError:
         console.print("[yellow]Langfuse SDK not installed[/yellow]")
-        console.print("[blue]Install with: pip install praisonai[langfuse][/blue]")
+        console.print("[blue]Install with: pip install 'praisonai\\[langfuse]'[/blue]")
     except AttributeError:
         console.print("[yellow]Langfuse SDK version unknown[/yellow]")
     

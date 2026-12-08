@@ -651,7 +651,7 @@ class LazyCommandGroup(TyperGroup):
                 from praisonaiagents import AgentOSConfig
             except ImportError as e:
                 console.print(f"[red]Error importing AgentOS: {e}[/red]")
-                console.print("[yellow]Install with: pip install praisonai[api][/yellow]")
+                console.print("[yellow]Install with: pip install 'praisonai\\[api]'[/yellow]")
                 raise typer.Abort()
             
             # Load agents from config file if provided
@@ -686,7 +686,7 @@ class LazyCommandGroup(TyperGroup):
                 agent_app.serve()
             except ImportError as e:
                 console.print(f"[red]Missing dependency: {e}[/red]")
-                console.print("[yellow]Install with: pip install praisonai[api][/yellow]")
+                console.print("[yellow]Install with: pip install 'praisonai\\[api]'[/yellow]")
                 raise typer.Abort()
             except Exception as e:
                 console.print(f"[red]Error starting server: {e}[/red]")

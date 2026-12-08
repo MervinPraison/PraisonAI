@@ -154,7 +154,7 @@ def rag_index(
             
         except ImportError as e:
             console.print(f"[red]Error:[/red] Missing dependency: {e}")
-            console.print("Install with: pip install 'praisonaiagents[knowledge]'")
+            console.print("Install with: pip install 'praisonaiagents\\[knowledge]'")
             raise typer.Exit(1)
         except typer.Exit:
             # The failed-source summary above already raised typer.Exit(1);
@@ -276,7 +276,7 @@ def rag_query(
             
         except ImportError as e:
             console.print(f"[red]Error:[/red] Missing dependency: {e}")
-            console.print("Install with: pip install 'praisonaiagents[knowledge]'")
+            console.print("Install with: pip install 'praisonaiagents\\[knowledge]'")
             raise typer.Exit(1)
         except Exception as e:
             console.print(f"[red]Error:[/red] {e}")
@@ -399,7 +399,7 @@ def rag_chat(
         
     except ImportError as e:
         console.print(f"[red]Error:[/red] Missing dependency: {e}")
-        console.print("Install with: pip install 'praisonaiagents[knowledge]'")
+        console.print("Install with: pip install 'praisonaiagents\\[knowledge]'")
         raise typer.Exit(1)
     except Exception as e:
         console.print(f"[red]Error:[/red] {e}")
@@ -547,7 +547,7 @@ def rag_eval(
             
         except ImportError as e:
             console.print(f"[red]Error:[/red] Missing dependency: {e}")
-            console.print("Install with: pip install 'praisonaiagents[knowledge]'")
+            console.print("Install with: pip install 'praisonaiagents\\[knowledge]'")
             raise typer.Exit(1)
         except typer.Exit:
             raise
@@ -615,7 +615,7 @@ def rag_serve(
             from typing import List as TypingList, Optional as TypingOptional
         except ImportError:
             console.print("[red]Error:[/red] FastAPI/uvicorn not installed")
-            console.print("Install with: pip install 'praisonai[rag-api]'")
+            console.print("Install with: pip install 'praisonai\\[api]'")
             raise typer.Exit(1)
         
         try:
@@ -874,7 +874,7 @@ def rag_serve(
             
         except ImportError as e:
             console.print(f"[red]Error:[/red] Missing dependency: {e}")
-            console.print("Install with: pip install 'praisonaiagents[knowledge]'")
+            console.print("Install with: pip install 'praisonaiagents\\[knowledge]'")
             raise typer.Exit(1)
         except Exception as e:
             console.print(f"[red]Error:[/red] {e}")

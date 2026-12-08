@@ -42,18 +42,60 @@ SRC = Path(__file__).resolve().parents[4]
                 "[n] Cancel",
             ),
         ),
+        (
+            "praisonai-code/praisonai_code/cli/app.py",
+            ("pip install 'praisonai[api]'",),
+        ),
+        (
+            "praisonai-code/praisonai_code/cli/commands/retrieval.py",
+            ("pip install 'praisonaiagents[knowledge]'",),
+        ),
+        (
+            "praisonai-code/praisonai_code/cli/commands/up.py",
+            ("pip install 'praisonai[flow]'", "pip install 'praisonai[langfuse]'"),
+        ),
+        (
+            "praisonai/praisonai/cli/commands/app.py",
+            ("pip install 'praisonai[api]'",),
+        ),
+        (
+            "praisonai/praisonai/cli/commands/dashboard.py",
+            ("pip install 'praisonai[api]'", 'pip install "praisonai[ui]"'),
+        ),
+        (
+            "praisonai/praisonai/cli/commands/flow.py",
+            ("pip install 'praisonai[flow]'",),
+        ),
+        (
+            "praisonai/praisonai/cli/commands/knowledge.py",
+            ("pip install 'praisonaiagents[knowledge]'",),
+        ),
+        (
+            "praisonai/praisonai/cli/commands/langfuse.py",
+            ("pip install 'praisonai[langfuse]'",),
+        ),
+        (
+            "praisonai/praisonai/cli/commands/rag.py",
+            ("pip install 'praisonaiagents[knowledge]'", "pip install 'praisonai[api]'"),
+        ),
     ],
-    ids=["install-hints", "usage-and-menu-keys"],
 )
 def test_printed_cli_literals(module, literals):
-    # Check each copy in the legacy routes without loading optional backends.
+    # Check each copy without loading optional backends.
     tree = ast.parse((SRC / module).read_text(encoding="utf-8"))
     messages = [
         node.args[0]
         for node in ast.walk(tree)
         if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == "print"
+        and (
+            (isinstance(node.func, ast.Name) and node.func.id == "print")
+            or (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "print"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "console"
+            )
+        )
         and node.args
         and isinstance(node.args[0], ast.Constant)
         and isinstance(node.args[0].value, str)

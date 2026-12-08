@@ -61,7 +61,7 @@ def flow_start(
     except ImportError:
         console.print(
             "[red]Langflow is not installed.[/red]\n"
-            "[yellow]Install with: pip install praisonai[flow][/yellow]"
+            "[yellow]Install with: pip install 'praisonai\\[flow]'[/yellow]"
         )
         raise typer.Abort()
 
@@ -236,7 +236,7 @@ def flow_import(
         
     except ImportError as e:
         console.print(f"[red]Error: {e}[/red]")
-        console.print("[yellow]Install with: pip install 'praisonai[flow]'[/yellow]")
+        console.print("[yellow]Install with: pip install 'praisonai\\[flow]'[/yellow]")
         raise typer.Abort()
     except Exception as e:
         console.print(f"[red]Error importing flow: {e}[/red]")
@@ -326,7 +326,7 @@ def flow_export(
         
     except ImportError as e:
         console.print(f"[red]Error: {e}[/red]")
-        console.print("[yellow]Install with: pip install 'praisonai[flow]'[/yellow]")
+        console.print("[yellow]Install with: pip install 'praisonai\\[flow]'[/yellow]")
         raise typer.Abort()
     except Exception as e:
         console.print(f"[red]Error exporting flow: {e}[/red]")
@@ -408,7 +408,7 @@ def flow_list(
         
     except ImportError as e:
         console.print(f"[red]Error: {e}[/red]")
-        console.print("[yellow]Install with: pip install 'praisonai[flow]'[/yellow]")
+        console.print("[yellow]Install with: pip install 'praisonai\\[flow]'[/yellow]")
         raise typer.Abort()
     except Exception as e:
         console.print(f"[red]Error listing flows: {e}[/red]")
@@ -431,7 +431,7 @@ def flow_version():
     except ImportError:
         console.print(
             "[red]Langflow is not installed.[/red]\n"
-            "[yellow]Install with: pip install praisonai[flow][/yellow]"
+            "[yellow]Install with: pip install 'praisonai\\[flow]'[/yellow]"
         )
     except Exception as e:
         console.print(f"[red]Error: {e}[/red]")
