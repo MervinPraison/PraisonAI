@@ -123,6 +123,18 @@ def split_eval(ds, config: Mapping):
     return ds, None
 
 
+def load_raw_splits(config: Mapping):
+    """(train, held-out) raw rows: ``eval_dataset`` (same shapes as
+    ``dataset``, e.g. a benchmark's test split; capped by ``max_eval_samples``)
+    when set, else a seeded ``eval_size`` split of ``dataset``."""
+    ds = load_raw_dataset(config)
+    if not config.get("eval_dataset"):
+        return split_eval(ds, config)
+    held = load_raw_dataset({"dataset": config["eval_dataset"],
+                             "max_samples": config.get("max_eval_samples")})
+    return ds, held
+
+
 def linear_layer_names(model) -> List[str]:
     """Short names of the model's Linear layers: the LoRA targets for any family.
 

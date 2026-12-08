@@ -108,3 +108,17 @@ def test_codecs_run_on_the_gpu_when_there_is_one(monkeypatch):
     assert codec_device({}) == "cuda"
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     assert codec_device({}) == "cpu"
+
+
+def test_eval_dataset_replaces_the_split(tmp_path):
+    pytest.importorskip("datasets")
+    import json as _json
+    from praisonai_train.train import _st_common as common
+    tr, ev = tmp_path / "train.jsonl", tmp_path / "test.jsonl"
+    tr.write_text("\n".join(_json.dumps({"text": f"t{i}"}) for i in range(10)))
+    ev.write_text("\n".join(_json.dumps({"text": f"e{i}"}) for i in range(5)))
+    cfg = {"dataset": str(tr), "eval_size": 0.2, "seed": 1}
+    train, held = common.load_raw_splits(cfg)
+    assert len(train) == 8 and len(held) == 2 and set(held["text"]) <= {f"t{i}" for i in range(10)}
+    train, held = common.load_raw_splits({**cfg, "eval_dataset": str(ev), "max_eval_samples": 3})
+    assert len(train) == 10 and held["text"] == ["e0", "e1", "e2"]
