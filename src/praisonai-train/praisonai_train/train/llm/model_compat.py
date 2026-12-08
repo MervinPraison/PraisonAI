@@ -98,7 +98,7 @@ def unwrap_tokenizer(obj):
         from transformers import ProcessorMixin
     except Exception:
         ProcessorMixin = None
-    if ProcessorMixin is not None and isinstance(obj, ProcessorMixin):
+    if isinstance(ProcessorMixin, type) and isinstance(obj, ProcessorMixin):
         return inner
     # No transformers (tests, odd installs): unwrap only when the inner object
     # is itself a chat tokenizer and the outer one is not.
@@ -189,7 +189,7 @@ def has_usable_template(tok) -> bool:
         from transformers import PreTrainedTokenizerBase
     except Exception:  # transformers missing: only the attribute counts
         return False
-    if not isinstance(tok, PreTrainedTokenizerBase):
+    if not isinstance(PreTrainedTokenizerBase, type) or not isinstance(tok, PreTrainedTokenizerBase):
         return False
     return method is not PreTrainedTokenizerBase.apply_chat_template
 

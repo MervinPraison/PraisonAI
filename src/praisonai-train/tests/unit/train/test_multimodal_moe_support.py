@@ -297,7 +297,13 @@ def test_process_dataset_passes_template_kwargs(monkeypatch):
 
 def test_own_template_keeps_remote_code_tokenizer(monkeypatch):
     """Qwen4's reference tokenizer has no Jinja template but renders chats."""
-    from transformers import PreTrainedTokenizerBase
+    class PreTrainedTokenizerBase:  # stand-in: the unit suite runs without transformers
+        def apply_chat_template(self, *a, **k):
+            raise NotImplementedError
+
+    fake_tf = types.ModuleType("transformers")
+    fake_tf.PreTrainedTokenizerBase = PreTrainedTokenizerBase
+    monkeypatch.setitem(sys.modules, "transformers", fake_tf)
 
     class _RemoteTok(PreTrainedTokenizerBase):
         def __init__(self):  # no super().__init__: a stand-in only
@@ -418,8 +424,9 @@ def test_unknown_model_type_names_the_upgrade():
 
 
 def test_prepare_model_stops_before_download_on_old_transformers(monkeypatch):
-    import transformers
-    monkeypatch.setattr(transformers, "CONFIG_MAPPING", {"llama": object()})
+    fake_tf = types.ModuleType("transformers")
+    fake_tf.CONFIG_MAPPING = {"llama": object()}
+    monkeypatch.setitem(sys.modules, "transformers", fake_tf)
     tm, flm, fm = _trainer({}, QWEN4_CFG, monkeypatch)
     with pytest.raises(ValueError, match="qwen4_moe"):
         tm.prepare_model()
@@ -476,6 +483,13 @@ def test_unsloth_is_imported_before_transformers(monkeypatch):
     try:
         trainer_mod._lazy_import_training_deps()
     finally:
+        # The finder's stub modules must not outlive the test: where the real
+        # package is not installed (CI), nothing restores the entry and later
+        # tests import an object() as transformers.ProcessorMixin.
+        for name in [n for n in sys.modules if n.split(".")[0] in _OrderFinder.ROOTS]:
+            if sys.modules[name].__spec__ is not None and \
+                    sys.modules[name].__spec__.loader is finder:
+                del sys.modules[name]
         for k, v in saved.items():
             if v is None:
                 trainer_mod.__dict__.pop(k, None)

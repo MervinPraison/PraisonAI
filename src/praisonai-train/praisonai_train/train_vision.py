@@ -85,7 +85,7 @@ def _is_processor(obj):
         from transformers import ProcessorMixin
     except Exception:  # transformers missing or a stub without it
         return False
-    return isinstance(obj, ProcessorMixin)
+    return isinstance(ProcessorMixin, type) and isinstance(obj, ProcessorMixin)
 
 
 def build_vision_modelfile(tokenizer, base_model_name, output_model):
