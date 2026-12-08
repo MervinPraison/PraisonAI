@@ -35,14 +35,13 @@ Heavy imports happen inside functions: importing this module needs only yaml.
 """
 from __future__ import annotations
 
-import argparse
 import logging
 import math
 import random
-import sys
 from typing import Dict, List, Mapping, Optional, Sequence
 
 from praisonai_train.train import _st_common as common
+from praisonai_train.train.tasks import cli
 
 logger = logging.getLogger(__name__)
 
@@ -299,16 +298,7 @@ class RerankerTrainer:
         return report
 
 
-def main(argv: Optional[List[str]] = None) -> None:
-    parser = argparse.ArgumentParser(description="Fine-tune a reranker (cross-encoder)")
-    parser.add_argument("command", choices=["train"])
-    parser.add_argument("--config", default="config.yaml")
-    args = parser.parse_args(argv)
-    try:
-        RerankerTrainer(config_path=args.config).train()
-    except (ValueError, RuntimeError) as exc:
-        print(f"\nERROR: {exc}\n", file=sys.stderr)
-        sys.exit(1)
+main = cli(RerankerTrainer, "Fine-tune a reranker (cross-encoder)")
 
 
 if __name__ == "__main__":

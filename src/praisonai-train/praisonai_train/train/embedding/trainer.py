@@ -18,12 +18,11 @@ Heavy imports happen inside functions: importing this module needs only yaml.
 """
 from __future__ import annotations
 
-import argparse
 import logging
-import sys
 from typing import Dict, List, Mapping, Optional, Sequence
 
 from praisonai_train.train import _st_common as common
+from praisonai_train.train.tasks import cli
 from praisonai_train.train._st_common import linear_layer_names  # noqa: F401  (public here too)
 
 logger = logging.getLogger(__name__)
@@ -398,16 +397,7 @@ class EmbeddingTrainer:
         common.print_report(report, ("accuracy@1", "ndcg@10", "mrr@10", "recall@10"))
 
 
-def main(argv: Optional[List[str]] = None) -> None:
-    parser = argparse.ArgumentParser(description="Fine-tune an embedding model")
-    parser.add_argument("command", choices=["train"])
-    parser.add_argument("--config", default="config.yaml")
-    args = parser.parse_args(argv)
-    try:
-        EmbeddingTrainer(config_path=args.config).train()
-    except (ValueError, RuntimeError) as exc:
-        print(f"\nERROR: {exc}\n", file=sys.stderr)
-        sys.exit(1)
+main = cli(EmbeddingTrainer, "Fine-tune an embedding model")
 
 
 if __name__ == "__main__":
