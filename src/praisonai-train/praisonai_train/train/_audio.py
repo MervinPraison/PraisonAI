@@ -49,3 +49,16 @@ def load_waveform(value, sample_rate: int, audio_dir: Optional[str] = None):
         g = gcd(int(sr), int(sample_rate))
         wav = resample_poly(wav, int(sample_rate) // g, int(sr) // g).astype(np.float32)
     return wav
+
+
+def codec_device(config: Mapping) -> str:
+    """Where an audio codec runs: ``codec_device`` when set, else the GPU when
+    there is one (as unsloth's notebooks do; encoding every clip is the slow
+    part, and some CPU builds cannot run the codec convolutions), else cpu."""
+    if config.get("codec_device"):
+        return str(config["codec_device"])
+    try:
+        import torch
+        return "cuda" if torch.cuda.is_available() else "cpu"
+    except ImportError:
+        return "cpu"

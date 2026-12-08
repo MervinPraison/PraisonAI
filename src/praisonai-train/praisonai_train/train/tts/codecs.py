@@ -4,7 +4,7 @@ Each follows the ``AudioCodec`` protocol (``sample_rate``, ``vocab_size``,
 ``frame_size``, ``encode``, ``decode``). Their packages are not on the
 ``[tts]`` extra because they pin old torch versions or are not on PyPI; a
 missing one raises with the exact install line (the same as Unsloth's
-notebooks). Config keys: ``codec_device`` (default cpu), ``xcodec2_model``,
+notebooks). Config keys: ``codec_device`` (default: the GPU when there is one, else cpu), ``xcodec2_model``,
 ``spark_model`` (default: the Spark checkpoint the LM came from),
 ``dac_model``, ``oute_aligner_model``.
 """
@@ -13,6 +13,8 @@ from __future__ import annotations
 import logging
 import os
 from typing import Dict, List, Mapping, Sequence
+
+from praisonai_train.train._audio import codec_device
 
 logger = logging.getLogger(__name__)
 
@@ -34,7 +36,7 @@ def _need(module: str, hint: str, family: str):
 
 
 def _device(cfg: Mapping) -> str:
-    return cfg.get("codec_device") or "cpu"
+    return codec_device(cfg)
 
 
 class XCodec2Codec:

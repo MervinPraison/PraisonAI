@@ -240,7 +240,7 @@ def test_tiny_real_spark_style_run(tmp_path, monkeypatch):
     data.write_text("\n".join(json.dumps(r) for r in rows))
 
     monkeypatch.setitem(formats.CODECS, "bicodec", lambda c: TinyBiCodec())
-    monkeypatch.setattr(tts.TTSTrainer, "load_asr", staticmethod(lambda name: (lambda a: {"text": "says hello"})))
+    monkeypatch.setattr(tts.TTSTrainer, "load_asr", staticmethod(lambda name, device=None: (lambda a: {"text": "says hello"})))
     report = tts.TTSTrainer(config={
         "model_name": str(tmp_path / "Spark-TTS-tiny"), "dataset": str(data), "use_unsloth": False,
         "lora_r": 4, "max_steps": 6, "per_device_train_batch_size": 2,

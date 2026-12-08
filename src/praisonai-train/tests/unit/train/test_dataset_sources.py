@@ -69,3 +69,13 @@ def test_waveform_paths_resolve_against_the_data_folder_then_cwd(tmp_path, monke
 ])
 def test_full_finetuning_when_there_is_no_lora(config, want):
     assert common.full_finetuning(config) is want
+
+
+def test_codecs_run_on_the_gpu_when_there_is_one(monkeypatch):
+    torch = pytest.importorskip("torch")
+    from praisonai_train.train._audio import codec_device
+    assert codec_device({"codec_device": "cpu"}) == "cpu"  # an explicit choice wins
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    assert codec_device({}) == "cuda"
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert codec_device({}) == "cpu"

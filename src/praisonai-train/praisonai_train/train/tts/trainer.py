@@ -234,15 +234,26 @@ class TTSTrainer:
 
     # -- eval -------------------------------------------------------------
     @staticmethod
-    def load_asr(model_name: str):
-        """``fn({"raw": wav, "sampling_rate": sr}) -> {"text": ...}`` for the eval."""
+    def load_asr(model_name: str, device: Optional[str] = None):
+        """``fn({"raw": wav, "sampling_rate": sr}) -> {"text": ...}`` for the eval.
+
+        Speech is resampled to the ASR model's rate here (scipy), so the
+        transformers pipeline never needs torchaudio to do it."""
         from transformers import pipeline
-        return pipeline("automatic-speech-recognition", model=model_name)
+        asr = pipeline("automatic-speech-recognition", model=model_name, device=device)
+        rate = int(getattr(getattr(asr, "feature_extractor", None), "sampling_rate", 0) or 16000)
+
+        def transcribe(audio):
+            wav = formats.load_waveform({"array": audio["raw"], "sampling_rate": audio["sampling_rate"]},
+                                        rate)
+            return asr({"raw": wav, "sampling_rate": rate})
+
+        return transcribe
 
     def _speak_and_transcribe(self) -> Dict[str, float]:
         cfg = self.config
         if self._asr is None:
-            self._asr = self.load_asr(cfg["eval_asr_model"])
+            self._asr = self.load_asr(cfg["eval_asr_model"], formats.codec_device(cfg))
         ctx, fmt, model = self._context(), self._format(), self.model
         gen = {"max_new_tokens": int(cfg["eval_max_new_tokens"]), **(cfg.get("eval_generate_kwargs") or {})}
         if self._fast is not None:
