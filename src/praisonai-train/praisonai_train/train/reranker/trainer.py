@@ -265,39 +265,32 @@ class RerankerTrainer:
         except ImportError as exc:
             raise RuntimeError(f"sentence-transformers is needed: {INSTALL_HINT}") from exc
         cfg = self.config
+        tl = common.open_timeline(cfg)
+        if tl.finished:
+            return common.finish(tl, cfg)
         train_ds, samples = self.load_dataset()
         model = self.model or self.load_model()
         evaluator = self.build_evaluator(samples)
         report = {"model": cfg["model_name"], "loss": cfg["loss"],
                   "train_rows": len(train_ds),
                   "eval_queries": len(samples) if samples else 0}
-        if evaluator is not None:
-            report["base"] = evaluator(model)
         args = CrossEncoderTrainingArguments(
-            output_dir=cfg["output_dir"],
             num_train_epochs=float(cfg["num_train_epochs"]),
             max_steps=int(cfg.get("max_steps") or -1),
             per_device_train_batch_size=int(cfg["per_device_train_batch_size"]),
             learning_rate=float(cfg["learning_rate"]),
             **warmup_kwargs(CrossEncoderTrainingArguments, cfg.get("warmup_ratio")),
             seed=int(cfg["seed"]),
-            save_strategy="no",
             report_to="none",
             logging_steps=int(cfg.get("logging_steps") or 10),
-            **dict(cfg.get("training_kwargs") or {}),
+            **{**common.checkpoint_args(tl, cfg), **dict(cfg.get("training_kwargs") or {})},
         )
         trainer = CrossEncoderTrainer(model=model, args=args, train_dataset=train_ds,
                                       loss=self.build_loss(model))
-        trainer.train()
-        if evaluator is not None:
-            report["tuned"] = evaluator(model)
-        out = common.output_dir(cfg)
-        model.save_pretrained(out)
-        common.write_report(out, report)
-        common.print_report(report, ("ndcg@10", "mrr@10", "map"))
-        if cfg.get("push_to_hub") is not False:
-            common.push_if_asked(model, cfg)
-        return report
+        return common.run_stages(
+            tl, cfg, report, fit=lambda: common.fit(trainer, tl), save=model.save_pretrained,
+            evaluate=(lambda: evaluator(model)) if evaluator is not None else None,
+            metrics=("ndcg@10", "mrr@10", "map"))
 
 
 main = cli(RerankerTrainer, "Fine-tune a reranker (cross-encoder)")

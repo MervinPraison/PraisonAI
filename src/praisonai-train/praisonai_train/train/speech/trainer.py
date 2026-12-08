@@ -270,20 +270,21 @@ class SpeechTrainer:
         from transformers import Seq2SeqTrainer, Seq2SeqTrainingArguments
         from praisonai_train.train.llm.model_compat import warmup_kwargs
         cfg = self.config
+        tl = common.open_timeline(cfg)
+        if tl.finished:
+            return common.finish(tl, cfg)
         if self.model is None:
             self.load_model()
         train_ds, eval_ds = self.load_dataset()
         report = {"model": cfg["model_name"], "train_rows": len(train_ds),
                   "eval_rows": len(eval_ds) if eval_ds is not None else 0,
                   "language": cfg.get("language"), "whisper_task": cfg["whisper_task"]}
-        if eval_ds is not None:
-            report["base"], base_preds = self.score(eval_ds)
-        args = {"output_dir": cfg["output_dir"],
+        args = {**common.checkpoint_args(tl, cfg),
                 "per_device_train_batch_size": int(cfg["per_device_train_batch_size"]),
                 "num_train_epochs": float(cfg["num_train_epochs"]),
                 "max_steps": int(cfg.get("max_steps") or -1),
                 "learning_rate": float(cfg["learning_rate"]), "seed": int(cfg["seed"]),
-                "save_strategy": "no", "report_to": "none", "remove_unused_columns": False,
+                "report_to": "none", "remove_unused_columns": False,
                 "label_names": ["labels"], "logging_steps": int(cfg.get("logging_steps") or 10)}
         args.update(warmup_kwargs(Seq2SeqTrainingArguments, cfg.get("warmup_ratio")))
         args.update(cfg.get("training_kwargs") or {})
@@ -293,18 +294,26 @@ class SpeechTrainer:
             data_collator=SpeechCollator(self.processor, self.processor.feature_extractor
                                          .model_input_names[0], start,
                                          dtype=next(self.model.parameters()).dtype))
-        trainer.train()
-        if eval_ds is not None:
-            report["tuned"], tuned_preds = self.score(eval_ds)
-            report["examples"] = [{"reference": r, "base": b, "tuned": t} for r, b, t in
-                                  list(zip(eval_ds["text"], base_preds, tuned_preds))[:3]]
-        out = common.output_dir(cfg)
-        self.model.save_pretrained(out)
-        self.processor.save_pretrained(out)
-        common.write_report(out, report)
-        common.print_report(report, ("wer", "cer"))
-        common.push_if_asked(self.model, cfg)
-        return report
+
+        def evaluate():  # metrics + the first predictions, for the examples
+            metrics, preds = self.score(eval_ds)
+            return {"metrics": metrics, "preds": list(preds[:3])}
+
+        def finalize(rep):
+            base, tuned = rep.pop("base"), rep.pop("tuned")
+            rep["base"], rep["tuned"] = base["metrics"], tuned["metrics"]
+            rep["examples"] = [{"reference": r, "base": b, "tuned": t} for r, b, t in
+                               zip(eval_ds["text"], base["preds"], tuned["preds"])]
+
+        def save(out):
+            self.model.save_pretrained(out)
+            self.processor.save_pretrained(out)
+
+        has_eval = eval_ds is not None
+        return common.run_stages(tl, cfg, report, fit=lambda: common.fit(trainer, tl),
+                                 save=save, evaluate=evaluate if has_eval else None,
+                                 finalize=finalize if has_eval else None,
+                                 metrics=("wer", "cer"))
 
 
 main = cli(SpeechTrainer, "Fine-tune a speech-to-text model")

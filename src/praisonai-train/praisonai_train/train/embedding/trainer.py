@@ -348,6 +348,9 @@ class EmbeddingTrainer:
 
         from praisonai_train.train.llm.model_compat import warmup_kwargs
         cfg = self.config
+        tl = common.open_timeline(cfg)
+        if tl.finished:
+            return common.finish(tl, cfg)
         model = self.model or self.load_model()
         train_ds, eval_ds = self.load_dataset()
         prompts = resolve_prompts(cfg, getattr(model, "prompts", None),
@@ -365,10 +368,7 @@ class EmbeddingTrainer:
         extra.pop("prompts", None)
         if prompts:
             extra["prompts"] = prompts
-        if evaluator is not None:
-            report["base"] = evaluator(model)
         args = SentenceTransformerTrainingArguments(
-            output_dir=cfg["output_dir"],
             num_train_epochs=float(cfg["num_train_epochs"]),
             max_steps=int(cfg.get("max_steps") or -1),
             per_device_train_batch_size=int(cfg["per_device_train_batch_size"]),
@@ -376,27 +376,23 @@ class EmbeddingTrainer:
             **warmup_kwargs(SentenceTransformerTrainingArguments, cfg.get("warmup_ratio")),
             seed=int(cfg["seed"]),
             batch_sampler=BatchSamplers.NO_DUPLICATES,
-            save_strategy="no",
             report_to="none",
             logging_steps=int(cfg.get("logging_steps") or 10),
-            **extra,
+            **{**common.checkpoint_args(tl, cfg), **extra},
         )
         trainer = SentenceTransformerTrainer(model=model, args=args,
                                              train_dataset=train_ds,
                                              loss=self.build_loss(model))
-        trainer.train()
-        if evaluator is not None:
-            report["tuned"] = evaluator(model)
-        out = common.output_dir(cfg)
-        model.save_pretrained(out)
-        common.write_report(out, report)
-        self._print_report(report)
-        common.push_if_asked(model, cfg)
-        return report
+        return common.run_stages(
+            tl, cfg, report, fit=lambda: common.fit(trainer, tl), save=model.save_pretrained,
+            evaluate=(lambda: evaluator(model)) if evaluator is not None else None,
+            metrics=self.REPORT_METRICS)
 
-    @staticmethod
-    def _print_report(report: Mapping) -> None:
-        common.print_report(report, ("accuracy@1", "ndcg@10", "mrr@10", "recall@10"))
+    REPORT_METRICS = ("accuracy@1", "ndcg@10", "mrr@10", "recall@10")
+
+    @classmethod
+    def _print_report(cls, report: Mapping) -> None:
+        common.print_report(report, cls.REPORT_METRICS)
 
 
 main = cli(EmbeddingTrainer, "Fine-tune an embedding model")
