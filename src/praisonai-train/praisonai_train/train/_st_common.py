@@ -19,8 +19,9 @@ logger = logging.getLogger(__name__)
 
 LOCAL_DATA_EXTENSIONS = (".json", ".jsonl", ".csv", ".parquet")
 
-# Linear layers that are output heads, never LoRA targets.
-HEAD_NAMES = frozenset({"lm_head", "score", "classifier"})
+# Linear layers that are output heads, never LoRA targets (proj_out: Whisper's,
+# tied to the token embeddings).
+HEAD_NAMES = frozenset({"lm_head", "score", "classifier", "proj_out"})
 
 
 def read_config(config_path: str, config: Optional[Mapping], defaults: Mapping,
