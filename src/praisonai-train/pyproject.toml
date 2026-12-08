@@ -53,6 +53,13 @@ llm = [
 vision = [
     "praisonai-train[llm]",
 ]
+# `task: embedding`: sentence-transformers trains it; unsloth (from [llm]) is
+# used when present for FastSentenceTransformer, otherwise plain PyTorch.
+embedding = [
+    "sentence-transformers>=5.0.0",
+    "datasets>=3.4.1",
+    "peft>=0.18.0",
+]
 all = [
     "praisonai-train[llm]",
 ]
