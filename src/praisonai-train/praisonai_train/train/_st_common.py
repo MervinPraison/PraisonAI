@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-from typing import Dict, List, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
 import yaml
 
@@ -174,6 +174,7 @@ def output_dir(config: Mapping) -> str:
 
 def write_report(out: str, report: Mapping) -> str:
     """Write ``eval.json`` into ``out``; returns its path."""
+    os.makedirs(out, exist_ok=True)
     path = os.path.join(out, "eval.json")
     with open(path, "w") as fh:
         json.dump(report, fh, indent=2, default=float)
@@ -196,3 +197,85 @@ def push_if_asked(model, config: Mapping) -> None:
                               token=config.get("hf_token") or None)
         else:
             logger.warning("push_to_hub is set but no hf_model_name/hub_model_id; not pushed.")
+
+
+# -- the run timeline (see timeline.py) ------------------------------------
+def open_timeline(config: Mapping):
+    """The run's :class:`~praisonai_train.train.timeline.Timeline` in ``output_dir``."""
+    from praisonai_train.train.timeline import Timeline
+    return Timeline(config["output_dir"], config)
+
+
+def checkpoint_args(timeline, config: Mapping) -> dict:
+    """TrainingArguments that keep resumable checkpoints in the timeline's
+    folder (every ``save_steps``, default 200, and at the end; the newest
+    ``save_total_limit``, default 2)."""
+    return {"output_dir": timeline.checkpoint_dir, "save_strategy": "steps",
+            "save_steps": int(config.get("save_steps") or 200),
+            "save_total_limit": int(config.get("save_total_limit") or 2)}
+
+
+def fit(trainer, timeline) -> dict:
+    """``trainer.train()`` from the timeline's last checkpoint, if any. With
+    training already finished it only loads the final weights."""
+    ckpt = timeline.last_checkpoint()
+    if ckpt:
+        print(f"Resuming training from {ckpt}")
+    trainer.train(resume_from_checkpoint=ckpt)
+    return {"global_step": int(trainer.state.global_step)}
+
+
+def hub_repo(config: Mapping) -> Optional[str]:
+    """The hub repo to push to: ``hf_model_name``, or ``hub_model_id`` with
+    ``push_to_hub``; None when not asked (or ``push_to_hub: false``)."""
+    if config.get("push_to_hub") is False:
+        return None
+    repo = config.get("hf_model_name") or (config.get("hub_model_id")
+                                           if config.get("push_to_hub") else None)
+    if config.get("push_to_hub") and not repo:
+        logger.warning("push_to_hub is set but no hf_model_name/hub_model_id; not pushed.")
+    return repo
+
+
+def push_folder(out: str, repo: str, config: Mapping) -> dict:
+    """Upload the saved model folder ``out`` (weights, tokenizer, eval.json) to ``repo``."""
+    from huggingface_hub import HfApi
+    api = HfApi(token=config.get("hf_token") or None)
+    api.create_repo(repo, private=bool(config.get("hf_private", True)), exist_ok=True)
+    api.upload_folder(repo_id=repo, folder_path=out)
+    return {"repo": repo}
+
+
+def finish(timeline, config: Mapping) -> dict:
+    """The stored report, pushed once to each hub repo asked for."""
+    repo = hub_repo(config)
+    if repo:
+        timeline.run(f"push:{repo}", lambda: push_folder(output_dir(config), repo, config))
+    return timeline.result("report")
+
+
+def run_stages(timeline, config: Mapping, report: dict, *, fit: Callable[[], Any],
+               save: Callable[[str], Any], evaluate: Optional[Callable[[], Any]] = None,
+               finalize: Optional[Callable[[dict], Any]] = None,
+               metrics: Sequence[str] = ()) -> dict:
+    """The shared timeline: base eval -> train -> tuned eval -> save -> report -> push.
+
+    Each section runs once (see Timeline.run). ``fit()`` trains, resuming from
+    the last checkpoint, and is called again to bring the trained weights back
+    when a later section still has to run. ``evaluate()`` returns JSON metrics
+    on the held-out rows, ``save(out)`` writes the model, ``finalize(report)``
+    shapes the report before it is written.
+    """
+    if evaluate is not None:
+        report["base"] = timeline.run("base_eval", evaluate)
+    report["train"] = timeline.run("train", fit, restore=lambda _: fit())
+    if evaluate is not None:
+        report["tuned"] = timeline.run("tuned_eval", evaluate)
+    out = output_dir(config)
+    timeline.run("save", lambda: save(out) and None)
+    if finalize is not None:
+        finalize(report)
+    write_report(out, report)
+    print_report(report, metrics)
+    timeline.run("report", lambda: report)
+    return finish(timeline, config)
