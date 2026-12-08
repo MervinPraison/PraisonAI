@@ -399,6 +399,63 @@ def _lazy_import_training_deps():
         ) from e
 
 #####################################
+# Row shapes -> one conversation
+#####################################
+# ShareGPT speaker names, as unsloth's standardize_sharegpt maps them.
+_SHAREGPT_ROLES = {"system": "system", "human": "user", "user": "user",
+                   "gpt": "assistant", "assistant": "assistant", "model": "assistant",
+                   "bot": "assistant", "tool": "tool"}
+
+
+def alpaca_conversation(instruction, input_text, output):
+    """The two-turn chat an Alpaca row (instruction / input / output) trains as."""
+    input_text = input_text or ""
+    user = (instruction or "") + (f"\nInput: {input_text}" if input_text.strip() != "" else "")
+    return [{"role": "user", "content": user},
+            {"role": "assistant", "content": output or ""}]
+
+
+def standard_turns(convo):
+    """ShareGPT ``{from, value}`` turns as ``{role, content}`` (others unchanged)."""
+    turns = []
+    for turn in convo or []:
+        if not isinstance(turn, dict):
+            continue
+        if "role" in turn:
+            turns.append({"role": turn["role"], "content": turn.get("content")})
+        elif "from" in turn:
+            role = _SHAREGPT_ROLES.get(str(turn["from"]).lower(), turn["from"])
+            turns.append({"role": role, "content": turn.get("value")})
+    return turns
+
+
+def row_conversation(row):
+    """One dataset row as the chat the trainer formats it into.
+
+    Chat rows (``messages`` / ``conversations``, OpenAI or ShareGPT keys),
+    Alpaca rows (``instruction`` / ``input`` / ``output``) and prompt/response
+    rows (``prompt`` + ``response`` or ``completion``; the prompt may itself
+    be a list of turns). Returns [] for a row of no known shape.
+    """
+    for key in ("messages", "conversations"):
+        if isinstance(row.get(key), list):
+            return standard_turns(row[key])
+    if "instruction" in row:
+        return alpaca_conversation(row.get("instruction"), row.get("input"), row.get("output"))
+    if "prompt" in row:
+        answer = row.get("response", row.get("completion"))
+        prompt = row["prompt"]
+        turns = standard_turns(prompt) if isinstance(prompt, list) \
+            else [{"role": "user", "content": prompt}]
+        if isinstance(answer, list):
+            return turns + standard_turns(answer)
+        if answer is not None:
+            turns.append({"role": "assistant", "content": answer})
+        return turns
+    return []
+
+
+#####################################
 # Step 1: Formatting Raw Conversations
 #####################################
 def formatting_prompts_func(examples, tokenizer, template_kwargs=None):
@@ -453,10 +510,7 @@ def formatting_prompts_func(examples, tokenizer, template_kwargs=None):
         # If any field is missing, replace with empty string.
         for ins, inp, out in zip(instructions, inputs_list, outputs_list):
             # Create a conversation-like structure.
-            convo = [
-                {"role": "user", "content": ins + (f"\nInput: {inp}" if inp.strip() != "" else "")},
-                {"role": "assistant", "content": out}
-            ]
+            convo = alpaca_conversation(ins, inp, out)
             try:
                 formatted = tokenizer.apply_chat_template(
                     convo,
@@ -1645,6 +1699,18 @@ class TrainModel:
         self.processor = tokenizer_or_processor if tok is not tokenizer_or_processor else None
         self.hf_tokenizer = tok
         disable_router_logits(model)
+        return self
+
+    def use_training_template(self):
+        """Give a reloaded BASE model the chat template training used.
+
+        A saved fine-tune carries the switched template; the base checkpoint
+        does not, so without this a base-vs-tuned comparison would also
+        compare two prompt formats.
+        """
+        chat_template = self.config.get("chat_template")
+        if not wants_own_template(chat_template):
+            self.hf_tokenizer = get_chat_template(self.hf_tokenizer, chat_template=chat_template)
         return self
 
     def prepare_for_inference(self):
