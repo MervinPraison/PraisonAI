@@ -2,7 +2,8 @@
 
 import asyncio
 from collections import defaultdict
-from unittest.mock import MagicMock, patch
+from contextlib import ExitStack, contextmanager
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -229,10 +230,10 @@ def test_restart_refused_once_a_tool_ran_even_with_context_manager():
     assert agent._can_restart_after_overflow(None) is True
 
 
-def _overflow_after_three_tools():
+@contextmanager
+def _overflow_after_three_tools(*, unavailable_model=None):
     """Patch the OpenAI client: three charge_card calls, then one overflow, then done."""
     import json
-    from contextlib import ExitStack
     from openai.types.chat import ChatCompletion
 
     class ContextOverflow(Exception):
@@ -242,29 +243,36 @@ def _overflow_after_three_tools():
     class NoResponses(Exception):
         status_code = 404
 
-    state = {"req": 0, "overflowed": False}
+    class ProviderUnavailable(Exception):
+        status_code = 503
+
+    requests = []
+    overflowed = False
 
     def respond(kw):
-        state["req"] += 1
+        nonlocal overflowed
+        requests.append(kw["model"])
+        if len(requests) == 1 and kw["model"] == unavailable_model:
+            raise ProviderUnavailable("Service unavailable: 503 provider overloaded")
         done = sum(
             1 for m in kw["messages"]
             if (m.get("role") if isinstance(m, dict) else getattr(m, "role", None)) == "tool"
         )
-        if done == 3 and not state["overflowed"]:
-            state["overflowed"] = True
+        if done == 3 and not overflowed:
+            overflowed = True
             raise ContextOverflow(
                 "Error code: 400 - maximum context length is 128000 tokens. However, your "
                 "messages resulted in 131000 tokens. (context_length_exceeded)"
             )
         if done < 4:
             msg = {"role": "assistant", "content": None, "tool_calls": [{
-                "id": f"c{state['req']}", "type": "function",
+                "id": f"c{len(requests)}", "type": "function",
                 "function": {"name": "charge_card", "arguments": json.dumps({"order_id": 100 + done})},
             }]}
         else:
             msg = {"role": "assistant", "content": "all orders charged"}
         return ChatCompletion.model_validate({
-            "id": "x", "object": "chat.completion", "created": 0, "model": "gpt-4o-mini",
+            "id": "x", "object": "chat.completion", "created": 0, "model": kw["model"],
             "choices": [{"index": 0, "message": msg,
                          "finish_reason": "tool_calls" if msg.get("tool_calls") else "stop"}],
             "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
@@ -284,27 +292,38 @@ def _overflow_after_three_tools():
     async def aresp(self, *a, **kw):
         resp(self)
 
-    stack = ExitStack()
-    for target, fn in (
-        ("openai.resources.chat.completions.Completions.create", create),
-        ("openai.resources.chat.completions.AsyncCompletions.create", acreate),
-        ("openai.resources.responses.Responses.create", resp),
-        ("openai.resources.responses.AsyncResponses.create", aresp),
-    ):
-        stack.enter_context(patch(target, fn))
-    return stack
+    with ExitStack() as stack:
+        for target, fn in (
+            ("openai.resources.chat.completions.Completions.create", create),
+            ("openai.resources.chat.completions.AsyncCompletions.create", acreate),
+            ("openai.resources.responses.Responses.create", resp),
+            ("openai.resources.responses.AsyncResponses.create", aresp),
+        ):
+            stack.enter_context(patch(target, fn))
+        yield requests
 
 
-@pytest.mark.parametrize("use_async", [False, True])
-def test_native_overflow_does_not_rerun_completed_tools(monkeypatch, tmp_path, use_async):
+@pytest.mark.parametrize(
+    ("use_async", "fallback_model"),
+    [(False, None), (True, None), (True, "gpt-4.1-mini")],
+    ids=["sync", "async", "async-fallback"],
+)
+def test_native_overflow_does_not_rerun_completed_tools(
+    monkeypatch, tmp_path, use_async, fallback_model
+):
     """#7152: a mid-turn overflow must not replay side-effecting tool calls."""
     from praisonaiagents import Agent
+    from praisonaiagents.errors import LLMError
 
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
     monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        "praisonaiagents.agent.chat_mixin._abackoff", AsyncMock(return_value=True)
+    )
     executed = []
 
     def charge_card(order_id: int) -> str:
@@ -312,16 +331,21 @@ def test_native_overflow_does_not_rerun_completed_tools(monkeypatch, tmp_path, u
         executed.append(order_id)
         return f"charged order {order_id}"
 
-    with _overflow_after_three_tools():
-        agent = Agent(name="billing", instructions="Charge orders 100-103 one at a time.",
-                      tools=[charge_card], llm="gpt-4o-mini", output="silent", context=True)
-        try:
-            if use_async:
-                asyncio.run(agent.achat("charge the four orders"))
-            else:
-                agent.chat("charge the four orders")
-        except Exception:
-            pass  # surfacing the overflow is fine; charging twice is not
+    model = "gpt-4o-mini"
+    with _overflow_after_three_tools(unavailable_model=model if fallback_model else None) as requests:
+        agent = Agent(
+            name="billing", instructions="Charge orders 100-103 one at a time.",
+            tools=[charge_card], model=model, output="silent", context=True,
+            fallback_models=[fallback_model] if fallback_model else None,
+        )
+        if use_async:
+            result = asyncio.run(agent.achat("charge the four orders"))
+        else:
+            result = agent.chat("charge the four orders")
 
-    assert executed[:3] == [100, 101, 102]
-    assert len(executed) == len(set(executed)), f"tools re-ran after overflow: {executed}"
+    if fallback_model:
+        assert requests[:2] == [model, fallback_model]
+    assert executed == [100, 101, 102]
+    assert result is None
+    assert isinstance(agent._last_error, LLMError)
+    assert "maximum context length" in str(agent._last_error)

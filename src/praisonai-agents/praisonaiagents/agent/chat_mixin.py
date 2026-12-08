@@ -3452,6 +3452,7 @@ Your Role: {self.role}"""
                         stream_callback, emit_events, _retry_depth + 1, _fallback_index + 1,
                         cancel_token=cancel_token,
                         _sync_rate_limit=_sync_rate_limit,
+                        _tool_runs_at_start=_tool_runs_at_start,
                     )
             else:
                 logger.warning(f"[{self.name}] {classification.user_message} (no more fallback models available)")
