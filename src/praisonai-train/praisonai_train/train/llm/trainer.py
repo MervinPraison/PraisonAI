@@ -1934,36 +1934,40 @@ class TrainModel:
         if not target:
             return None
         method = self.config.get("save_method", "merged_16bit")
-        self._merge_preflight(method, target)
+        budget = self._merge_preflight(method, target)
         _debug(f"DEBUG: writing {method} weights to {target}")
         self.model.save_pretrained_merged(
-            target, self._saver(), save_method=method)
+            target, self._saver(), save_method=method, **budget)
         print(f"Merged model written to {target}")
         return target
 
     def save_model_merged(self):
         from huggingface_hub.utils import HfHubHTTPError
         repo = self.config["hf_model_name"]
-        self._merge_preflight(self.config.get("save_method", "merged_16bit"))
+        budget = self._merge_preflight(self.config.get("save_method", "merged_16bit"))
         self._clean_local_repo_dir()
         try:
             self.model.push_to_hub_merged(
                 repo,
                 self._saver(),
                 save_method=self.config.get("save_method", "merged_16bit"),
+                **budget,
                 **self.hub_push_kwargs()
             )
         except HfHubHTTPError as exc:
             self._raise_hf_push_error(exc, repo)
 
     def _merge_preflight(self, method, target_dir=None):
-        """Before a 16-bit merge: refuse when RAM (or the target disk) is short.
+        """Before a 16-bit merge: refuse when the target disk is short, and keep
+        unsloth's RAM budget inside the container. Returns extra save kwargs.
 
         A merge beside a training job once pushed a pod over its memory limit
-        and training was killed without a traceback.
+        and training was killed without a traceback: unsloth sized its RAM
+        budget from the host, not the pod. It streams the merge and spills the
+        rest to disk, so short RAM is a slower merge, not a refusal.
         """
         if str(method) != "merged_16bit":
-            return
+            return {}
         from .. import _export_preflight as pre
         model_bytes = pre.model_bytes_16bit(
             getattr(self, "model", None),
@@ -1976,10 +1980,18 @@ class TrainModel:
                     f"Not enough disk for the 16-bit merge: needs ~{model_bytes / pre.GB:.1f} GB, "
                     f"{free / pre.GB:.1f} GB free on '{os.path.abspath(str(target_dir))}'. "
                     "Free space or set merged_save_dir to a bigger volume.")
-        if self._flag(self.config.get("export_check_memory"), default=True):
-            for warning in pre.check_merge_memory(
-                    model_bytes, pre.memory_info(), pre.gpu_processes()):
-                print(f"WARNING: {warning}")
+        if not self._flag(self.config.get("export_check_memory"), default=True):
+            return {}
+        info = pre.memory_info()
+        for warning in pre.check_merge_memory(model_bytes, info, pre.gpu_processes(),
+                                              refuse=False):
+            print(f"WARNING: {warning}")
+        fraction = pre.merge_ram_fraction(info)
+        if fraction is None:
+            return {}
+        print(f"NOTE: the merge's RAM budget is set to the container's headroom "
+              f"({info.available / pre.GB:.1f} GB); the rest is written to disk.")
+        return {"maximum_memory_usage": fraction}
 
     # ---------------------------------------------------------------- GGUF export
     def _gguf_preflight(self, target_dir):
