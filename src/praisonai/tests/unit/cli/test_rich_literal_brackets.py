@@ -67,20 +67,26 @@ def test_printed_cli_literals(module, literals):
             assert literal in output.getvalue(), f"{module}:{msg.lineno}"
 
 
-@pytest.mark.parametrize("extraction_fails", [False, True], ids=["success", "fallback"])
-def test_metrics_json_is_plain_text(monkeypatch, capsys, extraction_fails):
+@pytest.mark.parametrize(
+    "failure", [None, "extraction", "serialization"],
+    ids=["success", "extraction-fallback", "serialization-fallback"],
+)
+def test_metrics_json_is_plain_text(monkeypatch, capsys, failure):
     import praisonaiagents
     from praisonai.cli.features.metrics import MetricsHandler
     from praisonai.cli.main import PraisonAI
 
-    detail = "unexpected field [name] and [/bold]"
     agent = Mock()
     agent.start.return_value = "done"
     monkeypatch.setattr(praisonaiagents, "Agent", Mock(return_value=agent))
     model = "provider/model[variant]"
     extract_metrics = Mock(return_value={"model": model, "llm_calls": 1})
-    if extraction_fails:
+    if failure == "extraction":
+        detail = "unexpected field [name] and [/bold]"
         extract_metrics.side_effect = RuntimeError(detail)
+    elif failure == "serialization":
+        detail = "Object of type object is not JSON serializable"
+        extract_metrics.return_value["model"] = object()
     monkeypatch.setattr(MetricsHandler, "extract_metrics_from_agent", extract_metrics)
     app = PraisonAI()
     app.args = Namespace(metrics_json=True, quiet=2, no_rules=True, llm=None)
@@ -88,12 +94,12 @@ def test_metrics_json_is_plain_text(monkeypatch, capsys, extraction_fails):
     assert app.handle_direct_prompt("hello") == "done"
 
     captured = capsys.readouterr()
-    if extraction_fails:
+    if failure:
         assert f"[metrics-json] warning: could not extract metrics: {detail}" in captured.err
     assert json.loads(captured.out.splitlines()[-1]) == {
         "cost_usd": 0.0,
         "tokens_in": 0,
         "tokens_out": 0,
-        "model": "unknown" if extraction_fails else model,
-        "request_count": 0 if extraction_fails else 1,
+        "model": "unknown" if failure else model,
+        "request_count": 0 if failure else 1,
     }
