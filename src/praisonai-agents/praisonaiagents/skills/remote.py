@@ -64,8 +64,8 @@ def _catalog_skill_dirs(repository: Path) -> Iterator[Path]:
     """Yield skills under a remote repository's top-level ``skills/`` directory."""
     from .parser import find_skill_md
 
-    # Filesystem entries are literal paths. Resolve the cache alias once so
-    # validation and reading use the same versioned tree.
+    # Validate each entry against one checkout and return the original
+    # path so long-lived managers keep using the current cache alias.
     try:
         root = repository.resolve()
         catalog = (root / "skills").resolve()
@@ -83,9 +83,26 @@ def _catalog_skill_dirs(repository: Path) -> Iterator[Path]:
             if manifest is not None:
                 resolved_manifest = manifest.resolve()
                 if resolved_manifest.is_relative_to(root) and resolved_manifest.is_file():
-                    yield skill
+                    yield repository / "skills" / child.name
         except (OSError, RuntimeError):
             continue
+
+
+def _validate_catalog_links(checkout: Path) -> None:
+    """Ensure a newly published catalog cannot repoint a cached skill outside it."""
+    root = checkout.resolve()
+    catalog = root / "skills"
+
+    def check_link(path: Path) -> None:
+        if path.is_symlink() and (
+            path.readlink().is_absolute() or not path.resolve().is_relative_to(root)
+        ):
+            raise ValueError(f"Remote skill catalog link must stay within the checkout: {path.relative_to(root)}")
+
+    check_link(catalog)
+    for directory, dirs, files in os.walk(catalog):
+        for name in dirs + files:
+            check_link(Path(directory) / name)
 
 
 class GitRemoteSkillSource:
@@ -160,6 +177,8 @@ class GitRemoteSkillSource:
                 if not versioned.exists():
                     shutil.rmtree(clone_path / ".git", ignore_errors=True)
                     self._publish_snapshot(clone_path, versioned)
+                else:
+                    _validate_catalog_links(versioned)
                 self._point_current(current, versioned)
                 self._prune_old(base, keep=versioned.name)
             return [current]
@@ -189,6 +208,7 @@ class GitRemoteSkillSource:
         ) as directory:
             staging = Path(directory) / versioned.name
             shutil.move(str(src), str(staging))
+            _validate_catalog_links(staging)
             os.replace(staging, versioned)
 
     def _point_current(self, current: Path, versioned: Path) -> None:

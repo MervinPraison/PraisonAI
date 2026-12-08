@@ -123,7 +123,7 @@ class TestFetchRemoteSkillDirs:
 
         sources = [_FakeSource(primary), _FakeSource(second)]
         dirs = fetch_remote_skill_dirs(sources, cache_dir=cache)
-        assert dirs == [(catalog / "valid").resolve()]
+        assert dirs == [catalog / "valid"]
         assert [skill.name for skill in discovery.discover_skills()] == ["valid"]
 
 
@@ -143,10 +143,14 @@ class TestGitRemoteSkillSource:
             [str(d) for d in dirs], include_defaults=False)}
         assert "remote-skill" in names
 
-    def test_discovers_catalog_on_sync_and_from_offline_cache(self, tmp_path, isolated_skill_cache):
+    @pytest.mark.parametrize("copy_cache", [False, True], ids=["default-cache", "copy-cache"])
+    def test_refreshes_catalog_in_a_running_agent(self, tmp_path, isolated_skill_cache, copy_cache, request):
+        from praisonaiagents import Agent, SkillsConfig
         from praisonaiagents.skills import discovery
         from praisonaiagents.skills.remote import GitRemoteSkillSource, fetch_remote_skill_dirs
 
+        if copy_cache:
+            request.getfixturevalue("without_symlinks")
         repo = _make_git_repo(tmp_path, "portable-skill")
         collection = repo / "skills"
         collection.mkdir()
@@ -161,17 +165,63 @@ class TestGitRemoteSkillSource:
         source = GitRemoteSkillSource(_bundle(repo))
         dirs = fetch_remote_skill_dirs([source], cache_dir=cache)
         assert {s.name for s in discovery.discover_skills(dirs, include_defaults=False)} == expected
+        agent = Agent(instructions="Use a skill", skills=SkillsConfig(auto_discover=True))
+        assert "portable-skill" in agent.get_skills_prompt()
+        manager = agent.skill_manager
 
         shutil.rmtree(collection / "portable-skill")
+        _make_skill(collection / "new-skill", "new-skill")
         _git(["add", "-A"], repo)
-        _git(["commit", "-m", "remove a catalog skill"], repo)
-        Path(source.url).unlink()
+        _git(["commit", "-m", "replace a catalog skill"], repo)
         _bundle(repo)
-        assert {s.name for s in discovery.discover_skills(sources=[source])} == {"second-skill"}
+        after_refresh = {"second-skill", "new-skill"}
+        assert {s.name for s in discovery.discover_skills(sources=[source])} == after_refresh
+        assert manager.get_instructions("second-skill") == "# second-skill"
 
+        changes = manager.reload()
+        assert changes["added"] == ["new-skill"]
+        assert changes["removed"] == ["portable-skill"]
+        assert agent.skill_manager is manager
+        assert "portable-skill" not in agent.get_skills_prompt()
+        assert "new-skill" in agent.get_skills_prompt()
+
+        manifest = collection / "second-skill" / "skill.md"
+        manifest.write_text(manifest.read_text() + "\nUpdated instructions.\n")
+        _git(["commit", "-am", "update catalog instructions"], repo)
+        _bundle(repo)
+        assert {s.name for s in discovery.discover_skills(sources=[source])} == after_refresh
+        assert "second-skill" in manager.reload()["changed"]
+        assert "Updated instructions." in manager.get_instructions("second-skill")
         Path(source.url).unlink()
-        assert {s.name for s in discovery.discover_skills(sources=[source])} == {"second-skill"}
-        assert {s.name for s in discovery.discover_skills()} == {"second-skill"}
+        assert {s.name for s in discovery.discover_skills(sources=[source])} == after_refresh
+        assert {s.name for s in discovery.discover_skills()} == after_refresh
+
+    @pytest.mark.skipif(os.name == "nt", reason="Git may check out symlinks as plain files on Windows")
+    def test_catalog_link_validation_preserves_last_good_snapshot(self, tmp_path, isolated_skill_cache):
+        from praisonaiagents.skills.discovery import discover_skills
+        from praisonaiagents.skills.remote import GitRemoteSkillSource
+
+        repo = _make_git_repo(tmp_path, "portable-skill")
+        catalog = repo / "skills"
+        catalog.mkdir()
+        skill = catalog / "portable-skill"
+        (repo / "portable-skill").rename(skill)
+        _git(["add", "-A"], repo)
+        _git(["commit", "-m", "add skill catalog"], repo)
+        source = GitRemoteSkillSource(_bundle(repo))
+        assert [s.name for s in discover_skills(sources=[source])] == ["portable-skill"]
+        base = source._cache_base(isolated_skill_cache)
+        snapshot, = (path for _, path in source._snapshots(base))
+
+        manifest = skill / "SKILL.md"
+        manifest.unlink()
+        manifest.symlink_to(tmp_path / "external.md")
+        _git(["add", "-A"], repo)
+        _git(["commit", "-m", "change catalog manifest"], repo)
+        _bundle(repo)
+
+        assert [s.name for s in discover_skills(sources=[source])] == ["portable-skill"]
+        assert [path for _, path in source._snapshots(base)] == [snapshot]
 
     def test_offline_fallback_to_cache(self, tmp_path):
         from praisonaiagents.skills.remote import GitRemoteSkillSource
