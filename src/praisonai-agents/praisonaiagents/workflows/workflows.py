@@ -2255,17 +2255,18 @@ class AgentFlow:
                             output = str(result)
                             
                     elif step.agent:
-                        # Direct agent with tools
+                        # An included workflow can run inside an existing branch.
+                        agent = _branch_agent(step.agent)
                         # Propagate context management to existing agent if workflow has it enabled
-                        if self.context and hasattr(step.agent, '_context_manager_initialized'):
-                            if not step.agent._context_manager_initialized:
-                                step.agent._context_param = self.context
+                        if self.context and hasattr(agent, '_context_manager_initialized'):
+                            if not agent._context_manager_initialized:
+                                agent._context_param = self.context
                             # Share session deduplication cache for cross-agent deduplication
                             if self._session_dedup_cache:
-                                step.agent._session_dedup_cache = self._session_dedup_cache
+                                agent._session_dedup_cache = self._session_dedup_cache
                                 # Also set on existing context manager if already initialized
-                                if step.agent._context_manager and hasattr(step.agent._context_manager, '_session_cache'):
-                                    step.agent._context_manager._session_cache = self._session_dedup_cache
+                                if agent._context_manager and hasattr(agent._context_manager, '_session_cache'):
+                                    agent._context_manager._session_cache = self._session_dedup_cache
                         
                         # Substitute variables in action
                         action = step.action or input
@@ -2280,11 +2281,11 @@ class AgentFlow:
                             action = f"{action}\n\nPrevious attempt feedback: {validation_feedback}"
                         
                         # Check if this is a specialized agent (AudioAgent, VideoAgent, ImageAgent, OCRAgent)
-                        agent_class_name = step.agent.__class__.__name__
+                        agent_class_name = agent.__class__.__name__
                         if agent_class_name in ('AudioAgent', 'VideoAgent', 'ImageAgent', 'OCRAgent', 'DeepResearchAgent'):
                             # Use specialized agent dispatch
                             output = self._execute_specialized_agent(
-                                step.agent, agent_class_name, action, step, all_variables, stream,
+                                agent, agent_class_name, action, step, all_variables, stream,
                                 previous_output=previous_output, task_input=input,
                             )
                         else:
@@ -2303,11 +2304,11 @@ class AgentFlow:
                             
                             # Pass tool_choice from YAML if specified (auto, required, none)
                             # This forces the LLM to use tools when tool_choice='required'
-                            yaml_tool_choice = getattr(step.agent, '_yaml_tool_choice', None)
+                            yaml_tool_choice = getattr(agent, '_yaml_tool_choice', None)
                             if yaml_tool_choice:
                                 chat_kwargs["tool_choice"] = yaml_tool_choice
                             
-                            output = step.agent.chat(action, **chat_kwargs)
+                            output = agent.chat(action, **chat_kwargs)
                             
                             # Parse JSON output if output_json was requested and output is a string
                             if chat_kwargs.get("output_json") and output and isinstance(output, str):

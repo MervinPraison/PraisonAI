@@ -238,6 +238,34 @@ class TestMultiStepLoopExecution:
         assert histories == [["shared prior context"], ["shared prior context"]]
         assert agent.chat_history == [baseline]
 
+    def test_include_uses_enclosing_parallel_item_history(self, monkeypatch):
+        from praisonaiagents import Agent
+        from praisonaiagents.workflows.workflows import Include, Loop, Task, Workflow
+
+        histories = {}
+
+        def chat(self, prompt, **kwargs):
+            action = prompt.split("\n\n", 1)[0]
+            histories[action] = [message["content"] for message in self.chat_history]
+            self.chat_history.append({"role": "user", "content": action})
+            return "processed"
+
+        monkeypatch.setattr(Agent, "chat", chat)
+        agent = Agent(name="reviewer", instructions="Review each item.", output="silent")
+        include = Include(workflow=Workflow(steps=[Task(agent=agent, action="review {{group}} {{item}}")]))
+        outer = Loop(
+            steps=[Task(agent=agent, action="prepare {{group}}"), Loop(step=include, over="items")],
+            over="groups", var_name="group", parallel=True, max_workers=1,
+        )
+        Workflow(steps=[outer], variables={"groups": ["a", "b"], "items": ["first", "second"]}).start("review")
+
+        assert histories == {
+            "prepare a": [], "prepare b": [],
+            "review a first": ["prepare a"], "review a second": ["prepare a"],
+            "review b first": ["prepare b"], "review b second": ["prepare b"],
+        }
+        assert agent.chat_history == []
+
     def test_sequential_loop_keeps_explicit_session_history(self, monkeypatch):
         from praisonaiagents import Agent, MemoryConfig
         from praisonaiagents.workflows.workflows import Loop, Task, Workflow
