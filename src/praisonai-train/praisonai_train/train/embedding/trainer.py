@@ -98,6 +98,48 @@ def ir_eval_inputs(anchors: Sequence[str], positives: Sequence[str]):
     return queries, corpus, relevant
 
 
+# The model's own prompt names (config_sentence_transformers.json "prompts")
+# for each side of a pair, first match wins.
+_QUERY_PROMPT_NAMES = ("query", "search_query", "question")
+_DOC_PROMPT_NAMES = ("document", "passage", "corpus", "search_document", "text")
+_ROLE_ALIASES = {"query": "anchor", "document": "positive", "passage": "positive"}
+
+
+def resolve_prompts(config: Mapping, model_prompts: Optional[Mapping] = None,
+                    columns: Sequence[str] = ("anchor", "positive", "negative")) -> Dict[str, str]:
+    """Prompt text per dataset column, for training AND both evals.
+
+    Many retrieval models expect an instruction in front of the text
+    (Qwen3-Embedding's "Instruct: ...\nQuery:", EmbeddingGemma's
+    "task: search result | query: "). Training or scoring without them
+    under-rates the base model and overstates the gain. By default the
+    model's own ``query`` prompt goes on anchors and its ``document`` prompt
+    on positives/negatives. ``prompts:`` overrides per column (a prompt name
+    of the model, or literal text); ``prompts: false`` turns them off.
+    """
+    model_prompts = dict(model_prompts or {})
+    given = config.get("prompts")
+    if given is None:
+        given = (config.get("training_kwargs") or {}).get("prompts")
+    if given is False:
+        return {}
+    if isinstance(given, Mapping):
+        out = {}
+        for role, value in given.items():
+            role = _ROLE_ALIASES.get(str(role), str(role))
+            text = model_prompts.get(value, value) if isinstance(value, str) else None
+            if text:
+                out[role] = text
+        return {r: t for r, t in out.items() if r in columns}
+
+    def first(names):
+        return next((model_prompts[n] for n in names if model_prompts.get(n)), None)
+
+    query, doc = first(_QUERY_PROMPT_NAMES), first(_DOC_PROMPT_NAMES)
+    out = {"anchor": query, "positive": doc, "negative": doc}
+    return {r: t for r, t in out.items() if t and r in columns}
+
+
 class EmbeddingTrainer:
     """Reads the same config.yaml as the LLM trainer, with ``task: embedding``."""
 
@@ -167,12 +209,16 @@ class EmbeddingTrainer:
             loss = losses.MatryoshkaLoss(model, loss, matryoshka_dims=dims)
         return loss
 
-    def build_evaluator(self, eval_ds):
+    def build_evaluator(self, eval_ds, prompts: Optional[Mapping] = None):
         if eval_ds is None:
             return None
         from sentence_transformers.evaluation import InformationRetrievalEvaluator
+        prompts = prompts or {}
         q, c, rel = ir_eval_inputs(eval_ds["anchor"], eval_ds["positive"])
+        # Same prompts for the base and the tuned score, so the change is fair.
         return InformationRetrievalEvaluator(q, c, rel, name="eval",
+                                             query_prompt=prompts.get("anchor"),
+                                             corpus_prompt=prompts.get("positive"),
                                              show_progress_bar=False)
 
     # -- run --------------------------------------------------------------
@@ -183,9 +229,18 @@ class EmbeddingTrainer:
         cfg = self.config
         model = self.model or self.load_model()
         train_ds, eval_ds = self.load_dataset()
-        evaluator = self.build_evaluator(eval_ds)
+        prompts = resolve_prompts(cfg, getattr(model, "prompts", None),
+                                  train_ds.column_names)
+        evaluator = self.build_evaluator(eval_ds, prompts)
         report = {"model": cfg["model_name"], "train_rows": len(train_ds),
-                  "eval_rows": len(eval_ds) if eval_ds is not None else 0}
+                  "eval_rows": len(eval_ds) if eval_ds is not None else 0,
+                  "prompts": prompts}
+        if prompts:
+            print("Prompts: " + ", ".join(f"{k}={v!r}" for k, v in prompts.items()))
+        extra = dict(cfg.get("training_kwargs") or {})
+        extra.pop("prompts", None)
+        if prompts:
+            extra["prompts"] = prompts
         if evaluator is not None:
             report["base"] = evaluator(model)
         args = SentenceTransformerTrainingArguments(
@@ -200,7 +255,7 @@ class EmbeddingTrainer:
             save_strategy="no",
             report_to="none",
             logging_steps=int(cfg.get("logging_steps") or 10),
-            **dict(cfg.get("training_kwargs") or {}),
+            **extra,
         )
         trainer = SentenceTransformerTrainer(model=model, args=args,
                                              train_dataset=train_ds,
