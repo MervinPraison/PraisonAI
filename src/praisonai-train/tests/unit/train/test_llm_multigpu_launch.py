@@ -226,3 +226,16 @@ def test_refusal_reaches_the_cli_as_a_clean_error(tmp_path, monkeypatch):
     assert res.exit_code == 1, (res.exit_code, repr(res.exception), res.output)
     assert not isinstance(res.exception, ValueError), repr(res.exception)
     assert "at least 2 GPUs" in res.output
+
+
+def test_torchrun_wraps_the_trainer_with_its_config(monkeypatch, tmp_path):
+    monkeypatch.setattr(launch_mod.importlib.util, "find_spec", lambda name: object())
+    monkeypatch.setattr(launch_mod, "_conda_env_ready", lambda: False)
+    monkeypatch.setattr(launch_mod, "visible_gpu_count", lambda: 2)
+    monkeypatch.setattr(launch_mod, "_mig_in_use", lambda: False)
+    cfg = tmp_path / "praisonai-train-config.yaml"
+    with patch.object(launch_mod, "_stream") as stream:
+        launch_mod.launch({"model_name": "m", "num_gpus": 2}, config_path=cfg)
+    command = stream.call_args.args[0]
+    assert command[2:6] == ["-m", "torch.distributed.run", "--standalone", "--nproc-per-node=2"]
+    assert command[-5:] == ["-m", "praisonai_train.train.llm.trainer", "train", "--config", str(cfg)]
