@@ -125,8 +125,10 @@ def test_missing_hf_token_raises_friendly(monkeypatch):
         _valid_config(huggingface_save=True, hf_model_name="me/model"),
         monkeypatch,
     )
-    with pytest.raises(ValueError, match="no credentials were found"):
+    with pytest.raises(ValueError, match="no credentials were found") as e:
         obj.validate_config()
+    # huggingface_hub >= 1.0 installs only the `hf` command.
+    assert "hf auth login" in str(e.value) and "huggingface-cli" not in str(e.value)
 
 
 def test_bad_quantization_raises_friendly(monkeypatch):
@@ -161,7 +163,7 @@ def test_low_disk_raises_friendly(monkeypatch):
 
 
 def test_cached_hf_login_accepted(monkeypatch):
-    """A cached `huggingface-cli login` (no env token) must NOT be rejected."""
+    """A cached `hf auth login` (no env token) must NOT be rejected."""
     monkeypatch.delenv("HF_TOKEN", raising=False)
     monkeypatch.delenv("HUGGING_FACE_HUB_TOKEN", raising=False)
     monkeypatch.setattr(

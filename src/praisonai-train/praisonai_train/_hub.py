@@ -86,7 +86,7 @@ def raise_hf_push_error(exc, repo):
     if status == 401:
         raise RuntimeError(
             f"Hugging Face rejected the credentials for '{repo}' (401). Run "
-            "`huggingface-cli login`, or set HF_TOKEN to a token with write access."
+            "`hf auth login`, or set HF_TOKEN to a token with write access."
         ) from exc
     if status == 403:
         raise RuntimeError(
