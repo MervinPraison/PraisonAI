@@ -212,7 +212,9 @@ _BRANCH_AGENTS: "contextvars.ContextVar[Optional[dict]]" = contextvars.ContextVa
 )
 
 
-def _step_agents(step: Any, _seen: Optional[set] = None) -> List[Any]:
+def _step_agents(
+    step: Any, _seen: Optional[set] = None, *, include_composed: bool = False,
+) -> List[Any]:
     """Return every Agent a step runs on, including inside nested patterns."""
     seen = set() if _seen is None else _seen
     if step is None or id(step) in seen:
@@ -231,9 +233,15 @@ def _step_agents(step: Any, _seen: Optional[set] = None) -> List[Any]:
         children = [step.then_steps, step.else_steps]
     elif isinstance(step, (Parallel, Loop, Repeat)):
         children = [getattr(step, "step", None), getattr(step, "steps", None)]
+    # Sequential scopes can follow composed calls without changing which
+    # agents are cloned by the existing parallel dispatch.
+    elif include_composed and isinstance(step, Discussion):
+        children = step.agents
+    elif include_composed and isinstance(step, Include) and isinstance(step.workflow, AgentFlow):
+        children = [step.workflow.steps]
     else:
         return []
-    return [a for child in children for a in _step_agents(child, seen)]
+    return [a for child in children for a in _step_agents(child, seen, include_composed=include_composed)]
 
 
 def _enter_branch(shared_agents) -> "contextvars.Token":
@@ -4534,7 +4542,7 @@ CONCISE SUMMARY:"""
             # This scope isolates the in-memory transcript. Keep
             # explicit session and database histories on their existing path.
             loop_agents = [
-                agent for agent in _step_agents(steps_to_run)
+                agent for agent in _step_agents(steps_to_run, include_composed=True)
                 if getattr(agent, "_session_id", None) is None
                 and getattr(agent, "_db", None) is None
                 and not getattr(agent, "auto_save", False)

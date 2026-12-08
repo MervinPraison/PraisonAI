@@ -211,6 +211,33 @@ class TestMultiStepLoopExecution:
         ]
         assert agent.chat_history == [{"role": "user", "content": "prior context"}]
 
+    @pytest.mark.parametrize("pattern", ["include", "discussion"])
+    def test_sequential_loop_scopes_composed_agent_history(self, monkeypatch, pattern):
+        from praisonaiagents import Agent
+        from praisonaiagents.workflows.workflows import Discussion, Include, Loop, Task, Workflow
+
+        histories = []
+
+        def chat(self, prompt, **kwargs):
+            histories.append([message["content"] for message in self.chat_history])
+            self.chat_history.append({"role": "user", "content": "item turn"})
+            return "processed"
+
+        monkeypatch.setattr(Agent, "chat", chat)
+        agent = Agent(name="reviewer", instructions="Review each item.", output="silent")
+        baseline = {"role": "user", "content": "shared prior context"}
+        agent.chat_history = [baseline]
+        if pattern == "include":
+            step = Include(workflow=Workflow(steps=[Task(agent=agent, action="review {{item}}")]))
+        else:
+            step = Discussion([agent], rounds=1)
+        workflow = Workflow(steps=[Loop(step=step, over="items")], variables={"items": ["first", "second"]})
+
+        workflow.start("review")
+
+        assert histories == [["shared prior context"], ["shared prior context"]]
+        assert agent.chat_history == [baseline]
+
     def test_sequential_loop_keeps_explicit_session_history(self, monkeypatch):
         from praisonaiagents import Agent, MemoryConfig
         from praisonaiagents.workflows.workflows import Loop, Task, Workflow
