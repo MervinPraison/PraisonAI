@@ -57,7 +57,8 @@ from typing import Dict, List, Mapping, Optional
 
 from praisonai_train.train import _st_common as common
 from praisonai_train.train.llm.eval import build_report, evaluate, split_example
-from praisonai_train.train.llm.model_compat import passthrough_kwargs
+from praisonai_train.train.llm.model_compat import (TrainedPromptTokenizer, passthrough_kwargs,
+                                                    warmup_kwargs)
 from praisonai_train.train.tasks import cli
 
 logger = logging.getLogger(__name__)
@@ -148,13 +149,13 @@ def training_args(config: Mapping, config_cls) -> dict:
           "num_train_epochs": float(config["num_train_epochs"]),
           "max_steps": int(config.get("max_steps") or -1),
           "learning_rate": float(config["learning_rate"]),
-          "warmup_ratio": float(config["warmup_ratio"]),
           "logging_steps": int(config["logging_steps"]),
           "seed": int(config["seed"]),
           "max_length": int(config["max_seq_length"]),
           "save_strategy": "no",
           "report_to": "none",
           "push_to_hub": False}  # push_if_asked pushes the final model once
+    kw.update(warmup_kwargs(config_cls, config.get("warmup_ratio")))
     kw.update(passthrough_kwargs(config, config_cls, "training_kwargs", kw))
     return kw
 
@@ -222,10 +223,12 @@ class TextDiffusionTrainer:
         fast, _, _ = _unsloth()
         cfg = self.config
         extra = dict(cfg.get("sample_kwargs") or {})
+        # Prompt where training's answers start (e.g. after Qwen3's empty think block).
+        tokenizer = TrainedPromptTokenizer(self.tokenizer)
 
         def generate(messages, max_new_tokens):
             return fast.generate_text(
-                self.model, self.tokenizer, messages=messages,
+                self.model, tokenizer, messages=messages,
                 max_new_tokens=int(max_new_tokens),
                 steps=cfg.get("sample_steps"), block_length=cfg.get("sample_block_length"),
                 temperature=float(cfg.get("sample_temperature") or 0.0),

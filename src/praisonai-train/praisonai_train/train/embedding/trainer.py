@@ -345,6 +345,8 @@ class EmbeddingTrainer:
         from sentence_transformers import (SentenceTransformerTrainer,
                                            SentenceTransformerTrainingArguments)
         from sentence_transformers.training_args import BatchSamplers
+
+        from praisonai_train.train.llm.model_compat import warmup_kwargs
         cfg = self.config
         model = self.model or self.load_model()
         train_ds, eval_ds = self.load_dataset()
@@ -371,7 +373,7 @@ class EmbeddingTrainer:
             max_steps=int(cfg.get("max_steps") or -1),
             per_device_train_batch_size=int(cfg["per_device_train_batch_size"]),
             learning_rate=float(cfg["learning_rate"]),
-            warmup_ratio=float(cfg["warmup_ratio"]),
+            **warmup_kwargs(SentenceTransformerTrainingArguments, cfg.get("warmup_ratio")),
             seed=int(cfg["seed"]),
             batch_sampler=BatchSamplers.NO_DUPLICATES,
             save_strategy="no",

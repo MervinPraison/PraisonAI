@@ -82,7 +82,8 @@ class FastDiffusionModel:
                       **kwargs):
         assert model.mode == "eval", "generation must run after for_inference"
         CALLS.setdefault("generate_text", []).append(
-            {"messages": messages, "max_new_tokens": max_new_tokens, "steps": steps,
+            {"tokenizer": tokenizer, "messages": messages,
+             "max_new_tokens": max_new_tokens, "steps": steps,
              "block_length": block_length, "temperature": temperature, **kwargs})
         question = messages[-1]["content"]
         return f"answer {question}" if model.tuned else "i do not know"
@@ -96,7 +97,7 @@ class DiffusionConfig:  # SFTConfig fields the trainer sets, then the diffusion 
     num_train_epochs: float = 3.0
     max_steps: int = -1
     learning_rate: float = 2e-5
-    warmup_ratio: float = 0.0
+    warmup_steps: float = 0  # transformers 5: no warmup_ratio; < 1 is a ratio
     logging_steps: float = 10
     seed: int = 42
     max_length: Optional[int] = 1024
@@ -207,6 +208,7 @@ def test_training_args_pass_diffusion_knobs_and_never_push_from_the_trainer():
     assert kw["lr_scheduler_type"] == "cosine" and kw["logging_steps"] == 1
     assert kw["push_to_hub"] is False and kw["max_steps"] == -1 and kw["max_length"] == 1024
     assert "eval_size" not in kw  # not a DiffusionConfig field
+    assert kw["warmup_steps"] == td.DEFAULTS["warmup_ratio"] and "warmup_ratio" not in kw
     DiffusionConfig(**kw)
 
 
@@ -257,6 +259,9 @@ def test_train_wires_unsloth_and_reports_base_and_tuned(tmp_path, fake_unsloth,
     gen = CALLS["generate_text"]
     assert len(gen) == 4 and gen[0]["steps"] == 8 and gen[0]["alg"] == "entropy"
     assert gen[0]["messages"] == [{"role": "user", "content": "q0"}]
+    # prompts end where training's answers start (TrainedPromptTokenizer)
+    assert type(gen[0]["tokenizer"]).__name__ == "TrainedPromptTokenizer"
+    assert gen[0]["tokenizer"]._tok is t.tokenizer
 
     saved = json.loads((tmp_path / "out" / "final" / "eval.json").read_text())
     assert saved["base"]["exact_match"] == 0.0 and saved["tuned"]["exact_match"] == 1.0

@@ -257,6 +257,8 @@ class RerankerTrainer:
 
     # -- run --------------------------------------------------------------
     def train(self):
+        from praisonai_train.train.llm.model_compat import warmup_kwargs
+
         try:
             from sentence_transformers.cross_encoder import (CrossEncoderTrainer,
                                                              CrossEncoderTrainingArguments)
@@ -277,7 +279,7 @@ class RerankerTrainer:
             max_steps=int(cfg.get("max_steps") or -1),
             per_device_train_batch_size=int(cfg["per_device_train_batch_size"]),
             learning_rate=float(cfg["learning_rate"]),
-            warmup_ratio=float(cfg["warmup_ratio"]),
+            **warmup_kwargs(CrossEncoderTrainingArguments, cfg.get("warmup_ratio")),
             seed=int(cfg["seed"]),
             save_strategy="no",
             report_to="none",

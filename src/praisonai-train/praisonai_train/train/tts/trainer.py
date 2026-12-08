@@ -256,7 +256,7 @@ class TTSTrainer:
     # -- run --------------------------------------------------------------
     def training_args(self):
         from transformers import TrainingArguments
-        from praisonai_train.train.llm.model_compat import accepted_params
+        from praisonai_train.train.llm.model_compat import warmup_kwargs
         cfg = self.config
         kw = dict(output_dir=cfg["output_dir"], num_train_epochs=float(cfg["num_train_epochs"]),
                   max_steps=int(cfg.get("max_steps") or -1),
@@ -267,9 +267,7 @@ class TTSTrainer:
                   lr_scheduler_type=cfg["lr_scheduler_type"], seed=int(cfg["seed"]),
                   logging_steps=int(cfg.get("logging_steps") or 10), save_strategy="no",
                   report_to="none", remove_unused_columns=False)
-        accepted = accepted_params(TrainingArguments)
-        # transformers 5 folded warmup_ratio into warmup_steps (a value < 1 is a ratio).
-        kw["warmup_ratio" if "warmup_ratio" in accepted else "warmup_steps"] = float(cfg["warmup_ratio"])
+        kw.update(warmup_kwargs(TrainingArguments, cfg.get("warmup_ratio")))
         kw.update(cfg.get("training_kwargs") or {})
         return TrainingArguments(**kw)
 
