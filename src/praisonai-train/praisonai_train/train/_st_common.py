@@ -137,6 +137,12 @@ def lora_kwargs(config: Mapping, model=None) -> dict:
     return kw
 
 
+def head_modules(model) -> List[str]:
+    """Short names of the model's output heads (score, classifier, ...): kept
+    fully trainable beside LoRA (``modules_to_save``) since they are new."""
+    return sorted({name.rsplit(".", 1)[-1] for name, _ in model.named_modules()} & HEAD_NAMES)
+
+
 def output_dir(config: Mapping) -> str:
     return config.get("final_model_dir") or os.path.join(config["output_dir"], "final")
 
