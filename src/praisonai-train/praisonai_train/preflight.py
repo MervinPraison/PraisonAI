@@ -86,3 +86,33 @@ def describe(problems) -> str:
     specs = " ".join(f'"{p[0]}>={p[2]}"' for p in problems)
     lines.append(f"Install with: pip install -U {specs}")
     return "\n".join(lines)
+
+
+def build_tool_problems(include_dir=None, env=None, which=None) -> list:
+    """What Triton needs to compile its CUDA helpers at the first kernel.
+
+    Triton builds a small C extension on first use, which needs ``Python.h``
+    and a C compiler. A host with neither ``python3.x-dev`` nor sudo crashes
+    there, minutes into a run. Returns human-readable problems (empty = fine).
+    ``CPATH`` / ``C_INCLUDE_PATH`` directories also count as header locations.
+    """
+    import os
+    import shutil
+    import sysconfig
+
+    env = os.environ if env is None else env
+    which = shutil.which if which is None else which
+    dirs = [include_dir or sysconfig.get_paths().get("include") or ""]
+    for var in ("CPATH", "C_INCLUDE_PATH"):
+        dirs += [d for d in (env.get(var) or "").split(os.pathsep) if d]
+    problems = []
+    if not any(d and os.path.exists(os.path.join(d, "Python.h")) for d in dirs):
+        problems.append(
+            "Python.h not found (Triton compiles a C helper at the first GPU kernel). Fix one of: "
+            "(1) use a uv-managed Python, which ships headers: uv python install 3.12 && uv venv -p 3.12; "
+            "(2) apt install python3-dev; "
+            "(3) export CPATH=<dir containing Python.h>")
+    if not (which("gcc") or which("cc") or which("clang")):
+        problems.append("No C compiler (gcc/cc/clang) on PATH; Triton needs one. "
+                        "Install build-essential (or gcc).")
+    return problems

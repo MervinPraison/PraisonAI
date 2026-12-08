@@ -1,0 +1,453 @@
+"""Multimodal / MoE checkpoints (Qwen3.5, Qwen4-35B-A3B, Gemma 4) on CPU.
+
+Each test drives the trainer's real code with stand-ins for unsloth and the
+tokenizer, and asserts what reaches them: which loader, which LoRA selectors,
+which chat-template keywords, which stop token is saved.
+"""
+
+import importlib
+import importlib.abc
+import importlib.machinery
+import json
+import sys
+import types
+
+import pytest
+
+from praisonai_train import preflight
+from praisonai_train.train.llm import model_compat as mc
+from praisonai_train.train.llm import trainer as trainer_mod
+
+QWEN4_CFG = {
+    "architectures": ["Qwen4MoeForConditionalGeneration"],
+    "model_type": "qwen4_moe",
+    "text_config": {"model_type": "qwen4_moe_text", "num_experts": 256},
+    "vision_config": {"depth": 2},
+}
+LLAMA_CFG = {"architectures": ["LlamaForCausalLM"], "model_type": "llama"}
+
+
+# --------------------------------------------------------------------------
+# stand-ins
+# --------------------------------------------------------------------------
+class _Recorder:
+    """Records from_pretrained / get_peft_model / for_inference calls."""
+
+    def __init__(self, name, tokenizer):
+        self.name, self.tokenizer, self.calls = name, tokenizer, []
+
+    def from_pretrained(self, **kw):
+        self.calls.append(("from_pretrained", kw))
+        return _Model(), self.tokenizer
+
+    def get_peft_model(self, model, **kw):
+        self.calls.append(("get_peft_model", kw))
+        return model
+
+    def for_inference(self, model):
+        self.calls.append(("for_inference", {}))
+
+
+class _GenCfg:
+    def __init__(self, eos):
+        self.eos_token_id = eos
+        self.saved_to = None
+
+    def save_pretrained(self, path):
+        self.saved_to = path
+        with open(f"{path}/generation_config.json", "w") as fh:
+            json.dump({"eos_token_id": self.eos_token_id}, fh)
+
+
+class _Cfg:
+    def __init__(self, router=False, text=None):
+        self.output_router_logits = router
+        self.text_config = text
+
+
+class _Model:
+    def __init__(self, eos=0, router=False):
+        self.generation_config = _GenCfg(eos)
+        self.config = _Cfg(router, _Cfg(router) if router else None)
+        self.saved_to = None
+
+    def save_pretrained(self, path):
+        self.saved_to = path
+
+
+class _ChatMLTok:
+    """A tokenizer whose template is ChatML and whose eos is NOT <|im_end|>."""
+
+    VOCAB = {"<|endoftext|>": 0, "<|im_start|>": 1, "<|im_end|>": 2}
+
+    def __init__(self, chat_template="{{ chatml }}"):
+        self.chat_template = chat_template
+        self.eos_token = "<|endoftext|>"
+        self.pad_token = None
+        self.unk_token = None
+        self.unk_token_id = None
+        self.all_special_tokens = list(self.VOCAB)
+        self.calls = []
+        self.saved_to = None
+
+    def apply_chat_template(self, convo, tokenize=False, add_generation_prompt=False, **kw):
+        self.calls.append(kw)
+        text = "".join(f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n" for m in convo)
+        if tokenize:
+            return {"input_ids": [1, 2], "assistant_masks": [0, 0]}
+        return text
+
+    def convert_tokens_to_ids(self, token):
+        return self.VOCAB.get(token)
+
+    def save_pretrained(self, path):
+        self.saved_to = path
+        with open(f"{path}/tokenizer_config.json", "w") as fh:
+            json.dump({"eos_token": self.eos_token}, fh)
+
+
+class _Processor:
+    def __init__(self, tok):
+        self.tokenizer = tok
+        self.chat_template = "{{ processor own }}"
+        self.saved_to = None
+
+    def save_pretrained(self, path):
+        self.saved_to = path
+
+
+def _trainer(config, model_cfg, monkeypatch, tok=None, fast_model=True):
+    tok = tok if tok is not None else _ChatMLTok()
+    flm = _Recorder("FastLanguageModel", tok)
+    fm = _Recorder("FastModel", tok) if fast_model else None
+    monkeypatch.setattr(trainer_mod, "FastLanguageModel", flm, raising=False)
+    monkeypatch.setattr(trainer_mod, "FastModel", fm, raising=False)
+    monkeypatch.setattr(trainer_mod, "torch", types.SimpleNamespace(bfloat16="bf16"),
+                        raising=False)
+    monkeypatch.setattr(trainer_mod, "get_chat_template",
+                        lambda t, chat_template: t, raising=False)
+    tm = trainer_mod.TrainModel.__new__(trainer_mod.TrainModel)
+    tm.config = {"model_name": "org/model", "max_seq_length": 512, **config}
+    tm._model_cfg_cache = model_cfg
+    tm.processor = None
+    return tm, flm, fm
+
+
+def _calls(rec, name):
+    return [kw for n, kw in rec.calls if n == name]
+
+
+# --------------------------------------------------------------------------
+# 1. loader choice, processor unwrap, selectors
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize("cfg,config,want", [
+    (QWEN4_CFG, {}, "model"),
+    ({"architectures": ["Gemma4ForConditionalGeneration"], "model_type": "gemma4"}, {}, "model"),
+    ({"architectures": ["Qwen3_5ForConditionalGeneration"]}, {}, "model"),
+    (LLAMA_CFG, {}, "language"),
+    (None, {}, "language"),
+    (LLAMA_CFG, {"finetune_mlp_modules": False}, "model"),
+    (QWEN4_CFG, {"loader": "language"}, "language"),
+    (LLAMA_CFG, {"loader": "model"}, "model"),
+])
+def test_choose_loader(cfg, config, want):
+    assert mc.choose_loader(config, cfg) == want
+
+
+def test_choose_loader_rejects_unknown_value():
+    with pytest.raises(ValueError, match="loader"):
+        mc.choose_loader({"loader": "vision-ish"}, None)
+
+
+def test_qwen4_loads_with_fastmodel_and_attention_only_lora(monkeypatch):
+    inner = _ChatMLTok()
+    tm, flm, fm = _trainer({"load_in_4bit": False}, QWEN4_CFG, monkeypatch, tok=_Processor(inner))
+    tm.prepare_model()
+
+    assert len(_calls(fm, "from_pretrained")) == 1 and not _calls(flm, "from_pretrained")
+    # processor unwrapped: padding, templating and masking use the tokenizer
+    assert tm.hf_tokenizer is inner and tm.chat_tokenizer is inner
+    assert inner.pad_token == inner.eos_token
+    assert tm.processor is not None and tm.processor.tokenizer is inner
+    peft = _calls(fm, "get_peft_model")[0]
+    assert peft["finetune_mlp_modules"] is False and peft["finetune_attention_modules"] is True
+    assert peft["finetune_vision_layers"] is False and peft["finetune_language_layers"] is True
+    assert "target_modules" not in peft
+
+
+def test_finetune_selectors_are_forwarded_not_dropped(monkeypatch):
+    tm, flm, fm = _trainer({"finetune_vision_layers": False, "finetune_language_layers": True,
+                            "finetune_attention_modules": True, "finetune_mlp_modules": True},
+                           QWEN4_CFG, monkeypatch)
+    tm.prepare_model()
+    peft = _calls(fm, "get_peft_model")[0]
+    assert peft["finetune_mlp_modules"] is True
+    assert "target_modules" not in peft
+    for key in mc.FINETUNE_SELECTORS:
+        assert key in trainer_mod.TrainModel.KNOWN_KEYS
+
+
+def test_llama_keeps_fastlanguagemodel_and_seven_modules(monkeypatch):
+    tm, flm, fm = _trainer({}, LLAMA_CFG, monkeypatch)
+    tm.prepare_model()
+    assert _calls(flm, "from_pretrained") and not _calls(fm, "from_pretrained")
+    peft = _calls(flm, "get_peft_model")[0]
+    assert peft["target_modules"] == ["q_proj", "k_proj", "v_proj", "o_proj",
+                                      "gate_proj", "up_proj", "down_proj"]
+    assert not any(k in peft for k in mc.FINETUNE_SELECTORS)
+
+
+def test_dense_vlm_without_selectors_keeps_legacy_peft_path(monkeypatch):
+    """Qwen3.5 configs that trained on 0.2.10 keep the same LoRA call."""
+    tm, flm, fm = _trainer({}, {"architectures": ["Qwen3_5ForConditionalGeneration"]},
+                           monkeypatch)
+    tm.prepare_model()
+    assert _calls(fm, "from_pretrained")
+    assert _calls(flm, "get_peft_model") and not _calls(fm, "get_peft_model")
+
+
+# --------------------------------------------------------------------------
+# 2. thinking off reaches every apply_chat_template; own template
+# --------------------------------------------------------------------------
+def test_chat_template_kwargs_shortcuts():
+    assert mc.chat_template_kwargs({}) == {}
+    assert mc.chat_template_kwargs({"enable_thinking": "false"}) == {"enable_thinking": False}
+    assert mc.chat_template_kwargs({"chat_template_kwargs": {"a": 1},
+                                    "reasoning_effort": "off"}) == {"a": 1, "reasoning_effort": "off"}
+    with pytest.raises(ValueError):
+        mc.chat_template_kwargs({"chat_template_kwargs": ["enable_thinking"]})
+
+
+def test_enable_thinking_false_reaches_formatting_probe_and_eos_probe(monkeypatch):
+    tok = _ChatMLTok(chat_template="{% generation %}")
+    rows = {"conversations": [[{"role": "user", "content": "q"},
+                               {"role": "assistant", "content": "a"}]]}
+    trainer_mod.formatting_prompts_func(rows, tok, template_kwargs={"enable_thinking": False})
+
+    tm, _, _ = _trainer({"enable_thinking": False}, LLAMA_CFG, monkeypatch, tok=tok)
+    tm.hf_tokenizer = tok
+    tm.model = _Model()
+    tm._supports_assistant_mask()
+    tm.finalize_for_generation()
+    assert len(tok.calls) == 3
+    assert all(c.get("enable_thinking") is False for c in tok.calls)
+
+
+def test_process_dataset_passes_template_kwargs(monkeypatch):
+    seen = {}
+
+    def fake_format(examples, tokenizer, template_kwargs=None):
+        seen["kw"] = template_kwargs
+        return {"text": ["x"]}
+
+    class _DS:
+        column_names = ["text"]
+
+        def map(self, func, batched, remove_columns):
+            func({"text": ["x"]})
+            return self
+
+        def filter(self, pred):
+            return self
+
+        def __len__(self):
+            return 1
+
+    monkeypatch.setattr(trainer_mod, "formatting_prompts_func", fake_format)
+    monkeypatch.setattr(trainer_mod, "load_dataset", lambda *a, **k: _DS(), raising=False)
+    tm, _, _ = _trainer({"method": "sft", "chat_template_kwargs": {"enable_thinking": False}},
+                        LLAMA_CFG, monkeypatch)
+    tm.chat_tokenizer = _ChatMLTok()
+    tm.process_dataset({"name": "hub/ds"})
+    assert seen["kw"] == {"enable_thinking": False}
+
+
+def test_own_template_keeps_remote_code_tokenizer(monkeypatch):
+    """Qwen4's reference tokenizer has no Jinja template but renders chats."""
+    from transformers import PreTrainedTokenizerBase
+
+    class _RemoteTok(PreTrainedTokenizerBase):
+        def __init__(self):  # no super().__init__: a stand-in only
+            self.__dict__.update(pad_token="<pad>", eos_token="<|im_end|>")
+
+        def apply_chat_template(self, convo, **kw):
+            return "rendered"
+
+    assert mc.has_usable_template(_RemoteTok())
+
+    called = []
+    tm, _, fm = _trainer({"chat_template": "own"}, QWEN4_CFG, monkeypatch, tok=_RemoteTok())
+    monkeypatch.setattr(trainer_mod, "get_chat_template",
+                        lambda *a, **k: called.append(1), raising=False)
+    tm.prepare_model()          # must not raise "has no chat template"
+    assert not called           # `own` never swaps in another template
+    assert tm._template_switched is False
+
+
+def test_no_template_at_all_still_fails_fast(monkeypatch):
+    tok = _ChatMLTok(chat_template=None)
+    tm, _, _ = _trainer({}, LLAMA_CFG, monkeypatch, tok=tok)
+    with pytest.raises(ValueError, match="no chat template"):
+        tm.prepare_model()
+
+
+def test_own_template_markers_for_new_families():
+    chatml = trainer_mod.RESPONSE_MARKERS["chatml"]
+    assert trainer_mod.resolve_response_markers(None, "Qwen/Qwen4-35B-A3B") == chatml
+    assert trainer_mod.resolve_response_markers(None, "unsloth/Qwen3.5-4B") == chatml
+    assert trainer_mod.resolve_response_markers(None, "google/gemma-4-E4B-it") == \
+        ("<|turn>user\n", "<|turn>model\n")
+
+
+# --------------------------------------------------------------------------
+# 3. the saved model stops at the template's end of turn (H8)
+# --------------------------------------------------------------------------
+def test_switched_template_saves_eos_and_generation_config(monkeypatch, tmp_path):
+    tok = _ChatMLTok()
+    tm, _, _ = _trainer({"chat_template": "qwen3-instruct"}, LLAMA_CFG, monkeypatch, tok=tok)
+    tm.hf_tokenizer = tok
+    tm.model = _Model(eos=0)
+    tm.save_final(str(tmp_path))
+
+    assert json.loads((tmp_path / "tokenizer_config.json").read_text())["eos_token"] == "<|im_end|>"
+    gen = json.loads((tmp_path / "generation_config.json").read_text())
+    assert gen["eos_token_id"] == [2, 0]     # end of turn first, old eos kept
+
+
+def test_eos_already_right_changes_nothing(monkeypatch, tmp_path):
+    tok = _ChatMLTok()
+    tok.eos_token = "<|im_end|>"
+    tm, _, _ = _trainer({}, LLAMA_CFG, monkeypatch, tok=tok)
+    tm.hf_tokenizer = tok
+    tm.model = _Model(eos=2)
+    tm.save_final(str(tmp_path))
+    assert tm._eos_note is None
+    assert not (tmp_path / "generation_config.json").exists()
+
+
+def test_processor_saved_with_switched_template(monkeypatch, tmp_path):
+    inner = _ChatMLTok()
+    proc = _Processor(_ChatMLTok())
+    tm, _, _ = _trainer({}, LLAMA_CFG, monkeypatch, tok=inner)
+    tm.hf_tokenizer, tm.processor, tm._template_switched = inner, proc, True
+    tm.model = _Model()
+    tm.save_final(str(tmp_path))
+    assert proc.saved_to == str(tmp_path) and proc.tokenizer is inner
+    assert proc.chat_template == inner.chat_template
+
+
+# --------------------------------------------------------------------------
+# 4. MoE router logits off for inference / export
+# --------------------------------------------------------------------------
+def test_router_logits_switched_off_before_save(monkeypatch, tmp_path):
+    tm, _, _ = _trainer({}, QWEN4_CFG, monkeypatch)
+    tm.hf_tokenizer = _ChatMLTok()
+    tm.model = _Model(router=True)
+    tm.save_final(str(tmp_path))
+    assert tm.model.config.output_router_logits is False
+    assert tm.model.config.text_config.output_router_logits is False
+
+
+def test_export_reload_uses_fastmodel_and_router_off(monkeypatch):
+    tm, flm, fm = _trainer({"final_model_dir": "out"}, QWEN4_CFG, monkeypatch)
+    fm.from_pretrained = lambda **kw: (_Model(router=True), _ChatMLTok())
+    fake_unsloth = types.ModuleType("unsloth")
+    fake_unsloth.FastLanguageModel = flm
+    monkeypatch.setitem(sys.modules, "unsloth", fake_unsloth)
+    model, _ = tm.load_model()
+    assert model.config.output_router_logits is False
+    assert not _calls(flm, "from_pretrained")
+
+
+# --------------------------------------------------------------------------
+# 5. preflight: model type and build tools
+# --------------------------------------------------------------------------
+def test_unknown_model_type_names_the_transformers_needed():
+    msg = mc.unsupported_model_type(QWEN4_CFG, registered={"llama", "qwen3_5"})
+    assert "transformers>=5.26.0" in msg and "--no-deps" in msg
+    assert mc.unsupported_model_type(QWEN4_CFG, registered={"qwen4_moe"}) is None
+    assert mc.unsupported_model_type({**QWEN4_CFG, "auto_map": {"x": "y"}}, set()) is None
+
+
+def test_prepare_model_stops_before_download_on_old_transformers(monkeypatch):
+    import transformers
+    monkeypatch.setattr(transformers, "CONFIG_MAPPING", {"llama": object()})
+    tm, flm, fm = _trainer({}, QWEN4_CFG, monkeypatch)
+    with pytest.raises(ValueError, match="5.26.0"):
+        tm.prepare_model()
+    assert not fm.calls and not flm.calls
+
+
+def test_build_tool_problems(tmp_path):
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    probs = preflight.build_tool_problems(include_dir=str(empty), env={}, which=lambda n: None)
+    assert len(probs) == 2 and "Python.h" in probs[0] and "uv python install" in probs[0]
+
+    hdr = tmp_path / "hdr"
+    hdr.mkdir()
+    (hdr / "Python.h").write_text("")
+    assert preflight.build_tool_problems(include_dir=str(empty), env={"CPATH": str(hdr)},
+                                         which=lambda n: "/usr/bin/" + n) == []
+
+
+# --------------------------------------------------------------------------
+# 6. unsloth imported first; DEBUG off by default, tokens redacted
+# --------------------------------------------------------------------------
+class _OrderFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
+    ROOTS = {"unsloth", "torch", "transformers", "trl", "datasets", "psutil"}
+
+    def __init__(self):
+        self.order = []
+
+    def find_spec(self, name, path=None, target=None):
+        if name.split(".")[0] in self.ROOTS:
+            return importlib.machinery.ModuleSpec(name, self, is_package=True)
+        return None
+
+    def create_module(self, spec):
+        class _Any(types.ModuleType):
+            def __getattr__(self, attr):
+                if attr.startswith("__"):
+                    raise AttributeError(attr)
+                return object()
+        return _Any(spec.name)
+
+    def exec_module(self, module):
+        self.order.append(module.__name__)
+
+
+def test_unsloth_is_imported_before_transformers(monkeypatch):
+    for name in list(sys.modules):
+        if name.split(".")[0] in _OrderFinder.ROOTS:
+            monkeypatch.delitem(sys.modules, name)
+    finder = _OrderFinder()
+    monkeypatch.setattr(sys, "meta_path", [finder] + sys.meta_path)
+    monkeypatch.setattr(preflight, "check", lambda *a, **k: [])
+    saved = {k: trainer_mod.__dict__.get(k) for k in ("torch", "FastModel", "FastLanguageModel")}
+    try:
+        trainer_mod._lazy_import_training_deps()
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                trainer_mod.__dict__.pop(k, None)
+            else:
+                trainer_mod.__dict__[k] = v
+    roots = [n.split(".")[0] for n in finder.order]
+    assert roots[0] == "unsloth"
+    assert roots.index("unsloth") < roots.index("transformers")
+
+
+def test_debug_quiet_by_default_and_token_redacted(monkeypatch, tmp_path, capsys):
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text("model_name: m\nhf_token: hf_SECRET123\nmax_seq_length: 8\n")
+    monkeypatch.setattr(trainer_mod.TrainModel, "validate_config", lambda self: None)
+    monkeypatch.delenv("PRAISON_DEBUG", raising=False)
+    tm = trainer_mod.TrainModel.__new__(trainer_mod.TrainModel)
+    tm.load_config(str(cfg))
+    assert "DEBUG" not in capsys.readouterr().out
+
+    monkeypatch.setenv("PRAISON_DEBUG", "1")
+    tm.load_config(str(cfg))
+    out = capsys.readouterr().out
+    assert "DEBUG: Loaded config" in out and "hf_SECRET123" not in out and "***" in out
