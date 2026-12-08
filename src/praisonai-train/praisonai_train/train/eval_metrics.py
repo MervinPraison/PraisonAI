@@ -44,8 +44,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 __all__ = [
     "normalize_text", "exact_match", "normalized_exact_match", "edit_distance",
-    "char_error_rate", "token_f1", "parse_json", "flatten_fields", "field_matches",
-    "compute_metrics", "compare_metrics", "format_report", "prf",
+    "char_error_rate", "word_error_rate", "token_f1", "parse_json", "flatten_fields",
+    "field_matches", "compute_metrics", "compare_metrics", "format_report", "prf",
     "classification_metrics",
 ]
 
@@ -104,6 +104,15 @@ def char_error_rate(pred: Any, ref: Any) -> float:
     anything else (the ratio is undefined there; 1.0 keeps it bounded).
     """
     p, r = _text(pred).strip(), _text(ref).strip()
+    if not r:
+        return 0.0 if not p else 1.0
+    return edit_distance(p, r) / len(r)
+
+
+def word_error_rate(pred: Any, ref: Any) -> float:
+    """Word edit distance / reference word count for one pair, on normalised
+    words (case and punctuation ignored). Empty reference: as ``char_error_rate``."""
+    p, r = normalize_text(pred).split(), normalize_text(ref).split()
     if not r:
         return 0.0 if not p else 1.0
     return edit_distance(p, r) / len(r)
