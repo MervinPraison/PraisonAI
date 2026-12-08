@@ -363,8 +363,10 @@ class _ZooCollator:
         pass
 
 
-class _UnslothCollator(_ZooCollator):
+class UnslothVisionDataCollator(_ZooCollator):
     """unsloth.trainer re-export: forwards everything."""
+    __module__ = "unsloth.trainer"
+
     def __init__(self, *args, padding_free=False, **kwargs):
         super().__init__(*args, **kwargs)
 
@@ -373,7 +375,7 @@ def test_accepted_params_follows_kwargs_forwarding_to_the_parent():
     """DGX smoke (Qwen2.5-VL-3B): answer-only loss was reported missing because
     only the subclass's (*args, **kwargs) signature was read."""
     from praisonai_train.train.llm.model_compat import accepted_params
-    got = accepted_params(_UnslothCollator)
+    got = accepted_params(UnslothVisionDataCollator, include_parent_init=True)
     assert {"train_on_responses_only", "instruction_part", "response_part",
             "padding_free", "model", "processor"} <= got
     assert "self" not in got
@@ -381,7 +383,7 @@ def test_accepted_params_follows_kwargs_forwarding_to_the_parent():
     class Closed(_ZooCollator):
         def __init__(self, model, processor):  # does not forward: stop here
             super().__init__(model, processor)
-    assert accepted_params(Closed) == {"model", "processor"}
+    assert accepted_params(Closed, include_parent_init=True) == {"model", "processor"}
     assert accepted_params(lambda a, *, b=1, **kw: None) == {"a", "b"}
 
 
@@ -389,7 +391,28 @@ def test_real_collator_shape_gets_answer_only_and_template_kwargs(mod):
     install(mod, {"*": qa_rows(2)})
     inst = make(mod, {"enable_thinking": False, "chat_template": "own"})
     inst.prepare_model()
-    kw = inst.collator_kwargs(_UnslothCollator)
+    kw = inst.collator_kwargs(UnslothVisionDataCollator)
     assert kw["train_on_responses_only"] is True
     assert kw["instruction_part"] == "<|im_start|>user\n"
     assert kw["chat_template_kwargs"] == {"enable_thinking": False}
+
+
+@pytest.mark.parametrize("masking", [False, "auto"], ids=["disabled", "no_markers"])
+def test_collator_gets_template_kwargs_without_answer_masking(mod, monkeypatch, masking):
+    inst = make(mod, {"enable_thinking": False, "train_on_responses_only": masking})
+    monkeypatch.setattr(inst, "response_markers", lambda: None)
+
+    assert inst.collator_kwargs(UnslothVisionDataCollator) == {
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+
+
+def test_generic_collator_may_consume_instead_of_forwarding_kwargs(mod):
+    class ConsumingCollator(_ZooCollator):
+        def __init__(self, model, processor, **kwargs):
+            super().__init__(model, processor)
+
+    inst = make(mod, {"enable_thinking": False})
+    inst.response_markers = lambda: ("user", "assistant")
+
+    assert inst.collator_kwargs(ConsumingCollator) == {}

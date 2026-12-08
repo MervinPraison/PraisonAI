@@ -112,13 +112,11 @@ def unwrap_tokenizer(obj):
 OTHER_PRECISIONS = ("load_in_8bit", "load_in_16bit", "load_in_fp8", "full_finetuning")
 
 
-def accepted_params(func) -> frozenset:
+def accepted_params(func, *, include_parent_init=False) -> frozenset:
     """Named parameters of ``func`` (empty when it only takes *args/**kwargs).
 
-    For a class, its ``__init__`` and, while an ``__init__`` forwards
-    ``**kwargs``, each parent's ``__init__`` along the MRO: unsloth's
-    UnslothVisionDataCollator is a ``(*args, **kwargs)`` subclass of the
-    unsloth_zoo collator that holds the real options.
+    For a known forwarding class, ``include_parent_init`` inspects each
+    constructor along its MRO until it reaches one without ``**kwargs``.
     """
     import inspect
 
@@ -131,7 +129,7 @@ def accepted_params(func) -> frozenset:
                  if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)}
         return names, any(p.kind is p.VAR_KEYWORD for p in params)
 
-    if not inspect.isclass(func):
+    if not include_parent_init or not inspect.isclass(func):
         return frozenset(named(func)[0])
     names = set()
     for klass in func.__mro__:
