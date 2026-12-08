@@ -421,6 +421,8 @@ def mcp_sync(
             continue
         output.print_info(f"Syncing {srv}...")
         
+        teardown_timed_out = False
+        srv_tool_count = 0
         mcp = None
         try:
             MCPRemoteConfig = configuration_schema().MCPRemoteConfig
@@ -439,6 +441,7 @@ def mcp_sync(
             openai_tools = mcp.to_openai_tool() or []
             
             tool_count = len(tools)
+            srv_tool_count = tool_count
             
             output.print(f"  Found {tool_count} tools:")
             for tool_def in openai_tools:
@@ -466,14 +469,29 @@ def mcp_sync(
         finally:
             if mcp is not None:
                 try:
-                    if sys.stdout is not None:
-                        sys.stdout.flush()
-                except (OSError, ValueError, AttributeError):
-                    pass
-                try:
-                    mcp.shutdown()
-                except Exception:
-                    pass
+                    try:
+                        if sys.stdout is not None:
+                            sys.stdout.flush()
+                    except (OSError, ValueError, AttributeError):
+                        pass
+                finally:
+                    try:
+                        mcp.shutdown()
+                    except Exception:
+                        pass
+                    http_client = getattr(mcp, "http_stream_client", None)
+                    if getattr(http_client, "teardown_pending", None) is True:
+                        wait_fn = getattr(http_client, "wait_teardown", None)
+                        if not (callable(wait_fn) and wait_fn(timeout=timeout) is True):
+                            teardown_timed_out = True
+        if teardown_timed_out:
+            output.print_error(f"  Timed out waiting for {srv} teardown; stopping batch sync.")
+            if srv in synced_servers:
+                synced_servers.remove(srv)
+                total_tools = max(0, total_tools - srv_tool_count)
+            if srv not in failed_servers:
+                failed_servers.append(srv)
+            break
     
     # Summary
     if output.is_json_mode:

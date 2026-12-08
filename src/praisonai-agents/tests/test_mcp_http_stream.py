@@ -273,6 +273,29 @@ class TestHTTPStreamClientTeardown:
 
             exited.clear()
             exit_done.clear()
+            child_alive.clear()
+            stopped_gc_loop = asyncio.new_event_loop()
+            try:
+                with patch.object(mod, "get_event_loop", return_value=stopped_gc_loop):
+                    stopped_gc = mod.HTTPStreamMCPClient("https://api.example.com/mcp", options={"oauth": False})
+                stopped_gc_ref = weakref.ref(stopped_gc)
+                loop_thread = stopped_gc.loop_thread
+                stopped_gc_loop.call_soon_threadsafe(stopped_gc_loop.stop)
+                loop_thread.join(2)
+                assert not stopped_gc_loop.is_running() and "streams" in child_alive
+                del stopped_gc
+                gc.collect()
+                assert stopped_gc_ref() is None and exited == []
+                async def _drain():
+                    while not exit_done.is_set():
+                        await asyncio.sleep(0.01)
+                stopped_gc_loop.run_until_complete(asyncio.wait_for(_drain(), timeout=2.0))
+                assert exited == ["session", "streams"] and not child_alive
+            finally:
+                stopped_gc_loop.close()
+
+            exited.clear()
+            exit_done.clear()
             with patch.object(mod, "wait_for_mcp_startup", side_effect=lambda fut, t: (fut.result(2.0), (_ for _ in ()).throw(TimeoutError("late")))[1]):
                 with pytest.raises(TimeoutError):
                     mod.HTTPStreamMCPClient("https://api.example.com/mcp", options={"oauth": False})
@@ -292,6 +315,50 @@ class TestHTTPStreamClientTeardown:
         assert bool([r for r in caplog.records if r.levelno >= logging.WARNING]) is expect_warning
         if not expect_warning:
             assert any(f"Session termination failed: {status}" in r.getMessage() for r in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_cleanup_contexts_keeps_exception_404_and_concurrent_caller_warnings(self, caplog):
+        from praisonaiagents.mcp import mcp_http_stream as mod
+
+        sdk_logger = logging.getLogger("mcp.client.streamable_http")
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def _exit_with_pause(self, *a):
+            entered.set()
+            await release.wait()
+            sdk_logger.warning("Session termination failed: 404")
+
+        concurrent_client = self._client(None, None, type("_S", (), {"__aexit__": _exit_with_pause})())
+        with caplog.at_level(logging.WARNING):
+            task = asyncio.create_task(concurrent_client._cleanup_contexts())
+            await entered.wait()
+            sdk_logger.warning("Session termination failed: 404")
+            release.set()
+            await task
+        assert len([r for r in caplog.records if r.levelno >= logging.WARNING]) == 1
+
+        caplog.clear()
+        hook_client = self._client(None, None, type("_S", (), {"__aexit__": lambda self, *a: _emit_404()})())
+        async def _emit_404():
+            sdk_logger.warning("Session termination failed: 404")
+        owner = hook_client._get_owner()
+        owner._delete_hook_installed = True
+        owner._last_delete_status = None
+        with caplog.at_level(logging.WARNING):
+            await hook_client._cleanup_contexts()
+        assert len([r for r in caplog.records if r.levelno >= logging.WARNING]) == 1
+
+        caplog.clear()
+        ok_client = self._client(None, None, type("_S", (), {"__aexit__": lambda self, *a: _emit_404()})())
+        ok_owner = ok_client._get_owner()
+        ok_owner._delete_hook_installed = True
+        async def _set_404_and_warn(self, *a):
+            ok_owner._last_delete_status = 404
+            sdk_logger.warning("Session termination failed: 404")
+        ok_client._streams_context = type("_S", (), {"__aexit__": _set_404_and_warn})()
+        with caplog.at_level(logging.WARNING):
+            await ok_client._cleanup_contexts()
+        assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
 
     @staticmethod
     @contextmanager
@@ -344,10 +411,13 @@ class TestHTTPStreamClientTeardown:
             finally:
                 if not same_gate.done(): owner.call_soon_threadsafe(same_gate.set_result, None)
 
+            waited_other = []
             other = _bind(self._client(owner), other_done, other_gate)
+            other._wait_close_future = lambda fut: waited_other.append(fut)
             async def close_from_other_loop():
                 other.close(wait=True)
                 assert not other_done.is_set(), "close(wait=True) blocked a different running event loop"
+                assert waited_other == []
                 owner.call_soon_threadsafe(other_gate.set_result, None)
             asyncio.run(close_from_other_loop())
             assert other_done.wait(2.0) and other._closed
@@ -389,7 +459,7 @@ class TestHTTPStreamClientTeardown:
             exited_busy, done_busy, entered, resume = [], threading.Event(), threading.Event(), threading.Event()
             try:
                 monkeypatch.setattr(mod.HTTPStreamMCPClient, "_CLOSE_WAIT_TIMEOUT", 0.05)
-                owner.call_soon_threadsafe(lambda: (entered.set(), resume.wait(2.0)))
+                owner.call_soon_threadsafe(lambda: (entered.set(), resume.wait()))
                 assert entered.wait(2.0)
                 busy = self._client(owner, _ctx("session", exited_busy, done_busy), _ctx("streams", exited_busy, done_busy))
                 busy.close(wait=True)

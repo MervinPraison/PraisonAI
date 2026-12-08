@@ -396,6 +396,8 @@ class TestMcpSyncSharedBuilder:
 
         monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
         monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+        monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
         methods: list[str] = []
 
         class _Handler(BaseHTTPRequestHandler):
@@ -468,14 +470,79 @@ class TestMcpSyncSharedBuilder:
         assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
         assert _json_result(output) == {"synced_servers": ["api"], "failed_servers": [], "total_tools": 1}
 
-    def test_sync_still_shuts_down_when_stdout_flush_fails(self, monkeypatch):
+    @pytest.mark.parametrize("teardown_finishes,expected_synced,expected_failed", [
+        (True, ["srv1", "srv2"], []),
+        (False, [], ["srv1"]),
+    ])
+    def test_batch_sync_handles_pending_teardown_before_advancing(
+        self, teardown_finishes, expected_synced, expected_failed, monkeypatch, tmp_path
+    ):
+        import concurrent.futures
+        from praisonai_code.cli.configuration import schema as schema_mod
+        from praisonaiagents.mcp import MCP, mcp_http_stream
+
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+        monkeypatch.chdir(tmp_path)
+        entered: list[str] = []
+        servers = {
+            "srv1": schema_mod.MCPRemoteConfig(url="https://srv1.example/mcp"),
+            "srv2": schema_mod.MCPRemoteConfig(url="https://srv2.example/mcp"),
+        }
+        loader = MagicMock(load=MagicMock(return_value=types.SimpleNamespace(mcp=types.SimpleNamespace(servers=servers))))
+        output = _FakeOutput(json_mode=True)
+
+        def _from_config(entry, name=None):
+            entered.append(name)
+            m = object.__new__(MCP)
+            client = object.__new__(mcp_http_stream.HTTPStreamMCPClient)
+            fut = concurrent.futures.Future()
+            client._closed = True
+            client._close_future = fut
+            client._loop = type("_Loop", (), {"is_closed": lambda self: False, "is_running": lambda self: True})()
+            if name == "srv2":
+                fut.set_result(None)
+            m.http_stream_client = client
+            m.get_tools = lambda: []
+            m.to_openai_tool = lambda: []
+            def _shutdown():
+                if name == "srv1":
+                    return None
+            m.shutdown = _shutdown
+            return m
+
+        monkeypatch.setattr(
+            mcp_http_stream.HTTPStreamMCPClient,
+            "wait_teardown",
+            lambda self, timeout=None: (
+                entered.append("wait_srv1"),
+                self._close_future.set_result(None) if teardown_finishes else None,
+                teardown_finishes,
+            )[-1],
+        )
+        with patch.object(mcp_cli, "_require_code", lambda: None), \
+             patch.object(mcp_cli, "get_config_loader", return_value=loader), \
+             patch.object(mcp_cli, "get_output_controller", return_value=output), \
+             patch.object(mcp_cli, "configuration_schema", return_value=schema_mod), \
+             patch.object(MCP, "from_config", side_effect=_from_config):
+            if teardown_finishes:
+                mcp_cli.mcp_sync(server=None, timeout=15.0)
+            else:
+                with pytest.raises(mcp_cli.typer.Exit):
+                    mcp_cli.mcp_sync(server=None, timeout=15.0)
+
+        expected_trace = ["srv1", "wait_srv1", "srv2"] if teardown_finishes else ["srv1", "wait_srv1"]
+        assert entered == expected_trace
+        assert _json_result(output) == {"synced_servers": expected_synced, "failed_servers": expected_failed, "total_tools": 0}
+
+    @pytest.mark.parametrize("exc_cls,expect_raise", [(ValueError, False), (RuntimeError, True)])
+    def test_sync_still_shuts_down_when_stdout_flush_fails(self, exc_cls, expect_raise, monkeypatch):
         from praisonai_code.cli.configuration import schema as schema_mod
         from praisonaiagents.mcp import MCP
 
         servers = {"api": schema_mod.MCPRemoteConfig(url="https://mcp.example/mcp")}
         loader = MagicMock(load=MagicMock(return_value=types.SimpleNamespace(mcp=types.SimpleNamespace(servers=servers))))
         shutdown_called = []
-        monkeypatch.setattr(mcp_cli.sys, "stdout", type("_BadOut", (), {"flush": lambda self: (_ for _ in ()).throw(ValueError("closed"))})())
+        monkeypatch.setattr(mcp_cli.sys, "stdout", type("_BadOut", (), {"flush": lambda self: (_ for _ in ()).throw(exc_cls("closed"))})())
         with patch.object(mcp_cli, "_require_code", lambda: None), \
              patch.object(mcp_cli, "get_config_loader", return_value=loader), \
              patch.object(mcp_cli, "get_output_controller", return_value=_FakeOutput(json_mode=True)), \
@@ -484,7 +551,11 @@ class TestMcpSyncSharedBuilder:
              patch.object(MCP, "get_tools", return_value=[]), \
              patch.object(MCP, "to_openai_tool", return_value=[]), \
              patch.object(MCP, "shutdown", lambda self: shutdown_called.append(True)):
-            mcp_cli.mcp_sync(server=None, timeout=15.0)
+            if expect_raise:
+                with pytest.raises(exc_cls):
+                    mcp_cli.mcp_sync(server=None, timeout=15.0)
+            else:
+                mcp_cli.mcp_sync(server=None, timeout=15.0)
         assert shutdown_called == [True]
 
 

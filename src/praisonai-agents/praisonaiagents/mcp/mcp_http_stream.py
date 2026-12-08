@@ -7,6 +7,8 @@ over HTTP Stream transport, implementing the Streamable HTTP transport protocol.
 import asyncio
 import atexit
 import concurrent.futures
+import contextvars
+import inspect
 import logging
 import os
 import sys
@@ -37,20 +39,40 @@ except ImportError:
 
 logger = get_logger("mcp-http-stream")
 
+_BENIGN_TEARDOWN_STATUSES = frozenset({404, 410})
 _BENIGN_TEARDOWN_MESSAGES = frozenset({
     "Session termination failed: 404",
     "Session termination failed: 410",
 })
+_ACTIVE_TEARDOWN_OWNER: contextvars.ContextVar[Optional[Any]] = contextvars.ContextVar(
+    "_http_stream_teardown_owner", default=None
+)
 
 
 class _BenignTeardownFilter(logging.Filter):
+    def __init__(self, owner: Any = None):
+        super().__init__()
+        self._owner = owner
+
     def filter(self, record: logging.LogRecord) -> bool:
+        if self._owner is not None and _ACTIVE_TEARDOWN_OWNER.get() is not self._owner:
+            return True
         if record.levelno == logging.WARNING:
             try:
                 msg = record.getMessage()
             except Exception:
                 return True
-            if msg in _BENIGN_TEARDOWN_MESSAGES:
+            if self._owner is not None and getattr(self._owner, "_delete_hook_installed", False):
+                if (
+                    record.exc_info is None
+                    and getattr(self._owner, "_last_delete_status", None) in _BENIGN_TEARDOWN_STATUSES
+                    and msg in _BENIGN_TEARDOWN_MESSAGES
+                ):
+                    self._owner._last_delete_status = None
+                    logger.debug("HTTP-stream MCP: %s (ignored)", msg)
+                    return False
+                return True
+            if record.exc_info is None and msg in _BENIGN_TEARDOWN_MESSAGES:
                 logger.debug("HTTP-stream MCP: %s (ignored)", msg)
                 return False
         return True
@@ -146,6 +168,33 @@ def _bounded_httpx_client_factory(max_response_bytes):
             auth=auth,
             trust_env=True,
         )
+
+    return create_client
+
+
+def _default_httpx_client_factory():
+    if streamablehttp_client is not None:
+        try:
+            default = inspect.signature(streamablehttp_client).parameters["httpx_client_factory"].default
+            if callable(default) and default is not inspect.Parameter.empty:
+                return default
+        except (KeyError, TypeError, ValueError):
+            pass
+    return None
+
+
+def _wrap_httpx_factory_for_teardown(base_factory, owner):
+    def create_client(headers=None, timeout=None, auth=None):
+        client = base_factory(headers=headers, timeout=timeout, auth=auth)
+        owner._delete_hook_installed = True
+
+        async def _record_delete_status(response):
+            if getattr(response.request, "method", None) == "DELETE":
+                owner._last_delete_status = response.status_code
+
+        hooks = client.event_hooks
+        hooks["response"] = [*hooks.get("response", ()), _record_delete_status]
+        return client
 
     return create_client
 
@@ -602,6 +651,8 @@ class _HTTPStreamSessionOwner:
         self.close_event = None
         self.close_future = None
         self.close_task = None
+        self._delete_hook_installed = False
+        self._last_delete_status = None
 
     async def cleanup_contexts(self):
         session_context, self.session_context, self.session = (
@@ -615,8 +666,10 @@ class _HTTPStreamSessionOwner:
 
         streams_context, self.streams_context = self.streams_context, None
         if streams_context is not None:
+            self._last_delete_status = None
             sdk_logger = logging.getLogger("mcp.client.streamable_http")
-            teardown_filter = _BenignTeardownFilter()
+            teardown_filter = _BenignTeardownFilter(self)
+            token = _ACTIVE_TEARDOWN_OWNER.set(self)
             sdk_logger.addFilter(teardown_filter)
             try:
                 await streams_context.__aexit__(None, None, None)
@@ -624,6 +677,7 @@ class _HTTPStreamSessionOwner:
                 logger.debug("HTTP-stream MCP: streams context exit failed", exc_info=True)
             finally:
                 sdk_logger.removeFilter(teardown_filter)
+                _ACTIVE_TEARDOWN_OWNER.reset(token)
 
     async def open_session(
         self,
@@ -651,10 +705,13 @@ class _HTTPStreamSessionOwner:
         }
         if auth is not None:
             client_options["auth"] = auth
-        if max_response_bytes is not None:
-            client_options["httpx_client_factory"] = _bounded_httpx_client_factory(
-                max_response_bytes
-            )
+        base_factory = (
+            _bounded_httpx_client_factory(max_response_bytes)
+            if max_response_bytes is not None
+            else _default_httpx_client_factory()
+        )
+        if base_factory is not None:
+            client_options["httpx_client_factory"] = _wrap_httpx_factory_for_teardown(base_factory, self)
         self.streams_context = streamablehttp_client(**client_options)
 
         # Unwind already-entered contexts if any handshake step fails.
@@ -747,17 +804,15 @@ class _HTTPStreamSessionOwner:
         future = self.close_future
         if not sys.is_finalizing() and future is not None and not future.done() and loop is not None and not loop.is_closed() and loop.is_running():
             return
-        if not sys.is_finalizing() and loop is not None and not loop.is_closed() and loop.is_running():
+        if not sys.is_finalizing() and loop is not None and not loop.is_closed():
             lifecycle = self.lifecycle_future
             try:
                 if lifecycle is not None and not lifecycle.done():
-                    close_event = self.close_event
-                    if close_event is not None:
-                        loop.call_soon_threadsafe(close_event.set)
-                elif self.session_context is not None or self.streams_context is not None:
+                    self.signal_close(loop)
+                elif loop.is_running() and (self.session_context is not None or self.streams_context is not None):
                     asyncio.run_coroutine_threadsafe(self.cleanup_contexts(), loop)
             except Exception:
-                pass
+                logger.debug("HTTP-stream MCP: forced cleanup scheduling failed", exc_info=True)
         self.closed = True
 
 
@@ -983,6 +1038,34 @@ class HTTPStreamMCPClient:
             if not future.done(): future.set_exception(exc)
         elif not future.done():
             future.set_result(done_task.result())
+
+    def _pending_teardown_future(self):
+        pending = getattr(self, "_close_future", None)
+        if pending is None or pending.done():
+            lifecycle = getattr(self, "_lifecycle_future", None)
+            pending = lifecycle if (self._closed and lifecycle is not None and not lifecycle.done()) else None
+        return pending if (pending is not None and not pending.done()) else None
+
+    @property
+    def teardown_pending(self) -> bool:
+        return self._pending_teardown_future() is not None
+
+    def wait_teardown(self, timeout: Optional[float] = None) -> bool:
+        """Wait bounded time for an in-flight teardown on the owner loop; return True when done."""
+        pending = self._pending_teardown_future()
+        if pending is None:
+            return True
+        loop = getattr(self, "_loop", None)
+        if loop is None or loop.is_closed() or not loop.is_running() or get_running_loop_or_none() is not None:
+            return False
+        wait_timeout = self._CLOSE_WAIT_TIMEOUT if timeout is None else timeout
+        try:
+            pending.result(timeout=wait_timeout)
+        except (TimeoutError, concurrent.futures.TimeoutError):
+            return False
+        except Exception:
+            return True
+        return not self.teardown_pending
 
     def _wait_close_future(self, future):
         try:
