@@ -37,6 +37,7 @@ class TrainingDepsMissing(ImportError):
 
 # `task:` values that train a sentence-embedding model instead of a chat model.
 EMBEDDING_TASKS = frozenset({"embedding", "embeddings", "sentence-embedding"})
+_EMBEDDING_TRAINER = "praisonai_train.train.embedding.trainer"
 
 
 def _bool_or_none(value) -> Optional[bool]:
@@ -145,7 +146,7 @@ def wants_vision_trainer(config: Mapping,
 def trainer_invocation(config: Mapping) -> List[str]:
     """Arguments after ``python -u`` that start the right trainer for the model."""
     if str(config.get("task") or "").lower() in EMBEDDING_TASKS:
-        return ["-m", "praisonai_train.train.embedding.trainer", "train"]
+        return ["-m", _EMBEDDING_TRAINER, "train"]
     if wants_vision_trainer(config):
         import praisonai_train
 
@@ -211,13 +212,18 @@ def _conda_env_has_unsloth() -> bool:
 def launch(config: Mapping) -> None:
     """Run the trainer for ``config``; raises ``CalledProcessError`` if it fails.
 
-    unsloth is needed where the trainer RUNS. When this Python lacks it, a
+    Embedding training uses the current Python with the embedding extra.
+    LLM and vision training need unsloth where the trainer runs. When this Python lacks it, a
     ``praison_env`` conda env that has it still trains (it used to be refused
     before conda was ever checked); only when neither has it is
     ``TrainingDepsMissing`` raised.
     """
     invocation = trainer_invocation(config)
     env = {**os.environ, "PYTHONUNBUFFERED": "1"}
+    if invocation[:2] == ["-m", _EMBEDDING_TRAINER]:
+        _stream([sys.executable, "-u", *invocation], env)
+        return
+
     conda_cmd = ["conda", "run", "--no-capture-output", "--name", _CONDA_ENV,
                  "python", "-u", *invocation]
     if importlib.util.find_spec("unsloth") is None:

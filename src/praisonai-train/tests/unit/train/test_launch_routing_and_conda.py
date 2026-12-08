@@ -26,6 +26,20 @@ def _is_vision(invocation):
     return invocation[0].endswith("train_vision.py")
 
 
+def test_embedding_launches_without_unsloth_or_conda(monkeypatch):
+    monkeypatch.setattr(launch_mod.importlib.util, "find_spec", lambda name: None)
+    monkeypatch.setattr(launch_mod, "_conda_env_has_unsloth", lambda: False)
+    monkeypatch.setattr(launch_mod, "_conda_env_ready", lambda: pytest.fail("must not use Conda"))
+    calls = []
+    monkeypatch.setattr(launch_mod, "_stream", lambda cmd, env: calls.append(cmd))
+
+    launch_mod.launch({"task": "embedding", "model_name": "m", "use_unsloth": False})
+
+    assert calls == [
+        [sys.executable, "-u", "-m", "praisonai_train.train.embedding.trainer", "train"]
+    ]
+
+
 # --- P1-9: conda before refusing -----------------------------------------------
 
 class TestCondaBeforeRefusing:
