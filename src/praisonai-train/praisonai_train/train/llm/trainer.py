@@ -1906,15 +1906,23 @@ class TrainModel:
 
     def _upload_gguf(self, repo, gguf_path):
         """Upload a locally built GGUF (+ its Modelfile) to a Hub repo."""
+        if not os.path.isfile(gguf_path):
+            raise RuntimeError(f"GGUF artifact does not exist: {gguf_path}")
+
         from huggingface_hub import HfApi
+
+        paths = [gguf_path]
+        modelfile = os.path.join(os.path.dirname(gguf_path), "Modelfile")
+        if os.path.isfile(modelfile):
+            paths.append(modelfile)
+
         kw = self.hub_push_kwargs()
         api = HfApi(token=kw.get("token"))
         api.create_repo(repo, private=kw.get("private", True), exist_ok=True)
-        for path in (gguf_path, os.path.join(os.path.dirname(gguf_path), "Modelfile")):
-            if os.path.isfile(path):
-                api.upload_file(path_or_fileobj=path, path_in_repo=os.path.basename(path),
-                                repo_id=repo,
-                                commit_message=kw.get("commit_message") or "Upload GGUF")
+        for path in paths:
+            api.upload_file(path_or_fileobj=path, path_in_repo=os.path.basename(path),
+                            repo_id=repo,
+                            commit_message=kw.get("commit_message") or "Upload GGUF")
 
     def push_model_gguf(self, *, saved_gguf=None):
         """Push a new export or the direct artifact just saved by this caller."""

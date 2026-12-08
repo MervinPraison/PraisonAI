@@ -188,6 +188,20 @@ def test_direct_hub_export_uses_the_new_artifact(tmp_path, monkeypatch):
     assert uploaded == [current]
 
 
+def test_hub_push_rejects_a_missing_saved_gguf(tmp_path, monkeypatch):
+    import huggingface_hub
+
+    trainer = _trainer(tmp_path)
+    (tmp_path / "Modelfile").write_text("FROM ./missing.gguf")
+
+    def unexpected_upload(*args, **kwargs):
+        pytest.fail("a missing GGUF must fail before opening a Hub client")
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", unexpected_upload)
+    with pytest.raises(RuntimeError, match="GGUF artifact.*missing.gguf"):
+        trainer.push_model_gguf(saved_gguf=tmp_path / "missing.gguf")
+
+
 def test_unsloth_route_kept_when_it_fits(tmp_path, monkeypatch, quiet_host):
     monkeypatch.setattr(pre, "free_bytes", lambda d: 1000 * GB)
     tm = _trainer(tmp_path, model_size_gb=70)
