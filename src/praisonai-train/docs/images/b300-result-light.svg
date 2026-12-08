@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 352" width="760" height="352" role="img" aria-label="On one Nvidia B300, fine-tuned Qwen 4 missed 0 of 129 urgent tickets, against 19 for plain Qwen 4, and raised fewer false alarms.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 376" width="760" height="376" role="img" aria-label="On one Nvidia B300, fine-tuned Qwen 4 missed 0 of 129 urgent tickets, against 19 for plain Qwen 4, and raised fewer false alarms.">
 <style>.bgr{fill:#ffffff}
 .eb{font:500 12px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#74756e;letter-spacing:.1em}
 .ebA{font:600 12px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#9a6a12;letter-spacing:.1em}
@@ -82,33 +82,38 @@
 @keyframes flow{to{stroke-dashoffset:-28}}
 @keyframes flowR{to{stroke-dashoffset:28}}
 @media (prefers-reduced-motion:reduce){*{animation:none!important}.pkt,.pktB{display:none}.pktOk{display:none}}</style>
-<rect class="bgr" x="0" y="0" width="760" height="352" rx="12"/>
+<rect class="bgr" x="0" y="0" width="760" height="376" rx="12"/>
 <text class="eb" x="18" y="24">QWEN4-35B-A3B ON 1X B300 · LOWER IS BETTER</text>
-<text class="h2" x="380" y="64" text-anchor="middle">Left bar: plain Qwen 4 · right bar: fine-tuned</text>
-<line class="axis" x1="84" y1="314" x2="726" y2="314"/>
-<text class="sm" x="74" y="318" text-anchor="end" style="font-size:12px">0</text>
-<line class="grid" x1="84" y1="259" x2="726" y2="259"/>
-<text class="sm" x="74" y="263" text-anchor="end" style="font-size:12px">5</text>
-<line class="grid" x1="84" y1="204" x2="726" y2="204"/>
-<text class="sm" x="74" y="208" text-anchor="end" style="font-size:12px">10</text>
-<line class="grid" x1="84" y1="149" x2="726" y2="149"/>
-<text class="sm" x="74" y="153" text-anchor="end" style="font-size:12px">15</text>
-<line class="grid" x1="84" y1="94" x2="726" y2="94"/>
-<text class="sm" x="74" y="98" text-anchor="end" style="font-size:12px">20</text>
-<line class="axis" x1="84" y1="94" x2="84" y2="314"/>
-<rect class="s0f" x="135" y="105" width="54" height="209" rx="4"/>
-<text class="mono" x="162" y="100" text-anchor="middle" style="font-size:11.5px">19</text>
-<rect class="s0f" x="349" y="237" width="54" height="77" rx="4"/>
-<text class="mono" x="376" y="232" text-anchor="middle" style="font-size:11.5px">7</text>
-<rect class="s0f" x="563" y="248" width="54" height="66" rx="4"/>
-<text class="mono" x="590" y="243" text-anchor="middle" style="font-size:11.5px">6</text>
-<rect class="s1f" x="193" y="314" width="54" height="3" rx="4"/>
-<text class="mono" x="220" y="309" text-anchor="middle" style="font-size:11.5px">0</text>
-<rect class="s1f" x="407" y="303" width="54" height="11" rx="4"/>
-<text class="mono" x="434" y="298" text-anchor="middle" style="font-size:11.5px">1</text>
-<rect class="s1f" x="621" y="314" width="54" height="3" rx="4"/>
-<text class="mono" x="648" y="309" text-anchor="middle" style="font-size:11.5px">0</text>
-<text class="sm" x="191" y="334" text-anchor="middle">Missed urgent (of 129)</text>
-<text class="sm" x="405" y="334" text-anchor="middle">False alarms (600 test)</text>
-<text class="sm" x="619" y="334" text-anchor="middle">False alarms (300 hard)</text>
+<text class="h2" x="380" y="64" text-anchor="middle">Plain vs fine-tuned Qwen 4</text>
+<rect class="s0f" x="269.8" y="82" width="12" height="12" rx="3"/>
+<text class="sm" x="287.8" y="92" style="font-size:12px">Plain Qwen 4</text>
+<rect class="s1f" x="396.2" y="82" width="12" height="12" rx="3"/>
+<text class="sm" x="414.2" y="92" style="font-size:12px">Fine-tuned</text>
+<line class="axis" x1="84" y1="338" x2="726" y2="338"/>
+<text class="sm" x="74" y="342" text-anchor="end" style="font-size:12px">0</text>
+<line class="grid" x1="84" y1="283" x2="726" y2="283"/>
+<text class="sm" x="74" y="287" text-anchor="end" style="font-size:12px">5</text>
+<line class="grid" x1="84" y1="228" x2="726" y2="228"/>
+<text class="sm" x="74" y="232" text-anchor="end" style="font-size:12px">10</text>
+<line class="grid" x1="84" y1="173" x2="726" y2="173"/>
+<text class="sm" x="74" y="177" text-anchor="end" style="font-size:12px">15</text>
+<line class="grid" x1="84" y1="118" x2="726" y2="118"/>
+<text class="sm" x="74" y="122" text-anchor="end" style="font-size:12px">20</text>
+<line class="axis" x1="84" y1="118" x2="84" y2="338"/>
+<text class="eb" x="84" y="112" style="font-size:11px">Tickets</text>
+<rect class="s0f" x="135" y="129" width="54" height="209" rx="4"/>
+<text class="mono" x="162" y="124" text-anchor="middle" style="font-size:11.5px">19</text>
+<rect class="s0f" x="349" y="261" width="54" height="77" rx="4"/>
+<text class="mono" x="376" y="256" text-anchor="middle" style="font-size:11.5px">7</text>
+<rect class="s0f" x="563" y="272" width="54" height="66" rx="4"/>
+<text class="mono" x="590" y="267" text-anchor="middle" style="font-size:11.5px">6</text>
+<rect class="s1f" x="193" y="338" width="54" height="3" rx="4"/>
+<text class="mono" x="220" y="333" text-anchor="middle" style="font-size:11.5px">0</text>
+<rect class="s1f" x="407" y="327" width="54" height="11" rx="4"/>
+<text class="mono" x="434" y="322" text-anchor="middle" style="font-size:11.5px">1</text>
+<rect class="s1f" x="621" y="338" width="54" height="3" rx="4"/>
+<text class="mono" x="648" y="333" text-anchor="middle" style="font-size:11.5px">0</text>
+<text class="sm" x="191" y="358" text-anchor="middle">Missed urgent (of 129)</text>
+<text class="sm" x="405" y="358" text-anchor="middle">False alarms (600 test)</text>
+<text class="sm" x="619" y="358" text-anchor="middle">False alarms (300 hard)</text>
 </svg>
