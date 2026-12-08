@@ -9,7 +9,7 @@ validation, disabled-server handling, and project trust boundaries.
 from __future__ import annotations
 
 import types
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -275,36 +275,81 @@ class TestMcpRunSharedBuilder:
         assert popen.call_args.args == (["server", "arg"],)
         popen.return_value.wait.assert_called_once_with()
 
-    @pytest.mark.parametrize("transport", ["sse", "stdio"])
-    def test_run_remote_config(self, transport):
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "transport,upstream",
+        [("sse", "sse"), ("sse", "http_stream"), ("stdio", "sse")],
+    )
+    async def test_run_remote_config(self, transport, upstream):
+        from mcp.shared.memory import create_connected_server_and_client_session
+        from mcp.types import CallToolResult, TextContent
         from typer.testing import CliRunner
+
         from praisonai_code.cli.configuration.schema import ConfigSchema, MCPConfig, MCPRemoteConfig
+        from praisonaiagents.mcp import MCP, ToolsMCPServer
+        from praisonaiagents.mcp.mcp_http_stream import HTTPStreamMCPTool
+        from praisonaiagents.mcp.mcp_sse import SSEMCPTool
 
         url = "http://127.0.0.1:19459/mcp"
         server = MCPRemoteConfig(url=url, headers={"X-Client": "docs"})
         loader = MagicMock()
         loader.load.return_value = ConfigSchema(mcp=MCPConfig(servers={"docs": server}))
         output = _FakeOutput()
-        tools_server = MagicMock()
+        started = []
+
+        def capture_sse(server, host, port):
+            started.append((server.get_fastmcp(), host, port))
+
+        schema = {
+            "type": "object",
+            "properties": {
+                "from": {"type": "string"},
+                "max-results": {"type": "integer", "minimum": 1},
+                "_model_dump": {"type": "string"},
+                "model_dump": {"type": "string"},
+            },
+            "required": ["from", "max-results", "_model_dump", "model_dump"],
+            "additionalProperties": False,
+        }
+        session = types.SimpleNamespace(call_tool=AsyncMock(return_value=CallToolResult(
+            content=[TextContent(type="text", text="pong")],
+        )))
+        tool_type = SSEMCPTool if upstream == "sse" else HTTPStreamMCPTool
         calls, patches = _record_mcp_init()
 
-        with patch.object(mcp_cli, "get_config_loader", return_value=loader), \
-             patch.object(mcp_cli, "get_output_controller", return_value=output), \
-             patch("praisonaiagents.mcp.ToolsMCPServer", tools_server), \
-             patches[0], patches[1], patches[2], patches[3]:
+        with (
+            patch.object(mcp_cli, "get_config_loader", return_value=loader),
+            patch.object(mcp_cli, "get_output_controller", return_value=output),
+            patch.object(ToolsMCPServer, "run_sse", capture_sse),
+            patches[0], patches[1], patches[2], patches[3],
+        ):
+            MCP.get_tools.return_value = [tool_type("ping", "Ping", session, schema, timeout=1)]
             result = CliRunner().invoke(mcp_cli.app, ["run", "docs", "--transport", transport])
 
-        if transport == "sse":
-            assert result.exit_code == 0, result.exception
-            assert len(calls) == 1
-            assert calls[0][0] == url
-            assert calls[0][2]["headers"] == {"X-Client": "docs"}
-            tools_server.return_value.run_sse.assert_called_once_with(host="127.0.0.1", port=8080)
-        else:
+        if transport == "stdio":
             assert result.exit_code == 1
             assert ("error", "Remote MCP servers require --transport sse.") in output.messages
             assert calls == []
-            tools_server.assert_not_called()
+            assert started == []
+            return
+
+        assert result.exit_code == 0, result.exception
+        assert len(calls) == 1
+        assert calls[0][0] == url
+        assert calls[0][2]["headers"] == {"X-Client": "docs"}
+        (app, host, port), = started
+        assert (host, port) == ("127.0.0.1", 8080)
+
+        arguments = {"from": "today", "max-results": 1, "_model_dump": "a", "model_dump": "b"}
+        async with create_connected_server_and_client_session(app) as downstream:
+            listed, = (await downstream.list_tools()).tools
+            assert listed.inputSchema == schema
+            invalid = await downstream.call_tool("ping", {**arguments, "max-results": 0})
+            assert invalid.isError
+            outcome = await downstream.call_tool("ping", arguments)
+            assert not outcome.isError
+            assert outcome.content[0].text == "pong"
+        session.call_tool.assert_awaited_once_with("ping", arguments)
 
     def test_sse_mode_preserves_args_with_spaces_and_does_not_expand_env(self, monkeypatch):
         from praisonai_code.cli.configuration.schema import MCPLocalConfig

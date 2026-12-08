@@ -677,10 +677,14 @@ def mcp_run(
                 tools = mcp.get_tools()
                 output.print(f"  Exposing {len(tools)} tools via SSE")
                 
-                # Use ToolsMCPServer to expose tools
-                from praisonaiagents.mcp import ToolsMCPServer
-                
-                mcp_server = ToolsMCPServer(name=name, tools=tools)
+                if is_remote:
+                    from praisonai_mcp.mcp_server.sse_bridge import _RemoteToolSSEBridge
+
+                    mcp_server = _RemoteToolSSEBridge(name=name, tools=tools)
+                else:
+                    from praisonaiagents.mcp import ToolsMCPServer
+
+                    mcp_server = ToolsMCPServer(name=name, tools=tools)
                 mcp_server.run_sse(host=host, port=port)
                 
             except ImportError:

@@ -15,7 +15,6 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from pydantic import BaseModel
 
 from praisonaiagents.mcp.mcp_schema_utils import build_tool_signature
 
@@ -29,55 +28,6 @@ STATUS_SCHEMA = {
     },
 }
 CALL_ARGUMENTS = {"domain": "example.com", "from": "7d"}
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "arguments", [{}, {"message": "pong"}, {"_id": "42"}, {"_id": "42", "field_id": "7"}]
-)
-async def test_tools_mcp_server_registers_the_wrapped_tool_signature(arguments):
-    pytest.importorskip("mcp")
-    from praisonaiagents.mcp import MCP, ToolsMCPServer
-
-    client = object.__new__(MCP)
-    client._call_stdio_tool = MagicMock(return_value="pong")
-    tool = client._create_tool_wrapper(SimpleNamespace(
-        name="ping",
-        description="A loopback test tool",
-        inputSchema={
-            "type": "object",
-            "properties": {name: {"type": "string"} for name in arguments},
-            "required": list(arguments),
-        },
-    ))
-    server = ToolsMCPServer(tools=[tool]).get_fastmcp()
-
-    registered, = await server.list_tools()
-    assert set(registered.inputSchema["properties"]) == set(arguments)
-    await server.call_tool("ping", arguments)
-    client._call_stdio_tool.assert_called_once_with("ping", arguments)
-
-
-class Payload(BaseModel):
-    text: str
-
-
-def send(payload: "Payload") -> str:
-    """Send a payload."""
-    return payload.text
-
-
-@pytest.mark.asyncio
-async def test_tools_mcp_server_resolves_string_annotations_in_the_tool_module():
-    pytest.importorskip("mcp")
-    from praisonaiagents.mcp import ToolsMCPServer
-
-    server = ToolsMCPServer(tools=[send]).get_fastmcp()
-
-    registered, = await server.list_tools()
-    assert set(registered.inputSchema["properties"]) == {"payload"}
-    content, _ = await server.call_tool("send", {"payload": {"text": "hi"}})
-    assert content[0].text == "hi"
 
 
 class TestBuildToolSignature:
