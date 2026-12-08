@@ -14,9 +14,10 @@ import logging
 import os
 import subprocess
 import sys
-from typing import Callable, List, Mapping, Optional
+from typing import Callable, Dict, List, Mapping, Optional, Tuple
 
 from praisonai_train.train import backend
+from praisonai_train.train.llm.methods import TRAINING_METHODS
 from praisonai_train.train.tasks import normalise, require
 
 logger = logging.getLogger(__name__)
@@ -32,6 +33,7 @@ _IMAGE_TOKEN_KEYS = ("image_token_id", "image_token_index", "image_token",
                      "vision_start_token_id", "mm_tokens_per_image")
 _CONDA_ENV = "praison_env"
 _PROBE_TIMEOUT_S = 120
+_FSDP2_EXPORTS = ("merged_save_dir", "huggingface_save", "huggingface_save_gguf", "ollama_save")
 
 
 class TrainingDepsMissing(ImportError):
@@ -162,6 +164,97 @@ def trainer_invocation(config: Mapping) -> List[str]:
     return ["-m", "praisonai_train.train.llm.trainer", "train"]
 
 
+def _nvidia_smi_list() -> str:
+    """``nvidia-smi -L`` output, or "" when it cannot run."""
+    try:
+        return subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True,
+                              timeout=_PROBE_TIMEOUT_S).stdout or ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _valid_device(entry: str) -> bool:
+    """One CUDA_VISIBLE_DEVICES entry CUDA accepts: an index >= 0 or a UUID."""
+    if entry.startswith(("GPU-", "MIG-")):
+        return True
+    return entry.isdigit()
+
+
+def visible_gpu_count() -> int:
+    """CUDA GPUs this launch can use, without importing torch.
+
+    ``CUDA_VISIBLE_DEVICES`` when set (what torchrun's ranks will see),
+    otherwise ``nvidia-smi -L``; 0 when neither answers. Like CUDA, the list is
+    read up to its first invalid entry: ``"0,-1,1"`` is one GPU.
+    """
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if visible is not None:
+        count = 0
+        for entry in visible.split(","):
+            if not _valid_device(entry.strip()):
+                break
+            count += 1
+        return count
+    return sum(1 for line in _nvidia_smi_list().splitlines() if line.startswith("GPU "))
+
+
+def _mig_in_use() -> bool:
+    """True when ``nvidia-smi -L`` lists MIG instances (one per process only)."""
+    return any(line.strip().startswith("MIG ") for line in _nvidia_smi_list().splitlines())
+
+
+def distributed_plan(config: Mapping, gpu_count: Optional[int] = None
+                     ) -> Optional[Tuple[int, Dict[str, str]]]:
+    """``(processes, extra env)`` for a multi-GPU run, or None for one process.
+
+    ``num_gpus: N`` (N > 1) runs N data-parallel ranks under torchrun;
+    ``fsdp2: true`` also sets ``UNSLOTH_FSDP2=1`` so unsloth shards the model
+    with its native FSDP2 (unsloth/fsdp2_launch.py), on ``num_gpus`` or every
+    visible GPU. Raises ValueError for a launch that cannot work.
+    """
+    fsdp2 = bool(_bool_or_none(config.get("fsdp2")))
+    wanted = config.get("num_gpus")
+    if not fsdp2 and wanted in (None, 1, "1"):
+        return None
+    what = "fsdp2: true" if fsdp2 else f"num_gpus: {wanted}"
+    if backend.resolve(config, cuda=lambda: True) != "cuda":
+        raise ValueError(f"{what} needs NVIDIA (CUDA) GPUs; MLX and CPU train on one device.")
+    if require(_task(config)) or wants_vision_trainer(config):
+        raise ValueError(f"{what} runs the LLM trainer only (not task: or vision training).")
+    method = str(config.get("method", "sft")).lower()
+    if TRAINING_METHODS.get(method, {}).get("multi_gpu") is False:
+        raise ValueError(f"method '{method}' does not support {what}.")
+    if _bool_or_none(config.get("fast_inference")):
+        # unsloth/models/rl.py refuses vLLM rollouts under FSDP2; DDP would
+        # start one vLLM engine per rank on the same GPUs.
+        raise ValueError(f"{what} cannot run with fast_inference (vLLM); set fast_inference: false.")
+    exports = [k for k in _FSDP2_EXPORTS if _bool_or_none(config.get(k)) or
+               (k == "merged_save_dir" and config.get(k))]
+    # An exported UNSLOTH_FSDP2 reaches every rank too: unsloth shards anyway.
+    sharded = fsdp2 or os.environ.get("UNSLOTH_FSDP2", "").strip().lower() in (
+        "1", "true", "yes", "on", "native")
+    if sharded and exports:
+        # Merging needs the whole model in one process; the trainer runs it on
+        # rank 0 only, which an FSDP2-sharded model cannot do.
+        raise ValueError(f"fsdp2 (fsdp2: true or UNSLOTH_FSDP2) saves the LoRA adapter "
+                         f"only; drop {exports} and export from the saved adapter in a "
+                         "single-GPU run.")
+    if _mig_in_use():
+        raise ValueError(f"{what} cannot run on MIG instances: CUDA gives each process one "
+                         "MIG device, so torchrun's ranks cannot share them. Train on one "
+                         "MIG instance, or disable MIG for multi-GPU training.")
+    gpus = visible_gpu_count() if gpu_count is None else gpu_count
+    try:
+        nproc = gpus if wanted is None else int(wanted)
+    except (TypeError, ValueError):
+        raise ValueError(f"num_gpus must be a whole number, got {wanted!r}.") from None
+    if nproc < 2:
+        raise ValueError(f"{what} needs at least 2 GPUs, got {nproc} (visible: {gpus}).")
+    if nproc > gpus:
+        raise ValueError(f"num_gpus: {nproc} asks for more GPUs than visible: only {gpus}.")
+    return nproc, ({"UNSLOTH_FSDP2": "1"} if fsdp2 else {})
+
+
 def _stream(command: List[str], env: Mapping[str, str]) -> None:
     process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                text=True, env=dict(env))
@@ -229,6 +322,12 @@ def launch(config: Mapping, config_path=None) -> None:
     if config_path is not None:
         invocation = [*invocation, "--config", str(config_path)]
     env = {**os.environ, "PYTHONUNBUFFERED": "1"}
+    plan = distributed_plan(config)
+    if plan:  # torchrun's launcher, as a module: no torchrun script on PATH needed
+        nproc, extra = plan
+        invocation = ["-m", "torch.distributed.run", "--standalone",
+                      f"--nproc-per-node={nproc}", *invocation]
+        env.update(extra)
     spec = require(_task(config))
     if spec and not spec.needs_unsloth:
         _stream([sys.executable, "-u", *invocation], env)

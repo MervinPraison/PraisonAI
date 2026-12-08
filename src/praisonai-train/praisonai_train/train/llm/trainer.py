@@ -733,6 +733,8 @@ class TrainModel:
         "fast_inference", "gpu_memory_utilization", "max_lora_rank",
         # method: distill -- the teacher the student learns from.
         "teacher_model",
+        # Multi-GPU launch (read by launch.py): torchrun ranks, unsloth FSDP2.
+        "num_gpus", "fsdp2",
         # PEFT selectors. The target-module list was hardcoded to seven names,
         # so last-N-layer tuning and MoE expert adapters were impossible.
         "finetune_last_n_layers", "layers_to_transform", "layers_pattern",
@@ -1852,11 +1854,19 @@ class TrainModel:
                 resume = False
         _debug("DEBUG: Beginning trainer.train() ...")
         run_training(trainer, resume)
-        # Under DDP only rank 0 writes the final adapter (avoid a write race).
+        self.save_after_training(final_dir)
+
+    def save_after_training(self, final_dir):
+        """Rank 0 writes the adapter (no write race under DDP). Under unsloth's
+        FSDP2 every rank must join model.save_pretrained: it gathers the shards
+        to rank 0, which writes; rank 0 alone waited forever."""
         if int(os.environ.get("RANK", os.environ.get("LOCAL_RANK", 0))) == 0:
             _debug("DEBUG: Training complete. Saving model and tokenizer locally...")
             self.save_final(final_dir)
             _debug(f"DEBUG: Saved model and tokenizer to '{final_dir}'.")
+        elif int(os.environ.get("WORLD_SIZE", 1)) > 1 and os.environ.get(
+                "UNSLOTH_FSDP2", "").strip().lower() in ("1", "true", "yes", "on", "native"):
+            self.model.save_pretrained(final_dir)
 
     def _saver(self):
         """What to save next to the weights: the processor for a multimodal

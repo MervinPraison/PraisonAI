@@ -199,6 +199,10 @@ def train_llm(
             remediation='pip install "praisonai-train[llm]"',
         )
         raise typer.Exit(1)
+    except ValueError as exc:
+        # A launch that cannot work (multi-GPU refusals): say why, no traceback.
+        get_output_controller().print_error("Cannot start training", remediation=str(exc))
+        raise typer.Exit(1) from exc
     except subprocess.CalledProcessError as exc:
         # Propagate the trainer's failure so callers and CI gating on $? see it.
         raise typer.Exit(exc.returncode or 1) from exc
