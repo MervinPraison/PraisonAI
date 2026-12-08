@@ -463,8 +463,14 @@ class TrainVisionModel:
             return {}
         print(f"DEBUG: answer-only loss; instruction_part={markers[0]!r} "
               f"response_part={markers[1]!r}")
-        return dict(train_on_responses_only=True,
-                    instruction_part=markers[0], response_part=markers[1])
+        kwargs = dict(train_on_responses_only=True,
+                      instruction_part=markers[0], response_part=markers[1])
+        # Render training text with the same switches (e.g. enable_thinking)
+        # the markers and the eval use, when the collator takes them.
+        template_kwargs = chat_template_kwargs(self.config)
+        if template_kwargs and "chat_template_kwargs" in accepted:
+            kwargs["chat_template_kwargs"] = template_kwargs
+        return kwargs
 
     # --- held-out generation eval -------------------------------------------
 

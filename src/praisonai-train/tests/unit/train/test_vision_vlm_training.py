@@ -352,3 +352,44 @@ def test_vision_true_routes_native_multimodal_models_to_the_vision_trainer(model
     inv = launch.trainer_invocation({"model_name": model, "vision": True})
     assert inv[0].endswith("train_vision.py")
     assert not launch.trainer_invocation({"model_name": model})[0].endswith("train_vision.py")
+
+
+# --- real unsloth class shape: a (*args, **kwargs) subclass ------------------------
+
+class _ZooCollator:
+    """unsloth_zoo 2026.12: the real options live here."""
+    def __init__(self, model, processor, train_on_responses_only=False,
+                 instruction_part=None, response_part=None, chat_template_kwargs=None):
+        pass
+
+
+class _UnslothCollator(_ZooCollator):
+    """unsloth.trainer re-export: forwards everything."""
+    def __init__(self, *args, padding_free=False, **kwargs):
+        super().__init__(*args, **kwargs)
+
+
+def test_accepted_params_follows_kwargs_forwarding_to_the_parent():
+    """DGX smoke (Qwen2.5-VL-3B): answer-only loss was reported missing because
+    only the subclass's (*args, **kwargs) signature was read."""
+    from praisonai_train.train.llm.model_compat import accepted_params
+    got = accepted_params(_UnslothCollator)
+    assert {"train_on_responses_only", "instruction_part", "response_part",
+            "padding_free", "model", "processor"} <= got
+    assert "self" not in got
+
+    class Closed(_ZooCollator):
+        def __init__(self, model, processor):  # does not forward: stop here
+            super().__init__(model, processor)
+    assert accepted_params(Closed) == {"model", "processor"}
+    assert accepted_params(lambda a, *, b=1, **kw: None) == {"a", "b"}
+
+
+def test_real_collator_shape_gets_answer_only_and_template_kwargs(mod):
+    install(mod, {"*": qa_rows(2)})
+    inst = make(mod, {"enable_thinking": False, "chat_template": "own"})
+    inst.prepare_model()
+    kw = inst.collator_kwargs(_UnslothCollator)
+    assert kw["train_on_responses_only"] is True
+    assert kw["instruction_part"] == "<|im_start|>user\n"
+    assert kw["chat_template_kwargs"] == {"enable_thinking": False}
