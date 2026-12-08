@@ -2,10 +2,21 @@
 
 from pathlib import Path
 from typing import Optional
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
-from .parser import find_skill_md, read_properties, parse_frontmatter
+from .parser import _properties_from_frontmatter, find_skill_md, read_properties, parse_frontmatter
 from .models import SkillProperties, SkillMetadata
+
+
+def _matches_cached_catalog_metadata(path: Path, props: SkillProperties, metadata: dict) -> bool:
+    """Require reload before activating a cached catalog skill with new metadata."""
+    parts = path.parts
+    if len(parts) < 5 or parts[-5] != "remote-skills" or parts[-3:-1] != ("current", "skills"):
+        return True
+    current = _properties_from_frontmatter(metadata, path)
+    return props == replace(
+        current, use_count=props.use_count, last_used=props.last_used, patch_count=props.patch_count,
+    )
 
 
 @dataclass
@@ -101,16 +112,19 @@ class SkillLoader:
         if skill.is_activated:
             return True
 
-        if skill.properties.path is None:
+        path = skill.properties.path
+        if path is None:
             return False
 
-        skill_md = find_skill_md(skill.properties.path)
+        skill_md = find_skill_md(path)
         if skill_md is None:
             return False
 
         try:
             content = skill_md.read_text(encoding="utf-8")
-            _, body = parse_frontmatter(content)
+            metadata, body = parse_frontmatter(content)
+            if not _matches_cached_catalog_metadata(path, skill.properties, metadata):
+                return False
             skill.instructions = body
             return True
         except Exception:

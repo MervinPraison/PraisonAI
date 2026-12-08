@@ -3,8 +3,8 @@
 A remote skill source is fetched at discovery time, cached under
 ``~/.praisonai/cache/remote-skills/<source-id>/`` in a versioned directory, and
 published when the remote changes. Sync is opt-in, offline-safe
-(falls back to the last-good cache), and adds zero import-time cost — the module
-is only imported when a caller passes ``sources=`` to ``discover_skills``.
+(falls back to the last-good cache). Discovery only imports this module when
+explicit remote sources or previously synced repositories are present.
 
 Remote content is untrusted: callers re-run the existing skill validator on the
 returned directories before injecting anything into a prompt.
@@ -47,15 +47,62 @@ def _source_id(source: str) -> str:
 
 def _has_skill(directory: Path) -> bool:
     """True if ``directory`` or any child looks like a skill dir."""
-    if (directory / "SKILL.md").exists():
+    from .parser import find_skill_md
+
+    if find_skill_md(directory) is not None:
         return True
     try:
         for child in directory.iterdir():
-            if child.is_dir() and (child / "SKILL.md").exists():
+            if child.is_dir() and find_skill_md(child) is not None:
                 return True
     except OSError:
         return False
     return False
+
+
+def _catalog_skill_dirs(repository: Path) -> Iterator[Path]:
+    """Yield skills under a remote repository's top-level ``skills/`` directory."""
+    from .parser import find_skill_md
+
+    # Validate each entry against one checkout and return the original
+    # path so long-lived managers keep using the current cache alias.
+    try:
+        root = repository.resolve()
+        catalog = (root / "skills").resolve()
+        if not catalog.is_relative_to(root) or find_skill_md(catalog) is not None:
+            return
+        children = sorted(catalog.iterdir())
+    except (OSError, RuntimeError):
+        return
+    for child in children:
+        try:
+            skill = child.resolve()
+            if not skill.is_relative_to(root) or not skill.is_dir():
+                continue
+            manifest = find_skill_md(skill)
+            if manifest is not None:
+                resolved_manifest = manifest.resolve()
+                if resolved_manifest.is_relative_to(root) and resolved_manifest.is_file():
+                    yield repository / "skills" / child.name
+        except (OSError, RuntimeError):
+            continue
+
+
+def _validate_catalog_links(checkout: Path) -> None:
+    """Ensure a newly published catalog cannot repoint a cached skill outside it."""
+    root = checkout.resolve()
+    pending = [root / "skills"]
+    visited = set()
+    while pending:
+        path = pending.pop()
+        if path.is_symlink():
+            target = path.resolve()
+            if path.readlink().is_absolute() or not target.is_relative_to(root):
+                raise ValueError(f"Invalid remote skill catalog link: {path.relative_to(root)}")
+            path = target
+        if path not in visited and path.is_dir():
+            visited.add(path)
+            pending.extend(path.iterdir())
 
 
 class GitRemoteSkillSource:
@@ -81,12 +128,12 @@ class GitRemoteSkillSource:
         base = self._cache_base(cache_dir)
         for name in (_CURRENT_LINK, _PREVIOUS_LINK):
             candidate = base / name
-            if _has_skill(candidate) or _has_skill(candidate / "skills"):
+            if _has_skill(candidate) or next(_catalog_skill_dirs(candidate), None) is not None:
                 return [candidate]
 
         # Published snapshots can still be used if both entries are unusable.
         for _, snapshot in sorted(self._snapshots(base), reverse=True):
-            if _has_skill(snapshot) or _has_skill(snapshot / "skills"):
+            if _has_skill(snapshot) or next(_catalog_skill_dirs(snapshot), None) is not None:
                 logger.debug("Using remote skill cache snapshot %s", snapshot)
                 return [snapshot]
         return []
@@ -130,6 +177,8 @@ class GitRemoteSkillSource:
                 if not versioned.exists():
                     shutil.rmtree(clone_path / ".git", ignore_errors=True)
                     self._publish_snapshot(clone_path, versioned)
+                else:
+                    _validate_catalog_links(versioned)
                 self._point_current(current, versioned)
                 self._prune_old(base, keep=versioned.name)
             return [current]
@@ -159,6 +208,7 @@ class GitRemoteSkillSource:
         ) as directory:
             staging = Path(directory) / versioned.name
             shutil.move(str(src), str(staging))
+            _validate_catalog_links(staging)
             os.replace(staging, versioned)
 
     def _point_current(self, current: Path, versioned: Path) -> None:
@@ -265,8 +315,8 @@ def fetch_remote_skill_dirs(sources, cache_dir: Optional[Path] = None) -> List[P
         cache_dir: Override cache root (defaults to the shared remote cache).
 
     Returns:
-        Existing local directories holding fetched skills. Directories with no
-        valid skill are dropped. Failures are logged and skipped, never raised.
+        Existing checkout and nested catalog directories holding fetched skills.
+        Failures are logged and skipped, never raised.
     """
     root = cache_dir or get_remote_cache_root()
     root.mkdir(parents=True, exist_ok=True)
@@ -279,16 +329,9 @@ def fetch_remote_skill_dirs(sources, cache_dir: Optional[Path] = None) -> List[P
         try:
             for d in impl.fetch(root):
                 p = Path(d)
-                if not (p.exists() and p.is_dir()):
-                    continue
-                # discover_skills scans the *children* of each returned dir for
-                # skill subdirectories, but also treats a returned dir that is
-                # *itself* a skill (SKILL.md at its root) as a single skill.
-                # So we always return the fetched dir as-is: never its parent,
-                # which for a root-level skill would also contain the versioned
-                # cache dir and its ``current`` alias and double-count the skill.
                 if _has_skill(p) and p not in dirs:
                     dirs.append(p)
+                dirs.extend(skill for skill in _catalog_skill_dirs(p) if skill not in dirs)
         except Exception as exc:  # noqa: BLE001 - never break discovery
             logger.warning("Remote skill source failed: %s", exc)
     return dirs

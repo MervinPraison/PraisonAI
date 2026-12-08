@@ -6,13 +6,13 @@ from typing import List, Optional, Dict, TYPE_CHECKING
 
 logger = logging.getLogger(__name__)
 
-from .models import SkillMetadata, SkillState
+from .models import ParseError, SkillMetadata, SkillState, ValidationError
 
 if TYPE_CHECKING:
     from .bundles import BundleManifest
     from .models import SkillProperties
 from .discovery import discover_skills, get_default_skill_dirs
-from .parser import find_skill_md
+from .parser import _properties_from_frontmatter, find_skill_md, parse_frontmatter
 from .loader import SkillLoader, LoadedSkill
 from .prompt import generate_skills_xml
 from .substitution import render_skill_body
@@ -729,6 +729,22 @@ version: 1.0.0
         except Exception as e:
             return {"success": False, "error": f"Error creating skill: {str(e)}"}
     
+    def _refresh_written_manifest(self, skill: LoadedSkill, content: str) -> None:
+        """Refresh metadata and instructions together after a local write."""
+        skill.instructions = None
+        path = skill.properties.path
+        if path is None:
+            return
+        try:
+            metadata, _ = parse_frontmatter(content)
+            properties = _properties_from_frontmatter(metadata, path)
+        except (ParseError, ValidationError):
+            return
+        if properties.name == skill.properties.name:
+            skill.properties = properties
+            self._validation_cache.pop(properties.name, None)
+            self.activate(skill)
+
     def edit_skill(self, name: str, content: str,
                    propose: Optional[bool] = None) -> dict:
         """Edit an existing skill's content (full rewrite).
@@ -780,9 +796,7 @@ version: 1.0.0
             new_content = frontmatter + content
             self._write_skill_atomically(skill_file, new_content)
             
-            # Reload the skill
-            skill.instructions = None  # Clear cached content
-            self.activate(skill)
+            self._refresh_written_manifest(skill, new_content)
             self._record_patch(skill)
             
             return {"success": True, "skill": name}
@@ -857,10 +871,8 @@ version: 1.0.0
                 
                 self._write_skill_atomically(target_file, new_content)
                 
-                # Clear cached content if SKILL.md was modified
                 if is_skill_md:
-                    skill.instructions = None
-                    self.activate(skill)
+                    self._refresh_written_manifest(skill, new_content)
                     self._record_patch(skill)
                 
                 return {"success": True, "skill": name, "replacements": 1}
@@ -1039,9 +1051,9 @@ version: 1.0.0
             skill_file = skill.properties.path / "SKILL.md"
             self._write_skill_atomically(skill_file, previous)
 
-            # Reload from the restored content.
-            skill.instructions = None
-            self.activate(skill)
+            self._refresh_written_manifest(skill, previous)
+            if skill.is_activated:
+                self._refresh_mtime_baseline(skill)
 
             return {"success": True, "skill": name}
 
@@ -1177,6 +1189,10 @@ version: 1.0.0
             props = skill.properties
             props.use_count = (props.use_count or 0) + 1
             props.last_used = self._now_iso()
+            # Keep the discovery baseline when a sync or external edit
+            # changed the manifest. Reload still needs to detect that change.
+            if skill._source_mtime is not None and self._current_mtime(props) != skill._source_mtime:
+                return
             self._update_frontmatter_fields(
                 props.path,
                 {"use-count": props.use_count, "last-used": props.last_used},
@@ -1199,7 +1215,8 @@ version: 1.0.0
             # This manager already applied+reactivated the edit in-process, so
             # refresh the baseline to keep the same LoadedSkill object across a
             # subsequent reload() rather than replacing it.
-            self._refresh_mtime_baseline(skill)
+            if skill.is_activated:
+                self._refresh_mtime_baseline(skill)
         except Exception:
             logger.debug("Failed to record skill patch telemetry", exc_info=True)
 
