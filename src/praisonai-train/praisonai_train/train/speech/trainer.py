@@ -29,6 +29,8 @@ Config keys (defaults in ``DEFAULTS``):
 * ``max_audio_seconds``: longer clips are dropped (Whisper hears 30 s).
 * ``max_label_length``: transcript tokens kept (also capped by the model).
 * ``eval_size``, ``max_eval_samples``, ``eval_batch_size``: held-out clips.
+  ``eval_dataset`` (a hub id, ``{name, split}`` or a local file) evaluates on
+  that set instead, e.g. a benchmark's test split.
 * ``generation_max_length``, ``num_beams``: generation for both evals.
 * ``lora_r``, ``lora_alpha``, ``lora_dropout``, ``lora_target_modules``,
   ``peft_kwargs``: LoRA (off when ``lora_r`` is unset).
@@ -191,6 +193,7 @@ class SpeechTrainer:
 
     # -- data -------------------------------------------------------------
     def load_raw(self):
+        """(train, held-out or None) raw rows; see ``eval_dataset``."""
         from datasets import load_dataset
         path = common.local_dataset_path(self.config)
         if path and os.path.isdir(path):
@@ -200,7 +203,10 @@ class SpeechTrainer:
                 ds = ds.select(range(min(int(self.config["max_samples"]), len(ds))))
         else:
             ds = common.load_raw_dataset(self.config)
-        return ds
+        if not self.config.get("eval_dataset"):
+            return common.split_eval(ds, self.config)
+        held = common.load_raw_dataset({"dataset": self.config["eval_dataset"]})
+        return ds, held
 
     def load_dataset(self):
         """(train, held-out) of {input features, labels, text}; held-out may be None."""
@@ -210,33 +216,41 @@ class SpeechTrainer:
             self.load_model()
         fe, tok = self.processor.feature_extractor, self.processor.tokenizer
         name, rate = fe.model_input_names[0], int(fe.sampling_rate)
-        ds = self.load_raw()
-        roles = resolve_columns(ds.column_names, cfg)
+        train, held = self.load_raw()
+        roles = resolve_columns(train.column_names, cfg)
         a_col, t_col = roles["audio"], roles["text"]
-        path = common.local_dataset_path(cfg)
-        base = os.path.dirname(os.path.abspath(path)) if path and os.path.isfile(path) else None
-        if isinstance(ds.features[a_col], Audio):
-            # decoded by load_waveform (soundfile + scipy): no FFmpeg/torchcodec needed
-            ds = ds.cast_column(a_col, Audio(decode=False))
+
+        def folder(conf):  # relative audio paths resolve against the data file's folder
+            path = common.local_dataset_path(conf)
+            return os.path.dirname(os.path.abspath(path)) if path and os.path.isfile(path) else None
         max_len = min(int(cfg["max_label_length"]),
                       int(getattr(self.model.config, "max_target_positions", 10 ** 6)))
 
-        def prepare(row):
+        def prepare(row, base):
             wav = load_waveform(row[a_col], rate, base)
             return {name: fe(wav, sampling_rate=rate)[name][0],
                     "labels": tok(str(row[t_col])).input_ids[:max_len],
                     "text": str(row[t_col]), "seconds": len(wav) / rate}
 
-        ds = ds.map(prepare, remove_columns=ds.column_names)
-        before = len(ds)
-        ds = ds.filter(lambda s: s <= float(cfg["max_audio_seconds"]), input_columns="seconds")
-        if len(ds) < before:
-            logger.warning("Dropped %d clips longer than %ss.", before - len(ds),
-                           cfg["max_audio_seconds"])
-        train, held = common.split_eval(ds.remove_columns("seconds"), cfg)
+        def process(ds, base):
+            if isinstance(ds.features[a_col], Audio):
+                # decoded by load_waveform (soundfile + scipy): no FFmpeg/torchcodec needed
+                ds = ds.cast_column(a_col, Audio(decode=False))
+            ds = ds.map(prepare, fn_kwargs={"base": base}, remove_columns=ds.column_names)
+            before = len(ds)
+            ds = ds.filter(lambda s: s <= float(cfg["max_audio_seconds"]),
+                           input_columns="seconds")
+            if len(ds) < before:
+                logger.warning("Dropped %d clips longer than %ss.", before - len(ds),
+                               cfg["max_audio_seconds"])
+            return ds.remove_columns("seconds")
+
         if held is not None and cfg.get("max_eval_samples"):
             held = held.select(range(min(int(cfg["max_eval_samples"]), len(held))))
-        return train, held
+        eval_base = folder({"dataset": cfg["eval_dataset"]}) if cfg.get("eval_dataset") \
+            else folder(cfg)
+        return (process(train, folder(cfg)),
+                process(held, eval_base) if held is not None else None)
 
     # -- eval -------------------------------------------------------------
     def transcribe(self, rows) -> List[str]:

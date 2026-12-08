@@ -36,7 +36,8 @@ model transcribes them and ``asr_cer`` / ``asr_wer`` are reported. Both go
 to ``eval.json`` next to the saved model and print as ``base -> tuned``.
 
 Config keys (defaults in ``DEFAULTS``):
-  model_name / model, dataset, max_samples, eval_size, seed, output_dir,
+  model_name / model, dataset, max_samples, eval_size, eval_dataset (held-out
+  rows from that set instead of a split; max_eval_samples caps it), seed, output_dir,
   final_model_dir; tts_format, tts_tokens (Orpheus token id overrides),
   tts_codec, snac_model, xcodec2_model, spark_model, spark_global_tokens,
   dac_model, oute_aligner_model, codec_device; text_column, audio_column,
@@ -197,13 +198,18 @@ class TTSTrainer:
         cfg = self.config
         if self.model is None:
             self.load_model()
-        ds = common.load_raw_dataset(cfg)
-        roles = resolve_columns(ds.column_names, cfg)
-        feature = getattr(ds, "features", {}).get(roles["audio"])
-        if type(feature).__name__ == "Audio":  # read the bytes ourselves, no decoder needed
-            from datasets import Audio
-            ds = ds.cast_column(roles["audio"], Audio(decode=False))
-        train, held = common.split_eval(ds, cfg)
+        train, held = common.load_raw_splits(cfg)
+        roles = resolve_columns(train.column_names, cfg)
+
+        def undecoded(ds):  # read the bytes ourselves, no decoder needed
+            feature = getattr(ds, "features", {}).get(roles["audio"])
+            if type(feature).__name__ == "Audio":
+                from datasets import Audio
+                ds = ds.cast_column(roles["audio"], Audio(decode=False))
+            return ds
+
+        train = undecoded(train)
+        held = undecoded(held) if held is not None else None
         ctx = self._context()
         self.skipped = 0
         train_ex = self._encode(train, roles, ctx)
