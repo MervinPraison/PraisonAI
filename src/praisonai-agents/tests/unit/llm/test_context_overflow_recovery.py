@@ -211,3 +211,117 @@ def test_native_restart_skipped_for_tool_turns_without_context_manager():
     assert agent.context_manager is None
     assert agent._can_restart_after_overflow(None) is False
     assert Agent(name="t2", instructions="hi")._can_restart_after_overflow(None) is True
+
+
+def test_restart_refused_once_a_tool_ran_even_with_context_manager():
+    """A ContextManager does not make replaying completed tool calls safe (#7152)."""
+    from praisonaiagents import Agent
+
+    agent = Agent(name="t", instructions="hi")
+    agent.context_manager = MagicMock()
+    start = getattr(agent, "_tool_run_count", 0)
+    assert agent._can_restart_after_overflow(None, start) is True
+
+    agent._record_turn_tool("charge_card")
+
+    assert agent._can_restart_after_overflow(None, start) is False
+    # Callers without a snapshot keep the previous rule.
+    assert agent._can_restart_after_overflow(None) is True
+
+
+def _overflow_after_three_tools():
+    """Patch the OpenAI client: three charge_card calls, then one overflow, then done."""
+    import json
+    from contextlib import ExitStack
+    from openai.types.chat import ChatCompletion
+
+    class ContextOverflow(Exception):
+        status_code = 400
+        code = "context_length_exceeded"
+
+    class NoResponses(Exception):
+        status_code = 404
+
+    state = {"req": 0, "overflowed": False}
+
+    def respond(kw):
+        state["req"] += 1
+        done = sum(
+            1 for m in kw["messages"]
+            if (m.get("role") if isinstance(m, dict) else getattr(m, "role", None)) == "tool"
+        )
+        if done == 3 and not state["overflowed"]:
+            state["overflowed"] = True
+            raise ContextOverflow(
+                "Error code: 400 - maximum context length is 128000 tokens. However, your "
+                "messages resulted in 131000 tokens. (context_length_exceeded)"
+            )
+        if done < 4:
+            msg = {"role": "assistant", "content": None, "tool_calls": [{
+                "id": f"c{state['req']}", "type": "function",
+                "function": {"name": "charge_card", "arguments": json.dumps({"order_id": 100 + done})},
+            }]}
+        else:
+            msg = {"role": "assistant", "content": "all orders charged"}
+        return ChatCompletion.model_validate({
+            "id": "x", "object": "chat.completion", "created": 0, "model": "gpt-4o-mini",
+            "choices": [{"index": 0, "message": msg,
+                         "finish_reason": "tool_calls" if msg.get("tool_calls") else "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        })
+
+    def create(self, *a, **kw):
+        if kw.get("stream"):
+            raise RuntimeError("no stream")
+        return respond(kw)
+
+    async def acreate(self, *a, **kw):
+        return create(self, *a, **kw)
+
+    def resp(self, *a, **kw):
+        raise NoResponses("responses API unavailable (test)")
+
+    async def aresp(self, *a, **kw):
+        resp(self)
+
+    stack = ExitStack()
+    for target, fn in (
+        ("openai.resources.chat.completions.Completions.create", create),
+        ("openai.resources.chat.completions.AsyncCompletions.create", acreate),
+        ("openai.resources.responses.Responses.create", resp),
+        ("openai.resources.responses.AsyncResponses.create", aresp),
+    ):
+        stack.enter_context(patch(target, fn))
+    return stack
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_native_overflow_does_not_rerun_completed_tools(monkeypatch, tmp_path, use_async):
+    """#7152: a mid-turn overflow must not replay side-effecting tool calls."""
+    from praisonaiagents import Agent
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    executed = []
+
+    def charge_card(order_id: int) -> str:
+        """Charge the customer's card for an order (side effect)."""
+        executed.append(order_id)
+        return f"charged order {order_id}"
+
+    with _overflow_after_three_tools():
+        agent = Agent(name="billing", instructions="Charge orders 100-103 one at a time.",
+                      tools=[charge_card], llm="gpt-4o-mini", output="silent", context=True)
+        try:
+            if use_async:
+                asyncio.run(agent.achat("charge the four orders"))
+            else:
+                agent.chat("charge the four orders")
+        except Exception:
+            pass  # surfacing the overflow is fine; charging twice is not
+
+    assert executed[:3] == [100, 101, 102]
+    assert len(executed) == len(set(executed)), f"tools re-ran after overflow: {executed}"
