@@ -53,6 +53,16 @@ llm = [
 vision = [
     "praisonai-train[llm]",
 ]
+# Apple Silicon Macs: unsloth routes FastLanguageModel / FastModel / SFTTrainer
+# to MLX when unsloth_zoo's mlx extra (mlx, mlx-lm, mlx-vlm) is installed.
+# `backend: auto` picks it on an arm64 Mac (praisonai_train/train/backend.py).
+mlx = [
+    "unsloth>=2026.12.4; sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "unsloth_zoo[mlx]>=2026.12.4; sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "datasets>=3.4.1",
+    "sentencepiece>=0.2.0",
+    "huggingface_hub>=0.34.0",
+]
 # `task: embedding`: sentence-transformers trains it; unsloth (from [llm]) is
 # used when present for FastSentenceTransformer, otherwise plain PyTorch.
 embedding = [

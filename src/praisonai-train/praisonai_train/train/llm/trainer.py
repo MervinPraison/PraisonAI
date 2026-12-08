@@ -739,11 +739,13 @@ class TrainModel:
         # GPU: fine-tuning cannot run on CPU. Catch it before Unsloth tries.
         # Only enforced when training is enabled — publish/export-only runs
         # (train: false) are valid on CPU.
-        if self._flag(self.config.get("train"), default=True) and not torch.cuda.is_available():
-            raise ValueError(
-                "No CUDA GPU detected. Fine-tuning needs a GPU. On a rented box "
-                "check the driver; on CPU it cannot run."
-            )
+        from praisonai_train.train import backend
+        self.backend = backend.resolve(self.config, cuda=torch.cuda.is_available)
+        if self._flag(self.config.get("train"), default=True) and self.backend == "cpu":
+            hint = (f" On this Mac: {backend.MLX_INSTALL_HINT}." if backend.apple_silicon()
+                    else " On a rented box check the driver.")
+            raise ValueError("No GPU detected: fine-tuning needs an NVIDIA GPU or an "
+                             "Apple Silicon Mac (MLX)." + hint)
         # Shape checks for the multimodal/MoE keys, before any download.
         choose_loader(self.config)
         chat_template_kwargs(self.config)
@@ -1627,8 +1629,10 @@ class TrainModel:
         gpus = int(os.environ.get("WORLD_SIZE", 1))
         gpu_str = f" × {gpus} GPUs" if gpus > 1 else ""
         eval_str = f"  (+{len(eval_dataset)} eval)" if eval_dataset is not None else ""
-        ckpt_str = sft_params["save_strategy"]
-        if sft_params["save_strategy"] == "steps":
+        # MLX's SFTConfig has no save_strategy: it saves every save_steps.
+        ckpt_str = sft_params.get("save_strategy") or (
+            "steps" if sft_params.get("save_steps") else "no")
+        if ckpt_str == "steps":
             ckpt_str += f" @ {sft_params.get('save_steps')} steps"
         print(
             "\n──────────── PraisonAI Train ────────────\n"
