@@ -298,7 +298,7 @@ class ClassificationTrainer:
 
     def train(self):
         from transformers import DataCollatorWithPadding, Trainer, TrainingArguments
-        from praisonai_train.train.llm.model_compat import accepted_params
+        from praisonai_train.train.llm.model_compat import accepted_params, warmup_kwargs
         cfg = self.config
         train_ds, eval_ds = self.load_dataset()
         model = self.model or self.load_model()
@@ -314,12 +314,12 @@ class ClassificationTrainer:
                 "max_steps": int(cfg.get("max_steps") or -1),
                 "per_device_train_batch_size": int(cfg["per_device_train_batch_size"]),
                 "learning_rate": float(cfg["learning_rate"]),
-                "warmup_ratio": float(cfg["warmup_ratio"]),
                 "weight_decay": float(cfg["weight_decay"]),
                 "seed": int(cfg["seed"]), "save_strategy": "no", "report_to": "none",
                 "logging_steps": int(cfg.get("logging_steps") or 10)}
         known = accepted_params(TrainingArguments)
         args = {k: v for k, v in args.items() if k in known}
+        args.update(warmup_kwargs(TrainingArguments, cfg.get("warmup_ratio")))
         args.update(cfg.get("training_kwargs") or {})
         Trainer(model=model, args=TrainingArguments(**args),
                 train_dataset=self._tokenized(train_ds),

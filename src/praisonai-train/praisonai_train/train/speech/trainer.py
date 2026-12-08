@@ -270,7 +270,7 @@ class SpeechTrainer:
     # -- run --------------------------------------------------------------
     def train(self):
         from transformers import Seq2SeqTrainer, Seq2SeqTrainingArguments
-        from praisonai_train.train.llm.model_compat import accepted_params
+        from praisonai_train.train.llm.model_compat import warmup_kwargs
         cfg = self.config
         if self.model is None:
             self.load_model()
@@ -287,10 +287,7 @@ class SpeechTrainer:
                 "learning_rate": float(cfg["learning_rate"]), "seed": int(cfg["seed"]),
                 "save_strategy": "no", "report_to": "none", "remove_unused_columns": False,
                 "label_names": ["labels"], "logging_steps": int(cfg.get("logging_steps") or 10)}
-        # warmup_ratio left TrainingArguments in transformers 5 (a float warmup_steps).
-        warm = "warmup_ratio" if "warmup_ratio" in accepted_params(Seq2SeqTrainingArguments) \
-            else "warmup_steps"
-        args[warm] = float(cfg["warmup_ratio"])
+        args.update(warmup_kwargs(Seq2SeqTrainingArguments, cfg.get("warmup_ratio")))
         args.update(cfg.get("training_kwargs") or {})
         start = getattr(self.model.config, "decoder_start_token_id", None)
         trainer = Seq2SeqTrainer(

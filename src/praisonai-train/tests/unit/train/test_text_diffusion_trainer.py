@@ -96,7 +96,7 @@ class DiffusionConfig:  # SFTConfig fields the trainer sets, then the diffusion 
     num_train_epochs: float = 3.0
     max_steps: int = -1
     learning_rate: float = 2e-5
-    warmup_ratio: float = 0.0
+    warmup_steps: float = 0  # transformers 5: no warmup_ratio; < 1 is a ratio
     logging_steps: float = 10
     seed: int = 42
     max_length: Optional[int] = 1024
@@ -207,6 +207,7 @@ def test_training_args_pass_diffusion_knobs_and_never_push_from_the_trainer():
     assert kw["lr_scheduler_type"] == "cosine" and kw["logging_steps"] == 1
     assert kw["push_to_hub"] is False and kw["max_steps"] == -1 and kw["max_length"] == 1024
     assert "eval_size" not in kw  # not a DiffusionConfig field
+    assert kw["warmup_steps"] == td.DEFAULTS["warmup_ratio"] and "warmup_ratio" not in kw
     DiffusionConfig(**kw)
 
 

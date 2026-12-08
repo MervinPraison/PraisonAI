@@ -143,6 +143,20 @@ def accepted_params(func, *, include_parent_init=False) -> frozenset:
     return frozenset(names)
 
 
+def warmup_kwargs(args_cls, ratio) -> dict:
+    """The warmup setting for ``args_cls`` given a warmup ratio.
+
+    transformers 5 removed ``warmup_ratio`` from ``TrainingArguments`` (and so
+    from every config built on it); there a ``warmup_steps`` value below 1 is
+    read as a ratio. Older versions keep ``warmup_ratio``.
+    """
+    if ratio is None:
+        return {}
+    accepted = accepted_params(args_cls, include_parent_init=True)
+    name = "warmup_ratio" if "warmup_ratio" in accepted or not accepted else "warmup_steps"
+    return {name: float(ratio)}
+
+
 def passthrough_kwargs(config: dict, func, mapping_key: str, already: dict) -> dict:
     """Extra keyword arguments for an unsloth call, read from the config.
 

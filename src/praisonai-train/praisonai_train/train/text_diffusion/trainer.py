@@ -57,7 +57,7 @@ from typing import Dict, List, Mapping, Optional
 
 from praisonai_train.train import _st_common as common
 from praisonai_train.train.llm.eval import build_report, evaluate, split_example
-from praisonai_train.train.llm.model_compat import passthrough_kwargs
+from praisonai_train.train.llm.model_compat import passthrough_kwargs, warmup_kwargs
 from praisonai_train.train.tasks import cli
 
 logger = logging.getLogger(__name__)
@@ -148,13 +148,13 @@ def training_args(config: Mapping, config_cls) -> dict:
           "num_train_epochs": float(config["num_train_epochs"]),
           "max_steps": int(config.get("max_steps") or -1),
           "learning_rate": float(config["learning_rate"]),
-          "warmup_ratio": float(config["warmup_ratio"]),
           "logging_steps": int(config["logging_steps"]),
           "seed": int(config["seed"]),
           "max_length": int(config["max_seq_length"]),
           "save_strategy": "no",
           "report_to": "none",
           "push_to_hub": False}  # push_if_asked pushes the final model once
+    kw.update(warmup_kwargs(config_cls, config.get("warmup_ratio")))
     kw.update(passthrough_kwargs(config, config_cls, "training_kwargs", kw))
     return kw
 
