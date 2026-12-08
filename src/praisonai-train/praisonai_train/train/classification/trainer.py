@@ -297,9 +297,14 @@ class ClassificationTrainer:
                       remove_columns=[c for c in ds.column_names if c != "labels"])
 
     def train(self):
+        """Run the timeline (see ``timeline.py``): a rerun of the same config
+        continues where it stopped, training from its last checkpoint."""
         from transformers import DataCollatorWithPadding, Trainer, TrainingArguments
         from praisonai_train.train.llm.model_compat import accepted_params, warmup_kwargs
         cfg = self.config
+        tl = common.open_timeline(cfg)
+        if tl.finished:
+            return common.finish(tl, cfg)
         train_ds, eval_ds = self.load_dataset()
         model = self.model or self.load_model()
         report: Dict[str, Any] = {"model": cfg["model_name"], "labels": self.labels,
@@ -307,36 +312,35 @@ class ClassificationTrainer:
                                   "train_rows": len(train_ds),
                                   "eval_rows": len(eval_ds) if eval_ds is not None else 0}
         if eval_ds is not None:
-            report["base"] = self.evaluate(eval_ds)
             report["base_note"] = "base head is randomly initialised (near-chance by design)"
-        args = {"output_dir": cfg["output_dir"],
-                "num_train_epochs": float(cfg["num_train_epochs"]),
+        args = {"num_train_epochs": float(cfg["num_train_epochs"]),
                 "max_steps": int(cfg.get("max_steps") or -1),
                 "per_device_train_batch_size": int(cfg["per_device_train_batch_size"]),
                 "learning_rate": float(cfg["learning_rate"]),
                 "weight_decay": float(cfg["weight_decay"]),
-                "seed": int(cfg["seed"]), "save_strategy": "no", "report_to": "none",
-                "logging_steps": int(cfg.get("logging_steps") or 10)}
+                "seed": int(cfg["seed"]), "report_to": "none",
+                "logging_steps": int(cfg.get("logging_steps") or 10),
+                **common.checkpoint_args(tl, cfg)}
         known = accepted_params(TrainingArguments)
         args = {k: v for k, v in args.items() if k in known}
         args.update(warmup_kwargs(TrainingArguments, cfg.get("warmup_ratio")))
         args.update(cfg.get("training_kwargs") or {})
-        Trainer(model=model, args=TrainingArguments(**args),
-                train_dataset=self._tokenized(train_ds),
-                data_collator=DataCollatorWithPadding(self.tokenizer)).train()
-        if eval_ds is not None:
-            report["tuned"] = self.evaluate(eval_ds)
-        out = common.output_dir(cfg)
-        if cfg["save_method"] == "merged" and hasattr(model, "merge_and_unload") \
-                and not cfg["load_in_4bit"]:
-            model = model.merge_and_unload()
-        model.save_pretrained(out)
-        self.tokenizer.save_pretrained(out)
-        common.write_report(out, report)
-        common.print_report(report, ("accuracy", "macro_f1"))
-        common.push_if_asked(model, cfg)
-        return report
+        trainer = Trainer(model=model, args=TrainingArguments(**args),
+                          train_dataset=self._tokenized(train_ds),
+                          data_collator=DataCollatorWithPadding(self.tokenizer))
 
+        def save(out):
+            m = self.model
+            if cfg["save_method"] == "merged" and hasattr(m, "merge_and_unload") \
+                    and not cfg["load_in_4bit"]:
+                m = m.merge_and_unload()
+            m.save_pretrained(out)
+            self.tokenizer.save_pretrained(out)
+
+        return common.run_stages(
+            tl, cfg, report, fit=lambda: common.fit(trainer, tl), save=save,
+            evaluate=(lambda: self.evaluate(eval_ds)) if eval_ds is not None else None,
+            metrics=("accuracy", "macro_f1"))
 
 main = cli(ClassificationTrainer, "Fine-tune a text classifier")
 

@@ -218,3 +218,50 @@ def test_tiny_decoder_llm_without_pad_token_gets_one(tmp_path, monkeypatch):
     assert t.tokenizer.pad_token == "</s>" and t.model.config.pad_token_id == 1
     assert "accuracy" in report["base"] and "accuracy" in report["tuned"]
     assert t.predict(["w1 w2", "w21"])[0] in ("red", "green", "blue")
+
+
+def test_killed_mid_training_resumes_from_its_checkpoint(tmp_path, monkeypatch, capsys):
+    """A crash at step 5 of 8 (checkpoints every 2): the rerun of the same config
+    does not repeat the base eval, resumes training from checkpoint-4, and a run
+    that already finished only returns its report."""
+    transformers = pytest.importorskip("transformers")
+    pytest.importorskip("torch")
+    pytest.importorskip("datasets")
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    base = _tiny_bert(tmp_path, transformers)
+    data = tmp_path / "d.jsonl"
+    data.write_text("\n".join(json.dumps(r) for r in _separable_rows()))
+    out = tmp_path / "out"
+    cfg = {"model_name": str(base), "dataset": str(data), "use_unsloth": False,
+           "max_steps": 8, "save_steps": 2, "per_device_train_batch_size": 8,
+           "eval_size": 0.25, "max_seq_length": 16, "output_dir": str(out)}
+    evals, steps = [], []
+    real_eval, real_step = clf.ClassificationTrainer.evaluate, transformers.Trainer.training_step
+    monkeypatch.setattr(clf.ClassificationTrainer, "evaluate",
+                        lambda self, ds: evals.append(1) or real_eval(self, ds))
+
+    def crashing_step(self, *a, **kw):
+        steps.append(1)
+        if len(steps) == 5:
+            raise KeyboardInterrupt("killed")
+        return real_step(self, *a, **kw)
+
+    monkeypatch.setattr(transformers.Trainer, "training_step", crashing_step)
+    with pytest.raises(KeyboardInterrupt):
+        clf.ClassificationTrainer(config=cfg).train()
+    assert len(evals) == 1  # the base eval
+    state = json.loads((out / "timeline.json").read_text())
+    assert state["stages"]["train"]["status"] == "failed"
+
+    monkeypatch.setattr(transformers.Trainer, "training_step", real_step)
+    steps.clear()
+    capsys.readouterr()
+    report = clf.ClassificationTrainer(config=cfg).train()
+    assert "checkpoint-4" in capsys.readouterr().out
+    assert report["train"]["global_step"] == 8
+    assert len(evals) == 2  # only the tuned eval was added
+    assert report["base"] == state["stages"]["base_eval"]["result"]
+    assert (out / "final" / "eval.json").exists()
+
+    evals.clear()
+    assert clf.ClassificationTrainer(config=cfg).train() == report and not evals
