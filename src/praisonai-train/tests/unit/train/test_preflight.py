@@ -206,6 +206,9 @@ def _run(tmp_path, bin_dir, dry_run=True, extra_env=None):
     ("Linux", "aarch64", "12.1", "13.0", "cu130", "Linux-aarch64"),
     # Blackwell on an older driver still needs a cu128+ build.
     ("Linux", "x86_64", "12.0", "12.8", "cu128", "Linux-x86_64"),
+    # B300 (sm_103) and B200 (sm_100): data-centre Blackwell, same rule.
+    ("Linux", "x86_64", "10.3", "13.0", "cu130", "Linux-x86_64"),
+    ("Linux", "x86_64", "10.0", "12.8", "cu128", "Linux-x86_64"),
     # Ampere / Ada / Hopper: cu126, or cu124 when the driver is older.
     ("Linux", "x86_64", "8.6", "12.8", "cu126", "Linux-x86_64"),
     ("Linux", "x86_64", "9.0", "12.4", "cu124", "Linux-x86_64"),
@@ -336,3 +339,71 @@ def test_a_cpu_host_is_warned_that_training_will_refuse(tmp_path):
 
 def test_the_script_still_parses():
     assert subprocess.run(["bash", "-n", str(SETUP_SH)]).returncode == 0
+
+
+# --------------------------------------------------------------------------- #
+# The installed PyTorch has kernels for this GPU
+# --------------------------------------------------------------------------- #
+# A cu126 build (or an old praison_env) on Blackwell passes every version
+# floor and then dies at the first kernel with "no kernel image is available".
+CU126 = ["sm_50", "sm_60", "sm_70", "sm_75", "sm_80", "sm_86", "sm_90"]
+CU130 = ["sm_75", "sm_80", "sm_86", "sm_90", "sm_100", "sm_120", "compute_120"]
+
+
+@pytest.mark.parametrize("cap,arches", [
+    ((10, 3), CU126),                  # B300 on a cu126 build
+    ((10, 0), CU126),                  # B200
+    ((12, 1), CU126),                  # GB10 / DGX Spark
+    ((10, 3), ["sm_90", "sm_100a"]),   # an arch-specific cubin runs on its own arch only
+])
+def test_a_torch_without_kernels_for_the_gpu_is_reported(cap, arches):
+    msg = pf.cuda_arch_problem(cap, arches, torch_version="2.7.0+cu126")
+    assert msg and f"sm_{cap[0]}{cap[1]}" in msg and "2.7.0+cu126" in msg
+    assert "cu128" in msg and "praison_env" in msg
+
+
+@pytest.mark.parametrize("cap,arches", [
+    ((10, 3), CU130),                  # sm_100 cubins run on sm_103
+    ((12, 1), CU130),                  # sm_120 cubins run on sm_121
+    ((9, 0), CU126),
+    ((8, 9), CU126),                   # Ada runs sm_86 cubins
+    ((13, 0), CU130),                  # newer GPU: PTX compute_120 JIT-compiles
+    ((10, 0), ["sm_100a"]),
+])
+def test_a_torch_with_kernels_for_the_gpu_is_quiet(cap, arches):
+    assert pf.cuda_arch_problem(cap, arches) is None
+
+
+@pytest.mark.parametrize("cap,arches", [(None, CU126), ((10, 3), []), ((10, 3), None)])
+def test_unknown_capability_or_arch_list_never_blocks(cap, arches):
+    assert pf.cuda_arch_problem(cap, arches) is None
+
+
+def _validate(monkeypatch, cap, arches):
+    from praisonai_train.train.llm import trainer as trainer_mod
+
+    class _Cuda:
+        is_available = staticmethod(lambda: True)
+        get_device_capability = staticmethod(lambda *a: cap)
+        get_arch_list = staticmethod(lambda: arches)
+
+    class _Torch:
+        cuda = _Cuda()
+        __version__ = "2.7.0+cu126"
+
+    monkeypatch.setattr(trainer_mod, "torch", _Torch(), raising=False)
+    monkeypatch.setattr("praisonai_train.preflight.build_tool_problems", lambda *a, **k: [])
+    monkeypatch.setattr("praisonai_train.preflight.environment_problems", lambda *a, **k: [])
+    obj = trainer_mod.TrainModel.__new__(trainer_mod.TrainModel)
+    obj.config = {"model_name": "unsloth/Qwen3-0.6B", "max_seq_length": 512,
+                  "dataset": [{"name": "x"}], "huggingface_save": False}
+    obj.validate_config()
+
+
+def test_training_refuses_a_torch_without_kernels_for_the_gpu(monkeypatch):
+    with pytest.raises(ValueError, match="sm_103"):
+        _validate(monkeypatch, (10, 3), CU126)
+
+
+def test_training_accepts_a_torch_with_kernels_for_the_gpu(monkeypatch):
+    _validate(monkeypatch, (10, 3), CU130)

@@ -274,3 +274,38 @@ def _hub_cached(repo_id: str, *, revision=None, cache_dir=None):
     except Exception as exc:  # an invalid repo id: let the real load report it
         logger.debug("cache lookup for %s failed: %s", repo_id, exc)
         return None
+
+
+def cuda_arch_problem(capability, arch_list, torch_version=None) -> "str | None":
+    """A message when this PyTorch has no kernels for the GPU, else None.
+
+    ``capability`` is ``torch.cuda.get_device_capability()`` (e.g. (10, 3) on
+    B300), ``arch_list`` is ``torch.cuda.get_arch_list()``. A build runs on the
+    GPU when it ships an ``sm_XY`` cubin of the same major and an equal or
+    lower minor, an arch-specific ``sm_XYa`` of exactly this GPU, or ``compute_XY``
+    PTX at or below it. A cu126 build (or an older ``praison_env``) on
+    Blackwell passes every version floor, then fails at the first kernel.
+    Unknown capability or arch list never blocks.
+    """
+    if not capability or not arch_list:
+        return None
+    gpu = (int(capability[0]), int(capability[1]))
+    for arch in arch_list:
+        kind, _, num = str(arch).partition("_")
+        digits = num.rstrip("abcdefghijklmnopqrstuvwxyz")
+        if len(digits) < 2 or not digits.isdigit():
+            continue
+        built = (int(digits[:-1]), int(digits[-1]))
+        if kind == "sm" and (built == gpu or (digits == num and built[0] == gpu[0]
+                                               and built[1] <= gpu[1])):
+            return None
+        if kind == "compute" and built <= gpu:
+            return None
+    name = f"sm_{gpu[0]}{gpu[1]}"
+    return (
+        f"This PyTorch ({torch_version or 'installed'}) has no kernels for this GPU ({name}); "
+        f"it was built for {', '.join(map(str, arch_list))}, so the first CUDA kernel fails. "
+        f"Install a build for it (Blackwell needs cu128 or newer), e.g. pip install "
+        f"--force-reinstall torch --index-url https://download.pytorch.org/whl/cu128. "
+        f"If an older 'praison_env' conda environment ran this, remove it "
+        f"(conda env remove -n praison_env) and let praisonai-train set it up again.")
