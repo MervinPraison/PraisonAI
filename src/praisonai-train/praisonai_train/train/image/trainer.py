@@ -256,8 +256,8 @@ class ImageTrainer:
         device = cfg.get("device") or ("cuda" if torch.cuda.is_available() else
                                        "mps" if torch.backends.mps.is_available() else "cpu")
         pipe.to(device)
-        if getattr(pipe.vae.config, "force_upcast", False):
-            pipe.vae.to(torch.float32)  # SDXL's VAE overflows in fp16
+        if dtype is torch.float16 and getattr(pipe.vae.config, "force_upcast", False):
+            pipe.vae.to(torch.float32)  # SDXL's VAE overflows in fp16 (bf16 has the range)
         for part in pipe.components.values():
             if isinstance(part, torch.nn.Module):
                 part.requires_grad_(False)
@@ -386,7 +386,8 @@ class ImageTrainer:
         if cfg.get("eval_guidance_scale") is not None:
             kw["guidance_scale"] = float(cfg["eval_guidance_scale"])
         gens = [torch.Generator().manual_seed(int(cfg["seed"]) + i) for i in range(len(prompts))]
-        with torch.no_grad():
+        # autocast like training: an upcast VAE then takes the pipeline's half latents
+        with torch.no_grad(), self._autocast():
             images = self.pipe(prompt=list(prompts), generator=gens, **kw).images
         make_grid(images).save(os.path.join(out, f"samples_{tag}.png"))
         return images

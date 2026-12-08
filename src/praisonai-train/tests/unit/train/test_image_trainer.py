@@ -551,3 +551,15 @@ def test_tiny_pixart_peft_lora_trains_and_reloads(tmp_path, alpha):
     pipe.transformer = peft.PeftModel.from_pretrained(pipe.transformer, str(out))
     tuned = sample()
     assert not np.allclose(before, tuned)
+
+
+def test_tiny_stable_diffusion_bf16_with_an_upcast_vae_samples_and_trains(tmp_path):
+    """bf16 run of an SD 1.5 pipeline whose VAE asks for force_upcast (the
+    AutoencoderKL default): the pipeline hands the VAE bf16 latents when it
+    samples, which a float32 VAE refused (seen on segmind/tiny-sd)."""
+    pytest.importorskip("diffusers")
+    pytest.importorskip("peft")
+    _, sd = _sd_pipeline(tmp_path)
+    _, report = _run(tmp_path, sd, _images(tmp_path / "data", captions=True),
+                     mixed_precision="bf16")
+    assert report["adapter"] == "UNetAdapter"
