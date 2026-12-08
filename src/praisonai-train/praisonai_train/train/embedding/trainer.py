@@ -1,0 +1,236 @@
+"""Fine-tune a sentence-embedding model for retrieval (``task: embedding``).
+
+Pairs (anchor, positive[, negative]) train with MultipleNegativesRankingLoss:
+the other positives in a batch are the negatives, so a batch sampler that keeps
+duplicate texts apart matters. ``matryoshka_dims`` wraps the loss so shorter
+prefixes of the vector stay useful. The model loads through unsloth's
+FastSentenceTransformer when it is installed, otherwise through plain
+sentence-transformers; LoRA is optional either way.
+
+Evaluation is retrieval on held-out pairs (NDCG@10, MRR@10, Recall@k), run on
+the base model and on the tuned one, and saved as ``eval.json`` next to the
+model, so a run says whether it helped.
+
+Heavy imports happen inside functions: importing this module needs only yaml.
+"""
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+from typing import Dict, List, Mapping, Optional, Sequence
+
+from praisonai_train.train import _st_common as common
+from praisonai_train.train._st_common import linear_layer_names  # noqa: F401  (public here too)
+
+logger = logging.getLogger(__name__)
+
+INSTALL_HINT = "pip install 'praisonai-train[embedding]'"
+
+# Accepted spellings for each role, first match wins. Data from the hub uses
+# all of these (MS MARCO style query/pos/neg, QA style question/answer).
+COLUMN_ALIASES: Dict[str, Sequence[str]] = {
+    "anchor": ("anchor", "query", "question", "sentence1", "text1"),
+    "positive": ("positive", "pos", "answer", "document", "passage",
+                 "sentence2", "text2"),
+    "negative": ("negative", "neg", "hard_negative"),
+}
+
+DEFAULTS = {
+    "max_seq_length": 512,
+    "per_device_train_batch_size": 32,
+    "num_train_epochs": 1,
+    "learning_rate": 2e-5,
+    "warmup_ratio": 0.1,
+    "eval_size": 0.1,
+    "seed": 3407,
+    "output_dir": "outputs",
+    "pooling_mode": "mean",
+}
+
+
+def resolve_columns(column_names: Sequence[str],
+                    config: Optional[Mapping] = None) -> Dict[str, str]:
+    """Map each role (anchor, positive, negative) to a dataset column.
+
+    ``anchor_column`` / ``positive_column`` / ``negative_column`` in the config
+    win; otherwise the first alias present. Anchor and positive are required.
+    """
+    return common.resolve_roles(
+        column_names, COLUMN_ALIASES, ("anchor", "positive"), config,
+        hint="Name them anchor/positive[/negative] (or query/pos/neg, "
+             "question/answer), or ")
+
+
+def matryoshka_dims(config: Mapping, dimension: int) -> List[int]:
+    """The ``matryoshka_dims`` list, largest first, each within the model's size."""
+    dims = config.get("matryoshka_dims") or []
+    if isinstance(dims, (int, str)):
+        dims = [dims]
+    dims = sorted({int(d) for d in dims}, reverse=True)
+    bad = [d for d in dims if d <= 0 or d > dimension]
+    if bad:
+        raise ValueError(f"matryoshka_dims {bad} must be between 1 and the model's "
+                         f"dimension ({dimension}).")
+    if dims and dims[0] != dimension:
+        dims.insert(0, dimension)
+    return dims
+
+
+def ir_eval_inputs(anchors: Sequence[str], positives: Sequence[str]):
+    """queries, corpus and relevant_docs for InformationRetrievalEvaluator.
+
+    Equal texts share one corpus id, so a duplicated passage is not counted as
+    a miss for the queries that point at its twin.
+    """
+    corpus: Dict[str, str] = {}
+    by_text: Dict[str, str] = {}
+    queries: Dict[str, str] = {}
+    relevant: Dict[str, set] = {}
+    for i, (a, p) in enumerate(zip(anchors, positives)):
+        cid = by_text.get(p)
+        if cid is None:
+            cid = by_text[p] = f"d{len(by_text)}"
+            corpus[cid] = p
+        qid = f"q{i}"
+        queries[qid] = a
+        relevant[qid] = {cid}
+    return queries, corpus, relevant
+
+
+class EmbeddingTrainer:
+    """Reads the same config.yaml as the LLM trainer, with ``task: embedding``."""
+
+    def __init__(self, config_path: str = "config.yaml", config: Optional[Mapping] = None):
+        self.config = common.read_config(config_path, config, DEFAULTS, "an embedding")
+        self.model = None
+
+    # -- model ------------------------------------------------------------
+    def _use_unsloth(self) -> bool:
+        if self.config.get("use_unsloth") is False:
+            return False
+        try:
+            from unsloth import FastSentenceTransformer  # noqa: F401
+            return True
+        except Exception as exc:  # ImportError, or unsloth refusing the GPU
+            logger.info("unsloth FastSentenceTransformer not used: %s", exc)
+            return False
+
+    def load_model(self):
+        cfg = self.config
+        extra = dict(cfg.get("model_kwargs") or {})
+        if self._use_unsloth():
+            from unsloth import FastSentenceTransformer
+            model = FastSentenceTransformer.from_pretrained(
+                model_name=cfg["model_name"],
+                max_seq_length=int(cfg["max_seq_length"]),
+                pooling_mode=cfg["pooling_mode"],
+                **extra)
+            if cfg.get("lora_r"):
+                model = FastSentenceTransformer.get_peft_model(
+                    model, **self._lora_kwargs(model))
+        else:
+            try:
+                from sentence_transformers import SentenceTransformer
+            except ImportError as exc:
+                raise RuntimeError(f"sentence-transformers is needed: {INSTALL_HINT}") from exc
+            model = SentenceTransformer(cfg["model_name"], **extra)
+            model.max_seq_length = int(cfg["max_seq_length"])
+            if cfg.get("lora_r"):
+                from peft import LoraConfig, TaskType
+                kw = self._lora_kwargs(model)
+                model.add_adapter(LoraConfig(task_type=TaskType.FEATURE_EXTRACTION, **kw))
+        self.model = model
+        return model
+
+    def _lora_kwargs(self, model=None) -> dict:
+        return common.lora_kwargs(self.config, model)
+
+    # -- data -------------------------------------------------------------
+    def load_dataset(self):
+        cfg = self.config
+        ds = common.load_raw_dataset(cfg)
+        roles = resolve_columns(ds.column_names, cfg)
+        keep = [roles[r] for r in ("anchor", "positive", "negative") if r in roles]
+        ds = ds.select_columns(keep).rename_columns(
+            {roles[r]: r for r in roles if roles[r] != r})
+        return common.split_eval(ds, cfg)
+
+    # -- loss / eval ------------------------------------------------------
+    def build_loss(self, model):
+        from sentence_transformers import losses
+        loss = losses.MultipleNegativesRankingLoss(model)
+        size = getattr(model, "get_embedding_dimension", None) or \
+            model.get_sentence_embedding_dimension  # renamed in sentence-transformers 6
+        dims = matryoshka_dims(self.config, size())
+        if dims:
+            loss = losses.MatryoshkaLoss(model, loss, matryoshka_dims=dims)
+        return loss
+
+    def build_evaluator(self, eval_ds):
+        if eval_ds is None:
+            return None
+        from sentence_transformers.evaluation import InformationRetrievalEvaluator
+        q, c, rel = ir_eval_inputs(eval_ds["anchor"], eval_ds["positive"])
+        return InformationRetrievalEvaluator(q, c, rel, name="eval",
+                                             show_progress_bar=False)
+
+    # -- run --------------------------------------------------------------
+    def train(self):
+        from sentence_transformers import (SentenceTransformerTrainer,
+                                           SentenceTransformerTrainingArguments)
+        from sentence_transformers.training_args import BatchSamplers
+        cfg = self.config
+        model = self.model or self.load_model()
+        train_ds, eval_ds = self.load_dataset()
+        evaluator = self.build_evaluator(eval_ds)
+        report = {"model": cfg["model_name"], "train_rows": len(train_ds),
+                  "eval_rows": len(eval_ds) if eval_ds is not None else 0}
+        if evaluator is not None:
+            report["base"] = evaluator(model)
+        args = SentenceTransformerTrainingArguments(
+            output_dir=cfg["output_dir"],
+            num_train_epochs=float(cfg["num_train_epochs"]),
+            max_steps=int(cfg.get("max_steps") or -1),
+            per_device_train_batch_size=int(cfg["per_device_train_batch_size"]),
+            learning_rate=float(cfg["learning_rate"]),
+            warmup_ratio=float(cfg["warmup_ratio"]),
+            seed=int(cfg["seed"]),
+            batch_sampler=BatchSamplers.NO_DUPLICATES,
+            save_strategy="no",
+            report_to="none",
+            logging_steps=int(cfg.get("logging_steps") or 10),
+            **dict(cfg.get("training_kwargs") or {}),
+        )
+        trainer = SentenceTransformerTrainer(model=model, args=args,
+                                             train_dataset=train_ds,
+                                             loss=self.build_loss(model))
+        trainer.train()
+        if evaluator is not None:
+            report["tuned"] = evaluator(model)
+        out = common.output_dir(cfg)
+        model.save_pretrained(out)
+        common.write_report(out, report)
+        self._print_report(report)
+        common.push_if_asked(model, cfg)
+        return report
+
+    @staticmethod
+    def _print_report(report: Mapping) -> None:
+        common.print_report(report, ("ndcg@10", "mrr@10", "recall@10"))
+
+
+def main(argv: Optional[List[str]] = None) -> None:
+    parser = argparse.ArgumentParser(description="Fine-tune an embedding model")
+    parser.add_argument("command", choices=["train"])
+    parser.add_argument("--config", default="config.yaml")
+    args = parser.parse_args(argv)
+    try:
+        EmbeddingTrainer(config_path=args.config).train()
+    except (ValueError, RuntimeError) as exc:
+        print(f"\nERROR: {exc}\n", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

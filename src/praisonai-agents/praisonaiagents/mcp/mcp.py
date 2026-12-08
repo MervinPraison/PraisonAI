@@ -11,6 +11,7 @@ import re
 import platform
 from typing import Any, Dict, List, Optional, Callable, Iterable, Union
 from functools import wraps, partial
+from .mcp_utils import _MCPStartupError, list_all_tools
 
 logger = logging.getLogger(__name__)
 
@@ -138,8 +139,7 @@ class MCPToolRunner(threading.Thread):
                     await session.initialize()
                     
                     # Get tools
-                    tools_result = await session.list_tools()
-                    self.tools = tools_result.tools
+                    self.tools = await list_all_tools(session)
 
                     # Best-effort capability negotiation for resources and prompts.
                     # Servers that do not advertise these capabilities simply
@@ -903,7 +903,7 @@ class MCP:
             )
         if getattr(self.runner, "_init_error", None):
             self.runner.stop(timeout=1)
-            raise RuntimeError(
+            raise _MCPStartupError(
                 f"MCP initialization failed: {self.runner._init_error} "
                 f"(command={cmd!r} args={arguments!r})."
             )

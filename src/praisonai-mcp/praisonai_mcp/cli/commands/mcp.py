@@ -371,12 +371,27 @@ def mcp_test(
         raise typer.Exit(1)
 
 
+def _sync_auth_error(error: BaseException) -> Optional[str]:
+    from httpx import HTTPStatusError
+    from praisonaiagents.mcp.oauth_provider import InteractiveAuthRequired
+
+    if isinstance(error, InteractiveAuthRequired):
+        return "Interactive OAuth is required"
+    if isinstance(error, HTTPStatusError) and error.response.status_code == 401:
+        return "HTTP 401 Unauthorized"
+
+    for nested_error in getattr(error, "exceptions", ()):
+        if detail := _sync_auth_error(nested_error):
+            return detail
+    return None
+
+
 @app.command("sync")
 def mcp_sync(
     server: Optional[str] = typer.Argument(None, help="Server name (None for all)"),
     timeout: float = typer.Option(30.0, "--timeout", "-t", help="Timeout in seconds"),
 ):
-    """Sync tool schemas from MCP servers to local index."""
+    """Sync tool schemas to the local index. Exit with code 1 if any server fails."""
     _require_code()
     output = get_output_controller()
     loader = get_config_loader()
@@ -424,21 +439,29 @@ def mcp_sync(
             openai_tools = mcp.to_openai_tool() or []
             
             tool_count = len(tools)
-            total_tools += tool_count
-            synced_servers.append(srv)
             
             output.print(f"  Found {tool_count} tools:")
             for tool_def in openai_tools:
                 if isinstance(tool_def, dict) and "function" in tool_def:
                     name = tool_def["function"].get("name", "unknown")
-                    desc = tool_def["function"].get("description", "")[:40]
+                    desc = (tool_def["function"].get("description") or "")[:40]
                     output.print(f"    - {name}: {desc}...")
+            total_tools += tool_count
+            synced_servers.append(srv)
             
         except ImportError:
             output.print_error("  MCP package not installed. Install with: pip install praisonaiagents[mcp]")
             failed_servers.append(srv)
         except Exception as e:
-            output.print_error(f"  Failed to sync: {e}")
+            detail = str(e).strip() or type(e).__name__
+            if getattr(srv_config, "url", None) and (auth_error := _sync_auth_error(e)):
+                detail = auth_error
+                headers = getattr(srv_config, "headers", None) or {}
+                if getattr(srv_config, "oauth", None) is not False and not any(
+                    name.lower() == "authorization" for name in headers
+                ):
+                    detail += f". For OAuth servers, run 'praisonai mcp auth {srv}'."
+            output.print_error(f"  Failed to sync {srv}: {detail}")
             failed_servers.append(srv)
         finally:
             if mcp is not None:
@@ -461,9 +484,15 @@ def mcp_sync(
         })
     else:
         if synced_servers:
-            output.print_success(f"Synced {len(synced_servers)} server(s), {total_tools} tools total")
+            summary = f"{len(synced_servers)} server(s), {total_tools} tools total"
+            if failed_servers:
+                output.print_info(f"Partially synced {summary}")
+            else:
+                output.print_success(f"Synced {summary}")
         if failed_servers:
             output.print_error(f"Failed to sync {len(failed_servers)} server(s): {', '.join(failed_servers)}")
+    if failed_servers:
+        raise typer.Exit(1)
 
 
 @app.command("tools")

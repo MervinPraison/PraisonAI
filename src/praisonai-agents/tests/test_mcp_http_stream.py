@@ -162,11 +162,14 @@ class TestHTTPStreamTransportSessionTermination:
 class TestHTTPStreamClientTeardown:
     """Test HTTPStreamMCPClient benign 404/410 teardown and synchronous close()."""
 
-    def test_init_and_close_exit_real_anyio_stream_and_session_contexts_on_owner_task(self, caplog):
+    def test_init_and_close_exit_real_anyio_stream_and_session_contexts_on_owner_task(self, caplog, monkeypatch, tmp_path):
         import anyio
         from praisonaiagents.mcp import mcp_http_stream as mod
 
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+        monkeypatch.chdir(tmp_path)
         exited, enter_tasks, exit_tasks = [], {}, {}
+        exit_done = threading.Event()
 
         class _AnyIOCtx:
             def __init__(self, name, value):
@@ -182,23 +185,49 @@ class TestHTTPStreamClientTeardown:
                 exit_tasks[self.name] = asyncio.current_task()
                 await self._tg.__aexit__(et, ev, tb)
                 exited.append(self.name)
+                if len(exited) == 2:
+                    exit_done.set()
 
         class _FakeSession:
             async def initialize(self): return None
-            async def list_tools(self): return type("_R", (), {"tools": []})()
+            async def list_tools(self): return type("_R", (), {"tools": [], "nextCursor": None})()
 
         with (
             caplog.at_level(logging.DEBUG, logger=mod.logger.name),
             patch.object(mod, "streamablehttp_client", lambda **kw: _AnyIOCtx("streams", (None, None, None))),
             patch.object(mod, "ClientSession", lambda r, w: _AnyIOCtx("session", _FakeSession())),
         ):
-            client = mod.HTTPStreamMCPClient("https://api.example.com/mcp")
+            client = mod.HTTPStreamMCPClient("https://api.example.com/mcp", options={"oauth": False})
             client.close(wait=True)
 
-        assert exited == ["session", "streams"]
-        assert enter_tasks["streams"] is exit_tasks["streams"] is enter_tasks["session"] is exit_tasks["session"]
-        assert client._closed
-        assert not any("context exit failed" in r.getMessage() for r in caplog.records)
+            assert exited == ["session", "streams"]
+            assert enter_tasks["streams"] is exit_tasks["streams"] is enter_tasks["session"] is exit_tasks["session"]
+            assert client._closed and not any("context exit failed" in r.getMessage() for r in caplog.records)
+
+            exited.clear()
+            exit_done.clear()
+            paused_loop = asyncio.new_event_loop()
+            try:
+                stopped_client = object.__new__(mod.HTTPStreamMCPClient)
+                stopped_client.base_url, stopped_client.timeout, stopped_client.options = "https://api.example.com/mcp", 5, {"oauth": False}
+                stopped_client.max_response_bytes, stopped_client.session, stopped_client.tools, stopped_client.transport, stopped_client._closed, stopped_client._loop = None, None, [], None, False, paused_loop
+                with patch.object(mod, "get_event_loop", return_value=paused_loop):
+                    stopped_client._initialize()
+                paused_loop.call_soon_threadsafe(paused_loop.stop)
+                stopped_client.loop_thread.join(2)
+                stopped_client.close(wait=True)
+                assert stopped_client._closed and exited == []
+                paused_loop.run_until_complete(asyncio.wrap_future(stopped_client._lifecycle_future, loop=paused_loop))
+                assert exited == ["session", "streams"]
+            finally:
+                paused_loop.close()
+
+            exited.clear()
+            exit_done.clear()
+            with patch.object(mod, "wait_for_mcp_startup", side_effect=lambda fut, t: (fut.result(2.0), (_ for _ in ()).throw(TimeoutError("late")))[1]):
+                with pytest.raises(TimeoutError):
+                    mod.HTTPStreamMCPClient("https://api.example.com/mcp", options={"oauth": False})
+                assert exit_done.wait(2.0) and exited == ["session", "streams"]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("status,expect_warning", [(404, False), (410, False), (401, True), (500, True)])

@@ -1,7 +1,7 @@
 """Check the environment before the GPU time is spent.
 
 The floors were pip metadata only. `pyproject.toml` declares `torch>=2.6.0`,
-`transformers>=4.51.3`, `trl>=0.18.2` and so on, but nothing checked them at
+`transformers>=4.52.4`, `trl>=0.18.2` and so on, but nothing checked them at
 runtime — and pip is routinely bypassed. `pip install --no-deps`, a conda
 environment assembled by hand, `setup_conda_env.sh` pinning its own torch: all
 produce an environment whose versions were never enforced.
@@ -14,15 +14,28 @@ a CLI-shaped error naming the package to upgrade.
 
 from __future__ import annotations
 
-# Kept in step with pyproject.toml's [project.optional-dependencies] llm extra.
-# A test asserts they match, so the two cannot drift.
+import logging
+import shlex
+
+logger = logging.getLogger(__name__)
+
+# Every floor of pyproject.toml's [project.optional-dependencies] llm extra,
+# nothing more and nothing less: a test asserts the two are equal, so they
+# cannot drift. The values are unsloth 2026.12.4's own lower bounds (torch is
+# ours and higher). Only floors: upper bounds stay unsloth's, so a deliberate
+# `pip install --no-deps transformers>=5.26` (qwen4_moe) is not refused here.
 FLOORS = {
     "torch": "2.6.0",
-    "transformers": "4.51.3",
-    "unsloth": "2025.9.1",
+    "transformers": "4.52.4",
+    "unsloth": "2026.12.4",
+    "unsloth_zoo": "2026.12.3",
     "trl": "0.18.2",
-    "peft": "0.13.0",
-    "bitsandbytes": "0.45.0",
+    "peft": "0.18.0",
+    "accelerate": "0.34.1",
+    "bitsandbytes": "0.45.5",
+    "datasets": "3.4.1",
+    "sentencepiece": "0.2.0",
+    "huggingface_hub": "0.34.0",
 }
 
 
@@ -86,3 +99,128 @@ def describe(problems) -> str:
     specs = " ".join(f'"{p[0]}>={p[2]}"' for p in problems)
     lines.append(f"Install with: pip install -U {specs}")
     return "\n".join(lines)
+
+
+def build_tool_problems(include_dir=None, env=None, which=None) -> list:
+    """What Triton needs to compile its CUDA helpers at the first kernel.
+
+    Triton builds a small C extension on first use, which needs ``Python.h``
+    and a C compiler. A host with neither ``python3.x-dev`` nor sudo crashes
+    there, minutes into a run. Returns human-readable problems (empty = fine).
+    ``CPATH`` / ``C_INCLUDE_PATH`` directories also count as header locations.
+    """
+    import os
+    import shutil
+    import sysconfig
+
+    env = os.environ if env is None else env
+    which = shutil.which if which is None else which
+    dirs = [include_dir or sysconfig.get_paths().get("include") or ""]
+    for var in ("CPATH", "C_INCLUDE_PATH"):
+        dirs += [d for d in (env.get(var) or "").split(os.pathsep) if d]
+    problems = []
+    if not any(d and os.path.exists(os.path.join(d, "Python.h")) for d in dirs):
+        problems.append(
+            "Python.h not found (Triton compiles a C helper at the first GPU kernel). Fix one of: "
+            "(1) use a uv-managed Python, which ships headers: uv python install 3.12 && uv venv -p 3.12; "
+            "(2) apt install python3-dev; "
+            "(3) export CPATH=<dir containing Python.h>")
+    cc = env.get("CC")
+    if not ((cc and which(cc.split()[0])) or which("gcc") or which("cc") or which("clang")):
+        problems.append("No C compiler (gcc/cc/clang) on PATH; Triton needs one. "
+                        "Install build-essential (or gcc).")
+    return problems
+
+
+_TRUE = {"1", "true", "yes", "on"}
+
+
+def _cache_dirs(env) -> list:
+    """Names and paths of the caches used for compiled helpers."""
+    import os
+
+    triton_home = env.get("TRITON_HOME") or os.path.expanduser("~")
+    return [
+        ("TRITON_CACHE_DIR",
+         env.get("TRITON_CACHE_DIR") or os.path.join(triton_home, ".triton", "cache")),
+        ("UNSLOTH_COMPILE_LOCATION",
+         env.get("UNSLOTH_COMPILE_LOCATION") or "unsloth_compiled_cache"),
+    ]
+
+
+def _noexec(path, statvfs) -> bool:
+    """True when the nearest existing folder of ``path`` is on a noexec mount."""
+    import os
+
+    flag = getattr(os, "ST_NOEXEC", None)
+    if flag is None:  # not Linux: statvfs has no such flag
+        return False
+    path = os.path.abspath(path)
+    while not os.path.exists(path):
+        parent = os.path.dirname(path)
+        if parent == path:
+            return False
+        path = parent
+    try:
+        return bool(statvfs(path).f_flag & flag)
+    except OSError as exc:
+        logger.debug("statvfs(%s) failed: %s", path, exc)
+        return False
+
+
+def environment_problems(
+    model_name=None, env=None, statvfs=None, is_cached=None, *, revision=None, cache_dir=None
+) -> list:
+    """Setup problems that otherwise surface minutes into a run.
+
+    - A cache folder on a noexec mount (common for /workspace or /dev/shm on
+      rented pods): Triton and unsloth compile helpers there and the loader
+      refuses to run them.
+    - ``HF_HUB_OFFLINE`` set while the requested model or adapter config is missing
+      from the local cache.
+    """
+    import os
+
+    env = os.environ if env is None else env
+    statvfs = getattr(os, "statvfs", None) if statvfs is None else statvfs
+    problems = []
+    if statvfs is not None:
+        for name, path in _cache_dirs(env):
+            if _noexec(path, statvfs):
+                problems.append(
+                    f"{name} ({path}) is on a noexec mount; compiled helpers there may "
+                    f"fail to load. Set {name} to a folder on an exec mount."
+                )
+    offline = str(env.get("HF_HUB_OFFLINE", "")).lower() in _TRUE
+    if offline and model_name and not os.path.isdir(os.path.expanduser(str(model_name))):
+        cached = (is_cached or _hub_cached)(str(model_name), revision=revision, cache_dir=cache_dir)
+        if cached is False:
+            command = ["hf", "download", str(model_name)]
+            if revision:
+                command.extend(("--revision", str(revision)))
+            if cache_dir:
+                command.extend(("--cache-dir", str(cache_dir)))
+            problems.append(
+                f"HF_HUB_OFFLINE is set but no model or adapter config for {model_name} "
+                f"(revision {revision or 'main'}) was not found in the local Hugging Face cache. "
+                f"Unset HF_HUB_OFFLINE before populating the cache: {shlex.join(command)}"
+            )
+    return problems
+
+
+def _hub_cached(repo_id: str, *, revision=None, cache_dir=None):
+    """True/False when the cache can be read; None when huggingface_hub is absent."""
+    try:
+        from huggingface_hub import try_to_load_from_cache
+    except ImportError:
+        return None
+    try:
+        return any(
+            isinstance(try_to_load_from_cache(
+                repo_id, filename, revision=revision, cache_dir=cache_dir
+            ), str)
+            for filename in ("config.json", "adapter_config.json")
+        )
+    except Exception as exc:  # an invalid repo id: let the real load report it
+        logger.debug("cache lookup for %s failed: %s", repo_id, exc)
+        return None

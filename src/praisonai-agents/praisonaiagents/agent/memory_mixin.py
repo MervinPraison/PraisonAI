@@ -40,6 +40,21 @@ _live_turns_lock = threading.Lock()
 _auto_memory_init_lock = threading.Lock()
 
 
+def _memory_write_metadata(config, metadata):
+    """Fill missing identity fields for the same scope used by memory recall."""
+    user_id = getattr(config, "user_id", None)
+    session_id = getattr(config, "session_id", None)
+    if not user_id and not session_id:
+        return metadata
+
+    scoped = dict(metadata or {})
+    if user_id:
+        scoped.setdefault("user_id", user_id)
+    if session_id:
+        scoped.setdefault("session_id", session_id)
+    return scoped
+
+
 def _register_live_turn(owned: list) -> None:
     with _live_turns_lock:
         _live_turn_owners[id(owned)] = owned
@@ -1100,19 +1115,10 @@ class MemoryMixin:
         if long_store is None and short_store is None:
             return
         text = f"User: {user_message}\nAssistant: {assistant_response}"
-        metadata = {"agent_id": getattr(self, "agent_id", getattr(self, "name", None))}
-        # Stamp the scoping identity so turn-start prefetch can find this record
-        # on a different Agent instance. Prefetch (_memory_prefetch_scope) sends
-        # user_id AND, when configured, a session_id metadata_filter; both are
-        # post-filtered against record metadata by Memory.search_long_term, so a
-        # turn missing either key is silently dropped on recall.
-        config = getattr(self, "_memory_config", None)
-        user_id = getattr(config, "user_id", None)
-        if user_id:
-            metadata["user_id"] = user_id
-        session_id = getattr(config, "session_id", None)
-        if session_id:
-            metadata["session_id"] = session_id
+        metadata = _memory_write_metadata(
+            getattr(self, "_memory_config", None),
+            {"agent_id": getattr(self, "agent_id", getattr(self, "name", None))},
+        )
 
         def _do_store():
             # Write each tier under its own guard. The two tiers are independent

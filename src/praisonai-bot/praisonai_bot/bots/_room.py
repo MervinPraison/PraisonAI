@@ -119,10 +119,16 @@ class GatewayRoom:
         async def reply(transcript: str) -> str:
             if cancel_token is not None and cancel_token.is_set():
                 raise InterruptedError(f"room {self.config.name!r} run cancelled")
+            lead_hint = (
+                "You lead this room: answer the latest message yourself and "
+                "@mention only the participants who should also reply. "
+                if agent_id == getattr(self.config, "lead", None)
+                else ""
+            )
             prompt = (
                 f"You are @{agent_id} in the multi-agent room "
                 f"'{self.config.name}' with {', '.join('@' + a for a in self.config.roster)}. "
-                f"Mention @name to hand another participant a turn.\n\n"
+                f"Mention @name to hand another participant a turn. {lead_hint}\n\n"
                 f"Conversation so far:\n{transcript}\n\n@{agent_id}:"
             )
             # The transcript is the context; keep the member's own history from

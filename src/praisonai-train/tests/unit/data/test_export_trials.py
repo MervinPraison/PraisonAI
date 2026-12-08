@@ -295,7 +295,7 @@ def test_qc_drops_reported_and_counted(tmp_path):
 
 
 def test_qc_cfg_can_reenable_script_check(tmp_path):
-    """An explicit qc_cfg still applies a script check (Tamil default here)."""
+    """An explicit qc_cfg still applies a script check for the named script."""
     case = {
         "case_id": "c1",
         "attempts": [
@@ -305,7 +305,8 @@ def test_qc_cfg_can_reenable_script_check(tmp_path):
     }
     out = tmp_path / "train.jsonl"
     summary = export_trials(
-        _report([case]), out, qc=True, qc_cfg={"script_drop": 0.5})
+        _report([case]), out, qc=True,
+        qc_cfg={"script_drop": 0.5, "script_range": (0x0B80, 0x0BFF)})
     assert summary.written == 0
     assert summary.qc_drops.get("low_script_purity", 0) == 1
 

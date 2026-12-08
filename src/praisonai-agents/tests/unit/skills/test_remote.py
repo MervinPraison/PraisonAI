@@ -1,8 +1,13 @@
 """Tests for declarative remote skill sources (skills/remote.py)."""
 
+import os
 import shutil
 import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from contextlib import suppress
 from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -46,6 +51,13 @@ def _make_root_skill_git_repo(tmp_path: Path, skill_name: str) -> Path:
     return repo
 
 
+def _bundle(repo: Path) -> str:
+    """Exercise git clone offline without launching a local upload-pack shell."""
+    bundle = repo.with_suffix(".bundle")
+    _git(["bundle", "create", str(bundle), "HEAD"], repo)
+    return str(bundle)
+
+
 class _FakeSource:
     """In-memory source that copies a fixed skill tree into the cache."""
 
@@ -85,12 +97,10 @@ class TestGitRemoteSkillSource:
         repo = _make_git_repo(tmp_path, "remote-skill")
         cache = tmp_path / "cache"
 
-        source = GitRemoteSkillSource(repo.as_uri())
+        source = GitRemoteSkillSource(_bundle(repo))
         dirs = source.fetch(cache)
         assert dirs, "expected at least one cache dir"
 
-        skills = discover_skills(sources=[repo.as_uri()], include_defaults=False)
-        # discover with cache override isn't exposed, so validate via direct scan
         names = {s.name for s in discover_skills(
             [str(d) for d in dirs], include_defaults=False)}
         assert "remote-skill" in names
@@ -101,14 +111,13 @@ class TestGitRemoteSkillSource:
         repo = _make_git_repo(tmp_path, "cached-skill")
         cache = tmp_path / "cache"
 
-        source = GitRemoteSkillSource(repo.as_uri())
+        source = GitRemoteSkillSource(_bundle(repo))
         first = source.fetch(cache)
         assert first
 
         # Break the remote, then fetch again -> should return cached copy.
-        shutil.rmtree(repo)
-        broken = GitRemoteSkillSource(repo.as_uri())
-        second = broken.fetch(cache)
+        Path(source.url).unlink()
+        second = source.fetch(cache)
         assert second, "offline fetch should fall back to last-good cache"
         # The cached skill is still discoverable.
         current = second[0]
@@ -119,7 +128,7 @@ class TestGitRemoteSkillSource:
 
         repo = _make_git_repo(tmp_path, "v1-skill")
         cache = tmp_path / "cache"
-        source = GitRemoteSkillSource(repo.as_uri())
+        source = GitRemoteSkillSource(_bundle(repo))
 
         first = source.fetch(cache)
         assert (first[0] / "v1-skill" / "SKILL.md").exists()
@@ -128,6 +137,7 @@ class TestGitRemoteSkillSource:
         _make_skill(repo / "v2-skill", "v2-skill")
         _git(["add", "-A"], repo)
         _git(["commit", "-m", "add v2"], repo)
+        _bundle(repo)
 
         second = source.fetch(cache)
         current = second[0]
@@ -137,9 +147,245 @@ class TestGitRemoteSkillSource:
     def test_missing_source_returns_empty_when_no_cache(self, tmp_path):
         from praisonaiagents.skills.remote import GitRemoteSkillSource
 
-        source = GitRemoteSkillSource("https://invalid.invalid/nope.git")
+        source = GitRemoteSkillSource(str(tmp_path / "missing"))
         dirs = source.fetch(tmp_path / "cache")
         assert dirs == []
+
+
+@pytest.fixture
+def without_symlinks(monkeypatch):
+    def denied(*args, **kwargs):
+        raise OSError("Windows symlink privilege unavailable")
+
+    monkeypatch.setattr(Path, "symlink_to", denied)
+
+
+class TestCurrentPointer:
+    def test_repeat_sync_replaces_existing_copy(
+        self, tmp_path, without_symlinks, monkeypatch, caplog,
+    ):
+        from praisonaiagents.skills.remote import GitRemoteSkillSource
+
+        repo = _make_git_repo(tmp_path, "cached-skill")
+        cache = tmp_path / "cache"
+        source = GitRemoteSkillSource(_bundle(repo))
+        current, = source.fetch(cache)
+        skill = current / "cached-skill" / "SKILL.md"
+        expected = skill.read_bytes()
+        skill.unlink()
+        (current / "stale").touch()
+        rmtree = shutil.rmtree
+
+        def fail_live_delete(path, *args, **kwargs):
+            if Path(path) == current and kwargs.get("ignore_errors"):
+                return
+            if Path(path) == current:
+                raise PermissionError("Cannot delete the live cache")
+            return rmtree(path, *args, **kwargs)
+
+        monkeypatch.setattr(shutil, "rmtree", fail_live_delete)
+        assert source.fetch(cache) == [current]
+        assert skill.read_bytes() == expected
+        assert not (current / "stale").exists()
+        assert "Remote skill sync error" not in caplog.text
+
+    def test_concurrent_syncs_share_one_snapshot(self, tmp_path, without_symlinks, caplog):
+        from praisonaiagents.skills.remote import GitRemoteSkillSource
+
+        repo = _make_git_repo(tmp_path, "cached-skill")
+        cache = tmp_path / "cache"
+        source = GitRemoteSkillSource(_bundle(repo))
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            first, second = executor.map(source.fetch, [cache, cache])
+
+        current = source._cache_base(cache) / "current"
+        assert first == second == [current]
+        assert (current / "cached-skill" / "SKILL.md").is_file()
+        assert len(list(source._snapshots(current.parent))) == 1
+        assert "Remote skill sync error" not in caplog.text
+
+    def test_concurrent_sync_cannot_publish_an_older_checkout(
+        self, tmp_path, without_symlinks, monkeypatch,
+    ):
+        from praisonaiagents.skills import remote
+
+        old_checkout_ready = Event()
+        finish_old_checkout = Event()
+        source = remote.GitRemoteSkillSource("https://example.invalid/skills")
+        cache = tmp_path / "cache"
+
+        def git(command, **kwargs):
+            if command[1] == "clone":
+                destination = Path(command[-1])
+                version = "b" if old_checkout_ready.is_set() else "a"
+                _make_skill(destination, version)
+                (destination / "revision").write_text(version * 40)
+                if version == "a":
+                    old_checkout_ready.set()
+                    assert finish_old_checkout.wait(5)
+                return subprocess.CompletedProcess(command, 0, "", "")
+            revision = (Path(command[2]) / "revision").read_text()
+            return subprocess.CompletedProcess(command, 0, revision, "")
+
+        monkeypatch.setattr(remote.subprocess, "run", git)
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            older = executor.submit(source.fetch, cache)
+            try:
+                assert old_checkout_ready.wait(5)
+                newer = executor.submit(source.fetch, cache)
+                # A concurrent checkout would finish first and let the old one
+                # overwrite it. A serialized checkout waits for the first one.
+                with suppress(TimeoutError):
+                    newer.result(timeout=0.5)
+            finally:
+                finish_old_checkout.set()
+            older.result(timeout=5)
+            newer.result(timeout=5)
+
+        current, = source._last_good(cache)
+        assert (current / "revision").read_text() == "b" * 40
+
+    def test_partial_copy_keeps_current_and_allows_retry(
+        self, tmp_path, without_symlinks, monkeypatch,
+    ):
+        from praisonaiagents.skills.remote import GitRemoteSkillSource
+
+        repo = _make_git_repo(tmp_path, "old-skill")
+        cache = tmp_path / "cache"
+        source = GitRemoteSkillSource(_bundle(repo))
+        current, = source.fetch(cache)
+        _git(["rm", "-r", "old-skill"], repo)
+        _make_skill(repo / "new-skill", "new-skill")
+        _git(["add", "-A"], repo)
+        _git(["commit", "-m", "replace skill"], repo)
+        _bundle(repo)
+
+        def interrupted_copy(src, dst, *args, **kwargs):
+            Path(dst).mkdir()
+            (Path(dst) / "partial").touch()
+            raise OSError("Copy interrupted")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(shutil, "copytree", interrupted_copy)
+            assert source.fetch(cache) == [current]
+            assert (current / "old-skill" / "SKILL.md").is_file()
+            assert not (current / "partial").exists()
+
+        assert source.fetch(cache) == [current]
+        assert (current / "new-skill" / "SKILL.md").is_file()
+        assert not (current / "old-skill").exists()
+
+    def test_failed_publish_restores_previous_current(
+        self, tmp_path, without_symlinks, monkeypatch,
+    ):
+        from praisonaiagents.skills import remote
+
+        source = remote.GitRemoteSkillSource("unused")
+        current = tmp_path / "current"
+        version = tmp_path / ("a" * 16)
+        _make_skill(current / "old-skill", "old-skill")
+        _make_skill(version / "new-skill", "new-skill")
+        replace = remote.os.replace
+
+        def fail_publish(src, dst):
+            if Path(dst) == current and Path(src).name == "current":
+                raise PermissionError("Publish failed")
+            return replace(src, dst)
+
+        monkeypatch.setattr(remote.os, "replace", fail_publish)
+        with pytest.raises(PermissionError, match="Publish failed"):
+            source._point_current(current, version)
+        assert (current / "old-skill" / "SKILL.md").is_file()
+        assert not (current / "new-skill").exists()
+
+    def test_failed_rollback_preserves_cache_for_retry(
+        self, tmp_path, without_symlinks, monkeypatch,
+    ):
+        from praisonaiagents.skills import remote
+
+        repo = _make_git_repo(tmp_path, "new-skill")
+        cache = tmp_path / "cache"
+        source = remote.GitRemoteSkillSource(_bundle(repo))
+        current = source._cache_base(cache) / "current"
+        _make_skill(current / "old-skill", "old-skill")
+        replace = remote.os.replace
+
+        def fail_writes_to_current(src, dst):
+            if Path(dst) == current:
+                raise PermissionError("Cannot write current")
+            return replace(src, dst)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(remote.os, "replace", fail_writes_to_current)
+            fallback, = source.fetch(cache)
+            assert (fallback / "old-skill" / "SKILL.md").is_file()
+            assert not current.exists()
+
+        assert source.fetch(cache) == [current]
+        assert (current / "new-skill" / "SKILL.md").is_file()
+        assert not fallback.exists()
+
+    def test_sync_cleans_abandoned_snapshot_staging(self, tmp_path, without_symlinks):
+        from praisonaiagents.skills.remote import GitRemoteSkillSource
+
+        repo = _make_git_repo(tmp_path, "new-skill")
+        cache = tmp_path / "cache"
+        source = GitRemoteSkillSource(_bundle(repo))
+        base = source._cache_base(cache)
+        abandoned = base / ".snapshot-abandoned"
+        _make_skill(abandoned / ("a" * 16) / "partial-skill", "partial-skill")
+
+        current, = source.fetch(cache)
+        assert (current / "new-skill" / "SKILL.md").is_file()
+        assert not abandoned.exists()
+
+    def test_offline_fetch_recovers_from_hollow_current(self, tmp_path):
+        from praisonaiagents.skills.remote import GitRemoteSkillSource
+
+        source = GitRemoteSkillSource(str(tmp_path / "missing"))
+        cache = tmp_path / "cache"
+        base = source._cache_base(cache)
+        (base / "current" / ".git").mkdir(parents=True)
+        older = base / ("b" * 16)
+        version = base / ("a" * 16)
+        empty = base / ("c" * 16)
+        _make_skill(older / "old-skill", "old-skill")
+        _make_skill(version / "offline-skill", "offline-skill")
+        empty.mkdir()
+        os.utime(older, (1_700_000_000, 1_700_000_000))
+        os.utime(version, (1_700_000_001, 1_700_000_001))
+        os.utime(empty, (1_700_000_002, 1_700_000_002))
+        _make_skill(base / ".snapshot-abandoned" / "partial", "partial")
+
+        assert source.fetch(cache) == [version]
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows junctions")
+    def test_repoint_junction_leaves_its_target_intact(
+        self, tmp_path, without_symlinks, caplog,
+    ):
+        from _winapi import CreateJunction
+
+        from praisonaiagents.skills.remote import GitRemoteSkillSource
+
+        source = GitRemoteSkillSource("unused")
+        current = tmp_path / "current"
+        previous = tmp_path / ("a" * 16)
+        version = tmp_path / ("b" * 16)
+        _make_skill(previous / "old-skill", "old-skill")
+        _make_skill(version / "new-skill", "new-skill")
+        try:
+            CreateJunction(str(previous), str(current))
+        except PermissionError:
+            pytest.skip("This Windows environment does not allow creating junctions")
+
+        with caplog.at_level("DEBUG"):
+            source._point_current(current, previous)
+        assert current.resolve() == previous.resolve()
+        assert "repoint skipped" in caplog.text
+        source._point_current(current, version)
+        assert (previous / "old-skill" / "SKILL.md").is_file()
+        assert (current / "new-skill" / "SKILL.md").is_file()
+        assert not (current / "old-skill").exists()
 
 
 class TestRootLevelSkillRepo:
@@ -158,7 +404,7 @@ class TestRootLevelSkillRepo:
         repo = _make_root_skill_git_repo(tmp_path, "root-skill")
         cache = tmp_path / "cache"
 
-        dirs = fetch_remote_skill_dirs([repo.as_uri()], cache_dir=cache)
+        dirs = fetch_remote_skill_dirs([_bundle(repo)], cache_dir=cache)
         assert dirs, "expected the root-level skill dir to be returned"
 
         skills = discover_skills(

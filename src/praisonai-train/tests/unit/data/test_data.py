@@ -15,7 +15,7 @@ def test_qc_drops_bad_rows():
         {"instruction": "s", "input": "", "output": "x"},                                # too short
         {"instruction": "t", "input": "", "output": "Entirely english output text here"},# low purity
     ]
-    r = score(rows, {"min_output_chars": 20})
+    r = score(rows, {"min_output_chars": 20, "script_range": [0x0B80, 0x0BFF]})
     assert r["drops"].get("boilerplate_refusal", 0) >= 1
     assert r["drops"].get("too_short", 0) >= 1
     assert r["drops"].get("low_script_purity", 0) >= 1

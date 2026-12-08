@@ -18,16 +18,16 @@ This report compares **Python SDK feature categories** against **Python document
 | Category | Features | Docs | Lines |
 |----------|----------|------|-------|
 | ✅ AGUI | 1 | 2 | 640 |
-| ✅ Agent | 22 | 65 | 20576 |
+| ✅ Agent | 22 | 65 | 20688 |
 | ✅ Agent-to-Agent (A2A) | 1 | 7 | 3183 |
 | ✅ Agent-to-User (A2U) | 1 | 3 | 706 |
 | ✅ Approval | 1 | 8 | 4229 |
 | ✅ Audio | 2 | 12 | 1000 |
 | ✅ Auto Generation | 5 | 12 | 4208 |
 | ✅ Autonomy | 3 | 7 | 3080 |
-| ✅ Bots | 7 | 41 | 17415 |
+| ✅ Bots | 7 | 41 | 17429 |
 | ✅ Budget | 1 | 1 | 287 |
-| ✅ CLI | 5 | 125 | 40573 |
+| ✅ CLI | 5 | 125 | 40592 |
 | ✅ Chunking | 2 | 1 | 295 |
 | ✅ Citations | 2 | 1 | 202 |
 | ✅ Code Execution | 2 | 14 | 5052 |
@@ -43,11 +43,11 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Failover | 2 | 1 | 576 |
 | ✅ Files | 2 | 7 | 2678 |
 | ✅ Flow | 1 | 3 | 811 |
-| ✅ Gateway | 7 | 105 | 41565 |
+| ✅ Gateway | 7 | 105 | 41532 |
 | ✅ Guardrails | 5 | 5 | 2967 |
 | ✅ Handoffs | 11 | 6 | 2883 |
 | ✅ Hooks | 2 | 9 | 5383 |
-| ✅ Image | 1 | 11 | 1574 |
+| ✅ Image | 1 | 11 | 1614 |
 | ✅ Knowledge | 4 | 17 | 5440 |
 | ✅ LLM | 3 | 19 | 7265 |
 | ✅ Loops | 4 | 5 | 1600 |
@@ -61,7 +61,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Planning | 6 | 7 | 1846 |
 | ✅ Plugins | 8 | 7 | 4908 |
 | ✅ Prompts | 2 | 9 | 2046 |
-| ✅ Providers | 1 | 52 | 8679 |
+| ✅ Providers | 1 | 52 | 8706 |
 | ✅ Query | 1 | 2 | 736 |
 | ✅ RAG | 5 | 14 | 2949 |
 | ✅ Realtime | 2 | 5 | 705 |
@@ -75,7 +75,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Tasks | 2 | 10 | 3595 |
 | ✅ Telemetry | 1 | 2 | 681 |
 | ✅ Templates | 1 | 8 | 1803 |
-| ✅ Tools | 12 | 132 | 44833 |
+| ✅ Tools | 12 | 132 | 44868 |
 | ✅ Tracing | 3 | 2 | 139 |
 | ✅ Vector Store | 1 | 12 | 1219 |
 | ✅ Video | 2 | 11 | 1458 |

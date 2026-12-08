@@ -788,9 +788,15 @@ Your Role: {self.role}"""
         
         # Add memory context if memory is enabled
         if self._memory_instance:
-            # Use cache-optimized context if model supports prompt caching and cache boundary is requested
-            use_cache_boundaries = hasattr(self, '_model_supports_prompt_caching') and self._model_supports_prompt_caching()
-            if use_cache_boundaries and hasattr(self._memory_instance, 'build_cache_optimized_context'):
+            # Use cache-optimized context if model supports prompt caching and cache boundary is requested.
+            # Ask the memory first: the capability lookup imports litellm, and its
+            # answer is only used by a memory that can build a cache-optimized context.
+            use_cache_boundaries = (
+                hasattr(self._memory_instance, 'build_cache_optimized_context')
+                and hasattr(self, '_model_supports_prompt_caching')
+                and self._model_supports_prompt_caching()
+            )
+            if use_cache_boundaries:
                 try:
                     # Get the goal/task description for context building
                     task_desc = getattr(self, 'goal', '') or 'general assistance'
@@ -2725,14 +2731,17 @@ Your Role: {self.role}"""
             return self.context_manager.emergency_truncate(messages, ceiling)
         return compactor.shrink_to_fit(messages, ceiling)
 
-    def _can_restart_after_overflow(self, tools) -> bool:
+    def _can_restart_after_overflow(self, tools, tool_runs_at_start=None) -> bool:
         """Whether an overflow may restart the whole turn with shrunk messages.
 
-        The restart replays the turn from its outer messages, so without a
-        ContextManager it is limited to tool-free turns: a tool turn would
-        rerun already-completed tool calls. LiteLLM tool turns recover inside
-        the request loop instead (``LLM._shrink_on_context_overflow``).
+        The restart replays the turn from its outer messages, so it is refused
+        once a tool has run since ``tool_runs_at_start`` (a ContextManager does
+        not make that replay safe), and without a ContextManager it is limited
+        to tool-free turns. LiteLLM tool turns recover inside the request loop
+        instead (``LLM._shrink_on_context_overflow``).
         """
+        if tool_runs_at_start is not None and getattr(self, "_tool_run_count", 0) != tool_runs_at_start:
+            return False
         return bool(self.context_manager) or not (tools or self.tools)
 
     def _max_retry_depth(self) -> int:
@@ -2884,6 +2893,7 @@ Your Role: {self.role}"""
 
     def _chat_completion(self, messages, temperature=None, tools=None, stream=None, reasoning_steps=False, task_name=None, task_description=None, task_id=None, response_format=None, _retry_depth=0, _fallback_index=0, cancel_token=None):
         start_time = time.time()
+        _tool_runs_at_start = getattr(self, "_tool_run_count", 0)
 
         # Reset the agent-level finish-reason classification at the start of each
         # OpenAI-native turn so a provider block/refusal recorded on a previous
@@ -3166,7 +3176,7 @@ Your Role: {self.role}"""
             )
             
             # Execute recovery actions based on classification
-            if classification.should_compress_context and self._can_restart_after_overflow(tools):
+            if classification.should_compress_context and self._can_restart_after_overflow(tools, _tool_runs_at_start):
                 try:
                     truncated_messages = self._shrink_after_context_overflow(messages, model_name)
                     
@@ -3317,6 +3327,7 @@ Your Role: {self.role}"""
         _fallback_index=0,
         cancel_token=None,
         _sync_rate_limit=False,
+        _tool_runs_at_start=None,
     ):
         """
         Handle LLM errors in async context using structured classification.
@@ -3357,7 +3368,7 @@ Your Role: {self.role}"""
         )
         
         # Execute recovery actions based on classification (async-compatible)
-        if classification.should_compress_context and self._can_restart_after_overflow(tools):
+        if classification.should_compress_context and self._can_restart_after_overflow(tools, _tool_runs_at_start):
             try:
                 truncated_messages = self._shrink_after_context_overflow(messages, model_name)
                 
@@ -3382,6 +3393,7 @@ Your Role: {self.role}"""
                             stream_callback, emit_events, _retry_depth + 1, _fallback_index,
                             cancel_token=cancel_token,
                             _sync_rate_limit=_sync_rate_limit,
+                            _tool_runs_at_start=_tool_runs_at_start,
                         )
             except InterruptedError:
                 raise
@@ -3446,6 +3458,7 @@ Your Role: {self.role}"""
                         stream_callback, emit_events, _retry_depth + 1, _fallback_index + 1,
                         cancel_token=cancel_token,
                         _sync_rate_limit=_sync_rate_limit,
+                        _tool_runs_at_start=_tool_runs_at_start,
                     )
             else:
                 logger.warning(f"[{self.name}] {classification.user_message} (no more fallback models available)")
@@ -3694,6 +3707,7 @@ Your Role: {self.role}"""
         the same Agent never observe another turn's fallback model.
         """
         from ..llm import create_llm_dispatcher
+        _tool_runs_at_start = getattr(self, "_tool_run_count", 0)
         messages = self._fit_overflow_ceiling(messages, tools)
         
         # Resolve the dispatcher for THIS call. A caller-supplied dispatcher
@@ -3853,6 +3867,7 @@ Your Role: {self.role}"""
                 task_name, task_description, task_id, response_format, stream_callback, emit_events,
                 cancel_token=cancel_token,
                 _sync_rate_limit=_sync_rate_limit,
+                _tool_runs_at_start=_tool_runs_at_start,
             )
 
     def _execute_callback_and_display(self, prompt: str, response: str, generation_time: float, task_name=None, task_description=None, task_id=None):

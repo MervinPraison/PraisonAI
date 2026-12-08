@@ -22,9 +22,18 @@ _ALPHA = re.compile(r"[^\W\d_]", re.UNICODE)
 
 
 def _script_ratio(output, cfg):
-    """Fraction of alphabetic chars inside the target script block (None if no
-    alphabetic chars — nothing to judge)."""
-    lo, hi = cfg.get("script_range", (0x0B80, 0x0BFF))
+    """Fraction of alphabetic chars inside the target script block.
+
+    None means "nothing to judge": no alphabetic chars, or no ``script_range``
+    configured. The purity checks are opt-in per language -- there is no
+    default script, so an English (or any other) corpus is never dropped for
+    not being written in someone else's alphabet. Set e.g. ``script_range:
+    [2944, 3071]`` for Tamil (U+0B80-U+0BFF) or ``[65, 591]`` for Latin.
+    """
+    script_range = cfg.get("script_range")
+    if not script_range:
+        return None
+    lo, hi = script_range
     alpha = _ALPHA.findall(output or "")
     if not alpha:
         return None

@@ -6,10 +6,11 @@ and so on, but nothing checked them at runtime — and pip is routinely bypassed
 torch. The failure then arrives as whatever traceback the mismatched package
 happens to raise, several imports deep, long after the CLI accepted the run.
 
-**The pin.** Every Linux host got `pytorch-cuda=12.4` regardless of what was in
-it. On an AMD box or a Blackwell card that produces a working-*looking*
-environment that fails at the first kernel; on a CPU-only host it installs a
-CUDA build that can never run.
+**The installer.** Every Linux host got one fixed conda CUDA build and an
+x86_64 Miniconda regardless of what was in it. On an aarch64 DGX Spark or a
+Blackwell card that produces a working-*looking* environment that fails at the
+first kernel; on a CPU-only host it installs a CUDA build that can never run.
+And unsloth's companions were installed by separate pip calls after it.
 """
 
 import re
@@ -27,43 +28,64 @@ ROOT = Path(__file__).resolve().parents[3]
 SETUP_SH = ROOT / "praisonai_train" / "setup" / "setup_conda_env.sh"
 
 
-def _code():
-    """The script with comments stripped.
-
-    The comment explaining the old behaviour quotes `pytorch-cuda=12.4`, so a
-    structural assertion over the raw text matches the explanation rather than
-    the code — and passes whatever the code does.
-    """
-    lines = []
-    for line in SETUP_SH.read_text().splitlines():
-        stripped = line.lstrip()
-        if stripped.startswith("#"):
-            continue
-        lines.append(line.split(" #", 1)[0])
-    return "\n".join(lines)
-
-
 # --------------------------------------------------------------------------- #
 # The floors match the packaging metadata
 # --------------------------------------------------------------------------- #
+def _llm_specs():
+    data = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    return data["project"]["optional-dependencies"]["llm"]
+
+
+def _spec_name(spec):
+    return re.match(r"^([A-Za-z0-9_.-]+)", spec).group(1).lower().replace("-", "_")
+
+
+def _declared_floors():
+    declared = {}
+    for spec in _llm_specs():
+        m = re.match(r"^([A-Za-z0-9_.-]+)\s*>=\s*([0-9][0-9A-Za-z.]*)", spec)
+        if m:
+            declared[_spec_name(spec)] = m.group(2)
+    return declared
+
+
 def test_the_floors_match_pyproject():
     """Otherwise the runtime check and pip disagree about what is required.
 
     A floor that is lower here than in pyproject lets a broken environment
-    through; higher, and it refuses one pip would have built.
+    through; higher, and it refuses one pip would have built. Both directions:
+    a floor declared in pyproject but not checked at runtime is the
+    `--no-deps` hole this module exists to close.
     """
-    data = tomllib.loads((ROOT / "pyproject.toml").read_text())
-    declared = {}
-    for group in data["project"].get("optional-dependencies", {}).values():
-        for spec in group:
-            m = re.match(r"^([A-Za-z0-9_.-]+)\s*>=\s*([0-9][0-9A-Za-z.]*)", spec)
-            if m:
-                declared[m.group(1).lower()] = m.group(2)
-    for package, floor in pf.FLOORS.items():
-        assert package in declared, f"{package} is checked but not declared"
-        assert declared[package] == floor, (
-            f"{package}: preflight wants {floor}, pyproject declares "
-            f"{declared[package]}")
+    floors = {k.lower(): v for k, v in pf.FLOORS.items()}
+    assert floors == _declared_floors()
+
+
+# unsloth 2026.12.4's own lower bounds (pypi.org/pypi/unsloth/2026.12.4/json,
+# requires_dist). Our floor may be higher (torch), never lower: below it pip
+# would build an environment unsloth refuses at import.
+UNSLOTH_2026_12_4_FLOORS = {
+    "unsloth_zoo": "2026.12.3", "torch": "2.4.0", "transformers": "4.52.4",
+    "trl": "0.18.2", "peft": "0.18.0", "accelerate": "0.34.1",
+    "bitsandbytes": "0.45.5", "datasets": "3.4.1", "sentencepiece": "0.2.0",
+    "huggingface_hub": "0.34.0",
+}
+
+
+def test_no_floor_is_below_what_unsloth_requires():
+    for package, floor in UNSLOTH_2026_12_4_FLOORS.items():
+        assert package in pf.FLOORS, f"{package} is not checked"
+        assert pf.satisfies(pf.FLOORS[package], floor), (
+            f"{package} floor {pf.FLOORS[package]} is below unsloth's {floor}")
+
+
+def test_no_upper_bound_blocks_a_newer_transformers():
+    """qwen4_moe needs transformers>=5.26, installed with --no-deps over
+    unsloth's own `<=5.17`. An upper bound here (or in the runtime check)
+    would refuse that working environment."""
+    for spec in _llm_specs():
+        assert "<" not in spec, f"upper bound in the llm extra: {spec}"
+    assert pf.satisfies("5.27.0", pf.FLOORS["transformers"])
 
 
 # --------------------------------------------------------------------------- #
@@ -133,39 +155,184 @@ def test_the_lazy_import_checks_before_importing(monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
-# The installer probes before it pins
+# The installer: detection (dry run) and what it actually runs (stubbed tools)
 # --------------------------------------------------------------------------- #
-def test_the_installer_detects_before_pinning():
-    body = _code()
-    probe = body.index("detect_accelerator()")
-    pin = body.index("pytorch-cuda=12.4")
-    assert probe < pin, "the CUDA pin is chosen before the hardware is looked at"
+import os
+import subprocess
+
+_STUB = "#!/bin/bash\n{body}\n"
 
 
-def test_the_cuda_pin_is_conditional():
-    body = _code()
-    # Exactly one occurrence, inside the cuda branch of the case statement.
-    assert body.count("pytorch-cuda=12.4") == 1, (
-        "the pin appears more than once; a branch will diverge")
-    case_start = body.index("case \"$ACCELERATOR\"")
-    assert body.index("pytorch-cuda=12.4") > case_start
+def _stubs(tmp_path, os_name, arch, cap=None, driver=None):
+    """A PATH whose uname / nvidia-smi describe the host we want to pretend to be."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+
+    def stub(name, body):
+        f = bin_dir / name
+        f.write_text(_STUB.format(body=body))
+        f.chmod(0o755)
+
+    # Anything with a side effect fails loudly here, so a dry run that stops
+    # being dry cannot touch the host (the full-run tests replace these).
+    for tool in ("sudo", "apt-get", "wget", "curl", "conda", "pip", "ollama", "dpkg"):
+        stub(tool, "echo \"unexpected call: $0 $*\" >&2; exit 97")
+    stub("uname", f'case "$1" in -s) echo {os_name};; -m) echo {arch};; *) echo {os_name};; esac')
+    if cap:
+        stub("nvidia-smi", f"""case "$*" in
+  -L) echo "GPU 0: Fake GPU (UUID: GPU-0)";;
+  *compute_cap*) echo "{cap}";;
+  *) echo "| NVIDIA-SMI 580.00   Driver Version: 580.00   CUDA Version: {driver}     |";;
+esac""")
+    else:
+        stub("nvidia-smi", "exit 9")      # present but no GPU
+    return bin_dir
 
 
-def test_the_probe_covers_the_three_real_outcomes():
-    body = _code()
-    for signal in ("nvidia-smi", "/proc/driver/nvidia/gpus", "rocminfo"):
-        assert signal in body, f"the probe does not look for {signal}"
+def _run(tmp_path, bin_dir, dry_run=True, extra_env=None):
+    # The host's own /proc/driver/nvidia must not decide a simulated host.
+    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(tmp_path / "home"),
+           "PRAISONAI_NVIDIA_PROC_DIR": str(tmp_path / "no-nvidia-proc")}
+    if dry_run:
+        env["PRAISONAI_SETUP_DRY_RUN"] = "1"
+    env.update(extra_env or {})
+    (tmp_path / "home").mkdir(exist_ok=True)
+    return subprocess.run(["bash", str(SETUP_SH)], env=env, capture_output=True,
+                          text=True, timeout=60)
 
 
-def test_a_cpu_host_is_warned_that_training_will_refuse():
+@pytest.mark.parametrize("os_name,arch,cap,driver,index,miniconda", [
+    # DGX Spark: aarch64 + GB10 (sm_121) + a CUDA 13 driver.
+    ("Linux", "aarch64", "12.1", "13.0", "cu130", "Linux-aarch64"),
+    # Blackwell on an older driver still needs a cu128+ build.
+    ("Linux", "x86_64", "12.0", "12.8", "cu128", "Linux-x86_64"),
+    # Ampere / Ada / Hopper: cu126, or cu124 when the driver is older.
+    ("Linux", "x86_64", "8.6", "12.8", "cu126", "Linux-x86_64"),
+    ("Linux", "x86_64", "9.0", "12.4", "cu124", "Linux-x86_64"),
+    ("Linux", "x86_64", None, None, "cpu", "Linux-x86_64"),
+])
+def test_the_installer_chooses_the_wheel_for_this_host(
+        tmp_path, os_name, arch, cap, driver, index, miniconda):
+    out = _run(tmp_path, _stubs(tmp_path, os_name, arch, cap, driver))
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert f"PyTorch wheel index: {index}" in out.stdout, out.stdout
+    assert f"Miniconda3-latest-{miniconda}.sh" in out.stdout
+    assert "Dry run: nothing installed." in out.stdout
+
+
+def test_a_driver_too_old_for_any_cuda_build_is_warned(tmp_path):
+    out = _run(tmp_path, _stubs(tmp_path, "Linux", "x86_64", "8.6", "11.8"))
+    assert "no PyTorch CUDA build matches this driver" in out.stdout
+    assert "PyTorch wheel index: cpu" in out.stdout
+
+
+def test_macos_keeps_its_conda_pytorch(tmp_path):
+    out = _run(tmp_path, _stubs(tmp_path, "Darwin", "arm64"))
+    assert out.returncode == 0, out.stderr
+    assert "MacOSX-arm64" in out.stdout
+    assert "PyTorch wheel index: conda (macOS)" in out.stdout
+
+
+def test_an_unknown_linux_architecture_is_refused(tmp_path):
+    out = _run(tmp_path, _stubs(tmp_path, "Linux", "riscv64"))
+    assert out.returncode == 1
+    assert "Unsupported Linux architecture: riscv64" in out.stdout
+
+
+def _full_run(tmp_path, os_name, arch, cap=None, driver=None, extra_env=None):
+    """Run the real script end to end with every side-effecting tool stubbed."""
+    bin_dir = _stubs(tmp_path, os_name, arch, cap, driver)
+    log = tmp_path / "calls.log"
+    pip = bin_dir / "fake-pip"
+    pip.write_text(_STUB.format(body=f'''echo "pip $*" >> {log}
+case "$1 $2" in
+  "show torch") echo "Version: 2.13.0+cu130";;
+  "show torchvision") echo "Version: 0.28.0+cu130";;
+esac'''))
+    pip.chmod(0o755)
+    for name, body in {
+        "conda": f'echo "conda $*" >> {log}; [ "$1" = run ] && echo {pip}; true',
+        "dpkg": "exit 0", "ollama": "exit 0", "sudo": f'echo "sudo $*" >> {log}',
+        "wget": f'echo "wget $*" >> {log}', "curl": f'echo "curl $*" >> {log}',
+    }.items():
+        f = bin_dir / name
+        f.write_text(_STUB.format(body=body))
+        f.chmod(0o755)
+    activate = tmp_path / "home" / "miniconda" / "bin" / "activate"
+    activate.parent.mkdir(parents=True)
+    activate.write_text("")
+    out = _run(tmp_path, bin_dir, dry_run=False, extra_env=extra_env)
+    assert out.returncode == 0, out.stdout + out.stderr
+    return log.read_text().splitlines()
+
+
+def _installs(calls):
+    return [c for c in calls if c.startswith("pip install") and "--upgrade pip" not in c]
+
+
+def test_torch_comes_only_from_the_selected_index(tmp_path):
+    """With PyPI as an extra index, pip took PyPI's newest torch, which can be
+    built for a newer CUDA than the driver runs. --index-url allows only the
+    selected build."""
+    installs = _installs(_full_run(tmp_path, "Linux", "aarch64", "12.1", "13.0"))
+    torch_line = installs[0]
+    assert "--index-url https://download.pytorch.org/whl/cu130" in torch_line
+    assert "--extra-index-url" not in torch_line
+    assert "torch>=" in torch_line and "torchvision" in torch_line
+    assert "unsloth" not in torch_line
+
+
+def test_unsloth_and_its_companions_install_in_one_resolve_with_torch_held(tmp_path):
+    """Separate pip calls after unsloth could move trl / datasets /
+    transformers outside the bounds unsloth set; one resolve cannot. torch is
+    held at what the first step installed."""
+    calls = _full_run(tmp_path, "Linux", "aarch64", "12.1", "13.0")
+    rest = [c for c in _installs(calls) if "unsloth>=" in c]
+    assert len(rest) == 1, calls
+    line = rest[0]
+    for pkg in ("unsloth>=", "unsloth_zoo>=", "trl>=", "transformers>=", "datasets>=",
+                "peft>=", "bitsandbytes>=", "praisonai-train"):
+        assert pkg in line, f"{pkg} is not in the single resolve"
+    assert " -c " in line and "torch>=" not in line
+    constraints = line.split(" -c ", 1)[1].split()[0]
+    assert open(constraints).read().split() == ["torch==2.13.0+cu130", "torchvision==0.28.0+cu130"]
+    assert "hf_transfer" not in line
+
+
+def test_newer_transformers_is_opt_in_and_no_deps(tmp_path):
+    default = _installs(_full_run(tmp_path, "Linux", "aarch64", "12.1", "13.0"))
+    assert not any("--no-deps" in c for c in default)
+    (tmp_path / "b").mkdir()
+    calls = _installs(_full_run(tmp_path / "b", "Linux", "aarch64", "12.1", "13.0",
+                                extra_env={"PRAISONAI_TRANSFORMERS": "5.27.0"}))
+    assert calls[-1] == "pip install --no-deps transformers==5.27.0"
+
+
+def test_linux_conda_no_longer_pins_a_cuda_build(tmp_path):
+    calls = _full_run(tmp_path, "Linux", "x86_64", "8.6", "12.8")
+    create = [c for c in calls if c.startswith("conda create")]
+    assert create and "pytorch" not in create[0], create
+
+
+def test_the_installer_specs_equal_the_llm_extra(tmp_path):
+    out = _run(tmp_path, _stubs(tmp_path, "Linux", "x86_64", "8.6", "12.8"))
+    line = next(l for l in out.stdout.splitlines() if l.startswith("Packages: "))
+    script = {_spec_name(s): s for s in line[len("Packages: "):].split()}
+    torch_line = next(l for l in out.stdout.splitlines() if l.startswith("PyTorch packages: "))
+    script.update({_spec_name(s): s for s in torch_line[len("PyTorch packages: "):]
+                   .split(" (only", 1)[0].split()})
+    for spec in _llm_specs():
+        name = _spec_name(spec)
+        assert name in script, f"{name} is in the llm extra but not installed"
+        assert script[name] == spec, f"installer {script[name]!r} != pyproject {spec!r}"
+
+
+def test_a_cpu_host_is_warned_that_training_will_refuse(tmp_path):
     # trainer.py raises on a missing CUDA GPU, so an installer that silently
     # builds a CPU env hands the user a working-looking dead end.
-    body = _code()
-    cpu_branch = body[body.index("    cpu)"):]
-    assert "no GPU detected" in cpu_branch
+    out = _run(tmp_path, _stubs(tmp_path, "Linux", "x86_64"))
+    assert "no GPU detected" in out.stdout
 
 
 def test_the_script_still_parses():
-    import subprocess
-
     assert subprocess.run(["bash", "-n", str(SETUP_SH)]).returncode == 0

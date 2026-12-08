@@ -8,14 +8,50 @@ Extra debug logging is added to help trace the root cause of errors.
 """
 
 import os
+import logging
+import re
 import sys
 import yaml
 import shutil
 import difflib
 import textwrap
 import contextlib
+import tempfile
+import importlib
 import subprocess
 from functools import partial
+
+from praisonai_train.train.llm.model_compat import (
+    FINETUNE_SELECTORS,
+    align_eos,
+    generate_kwargs,
+    is_sequence_classifier,
+    chat_template_kwargs,
+    derive_response_markers,
+    choose_loader,
+    debug_enabled,
+    OTHER_PRECISIONS,
+    default_load_in_4bit,
+    passthrough_kwargs,
+    detect_end_of_turn,
+    disable_router_logits,
+    has_usable_template,
+    is_moe_config,
+    load_model_config_dict,
+    redact_config,
+    unsupported_model_type,
+    unwrap_tokenizer,
+    wants_own_template,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def _debug(*args, **kwargs):
+    """Trace output, shown only with PRAISON_DEBUG=1. The run summary box,
+    WARNING and NOTE lines always print."""
+    if debug_enabled():
+        print(*args, **kwargs)
 
 # Preference-tuning methods. Unsloth patches TRL's DPO, ORPO and KTO trainers
 # alongside SFT (unsloth/__init__.py lists them in the trainers it rewrites), but
@@ -26,54 +62,7 @@ from functools import partial
 # Each entry names the TRL trainer and config class, the columns the dataset must
 # provide, and whether the method needs a frozen reference model. Adding a method
 # is one entry plus its import.
-TRAINING_METHODS = {
-    "sft": {
-        "trainer": "SFTTrainer", "config": "SFTConfig",
-        "columns": (), "needs_ref_model": False,
-        "summary": "supervised fine-tuning on completions",
-    },
-    "cpt": {
-        # Continued pretraining. Same trainer as SFT, but the embedding layers
-        # need their own, much lower learning rate -- which lives on
-        # UnslothTrainer, not SFTTrainer (unsloth/trainer.py:445-524).
-        "trainer": "UnslothTrainer", "config": "UnslothTrainingArguments",
-        "columns": ("text",), "needs_ref_model": False,
-        "summary": "continued pretraining on a raw-text corpus",
-    },
-    "dpo": {
-        "trainer": "DPOTrainer", "config": "DPOConfig",
-        "columns": ("prompt", "chosen", "rejected"), "needs_ref_model": True,
-        "summary": "direct preference optimisation on chosen/rejected pairs",
-    },
-    "orpo": {
-        "trainer": "ORPOTrainer", "config": "ORPOConfig",
-        # ORPO folds the reference model into its loss, so there is none to hold.
-        "columns": ("prompt", "chosen", "rejected"), "needs_ref_model": False,
-        "summary": "odds-ratio preference optimisation, no reference model",
-    },
-    "grpo": {
-        "trainer": "GRPOTrainer", "config": "GRPOConfig",
-        # GRPO generates its own completions, so the corpus is prompts only.
-        "columns": ("prompt",), "needs_ref_model": False,
-        "needs_rewards": True,
-        "summary": "group-relative policy optimisation, scored by reward functions",
-    },
-    "reward": {
-        "trainer": "RewardTrainer", "config": "RewardConfig",
-        "columns": ("chosen", "rejected"), "needs_ref_model": False,
-        "summary": "train a reward model on preference pairs",
-    },
-    "cpo": {
-        "trainer": "CPOTrainer", "config": "CPOConfig",
-        "columns": ("prompt", "chosen", "rejected"), "needs_ref_model": False,
-        "summary": "contrastive preference optimisation, no reference model",
-    },
-    "kto": {
-        "trainer": "KTOTrainer", "config": "KTOConfig",
-        "columns": ("prompt", "completion", "label"), "needs_ref_model": True,
-        "summary": "Kahneman-Tversky optimisation on thumbs-up/down labels",
-    },
-}
+from praisonai_train.train.llm.methods import TRAINING_METHODS  # noqa: E402  (re-exported)
 
 # Turn markers for masking the prompt out of the loss.
 #
@@ -93,8 +82,15 @@ RESPONSE_MARKERS = {
                 "<|start_header_id|>assistant<|end_header_id|>\n\n"),
     "chatml": ("<|im_start|>user\n", "<|im_start|>assistant\n"),
     "gemma": ("<start_of_turn>user\n", "<start_of_turn>model\n"),
+    # Gemma 4 renders <|turn>user / <|turn>model (google/gemma-4-E4B-it
+    # chat_template.jinja), not Gemma 2/3's <start_of_turn>.
+    "gemma4": ("<|turn>user\n", "<|turn>model\n"),
     "mistral": ("[INST]", "[/INST]"),
     "phi": ("<|user|>\n", "<|assistant|>\n"),
+    # Phi-4 writes the role then <|im_sep|>, never a newline; ChatML markers
+    # matched nothing in it. gpt-oss (harmony) answers on the final channel.
+    "phi4": ("<|im_start|>user<|im_sep|>", "<|im_start|>assistant<|im_sep|>"),
+    "gptoss": ("<|start|>user<|message|>", "<|start|>assistant<|channel|>final<|message|>"),
     "zephyr": ("<|user|>\n", "<|assistant|>\n"),
 }
 
@@ -106,10 +102,14 @@ TEMPLATE_TO_MARKERS = {
     "chatml": "chatml", "qwen-2.5": "chatml", "qwen25": "chatml",
     "qwen2.5": "chatml", "qwen-25": "chatml", "qwen-3": "chatml",
     "qwen3": "chatml", "qwen3-instruct": "chatml", "qwen3-thinking": "chatml",
-    "phi-4": "chatml", "gptoss": "chatml", "gpt-oss": "chatml",
+    # Qwen3.5 and Qwen4 own templates are ChatML (Qwen4's reference encoder
+    # writes <|im_start|>assistant\n<think></think>... with thinking off).
+    "qwen3.5": "chatml", "qwen35": "chatml", "qwen4": "chatml",
+    "phi-4": "phi4", "phi4": "phi4", "gptoss": "gptoss", "gpt-oss": "gptoss",
+    "lfm-2": "chatml", "lfm2": "chatml",
     "yi-chat": "chatml", "unsloth": "chatml",
     "gemma": "gemma", "gemma2": "gemma", "gemma-3": "gemma", "gemma3": "gemma",
-    "gemma-3n": "gemma", "gemma3n": "gemma", "gemma-4": "gemma", "gemma4": "gemma",
+    "gemma-3n": "gemma", "gemma3n": "gemma", "gemma-4": "gemma4", "gemma4": "gemma4",
     "gemma_chatml": "chatml", "gemma2_chatml": "chatml",
     "mistral": "mistral",
     "phi-3": "phi", "phi-35": "phi", "phi-3.5": "phi",
@@ -122,7 +122,7 @@ TEMPLATE_TO_MARKERS = {
 _MASK_LABELS = {
     False: "full sequence (training on prompts too)",
     "assistant_only_loss": "assistant replies only (TRL assistant_only_loss)",
-    "train_on_responses_only": "assistant replies only (unsloth turn markers)",
+    "train_on_responses_only": "assistant replies only (turn markers from the chat template)",
 }
 
 
@@ -179,9 +179,12 @@ def _accepted_config_fields(cfg_cls):
         params = inspect.signature(cfg_cls.__init__).parameters
     except (TypeError, ValueError):
         return fields or None
-    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
-        return None          # **kwargs: it accepts anything, filter nothing
-    fields.update(n for n in params if n != "self")
+    # A **kwargs __init__ (unsloth's patched Unsloth*Config classes) still
+    # forwards to the dataclass parent, which takes only its fields. Treating
+    # **kwargs as "accept anything" let warmup_ratio through to a
+    # transformers 5 config that silently drops it (no warmup at all).
+    fields.update(n for n, p in params.items()
+                  if n != "self" and p.kind not in (p.VAR_KEYWORD, p.VAR_POSITIONAL))
     return fields or None
 
 
@@ -192,6 +195,17 @@ PEFT_PASSTHROUGH = (
     "modules_to_save", "rank_pattern", "alpha_pattern", "use_dora",
     "finetune_last_n_layers", "layers_to_transform", "layers_pattern",
     "target_parameters", "init_lora_weights",
+)
+
+
+# unsloth from_pretrained options a config may name at the top level. Listed
+# only so validate_config does not call them unknown: they are forwarded by
+# the loader's live signature (passthrough_kwargs), and any option not here
+# still reaches unsloth through `model_kwargs:`.
+LOADER_OPTIONS = (
+    "text_only", "qat_scheme", "offload_embedding", "unsloth_tiled_mlp",
+    "float8_kv_cache", "use_exact_model_name", "rope_scaling",
+    "float32_mixed_precision", "resize_model_vocab", "fix_tokenizer",
 )
 
 
@@ -325,9 +339,17 @@ def _lazy_import_training_deps():
             "Training dependencies are missing or too old.\n" + describe(problems))
 
     try:
+        # unsloth first: it patches transformers/peft/trl at import, and warns
+        # ("Unsloth should be imported before [transformers, peft]") when they
+        # were imported before it, with some patches then not applied.
+        import unsloth  # noqa: F401
         import torch
         from transformers import TextStreamer, TrainingArguments
         from unsloth import FastLanguageModel, is_bfloat16_supported
+        try:
+            from unsloth import FastModel
+        except ImportError:      # very old unsloth: multimodal/MoE path unavailable
+            FastModel = None
         from unsloth.chat_templates import standardize_sharegpt, get_chat_template
         from trl import SFTTrainer, SFTConfig
         try:
@@ -336,14 +358,20 @@ def _lazy_import_training_deps():
             UnslothTrainer = UnslothTrainingArguments = None
         # Imported lazily and individually: a TRL old enough to lack one of these
         # should still be able to run the others rather than failing at import.
+        # The names come from TRAINING_METHODS, so a method added there needs
+        # no import code. TRL 1.x keeps some (ORPO, CPO) only in
+        # trl.experimental.<method>, so that is tried second.
         _pref = {}
-        for _name in ("DPOTrainer", "DPOConfig", "ORPOTrainer", "ORPOConfig",
-                      "KTOTrainer", "KTOConfig", "GRPOTrainer", "GRPOConfig",
-                      "RewardTrainer", "RewardConfig", "CPOTrainer", "CPOConfig"):
-            try:
-                _pref[_name] = getattr(__import__("trl", fromlist=[_name]), _name)
-            except (ImportError, AttributeError):
-                pass
+        for _method, _spec in TRAINING_METHODS.items():
+            if _method in ("sft", "cpt"):
+                continue
+            for _name in (_spec["trainer"], _spec["config"]):
+                for _where in ("trl", f"trl.experimental.{_method}"):
+                    try:
+                        _pref[_name] = getattr(importlib.import_module(_where), _name)
+                        break
+                    except (ImportError, AttributeError):
+                        continue
         from datasets import load_dataset, concatenate_datasets
         from psutil import virtual_memory
         # Make available in global scope for the rest of the module
@@ -351,6 +379,7 @@ def _lazy_import_training_deps():
             'torch': torch,
             'TextStreamer': TextStreamer,
             'FastLanguageModel': FastLanguageModel,
+            'FastModel': FastModel,
             'is_bfloat16_supported': is_bfloat16_supported,
             'SFTTrainer': SFTTrainer,
             'SFTConfig': SFTConfig,
@@ -371,9 +400,66 @@ def _lazy_import_training_deps():
         ) from e
 
 #####################################
+# Row shapes -> one conversation
+#####################################
+# ShareGPT speaker names, as unsloth's standardize_sharegpt maps them.
+_SHAREGPT_ROLES = {"system": "system", "human": "user", "user": "user",
+                   "gpt": "assistant", "assistant": "assistant", "model": "assistant",
+                   "bot": "assistant", "tool": "tool"}
+
+
+def alpaca_conversation(instruction, input_text, output):
+    """The two-turn chat an Alpaca row (instruction / input / output) trains as."""
+    input_text = input_text or ""
+    user = (instruction or "") + (f"\nInput: {input_text}" if input_text.strip() != "" else "")
+    return [{"role": "user", "content": user},
+            {"role": "assistant", "content": output or ""}]
+
+
+def standard_turns(convo):
+    """ShareGPT ``{from, value}`` turns as ``{role, content}`` (others unchanged)."""
+    turns = []
+    for turn in convo or []:
+        if not isinstance(turn, dict):
+            continue
+        if "role" in turn:
+            turns.append({"role": turn["role"], "content": turn.get("content")})
+        elif "from" in turn:
+            role = _SHAREGPT_ROLES.get(str(turn["from"]).lower(), turn["from"])
+            turns.append({"role": role, "content": turn.get("value")})
+    return turns
+
+
+def row_conversation(row):
+    """One dataset row as the chat the trainer formats it into.
+
+    Chat rows (``messages`` / ``conversations``, OpenAI or ShareGPT keys),
+    Alpaca rows (``instruction`` / ``input`` / ``output``) and prompt/response
+    rows (``prompt`` + ``response`` or ``completion``; the prompt may itself
+    be a list of turns). Returns [] for a row of no known shape.
+    """
+    for key in ("messages", "conversations"):
+        if isinstance(row.get(key), list):
+            return standard_turns(row[key])
+    if "instruction" in row:
+        return alpaca_conversation(row.get("instruction"), row.get("input"), row.get("output"))
+    if "prompt" in row:
+        answer = row.get("response", row.get("completion"))
+        prompt = row["prompt"]
+        turns = standard_turns(prompt) if isinstance(prompt, list) \
+            else [{"role": "user", "content": prompt}]
+        if isinstance(answer, list):
+            return turns + standard_turns(answer)
+        if answer is not None:
+            turns.append({"role": "assistant", "content": answer})
+        return turns
+    return []
+
+
+#####################################
 # Step 1: Formatting Raw Conversations
 #####################################
-def formatting_prompts_func(examples, tokenizer):
+def formatting_prompts_func(examples, tokenizer, template_kwargs=None):
     """
     Converts each example's conversation into a single plain-text prompt.
     If the example has a "conversations" field, process it as ShareGPT-style.
@@ -384,7 +470,7 @@ def formatting_prompts_func(examples, tokenizer):
     # Parse as a boolean so PRAISON_DEBUG=0/false/no disable it (not just "unset").
     _dbg = os.environ.get("PRAISON_DEBUG", "").strip().lower() in ("1", "true", "yes", "on")
     if _dbg:
-        print("DEBUG: formatting_prompts_func() received batch with keys:", list(examples.keys()))
+        _debug("DEBUG: formatting_prompts_func() received batch with keys:", list(examples.keys()))
     texts = []
     # A corpus that is already plain text needs no formatting at all.
     #
@@ -397,7 +483,7 @@ def formatting_prompts_func(examples, tokenizer):
     if "conversations" not in examples and "instruction" not in examples \
             and "text" in examples:
         if _dbg:
-            print("DEBUG: raw-text corpus; passing rows through unchanged.")
+            _debug("DEBUG: raw-text corpus; passing rows through unchanged.")
         return {"text": [t if isinstance(t, str) else "" for t in examples["text"]]}
 
     # Check if the example has a "conversations" field.
@@ -407,7 +493,8 @@ def formatting_prompts_func(examples, tokenizer):
                 formatted = tokenizer.apply_chat_template(
                     convo,
                     tokenize=False,  # Return a plain string
-                    add_generation_prompt=False
+                    add_generation_prompt=False,
+                    **(template_kwargs or {}),
                 )
             except Exception as e:
                 print(f"ERROR in apply_chat_template (conversations): {e}")
@@ -424,15 +511,13 @@ def formatting_prompts_func(examples, tokenizer):
         # If any field is missing, replace with empty string.
         for ins, inp, out in zip(instructions, inputs_list, outputs_list):
             # Create a conversation-like structure.
-            convo = [
-                {"role": "user", "content": ins + (f"\nInput: {inp}" if inp.strip() != "" else "")},
-                {"role": "assistant", "content": out}
-            ]
+            convo = alpaca_conversation(ins, inp, out)
             try:
                 formatted = tokenizer.apply_chat_template(
                     convo,
                     tokenize=False,
-                    add_generation_prompt=False
+                    add_generation_prompt=False,
+                    **(template_kwargs or {}),
                 )
             except Exception as e:
                 print(f"ERROR in apply_chat_template (alpaca): {e}")
@@ -441,7 +526,7 @@ def formatting_prompts_func(examples, tokenizer):
                 formatted = formatted[0] if len(formatted) == 1 else "\n".join(formatted)
             texts.append(formatted)
     if texts and _dbg:
-        print("DEBUG: Raw texts sample (first 200 chars):", texts[0][:200])
+        _debug("DEBUG: Raw texts sample (first 200 chars):", texts[0][:200])
     return {"text": texts}
 
 #####################################
@@ -486,6 +571,7 @@ class TrainModel:
         self.model = None
         self.hf_tokenizer = None   # The underlying HF tokenizer
         self.chat_tokenizer = None # Chat wrapper for formatting
+        self.processor = None      # Multimodal checkpoints: the processor wrapping it
 
     @classmethod
     def for_export(cls, config):
@@ -522,6 +608,7 @@ class TrainModel:
         obj.model = None
         obj.hf_tokenizer = None
         obj.chat_tokenizer = None
+        obj.processor = None
         return obj
 
     def load_config(self, path):
@@ -531,7 +618,7 @@ class TrainModel:
         if "model" in self.config and "model_name" not in self.config:
             self.config["model_name"] = self.config["model"]
         self.validate_config()
-        print("DEBUG: Loaded config:", self.config)
+        _debug("DEBUG: Loaded config:", redact_config(self.config))
 
     # Known config keys — anything else is flagged so typos/unsupported keys are not
     # silently ignored (important for people and agents writing configs by hand).
@@ -563,6 +650,10 @@ class TrainModel:
         "target_parameters", "init_lora_weights",
         # Offline merged export; merged weights could only be PUSHED before.
         "merged_save_dir", "imatrix_file",
+        # GGUF export: route (unsloth's BF16 intermediate vs llama.cpp direct),
+        # the direct route's intermediate type, and the resource preflight.
+        "gguf_route", "gguf_intermediate", "gguf_merged_dir", "keep_merged",
+        "model_size_gb", "export_check_memory",
         "hf_model_name", "ollama_model", "quantization_method", "remove_unused_columns",
         # quantization / precision
         "dtype", "load_in_8bit", "full_finetuning",
@@ -583,6 +674,12 @@ class TrainModel:
         "report_to", "run_name", "training_arguments",
         # MTP (Multi-Token Prediction) fast-inference drafter
         "mtp_draft", "mtp_draft_repo", "mtp_draft_file", "spec_draft_n_max",
+        # Multimodal / MoE checkpoints (Qwen3.5, Qwen4, Gemma 4): which unsloth
+        # loader to use, which parts get LoRA, and chat-template switches such
+        # as thinking off -- passed to every apply_chat_template call.
+        "loader", *FINETUNE_SELECTORS,
+        "chat_template_kwargs", "enable_thinking", "reasoning_effort", "response_markers",
+        "model_kwargs", "peft_kwargs", "load_in_16bit", "load_in_fp8", *LOADER_OPTIONS,
     })
 
     @staticmethod
@@ -594,6 +691,8 @@ class TrainModel:
             raise ValueError(
                 f"method '{method}' is not supported. Choose one of: "
                 + ", ".join(f"{k} ({v['summary']})" for k, v in TRAINING_METHODS.items()))
+        if TRAINING_METHODS[method].get("unavailable"):
+            raise ValueError(TRAINING_METHODS[method]["unavailable"])
         config["method"] = method
         return method
 
@@ -608,7 +707,7 @@ class TrainModel:
         if name:
             from praisonai_train.models import describe_unknown, is_known
             if not is_known(name):
-                print(f"WARNING: {describe_unknown(name)}")
+                print(f"NOTE: {describe_unknown(name)}")
 
         required = ["model_name", "max_seq_length", "dataset"]
         missing = [k for k in required if not self.config.get(k)]
@@ -645,6 +744,22 @@ class TrainModel:
                 "No CUDA GPU detected. Fine-tuning needs a GPU. On a rented box "
                 "check the driver; on CPU it cannot run."
             )
+        # Shape checks for the multimodal/MoE keys, before any download.
+        choose_loader(self.config)
+        chat_template_kwargs(self.config)
+        # Triton compiles a C helper at the first kernel; without Python.h or a
+        # compiler the run dies there, after the model download.
+        if self._flag(self.config.get("train"), default=True):
+            from praisonai_train.preflight import build_tool_problems, environment_problems
+            model_kwargs = self.config.get("model_kwargs")
+            model_kwargs = model_kwargs if isinstance(model_kwargs, dict) else {}
+            cache_problems = environment_problems(
+                name,
+                revision=model_kwargs.get("revision", self.config.get("revision")),
+                cache_dir=model_kwargs.get("cache_dir", self.config.get("cache_dir")),
+            )
+            for problem in build_tool_problems() + cache_problems:
+                print(f"WARNING: {problem}")
 
         # Hugging Face token: required to publish. Checked up front so a long run
         # doesn't finish only to fail at the upload step. A cached login via
@@ -746,13 +861,43 @@ class TrainModel:
                 return True
         return False
 
-    def _supports_assistant_mask(self):
+    def _response_markers_for_run(self):
+        """Turn markers for train_on_responses_only, most specific first:
+        `response_markers: [user_opener, assistant_opener]` in the config, then
+        the markers read off the tokenizer's actual template (any family, no
+        table), then the name table as a last resort."""
+        given = self.config.get("response_markers")
+        if given:
+            if not (isinstance(given, (list, tuple)) and len(given) == 2
+                    and all(isinstance(m, str) and m for m in given)):
+                raise ValueError("response_markers must be two non-empty strings: "
+                                 "[user turn opener, assistant turn opener].")
+            return tuple(given)
+        tok = getattr(self, "hf_tokenizer", None)
+        if tok is not None and has_usable_template(tok):
+            derived = derive_response_markers(tok, chat_template_kwargs(self.config))
+            if derived:
+                return derived
+        tpl = self.config.get("chat_template")
+        return resolve_response_markers(
+            None if wants_own_template(tpl) else tpl, self.config.get("model_name", ""))
+
+    def _supports_assistant_mask(self, dataset_columns=("text",)):
         """True iff assistant-only loss will actually produce a usable mask for this
         tokenizer (mirrors TRL's runtime check), so we can auto-enable it without
         risking TRL's "no assistant tokens" RuntimeError on templates that lack the
         `{% generation %}` markers (most stock templates do)."""
+        # TRL applies assistant_only_loss only to a CONVERSATIONAL dataset and
+        # raises "the dataset is not conversational" otherwise (TRL 1.15
+        # sft_trainer.py). The SFT path here hands TRL the flattened `text`
+        # column, so the route is unusable and marker masking must take over.
+        if not ({"messages", "conversations", "prompt"} & set(dataset_columns or ())):
+            return False
         tok = self.hf_tokenizer
-        if not getattr(tok, "chat_template", None):
+        template = getattr(tok, "chat_template", None)
+        # Without a {% generation %} block transformers can only warn and return
+        # an all-zero mask; skip the probe instead of printing that warning.
+        if not template or "{% generation" not in str(template).replace("{%-", "{%"):
             return False
         dummy = [{"role": "user", "content": "ping"},
                  {"role": "assistant", "content": "pong"}]
@@ -760,6 +905,7 @@ class TrainModel:
             out = tok.apply_chat_template(
                 dummy, tokenize=True, return_dict=True,
                 return_assistant_tokens_mask=True, add_generation_prompt=False,
+                **chat_template_kwargs(self.config),
             )
         except Exception:
             return False
@@ -771,86 +917,160 @@ class TrainModel:
         return 1 in mask
 
     def print_system_info(self):
-        print("DEBUG: PyTorch version:", torch.__version__)
-        print("DEBUG: CUDA version:", torch.version.cuda)
+        _debug("DEBUG: PyTorch version:", torch.__version__)
+        _debug("DEBUG: CUDA version:", torch.version.cuda)
         if torch.cuda.is_available():
-            print("DEBUG: CUDA Device Capability:", torch.cuda.get_device_capability())
+            _debug("DEBUG: CUDA Device Capability:", torch.cuda.get_device_capability())
         else:
-            print("DEBUG: CUDA is not available")
-        print("DEBUG: Python Version:", sys.version)
-        print("DEBUG: Python Path:", sys.executable)
+            _debug("DEBUG: CUDA is not available")
+        _debug("DEBUG: Python Version:", sys.version)
+        _debug("DEBUG: Python Path:", sys.executable)
 
     def check_gpu(self):
         # Guard the CUDA query: get_device_properties(0) raises a raw error on a
         # CPU-only box. validate_config already fails fast for training, but this
         # keeps other entry points (e.g. export) from crashing here.
         if not torch.cuda.is_available():
-            print("DEBUG: No CUDA GPU available.")
+            print("NOTE: No CUDA GPU available.")
             return
         gpu_stats = torch.cuda.get_device_properties(0)
-        print(f"DEBUG: GPU = {gpu_stats.name}. Max memory = {round(gpu_stats.total_memory/(1024**3),3)} GB.")
+        _debug(f"DEBUG: GPU = {gpu_stats.name}. Max memory = {round(gpu_stats.total_memory/(1024**3),3)} GB.")
 
     def check_ram(self):
         ram_gb = virtual_memory().total / 1e9
-        print(f"DEBUG: Your runtime has {ram_gb:.1f} gigabytes of available RAM")
+        _debug(f"DEBUG: Your runtime has {ram_gb:.1f} gigabytes of available RAM")
         if ram_gb < 20:
-            print("DEBUG: Not using a high-RAM runtime")
+            _debug("DEBUG: Not using a high-RAM runtime")
         else:
-            print("DEBUG: You are using a high-RAM runtime!")
+            _debug("DEBUG: You are using a high-RAM runtime!")
+
+    def _model_config_dict(self):
+        """Raw config.json of the base model (cached); None when unreadable."""
+        if not hasattr(self, "_model_cfg_cache"):
+            self._model_cfg_cache = load_model_config_dict(
+                self.config["model_name"], **model_access_kwargs(self.config, self._flag))
+        return self._model_cfg_cache
+
+    def _resolve_loader(self):
+        """unsloth FastModel for multimodal/MoE checkpoints, else FastLanguageModel.
+
+        Also the model preflight: a model_type the installed transformers does
+        not register fails here, in seconds, naming the version to install.
+        """
+        model_cfg = self._model_config_dict()
+        try:
+            from transformers import CONFIG_MAPPING
+            problem = unsupported_model_type(model_cfg, CONFIG_MAPPING)
+        except ImportError:
+            problem = None
+        if problem:
+            raise ValueError(problem)
+        if model_cfg is None and str(self.config.get("loader") or "auto").lower() == "auto":
+            print(f"NOTE: could not read config.json for '{self.config['model_name']}' "
+                  f"(offline, gated or a local folder without it); loading with "
+                  f"FastLanguageModel. Set loader: model for a multimodal checkpoint.")
+        choice = choose_loader(self.config, model_cfg)
+        self._is_moe = is_moe_config(model_cfg)
+        fast_model = globals().get("FastModel")
+        if choice == "model":
+            if fast_model is None:
+                raise ValueError(
+                    "This model needs unsloth's FastModel, which the installed unsloth "
+                    "does not provide. Upgrade: pip install -U unsloth unsloth_zoo")
+            print(f"NOTE: loading '{self.config['model_name']}' with unsloth FastModel "
+                  f"(multimodal/MoE checkpoint or finetune_* selectors set).")
+            return fast_model
+        return globals().get("FastLanguageModel")
+
+    def _load_kwargs(self, model_name, max_seq_length):
+        """from_pretrained kwargs shared by training and reloading, so a model
+        is reloaded with the precision it was trained under."""
+        extra = self.config.get("model_kwargs") or {}
+        if isinstance(extra, dict) and "model_name" in extra:
+            # The reload identity: from model_kwargs it would also replace
+            # final_model_dir on export/infer and reload the base, not the adapter.
+            raise ValueError("Set model_name at the top level of the config, "
+                             "not inside model_kwargs.")
+        # Precision switches count from either place, so `model_kwargs:
+        # {load_in_8bit: true}` alone turns the 4-bit default off.
+        view = dict(self.config)
+        if isinstance(extra, dict):
+            view.update({k: v for k, v in extra.items()
+                         if k == "load_in_4bit" or k in OTHER_PRECISIONS})
+        dtype_cfg = self.config.get("dtype")  # None | "float16" | "bfloat16"
+        load_kwargs = dict(
+            model_name=model_name,
+            max_seq_length=max_seq_length,
+            dtype=getattr(torch, dtype_cfg) if isinstance(dtype_cfg, str) else None,
+            load_in_4bit=default_load_in_4bit(view, self._flag),
+        )
+        for key in OTHER_PRECISIONS:
+            if view.get(key) is not None:
+                load_kwargs[key] = self._flag(view[key])
+        load_kwargs.update(model_access_kwargs(self.config, self._flag))
+        self._check_one_precision(load_kwargs)
+        return load_kwargs
+
+    @staticmethod
+    def _check_one_precision(load_kwargs):
+        chosen = [k for k in ("load_in_4bit", "load_in_8bit", "load_in_16bit", "load_in_fp8")
+                  if load_kwargs.get(k)]
+        if len(chosen) > 1:
+            raise ValueError(f"Set only one of {' / '.join(chosen)}, not several.")
 
     def prepare_model(self):
-        print("DEBUG: Preparing model and tokenizer...")
+        _debug("DEBUG: Preparing model and tokenizer...")
         # --- Multi-GPU / DDP detection (torchrun sets LOCAL_RANK/WORLD_SIZE) ---
         local_rank = int(os.environ.get("LOCAL_RANK", os.environ.get("RANK", 0)))
         world_size = int(os.environ.get("WORLD_SIZE", 1))
         self._distributed = world_size > 1
         # --- Quantization / precision flexibility ---
-        dtype_cfg = self.config.get("dtype")  # None | "float16" | "bfloat16"
-        dtype = getattr(torch, dtype_cfg) if isinstance(dtype_cfg, str) else None
-        load_kwargs = dict(
-            model_name=self.config["model_name"],
-            max_seq_length=self.config["max_seq_length"],
-            dtype=dtype,
-            load_in_4bit=self._flag(self.config.get("load_in_4bit"), default=True),
-        )
-        if self.config.get("load_in_8bit") is not None:
-            load_kwargs["load_in_8bit"] = self._flag(self.config["load_in_8bit"])
-        load_kwargs.update(model_access_kwargs(self.config, self._flag))
-        if self.config.get("full_finetuning") is not None:
-            load_kwargs["full_finetuning"] = self._flag(self.config["full_finetuning"])
-        if load_kwargs.get("load_in_4bit") and load_kwargs.get("load_in_8bit"):
-            raise ValueError("Set only one of load_in_4bit / load_in_8bit, not both.")
+        load_kwargs = self._load_kwargs(self.config["model_name"], self.config["max_seq_length"])
         if self._distributed:
             # Under DDP each rank loads the FULL model on its own GPU. Do NOT use
             # "auto"/"balanced" (that is single-process model-parallel and conflicts).
             load_kwargs["device_map"] = {"": local_rank}
-            print(f"DEBUG: DDP rank {local_rank}/{world_size} -> device_map {{'':{local_rank}}}")
-        self.model, original_tokenizer = FastLanguageModel.from_pretrained(**load_kwargs)
-        print("DEBUG: Model and original tokenizer loaded.")
+            _debug(f"DEBUG: DDP rank {local_rank}/{world_size} -> device_map {{'':{local_rank}}}")
+        loader_cls = self._resolve_loader()
+        load_kwargs.update(passthrough_kwargs(
+            self.config, loader_cls.from_pretrained, "model_kwargs", load_kwargs))
+        self._check_one_precision(load_kwargs)
+        self.model, original_tokenizer = loader_cls.from_pretrained(**load_kwargs)
+        _debug("DEBUG: Model and original tokenizer loaded.")
+        # FastModel returns a processor for multimodal checkpoints. Padding,
+        # templating and masking need the tokenizer inside it; the processor is
+        # kept so the saved folder still loads as the same kind of model.
+        self.processor = original_tokenizer if unwrap_tokenizer(original_tokenizer) \
+            is not original_tokenizer else None
+        original_tokenizer = unwrap_tokenizer(original_tokenizer)
         if original_tokenizer.pad_token is None:
             original_tokenizer.pad_token = original_tokenizer.eos_token
         original_tokenizer.model_max_length = self.config["max_seq_length"]
         # Only override the tokenizer's built-in chat template when the config asks
         # for a specific one. Forcing "llama-3.1" onto every model corrupted the
-        # prompt formatting for Gemma / Qwen / any non-Llama model.
+        # prompt formatting for Gemma / Qwen / any non-Llama model. `own` (or
+        # unset) trains on the model's own template, the one it is served with.
         chat_template = self.config.get("chat_template")
-        if chat_template:
+        if not wants_own_template(chat_template):
             self.chat_tokenizer = get_chat_template(original_tokenizer, chat_template=chat_template)
+            self._template_switched = True
         else:
             self.chat_tokenizer = original_tokenizer
+            self._template_switched = False
         # Fail fast if we have no usable chat template. Without one,
         # apply_chat_template() errors are swallowed downstream and silently
         # produce empty training text, which corrupts the run rather than
-        # reporting the real cause.
-        if getattr(self.chat_tokenizer, "chat_template", None) is None:
+        # reporting the real cause. A remote-code tokenizer that renders chats
+        # itself (Qwen4's reference tokenizer) counts as having one.
+        if not has_usable_template(self.chat_tokenizer):
             raise ValueError(
                 "Tokenizer for model '{}' has no chat template and none was "
-                "provided via config 'chat_template'. Set 'chat_template' (e.g. "
-                "'gemma', 'qwen-2.5', 'llama-3.1') so conversations format "
-                "correctly.".format(self.config["model_name"])
+                "provided via config 'chat_template'. Set 'chat_template' to one of "
+                "unsloth's names (e.g. 'gemma-3', 'qwen3-instruct', 'llama-3.1'), or "
+                "use a tokenizer that ships one.".format(self.config["model_name"])
             )
         self.hf_tokenizer = self.chat_tokenizer
-        print("DEBUG: Chat tokenizer ready; HF tokenizer saved.")
+        _debug("DEBUG: Chat tokenizer ready; HF tokenizer saved.")
         # NOTE: UNSLOTH_USE_NEW_MODEL is set in __init__ BEFORE unsloth is imported
         # (the DDP-safe non-reentrant checkpointing path is chosen at import/load
         # time). We re-assert it here as a harmless safety net.
@@ -858,13 +1078,25 @@ class TrainModel:
             os.environ.setdefault("UNSLOTH_USE_NEW_MODEL", "1")
         # --- Full fine-tuning: train the base weights directly, skip LoRA ---
         if self._flag(self.config.get("full_finetuning"), default=False):
-            print("DEBUG: full_finetuning enabled — training base model, skipping LoRA adapters.")
+            _debug("DEBUG: full_finetuning enabled — training base model, skipping LoRA adapters.")
             return
+        selectors = {k: self._flag(self.config[k]) for k in FINETUNE_SELECTORS
+                     if self.config.get(k) is not None}
+        fast_model = globals().get("FastModel")
+        on_fast_model = fast_model is not None and loader_cls is fast_model
+        if (on_fast_model and not selectors
+                and self.config.get("lora_target_modules") is None):
+            # FastModel's own default also adapts the vision tower; a text
+            # dataset never trains it. Language attention + MLP, as the
+            # seven-name default does for a causal LM.
+            selectors = {"finetune_vision_layers": False, "finetune_language_layers": True,
+                         "finetune_attention_modules": True, "finetune_mlp_modules": True}
+        default_targets = None if selectors else [
+            "q_proj", "k_proj", "v_proj", "o_proj",
+            "gate_proj", "up_proj", "down_proj"]
         peft_kwargs = dict(
             r=self.config.get("lora_r", 16),
-            target_modules=self.config.get("lora_target_modules", [
-                "q_proj", "k_proj", "v_proj", "o_proj",
-                "gate_proj", "up_proj", "down_proj"]),
+            target_modules=self.config.get("lora_target_modules", default_targets),
             lora_alpha=self.config.get("lora_alpha", 16),
             lora_dropout=self.config.get("lora_dropout", 0),
             bias=self.config.get("lora_bias", "none"),
@@ -877,13 +1109,34 @@ class TrainModel:
         for opt in PEFT_PASSTHROUGH:
             if self.config.get(opt) is not None:
                 peft_kwargs[opt] = self.config[opt]
-        self.model = FastLanguageModel.get_peft_model(self.model, **peft_kwargs)
-        print("DEBUG: LoRA adapters added.")
+        # finetune_* selectors pick LoRA targets by role (vision/language,
+        # attention/MLP) instead of by module name; only FastModel takes them.
+        peft_kwargs.update(selectors)
+        extra_peft = self.config.get("peft_kwargs") or {}
+        if not isinstance(extra_peft, dict):
+            raise ValueError("peft_kwargs must be a mapping of keyword arguments.")
+        nested = sorted(set(extra_peft) & set(FINETUNE_SELECTORS))
+        if nested:
+            # Selectors also choose the loader and the default targets, which
+            # are settled before peft_kwargs is read: set them at the top level.
+            raise ValueError(f"Set {', '.join(nested)} at the top level of the config, "
+                             f"not inside peft_kwargs.")
+        peft_kwargs.update(extra_peft)
+        if peft_kwargs.get("target_modules") is None:
+            peft_kwargs.pop("target_modules")
+        # Selectors need FastModel's get_peft_model; without them keep the
+        # FastLanguageModel path every existing config was tuned on.
+        # LoRA is added by the class that loaded the model; selectors exist
+        # only on FastModel, so they also force it.
+        peft_cls = fast_model if (on_fast_model or (selectors and fast_model is not None)) \
+            else FastLanguageModel
+        self.model = peft_cls.get_peft_model(self.model, **peft_kwargs)
+        _debug("DEBUG: LoRA adapters added.")
 
     def process_dataset(self, dataset_info):
         dataset_name = dataset_info["name"]
         split_type = dataset_info.get("split_type", "train")
-        print(f"DEBUG: Loading dataset '{dataset_name}' split '{split_type}'...")
+        _debug(f"DEBUG: Loading dataset '{dataset_name}' split '{split_type}'...")
         # Support HF hub datasets, explicit data_files, or a local file path.
         data_files = dataset_info.get("data_files")
         if data_files:
@@ -927,14 +1180,14 @@ class TrainModel:
                     f"{num_samples!r}."
                 )
             dataset = dataset.select(range(min(num_samples, len(dataset))))
-            print(f"DEBUG: Using {len(dataset)} samples (num_samples={num_samples}).")
+            _debug(f"DEBUG: Using {len(dataset)} samples (num_samples={num_samples}).")
             # num_samples takes a head slice, which runs BEFORE the shuffle below —
             # so without shuffle you always train on the first N rows (often sorted
             # by source/topic and unrepresentative). Say so once, clearly.
             if not self._flag(dataset_info.get("shuffle"), default=False):
                 print("NOTE: num_samples takes the FIRST N rows before shuffle; "
                       "add shuffle: true to sample randomly.")
-        print("DEBUG: Dataset columns:", dataset.column_names)
+        _debug("DEBUG: Dataset columns:", dataset.column_names)
 
         # SFT flattens every row to a single `text` column. A preference dataset
         # must keep prompt/chosen/rejected (or prompt/completion/label) — the
@@ -945,7 +1198,7 @@ class TrainModel:
             if self._flag(dataset_info.get("shuffle"), default=False):
                 dataset = dataset.shuffle(
                     seed=int(dataset_info.get("seed", self.config.get("seed", 3407))))
-            print(f"DEBUG: method={method}; keeping preference columns "
+            _debug(f"DEBUG: method={method}; keeping preference columns "
                   f"{dataset.column_names} as-is.")
             return dataset
 
@@ -957,13 +1210,14 @@ class TrainModel:
         if "messages" in dataset.column_names and "conversations" not in dataset.column_names:
             dataset = dataset.rename_column("messages", "conversations")
         if "conversations" in dataset.column_names:
-            print("DEBUG: Standardizing dataset (ShareGPT style)...")
+            _debug("DEBUG: Standardizing dataset (ShareGPT style)...")
             dataset = standardize_sharegpt(dataset)
         else:
-            print("DEBUG: Dataset does not have 'conversations'; assuming Alpaca format.")
+            _debug("DEBUG: Dataset does not have 'conversations'; assuming Alpaca format.")
         columns_before = list(dataset.column_names)
-        print("DEBUG: Applying formatting function to dataset...")
-        format_func = partial(formatting_prompts_func, tokenizer=self.chat_tokenizer)
+        _debug("DEBUG: Applying formatting function to dataset...")
+        format_func = partial(formatting_prompts_func, tokenizer=self.chat_tokenizer,
+                              template_kwargs=chat_template_kwargs(self.config))
         dataset = dataset.map(format_func, batched=True, remove_columns=dataset.column_names)
         # Drop rows that formatted to empty text (chat-template failure / empty convo)
         # instead of silently training on blank examples.
@@ -993,7 +1247,7 @@ class TrainModel:
                     f"be ignored; formatting is chosen automatically from the "
                     f"dataset's columns."
                 )
-            print("DEBUG: Processing dataset info:", dataset_info)
+            _debug("DEBUG: Processing dataset info:", dataset_info)
             # A validation/test split loaded here is CONCATENATED into training, not
             # held out — an easy way to contaminate eval without noticing. Warn, and
             # point at the real held-out mechanism (val_split_ratio).
@@ -1004,15 +1258,15 @@ class TrainModel:
                       f"held-out eval set.")
             datasets.append(self.process_dataset(dataset_info))
         combined = concatenate_datasets(datasets)
-        print("DEBUG: Combined dataset has", len(combined), "examples.")
+        _debug("DEBUG: Combined dataset has", len(combined), "examples.")
         return combined
 
     def train_model(self):
-        print("DEBUG: Starting training...")
+        _debug("DEBUG: Starting training...")
         # The dataset carries a "text" column (from formatting_prompts_func). Modern
         # TRL tokenizes internally, so we no longer pre-tokenize + pass a dummy field.
         raw_dataset = self.load_datasets()
-        print("DEBUG: Dataset ready with", len(raw_dataset), "examples.")
+        _debug("DEBUG: Dataset ready with", len(raw_dataset), "examples.")
 
         # Optional held-out eval split so overfitting can be monitored and the best
         # checkpoint kept (val_split_ratio carves it from the training data).
@@ -1022,7 +1276,7 @@ class TrainModel:
             split = raw_dataset.train_test_split(
                 test_size=float(val_ratio), seed=int(self.config.get("seed", 3407)))
             raw_dataset, eval_dataset = split["train"], split["test"]
-            print(f"DEBUG: eval split -> train={len(raw_dataset)} eval={len(eval_dataset)}")
+            _debug(f"DEBUG: eval split -> train={len(raw_dataset)} eval={len(eval_dataset)}")
 
         default_report = "wandb" if os.getenv("PRAISON_WANDB") else "none"
         # SFT-specific fields (dataset_text_field, max_length, packing, ...) live on
@@ -1067,7 +1321,7 @@ class TrainModel:
             sft_params["max_steps"] = self.config.get("max_steps", 2800)
         # When both epochs and max_steps are set, max_steps silently wins — say so.
         if self.config.get("num_train_epochs") and self.config.get("max_steps"):
-            print(f"DEBUG: both num_train_epochs and max_steps set; using "
+            _debug(f"DEBUG: both num_train_epochs and max_steps set; using "
                   f"max_steps={sft_params['max_steps']} (num_train_epochs ignored).")
 
         # --- Checkpointing (mid-run saves so a long/interrupted run isn't lost) ---
@@ -1078,8 +1332,11 @@ class TrainModel:
             sft_params["save_steps"] = int(self.config.get("save_steps", 100))
         if self.config.get("save_total_limit") is not None:
             sft_params["save_total_limit"] = int(self.config["save_total_limit"])
-        sft_params["save_safetensors"] = self._flag(
-            self.config.get("save_safetensors"), default=True)
+        # transformers 5 always writes safetensors and dropped the field; send
+        # it only when the config asks, so older stacks still honour it and new
+        # ones do not print a WARNING on every run.
+        if self.config.get("save_safetensors") is not None:
+            sft_params["save_safetensors"] = self._flag(self.config["save_safetensors"])
 
         # --- Evaluation + best-checkpoint selection (only when an eval set exists) ---
         if eval_dataset is not None:
@@ -1169,12 +1426,12 @@ class TrainModel:
         # would corrupt the run. Skip the whole decision for those methods.
         method = self.config.get("method", "sft")
         if method == "sft":
-            markers = resolve_response_markers(
-                self.config.get("chat_template"), self.config.get("model_name", ""))
+            markers = self._response_markers_for_run()
 
             mask_setting = self.config.get(
                 "assistant_only_loss", self.config.get("train_on_responses_only", "auto"))
-            supports_mask = self._supports_assistant_mask()
+            supports_mask = self._supports_assistant_mask(
+                getattr(raw_dataset, "column_names", None) or ("text",))
             # `auto` means "mask if we can". Keying it off `supports_mask` alone sent
             # every unsloth template (which lacks {% generation %}) down the unmasked
             # path even when valid turn markers were available -- defeating the whole
@@ -1194,7 +1451,8 @@ class TrainModel:
                     f"assistant_only_loss is enabled but neither masking route is "
                     f"available for '{self.config['model_name']}': the chat template has "
                     f"no {{% generation %}} markers, and no turn markers are known for it. "
-                    f"Set assistant_only_loss: false to train on the full sequence, or "
+                    f"Set assistant_only_loss: false to train on the full sequence, set "
+                    f"response_markers: [user opener, assistant opener], or "
                     f"choose a chat_template from: "
                     f"{', '.join(sorted(set(TEMPLATE_TO_MARKERS)))}."
                 )
@@ -1253,17 +1511,18 @@ class TrainModel:
                 sft_params["save_steps"] = ss
                 sft_params["eval_steps"] = es
 
-        # Drop any field the installed TRL/Transformers SFTConfig doesn't accept, so
-        # version differences (e.g. save_safetensors/group_by_length come and go) warn
-        # instead of crashing the run.
-        import dataclasses
-        valid_fields = {f.name for f in dataclasses.fields(SFTConfig)}
-        dropped = sorted(k for k in sft_params if k not in valid_fields)
-        if dropped:
-            print(f"WARNING: SFTConfig (this TRL version) does not accept {dropped}; ignoring.")
-            sft_params = {k: v for k, v in sft_params.items() if k in valid_fields}
-
+        # Unknown fields are dropped once, below, against the config class of
+        # the method actually running. Filtering against SFTConfig here first
+        # deleted every GRPO/DPO-only key given through training_arguments.
         spec = TRAINING_METHODS[method]
+        if method == "reward" and not is_sequence_classifier(self.model):
+            # A causal LM gives [batch, seq, vocab] logits; RewardTrainer would
+            # "train" on vocabulary logits and save a model that scores nothing.
+            raise ValueError(
+                "method: reward needs a sequence-classification model (one score per "
+                f"answer), but {type(self.model).__name__} was loaded. Reward-model "
+                "loading is not supported yet; use method: dpo or orpo to learn from "
+                "the same chosen/rejected pairs.")
 
         if method == "cpt":
             # modules_to_save is what makes this continued pretraining rather
@@ -1284,8 +1543,8 @@ class TrainModel:
             for only_sft in ("dataset_text_field", "packing", "dataset_num_proc"):
                 sft_params.pop(only_sft, None)
             sft_params["max_length"] = self.config["max_seq_length"]
-            sft_params["max_prompt_length"] = int(self.config.get(
-                "max_prompt_length", self.config["max_seq_length"] // 2))
+            if self.config.get("max_prompt_length") is not None:
+                sft_params["max_prompt_length"] = int(self.config["max_prompt_length"])
             if self.config.get("beta") is not None:
                 sft_params["beta"] = float(self.config["beta"])
             if method == "kto":
@@ -1312,12 +1571,22 @@ class TrainModel:
         trainer_cls = globals().get(spec["trainer"])
         if cfg_cls is None or trainer_cls is None:
             raise RuntimeError(
-                f"method '{method}' needs {spec['trainer']} and {spec['config']} from TRL, "
-                f"which this TRL version does not provide. Upgrade trl, or use method: sft.")
+                f"method '{method}' needs {spec['trainer']} and {spec['config']}, found "
+                f"neither in trl nor in trl.experimental. Check the installed trl, or "
+                f"use method: sft.")
 
-        # The same drop-unknown-fields guard the SFT path uses: a preference
-        # config is a different class with a different field set.
+        # Drop-unknown-fields guard, against the method's own config class:
+        # version differences (save_safetensors, group_by_length...) warn
+        # instead of crashing the run.
         valid = _accepted_config_fields(cfg_cls)
+        if valid and method not in ("sft", "cpt") and "max_prompt_length" in valid \
+                and "max_prompt_length" not in sft_params:
+            # Older TRL preference configs still take it; TRL 1.15 removed it.
+            sft_params["max_prompt_length"] = int(self.config["max_seq_length"] // 2)
+        if valid and "warmup_ratio" in sft_params and "warmup_ratio" not in valid \
+                and "warmup_steps" in valid:
+            # transformers 5 dropped warmup_ratio; warmup_steps < 1 is a ratio.
+            sft_params["warmup_steps"] = float(sft_params.pop("warmup_ratio"))
         if valid:
             dropped = [k for k in sft_params if k not in valid]
             if dropped:
@@ -1349,7 +1618,7 @@ class TrainModel:
             instruction_part, response_part = self._response_markers
             trainer = train_on_responses_only(
                 trainer, instruction_part=instruction_part, response_part=response_part)
-            print(f"DEBUG: masking prompt tokens via train_on_responses_only "
+            _debug(f"DEBUG: masking prompt tokens via train_on_responses_only "
                   f"(instruction={instruction_part!r}, response={response_part!r})")
         final_dir = self.config.get("final_model_dir", "lora_model")
         # One clear summary of what will run — so people and agents can confirm the
@@ -1400,57 +1669,164 @@ class TrainModel:
                 # Pass the validated path directly rather than leaving resume=True and
                 # letting the trainer redo (and possibly mis-parse) its own discovery.
                 resume = latest
-                print(f"DEBUG: auto-resume from latest checkpoint: {latest}")
+                _debug(f"DEBUG: auto-resume from latest checkpoint: {latest}")
             else:
-                print("DEBUG: resume_from_checkpoint=true but no checkpoint yet; starting fresh.")
+                _debug("DEBUG: resume_from_checkpoint=true but no checkpoint yet; starting fresh.")
                 resume = False
-        print("DEBUG: Beginning trainer.train() ...")
+        _debug("DEBUG: Beginning trainer.train() ...")
         trainer.train(resume_from_checkpoint=resume if resume else None)
         # Under DDP only rank 0 writes the final adapter (avoid a write race).
         if int(os.environ.get("RANK", os.environ.get("LOCAL_RANK", 0))) == 0:
-            print("DEBUG: Training complete. Saving model and tokenizer locally...")
-            self.model.save_pretrained(final_dir)
-            self.hf_tokenizer.save_pretrained(final_dir)
-            print(f"DEBUG: Saved model and tokenizer to '{final_dir}'.")
+            _debug("DEBUG: Training complete. Saving model and tokenizer locally...")
+            self.save_final(final_dir)
+            _debug(f"DEBUG: Saved model and tokenizer to '{final_dir}'.")
+
+    def _saver(self):
+        """What to save next to the weights: the processor for a multimodal
+        checkpoint (so it reloads as the same kind of model), synced with the
+        trained tokenizer; otherwise the tokenizer."""
+        saver = getattr(self, "processor", None) or self.hf_tokenizer
+        if saver is not self.hf_tokenizer:
+            saver.tokenizer = self.hf_tokenizer
+            if getattr(self, "_template_switched", False) and hasattr(saver, "chat_template"):
+                # The processor's own template would win on reload.
+                saver.chat_template = self.hf_tokenizer.chat_template
+        return saver
+
+    def attach_loaded(self, model, tokenizer_or_processor):
+        """Adopt a model reloaded with load_model() for export or inference."""
+        self.model = model
+        tok = unwrap_tokenizer(tokenizer_or_processor)
+        self.processor = tokenizer_or_processor if tok is not tokenizer_or_processor else None
+        self.hf_tokenizer = tok
+        disable_router_logits(model)
+        return self
+
+    def use_training_template(self):
+        """Give a reloaded BASE model the chat template training used.
+
+        A saved fine-tune carries the switched template; the base checkpoint
+        does not, so without this a base-vs-tuned comparison would also
+        compare two prompt formats.
+        """
+        chat_template = self.config.get("chat_template")
+        if not wants_own_template(chat_template):
+            self.hf_tokenizer = get_chat_template(self.hf_tokenizer, chat_template=chat_template)
+        return self
+
+    def prepare_for_inference(self):
+        """Switch the model to inference with the class that loads it."""
+        if self.config.get("model_name"):
+            loader = self._resolve_loader()
+        else:
+            from unsloth import FastLanguageModel as loader
+        loader.for_inference(self.model)
+        disable_router_logits(self.model)
+        return self
+
+    def generate_text(self, messages, max_new_tokens=256, temperature=0.0, **gen_kwargs):
+        """One generation through the trained chat template (thinking switch
+        and other chat_template_kwargs included). Returns the new text."""
+        inputs = self.hf_tokenizer.apply_chat_template(
+            messages, tokenize=True, add_generation_prompt=True, return_tensors="pt",
+            **chat_template_kwargs(self.config))
+        inputs = inputs.to(self.model.device)
+        kwargs = generate_kwargs(inputs, temperature=temperature)
+        if "eos_token_id" not in gen_kwargs:
+            stops = self._stop_token_ids()
+            if stops:
+                gen_kwargs["eos_token_id"] = stops
+        out = self.model.generate(**kwargs, max_new_tokens=max_new_tokens, use_cache=True,
+                                  **gen_kwargs)
+        prompt_len = kwargs["input_ids"].shape[-1]
+        return self.hf_tokenizer.decode(out[0][prompt_len:], skip_special_tokens=True)
+
+    def _stop_token_ids(self):
+        """The template's end-of-turn token plus the tokenizer's eos, as ids.
+
+        A reloaded adapter can carry the base checkpoint's generation config,
+        whose eos is not the token the training template ends a turn with
+        (Qwen3.5 wrote <|im_end|> and then kept going).
+        """
+        tok = self.hf_tokenizer
+        # Keep the stops the saved generation config already lists: explicit
+        # eos_token_id replaces them, and save_final keeps the checkpoint's own
+        # eos there next to the template's end of turn.
+        saved = getattr(getattr(self.model, "generation_config", None), "eos_token_id", None)
+        if isinstance(saved, int):
+            saved = [saved]
+        ids = [t for t in (saved or []) if isinstance(t, int)]
+        for name in (detect_end_of_turn(tok, chat_template_kwargs(self.config)),
+                     getattr(tok, "eos_token", None)):
+            if not name:
+                continue
+            try:
+                tid = tok.convert_tokens_to_ids(name)
+            except Exception:
+                continue
+            if isinstance(tid, int) and tid >= 0 and tid != getattr(tok, "unk_token_id", None) \
+                    and tid not in ids:
+                ids.append(tid)
+        return ids
+
+    def save_final(self, final_dir):
+        """Save the adapter, tokenizer (or processor) and generation config."""
+        self.finalize_for_generation()
+        self.model.save_pretrained(final_dir)
+        self._saver().save_pretrained(final_dir)
+        # A PEFT adapter save does not write generation_config.json, so a reload
+        # takes the BASE config's eos (Qwen3.5: <|endoftext|>) even when the
+        # in-memory one was right -- HF's Trainer aligns it during training,
+        # which is why checking for "changed" was not enough. Write it whenever
+        # the template's end of turn is known.
+        gen = getattr(self.model, "generation_config", None)
+        if gen is not None and getattr(self, "_eot", None):
+            gen.save_pretrained(final_dir)
+
+    def finalize_for_generation(self):
+        """Make the trained model stop and generate correctly once saved.
+
+        1. MoE: switch router-logit outputs off (inference needs no aux loss,
+           and unsloth's compiled MoE forward crashes in generate with them on).
+        2. Stop at the end-of-turn token the training template writes. When the
+           template differs from the checkpoint's (e.g. chat_template:
+           qwen3-instruct on Qwen3.5), eos stayed the checkpoint's own and the
+           saved model kept writing past its answer.
+        """
+        if disable_router_logits(self.model):
+            _debug("DEBUG: output_router_logits=False set for inference/export.")
+        self._eos_note = self._eot = None
+        tok = self.hf_tokenizer
+        if tok is None or self.model is None:
+            return None
+        eot = detect_end_of_turn(tok, chat_template_kwargs(self.config))
+        self._eot = eot
+        self._eos_note = align_eos(tok, self.model, eot)
+        if self._eos_note:
+            print(f"NOTE: generation now stops at the template's end of turn: {self._eos_note}")
+        return self._eos_note
 
     def inference(self, instruction, input_text):
-        FastLanguageModel.for_inference(self.model)
+        self.prepare_for_inference()
         messages = [{"role": "user", "content": f"{instruction}\n\nInput: {input_text}"}]
-        inputs = self.hf_tokenizer.apply_chat_template(
-            messages,
-            tokenize=True,
-            add_generation_prompt=True,
-            return_tensors="pt"
-        ).to(self.device)
-        outputs = self.model.generate(
-            input_ids=inputs,
-            max_new_tokens=64,
-            use_cache=True,
-            temperature=1.5,
-            min_p=0.1
-        )
-        print("DEBUG: Inference output:", self.hf_tokenizer.batch_decode(outputs))
+        text = self.generate_text(messages, max_new_tokens=64, temperature=1.5, min_p=0.1)
+        _debug("DEBUG: Inference output:", text)
 
     def load_model(self):
-        from unsloth import FastLanguageModel
+        from unsloth import FastLanguageModel  # noqa: F811 (export path imports lazily)
         # Reload with the SAME precision/quantization the model was trained under,
         # otherwise an 8-bit (or full-precision) model gets reloaded in 4-bit — a
         # different memory footprint that can OOM or silently change behaviour.
-        dtype_cfg = self.config.get("dtype")
-        load_kwargs = dict(
-            model_name=self.config.get("final_model_dir", "lora_model"),
-            max_seq_length=self.config.get("max_seq_length", 2048),
-            dtype=getattr(torch, dtype_cfg) if isinstance(dtype_cfg, str) else None,
-            load_in_4bit=self._flag(self.config.get("load_in_4bit"), default=True),
-        )
-        if self.config.get("load_in_8bit") is not None:
-            load_kwargs["load_in_8bit"] = self._flag(self.config["load_in_8bit"])
-            if load_kwargs["load_in_8bit"]:
-                load_kwargs["load_in_4bit"] = False
-        load_kwargs.update(model_access_kwargs(self.config, self._flag))
-        if self.config.get("full_finetuning") is not None:
-            load_kwargs["full_finetuning"] = self._flag(self.config["full_finetuning"])
-        model, tokenizer = FastLanguageModel.from_pretrained(**load_kwargs)
+        load_kwargs = self._load_kwargs(self.config.get("final_model_dir", "lora_model"),
+                                         self.config.get("max_seq_length", 2048))
+        loader_cls = FastLanguageModel
+        if self.config.get("model_name"):
+            loader_cls = self._resolve_loader()
+        load_kwargs.update(passthrough_kwargs(
+            self.config, loader_cls.from_pretrained, "model_kwargs", load_kwargs))
+        self._check_one_precision(load_kwargs)
+        model, tokenizer = loader_cls.from_pretrained(**load_kwargs)
+        disable_router_logits(model)
         return model, tokenizer
 
     @staticmethod
@@ -1496,9 +1872,9 @@ class TrainModel:
         if not target:
             return None
         method = self.config.get("save_method", "merged_16bit")
-        print(f"DEBUG: writing {method} weights to {target}")
+        _debug(f"DEBUG: writing {method} weights to {target}")
         self.model.save_pretrained_merged(
-            target, self.hf_tokenizer, save_method=method)
+            target, self._saver(), save_method=method)
         print(f"Merged model written to {target}")
         return target
 
@@ -1509,20 +1885,135 @@ class TrainModel:
         try:
             self.model.push_to_hub_merged(
                 repo,
-                self.hf_tokenizer,
+                self._saver(),
                 save_method=self.config.get("save_method", "merged_16bit"),
                 **self.hub_push_kwargs()
             )
         except HfHubHTTPError as exc:
             self._raise_hf_push_error(exc, repo)
 
-    def push_model_gguf(self):
+    # ---------------------------------------------------------------- GGUF export
+    def _gguf_preflight(self, target_dir):
+        """Check disk and memory before a GGUF export and pick the route.
+
+        Returns "unsloth" or "direct" (see _export_preflight.choose_route); raises
+        RuntimeError with the numbers when the export cannot fit.
+        """
+        from .. import _export_preflight as pre
+        from .._llamacpp import direct_route_available
+
+        quant = self.config.get("quantization_method", "q4_k_m")
+        model_bytes = pre.model_bytes_16bit(
+            getattr(self, "model", None),
+            [self.config.get("final_model_dir"), self.config.get("model_name")],
+            self.config.get("model_size_gb"),
+        )
+        requested = self.config.get("gguf_route")
+        route = pre.choose_route(
+            requested, model_bytes, quant, pre.free_bytes(target_dir), target_dir,
+            direct_route_available(),
+            intermediate=self.config.get("gguf_intermediate", "q8_0"),
+        )
+        if self._flag(self.config.get("export_check_memory"), default=True):
+            for warning in pre.check_merge_memory(
+                    model_bytes, pre.memory_info(), pre.gpu_processes()):
+                print(f"WARNING: {warning}")
+        return route
+
+    def _gguf_name(self, out_dir):
+        base = self.config.get("ollama_model") or self.config.get("model_name") or out_dir
+        return os.path.basename(os.path.normpath(str(base)).replace(":", "-")) or "model"
+
+    def _existing_gguf(self, out_dir):
+        quant = str(self.config.get("quantization_method", "q4_k_m")).upper()
+        if not os.path.isdir(out_dir):
+            return None
+        hits = sorted(
+            (os.path.join(out_dir, f) for f in os.listdir(out_dir)
+             if f.endswith(".gguf") and quant in f.upper() and "intermediate" not in f),
+            key=os.path.getmtime)
+        return hits[-1] if hits else None
+
+    def _write_modelfile_beside(self, gguf_path):
+        """Write a Modelfile next to the GGUF whose FROM points at it."""
+        content = self.prepare_modelfile_content()
+        lines = content.splitlines()
+        for i, line in enumerate(lines):
+            if line.strip().upper().startswith("FROM "):
+                lines[i] = f"FROM ./{os.path.basename(gguf_path)}"
+                break
+        path = os.path.join(os.path.dirname(os.path.abspath(gguf_path)), "Modelfile")
+        with open(path, "w") as f:
+            f.write("\n".join(lines).rstrip() + "\n")
+        return path
+
+    def _save_gguf_direct(self, out_dir):
+        """Merged 16-bit folder -> convert_hf_to_gguf.py -> llama-quantize.
+
+        Skips unsloth's full BF16 GGUF. The merged folder is removed afterwards
+        unless keep_merged: true (or gguf_merged_dir names your own folder).
+        """
+        from .._llamacpp import export_gguf_direct
+
+        quant = self.config.get("quantization_method", "q4_k_m")
+        merged_dir = self.config.get("gguf_merged_dir")
+        keep_merged = self._flag(self.config.get("keep_merged"))
+        if merged_dir:
+            source = contextlib.nullcontext(merged_dir)
+        else:
+            os.makedirs(out_dir, exist_ok=True)
+            if keep_merged:
+                source = contextlib.nullcontext(tempfile.mkdtemp(prefix="merged_16bit-", dir=out_dir))
+            else:
+                source = tempfile.TemporaryDirectory(prefix="merged_16bit-", dir=out_dir)
+        with source as merged:
+            self.model.save_pretrained_merged(merged, self._saver(), save_method="merged_16bit")
+            path = export_gguf_direct(
+                merged, out_dir, quant, name=self._gguf_name(out_dir),
+                intermediate=self.config.get("gguf_intermediate", "q8_0"))
+            if keep_merged and not merged_dir:
+                print(f"Merged model kept in {merged}")
+        self._write_modelfile_beside(path)
+        print(f"GGUF written to {path}")
+        return str(path)
+
+    def _upload_gguf(self, repo, gguf_path):
+        """Upload a locally built GGUF (+ its Modelfile) to a Hub repo."""
+        if not os.path.isfile(gguf_path):
+            raise RuntimeError(f"GGUF artifact does not exist: {gguf_path}")
+
+        from huggingface_hub import HfApi
+
+        paths = [gguf_path]
+        modelfile = os.path.join(os.path.dirname(gguf_path), "Modelfile")
+        if os.path.isfile(modelfile):
+            paths.append(modelfile)
+
+        kw = self.hub_push_kwargs()
+        api = HfApi(token=kw.get("token"))
+        api.create_repo(repo, private=kw.get("private", True), exist_ok=True)
+        for path in paths:
+            api.upload_file(path_or_fileobj=path, path_in_repo=os.path.basename(path),
+                            repo_id=repo,
+                            commit_message=kw.get("commit_message") or "Upload GGUF")
+
+    def push_model_gguf(self, *, saved_gguf=None):
+        """Push a new export or the direct artifact just saved by this caller."""
         from huggingface_hub.utils import HfHubHTTPError
         repo = self.config["hf_model_name"]
+        if saved_gguf or self._gguf_preflight(repo) == "direct":
+            gguf = saved_gguf or self._save_gguf_direct(repo)
+            try:
+                self._upload_gguf(repo, gguf)
+            except HfHubHTTPError as exc:
+                self._raise_hf_push_error(exc, repo)
+            print(f"Pushed {os.path.basename(gguf)} to {repo}. Run it with: "
+                  f"ollama run hf.co/{repo}")
+            return
         try:
             self.model.push_to_hub_gguf(
                 repo,
-                self.hf_tokenizer,
+                self._saver(),
                 quantization_method=self.config.get("quantization_method", "q4_k_m"),
                 **({"imatrix_file": self.config["imatrix_file"]}
                    if self.config.get("imatrix_file") else {}),
@@ -1530,16 +2021,136 @@ class TrainModel:
             )
         except HfHubHTTPError as exc:
             self._raise_hf_push_error(exc, repo)
+        print(f"Pushed GGUF to {repo}. Run it with: ollama run hf.co/{repo}")
 
-    def save_model_gguf(self):
+    def save_model_gguf(self, target=None):
+        """Write a local GGUF. Returns its path on the direct route, else None."""
+        target = target or self.config["hf_model_name"]
+        if self._gguf_preflight(target) == "direct":
+            return self._save_gguf_direct(target)
         self.model.save_pretrained_gguf(
-            self.config["hf_model_name"],
-            self.hf_tokenizer,
+            target,
+            self._saver(),
             quantization_method=self.config.get("quantization_method", "q4_k_m"),
         )
 
+    def _unsloth_modelfile(self, output_model):
+        """unsloth's own Modelfile for this tokenizer, or None.
+
+        unsloth keeps current Ollama templates for every chat template it
+        ships (tokenizer._ollama_modelfile, set by get_chat_template, else a
+        lookup by model name), so the trained format and the served format
+        come from the same place. The table below is only the fallback.
+        """
+        tok = getattr(self, "hf_tokenizer", None)
+        if tok is None:
+            return None
+        try:
+            from unsloth.save import create_ollama_modelfile
+            content = create_ollama_modelfile(tok, self.config["model_name"], output_model)
+        except Exception as exc:  # unsloth missing/older: use the fallback table
+            _debug(f"DEBUG: unsloth Modelfile unavailable: {exc}")
+            return None
+        if not content or not str(content).lstrip().upper().startswith("FROM"):
+            return None
+        return str(content).rstrip() + "\n"
+
+    def _is_chatml(self):
+        """True when the served format is ChatML (<|im_start|> / <|im_end|>):
+        the tokenizer's own template says so, or the configured chat_template /
+        model name maps to the ChatML markers (Qwen, Qwen3.5, Qwen4 ...)."""
+        tok = getattr(self, "hf_tokenizer", None)
+        template = getattr(tok, "chat_template", None) if tok is not None else None
+        if isinstance(template, str) and "<|im_start|>" in template:
+            return True
+        tpl = self.config.get("chat_template")
+        source = None if wants_own_template(tpl) else tpl
+        try:
+            markers = resolve_response_markers(source, self.config.get("model_name", ""))
+        except (ValueError, KeyError):
+            markers = None
+        return bool(markers) and markers[1] == RESPONSE_MARKERS["chatml"][1]
+
+    def _thinking_off(self):
+        try:
+            return chat_template_kwargs(self.config).get("enable_thinking") is False
+        except ValueError:
+            return False
+
+    _ASSISTANT_OPEN = "<|im_start|>assistant\n"
+    # A generation prompt in an Ollama Go template: the assistant opener with
+    # no content after it before the block ends (or the legacy .Response slot).
+    _GEN_PROMPT = re.compile(r"(<\|im_start\|>assistant\n)(?=\s*(\{\{-?\s*end\b|"
+                             r"\{\{-?\s*\.Response\b|$))")
+
+    def _generation_prefix(self):
+        """What the trained chat template writes after ``<|im_start|>assistant``
+        when it prompts for a reply (e.g. an empty <think></think> block with
+        thinking off, or nothing). Read from the saved template so the served
+        format matches the trained one; None when it cannot be rendered."""
+        tok = getattr(self, "chat_tokenizer", None) or getattr(self, "hf_tokenizer", None)
+        tok = unwrap_tokenizer(tok) if tok is not None else None
+        try:
+            kwargs = chat_template_kwargs(self.config)
+        except ValueError:
+            kwargs = {}
+        messages = [{"role": "user", "content": "x"}]
+        try:
+            if callable(getattr(tok, "apply_chat_template", None)):
+                text = tok.apply_chat_template(messages, tokenize=False,
+                                               add_generation_prompt=True, **kwargs)
+            elif isinstance(getattr(tok, "chat_template", None), str):
+                from jinja2.sandbox import ImmutableSandboxedEnvironment
+                text = ImmutableSandboxedEnvironment().from_string(tok.chat_template).render(
+                    messages=messages, add_generation_prompt=True, **kwargs)
+            else:
+                return None
+        except Exception as exc:  # a template we cannot render: fall back to the config
+            logger.warning("Could not render the chat template for the Modelfile: %s", exc)
+            return None
+        if not isinstance(text, str) or self._ASSISTANT_OPEN not in text:
+            return None
+        return text.rsplit(self._ASSISTANT_OPEN, 1)[1]
+
+    def _check_chatml_modelfile(self, content):
+        """Make a ChatML Modelfile safe to serve: <|im_end|> is a stop token and
+        the reply prompt matches training. The saved chat template is rendered
+        with add_generation_prompt; when it writes an empty <think></think>
+        block (thinking off), the Modelfile's generation prompt gets the same
+        block, and when it writes none, an injected one is removed. If the
+        template cannot be rendered, ``enable_thinking: false`` removes it."""
+        head, sep, rest = content.partition('TEMPLATE """')
+        if sep:
+            template, sep2, tail = rest.partition('"""')
+            prefix = self._generation_prefix()
+            empty_think = re.compile(r"<think>\s*</think>\s*")
+            if prefix is None:
+                if self._thinking_off():
+                    template = empty_think.sub("", template)
+            elif empty_think.fullmatch(prefix) or not prefix.strip():
+                template = empty_think.sub("", template)
+                if prefix.strip():
+                    template = self._GEN_PROMPT.sub(
+                        lambda m: m.group(1) + prefix, template)
+            content = head + sep + template + sep2 + tail
+        if not re.search(r'^PARAMETER\s+stop\s+"?<\|im_end\|>"?\s*$', content, re.M):
+            content = content.rstrip() + '\nPARAMETER stop "<|im_end|>"\n'
+        return content
+
     def prepare_modelfile_content(self):
+        content = self._prepare_modelfile_content()
+        if self._is_chatml():
+            content = self._check_chatml_modelfile(content)
+        return content
+
+    def _prepare_modelfile_content(self):
         output_model = self.config["hf_model_name"]
+        from_unsloth = self._unsloth_modelfile(output_model)
+        if from_unsloth and (not self._is_chatml() or "<|im_start|>" in from_unsloth):
+            return from_unsloth
+        if from_unsloth:
+            print("WARNING: unsloth's Modelfile is not ChatML for a ChatML model; "
+                  "using the built-in ChatML template instead.")
         model_name = self.config["model_name"].lower()
         # Mapping from model name keywords to their default TEMPLATE and stop tokens (and optional SYSTEM/num_ctx)
         mapping = {
@@ -1629,7 +2240,9 @@ class TrainModel:
     {{ end }}{{ .Response }}{{ if .Response }}<|im_end|>{{ end }}""",
                 "system": "You are Qwen, created by Alibaba Cloud. You are a helpful assistant.",
                 "num_ctx": 32768,
-                "stop_tokens": ["<|endoftext|>"]
+                # <|im_end|> ends every ChatML turn; without it the model runs on
+                # into an invented next turn.
+                "stop_tokens": ["<|im_end|>", "<|im_start|>", "<|endoftext|>"]
             },
             "mistral": {
                 "template": "[INST] {{ if .System }}{{ .System }} {{ end }}{{ .Prompt }} [/INST]",
@@ -1712,7 +2325,18 @@ class TrainModel:
     {{ .Prompt }}<|im_end|>
     {{ end }}<|im_start|>assistant
     {{ end }}{{ .Response }}{{ if .Response }}<|im_end|>{{ end }}""",
-                "stop_tokens": ["</s>", "USER:", "ASSSISTANT:"]
+                "stop_tokens": ["</s>", "USER:", "ASSISTANT:"]
+            },
+            "gemma-4": {
+                # Gemma 4 renders <|turn>role ... <turn|> (not Gemma 2/3's
+                # <start_of_turn>); same unsloth gemma-4 Ollama template.
+                "template": """<|turn>user
+    {{ if .System }}{{ .System }}
+    {{ end }}{{ .Prompt }}<turn|>
+    <|turn>model
+    {{ .Response }}<turn|>
+    """,
+                "stop_tokens": ["<turn|>", "<|turn>"]
             },
             "gemma": {
                 # Gemma uses <start_of_turn>/<end_of_turn> and has no system role;
@@ -1727,12 +2351,18 @@ class TrainModel:
                 "stop_tokens": ["<end_of_turn>", "<start_of_turn>"]
             }
         }
-        # Select mapping by checking if any key is in the model_name.
+        # Select mapping by the longest key found in the model name, so
+        # "gemma-4" wins over "gemma" ("gemma4" written either way).
         chosen = None
-        for key, settings in mapping.items():
-            if key in model_name:
-                chosen = settings
+        squashed = model_name.replace("-", "")
+        for key in sorted(mapping, key=len, reverse=True):
+            if key in model_name or key.replace("-", "") in squashed:
+                chosen = mapping[key]
                 break
+        if chosen is None and self._is_chatml():
+            # A ChatML tokenizer under an unrecognised name: serve ChatML, not
+            # the generic Llama template (no Qwen-branded SYSTEM line).
+            chosen = {k: v for k, v in mapping["qwen"].items() if k != "system"}
         if chosen is None:
             # No known family matched the model name — the generic Llama-style
             # template below may format prompts or stop tokens incorrectly for this
@@ -1779,8 +2409,36 @@ class TrainModel:
             f"{system_line}{num_ctx_line}{stop_params}\n"
         )
 
+    def _hf_gguf_repo(self):
+        """The Hub repo a GGUF is pushed to in this run, or None."""
+        repo = self.config.get("hf_model_name")
+        if (repo and "/" in str(repo).strip("/") and not os.path.isabs(str(repo))
+                and self._flag(self.config.get("huggingface_save_gguf"))):
+            return repo
+        return None
+
+    def _ollama_missing_export(self):
+        """No ``ollama`` binary: still write the GGUF + Modelfile, then print the
+        exact ``ollama create`` (and ``ollama run hf.co/...``) lines."""
+        from .._ollama import ollama_missing_note
+
+        name = str(self.config["hf_model_name"])
+        out = self.config.get("gguf_dir") or (
+            os.path.join(name, "gguf") if os.path.isdir(name) else name)
+        gguf = self.save_model_gguf(out)
+        if not gguf:  # unsloth's route: find what it wrote
+            gguf = self._existing_gguf(out) or self._existing_gguf(f"{out}_gguf")
+        if not gguf:
+            raise RuntimeError(f"GGUF export finished but no .gguf was found in '{out}'.")
+        modelfile = self._write_modelfile_beside(gguf)
+        tag = f"{self.config['ollama_model']}:{self.config.get('model_parameters', 'latest')}"
+        print(ollama_missing_note(tag, modelfile, None, self._hf_gguf_repo()))
+        return gguf
+
     def create_and_push_ollama_model(self):
-        from .._ollama import create_and_push_ollama_model
+        from .._ollama import create_and_push_ollama_model, ollama_cli_available
+        if not ollama_cli_available():
+            return self._ollama_missing_export()
         modelfile_content = self.prepare_modelfile_content()
         # Pass the configured quantization so `ollama create` quantizes on the way in
         # (an unquantized f16 model can be many GB larger). None -> no --quantize.
@@ -1802,12 +2460,12 @@ class TrainModel:
         if self.model is None:
             # Training was disabled (train: false) so no model was loaded. Skip
             # publishing rather than crashing with an AttributeError on None.
-            print("DEBUG: Training skipped (train: false); no model to publish.")
+            _debug("DEBUG: Training skipped (train: false); no model to publish.")
             return
         # Under DDP only the main process (rank 0) should merge/push — otherwise every
         # rank races to write the same HF/Ollama repo.
         if int(os.environ.get("RANK", os.environ.get("LOCAL_RANK", 0))) != 0:
-            print("DEBUG: non-main rank; skipping publish.")
+            _debug("DEBUG: non-main rank; skipping publish.")
             return
         # Publishing defaults OFF and is skipped unless a target is set — so a plain
         # "train locally" config finishes with the LoRA saved to lora_model/ instead

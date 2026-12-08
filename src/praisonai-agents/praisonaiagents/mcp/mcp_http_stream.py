@@ -58,6 +58,7 @@ class _BenignTeardownFilter(logging.Filter):
 # Import shared utilities for thread-safe event loop and schema fixing
 from ..trace.redact import redact_string
 from .mcp_schema_utils import ThreadLocalEventLoop, build_openai_tool_dict, build_tool_signature, get_running_loop_or_none, remote_tool_error
+from .mcp_utils import list_all_tools, wait_for_mcp_startup
 
 # Thread-local event loop for async operations (thread-safe)
 _event_loop_manager = ThreadLocalEventLoop()
@@ -671,10 +672,12 @@ class HTTPStreamMCPClient:
         lifecycle_future = asyncio.run_coroutine_threadsafe(self._run_lifecycle(ready_future), loop)
         self._lifecycle_future = lifecycle_future
         try:
-            self.tools = ready_future.result(timeout=self.timeout)
+            self.tools = wait_for_mcp_startup(ready_future, self.timeout)
         except BaseException:
-            if not ready_future.done():
+            if ready_future.cancelled() or not ready_future.done():
                 lifecycle_future.cancel()
+            elif ready_future.exception() is None:
+                self.close(wait=False)
             raise
 
     async def _run_lifecycle(self, ready_future):
@@ -741,14 +744,11 @@ class HTTPStreamMCPClient:
 
             # Initialize
             await self.session.initialize()
+            logger.debug("Listing tools...")
+            tools_data = await list_all_tools(self.session)
         except BaseException:
             await self._cleanup_contexts()
             raise
-
-        # List available tools
-        logger.debug("Listing tools...")
-        response = await self.session.list_tools()
-        tools_data = response.tools
         logger.debug(f"Found {len(tools_data)} tools: {[tool.name for tool in tools_data]}")
         
         # Create tool wrappers
@@ -806,6 +806,14 @@ class HTTPStreamMCPClient:
             finally:
                 sdk_logger.removeFilter(teardown_filter)
 
+    def _signal_lifecycle_close(self, loop):
+        close_event = getattr(self, "_close_event", None)
+        if close_event is not None and loop is not None and not loop.is_closed():
+            if get_running_loop_or_none() is loop:
+                close_event.set()
+            else:
+                loop.call_soon_threadsafe(close_event.set)
+
     async def aclose(self):
         """Async cleanup method to close all resources."""
         lifecycle_future = getattr(self, "_lifecycle_future", None)
@@ -815,20 +823,15 @@ class HTTPStreamMCPClient:
             and not lifecycle_future.done()
             and loop is not None
             and not loop.is_closed()
-            and loop.is_running()
         ):
             self._closed = True
-            close_event = getattr(self, "_close_event", None)
-            if close_event is not None:
-                if get_running_loop_or_none() is loop:
-                    close_event.set()
-                else:
-                    loop.call_soon_threadsafe(close_event.set)
-            try:
-                await asyncio.shield(asyncio.wrap_future(lifecycle_future))
-            except asyncio.CancelledError:
-                if not lifecycle_future.cancelled():
-                    raise
+            self._signal_lifecycle_close(loop)
+            if loop.is_running():
+                try:
+                    await asyncio.shield(asyncio.wrap_future(lifecycle_future))
+                except asyncio.CancelledError:
+                    if not lifecycle_future.cancelled():
+                        raise
             return
         if self._closed:
             return
@@ -888,9 +891,15 @@ class HTTPStreamMCPClient:
                     future = self._close_future = concurrent.futures.Future()
                     task.add_done_callback(lambda t, f=future: self._on_close_task_done(t, f))
                     return
-                if wait and running_loop is None and not loop.is_running():
-                    self._closed = True
-                    return
+                if not loop.is_running():
+                    lifecycle = getattr(self, "_lifecycle_future", None)
+                    if lifecycle is not None and not lifecycle.done():
+                        self._closed = True
+                        self._signal_lifecycle_close(loop)
+                        return
+                    if wait and running_loop is None:
+                        self._closed = True
+                        return
                 # Schedule cleanup without blocking - add callback for fallback
                 coro = self.aclose()
                 future = asyncio.run_coroutine_threadsafe(coro, loop)

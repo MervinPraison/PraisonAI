@@ -1241,6 +1241,7 @@ class WebSocketGateway:
         openai_api: Optional[bool] = None,
         mcp: Optional[bool] = None,
         identity_resolver: Optional[Any] = None,
+        trace_hook: Optional[Any] = None,
     ):
         """Initialize the gateway.
         
@@ -1261,8 +1262,16 @@ class WebSocketGateway:
                 continuous session + memory across channels. A constructor
                 value wins over the declarative ``identity:`` block in
                 ``gateway.yaml``. ``None`` preserves today's per-platform keys.
+            trace_hook: Optional ``GatewayTraceHook`` (e.g. an OTel exporter
+                plugin) fired around each agent turn as an ``agent.run``
+                stage. ``None`` resolves to the zero-cost no-op hook.
         """
         self.config = config or GatewayConfig(host=host, port=port)
+
+        # Issue #7127: fire the core gateway trace seam on the live turn path.
+        from praisonaiagents.gateway.protocols import resolve_trace_hook
+
+        self._trace = resolve_trace_hook(trace_hook)
 
         # Issue #4766: resolve the per-session turn-execution seam. ``None`` (the
         # default) resolves to the zero-cost in-process executor, so every turn
@@ -5294,14 +5303,29 @@ class WebSocketGateway:
         ``WorkerWedgedError``, only that session's worker is torn down and the
         session recovered — the wedge no longer forces a whole-process exit.
         """
-        from praisonaiagents.gateway.protocols import WorkerWedgedError
+        from praisonaiagents.gateway.protocols import NULL_GATEWAY_TRACE_HOOK, WorkerWedgedError
 
         sid = session.session_id
+        trace = getattr(self, "_trace", NULL_GATEWAY_TRACE_HOOK)
+        trace_enabled = trace is not NULL_GATEWAY_TRACE_HOOK
+        if trace_enabled:
+            from ..bots._correlation import current_correlation_id, use_correlation_id
+
+            correlation_id = current_correlation_id()
 
         async def _turn() -> Any:
-            return await self._dispatch_agent_turn(
-                agent, content, interrupt=controller
-            )
+            if not trace_enabled:
+                return await self._dispatch_agent_turn(agent, content, interrupt=controller)
+
+            # Async placement can run in a fresh context. Bind the ID where the
+            # agent runs so the span and nested calls see the same turn.
+            with use_correlation_id(correlation_id) as turn_id, trace.stage(
+                "agent.run",
+                correlation_id=turn_id,
+                session=sid,
+                agent=getattr(session, "agent_id", None),
+            ):
+                return await self._dispatch_agent_turn(agent, content, interrupt=controller)
 
         placement = await self._executor.place(sid)
         limits = getattr(self.config, "executor_limits", None)
