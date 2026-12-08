@@ -1,7 +1,8 @@
 """task: image — adapter registry, column mapping, folder captions, splits,
 routing, and (when diffusers + peft are installed) real tiny LoRA runs on a
-Stable Diffusion (UNet, DDPM) and an SD3 (transformer, flow matching) pipeline
-built locally in tmp_path."""
+Stable Diffusion (UNet, DDPM), SDXL, SD3 and Flux / Qwen-Image (transformers,
+flow matching on packed latents) and PixArt (DiT, PEFT LoRA) pipeline built
+locally in tmp_path."""
 import json
 
 import pytest
@@ -25,14 +26,96 @@ def test_adapter_chosen_by_pipeline_class_and_family_override():
     assert (sd3.denoiser, sd3.objective) == ("transformer", "flow")
 
 
-def test_unimplemented_family_names_what_is_missing():
-    with pytest.raises(NotImplementedError, match="FluxPipeline.*packed 2x2 latents"):
-        adapters.adapter_for("FluxPipeline")
-    with pytest.raises(NotImplementedError, match="QwenImagePipeline"):
-        adapters.adapter_for("x", "qwen-image")
-    with pytest.raises(ValueError, match="image_family.*sdxl") as err:
+@pytest.mark.parametrize("cls, family, adapter, denoiser, objective", [
+    ("FluxPipeline", "flux", "FluxAdapter", "transformer", "flow"),
+    ("QwenImagePipeline", "qwen-image", "QwenImageAdapter", "transformer", "flow"),
+    ("PixArtSigmaPipeline", "pixart", "PixArtAdapter", "transformer", "ddpm"),
+    ("PixArtAlphaPipeline", "pixart_alpha", "PixArtAdapter", "transformer", "ddpm"),
+])
+def test_new_families_by_class_and_short_name(cls, family, adapter, denoiser, objective):
+    for ad in (adapters.adapter_for(cls), adapters.adapter_for("", family)):
+        assert type(ad).__name__ == adapter
+        assert (ad.denoiser, ad.objective) == (denoiser, objective)
+
+
+def test_unknown_family_lists_the_known_ones():
+    with pytest.raises(ValueError, match="flux.*pixart.*qwen-image"):
         adapters.adapter_for("KandinskyPipeline")
-    assert "flux" not in str(err.value)
+
+
+def test_flow_timesteps_go_to_the_transformer_in_the_scale_it_expects():
+    # SD3's pipeline passes sigma * 1000; Flux and Qwen-Image transformers take sigma
+    # (diffusers' scripts pass timesteps / 1000) and scale it themselves.
+    assert adapters.adapter_for("StableDiffusion3Pipeline").timestep_scale == 1000.0
+    assert adapters.adapter_for("FluxPipeline").timestep_scale == 1.0
+    assert adapters.adapter_for("QwenImagePipeline").timestep_scale == 1.0
+
+
+def test_flow_shift_static_or_none_when_the_scheduler_shifts_by_size():
+    assert adapters.flow_shift({"shift": 3.0}) == 3.0
+    assert adapters.flow_shift({"shift": 3.0, "use_dynamic_shifting": True}) == 1.0
+    assert adapters.flow_shift({}) == 1.0
+
+
+def test_shift_sigma_maths():
+    assert adapters.shift_sigma(0.5, 1.0) == 0.5
+    assert adapters.shift_sigma(0.5, 3.0) == pytest.approx(0.75)  # 1.5 / 2
+    assert adapters.shift_sigma(0.0, 3.0) == 0.0 and adapters.shift_sigma(1.0, 3.0) == 1.0
+    assert adapters.shift_sigma(0.2, 3.0) > 0.2  # shifting pushes towards noise
+
+
+def test_packed_shape_and_odd_latents_refused():
+    assert adapters.packed_shape(16, 128, 128) == (64 * 64, 64)  # Flux at 1024 px
+    assert adapters.packed_shape(4, 2, 6) == (3, 16)
+    with pytest.raises(ValueError, match="multiple of 16"):
+        adapters.packed_shape(16, 63, 64)
+
+
+def test_learned_sigma_and_size_conditioning():
+    assert adapters.learned_sigma(8, 4) and not adapters.learned_sigma(4, 4)
+    assert adapters.size_condition(512) == ((512.0, 512.0), (1.0,))
+
+
+def test_adapter_options_reach_the_prompt_encoder():
+    assert adapters.adapter_for("FluxPipeline", options={"max_sequence_length": 77}
+                                )._seq_kwargs() == {"max_sequence_length": 77}
+    assert adapters.adapter_for("FluxPipeline")._seq_kwargs() == {}
+    assert adapters.adapter_for("PixArtSigmaPipeline").sample_kwargs == {
+        "use_resolution_binning": False}
+
+
+def test_pack_matches_diffusers_and_unpack_inverts():
+    torch = pytest.importorskip("torch")
+    x = torch.randn(2, 4, 6, 8)
+    packed = adapters.pack_latents(x)
+    assert packed.shape == (2, 12, 16)
+    assert torch.equal(adapters.unpack_latents(packed, 6, 8), x)
+    try:
+        from diffusers import FluxPipeline
+    except Exception as exc:  # missing, or a broken transformers underneath
+        pytest.skip(f"diffusers' FluxPipeline not importable: {exc}")
+    assert torch.equal(packed, FluxPipeline._pack_latents(x, 2, 4, 6, 8))
+    assert torch.equal(FluxPipeline._unpack_latents(packed, 6 * 8, 8 * 8, 8), x)
+
+
+def test_flow_mix_endpoints_and_target():
+    torch = pytest.importorskip("torch")
+    x0, noise = torch.randn(2, 4, 2, 2), torch.randn(2, 4, 2, 2)
+    noisy, target = adapters.flow_mix(x0, noise, torch.tensor([0.0, 1.0]))
+    assert torch.equal(noisy[0], x0[0]) and torch.equal(noisy[1], noise[1])
+    assert torch.equal(target, noise - x0)
+    s = adapters.flow_sigmas(1000, torch.Generator().manual_seed(0), 3.0)
+    assert 0 < float(s.min()) and float(s.max()) < 1 and float(s.mean()) > 0.6
+
+
+def test_cat_padded_pads_prompt_length_with_zeros():
+    torch = pytest.importorskip("torch")
+    a, b = torch.ones(1, 3, 2), torch.ones(1, 5, 2)
+    out = img.cat_padded([a, b])
+    assert out.shape == (2, 5, 2) and float(out[0, 3:].abs().sum()) == 0
+    masks = img.cat_padded([torch.ones(1, 3, dtype=torch.long), torch.ones(1, 5, dtype=torch.long)])
+    assert masks.tolist() == [[1, 1, 1, 0, 0], [1, 1, 1, 1, 1]]
+    assert img.cat_padded([torch.ones(1, 6), torch.ones(1, 6)]).shape == (2, 6)
 
 
 def test_pipeline_class_read_from_model_index(tmp_path):
@@ -290,3 +373,181 @@ def test_tiny_sdxl_v_prediction_lora_trains_and_reloads(tmp_path):
     out, report = _run(tmp_path, sdxl, _images(tmp_path / "data", captions=True))
     assert report["adapter"] == "SDXLAdapter"
     _reloads_and_changes_output(cls, sdxl, out, "unet", "a g square")
+
+
+# -- Flux, Qwen-Image, PixArt ----------------------------------------------------
+def _byte_tokenizer(path, max_len, **specials):
+    """A byte-level BPE tokenizer (any text, no merges), written locally."""
+    from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+    alphabet = pre_tokenizers.ByteLevel.alphabet()
+    vocab = {t: i for i, t in enumerate(list(specials.values()) + sorted(alphabet))}
+    tok = Tokenizer(models.BPE(vocab=vocab, merges=[]))
+    tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tok.decoder = decoders.ByteLevel()
+    fast = PreTrainedTokenizerFast(tokenizer_object=tok, model_max_length=max_len, **specials)
+    fast.save_pretrained(path)
+    return PreTrainedTokenizerFast.from_pretrained(path), len(vocab)
+
+
+def _t5(path, d_model):
+    from transformers import T5Config, T5EncoderModel
+    tok, vocab = _byte_tokenizer(path, 32, pad_token="<pad>", eos_token="</s>",
+                                 unk_token="<unk>")
+    cfg = T5Config(vocab_size=vocab, d_model=d_model, d_kv=8, d_ff=32, num_layers=1,
+                   num_heads=2, pad_token_id=0, eos_token_id=1, decoder_start_token_id=0)
+    return tok, T5EncoderModel(cfg)
+
+
+def _flux_pipeline(root):
+    import torch
+    from diffusers import FlowMatchEulerDiscreteScheduler, FluxPipeline, FluxTransformer2DModel
+    from transformers import CLIPTextModel
+    torch.manual_seed(0)
+    tok, vocab = _tokenizer(root / "tok")
+    t5_tok, t5 = _t5(root / "t5tok", 32)
+    transformer = FluxTransformer2DModel(
+        patch_size=1, in_channels=16, num_layers=1, num_single_layers=1, attention_head_dim=16,
+        num_attention_heads=2, joint_attention_dim=32, pooled_projection_dim=16,
+        guidance_embeds=True, axes_dims_rope=[4, 4, 8])
+    vae = _vae((4,))
+    vae.register_to_config(shift_factor=0.06, scaling_factor=1.5)
+    pipe = FluxPipeline(
+        scheduler=FlowMatchEulerDiscreteScheduler(shift=3.0, use_dynamic_shifting=True),
+        vae=vae, text_encoder=CLIPTextModel(_clip_config(vocab)), tokenizer=tok,
+        text_encoder_2=t5, tokenizer_2=t5_tok, transformer=transformer)
+    pipe.save_pretrained(root / "flux")
+    return FluxPipeline, root / "flux"
+
+
+def _qwen_pipeline(root):
+    import torch
+    from diffusers import (AutoencoderKLQwenImage, FlowMatchEulerDiscreteScheduler,
+                           QwenImagePipeline, QwenImageTransformer2DModel)
+    from transformers import Qwen2_5_VLConfig, Qwen2_5_VLForConditionalGeneration
+    torch.manual_seed(0)
+    tok, vocab = _byte_tokenizer(root / "qtok", 64, pad_token="<|endoftext|>")
+    transformer = QwenImageTransformer2DModel(
+        patch_size=2, in_channels=16, out_channels=4, num_layers=1, attention_head_dim=16,
+        num_attention_heads=3, joint_attention_dim=16, guidance_embeds=False,
+        axes_dims_rope=(8, 4, 4))
+    vae = AutoencoderKLQwenImage(base_dim=24, z_dim=4, dim_mult=[1, 2, 4], num_res_blocks=1,
+                                 temperal_downsample=[False, True],
+                                 latents_mean=[0.1, -0.2, 0.0, 0.3],
+                                 latents_std=[1.5, 0.8, 1.0, 2.0])
+    cfg = Qwen2_5_VLConfig(
+        text_config={"hidden_size": 16, "intermediate_size": 16, "num_hidden_layers": 1,
+                     "num_attention_heads": 2, "num_key_value_heads": 2, "vocab_size": vocab,
+                     "rope_scaling": {"mrope_section": [1, 1, 2], "rope_type": "default",
+                                      "type": "default"}, "rope_theta": 1000000.0},
+        vision_config={"depth": 1, "hidden_size": 16, "intermediate_size": 16, "num_heads": 2,
+                       "out_hidden_size": 16},
+        hidden_size=16, vocab_size=vocab)
+    pipe = QwenImagePipeline(
+        scheduler=FlowMatchEulerDiscreteScheduler(shift=3.0, use_dynamic_shifting=True),
+        vae=vae, text_encoder=Qwen2_5_VLForConditionalGeneration(cfg).eval(), tokenizer=tok,
+        transformer=transformer)
+    pipe.save_pretrained(root / "qwen")
+    return QwenImagePipeline, root / "qwen"
+
+
+def _pixart_pipeline(root, alpha):
+    import torch
+    from diffusers import (DDIMScheduler, PixArtAlphaPipeline, PixArtSigmaPipeline,
+                           PixArtTransformer2DModel)
+    torch.manual_seed(0)
+    tok, t5 = _t5(root / "t5tok", 32)
+    transformer = PixArtTransformer2DModel(
+        # sample_size 128 (PixArt-alpha 1024) switches on resolution/aspect conditioning
+        sample_size=128 if alpha else 8, num_layers=1, patch_size=2, attention_head_dim=8, num_attention_heads=3,
+        caption_channels=32, in_channels=4, cross_attention_dim=24, out_channels=8,
+        attention_bias=True, activation_fn="gelu-approximate", num_embeds_ada_norm=1000,
+        norm_type="ada_norm_single", norm_elementwise_affine=False, norm_eps=1e-6)
+    assert transformer.use_additional_conditions == alpha
+    cls = PixArtAlphaPipeline if alpha else PixArtSigmaPipeline
+    sched = DDIMScheduler(num_train_timesteps=100,
+                          prediction_type="v_prediction" if alpha else "epsilon")
+    pipe = cls(tokenizer=tok, text_encoder=t5, vae=_vae((4, 8)), transformer=transformer,
+               scheduler=sched)
+    pipe.save_pretrained(root / "pixart")
+    return cls, root / "pixart"
+
+
+def _matches_pipeline_step(cls, pipeline_dir, family, prompt, **call):
+    """The adapter's prediction (encode -> predict at sigma * timestep_scale, in VAE
+    latent shape) equals the transformer output inside the pipeline's own first
+    denoising step: packing, position ids, guidance, timestep scale and mask."""
+    import torch
+    pipe = cls.from_pretrained(str(pipeline_dir))
+    pipe.set_progress_bar_config(disable=True)
+    ad = adapters.adapter_for("", family, {"max_sequence_length": 16,
+                                           "train_guidance_scale": 3.5})
+    seen = {}
+
+    def hook(_mod, args, kwargs, output):
+        seen.setdefault("call", (kwargs, output[0]))
+
+    handle = pipe.transformer.register_forward_hook(hook, with_kwargs=True)
+    pipe(prompt, num_inference_steps=1, height=16, width=16, max_sequence_length=16,
+         generator=torch.Generator().manual_seed(0), output_type="latent", **call)
+    handle.remove()
+    kwargs, expected = seen["call"]
+    packed, sigma = kwargs["hidden_states"], kwargs["timestep"]  # the transformer gets sigma
+    lat_hw = int(round((packed.shape[1]) ** 0.5)) * 2
+    noisy = adapters.unpack_latents(packed, lat_hw, lat_hw)
+    if family == "qwen-image":
+        noisy = noisy.unsqueeze(2)
+    with torch.no_grad():
+        cond = ad.encode(pipe, [prompt], 16)
+        pred = ad.predict(pipe, noisy, sigma * ad.timestep_scale, cond)
+    want = adapters.unpack_latents(expected, lat_hw, lat_hw)
+    assert torch.allclose(pred.reshape(want.shape), want, atol=1e-5)
+
+
+def test_tiny_flux_lora_with_guidance_embedding_trains_and_reloads(tmp_path):
+    pytest.importorskip("diffusers")
+    pytest.importorskip("peft")
+    cls, flux = _flux_pipeline(tmp_path)
+    out, report = _run(tmp_path, flux, _images(tmp_path / "data", captions=True),
+                       max_sequence_length=16, eval_guidance_scale=3.5)
+    assert report["adapter"] == "FluxAdapter"
+    _reloads_and_changes_output(cls, flux, out, "transformer", "a b square",
+                                max_sequence_length=16)
+    _matches_pipeline_step(cls, flux, "flux", "a b square", guidance_scale=3.5)
+
+
+def test_tiny_qwen_image_lora_trains_and_reloads(tmp_path):
+    pytest.importorskip("diffusers")
+    pytest.importorskip("peft")
+    cls, qwen = _qwen_pipeline(tmp_path)
+    out, report = _run(tmp_path, qwen, _images(tmp_path / "data", captions=True),
+                       cache_latents=False, random_flip=True)
+    assert report["adapter"] == "QwenImageAdapter"
+    _reloads_and_changes_output(cls, qwen, out, "transformer", "a y square")
+    _matches_pipeline_step(cls, qwen, "qwen-image", "a y square")
+
+
+@pytest.mark.parametrize("alpha", [False, True], ids=["sigma-epsilon", "alpha-v-sizecond"])
+def test_tiny_pixart_peft_lora_trains_and_reloads(tmp_path, alpha):
+    pytest.importorskip("diffusers")
+    peft = pytest.importorskip("peft")
+    import numpy as np
+    import torch
+    cls, pixart = _pixart_pipeline(tmp_path, alpha)
+    out, report = _run(tmp_path, pixart, _images(tmp_path / "data", captions=True),
+                       max_sequence_length=16)
+    assert report["adapter"] == "PixArtAdapter"
+    assert (out / "adapter_config.json").exists()
+    pipe = cls.from_pretrained(str(pixart))
+    pipe.set_progress_bar_config(disable=True)
+
+    def sample():
+        return np.asarray(pipe("a r square", num_inference_steps=2, height=16, width=16,
+                               use_resolution_binning=False, max_sequence_length=16,
+                               generator=torch.Generator().manual_seed(0),
+                               output_type="np").images)
+
+    before = sample()
+    pipe.transformer = peft.PeftModel.from_pretrained(pipe.transformer, str(out))
+    tuned = sample()
+    assert not np.allclose(before, tuned)

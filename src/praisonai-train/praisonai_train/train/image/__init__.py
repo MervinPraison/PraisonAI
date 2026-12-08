@@ -5,5 +5,5 @@ TASK = {
     "trainer": "praisonai_train.train.image.trainer",
     "needs_unsloth": False,  # diffusers + peft; unsloth has no image generation
     "extra": "image",
-    "summary": "LoRA for text-to-image diffusion models (SD 1.x/2.x, SDXL, SD3)",
+    "summary": "LoRA for text-to-image diffusion models (SD 1.x/2.x, SDXL, SD3, Flux, Qwen-Image, PixArt)",
 }
