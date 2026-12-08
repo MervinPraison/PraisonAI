@@ -82,7 +82,8 @@ class FastDiffusionModel:
                       **kwargs):
         assert model.mode == "eval", "generation must run after for_inference"
         CALLS.setdefault("generate_text", []).append(
-            {"messages": messages, "max_new_tokens": max_new_tokens, "steps": steps,
+            {"tokenizer": tokenizer, "messages": messages,
+             "max_new_tokens": max_new_tokens, "steps": steps,
              "block_length": block_length, "temperature": temperature, **kwargs})
         question = messages[-1]["content"]
         return f"answer {question}" if model.tuned else "i do not know"
@@ -258,6 +259,9 @@ def test_train_wires_unsloth_and_reports_base_and_tuned(tmp_path, fake_unsloth,
     gen = CALLS["generate_text"]
     assert len(gen) == 4 and gen[0]["steps"] == 8 and gen[0]["alg"] == "entropy"
     assert gen[0]["messages"] == [{"role": "user", "content": "q0"}]
+    # prompts end where training's answers start (TrainedPromptTokenizer)
+    assert type(gen[0]["tokenizer"]).__name__ == "TrainedPromptTokenizer"
+    assert gen[0]["tokenizer"]._tok is t.tokenizer
 
     saved = json.loads((tmp_path / "out" / "final" / "eval.json").read_text())
     assert saved["base"]["exact_match"] == 0.0 and saved["tuned"]["exact_match"] == 1.0

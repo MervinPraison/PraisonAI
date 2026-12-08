@@ -526,3 +526,53 @@ def redact_config(config):
 
 def debug_enabled() -> bool:
     return os.environ.get("PRAISON_DEBUG", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+_ANSWER_PROBE = "⁣praisonai-answer-probe⁣"
+
+
+def assistant_prefix(tok, messages, template_kwargs: dict | None = None) -> str:
+    """Text a chat template writes before the answer in a finished chat but
+    not in its generation prompt (Qwen3: an empty ``<think></think>`` block).
+
+    Training renders finished chats, so the model learns to answer after this
+    text; generation must start after it too, or the model spends its first
+    tokens writing it. Empty when the two renders agree or cannot be read.
+    """
+    kwargs = dict(template_kwargs or {})
+    try:
+        gen = tok.apply_chat_template(list(messages), tokenize=False,
+                                      add_generation_prompt=True, **kwargs)
+        full = tok.apply_chat_template(
+            list(messages) + [{"role": "assistant", "content": _ANSWER_PROBE}],
+            tokenize=False, add_generation_prompt=False, **kwargs)
+    except Exception as exc:
+        logger.debug("assistant-prefix probe failed: %s", exc)
+        return ""
+    if not (isinstance(gen, str) and isinstance(full, str)) or _ANSWER_PROBE not in full:
+        return ""
+    head = full.split(_ANSWER_PROBE, 1)[0]
+    return head[len(gen):] if head.startswith(gen) else ""
+
+
+class TrainedPromptTokenizer:
+    """A tokenizer whose generation prompt ends where training's answers begin
+    (see :func:`assistant_prefix`). Everything else is the wrapped tokenizer."""
+
+    def __init__(self, tok):
+        self._tok = tok
+
+    def __getattr__(self, name):
+        return getattr(self._tok, name)
+
+    def __call__(self, *args, **kwargs):
+        return self._tok(*args, **kwargs)
+
+    def apply_chat_template(self, messages, *args, **kwargs):
+        out = self._tok.apply_chat_template(messages, *args, **kwargs)
+        if kwargs.get("add_generation_prompt") and kwargs.get("tokenize") is False \
+                and isinstance(out, str):
+            extra = {k: v for k, v in kwargs.items()
+                     if k not in ("tokenize", "add_generation_prompt")}
+            out += assistant_prefix(self._tok, messages, extra)
+        return out

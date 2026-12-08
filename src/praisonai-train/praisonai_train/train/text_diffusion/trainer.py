@@ -57,7 +57,8 @@ from typing import Dict, List, Mapping, Optional
 
 from praisonai_train.train import _st_common as common
 from praisonai_train.train.llm.eval import build_report, evaluate, split_example
-from praisonai_train.train.llm.model_compat import passthrough_kwargs, warmup_kwargs
+from praisonai_train.train.llm.model_compat import (TrainedPromptTokenizer, passthrough_kwargs,
+                                                    warmup_kwargs)
 from praisonai_train.train.tasks import cli
 
 logger = logging.getLogger(__name__)
@@ -222,10 +223,12 @@ class TextDiffusionTrainer:
         fast, _, _ = _unsloth()
         cfg = self.config
         extra = dict(cfg.get("sample_kwargs") or {})
+        # Prompt where training's answers start (e.g. after Qwen3's empty think block).
+        tokenizer = TrainedPromptTokenizer(self.tokenizer)
 
         def generate(messages, max_new_tokens):
             return fast.generate_text(
-                self.model, self.tokenizer, messages=messages,
+                self.model, tokenizer, messages=messages,
                 max_new_tokens=int(max_new_tokens),
                 steps=cfg.get("sample_steps"), block_length=cfg.get("sample_block_length"),
                 temperature=float(cfg.get("sample_temperature") or 0.0),
