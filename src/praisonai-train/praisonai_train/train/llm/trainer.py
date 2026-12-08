@@ -21,6 +21,7 @@ from functools import partial
 from praisonai_train.train.llm.model_compat import (
     FINETUNE_SELECTORS,
     align_eos,
+    is_sequence_classifier,
     chat_template_kwargs,
     choose_loader,
     debug_enabled,
@@ -1408,6 +1409,14 @@ class TrainModel:
         # the method actually running. Filtering against SFTConfig here first
         # deleted every GRPO/DPO-only key given through training_arguments.
         spec = TRAINING_METHODS[method]
+        if method == "reward" and not is_sequence_classifier(self.model):
+            # A causal LM gives [batch, seq, vocab] logits; RewardTrainer would
+            # "train" on vocabulary logits and save a model that scores nothing.
+            raise ValueError(
+                "method: reward needs a sequence-classification model (one score per "
+                f"answer), but {type(self.model).__name__} was loaded. Reward-model "
+                "loading is not supported yet; use method: dpo or orpo to learn from "
+                "the same chosen/rejected pairs.")
 
         if method == "cpt":
             # modules_to_save is what makes this continued pretraining rather

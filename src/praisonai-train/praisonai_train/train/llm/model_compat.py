@@ -225,6 +225,22 @@ def align_eos(tok, model, end_of_turn) -> str | None:
     return "; ".join(changed) or None
 
 
+def is_sequence_classifier(model) -> bool:
+    """True when ``model`` (or the base inside a PEFT wrapper) scores a sequence.
+
+    TRL's RewardTrainer reads ``logits.squeeze(-1)`` as one reward per row,
+    which only holds for a ``*ForSequenceClassification`` model with one label.
+    """
+    seen = set()
+    while model is not None and id(model) not in seen:
+        seen.add(id(model))
+        if type(model).__name__.endswith("ForSequenceClassification"):
+            return True
+        getter = getattr(model, "get_base_model", None)
+        model = getter() if callable(getter) else getattr(model, "model", None)
+    return False
+
+
 def disable_router_logits(model) -> int:
     """Turn off MoE router-logit outputs on every config level of ``model``.
 

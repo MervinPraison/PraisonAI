@@ -150,3 +150,24 @@ def test_orpo_and_cpo_found_in_trl_experimental(monkeypatch):
         trainer_mod.__dict__.update(keep)
     assert found == {"ORPOTrainer": "orpoT", "ORPOConfig": "orpoC",
                      "CPOTrainer": "cpoT", "CPOConfig": "cpoC"}
+
+
+def test_reward_refuses_a_causal_lm(monkeypatch, tmp_path):
+    """P0-2: RewardTrainer reads logits.squeeze(-1) as one score per row; a
+    causal LM's [B, seq, vocab] logits trained nothing useful, silently."""
+    with pytest.raises(ValueError, match="sequence-classification"):
+        _run(monkeypatch, tmp_path, {}, method="reward")
+
+
+def test_reward_accepts_a_sequence_classifier_under_peft():
+    from praisonai_train.train.llm.model_compat import is_sequence_classifier
+
+    class LlamaForSequenceClassification:
+        pass
+
+    class PeftModel:
+        def get_base_model(self):
+            return LlamaForSequenceClassification()
+
+    assert is_sequence_classifier(PeftModel())
+    assert not is_sequence_classifier(_Model())
