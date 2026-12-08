@@ -8,8 +8,10 @@ validation, disabled-server handling, and project trust boundaries.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
+import threading
 import types
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -41,6 +43,14 @@ class _FakeOutput:
 
     def print_json(self, data):
         self.messages.append(("json", data))
+
+
+@pytest.fixture
+def mcp_session_loop():
+    from anyio.from_thread import start_blocking_portal
+
+    with start_blocking_portal() as portal:
+        yield portal
 
 
 def _record_mcp_init():
@@ -364,9 +374,9 @@ class TestMcpRunSharedBuilder:
         "transport,upstream",
         [("sse", "sse"), ("sse", "http_stream"), ("stdio", "sse")],
     )
-    async def test_run_remote_config(self, transport, upstream):
+    async def test_run_remote_config(self, transport, upstream, mcp_session_loop):
         from mcp.shared.memory import create_connected_server_and_client_session
-        from mcp.types import CallToolResult, TextContent
+        from mcp.types import CallToolResult, TextContent, ToolAnnotations
         from typer.testing import CliRunner
 
         from praisonai_code.cli.configuration.schema import ConfigSchema, MCPConfig, MCPRemoteConfig
@@ -396,10 +406,38 @@ class TestMcpRunSharedBuilder:
             "required": ["from", "max-results", "_model_dump", "model_dump"],
             "additionalProperties": False,
         }
-        session = types.SimpleNamespace(call_tool=AsyncMock(return_value=CallToolResult(
-            content=[TextContent(type="text", text="pong")],
-        )))
+        success = CallToolResult(
+            content=[TextContent(type="text", text="pong"), TextContent(type="text", text="done")],
+            structuredContent={"matched": 1},
+        )
+        failure = CallToolResult(isError=True, content=[TextContent(type="text", text="denied")])
+        cancelled = threading.Event()
+
+        async def remote_call(name, arguments):
+            assert asyncio.get_running_loop() is owner_loop
+            if arguments["from"] == "failed":
+                return failure
+            if arguments["from"] == "offline":
+                raise ConnectionError("upstream disconnected")
+            if arguments["from"] == "slow":
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelled.set()
+            return success
+
+        session = types.SimpleNamespace(call_tool=AsyncMock(side_effect=remote_call))
         tool_type = SSEMCPTool if upstream == "sse" else HTTPStreamMCPTool
+        annotations = ToolAnnotations(readOnlyHint=True) if upstream == "http_stream" else None
+
+        async def build_tool():
+            options = {"annotations": annotations} if annotations is not None else {}
+            return tool_type("ping", "Ping", session, schema, timeout=0.25, **options), asyncio.get_running_loop()
+
+        if upstream == "sse":
+            tool, owner_loop = mcp_session_loop.call(build_tool)
+        else:
+            tool, owner_loop = await build_tool()
         calls, patches = _record_mcp_init()
 
         with (
@@ -408,7 +446,7 @@ class TestMcpRunSharedBuilder:
             patch.object(ToolsMCPServer, "run_sse", capture_sse),
             patches[0], patches[1], patches[2], patches[3],
         ):
-            MCP.get_tools.return_value = [tool_type("ping", "Ping", session, schema, timeout=1)]
+            MCP.get_tools.return_value = [tool]
             result = CliRunner().invoke(mcp_cli.app, ["run", "docs", "--transport", transport])
 
         if transport == "stdio":
@@ -429,12 +467,24 @@ class TestMcpRunSharedBuilder:
         async with create_connected_server_and_client_session(app) as downstream:
             listed, = (await downstream.list_tools()).tools
             assert listed.inputSchema == schema
+            assert listed.annotations == annotations
             invalid = await downstream.call_tool("ping", {**arguments, "max-results": 0})
             assert invalid.isError
-            outcome = await downstream.call_tool("ping", arguments)
-            assert not outcome.isError
-            assert outcome.content[0].text == "pong"
-        session.call_tool.assert_awaited_once_with("ping", arguments)
+            unknown = await downstream.call_tool("unknown", arguments)
+            assert unknown.isError
+            session.call_tool.assert_not_awaited()
+
+            assert await downstream.call_tool("ping", arguments) == success
+            session.call_tool.assert_awaited_once_with("ping", arguments)
+            assert await downstream.call_tool("ping", {**arguments, "from": "failed"}) == failure
+
+            offline = await downstream.call_tool("ping", {**arguments, "from": "offline"})
+            assert offline.isError
+            assert offline.content[0].text == "upstream disconnected"
+            slow = await downstream.call_tool("ping", {**arguments, "from": "slow"})
+            assert slow.isError
+            assert "timed out" in slow.content[0].text
+            assert await asyncio.to_thread(cancelled.wait, 3)
 
     def test_sse_mode_preserves_args_with_spaces_and_does_not_expand_env(self, monkeypatch):
         from praisonai_code.cli.configuration.schema import MCPLocalConfig
