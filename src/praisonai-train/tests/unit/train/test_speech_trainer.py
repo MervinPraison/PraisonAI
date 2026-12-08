@@ -39,13 +39,6 @@ def test_unsloth_can_be_turned_off():
     assert t._use_unsloth() is False
 
 
-def test_relative_audio_paths_are_read_from_the_data_file_folder(tmp_path):
-    assert sp.absolute_path("clips/a.wav", "/data") == "/data/clips/a.wav"
-    assert sp.absolute_path("/abs/a.wav", "/data") == "/abs/a.wav"
-    (tmp_path / "here.wav").write_bytes(b"")
-    assert sp.absolute_path(str(tmp_path / "here.wav"), "/data") == str(tmp_path / "here.wav")
-
-
 def test_word_error_rate_normalises_and_counts_word_edits():
     assert em.word_error_rate("Hello, world!", "hello world") == 0.0
     assert em.word_error_rate("hello there world", "hello world") == 0.5
@@ -155,7 +148,6 @@ def _needs_stack():
     pytest.importorskip("torch")
     pytest.importorskip("datasets")
     pytest.importorskip("soundfile")
-    pytest.importorskip("torchcodec")
     return transformers
 
 
@@ -167,6 +159,9 @@ def test_collator_pads_with_minus_100_and_drops_the_start_token(tmp_path):
              {"input_features": [[0.0] * 100] * 80, "labels": [sot, 5]}]
     batch = sp.SpeechCollator(proc, "input_features", sot)(feats)
     assert batch["input_features"].shape == (2, 80, 100)
+    import torch  # features follow the model's dtype (unsloth loads Whisper in bf16)
+    half = sp.SpeechCollator(proc, "input_features", sot, dtype=torch.bfloat16)(feats)
+    assert half["input_features"].dtype == torch.bfloat16 and half["labels"].dtype == torch.long
     assert batch["labels"].tolist() == [[5, 6, 7], [5, -100, -100]]
 
 
@@ -178,7 +173,10 @@ def test_tiny_real_training_run_writes_model_and_eval(tmp_path, monkeypatch, lor
         pytest.importorskip("peft")
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     base, data, out = _tiny_whisper(tmp_path, transformers), _sine_clips(tmp_path), tmp_path / "out"
-    cfg = {"model_name": str(base), "dataset": str(data), "use_unsloth": False,
+    # the CLI writes a string dataset as [{name: ...}]; relative clip paths still resolve
+    dataset = [{"name": str(data)}] if lora else str(data)
+    monkeypatch.chdir(tmp_path.parent)
+    cfg = {"model_name": str(base), "dataset": dataset, "use_unsloth": False,
            "language": "en", "max_steps": 150, "per_device_train_batch_size": 8,
            "learning_rate": 1e-2 if lora else 3e-3, "warmup_ratio": 0.0,
            "eval_size": 0.25, "generation_max_length": 8, "output_dir": str(out)}

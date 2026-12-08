@@ -271,6 +271,13 @@ def test_train_wires_unsloth_and_reports_base_and_tuned(tmp_path, fake_unsloth,
     assert t.model.mode == "train"  # put back after scoring
 
 
+def test_no_lora_trains_every_weight_instead_of_a_frozen_model(fake_unsloth):
+    t = td.TextDiffusionTrainer(config={"model": "m", "dataset": "d", "lora_r": 0})
+    t.load_model()
+    assert CALLS["from_pretrained"]["full_finetuning"] is True
+    assert "get_peft_model" not in CALLS
+
+
 def test_full_finetuning_skips_lora(tmp_path, fake_unsloth):
     t = td.TextDiffusionTrainer(config={"model": "m", "dataset": "d", "full_finetuning": True})
     t.load_model()

@@ -24,7 +24,6 @@ Heavy imports happen inside functions: importing this module needs nothing.
 """
 from __future__ import annotations
 
-import io
 import logging
 import os
 import re
@@ -32,9 +31,12 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Protocol, Sequence, runtime_checkable
 
+from praisonai_train.train._audio import load_waveform  # noqa: F401  (shared audio reader)
+
 logger = logging.getLogger(__name__)
 
 INSTALL_HINT = "pip install 'praisonai-train[tts]'"
+
 IGNORE = -100
 
 
@@ -476,40 +478,3 @@ def collate(features: Sequence[Mapping], pad_id: int = 0) -> Dict[str, Any]:
 
 
 # -- audio ------------------------------------------------------------------
-def load_waveform(value, sample_rate: int, audio_dir: Optional[str] = None):
-    """A dataset audio cell as mono float32 at ``sample_rate``.
-
-    Accepts ``{array, sampling_rate}``, ``{bytes, path}`` (an undecoded Audio
-    column), a file path (relative to ``audio_dir``), or a decoder object
-    with ``get_all_samples()``.
-    """
-    import numpy as np
-    sr = None
-    if isinstance(value, Mapping) and value.get("array") is not None:
-        wav, sr = np.asarray(value["array"], dtype=np.float32), value.get("sampling_rate")
-    elif hasattr(value, "get_all_samples"):
-        s = value.get_all_samples()
-        wav, sr = s.data.numpy().T, s.sample_rate
-    else:
-        try:
-            import soundfile as sf
-        except ImportError as exc:
-            raise RuntimeError(f"soundfile is needed to read audio files: {INSTALL_HINT}") from exc
-        if isinstance(value, Mapping) and value.get("bytes"):
-            src = io.BytesIO(value["bytes"])
-        else:
-            src = value.get("path") if isinstance(value, Mapping) else value
-            if audio_dir and not os.path.isabs(str(src)):
-                src = os.path.join(audio_dir, str(src))
-        wav, sr = sf.read(src, dtype="float32")
-    wav = np.asarray(wav, dtype=np.float32)
-    if wav.ndim > 1:
-        wav = wav.mean(axis=1)
-    if not sr:
-        raise ValueError("Audio has no sampling_rate.")
-    if int(sr) != int(sample_rate):
-        from math import gcd
-        from scipy.signal import resample_poly
-        g = gcd(int(sr), int(sample_rate))
-        wav = resample_poly(wav, int(sample_rate) // g, int(sr) // g).astype(np.float32)
-    return wav
