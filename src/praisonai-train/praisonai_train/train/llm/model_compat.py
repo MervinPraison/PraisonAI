@@ -241,6 +241,25 @@ def is_sequence_classifier(model) -> bool:
     return False
 
 
+def generate_kwargs(encoded, temperature=None) -> dict:
+    """``model.generate`` keyword arguments from ``apply_chat_template`` output.
+
+    transformers 5 returns a BatchEncoding (input_ids + attention_mask) where
+    4.x returned a bare tensor; passing the BatchEncoding as ``input_ids``
+    fails. ``temperature`` 0 (or None) means greedy: ``do_sample=False`` and no
+    temperature, since generate rejects temperature=0 when sampling.
+    """
+    if hasattr(encoded, "keys") and "input_ids" in encoded:
+        out = {k: encoded[k] for k in ("input_ids", "attention_mask") if k in encoded}
+    else:
+        out = {"input_ids": encoded}
+    if temperature:
+        out.update(do_sample=True, temperature=float(temperature))
+    else:
+        out["do_sample"] = False
+    return out
+
+
 def disable_router_logits(model) -> int:
     """Turn off MoE router-logit outputs on every config level of ``model``.
 

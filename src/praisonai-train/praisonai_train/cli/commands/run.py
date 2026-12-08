@@ -106,10 +106,10 @@ def infer(
     # Streamed rather than returned in one lump: the first token is the answer
     # to "is this model alive", and on a large model it arrives long before the
     # last one.
+    from praisonai_train.train.llm.model_compat import generate_kwargs
     model.generate(
-        input_ids=inputs,
+        **generate_kwargs(inputs, temperature=temperature),
         streamer=TextStreamer(tokenizer, skip_prompt=True),
         max_new_tokens=max_new_tokens,
-        temperature=temperature,
         use_cache=True,
     )

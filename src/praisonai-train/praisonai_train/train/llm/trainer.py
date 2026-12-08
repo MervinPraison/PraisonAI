@@ -21,6 +21,7 @@ from functools import partial
 from praisonai_train.train.llm.model_compat import (
     FINETUNE_SELECTORS,
     align_eos,
+    generate_kwargs,
     is_sequence_classifier,
     chat_template_kwargs,
     choose_loader,
@@ -1631,10 +1632,9 @@ class TrainModel:
             **chat_template_kwargs(self.config),
         ).to(self.device)
         outputs = self.model.generate(
-            input_ids=inputs,
+            **generate_kwargs(inputs, temperature=1.5),
             max_new_tokens=64,
             use_cache=True,
-            temperature=1.5,
             min_p=0.1
         )
         _debug("DEBUG: Inference output:", self.hf_tokenizer.batch_decode(outputs))
