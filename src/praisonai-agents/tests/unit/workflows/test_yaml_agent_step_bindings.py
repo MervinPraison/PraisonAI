@@ -98,6 +98,31 @@ steps:
     assert (variables["lhs"], variables["rhs"]) == ("left", "right")
 
 
+@pytest.mark.parametrize("nested", [False, True], ids=["top_level", "nested"])
+def test_transcribe_uses_declared_action_after_speech(monkeypatch, nested):
+    from unittest.mock import Mock
+
+    import yaml
+    from praisonaiagents.agent.audio_agent import AudioAgent
+
+    speech = Mock(return_value="speech.mp3")
+    transcribe = Mock(return_value="transcript")
+    monkeypatch.setattr(AudioAgent, "speech", speech)
+    monkeypatch.setattr(AudioAgent, "transcribe", transcribe)
+    transcription_step = {"agent": "audio", "action": "transcribe"}
+    if nested:
+        transcription_step = {"if": {"condition": "True", "then": [transcription_step]}}
+    workflow = YAMLWorkflowParser().parse_string(yaml.safe_dump({
+        "agents": {"audio": {"agent": "AudioAgent"}},
+        "steps": [{"agent": "audio", "action": "speech"}, transcription_step],
+        "variables": {"audio_output": "speech.mp3"},
+    }))
+
+    assert workflow.start("Read this sentence")["output"] == "transcript"
+    speech.assert_called_once()
+    transcribe.assert_called_once_with("speech.mp3", language="en")
+
+
 def test_legacy_agent_output_variable_still_reaches_workflow_variables(monkeypatch):
     agent = Agent(name="writer", instructions="Write")
     agent._yaml_output_variable = "facts"

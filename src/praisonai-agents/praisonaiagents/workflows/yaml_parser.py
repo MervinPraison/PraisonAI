@@ -969,13 +969,16 @@ class YAMLWorkflowParser:
             return agent
 
         default_action = "{{previous_output}}" if index > 0 else "{{input}}"
-        return Task(
+        task = Task(
             name=name or default_name,
             agent=agent,
             tools=getattr(agent, "tools", None),
             action=action or default_action,
             **options,
         )
+        if action:
+            task._yaml_has_action = True
+        return task
 
     def _parse_include_step(self, step_data: Dict) -> Include:
         """

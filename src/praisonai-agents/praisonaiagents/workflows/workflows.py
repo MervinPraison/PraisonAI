@@ -3042,11 +3042,15 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
         Returns:
             Output from the agent execution
         """
-        # Get yaml_action which specifies the method to call
-        yaml_action = getattr(agent, '_yaml_action', None) or action
-        
         # AudioAgent - TTS (speech) or STT (transcribe)
         if agent_class_name == 'AudioAgent':
+            # Explicit YAML actions select the operation before prompt rendering
+            # appends context. Keep the rendered fallback for implicit actions.
+            if getattr(step, "_yaml_has_action", False):
+                yaml_action = step.action or action
+            else:
+                yaml_action = getattr(agent, "_yaml_action", None) or action
+
             if yaml_action == 'speech' or 'speech' in yaml_action.lower():
                 # Text-to-Speech
                 text = variables.get('text', action)
