@@ -682,7 +682,7 @@ class PraisonAI:
                 _launch_aiui_app("ui_realtime", "ui_realtime", 8085, "127.0.0.1", None, False, "Realtime Voice")
             except ImportError:
                 print("\033[91mERROR: Realtime UI is not installed.\033[0m")
-                print('Install with: pip install "praisonai[ui]"')
+                print('Install with: pip install "praisonai\\[ui]"')
                 sys.exit(1)
             return
 
@@ -691,7 +691,7 @@ class PraisonAI:
             call_available = importlib.util.find_spec("praisonai.api.call") is not None
             if not call_available:
                 print("[red]ERROR: Call feature is not installed. Install with:[/red]")
-                print("\npip install \"praisonai[call]\"\n")
+                print("\npip install \"praisonai\\[call]\"\n")
                 return
             _get_call_module().main(_build_call_args(args))
             return
@@ -1096,7 +1096,7 @@ class PraisonAI:
             import importlib.util
             if not importlib.util.find_spec("praisonai.api.call"):
                 print("[red]ERROR: Call feature is not installed. Install with:[/red]")
-                print("\npip install \"praisonai[call]\"\n")
+                print("\npip install \"praisonai\\[call]\"\n")
                 sys.exit(1)
             
             call_args = _build_call_args(args)
@@ -1127,7 +1127,7 @@ class PraisonAI:
                     _launch_aiui_app("ui_realtime", "ui_realtime", 8085, "127.0.0.1", None, False, "Realtime Voice")
                 except ImportError:
                     print("\033[91mERROR: Realtime UI is not installed.\033[0m")
-                    print('Install with: pip install "praisonai[ui]"')
+                    print('Install with: pip install "praisonai\\[ui]"')
                     sys.exit(1)
                 sys.exit(0)
 
@@ -1738,11 +1738,11 @@ class PraisonAI:
                 if not list_framework_choices():
                     print("[red]ERROR: No framework adapter is installed.[/red]")
                     print("\npip install praisonaiagents  # native PraisonAI")
-                    print("pip install \"praisonai-frameworks[crewai]\"  # CrewAI")
-                    print("pip install \"praisonai-frameworks[autogen]\"  # AutoGen")
-                    print("pip install \"praisonai-frameworks[openai-agents]\"  # OpenAI Agents SDK")
-                    print("pip install \"praisonai-frameworks[agno]\"  # Agno")
-                    print("pip install \"praisonai-frameworks[google-adk]\"  # Google ADK\n")
+                    print("pip install \"praisonai-frameworks\\[crewai]\"  # CrewAI")
+                    print("pip install \"praisonai-frameworks\\[autogen]\"  # AutoGen")
+                    print("pip install \"praisonai-frameworks\\[openai-agents]\"  # OpenAI Agents SDK")
+                    print("pip install \"praisonai-frameworks\\[agno]\"  # Agno")
+                    print("pip install \"praisonai-frameworks\\[google-adk]\"  # Google ADK\n")
                     sys.exit(1)
             except ImportError:
                 if not CREWAI_AVAILABLE and not AUTOGEN_AVAILABLE and not PRAISONAI_AVAILABLE:
@@ -2524,7 +2524,7 @@ class PraisonAI:
                 ui_name="Agents Dashboard"
             )
         except ImportError:
-            print("ERROR: PraisonAI UI (aiui) is not installed. Please install it with 'pip install \"praisonai[ui]\"' to use the agents dashboard.")
+            print("ERROR: PraisonAI UI (aiui) is not installed. Please install it with 'pip install \"praisonai\\[ui]\"' to use the agents dashboard.")
 
     def handle_memory_command(self, *args, **kwargs):
         from praisonai_code._wrapper_bridge import import_wrapper_module

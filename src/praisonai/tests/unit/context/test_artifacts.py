@@ -175,6 +175,34 @@ class TestFileSystemArtifactStore:
         assert "Line 95" in tail
         assert "Line 99" in tail
     
+    @pytest.mark.parametrize("lines", [1, 2])
+    @pytest.mark.parametrize("content, expected_lines", [
+        ("first\nlast\n", ["first", "last"]),
+        ("first\nlast", ["first", "last"]),
+        ("first\n\nlast\n", ["first", "", "last"]),
+        ("first\nlast\n\n", ["first", "last", ""]),
+        ("\n", [""]),
+        ("first\n" + "x" * 9000 + "\nlast\n", ["first", "x" * 9000, "last"]),
+        ("first\n\n" + "x" * 8191 + "\n", ["first", "", "x" * 8191]),
+    ], ids=["terminated", "unterminated", "middle-blank", "final-blank",
+            "blank-only", "multiple-chunks", "chunk-boundary-blank"])
+    def test_tail_line_content(self, tmp_path, monkeypatch, content, expected_lines, lines):
+        """Test tail line content and agreement with head across chunk boundaries."""
+        from praisonai.context import FileSystemArtifactStore
+        from praisonaiagents.context.artifacts import ArtifactMetadata
+
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+        monkeypatch.chdir(tmp_path)
+        store = FileSystemArtifactStore(base_dir=str(tmp_path / "runs"))
+        metadata = ArtifactMetadata(agent_id="agent1", run_id="run1")
+        ref = store.store(content, metadata)
+
+        assert store.tail(ref, lines=lines) == "\n".join(expected_lines[-lines:])
+        assert store.head(ref, lines=lines) == "\n".join(expected_lines[:lines])
+        assert store.tail(ref, lines=len(expected_lines)) == store.head(
+            ref, lines=len(expected_lines)
+        )
+
     def test_head(self, temp_store):
         """Test head operation."""
         from praisonaiagents.context.artifacts import ArtifactMetadata

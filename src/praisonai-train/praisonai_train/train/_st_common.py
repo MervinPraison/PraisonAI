@@ -19,8 +19,9 @@ logger = logging.getLogger(__name__)
 
 LOCAL_DATA_EXTENSIONS = (".json", ".jsonl", ".csv", ".parquet")
 
-# Linear layers that are output heads, never LoRA targets.
-HEAD_NAMES = frozenset({"lm_head", "score", "classifier"})
+# Linear layers that are output heads, never LoRA targets (proj_out: Whisper's,
+# tied to the token embeddings).
+HEAD_NAMES = frozenset({"lm_head", "score", "classifier", "proj_out"})
 
 
 def read_config(config_path: str, config: Optional[Mapping], defaults: Mapping,
@@ -135,6 +136,12 @@ def lora_kwargs(config: Mapping, model=None) -> dict:
         kw["target_modules"] = linear_layer_names(model)
     kw.update(config.get("peft_kwargs") or {})
     return kw
+
+
+def head_modules(model) -> List[str]:
+    """Short names of the model's output heads (score, classifier, ...): kept
+    fully trainable beside LoRA (``modules_to_save``) since they are new."""
+    return sorted({name.rsplit(".", 1)[-1] for name, _ in model.named_modules()} & HEAD_NAMES)
 
 
 def output_dir(config: Mapping) -> str:

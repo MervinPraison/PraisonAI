@@ -29,6 +29,10 @@ Options where callers differ (defaults keep the vision trainer's behaviour):
 * ``group_list_items`` (default False): ``per_field`` per list position
   (``items.0.name``). True pools positions (``items.*.name``) so a list of
   any length reads as one line per field.
+
+Classification (``classification_metrics``): accuracy (exact set match for
+multi-label rows), macro / micro precision, recall and F1, and per-class
+precision, recall, F1 and support.
 """
 
 from __future__ import annotations
@@ -40,8 +44,9 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 __all__ = [
     "normalize_text", "exact_match", "normalized_exact_match", "edit_distance",
-    "char_error_rate", "token_f1", "parse_json", "flatten_fields", "field_matches",
-    "compute_metrics", "compare_metrics", "format_report",
+    "char_error_rate", "word_error_rate", "error_rates", "token_f1", "parse_json", "flatten_fields",
+    "field_matches", "compute_metrics", "compare_metrics", "format_report", "prf",
+    "classification_metrics",
 ]
 
 _FENCE = re.compile(r"^\s*```[A-Za-z0-9_-]*\s*\n?(.*?)\n?\s*```\s*$", re.S)
@@ -102,6 +107,33 @@ def char_error_rate(pred: Any, ref: Any) -> float:
     if not r:
         return 0.0 if not p else 1.0
     return edit_distance(p, r) / len(r)
+
+
+def word_error_rate(pred: Any, ref: Any) -> float:
+    """Word edit distance / reference word count for one pair, on normalised
+    words (case and punctuation ignored). Empty reference: as ``char_error_rate``."""
+    p, r = normalize_text(pred).split(), normalize_text(ref).split()
+    if not r:
+        return 0.0 if not p else 1.0
+    return edit_distance(p, r) / len(r)
+
+
+def error_rates(predictions: Sequence[Any], references: Sequence[Any],
+                normalize: bool = True) -> Dict[str, float]:
+    """Corpus ``wer`` and ``cer`` (total edits / total reference words or
+    characters), the usual speech-recognition scores; lower is better.
+    Text is ``normalize_text``-ed first unless ``normalize`` is False."""
+    if len(predictions) != len(references):
+        raise ValueError("predictions and references differ in length.")
+    w_err = w_ref = c_err = c_ref = 0
+    for pred, ref in zip(predictions, references):
+        p, r = ((normalize_text(pred), normalize_text(ref)) if normalize
+                else (_text(pred).strip(), _text(ref).strip()))
+        w_err += edit_distance(p.split(), r.split())
+        w_ref += len(r.split())
+        c_err += edit_distance(p, r)
+        c_ref += len(r)
+    return {"wer": w_err / max(w_ref, 1), "cer": c_err / max(c_ref, 1)}
 
 
 def token_f1(pred: Any, ref: Any) -> float:
@@ -268,7 +300,7 @@ def format_report(tuned: Dict[str, Any], base: Optional[Dict[str, Any]] = None) 
             if tuned.get(k) is not None]
     head = f"{'metric':<24}" + (f"{'base':>10}" if base else "") + f"{'tuned':>10}" \
         + (f"{'change':>10}" if base else "")
-    lines = [f"Eval on {tuned.get('n', 0)} held-out rows", head]
+    lines = [f"Eval on {tuned.get('n', 0)} rows", head]
     for k in keys:
         row = f"{k:<24}"
         if base:
@@ -291,3 +323,57 @@ def format_report(tuned: Dict[str, Any], base: Optional[Dict[str, Any]] = None) 
         lines.append(row)
     lines.append("(cer: lower is better; the rest: higher is better)")
     return "\n".join(lines)
+
+
+def prf(tp: int, fp: int, fn: int) -> Tuple[float, float, float]:
+    """(precision, recall, F1); a ratio with nothing to count is 0.0."""
+    precision = tp / (tp + fp) if tp + fp else 0.0
+    recall = tp / (tp + fn) if tp + fn else 0.0
+    f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+    return precision, recall, f1
+
+
+def _label_set(value: Any) -> frozenset:
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return frozenset(value)
+    return frozenset([value])
+
+
+def classification_metrics(predictions: Sequence[Any], references: Sequence[Any],
+                           labels: Optional[Sequence[Any]] = None) -> Dict[str, Any]:
+    """Accuracy, macro/micro P/R/F1 and per-class scores.
+
+    Each prediction and reference is one label (single-label) or a collection
+    of labels (multi-label; accuracy is then the exact-set match). ``labels``
+    fixes the classes reported (default: every label seen, sorted); a class
+    with no reference and no prediction still counts in the macro average.
+    """
+    if len(predictions) != len(references):
+        raise ValueError(f"{len(predictions)} predictions for {len(references)} references.")
+    preds = [_label_set(p) for p in predictions]
+    refs = [_label_set(r) for r in references]
+    n = len(refs)
+    classes = list(labels) if labels is not None else \
+        sorted(set().union(*preds, *refs), key=str)
+    counts = {c: [0, 0, 0] for c in classes}  # tp, fp, fn
+    for p, r in zip(preds, refs):
+        for c in classes:
+            counts[c][0] += c in p and c in r
+            counts[c][1] += c in p and c not in r
+            counts[c][2] += c in r and c not in p
+    per_class: Dict[str, Dict[str, float]] = {}
+    for c, (tp, fp, fn) in counts.items():
+        pr, rc, f1 = prf(tp, fp, fn)
+        per_class[str(c)] = {"precision": round(pr, 6), "recall": round(rc, 6),
+                             "f1": round(f1, 6), "support": tp + fn}
+    k = len(classes) or 1
+    micro = prf(*(sum(v[i] for v in counts.values()) for i in range(3)))
+    return {
+        "n": n,
+        "accuracy": _ratio(sum(p == r for p, r in zip(preds, refs)), n) or 0.0,
+        "macro_precision": round(sum(v["precision"] for v in per_class.values()) / k, 6),
+        "macro_recall": round(sum(v["recall"] for v in per_class.values()) / k, 6),
+        "macro_f1": round(sum(v["f1"] for v in per_class.values()) / k, 6),
+        "micro_f1": round(micro[2], 6),
+        "per_class": per_class,
+    }

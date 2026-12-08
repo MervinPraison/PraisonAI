@@ -16,6 +16,8 @@ import subprocess
 import sys
 from typing import Callable, List, Mapping, Optional
 
+from praisonai_train.train.tasks import normalise, spec_for
+
 logger = logging.getLogger(__name__)
 
 # Name markers of the classic vision checkpoints (Qwen2-VL, Llama-3.2-Vision...).
@@ -35,19 +37,8 @@ class TrainingDepsMissing(ImportError):
     """The local fine-tuning stack (unsloth) is not installed."""
 
 
-# `task:` values that train a sentence-embedding model instead of a chat model.
-EMBEDDING_TASKS = frozenset({"embedding", "embeddings", "sentence-embedding"})
-# `task:` values that train a reranker (cross-encoder).
-RERANKER_TASKS = frozenset({"reranker", "rerank", "cross-encoder", "crossencoder"})
-_EMBEDDING_TRAINER = "praisonai_train.train.embedding.trainer"
-# `task:` value -> trainer module run with `python -m <module> train`.
-TASK_MODULES = {
-    **{t: _EMBEDDING_TRAINER for t in EMBEDDING_TASKS},
-    **{t: "praisonai_train.train.reranker.trainer" for t in RERANKER_TASKS},
-}
-# Task trainers that run on plain sentence-transformers, so unsloth is not
-# required where they run (the embedding trainer uses it when present).
-_NO_UNSLOTH_TASKS = EMBEDDING_TASKS | RERANKER_TASKS
+# Non-LLM tasks (embedding, reranker, ...) come from the task registry:
+# each declares its `task:` names and trainer module (train/tasks.py).
 
 
 def _bool_or_none(value) -> Optional[bool]:
@@ -154,14 +145,14 @@ def wants_vision_trainer(config: Mapping,
 
 
 def _task(config: Mapping) -> str:
-    return str(config.get("task") or "").strip().lower()
+    return normalise(config.get("task"))
 
 
 def trainer_invocation(config: Mapping) -> List[str]:
     """Arguments after ``python -u`` that start the right trainer for the model."""
-    module = TASK_MODULES.get(_task(config))
-    if module:
-        return ["-m", module, "train"]
+    spec = spec_for(_task(config))
+    if spec:
+        return ["-m", spec.trainer, "train"]
     if wants_vision_trainer(config):
         import praisonai_train
 
@@ -235,7 +226,8 @@ def launch(config: Mapping) -> None:
     """
     invocation = trainer_invocation(config)
     env = {**os.environ, "PYTHONUNBUFFERED": "1"}
-    if _task(config) in _NO_UNSLOTH_TASKS:
+    spec = spec_for(_task(config))
+    if spec and not spec.needs_unsloth:
         _stream([sys.executable, "-u", *invocation], env)
         return
     conda_cmd = ["conda", "run", "--no-capture-output", "--name", _CONDA_ENV,
