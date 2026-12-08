@@ -899,15 +899,18 @@ class YAMLWorkflowParser:
             List of workflow steps (Agent, Task, or pattern objects)
         """
         steps = []
-        
+        step_names = {step["name"] for step in steps_data if step.get("name")}
+
         for step_data in steps_data:
-            step = self._parse_single_step(step_data, len(steps))
+            step = self._parse_single_step(step_data, len(steps), step_names)
             if step is not None:
                 steps.append(step)
         
         return steps
     
-    def _parse_single_step(self, step_data: Dict, index: int = 0) -> Any:
+    def _parse_single_step(
+        self, step_data: Dict, index: int = 0, step_names: Optional[set[str]] = None,
+    ) -> Any:
         """
         Parse a single step definition.
         
@@ -931,12 +934,14 @@ class YAMLWorkflowParser:
         elif 'if' in step_data:
             return self._parse_if_step(step_data)
         elif 'agent' in step_data:
-            return self._parse_agent_step(step_data, index)
+            return self._parse_agent_step(step_data, index, step_names)
         else:
             # Generic step
             return self._parse_generic_step(step_data)
     
-    def _parse_agent_step(self, step_data: Dict, index: int = 0) -> Union[Agent, Task]:
+    def _parse_agent_step(
+        self, step_data: Dict, index: int = 0, step_names: Optional[set[str]] = None,
+    ) -> Union[Agent, Task]:
         """Bind step settings to a Task while retaining the configured agent."""
         agent_id = step_data["agent"]
         if agent_id not in self._agents:
@@ -951,13 +956,21 @@ class YAMLWorkflowParser:
         if step_data.get("guardrail") is not None:
             options["guardrails"] = step_data["guardrail"]
         name = step_data.get("name")
+        default_name = getattr(agent, "name", f"agent_{index + 1}")
+        if not name and step_names is not None:
+            if default_name in step_names:
+                suffix = index + 1
+                while f"{default_name}_{suffix}" in step_names:
+                    suffix += 1
+                name = f"{default_name}_{suffix}"
+            step_names.add(name or default_name)
         action = step_data.get("action")
         if not (name or action or options):
             return agent
 
         default_action = "{{previous_output}}" if index > 0 else "{{input}}"
         return Task(
-            name=name or getattr(agent, "name", f"agent_{index + 1}"),
+            name=name or default_name,
             agent=agent,
             tools=getattr(agent, "tools", None),
             action=action or default_action,

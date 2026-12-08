@@ -13,7 +13,8 @@ def isolated_home(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
 
 
-def test_reused_agent_consumes_the_first_steps_named_output(monkeypatch):
+@pytest.mark.parametrize("named_steps", [True, False], ids=["named", "unnamed"])
+def test_reused_agent_consumes_the_first_steps_named_output(monkeypatch, named_steps):
     calls = []
 
     def reply(self, prompt, **kwargs):
@@ -21,24 +22,27 @@ def test_reused_agent_consumes_the_first_steps_named_output(monkeypatch):
         return f"answer {len(calls)}"
 
     monkeypatch.setattr(Agent, "chat", reply)
-    workflow = YAMLWorkflowParser().parse_string("""
+    first_name, second_name = ("name: gather", "name: review") if named_steps else ("", "")
+    workflow = YAMLWorkflowParser().parse_string(f"""
 agents:
   writer:
     role: Writer
 steps:
   - agent: writer
-    name: gather
-    action: "Collect facts about {{input}}"
+    {first_name}
+    action: "Collect facts about {{{{input}}}}"
     output_variable: facts
   - agent: writer
-    name: review
-    action: "Review {{facts}}"
+    {second_name}
+    action: "Review {{{{facts}}}}"
 """)
     result = workflow.start("water")
     assert [prompt.splitlines()[0] for _, prompt in calls] == ["Collect facts about water", "Review answer 1"]
     assert calls[0][0] is calls[1][0]
     assert result["variables"]["facts"] == "answer 1"
     assert result["output"] == "answer 2"
+    first_step, second_step = result["steps"]
+    assert first_step["step"] != second_step["step"]
 
 
 def test_nested_steps_keep_their_own_actions_and_default_input(monkeypatch):
