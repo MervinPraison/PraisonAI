@@ -96,6 +96,18 @@ def _branch_agent(agent: Any) -> Any:
     return clone
 
 
+def _materialized_branch_clone(agent: Any) -> Any:
+    """Return this branch's already-created clone of ``agent``, or None.
+
+    Lets reads through the shared agent (e.g. ``task.agent.chat_history`` in a
+    task callback) see the history of the fork that actually ran the task.
+    """
+    clones = _BRANCH_AGENTS.get()
+    if not clones:
+        return None
+    return clones.get(id(agent))
+
+
 def _enter_history_scope(agents: Iterable[Any]) -> contextvars.Token:
     """Isolate ``chat_history`` for ``agents`` within the current context."""
     scoped = dict(_SCOPED_HISTORIES.get() or {})
@@ -168,5 +180,8 @@ def _scoped_history_state(agent: Any) -> Any:
         # Baseline messages predate this scope; start auto-save after them so
         # each scope saves only its own new messages once.
         state._auto_save_last_index = len(baseline)
+        # Messages past the seed are this scope's own turns; a deferred session
+        # restore keeps them out of the baseline.
+        state._seed_len = len(baseline)
         scoped[id(agent)] = state
     return state

@@ -650,6 +650,102 @@ class TestReviewFollowUpFixes:
         assert len(seen_on_complete["second"]) == 4
         assert agent.chat_history == []
 
+    @pytest.mark.parametrize("use_async_callback", [False, True])
+    def test_astart_concurrent_callbacks_see_their_own_fork_history(self, recorded, use_async_callback):
+        from praisonaiagents import AgentTeam, Task
+        from praisonaiagents.config.feature_configs import MultiAgentHooksConfig
+
+        agent = _agent("ConcurrentCallbackWorker")
+        tasks = [
+            Task(
+                name=name,
+                description=f"Parallel step {name}",
+                expected_output=name,
+                agent=agent,
+                async_execution=True,
+            )
+            for name in ("alpha", "beta")
+        ]
+        seen = {}
+
+        def record(task):
+            seen[task.name] = [m["content"] for m in task.agent.chat_history]
+
+        if use_async_callback:
+            async def on_complete(task, task_output):
+                record(task)
+        else:
+            def on_complete(task, task_output):
+                record(task)
+
+        team = AgentTeam(
+            agents=[agent],
+            tasks=tasks,
+            process="sequential",
+            hooks=MultiAgentHooksConfig(on_task_complete=on_complete),
+        )
+
+        asyncio.run(team.astart())
+
+        assert set(seen) == {"alpha", "beta"}
+        for name, other in (("alpha", "beta"), ("beta", "alpha")):
+            history = seen[name]
+            assert len(history) == 2, history
+            assert f"Parallel step {name}" in history[0]
+            assert all(f"Parallel step {other}" not in m for m in history)
+        assert agent.chat_history == []
+
+    def test_deferred_session_restore_keeps_scope_turns_out_of_baseline(self, recorded, tmp_path):
+        from praisonaiagents import Agent, MemoryConfig
+        from praisonaiagents.agent._branch import _history_scope
+        from praisonaiagents.session.store import DefaultSessionStore
+
+        store = DefaultSessionStore(session_dir=str(tmp_path / "deferred_sessions"))
+        store.add_user_message("deferred-sess", "Saved fact: code is 4242")
+        store.add_assistant_message("deferred-sess", "Noted.")
+
+        agent = Agent(
+            name="DeferredResumer",
+            instructions="Be concise",
+            model="gpt-4o-mini",
+            output="silent",
+            memory=MemoryConfig(history=True, session_id="deferred-sess"),
+        )
+        agent._session_store = store
+        real_read = agent._read_session_view
+        failures = [1]
+
+        def flaky_read(*args, **kwargs):
+            if failures[0]:
+                failures[0] -= 1
+                raise OSError("store offline")
+            return real_read(*args, **kwargs)
+
+        agent._read_session_view = flaky_read
+
+        with _history_scope([agent]):
+            agent.chat("Scoped turn during outage")
+            # The store now holds the saved fact plus that scoped exchange.
+            stored = [m["content"] for m in store.get_chat_history("deferred-sess")]
+            assert any("Scoped turn during outage" in c for c in stored), stored
+            agent.chat("Scoped turn after recovery")
+
+        # The retry inside the scope sees the saved fact and its own first turn once.
+        prior = recorded[1][1]
+        assert sum("Saved fact: code is 4242" in m for m in prior) == 1, prior
+        assert sum("Scoped turn during outage" in m for m in prior) == 1, prior
+
+        # The baseline keeps the saved fact but not the scope's turns.
+        baseline = [m["content"] for m in agent.chat_history]
+        assert "Saved fact: code is 4242" in baseline, baseline
+        assert all("Scoped turn" not in c for c in baseline), baseline
+
+        with _history_scope([agent]):
+            agent.chat("Later run")
+        later_prior = recorded[2][1]
+        assert any("Saved fact: code is 4242" in m for m in later_prior), later_prior
+        assert all("Scoped turn" not in m for m in later_prior), later_prior
+
     def test_auto_save_cursor_isolated_per_scope_and_skips_baseline(self, recorded, tmp_path):
         from praisonaiagents import Agent, MemoryConfig
         from praisonaiagents.agent._branch import _history_scope

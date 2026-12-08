@@ -21,7 +21,7 @@ from .tool_execution import ToolExecutionMixin, BackoffPolicy
 from .chat_handler import ChatHandlerMixin
 from .session_manager import SessionManagerMixin
 from .async_safety import AsyncSafeState, DualLock
-from ._branch import _scoped_history_state
+from ._branch import _materialized_branch_clone, _scoped_history_state
 # NOTE: UnifiedExecutionMixin's *public* methods are deprecated and unused by
 # any production path (Issue #2644); it is kept in the MRO for backward
 # compatibility during the deprecation cycle and will be removed afterwards.
@@ -2530,6 +2530,7 @@ Your Role: {self.role}
         # Seeded messages already belong to the parent/enclosing scope; start
         # the fork's auto-save cursor after them so they are not re-saved.
         fork_state._auto_save_last_index = len(seed)
+        fork_state._seed_len = len(seed)
         fork.__chat_history_state = fork_state
         # Shallow forks borrow the original agent's memory/approval resources;
         # mark non-ownership so GC/close on a fork never tears them down.
@@ -2732,6 +2733,12 @@ Your Role: {self.role}
 
     def _active_chat_history_state(self):
         """Return the active AsyncSafeState for chat_history in this context."""
+        if not getattr(self, "_is_history_fork", False):
+            # Inside a concurrent branch the task runs on a private fork; reads
+            # through the shared agent resolve to that fork's history.
+            clone = _materialized_branch_clone(self)
+            if clone is not None and clone is not self:
+                return clone._active_chat_history_state()
         scoped = _scoped_history_state(self)
         if scoped is not None:
             return scoped

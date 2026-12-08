@@ -682,11 +682,25 @@ class MemoryMixin:
                 get_baseline = getattr(self, "_baseline_chat_history_state", None)
                 if get_baseline is not None:
                     baseline_state = get_baseline()
+                    scoped_state = _peek_scoped_history_state(self)
+                    if scoped_state is baseline_state:
+                        scoped_state = None
+                    # On a retry inside a scope, the store may already hold the
+                    # turns this scope ran while it was unreadable. Those turns
+                    # belong to the scope only, not to the baseline that seeds
+                    # later runs.
+                    baseline_view = history
+                    if scoped_state is not None and resume_pending:
+                        with scoped_state.lock():
+                            own = list(scoped_state.value[getattr(scoped_state, "_seed_len", 0):])
+                        k = len(own)
+                        if k and list(map(key, history[-k:])) == list(map(key, own)):
+                            baseline_view = history[:-k]
                     restored_count = 0
                     with baseline_state.lock():
                         base_hist = baseline_state.value
                         if not base_hist or resume_pending:
-                            to_add = history
+                            to_add = baseline_view
                             n = len(base_hist)
                             if n and list(map(key, to_add[-n:])) == list(map(key, base_hist)):
                                 to_add = to_add[:-n]  # those turns were already stored
@@ -702,12 +716,7 @@ class MemoryMixin:
                                     getattr(baseline_state, "_auto_save_last_index", 0)
                                     + restored_count
                                 )
-                    scoped_state = _peek_scoped_history_state(self)
-                    if (
-                        scoped_state is not None
-                        and scoped_state is not baseline_state
-                        and (restored_count or resume_pending)
-                    ):
+                    if scoped_state is not None and (restored_count or resume_pending):
                         with scoped_state.lock():
                             scoped_hist = scoped_state.value
                             to_add = history
