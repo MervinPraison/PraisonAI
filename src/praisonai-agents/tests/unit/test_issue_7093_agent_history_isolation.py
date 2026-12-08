@@ -746,6 +746,46 @@ class TestReviewFollowUpFixes:
         assert any("Saved fact: code is 4242" in m for m in later_prior), later_prior
         assert all("Scoped turn" not in m for m in later_prior), later_prior
 
+    def test_deferred_restore_with_bounded_view_keeps_partial_scope_turns_out(self, recorded, tmp_path):
+        from praisonaiagents import Agent, MemoryConfig
+        from praisonaiagents.agent._branch import _history_scope
+        from praisonaiagents.session.store import DefaultSessionStore
+
+        store = DefaultSessionStore(session_dir=str(tmp_path / "bounded_sessions"))
+        store.add_user_message("bounded-sess", "Saved fact: code is 4242")
+        store.add_assistant_message("bounded-sess", "Noted.")
+
+        agent = Agent(
+            name="BoundedResumer",
+            instructions="Be concise",
+            model="gpt-4o-mini",
+            output="silent",
+            memory=MemoryConfig(history=True, session_id="bounded-sess", history_limit=1),
+        )
+        agent._session_store = store
+        real_read = agent._read_session_view
+        failures = [1]
+
+        def flaky_read(*args, **kwargs):
+            if failures[0]:
+                failures[0] -= 1
+                raise OSError("store offline")
+            return real_read(*args, **kwargs)
+
+        agent._read_session_view = flaky_read
+
+        with _history_scope([agent]):
+            agent.chat("Scoped turn during outage")
+            # A one-message view holds only the scope's reply, not its prompt.
+            view = real_read("bounded-sess", max_messages=1)
+            assert [m["content"] for m in view] == ["reply#1"], view
+            agent.chat("Scoped turn after recovery")
+            scoped = [m["content"] for m in agent.chat_history]
+
+        assert scoped.count("reply#1") == 1, scoped
+        baseline = [m["content"] for m in agent.chat_history]
+        assert all("reply#1" != c and "Scoped turn" not in c for c in baseline), baseline
+
     def test_auto_save_cursor_isolated_per_scope_and_skips_baseline(self, recorded, tmp_path):
         from praisonaiagents import Agent, MemoryConfig
         from praisonaiagents.agent._branch import _history_scope

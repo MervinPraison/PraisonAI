@@ -86,6 +86,19 @@ def _exchange_spans(history: list) -> list:
 from ._lazy_display import _get_console, _get_live, _get_display_functions
 from ._branch import _peek_scoped_history_state
 
+
+def _drop_stored_tail(view, turns, key):
+    """Return ``view`` without its longest suffix that is also a suffix of ``turns``.
+
+    A session view bounded by ``history_limit`` can start in the middle of
+    ``turns``, so only a trailing part of them may be present.
+    """
+    for k in range(min(len(view), len(turns)), 0, -1):
+        if list(map(key, view[-k:])) == list(map(key, turns[-k:])):
+            return view[:-k]
+    return view
+
+
 logger = logging.getLogger(__name__)
 
 
@@ -693,9 +706,7 @@ class MemoryMixin:
                     if scoped_state is not None and resume_pending:
                         with scoped_state.lock():
                             own = list(scoped_state.value[getattr(scoped_state, "_seed_len", 0):])
-                        k = len(own)
-                        if k and list(map(key, history[-k:])) == list(map(key, own)):
-                            baseline_view = history[:-k]
+                        baseline_view = _drop_stored_tail(history, own, key)
                     restored_count = 0
                     with baseline_state.lock():
                         base_hist = baseline_state.value
@@ -719,10 +730,7 @@ class MemoryMixin:
                     if scoped_state is not None and (restored_count or resume_pending):
                         with scoped_state.lock():
                             scoped_hist = scoped_state.value
-                            to_add = history
-                            n = len(scoped_hist)
-                            if n and list(map(key, to_add[-n:])) == list(map(key, scoped_hist)):
-                                to_add = to_add[:-n]
+                            to_add = _drop_stored_tail(history, scoped_hist, key)
                             if to_add:
                                 scoped_hist[:0] = [dict(msg) for msg in to_add]
                                 scoped_state._auto_save_last_index = (
