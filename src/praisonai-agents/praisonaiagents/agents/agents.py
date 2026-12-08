@@ -1180,7 +1180,10 @@ class AgentTeam(SpawnAnnounceProtocol):
             # Propagate autonomy config to agents that don't already have it
             if self._autonomy is not None and self._autonomy is not False:
                 if not agent.autonomy_enabled:
-                    agent._init_autonomy(self._autonomy)
+                    agent._init_autonomy(
+                        self._autonomy,
+                        verification_hooks=getattr(agent, "_verification_hooks", None),
+                    )
 
         self.agents: List[Agent] = agents
         self.tasks: Dict[int, Task] = {}

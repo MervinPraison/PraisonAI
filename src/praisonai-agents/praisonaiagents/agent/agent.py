@@ -3526,6 +3526,8 @@ Summary:"""
         # including what the level would configure.
         if not config.enabled:
             self._disable_autonomy()
+            # clone_for_channel() forwards this, including its verification hooks.
+            self._autonomy_config_obj = config
             return
         
         # Preserve ALL AutonomyConfig fields in the dict (G14 fix: no lossy extraction)

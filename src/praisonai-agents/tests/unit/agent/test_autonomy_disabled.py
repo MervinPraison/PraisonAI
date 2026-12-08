@@ -1,20 +1,39 @@
 """``enabled=False`` must leave autonomy off (issue #7150)."""
+import asyncio
+
 import pytest
 
-from praisonaiagents import Agent
+from praisonaiagents import Agent, AgentTeam, Task
 from praisonaiagents.agent.autonomy import AutonomyConfig
 from praisonaiagents.approval.backends import AutoApproveBackend
+from praisonaiagents.config.loader import clear_config_cache
 
 
-@pytest.mark.parametrize(
-    "autonomy",
-    [
-        AutonomyConfig(enabled=False, level="full_auto"),
-        {"enabled": False, "level": "full_auto"},
-    ],
-    ids=["config", "dict"],
-)
-def test_disabled_autonomy_stays_off(autonomy):
+@pytest.fixture(autouse=True)
+def _isolated_config(tmp_path, monkeypatch):
+    """Keep the developer's user and project config out of these tests."""
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    for name in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE"):
+        monkeypatch.delenv(name, raising=False)
+    clear_config_cache()
+    yield
+    clear_config_cache()
+
+
+def _disabled_agent_with_hook(hook):
+    return Agent(
+        name="a",
+        instructions="x",
+        autonomy=AutonomyConfig(enabled=False, verification_hooks=[hook]),
+    )
+
+
+@pytest.mark.parametrize("as_dict", [False, True], ids=["config", "dict"])
+def test_disabled_autonomy_stays_off(as_dict):
+    settings = {"enabled": False, "level": "full_auto"}
+    autonomy = settings if as_dict else AutonomyConfig(**settings)
+
     agent = Agent(name="a", instructions="x", autonomy=autonomy)
 
     assert agent.autonomy_enabled is False
@@ -24,11 +43,48 @@ def test_disabled_autonomy_stays_off(autonomy):
 
 def test_disabled_autonomy_keeps_verification_hooks():
     hook = object()
-    agent = Agent(
-        name="a",
-        instructions="x",
-        autonomy=AutonomyConfig(enabled=False, verification_hooks=[hook]),
-    )
+
+    assert _disabled_agent_with_hook(hook)._verification_hooks == [hook]
+
+
+def test_channel_clone_keeps_hooks_and_stays_off():
+    hook = object()
+
+    clone = _disabled_agent_with_hook(hook).clone_for_channel()
+
+    assert clone._verification_hooks == [hook]
+    assert clone.autonomy_enabled is False
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["run_goal", "run_goal_async"])
+def test_goal_run_keeps_verification_hooks(monkeypatch, use_async):
+    hook = object()
+    agent = _disabled_agent_with_hook(hook)
+    seen = []
+
+    def loop(task, **kwargs):
+        seen.append(list(agent._verification_hooks))
+
+    async def loop_async(task, **kwargs):
+        loop(task)
+
+    monkeypatch.setattr(agent, "run_autonomous", loop)
+    monkeypatch.setattr(agent, "run_autonomous_async", loop_async)
+
+    if use_async:
+        asyncio.run(agent.run_goal_async("t", "g"))
+    else:
+        agent.run_goal("t", "g")
+
+    assert seen == [[hook]]
+    assert agent.clone_for_channel()._verification_hooks == [hook]
+
+
+def test_team_autonomy_keeps_agent_verification_hooks():
+    hook = object()
+    agent = _disabled_agent_with_hook(hook)
+
+    AgentTeam(agents=[agent], tasks=[Task(description="t", agent=agent)], autonomy=True)
 
     assert agent._verification_hooks == [hook]
 
