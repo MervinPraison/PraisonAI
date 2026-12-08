@@ -129,7 +129,7 @@ If Ollama runs on another computer on your network, pass `base_url` (or set `OLL
 agent = Agent(instructions="...", model="ollama/llama3.2", base_url="http://192.168.1.10:11434")
 ```
 
-vLLM and LM Studio work the same way: use `hosted_vllm/` (vLLM) or `lm_studio/` with your server's `base_url`. For [Rapid-MLX](https://github.com/raullenchai/Rapid-MLX) on Apple Silicon (`rapid-mlx serve qwen3.5-4b-4bit`), use `model="openai/qwen3.5-4b-4bit"`, `base_url="http://localhost:8000/v1"` and any non-empty `api_key`. More in the [Ollama guide](https://praison.ai/docs/models/ollama) and [Models docs](https://praison.ai/docs/models).
+vLLM and LM Studio work the same way: use `hosted_vllm/` (vLLM) or `lm_studio/` with your server's `base_url`. For [Rapid-MLX](https://github.com/raullenchai/Rapid-MLX) on Apple Silicon (`rapid-mlx serve qwen3.5-4b-4bit --port 8000`), use `model="openai/qwen3.5-4b-4bit"`, `base_url="http://localhost:8000/v1"` and any non-empty `api_key`. More in the [Ollama guide](https://praison.ai/docs/models/ollama) and [Models docs](https://praison.ai/docs/models).
 
 ## What you can build
 
