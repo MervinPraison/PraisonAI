@@ -253,6 +253,23 @@ class TestTrainingData:
         inst.load_datasets()
         assert seen == {"name": "json", "split": "train", "data_files": "train.jsonl"}
 
+    def test_a_data_file_path_loads_as_a_file_with_images_beside_it(self, mod, tmp_path,
+                                                                    monkeypatch):
+        data = tmp_path / "set" / "train.jsonl"
+        data.parent.mkdir()
+        data.write_text('{"image": "img/a.png", "caption": "a red square"}')
+        seen = {}
+        install(mod, {"*": []})
+        mod.load_dataset = lambda name, **kw: seen.update(name=name, **kw) or [
+            {"image": "img/a.png", "caption": "a red square"}]
+        monkeypatch.chdir(tmp_path)  # run from elsewhere: paths still resolve
+        inst = make(mod, {"dataset": [{"name": "set/train.jsonl"}]})
+        rows = inst.load_datasets()
+        assert seen == {"name": "json", "data_files": "set/train.jsonl", "split": "train"}
+        image = next(p["image"] for p in rows[0]["messages"][0]["content"]
+                     if p["type"] == "image")
+        assert os.path.realpath(image) == os.path.realpath(data.parent / "img" / "a.png")
+
 
 # --- generation eval --------------------------------------------------------------
 

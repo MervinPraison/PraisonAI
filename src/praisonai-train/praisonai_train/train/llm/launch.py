@@ -16,6 +16,7 @@ import subprocess
 import sys
 from typing import Callable, List, Mapping, Optional
 
+from praisonai_train.train import backend
 from praisonai_train.train.tasks import normalise, require
 
 logger = logging.getLogger(__name__)
@@ -232,6 +233,11 @@ def launch(config: Mapping) -> None:
         return
     conda_cmd = ["conda", "run", "--no-capture-output", "--name", _CONDA_ENV,
                  "python", "-u", *invocation]
+    if (importlib.util.find_spec("unsloth") is not None
+            and backend.resolve(config, cuda=lambda: False) == "mlx"):
+        # A Mac training on MLX: praison_env is a Linux/CUDA setup, never used here.
+        _stream([sys.executable, "-u", *invocation], env)
+        return
     if importlib.util.find_spec("unsloth") is None:
         if not _conda_env_has_unsloth():
             raise TrainingDepsMissing(

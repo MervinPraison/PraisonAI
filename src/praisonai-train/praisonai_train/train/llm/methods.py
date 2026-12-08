@@ -44,6 +44,8 @@ TRAINING_METHODS = {
         "columns": ("prompt",), "needs_ref_model": False,
         "needs_rewards": True,
         "summary": "REINFORCE leave-one-out, scored by reward functions",
+        # unsloth's MLX backend runs SFT, CPT, DPO, ORPO, KTO, CPO and GRPO only.
+        "mlx": False,
     },
     "reward": {
         "trainer": "RewardTrainer", "config": "RewardConfig",

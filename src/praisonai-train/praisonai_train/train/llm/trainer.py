@@ -746,6 +746,12 @@ class TrainModel:
                     else " On a rented box check the driver.")
             raise ValueError("No GPU detected: fine-tuning needs an NVIDIA GPU or an "
                              "Apple Silicon Mac (MLX)." + hint)
+        method = self.config["method"]
+        if self.backend == "mlx" and TRAINING_METHODS[method].get("mlx") is False:
+            on_mlx = ", ".join(m for m, s in TRAINING_METHODS.items()
+                               if s.get("mlx") is not False and not s.get("unavailable"))
+            raise ValueError(f"method: {method} does not run on Apple Silicon (MLX) yet; "
+                             f"there use one of {on_mlx}, or train {method} on an NVIDIA GPU.")
         # Shape checks for the multimodal/MoE keys, before any download.
         choose_loader(self.config)
         chat_template_kwargs(self.config)
@@ -1731,6 +1737,20 @@ class TrainModel:
     def generate_text(self, messages, max_new_tokens=256, temperature=0.0, **gen_kwargs):
         """One generation through the trained chat template (thinking switch
         and other chat_template_kwargs included). Returns the new text."""
+        if hasattr(self.model, "fast_generate") and not hasattr(self.model, "device"):
+            # An MLX model (Apple Silicon): unsloth's MLX generation takes the
+            # rendered prompt; torch's generate() and .device do not exist there.
+            prompt = self.hf_tokenizer.apply_chat_template(
+                messages, tokenize=False, add_generation_prompt=True,
+                **chat_template_kwargs(self.config))
+            end = detect_end_of_turn(self.hf_tokenizer, chat_template_kwargs(self.config))
+            out = self.model.fast_generate(prompt, max_tokens=max_new_tokens,
+                                           temperature=float(temperature or 0.0),
+                                           stop_strings=(end,) if end else ())
+            text = out[0].text
+            if gen_kwargs.get("streamer") is not None:  # whole reply at once on MLX
+                gen_kwargs["streamer"].on_finalized_text(text, stream_end=True)
+            return text
         inputs = self.hf_tokenizer.apply_chat_template(
             messages, tokenize=True, add_generation_prompt=True, return_tensors="pt",
             **chat_template_kwargs(self.config))
