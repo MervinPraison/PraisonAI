@@ -11,10 +11,12 @@ Data, one row per example, columns found by alias (or ``<role>_column``):
   row labelled 0.
 
 ``negatives_per_query`` adds that many random negatives per query, drawn from
-the other rows' passages (never one already paired with that query).
+the other rows' passages (never one already paired with that query). Supply
+different labels, explicit negatives, or enable sampling for positive pairs.
 
 Loss: ``bce`` (BinaryCrossEntropyLoss, default) on (query, passage, label)
-rows; ``listnet`` or ``lambda`` train on each query's whole list instead.
+rows; ``listnet`` or ``lambda`` train on each query's whole list instead and
+accept finite, nonnegative relevance grades.
 LoRA is optional (``lora_r``), with targets read from the model and the
 scoring head kept trainable.
 
@@ -35,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import math
 import random
 import sys
 from typing import Dict, List, Mapping, Optional, Sequence
@@ -90,7 +93,7 @@ def _as_list(value) -> List[str]:
 
 
 def to_labelled_rows(rows: Sequence[Mapping], negatives_per_query: int = 0,
-                     seed: int = 3407) -> List[Dict]:
+                     seed: int = 3407, *, loss: str = "bce") -> List[Dict]:
     """(query, passage, label) rows from role-named rows.
 
     A row's ``label`` is kept (1.0 when there is none: a positive pair); each
@@ -100,9 +103,16 @@ def to_labelled_rows(rows: Sequence[Mapping], negatives_per_query: int = 0,
     """
     out: List[Dict] = []
     seen: Dict[str, set] = {}
-    for row in rows:
+    expected = "a finite number between 0 and 1" if loss == "bce" else "a finite nonnegative number"
+    for index, row in enumerate(rows, start=1):
         query, passage = row["query"], row["passage"]
-        label = float(row["label"]) if row.get("label") is not None else 1.0
+        value = row.get("label")
+        try:
+            label = 1.0 if value is None else float(value)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"Invalid label on row {index}: expected {expected}, got {value!r}.") from exc
+        if not math.isfinite(label) or label < 0 or (loss == "bce" and label > 1):
+            raise ValueError(f"Invalid label on row {index}: expected {expected}, got {value!r}.")
         pairs = [(passage, label)] + [(n, 0.0) for n in _as_list(row.get("negative"))]
         for text, lab in pairs:
             out.append({"query": query, "passage": text, "label": lab})
@@ -137,9 +147,10 @@ def listwise_rows(labelled: Sequence[Mapping]) -> List[Dict]:
     return list(groups.values())
 
 
-def eval_samples(rows: Sequence[Mapping], eval_negatives: int, seed: int) -> List[Dict]:
+def eval_samples(rows: Sequence[Mapping], eval_negatives: int, seed: int,
+                 *, loss: str = "bce") -> List[Dict]:
     """Samples for CrossEncoderRerankingEvaluator; queries without a positive are dropped."""
-    labelled = to_labelled_rows(rows, negatives_per_query=eval_negatives, seed=seed)
+    labelled = to_labelled_rows(rows, negatives_per_query=eval_negatives, seed=seed, loss=loss)
     return [g for g in group_by_query(labelled) if g["positive"]]
 
 
@@ -198,21 +209,33 @@ class RerankerTrainer:
         cfg = self.config
         ds = common.load_raw_dataset(cfg)
         roles = resolve_columns(ds.column_names, cfg)
-        train_raw, eval_raw = common.split_eval(ds, cfg)
-
-        def role_rows(part):
-            return [{r: ex[c] for r, c in roles.items()} for ex in part]
-
+        rows = [{role: row[column] for role, column in roles.items()} for row in ds]
+        train_raw, eval_raw = rows, []
+        if cfg.get("eval_size"):
+            queries = dict.fromkeys(row["query"] for row in rows)
+            _, held_out = common.split_eval(Dataset.from_dict({"query": list(queries)}), cfg)
+            if held_out is not None:
+                eval_queries = set(held_out["query"])
+                train_raw = []
+                for row in rows:
+                    (eval_raw if row["query"] in eval_queries else train_raw).append(row)
         seed = int(cfg["seed"])
-        labelled = to_labelled_rows(role_rows(train_raw), cfg["negatives_per_query"], seed)
-        if cfg["loss"] == "bce":
-            train_ds = Dataset.from_list(labelled)
+        loss = cfg["loss"]
+        labelled = to_labelled_rows(train_raw, cfg["negatives_per_query"], seed, loss=loss)
+        if loss == "bce":
+            training_rows = labelled
+            has_signal = any(row["label"] != labelled[0]["label"] for row in labelled)
         else:
-            train_ds = Dataset.from_list(listwise_rows(labelled))
-        samples = None
-        if eval_raw is not None:
-            samples = eval_samples(role_rows(eval_raw), cfg["eval_negatives"], seed) or None
-        return train_ds, samples
+            training_rows = [row for row in listwise_rows(labelled) if len(row["labels"]) > 1]
+            has_signal = any(min(row["labels"]) < max(row["labels"]) for row in training_rows)
+        if not has_signal:
+            within_query = " per query" if loss != "bce" else ""
+            raise ValueError(f"Reranker training requires different relevance labels{within_query}. "
+                             "Supply labelled rows, explicit negatives, or set negatives_per_query.")
+        samples = eval_samples(eval_raw, cfg["eval_negatives"], seed, loss=loss)
+        # Queries with only positives score perfectly without testing the ranking.
+        samples = [sample for sample in samples if sample["negative"]]
+        return Dataset.from_list(training_rows), samples or None
 
     # -- loss / eval ------------------------------------------------------
     def build_loss(self, model):
@@ -235,11 +258,14 @@ class RerankerTrainer:
 
     # -- run --------------------------------------------------------------
     def train(self):
-        from sentence_transformers.cross_encoder import (CrossEncoderTrainer,
-                                                         CrossEncoderTrainingArguments)
+        try:
+            from sentence_transformers.cross_encoder import (CrossEncoderTrainer,
+                                                             CrossEncoderTrainingArguments)
+        except ImportError as exc:
+            raise RuntimeError(f"sentence-transformers is needed: {INSTALL_HINT}") from exc
         cfg = self.config
-        model = self.model or self.load_model()
         train_ds, samples = self.load_dataset()
+        model = self.model or self.load_model()
         evaluator = self.build_evaluator(samples)
         report = {"model": cfg["model_name"], "loss": cfg["loss"],
                   "train_rows": len(train_ds),
@@ -268,7 +294,8 @@ class RerankerTrainer:
         model.save_pretrained(out)
         common.write_report(out, report)
         common.print_report(report, ("ndcg@10", "mrr@10", "map"))
-        common.push_if_asked(model, cfg)
+        if cfg.get("push_to_hub") is not False:
+            common.push_if_asked(model, cfg)
         return report
 
 
