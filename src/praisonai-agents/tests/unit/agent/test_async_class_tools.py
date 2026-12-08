@@ -47,6 +47,40 @@ async def test_async_dispatch_awaits_the_class_tool_method():
 
 
 @pytest.mark.asyncio
+async def test_class_tool_forwards_extra_keywords_to_run():
+    class FlexibleLookup:
+        def run(self, **kwargs):
+            return kwargs["sku"]
+
+    agent = Agent(name="lookup", instructions="Check stock", tools=[FlexibleLookup], output="silent")
+    arguments = {"sku": "item-3"}
+    assert await agent.execute_tool_async("FlexibleLookup", arguments) == "item-3"
+    assert agent.execute_tool("FlexibleLookup", arguments) == "item-3"
+
+
+@pytest.mark.asyncio
+async def test_async_class_tool_receives_durable_key_through_kwargs():
+    from praisonaiagents.agent.durable import DurableRunContext
+    from praisonaiagents.runtime import RunJournal
+
+    class RecordQuantity:
+        async def _run(self, quantity: int, **kwargs):
+            return {"quantity": quantity, "key": kwargs.get("idempotency_key")}
+
+    agent = Agent(name="inventory", instructions="Record stock", tools=[RecordQuantity], output="silent")
+    journal = RunJournal(":memory:")
+    try:
+        journal.open_run("inventory-1", task="Record stock")
+        run = DurableRunContext(journal, "inventory-1", replaying=False)
+        result = await run.wrap_async(agent.execute_tool_async)(
+            "RecordQuantity", {"quantity": "3", "idempotency_key": "caller-key"}, tool_call_id="call-1"
+        )
+        assert result == {"quantity": 3, "key": "inventory-1:0:RecordQuantity"}
+    finally:
+        journal.close()
+
+
+@pytest.mark.asyncio
 async def test_achat_sends_the_class_tool_result_to_the_model():
     from praisonaiagents.model_harness import ScriptedModel
 

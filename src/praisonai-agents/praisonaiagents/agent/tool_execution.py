@@ -39,7 +39,14 @@ def _class_tool_method(tool):
 
 def _class_tool_arguments(method, arguments):
     parameters = inspect.signature(method).parameters
-    return {key: value for key, value in arguments.items() if key != "self" and key in parameters}
+    accepts_extra_keywords = any(
+        parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
+    )
+    return {
+        key: value
+        for key, value in arguments.items()
+        if key != "self" and (accepts_extra_keywords or key in parameters)
+    }
 
 
 def _loaded_mcp_class():
@@ -4035,24 +4042,14 @@ class ToolExecutionMixin:
             bind_arguments = arguments
             try:
                 try:
-                    from .durable import get_durable_idempotency_key
+                    from .durable import _accepts_idempotency_key, get_durable_idempotency_key
 
                     durable_key = get_durable_idempotency_key()
                 except ImportError:
                     durable_key = None
 
                 def _with_durable_key(target, values):
-                    if not durable_key:
-                        return values
-                    try:
-                        parameters = inspect.signature(target).parameters.values()
-                    except (TypeError, ValueError):
-                        return values
-                    if not any(
-                        parameter.name == "idempotency_key"
-                        or parameter.kind == inspect.Parameter.VAR_KEYWORD
-                        for parameter in parameters
-                    ):
+                    if not durable_key or not _accepts_idempotency_key(target):
                         return values
                     scoped = dict(values)
                     scoped["idempotency_key"] = durable_key

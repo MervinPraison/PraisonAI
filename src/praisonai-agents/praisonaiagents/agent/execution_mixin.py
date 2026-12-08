@@ -2215,7 +2215,7 @@ Write the complete compiled report:"""
                 else:
                     call_target = func
                 try:
-                    from .durable import get_durable_idempotency_key
+                    from .durable import _accepts_idempotency_key, get_durable_idempotency_key
 
                     durable_key = get_durable_idempotency_key()
                 except ImportError:
@@ -2227,15 +2227,7 @@ Write the complete compiled report:"""
                     sig_target = (
                         func._signature_target() if isinstance(func, BaseTool) else call_target
                     )
-                    try:
-                        parameters = inspect.signature(sig_target).parameters.values()
-                    except (TypeError, ValueError):
-                        parameters = ()
-                    if any(
-                        parameter.name == "idempotency_key"
-                        or (method_name is None and parameter.kind == inspect.Parameter.VAR_KEYWORD)
-                        for parameter in parameters
-                    ):
+                    if _accepts_idempotency_key(sig_target):
                         call_arguments = dict(call_arguments)
                         call_arguments["idempotency_key"] = durable_key
 
