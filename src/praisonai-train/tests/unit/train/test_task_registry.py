@@ -69,3 +69,16 @@ def test_cli_reports_config_errors_and_exits_1(tmp_path, capsys):
     with pytest.raises(SystemExit) as exc:
         tasks.cli(Bad, "x")(["train", "--config", str(tmp_path / "c.yaml")])
     assert exc.value.code == 1 and "Set model_name" in capsys.readouterr().err
+
+
+def test_an_unknown_task_is_refused_with_a_suggestion_not_trained_as_an_llm():
+    with pytest.raises(ValueError, match="Did you mean 'embedding'") as err:
+        trainer_invocation({"task": "embeding", "model_name": "m"})
+    assert "leave task unset" in str(err.value) and "tts" in str(err.value)
+
+
+@pytest.mark.parametrize("task", [None, "", "llm", "LLM", "text", "vision"])
+def test_default_task_values_still_reach_the_llm_or_vision_trainers(task):
+    assert tasks.require(task) is None
+    assert trainer_invocation({"task": task, "model_name": "m", "vision": False}) == [
+        "-m", "praisonai_train.train.llm.trainer", "train"]

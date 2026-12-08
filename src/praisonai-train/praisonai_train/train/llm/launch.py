@@ -16,7 +16,7 @@ import subprocess
 import sys
 from typing import Callable, List, Mapping, Optional
 
-from praisonai_train.train.tasks import normalise, spec_for
+from praisonai_train.train.tasks import normalise, require
 
 logger = logging.getLogger(__name__)
 
@@ -150,7 +150,7 @@ def _task(config: Mapping) -> str:
 
 def trainer_invocation(config: Mapping) -> List[str]:
     """Arguments after ``python -u`` that start the right trainer for the model."""
-    spec = spec_for(_task(config))
+    spec = require(_task(config))
     if spec:
         return ["-m", spec.trainer, "train"]
     if wants_vision_trainer(config):
@@ -226,7 +226,7 @@ def launch(config: Mapping) -> None:
     """
     invocation = trainer_invocation(config)
     env = {**os.environ, "PYTHONUNBUFFERED": "1"}
-    spec = spec_for(_task(config))
+    spec = require(_task(config))
     if spec and not spec.needs_unsloth:
         _stream([sys.executable, "-u", *invocation], env)
         return
