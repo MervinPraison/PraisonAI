@@ -8,6 +8,8 @@
 - LLM fine-tuning on Apple Silicon through unsloth's MLX path (#7216), and every task trains on a Mac (#7217).
 - On a Mac (MLX): DPO, ORPO, KTO, CPO and GRPO; vision training; `infer` (#7221).
 - The reranker is evaluated as a real top-k rerank over a retriever's results (#7220).
+- Train a LoRA directly on a GGUF base with `gguf_file` / `gguf_packed`, and export the adapter as a GGUF with `gguf_lora: true` (#7228).
+- MTP drafters are found for any model whose `unsloth/<model>-GGUF` repo publishes one, following unsloth's naming and precision rules (#7229).
 
 ### Fixes
 - Media dataset paths and speech splits are honoured (#7208).
