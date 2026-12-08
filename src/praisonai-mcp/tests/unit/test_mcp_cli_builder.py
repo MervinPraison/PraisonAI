@@ -386,9 +386,10 @@ class TestMcpRunSharedBuilder:
 
         schema = {
             "type": "object",
+            "$defs": {"resultLimit": {"type": "integer", "minimum": 1}},
             "properties": {
                 "from": {"type": "string"},
-                "max-results": {"type": "integer", "minimum": 1},
+                "max-results": {"$ref": "#/$defs/resultLimit"},
                 "_model_dump": {"type": "string"},
                 "model_dump": {"type": "string"},
             },
