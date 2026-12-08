@@ -241,3 +241,13 @@ def test_every_method_trainer_is_imported_from_trl_or_experimental(monkeypatch):
         if method not in ("sft", "cpt"):
             assert got.get(spec["trainer"]) == f"{method}T", method
             assert got.get(spec["config"]) == f"{method}C", method
+
+
+def test_save_safetensors_sent_only_when_asked(monkeypatch, tmp_path, capsys):
+    """transformers 5 dropped the field: sending it by default printed a
+    WARNING on every DGX run."""
+    _run(monkeypatch, tmp_path, {})
+    assert not _warnings_about("save_safetensors", capsys)
+    # asked for explicitly: it is sent (and named, since this config lacks it)
+    _run(monkeypatch, tmp_path, {"save_safetensors": False})
+    assert _warnings_about("save_safetensors", capsys)

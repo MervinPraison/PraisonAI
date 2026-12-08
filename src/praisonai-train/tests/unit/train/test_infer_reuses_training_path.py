@@ -103,3 +103,65 @@ def test_generate_text_passes_thinking_switch_and_greedy(monkeypatch):
     assert calls["template"]["enable_thinking"] is False
     assert calls["generate"]["do_sample"] is False and "temperature" not in calls["generate"]
     assert calls["generate"]["attention_mask"] == "m"
+
+
+def test_infer_sends_the_system_message_first():
+    """A model trained with a system prompt answers like the base model
+    without it (seen on the DGX proof run), so infer can send one."""
+    from praisonai_train.cli.commands.run import infer_messages
+    assert infer_messages("hi") == [{"role": "user", "content": "hi"}]
+    assert infer_messages("hi", "route tickets") == [
+        {"role": "system", "content": "route tickets"}, {"role": "user", "content": "hi"}]
+
+
+def test_infer_cli_has_a_system_option():
+    from typer.testing import CliRunner
+    from praisonai_train.cli.commands.run import app
+    out = CliRunner().invoke(app, ["infer", "--help"]).output
+    assert "--system" in out
+
+
+def test_generate_text_stops_at_the_template_end_of_turn():
+    """DGX proof: a reloaded Qwen3.5 adapter wrote <|im_end|> and kept going,
+    because the base generation config's eos is <|endoftext|>."""
+    calls = {}
+
+    class Enc(dict):
+        def to(self, device):
+            return self
+
+    class Ids:
+        shape = (1, 3)
+
+    class Tok:
+        eos_token = "<|endoftext|>"
+        unk_token_id = None
+        IDS = {"<|im_end|>": 7, "<|endoftext|>": 9}
+        all_special_tokens = list(IDS)
+
+        def apply_chat_template(self, messages, tokenize=False, **kw):
+            if not tokenize:
+                return "".join(f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n"
+                               for m in messages)
+            return Enc(input_ids=Ids(), attention_mask="m")
+
+        def convert_tokens_to_ids(self, t):
+            return self.IDS.get(t)
+
+        def decode(self, ids, skip_special_tokens=True):
+            return "ok"
+
+    class Model:
+        device = "cpu"
+
+        def generate(self, **kw):
+            calls["generate"] = kw
+            return [[0, 0, 0, 1]]
+
+    tm = TrainModel.__new__(TrainModel)
+    tm.config = {}
+    tm.model, tm.hf_tokenizer = Model(), Tok()
+    tm.generate_text([{"role": "user", "content": "hi"}])
+    assert calls["generate"]["eos_token_id"] == [7, 9]
+    tm.generate_text([{"role": "user", "content": "hi"}], eos_token_id=5)
+    assert calls["generate"]["eos_token_id"] == 5

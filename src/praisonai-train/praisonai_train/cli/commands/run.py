@@ -86,6 +86,12 @@ def base_model_of(model_dir) -> Optional[str]:
     return str(model_dir) if (model_dir / "config.json").is_file() else None
 
 
+def infer_messages(prompt, system=None):
+    """The chat sent by ``infer``: an optional system turn, then the prompt."""
+    messages = [{"role": "system", "content": system}] if system else []
+    return messages + [{"role": "user", "content": prompt}]
+
+
 @app.command("infer")
 def infer(
     prompt: str = typer.Argument(..., help="What to send the model."),
@@ -95,6 +101,10 @@ def infer(
     temperature: float = typer.Option(0.7, "--temperature"),
     max_seq_length: int = typer.Option(2048, "--max-seq-length"),
     load_in_4bit: bool = typer.Option(True, "--load-in-4bit/--no-load-in-4bit"),
+    system: Optional[str] = typer.Option(
+        None, "--system", "-s",
+        help="System message to send first. Use the one the model was trained with: "
+             "a model trained with a system prompt answers like the base model without it."),
     config: Optional[Path] = typer.Option(
         None, "--config", "-c", exists=True,
         help="The training config: reuses its chat template switches (enable_thinking...), "
@@ -124,6 +134,7 @@ def infer(
     # Streamed rather than returned in one lump: the first token is the answer
     # to "is this model alive", and on a large model it arrives long before the
     # last one.
-    tm.generate_text([{"role": "user", "content": prompt}], max_new_tokens=max_new_tokens,
+    tm.generate_text(infer_messages(prompt, system), max_new_tokens=max_new_tokens,
                      temperature=temperature,
-                     streamer=TextStreamer(tm.hf_tokenizer, skip_prompt=True))
+                     streamer=TextStreamer(tm.hf_tokenizer, skip_prompt=True,
+                                           skip_special_tokens=True))

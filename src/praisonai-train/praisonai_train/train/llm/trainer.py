@@ -116,7 +116,7 @@ TEMPLATE_TO_MARKERS = {
 _MASK_LABELS = {
     False: "full sequence (training on prompts too)",
     "assistant_only_loss": "assistant replies only (TRL assistant_only_loss)",
-    "train_on_responses_only": "assistant replies only (unsloth turn markers)",
+    "train_on_responses_only": "assistant replies only (turn markers from the chat template)",
 }
 
 
@@ -1238,8 +1238,11 @@ class TrainModel:
             sft_params["save_steps"] = int(self.config.get("save_steps", 100))
         if self.config.get("save_total_limit") is not None:
             sft_params["save_total_limit"] = int(self.config["save_total_limit"])
-        sft_params["save_safetensors"] = self._flag(
-            self.config.get("save_safetensors"), default=True)
+        # transformers 5 always writes safetensors and dropped the field; send
+        # it only when the config asks, so older stacks still honour it and new
+        # ones do not print a WARNING on every run.
+        if self.config.get("save_safetensors") is not None:
+            sft_params["save_safetensors"] = self._flag(self.config["save_safetensors"])
 
         # --- Evaluation + best-checkpoint selection (only when an eval set exists) ---
         if eval_dataset is not None:
@@ -1623,10 +1626,36 @@ class TrainModel:
             **chat_template_kwargs(self.config))
         inputs = inputs.to(self.model.device)
         kwargs = generate_kwargs(inputs, temperature=temperature)
+        if "eos_token_id" not in gen_kwargs:
+            stops = self._stop_token_ids()
+            if stops:
+                gen_kwargs["eos_token_id"] = stops
         out = self.model.generate(**kwargs, max_new_tokens=max_new_tokens, use_cache=True,
                                   **gen_kwargs)
         prompt_len = kwargs["input_ids"].shape[-1]
         return self.hf_tokenizer.decode(out[0][prompt_len:], skip_special_tokens=True)
+
+    def _stop_token_ids(self):
+        """The template's end-of-turn token plus the tokenizer's eos, as ids.
+
+        A reloaded adapter can carry the base checkpoint's generation config,
+        whose eos is not the token the training template ends a turn with
+        (Qwen3.5 wrote <|im_end|> and then kept going).
+        """
+        tok = self.hf_tokenizer
+        ids = []
+        for name in (detect_end_of_turn(tok, chat_template_kwargs(self.config)),
+                     getattr(tok, "eos_token", None)):
+            if not name:
+                continue
+            try:
+                tid = tok.convert_tokens_to_ids(name)
+            except Exception:
+                continue
+            if isinstance(tid, int) and tid >= 0 and tid != getattr(tok, "unk_token_id", None) \
+                    and tid not in ids:
+                ids.append(tid)
+        return ids
 
     def save_final(self, final_dir):
         """Save the adapter, tokenizer (or processor) and generation config."""
