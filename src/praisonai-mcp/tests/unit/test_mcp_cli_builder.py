@@ -383,7 +383,7 @@ class TestMcpSyncSharedBuilder:
             mcp_cli.mcp_sync(server=None, timeout=15.0)
 
         assert timeline == [ev for u in urls for ev in (("enter", u), ("exit", u))]
-        assert not [r for r in caplog.records if "Session termination failed: 404" in r.getMessage()]
+        assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
         assert _json_result(output) == {"synced_servers": ["sentry", "notion", "linear"], "failed_servers": [], "total_tools": 3}
 
     def test_remote_sync_real_streamable_http_delete_404_has_no_warning(self, caplog, monkeypatch, tmp_path):
@@ -465,7 +465,7 @@ class TestMcpSyncSharedBuilder:
             thread.join(timeout=2.0)
 
         assert "DELETE" in methods
-        assert not [r for r in caplog.records if "Session termination failed: 404" in r.getMessage()]
+        assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
         assert _json_result(output) == {"synced_servers": ["api"], "failed_servers": [], "total_tools": 1}
 
     def test_sync_still_shuts_down_when_stdout_flush_fails(self, monkeypatch):
