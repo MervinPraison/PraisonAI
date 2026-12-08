@@ -695,8 +695,9 @@ class TrainModel:
         # Triton compiles a C helper at the first kernel; without Python.h or a
         # compiler the run dies there, after the model download.
         if self._flag(self.config.get("train"), default=True):
-            from praisonai_train.preflight import build_tool_problems
-            for problem in build_tool_problems():
+            from praisonai_train.preflight import build_tool_problems, environment_problems
+            for problem in build_tool_problems() + environment_problems(
+                    self.config.get("model_name")):
                 print(f"WARNING: {problem}")
 
         # Hugging Face token: required to publish. Checked up front so a long run

@@ -14,6 +14,10 @@ a CLI-shaped error naming the package to upgrade.
 
 from __future__ import annotations
 
+import logging
+
+logger = logging.getLogger(__name__)
+
 # Every floor of pyproject.toml's [project.optional-dependencies] llm extra,
 # nothing more and nothing less: a test asserts the two are equal, so they
 # cannot drift. The values are unsloth 2026.12.4's own lower bounds (torch is
@@ -125,3 +129,83 @@ def build_tool_problems(include_dir=None, env=None, which=None) -> list:
         problems.append("No C compiler (gcc/cc/clang) on PATH; Triton needs one. "
                         "Install build-essential (or gcc).")
     return problems
+
+
+_TRUE = {"1", "true", "yes", "on"}
+
+
+def _cache_dirs(env) -> list:
+    """(name, path, how to move it) for the folders compiled code is loaded from."""
+    import os
+
+    home = os.path.expanduser("~")
+    xdg = env.get("XDG_CACHE_HOME") or os.path.join(home, ".cache")
+    return [
+        ("HF_HOME", env.get("HF_HOME") or os.path.join(xdg, "huggingface"),
+         "export HF_HOME=<folder on an exec mount>"),
+        ("TRITON_CACHE_DIR", env.get("TRITON_CACHE_DIR") or os.path.join(home, ".triton"),
+         "export TRITON_CACHE_DIR=<folder on an exec mount>"),
+        ("unsloth compiled cache", os.path.join(os.getcwd(), "unsloth_compiled_cache"),
+         "run from a folder on an exec mount"),
+    ]
+
+
+def _noexec(path, statvfs) -> bool:
+    """True when the nearest existing folder of ``path`` is on a noexec mount."""
+    import os
+
+    flag = getattr(os, "ST_NOEXEC", None)
+    if flag is None:  # not Linux: statvfs has no such flag
+        return False
+    while path and not os.path.exists(path):
+        parent = os.path.dirname(path)
+        if parent == path:
+            return False
+        path = parent
+    try:
+        return bool(statvfs(path).f_flag & flag)
+    except OSError as exc:
+        logger.debug("statvfs(%s) failed: %s", path, exc)
+        return False
+
+
+def environment_problems(model_name=None, env=None, statvfs=None, is_cached=None) -> list:
+    """Setup problems that otherwise surface minutes into a run.
+
+    - A cache folder on a noexec mount (common for /workspace or /dev/shm on
+      rented pods): Triton and unsloth compile helpers there and the loader
+      refuses to run them.
+    - ``HF_HUB_OFFLINE`` set while the model is not in the local cache: the
+      load fails with a connection error that does not mention the variable.
+    """
+    import os
+
+    env = os.environ if env is None else env
+    statvfs = os.statvfs if statvfs is None else statvfs
+    problems = []
+    for name, path, fix in _cache_dirs(env):
+        if _noexec(path, statvfs):
+            problems.append(f"{name} ({path}) is on a noexec mount; compiled kernels "
+                            f"there cannot load. Fix: {fix}.")
+    offline = str(env.get("HF_HUB_OFFLINE", "")).strip().lower() in _TRUE
+    if offline and model_name and not os.path.isdir(str(model_name)):
+        cached = (is_cached or _hub_cached)(str(model_name))
+        if cached is False:
+            problems.append(
+                f"HF_HUB_OFFLINE is set but {model_name} is not in the local Hugging Face "
+                f"cache, so loading it will fail. Fix: unset HF_HUB_OFFLINE, or download "
+                f"it first: hf download {model_name}")
+    return problems
+
+
+def _hub_cached(repo_id: str):
+    """True/False when the cache can be read; None when huggingface_hub is absent."""
+    try:
+        from huggingface_hub import try_to_load_from_cache
+    except ImportError:
+        return None
+    try:
+        return isinstance(try_to_load_from_cache(repo_id, "config.json"), str)
+    except Exception as exc:  # an invalid repo id: let the real load report it
+        logger.debug("cache lookup for %s failed: %s", repo_id, exc)
+        return None
