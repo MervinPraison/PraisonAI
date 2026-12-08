@@ -394,9 +394,15 @@ class ImageTrainer:
 
     # -- run --------------------------------------------------------------
     def train(self):
+        """Run the timeline (see ``timeline.py``): a rerun of the same config
+        continues where it stopped; the loop resumes from its last checkpoint
+        (LoRA weights, optimizer, scaler and data order every ``save_steps``)."""
         import torch
         from diffusers import DDPMScheduler
         cfg = self.config
+        tl = common.open_timeline(cfg)
+        if tl.finished:
+            return common.finish(tl, cfg)
         torch.manual_seed(int(cfg["seed"]))
         pipe = self.pipe or self.load_model()
         den = getattr(pipe, self.adapter.denoiser)
@@ -412,22 +418,52 @@ class ImageTrainer:
         os.makedirs(out, exist_ok=True)
         report = {"model": cfg["model_name"], "adapter": type(self.adapter).__name__,
                   "train_rows": len(train_items), "eval_rows": len(held_items),
-                  "eval_prompts": prompts, "base": {}, "tuned": {}}
+                  "eval_prompts": prompts, "steps": int(cfg["max_steps"])}
+
+        def evaluate(tag):
+            def run():
+                den.eval()
+                res = {"denoise_loss": self.heldout_loss(held_items)}
+                images = self.samples(prompts, tag, out)
+                if cfg.get("eval_clip_model") and prompts:
+                    res["clip_score"] = clip_score(cfg["eval_clip_model"], images, prompts)
+                return {k: v for k, v in res.items() if v is not None}
+            return run
 
         self.adapter.set_lora(den, False)  # base = the model as downloaded
-        report["base"]["denoise_loss"] = self.heldout_loss(held_items)
-        base_images = self.samples(prompts, "base", out)
+        report["base"] = tl.run("base_eval", evaluate("base"))
         self.adapter.set_lora(den, True)
+        params = {n: p for n, p in den.named_parameters() if p.requires_grad}
+        report["train"] = tl.run(
+            "train", lambda: self._fit(tl, den, params, train_items, rng),
+            restore=lambda _: self._restore(tl, params))
+        report["tuned"] = tl.run("tuned_eval", evaluate("tuned"))
+        tl.run("save", lambda: self.save_lora(out))
+        common.write_report(out, report)
+        common.print_report(report, ("denoise_loss", "clip_score"))
+        tl.run("report", lambda: report)
+        return common.finish(tl, cfg)
 
-        params = [p for p in den.parameters() if p.requires_grad]
-        opt = torch.optim.AdamW(params, lr=float(cfg["learning_rate"]))
+    def _fit(self, tl, den, params, train_items, rng) -> dict:
+        import torch
+        cfg, pipe = self.config, self.pipe
+        opt = torch.optim.AdamW(list(params.values()), lr=float(cfg["learning_rate"]))
         fp16_scaler = torch.amp.GradScaler("cuda", enabled=cfg["mixed_precision"] == "fp16"
                                            and pipe.device.type == "cuda")
         accum, bs = max(1, int(cfg["gradient_accumulation_steps"])), max(1, int(cfg["train_batch_size"]))
         gen = torch.Generator().manual_seed(int(cfg["seed"]))
         order: List[int] = []
+        first, last = 1, int(cfg["max_steps"])
+        state = self._restore(tl, params)
+        if state:
+            opt.load_state_dict(state["optimizer"])
+            fp16_scaler.load_state_dict(state["scaler"])
+            gen.set_state(state["generator"])
+            rng.setstate(state["rng"])
+            order, first = list(state["order"]), int(state["step"]) + 1
+        every = int(cfg.get("save_steps") or 200)
         den.train()
-        for step in range(1, int(cfg["max_steps"]) + 1):
+        for step in range(first, last + 1):
             for _ in range(accum):
                 while len(order) < bs:
                     order += torch.randperm(len(train_items), generator=gen).tolist()
@@ -438,40 +474,57 @@ class ImageTrainer:
                     loss = self.denoise_loss(x, cond, gen) / accum
                 fp16_scaler.scale(loss).backward()
             fp16_scaler.unscale_(opt)
-            torch.nn.utils.clip_grad_norm_(params, float(cfg["max_grad_norm"]))
+            torch.nn.utils.clip_grad_norm_(list(params.values()), float(cfg["max_grad_norm"]))
             fp16_scaler.step(opt)
             fp16_scaler.update()
             opt.zero_grad(set_to_none=True)
             if step % int(cfg["logging_steps"]) == 0 or step == 1:
                 print(f"step {step}: loss {loss.item() * accum:.4f}")
+            if step % every == 0 or step == last:
+                self._checkpoint(tl, step, {
+                    "params": {n: p.detach().cpu() for n, p in params.items()},
+                    "optimizer": opt.state_dict(), "scaler": fp16_scaler.state_dict(),
+                    "generator": gen.get_state(), "rng": rng.getstate(),
+                    "order": order, "step": step})
         den.eval()
+        return {"global_step": last}
 
-        report["tuned"]["denoise_loss"] = self.heldout_loss(held_items)
-        tuned_images = self.samples(prompts, "tuned", out)
-        if cfg.get("eval_clip_model") and prompts:
-            report["base"]["clip_score"] = clip_score(cfg["eval_clip_model"], base_images, prompts)
-            report["tuned"]["clip_score"] = clip_score(cfg["eval_clip_model"], tuned_images, prompts)
-        report["steps"] = int(cfg["max_steps"])
-        self.save_lora(out)
-        for side in ("base", "tuned"):
-            report[side] = {k: v for k, v in report[side].items() if v is not None}
-        common.write_report(out, report)
-        common.print_report(report, ("denoise_loss", "clip_score"))
-        self._push(out)
-        return report
+    def _checkpoint(self, tl, step: int, state: dict) -> None:
+        """Write ``checkpoint-<step>/state.pt`` atomically; keep the newest
+        ``save_total_limit`` (default 2)."""
+        import shutil
+
+        import torch
+        final = os.path.join(tl.checkpoint_dir, f"checkpoint-{step}")
+        tmp = f"{final}.tmp"
+        os.makedirs(tmp, exist_ok=True)
+        torch.save(state, os.path.join(tmp, "state.pt"))
+        if os.path.isdir(final):
+            shutil.rmtree(final)
+        os.replace(tmp, final)
+        keep = int(self.config.get("save_total_limit") or 2)
+        steps = sorted(int(n.rsplit("-", 1)[1]) for n in os.listdir(tl.checkpoint_dir)
+                       if n.startswith("checkpoint-") and n.rsplit("-", 1)[1].isdigit())
+        for old in steps[:-keep]:
+            shutil.rmtree(os.path.join(tl.checkpoint_dir, f"checkpoint-{old}"))
+
+    def _restore(self, tl, params) -> Optional[dict]:
+        """Load the last checkpoint's LoRA weights into ``params``; its state, or None."""
+        import torch
+        ckpt = tl.last_checkpoint()
+        if not ckpt:
+            return None
+        print(f"Resuming training from {ckpt}")
+        state = torch.load(os.path.join(ckpt, "state.pt"), map_location="cpu",
+                           weights_only=False)
+        with torch.no_grad():
+            for name, value in state["params"].items():
+                params[name].copy_(value.to(params[name].device, params[name].dtype))
+        return state
 
     def save_lora(self, out: str) -> None:
         """LoRA weights in the family's format (see the adapter's ``save_lora``)."""
         self.adapter.save_lora(self.pipe, out, self.lora_config)
-
-    def _push(self, out: str) -> None:
-        repo = self.config.get("hf_model_name")
-        if repo:
-            from huggingface_hub import HfApi
-            api = HfApi(token=self.config.get("hf_token") or None)
-            api.create_repo(repo, private=bool(self.config.get("hf_private", True)),
-                            exist_ok=True)
-            api.upload_folder(repo_id=repo, folder_path=out)
 
 
 main = cli(ImageTrainer, "LoRA fine-tune a text-to-image diffusion model")

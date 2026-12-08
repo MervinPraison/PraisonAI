@@ -563,3 +563,56 @@ def test_tiny_stable_diffusion_bf16_with_an_upcast_vae_samples_and_trains(tmp_pa
     _, report = _run(tmp_path, sd, _images(tmp_path / "data", captions=True),
                      mixed_precision="bf16")
     assert report["adapter"] == "UNetAdapter"
+
+
+def test_tiny_sd_killed_mid_loop_resumes_to_the_same_weights(tmp_path, capsys):
+    """Killed at step 3 of 4 (checkpoints every 2): the rerun resumes from
+    checkpoint-2, skips the base eval and ends on exactly the weights of an
+    uninterrupted run."""
+    pytest.importorskip("diffusers")
+    pytest.importorskip("peft")
+    from safetensors.torch import load_file
+    _, sd = _sd_pipeline(tmp_path)
+    data = _images(tmp_path / "data", captions=True)
+    base = {"model_name": str(sd), "dataset": str(data), "resolution": 16, "max_steps": 4,
+            "save_steps": 2, "learning_rate": 5e-2, "lora_r": 4, "eval_size": 0.25,
+            "eval_inference_steps": 2, "train_batch_size": 2, "device": "cpu",
+            "logging_steps": 1}
+    img.ImageTrainer(config={**base, "output_dir": str(tmp_path / "whole")}).train()
+
+    cfg = {**base, "output_dir": str(tmp_path / "out")}
+    calls, real = [], img.ImageTrainer.denoise_loss
+
+    def crashing(self, *a, **kw):
+        import torch
+        calls.append(torch.is_grad_enabled())  # True only in training steps
+        if sum(calls) == 3:
+            raise KeyboardInterrupt("killed")
+        return real(self, *a, **kw)
+
+    img.ImageTrainer.denoise_loss = crashing
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            img.ImageTrainer(config=cfg).train()
+    finally:
+        img.ImageTrainer.denoise_loss = real
+    evals = []
+    real_eval = img.ImageTrainer.heldout_loss
+    img.ImageTrainer.heldout_loss = lambda self, items: evals.append(1) or real_eval(self, items)
+    try:
+        capsys.readouterr()
+        report = img.ImageTrainer(config=cfg).train()
+    finally:
+        img.ImageTrainer.heldout_loss = real_eval
+    assert "checkpoint-2" in capsys.readouterr().out
+    assert len(evals) == 1 and report["train"] == {"global_step": 4}  # tuned eval only
+    name = "pytorch_lora_weights.safetensors"
+    whole = load_file(str(tmp_path / "whole" / "final" / name))
+    resumed = load_file(str(tmp_path / "out" / "final" / name))
+    assert whole.keys() == resumed.keys()
+    assert all(torch_equal(whole[k], resumed[k]) for k in whole)
+
+
+def torch_equal(a, b):
+    import torch
+    return torch.allclose(a.float(), b.float(), atol=1e-6)
