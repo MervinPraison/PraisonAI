@@ -27,31 +27,31 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Autonomy | 3 | 7 | 3080 |
 | ✅ Bots | 7 | 41 | 17456 |
 | ✅ Budget | 1 | 1 | 287 |
-| ✅ CLI | 5 | 125 | 40592 |
+| ✅ CLI | 5 | 125 | 40719 |
 | ✅ Chunking | 2 | 1 | 295 |
 | ✅ Citations | 2 | 1 | 202 |
 | ✅ Code Execution | 2 | 14 | 5052 |
 | ✅ Conditions | 1 | 3 | 1386 |
 | ✅ Configuration | 3 | 8 | 3440 |
-| ✅ Context Management | 16 | 37 | 14961 |
+| ✅ Context Management | 16 | 37 | 15059 |
 | ✅ Deep Research | 8 | 2 | 591 |
 | ✅ Display | 6 | 3 | 848 |
-| ✅ Embeddings | 6 | 23 | 2074 |
+| ✅ Embeddings | 6 | 23 | 2078 |
 | ✅ Evaluation | 1 | 9 | 3795 |
 | ✅ Events | 1 | 2 | 788 |
 | ✅ Execution | 3 | 5 | 1860 |
 | ✅ Failover | 2 | 1 | 576 |
 | ✅ Files | 2 | 7 | 2678 |
 | ✅ Flow | 1 | 3 | 811 |
-| ✅ Gateway | 7 | 105 | 41532 |
+| ✅ Gateway | 7 | 105 | 41811 |
 | ✅ Guardrails | 5 | 5 | 2967 |
-| ✅ Handoffs | 11 | 6 | 2883 |
-| ✅ Hooks | 2 | 9 | 5383 |
+| ✅ Handoffs | 11 | 6 | 2948 |
+| ✅ Hooks | 2 | 9 | 5389 |
 | ✅ Image | 1 | 11 | 1614 |
-| ✅ Knowledge | 4 | 17 | 5440 |
-| ✅ LLM | 3 | 19 | 7303 |
+| ✅ Knowledge | 4 | 17 | 5494 |
+| ✅ LLM | 3 | 19 | 7307 |
 | ✅ Loops | 4 | 5 | 1600 |
-| ✅ MCP | 1 | 68 | 17260 |
+| ✅ MCP | 1 | 68 | 17288 |
 | ✅ Memory | 6 | 17 | 6786 |
 | ✅ OCR | 2 | 1 | 237 |
 | ✅ Observability | 2 | 23 | 2869 |
@@ -66,22 +66,22 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ RAG | 5 | 14 | 2949 |
 | ✅ Realtime | 2 | 5 | 705 |
 | ✅ Reflection | 3 | 3 | 736 |
-| ✅ Retrieval | 2 | 4 | 893 |
+| ✅ Retrieval | 2 | 4 | 913 |
 | ✅ Routing | 1 | 2 | 430 |
 | ✅ Sandbox | 5 | 7 | 3719 |
 | ✅ Security | 1 | 3 | 3794 |
 | ✅ Sessions | 4 | 20 | 8630 |
-| ✅ Skills | 6 | 15 | 5841 |
+| ✅ Skills | 6 | 15 | 5881 |
 | ✅ Tasks | 2 | 10 | 3595 |
 | ✅ Telemetry | 1 | 2 | 681 |
 | ✅ Templates | 1 | 8 | 1803 |
-| ✅ Tools | 12 | 132 | 44868 |
+| ✅ Tools | 12 | 132 | 44872 |
 | ✅ Tracing | 3 | 2 | 139 |
 | ✅ Vector Store | 1 | 12 | 1219 |
 | ✅ Video | 2 | 11 | 1458 |
 | ✅ Vision | 2 | 1 | 329 |
 | ✅ Web | 3 | 10 | 2909 |
-| ✅ Workflows | 5 | 22 | 9663 |
+| ✅ Workflows | 5 | 22 | 9667 |
 
 ## Documentation Without Features
 
