@@ -63,6 +63,10 @@ def _dialog(monkeypatch, request, answers=("n",), via_sync=False):
                         lambda: (lambda **kw: Console(file=buf, width=200, no_color=True)))
     monkeypatch.setattr(backends, "_get_rich_panel", lambda: Panel)
     monkeypatch.setattr(backends, "_get_rich_prompt", lambda: fake)
+    # The real one builds a PermissionManager, which creates the default permissions
+    # directory and loads the persisted rules of whoever runs the suite. The scope hint is
+    # not what these tests are about; only its null/non-null branch is.
+    monkeypatch.setattr(backends, "_suggest_scope_pattern", lambda request: SHELLY)
     backend = ConsoleBackend()
     result = (backend.request_approval_sync(request) if via_sync
               else backend._prompt_user(request))
@@ -150,11 +154,23 @@ def test_control_probe_rich_does_eat_these_shapes():
 _STATIC_HOLES = {"risk_color"}
 
 
-def _markup_holes():
-    """(label, hole source) for every interpolation the dialog renders as markup."""
-    src = textwrap.dedent(inspect.getsource(ConsoleBackend._prompt_user))
+def _escapes(node):
+    """True when the interpolated expression is itself a call to ``escape``.
+
+    Deliberately structural. ``ast.get_source_segment`` on a ``FormattedValue`` returns the
+    whole enclosing f-string below Python 3.12 (PEP 701 changed how f-strings are parsed), so
+    searching the field's source for the word ``escape`` lets one escaped field vouch for
+    every bare sibling in the same literal -- the guard would pass silently on 3.10/3.11 CI.
+    """
+    value = node.value
+    func = value.func if isinstance(value, ast.Call) else None
+    return getattr(func, "id", getattr(func, "attr", None)) == "escape"
+
+
+def _markup_holes(src):
+    """(label, expression source, escaped) for every interpolation the dialog renders as markup."""
     found = []
-    for node in ast.walk(ast.parse(src)):
+    for node in ast.walk(ast.parse(textwrap.dedent(src))):
         if isinstance(node, (ast.Assign, ast.AugAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             names = {t.id for t in targets if isinstance(t, ast.Name)}
@@ -166,8 +182,13 @@ def _markup_holes():
         if label:
             for sub in ast.walk(node):
                 if isinstance(sub, ast.FormattedValue):
-                    found.append((label, ast.get_source_segment(src, sub) or ""))
+                    found.append((label, ast.unparse(sub.value), _escapes(sub)))
     return found
+
+
+def _bare_holes(src):
+    return sorted({expr for _, expr, escaped in _markup_holes(src)
+                   if not escaped and expr not in _STATIC_HOLES})
 
 
 def test_every_tool_supplied_hole_is_escaped():
@@ -176,8 +197,25 @@ def test_every_tool_supplied_hole_is_escaped():
     Not a site list -- every interpolation into the panel body or the menu is checked, so a
     new displayed field that skips escaping fails here.
     """
-    holes = _markup_holes()
+    src = inspect.getsource(ConsoleBackend._prompt_user)
+    holes = _markup_holes(src)
     assert len(holes) >= 6, f"the scan only saw {holes} -- it stopped covering the dialog"
-    bare = sorted({src.strip().strip("{}") for _, src in holes
-                   if "escape" not in src and src.strip().strip("{}") not in _STATIC_HOLES})
+    bare = _bare_holes(src)
     assert not bare, f"these interpolate tool-supplied text into markup unescaped: {bare}"
+
+
+def test_an_escaped_field_does_not_vouch_for_its_bare_sibling():
+    """The ratchet reads each field on its own, even where the parser merges them.
+
+    ``{escape(a)} {b}`` is one f-string; on Python < 3.12 both fields carry the same source
+    span, so only the AST says which one is actually escaped.
+    """
+    probe = '''
+        def _prompt_user(self, request):
+            console.print(f"[bold]Allow {escape(request.tool_name)}? "
+                          f"{request.agent_name} [{risk_color}]")
+'''
+    holes = _markup_holes(probe)
+    assert [expr for _, expr, _ in holes] == [
+        "escape(request.tool_name)", "request.agent_name", "risk_color"]
+    assert _bare_holes(probe) == ["request.agent_name"]
