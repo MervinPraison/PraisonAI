@@ -48,7 +48,8 @@ def test_unsloth_patches_grpo_at_import_without_patchfastrl():
     which rewrites every trl.trainer.*_trainer (GRPO and its vLLM path included).
     So the trainer's own import yields unsloth's GRPOTrainer with no call of ours."""
     torch = pytest.importorskip("torch")
-    if not torch.cuda.is_available():
+    cuda = getattr(torch, "cuda", None)  # CI installs a torch stub without .cuda
+    if cuda is None or not cuda.is_available():
         pytest.skip("unsloth's CUDA path only (on MLX PatchFastRL is a no-op)")
     pytest.importorskip("unsloth")
     trainer_mod._lazy_import_training_deps()
