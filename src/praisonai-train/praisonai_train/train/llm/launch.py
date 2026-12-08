@@ -35,6 +35,10 @@ class TrainingDepsMissing(ImportError):
     """The local fine-tuning stack (unsloth) is not installed."""
 
 
+# `task:` values that train a sentence-embedding model instead of a chat model.
+EMBEDDING_TASKS = frozenset({"embedding", "embeddings", "sentence-embedding"})
+
+
 def _bool_or_none(value) -> Optional[bool]:
     if value is None:
         return None
@@ -140,6 +144,8 @@ def wants_vision_trainer(config: Mapping,
 
 def trainer_invocation(config: Mapping) -> List[str]:
     """Arguments after ``python -u`` that start the right trainer for the model."""
+    if str(config.get("task") or "").lower() in EMBEDDING_TASKS:
+        return ["-m", "praisonai_train.train.embedding.trainer", "train"]
     if wants_vision_trainer(config):
         import praisonai_train
 
