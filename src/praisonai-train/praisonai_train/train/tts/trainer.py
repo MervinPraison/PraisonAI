@@ -154,7 +154,8 @@ class TTSTrainer:
         fast = self._fast = self._unsloth(fmt.native)
         if fast is not None:
             kw = {"model_name": name, "max_seq_length": int(cfg["max_seq_length"]),
-                  "load_in_4bit": bool(cfg["load_in_4bit"])}
+                  "load_in_4bit": bool(cfg["load_in_4bit"]),
+                  "full_finetuning": common.full_finetuning(cfg)}
             if fmt.native:
                 kw["auto_model"] = auto
             kw.update(passthrough_kwargs(cfg, fast.from_pretrained, "model_kwargs", kw))
@@ -215,9 +216,9 @@ class TTSTrainer:
 
     def _encode(self, rows, roles, ctx) -> List[dict]:
         cfg, fmt = self.config, self._format()
-        src = cfg["dataset"]
+        path = common.local_dataset_path(cfg)
         audio_dir = cfg.get("audio_dir") or (
-            os.path.dirname(os.path.abspath(src)) if isinstance(src, str) and os.path.isfile(src) else None)
+            os.path.dirname(os.path.abspath(path)) if path and os.path.isfile(path) else None)
         max_samples = float(cfg["max_audio_seconds"]) * ctx.sample_rate
         out = []
         for row in rows:

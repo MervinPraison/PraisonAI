@@ -76,6 +76,24 @@ def resolve_roles(column_names: Sequence[str], aliases: Mapping[str, Sequence[st
     return found
 
 
+def dataset_source(config: Mapping):
+    """(name, split) of ``dataset`` in any of its shapes: a string,
+    ``{name, split}`` or a list of those (the first entry; the CLI writes a
+    string as ``[{name: ...}]``). split is None when not given."""
+    src = config.get("dataset")
+    if isinstance(src, (list, tuple)):
+        src = src[0] if src else None
+    if isinstance(src, Mapping):
+        return src.get("name"), src.get("split")
+    return src, None
+
+
+def local_dataset_path(config: Mapping) -> Optional[str]:
+    """The local file or folder ``dataset`` names, or None (a hub id)."""
+    name, _ = dataset_source(config)
+    return str(name) if name is not None and os.path.exists(str(name)) else None
+
+
 def load_raw_dataset(config: Mapping):
     """The ``dataset`` source as a datasets.Dataset (hub id or local file).
 
@@ -83,11 +101,8 @@ def load_raw_dataset(config: Mapping):
     LLM trainer's form; the first entry is used). ``max_samples`` caps rows.
     """
     from datasets import load_dataset
-    src = config["dataset"]
-    if isinstance(src, list):  # [{name: ..., split: ...}] like the LLM trainer
-        src = src[0]
-    name = src.get("name") if isinstance(src, Mapping) else src
-    split = (src.get("split") if isinstance(src, Mapping) else None) or "train"
+    name, split = dataset_source(config)
+    split = split or "train"
     ext = os.path.splitext(str(name))[1].lower()
     if os.path.isfile(str(name)) and ext in LOCAL_DATA_EXTENSIONS:
         kind = {".jsonl": "json"}.get(ext, ext.lstrip("."))
@@ -119,6 +134,15 @@ def linear_layer_names(model) -> List[str]:
     names = {name.rsplit(".", 1)[-1] for name, mod in model.named_modules()
              if isinstance(mod, torch.nn.Linear)}
     return sorted(n for n in names - HEAD_NAMES if not n.isdigit())
+
+
+def full_finetuning(config: Mapping) -> bool:
+    """Whether every weight trains: ``full_finetuning`` when set, else True when
+    there is no LoRA (``lora_r`` unset or 0). unsloth freezes the base model
+    unless LoRA or full fine-tuning is chosen, so a run without LoRA must say so."""
+    if config.get("full_finetuning") is not None:
+        return bool(config["full_finetuning"])
+    return not int(config.get("lora_r") or 0)
 
 
 def lora_kwargs(config: Mapping, model=None) -> dict:

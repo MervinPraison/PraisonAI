@@ -279,14 +279,13 @@ class ImageTrainer:
     def load_dataset(self):
         """(train, held-out) lists of (PIL image, caption)."""
         cfg = self.config
-        src = cfg["dataset"]
-        if isinstance(src, str) and os.path.isdir(src):
-            rows, base = folder_rows(src), src
+        path = common.local_dataset_path(cfg)
+        if path and os.path.isdir(path):
+            rows, base = folder_rows(path), ""  # folder_rows already joins the folder
         else:
             ds = common.load_raw_dataset(cfg)
             rows = [dict(r) for r in ds]
-            base = os.path.dirname(os.path.abspath(src)) if isinstance(src, str) \
-                and os.path.isfile(src) else ""
+            base = os.path.dirname(os.path.abspath(path)) if path else ""
         if cfg.get("max_samples"):
             rows = rows[: int(cfg["max_samples"])]
         recs = [(open_image(v, base), c) for v, c in records(rows, cfg)]

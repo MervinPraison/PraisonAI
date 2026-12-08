@@ -229,7 +229,7 @@ class ClassificationTrainer:
             from praisonai_train.train.llm.model_compat import passthrough_kwargs
             kw = {"model_name": cfg["model_name"], "max_seq_length": int(cfg["max_seq_length"]),
                   "load_in_4bit": bool(cfg["load_in_4bit"]),
-                  "full_finetuning": not cfg.get("lora_r"), **task}
+                  "full_finetuning": common.full_finetuning(cfg), **task}
             kw.update(passthrough_kwargs(cfg, FastModel.from_pretrained, "model_kwargs", kw))
             model, tok = FastModel.from_pretrained(**kw)
         else:

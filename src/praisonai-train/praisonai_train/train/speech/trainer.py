@@ -48,6 +48,7 @@ import os
 from typing import Dict, List, Mapping, Optional, Sequence
 
 from praisonai_train.train import _st_common as common
+from praisonai_train.train._audio import load_waveform
 from praisonai_train.train import eval_metrics
 from praisonai_train.train.tasks import cli
 
@@ -96,24 +97,20 @@ def check_config(config: Mapping) -> None:
         raise ValueError("max_audio_seconds must be above 0.")
 
 
-def absolute_path(path, base_dir: str):
-    """A relative audio path from a local data file, read against that file's folder."""
-    if isinstance(path, str) and path and not os.path.isabs(path) and not os.path.exists(path):
-        return os.path.join(base_dir, path)
-    return path
-
-
 class SpeechCollator:
     """Pads audio features and transcripts; pads in labels are -100, and a
-    decoder start token every row begins with is dropped (the model adds it)."""
+    decoder start token every row begins with is dropped (the model adds it).
+    Features are cast to ``dtype`` (the model's: unsloth loads Whisper in bf16)."""
 
-    def __init__(self, processor, input_name: str, decoder_start_token_id=None):
+    def __init__(self, processor, input_name: str, decoder_start_token_id=None, dtype=None):
         self.processor, self.input_name = processor, input_name
-        self.start = decoder_start_token_id
+        self.start, self.dtype = decoder_start_token_id, dtype
 
     def __call__(self, features):
         batch = self.processor.feature_extractor.pad(
             [{self.input_name: f[self.input_name]} for f in features], return_tensors="pt")
+        if self.dtype is not None and batch[self.input_name].is_floating_point():
+            batch[self.input_name] = batch[self.input_name].to(self.dtype)
         labels = self.processor.tokenizer.pad(
             [{"input_ids": f["labels"]} for f in features], return_tensors="pt")
         ids = labels["input_ids"].masked_fill(labels["attention_mask"].ne(1), -100)
@@ -159,7 +156,8 @@ class SpeechTrainer:
             kw = {"model_name": cfg["model_name"], "load_in_4bit": False,
                   "auto_model": (transformers.WhisperForConditionalGeneration if whisper
                                  else AutoModelForSpeechSeq2Seq),
-                  "whisper_language": lang, "whisper_task": task}
+                  "whisper_language": lang, "whisper_task": task,
+                  "full_finetuning": common.full_finetuning(cfg)}
             kw.update(passthrough_kwargs(cfg, FastModel.from_pretrained, "model_kwargs", kw))
             model, processor = FastModel.from_pretrained(**kw)
             if cfg.get("lora_r"):
@@ -194,9 +192,9 @@ class SpeechTrainer:
     # -- data -------------------------------------------------------------
     def load_raw(self):
         from datasets import load_dataset
-        src = self.config["dataset"]
-        if isinstance(src, str) and os.path.isdir(src):
-            ds = load_dataset("audiofolder", data_dir=src, split="train")
+        path = common.local_dataset_path(self.config)
+        if path and os.path.isdir(path):
+            ds = load_dataset("audiofolder", data_dir=path, split="train")
             if self.config.get("max_samples"):
                 ds = ds.select(range(min(int(self.config["max_samples"]), len(ds))))
         else:
@@ -214,19 +212,19 @@ class SpeechTrainer:
         ds = self.load_raw()
         roles = resolve_columns(ds.column_names, cfg)
         a_col, t_col = roles["audio"], roles["text"]
-        src = cfg["dataset"]
-        if isinstance(src, str) and os.path.isfile(src) and not isinstance(ds.features[a_col], Audio):
-            base = os.path.dirname(os.path.abspath(src))
-            ds = ds.map(lambda r: {a_col: absolute_path(r[a_col], base)})
-        ds = ds.cast_column(a_col, Audio(sampling_rate=rate))
+        path = common.local_dataset_path(cfg)
+        base = os.path.dirname(os.path.abspath(path)) if path and os.path.isfile(path) else None
+        if isinstance(ds.features[a_col], Audio):
+            # decoded by load_waveform (soundfile + scipy): no FFmpeg/torchcodec needed
+            ds = ds.cast_column(a_col, Audio(decode=False))
         max_len = min(int(cfg["max_label_length"]),
                       int(getattr(self.model.config, "max_target_positions", 10 ** 6)))
 
         def prepare(row):
-            audio = row[a_col]
-            return {name: fe(audio["array"], sampling_rate=rate)[name][0],
+            wav = load_waveform(row[a_col], rate, base)
+            return {name: fe(wav, sampling_rate=rate)[name][0],
                     "labels": tok(str(row[t_col])).input_ids[:max_len],
-                    "text": str(row[t_col]), "seconds": len(audio["array"]) / rate}
+                    "text": str(row[t_col]), "seconds": len(wav) / rate}
 
         ds = ds.map(prepare, remove_columns=ds.column_names)
         before = len(ds)
@@ -293,7 +291,8 @@ class SpeechTrainer:
         trainer = Seq2SeqTrainer(
             model=self.model, args=Seq2SeqTrainingArguments(**args), train_dataset=train_ds,
             data_collator=SpeechCollator(self.processor, self.processor.feature_extractor
-                                         .model_input_names[0], start))
+                                         .model_input_names[0], start,
+                                         dtype=next(self.model.parameters()).dtype))
         trainer.train()
         if eval_ds is not None:
             report["tuned"], tuned_preds = self.score(eval_ds)

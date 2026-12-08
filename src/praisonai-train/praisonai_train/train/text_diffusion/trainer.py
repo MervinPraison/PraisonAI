@@ -117,7 +117,7 @@ def load_kwargs(config: Mapping, from_pretrained) -> dict:
           "max_seq_length": int(config["max_seq_length"]),
           "load_in_4bit": bool(config.get("load_in_4bit")),
           "load_in_8bit": bool(config.get("load_in_8bit")),
-          "full_finetuning": bool(config.get("full_finetuning")),
+          "full_finetuning": common.full_finetuning(config),
           "trust_remote_code": bool(config.get("trust_remote_code"))}
     if config.get("hf_token"):
         kw["token"] = config["hf_token"]
@@ -203,7 +203,7 @@ class TextDiffusionTrainer:
         cfg = self.config
         fast, _, _ = _unsloth()
         model, tokenizer = fast.from_pretrained(**load_kwargs(cfg, fast.from_pretrained))
-        if cfg.get("lora_r") and not cfg.get("full_finetuning"):
+        if cfg.get("lora_r") and not common.full_finetuning(cfg):
             model = fast.get_peft_model(model, **peft_kwargs(cfg))
         self.model, self.tokenizer = model, tokenizer
         return model, tokenizer

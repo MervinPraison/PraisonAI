@@ -61,14 +61,15 @@ embedding = [
     "peft>=0.18.0",
 ]
 # `task: speech`: Whisper / AutoModelForSpeechSeq2Seq on transformers (+ peft
-# for LoRA); unsloth (from [llm]) is used when present. datasets decodes and
-# resamples audio through torchcodec (it needs FFmpeg on the machine).
+# for LoRA); unsloth (from [llm]) is used when present. Audio is read with
+# soundfile and resampled with scipy (no FFmpeg / torchcodec needed).
 audio = [
     "transformers>=4.52.4",
     "datasets>=3.4.1",
     "peft>=0.18.0",
     "accelerate>=0.34.1",
-    "torchcodec>=0.4",
+    "soundfile>=0.12.1",
+    "scipy>=1.10",
 ]
 # `task: reranker`: CrossEncoder + CrossEncoderTrainer from sentence-transformers.
 reranker = [
