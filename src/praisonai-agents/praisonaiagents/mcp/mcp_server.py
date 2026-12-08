@@ -219,18 +219,22 @@ class ToolsMCPServer:
         from pydantic import Field
 
         signature = inspect.signature(func, eval_str=True)
-        params = [
-            param.replace(
-                name=f"field{param.name}",
-                annotation=Annotated[
-                    Any if param.annotation is param.empty else param.annotation,
-                    Field(alias=param.name),
-                ],
-            )
-            if param.name.startswith("_")
-            else param
-            for param in signature.parameters.values()
-        ]
+        taken = set(signature.parameters)
+        params = []
+        for param in signature.parameters.values():
+            if param.name.startswith("_"):
+                internal = f"field{param.name}"
+                while internal in taken:
+                    internal = f"field_{internal}"
+                taken.add(internal)
+                param = param.replace(
+                    name=internal,
+                    annotation=Annotated[
+                        Any if param.annotation is param.empty else param.annotation,
+                        Field(alias=param.name),
+                    ],
+                )
+            params.append(param)
         tool_wrapper.__signature__ = signature.replace(parameters=params)
         tool_wrapper.__annotations__ = {
             param.name: param.annotation for param in params if param.annotation is not param.empty

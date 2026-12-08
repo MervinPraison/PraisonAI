@@ -32,7 +32,9 @@ CALL_ARGUMENTS = {"domain": "example.com", "from": "7d"}
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("arguments", [{}, {"message": "pong"}, {"_id": "42"}])
+@pytest.mark.parametrize(
+    "arguments", [{}, {"message": "pong"}, {"_id": "42"}, {"_id": "42", "field_id": "7"}]
+)
 async def test_tools_mcp_server_registers_the_wrapped_tool_signature(arguments):
     pytest.importorskip("mcp")
     from praisonaiagents.mcp import MCP, ToolsMCPServer
