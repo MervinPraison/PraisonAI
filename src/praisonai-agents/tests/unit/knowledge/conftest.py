@@ -40,6 +40,18 @@ def _hashing_vector(text: str, dims: int = 1536):
 
 
 @pytest.fixture(autouse=True)
+def _isolated_knowledge_store(tmp_path, monkeypatch):
+    """Run each test from its own directory.
+
+    ``Knowledge()`` persists to ``<cwd>/.praisonai/knowledge/chroma``. Run from
+    the package checkout, that store outlived the run: vectors of one dimension
+    left there made later runs fail with "Collection expecting embedding with
+    dimension of 256, got 1536".
+    """
+    monkeypatch.chdir(tmp_path)
+
+
+@pytest.fixture(autouse=True)
 def _no_network_embeddings(monkeypatch, request):
     """Replace the embedding call for every test in this directory.
 

@@ -24,14 +24,6 @@ requires_knowledge = pytest.mark.skipif(
 
 
 @pytest.fixture(autouse=True)
-def _isolated_knowledge_store(tmp_path, monkeypatch):
-    """Knowledge() persists to <cwd>/.praisonai/knowledge/chroma. The 256-dim
-    stub vectors below would otherwise land in that shared store and make every
-    later real-embedding test fail with a dimension mismatch."""
-    monkeypatch.chdir(tmp_path)
-
-
-@pytest.fixture(autouse=True)
 def _offline_embeddings(monkeypatch):
     """Deterministic bag-of-words embeddings, so ingestion and search run offline.
 
@@ -82,10 +74,6 @@ def _make_knowledge_or_skip():
 
 
 @requires_knowledge
-@pytest.mark.live  # embeds every chunk through the configured provider:
-# a real network call. Unmarked, `pytest tests/unit` issued live embedding
-# requests and failed on any key lacking access to the default model. CI
-# sets PRAISONAI_LIVE_TESTS=0 (tests/conftest.py), so these skip there.
 class TestDirectoryIngestion:
     """Test that directories are properly processed and file contents stored."""
     
@@ -197,10 +185,6 @@ class TestDirectoryIngestion:
 
 
 @requires_knowledge
-@pytest.mark.live  # embeds every chunk through the configured provider:
-# a real network call. Unmarked, `pytest tests/unit` issued live embedding
-# requests and failed on any key lacking access to the default model. CI
-# sets PRAISONAI_LIVE_TESTS=0 (tests/conftest.py), so these skip there.
 class TestContextBuilderUsesText:
     """Test that context builder injects text, not paths."""
     
