@@ -830,7 +830,7 @@ class TrainModel:
 
         # Hugging Face token: required to publish. Checked up front so a long run
         # doesn't finish only to fail at the upload step. A cached login via
-        # `huggingface-cli login` is also accepted (downstream Hub calls use it),
+        # `hf auth login` is also accepted (downstream Hub calls use it),
         # so only fail when NEITHER an env token NOR a cached token is present.
         publishing = (
             self._flag(self.config.get("huggingface_save"))
@@ -840,7 +840,7 @@ class TrainModel:
         if publishing and not self._has_hf_credentials():
             raise ValueError(
                 "Publishing to Hugging Face is enabled but no credentials were found. "
-                "Run `huggingface-cli login` or `export HF_TOKEN=hf_...`. To train "
+                "Run `hf auth login` or `export HF_TOKEN=hf_...`. To train "
                 "without publishing, set huggingface_save: false."
             )
 
@@ -914,7 +914,7 @@ class TrainModel:
     @staticmethod
     def _has_hf_credentials():
         """True if a Hugging Face token is available via env OR a cached
-        `huggingface-cli login`. The Hub client accepts a cached token when
+        `hf auth login`. The Hub client accepts a cached token when
         ``token=None``, so preflight must not reject a valid cached login."""
         if os.getenv("HF_TOKEN") or os.getenv("HUGGING_FACE_HUB_TOKEN"):
             return True
@@ -1950,7 +1950,7 @@ class TrainModel:
         if status == 401:
             raise RuntimeError(
                 "Hugging Face rejected the token (401). It is invalid or expired — "
-                "run `huggingface-cli login` or `export HF_TOKEN=hf_...` with a valid "
+                "run `hf auth login` or `export HF_TOKEN=hf_...` with a valid "
                 "write token."
             ) from exc
         if status == 403:
