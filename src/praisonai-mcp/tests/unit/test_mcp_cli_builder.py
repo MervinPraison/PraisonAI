@@ -470,12 +470,13 @@ class TestMcpSyncSharedBuilder:
         assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
         assert _json_result(output) == {"synced_servers": ["api"], "failed_servers": [], "total_tools": 1}
 
-    @pytest.mark.parametrize("teardown_finishes,expected_synced,expected_failed", [
-        (True, ["srv1", "srv2"], []),
-        (False, [], ["srv1"]),
+    @pytest.mark.parametrize("teardown_finishes,json_mode,expected_synced,expected_failed,expected_unattempted", [
+        (True, True, ["srv1", "srv2"], [], []),
+        (False, True, [], ["srv1"], ["srv2"]),
+        (False, False, [], ["srv1"], ["srv2"]),
     ])
     def test_batch_sync_handles_pending_teardown_before_advancing(
-        self, teardown_finishes, expected_synced, expected_failed, monkeypatch, tmp_path
+        self, teardown_finishes, json_mode, expected_synced, expected_failed, expected_unattempted, monkeypatch, tmp_path
     ):
         import concurrent.futures
         from praisonai_code.cli.configuration import schema as schema_mod
@@ -486,10 +487,11 @@ class TestMcpSyncSharedBuilder:
         entered: list[str] = []
         servers = {
             "srv1": schema_mod.MCPRemoteConfig(url="https://srv1.example/mcp"),
+            "srv_off": schema_mod.MCPRemoteConfig(url="https://off.example/mcp", enabled=False),
             "srv2": schema_mod.MCPRemoteConfig(url="https://srv2.example/mcp"),
         }
         loader = MagicMock(load=MagicMock(return_value=types.SimpleNamespace(mcp=types.SimpleNamespace(servers=servers))))
-        output = _FakeOutput(json_mode=True)
+        output = _FakeOutput(json_mode=json_mode)
 
         def _from_config(entry, name=None):
             entered.append(name)
@@ -504,10 +506,7 @@ class TestMcpSyncSharedBuilder:
             m.http_stream_client = client
             m.get_tools = lambda: []
             m.to_openai_tool = lambda: []
-            def _shutdown():
-                if name == "srv1":
-                    return None
-            m.shutdown = _shutdown
+            m.shutdown = lambda: None
             return m
 
         monkeypatch.setattr(
@@ -532,7 +531,14 @@ class TestMcpSyncSharedBuilder:
 
         expected_trace = ["srv1", "wait_srv1", "srv2"] if teardown_finishes else ["srv1", "wait_srv1"]
         assert entered == expected_trace
-        assert _json_result(output) == {"synced_servers": expected_synced, "failed_servers": expected_failed, "total_tools": 0}
+        if json_mode:
+            expected_json = {"synced_servers": expected_synced, "failed_servers": expected_failed, "total_tools": 0}
+            if expected_unattempted:
+                expected_json["unattempted_servers"] = expected_unattempted
+            assert _json_result(output) == expected_json
+        else:
+            info_msgs = [m for kind, m in output.messages if kind == "info"]
+            assert any("Not attempted" in str(m) and "srv2" in str(m) and "srv_off" not in str(m) for m in info_msgs)
 
     @pytest.mark.parametrize("exc_cls,expect_raise", [(ValueError, False), (RuntimeError, True)])
     def test_sync_still_shuts_down_when_stdout_flush_fails(self, exc_cls, expect_raise, monkeypatch):

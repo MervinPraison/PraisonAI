@@ -360,6 +360,59 @@ class TestHTTPStreamClientTeardown:
             await ok_client._cleanup_contexts()
         assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
 
+        import httpx
+        caplog.clear()
+        redir_client = self._client(None)
+        redir_owner = redir_client._get_owner()
+
+        def _redirect_handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "DELETE":
+                return httpx.Response(303, headers={"Location": "https://api.example.com/done"})
+            return httpx.Response(404)
+
+        wrapped_factory = mod._wrap_httpx_factory_for_teardown(
+            lambda headers=None, timeout=None, auth=None: httpx.AsyncClient(
+                transport=httpx.MockTransport(_redirect_handler), follow_redirects=True
+            ),
+            redir_owner,
+        )
+        http_client = wrapped_factory()
+
+        async def _exit_redirect(self, *a):
+            async with http_client:
+                resp = await http_client.delete("https://api.example.com/mcp")
+                sdk_logger.warning(f"Session termination failed: {resp.status_code}")
+
+        redir_client._streams_context = type("_S", (), {"__aexit__": _exit_redirect})()
+        with caplog.at_level(logging.WARNING):
+            await redir_client._cleanup_contexts()
+        assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+    def test_wait_teardown_validates_timeout_and_preserves_pending_errors(self):
+        import concurrent.futures
+        with self._owner_loop() as owner:
+            client = self._client(owner)
+            fut = concurrent.futures.Future()
+            client._closed = True
+            client._close_future = fut
+            for bad_timeout in (-1, threading.TIMEOUT_MAX + 1, float("inf"), float("nan"), True):
+                with pytest.raises(ValueError):
+                    client.wait_teardown(timeout=bad_timeout)
+            assert client.teardown_pending
+
+            bad_future = type(
+                "_BadFuture",
+                (),
+                {"done": lambda self: False, "result": lambda self, timeout=None: (_ for _ in ()).throw(OverflowError("boom"))},
+            )()
+            client._close_future = bad_future
+            with pytest.raises(OverflowError):
+                client.wait_teardown(timeout=0.5)
+            assert client.teardown_pending
+            client._close_future = fut
+            fut.set_result(None)
+            assert client.wait_teardown(timeout=0.5) is True
+
     @staticmethod
     @contextmanager
     def _owner_loop():

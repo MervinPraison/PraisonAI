@@ -413,8 +413,9 @@ def mcp_sync(
     total_tools = 0
     synced_servers = []
     failed_servers = []
+    unattempted_servers = []
     
-    for srv in servers_to_sync:
+    for idx, srv in enumerate(servers_to_sync):
         srv_config = config.mcp.servers[srv]
         if not getattr(srv_config, "enabled", True):
             output.print_info(f"Skipping disabled server: {srv}")
@@ -482,7 +483,11 @@ def mcp_sync(
                     http_client = getattr(mcp, "http_stream_client", None)
                     if getattr(http_client, "teardown_pending", None) is True:
                         wait_fn = getattr(http_client, "wait_teardown", None)
-                        if not (callable(wait_fn) and wait_fn(timeout=timeout) is True):
+                        try:
+                            completed = callable(wait_fn) and wait_fn(timeout=timeout) is True
+                        except Exception:
+                            completed = False
+                        if not completed:
                             teardown_timed_out = True
         if teardown_timed_out:
             output.print_error(f"  Timed out waiting for {srv} teardown; stopping batch sync.")
@@ -491,15 +496,23 @@ def mcp_sync(
                 total_tools = max(0, total_tools - srv_tool_count)
             if srv not in failed_servers:
                 failed_servers.append(srv)
+            unattempted_servers = [
+                name
+                for name in servers_to_sync[idx + 1:]
+                if getattr(config.mcp.servers[name], "enabled", True)
+            ]
             break
     
     # Summary
     if output.is_json_mode:
-        output.print_json({
+        summary_payload = {
             "synced_servers": synced_servers,
             "failed_servers": failed_servers,
-            "total_tools": total_tools
-        })
+            "total_tools": total_tools,
+        }
+        if unattempted_servers:
+            summary_payload["unattempted_servers"] = unattempted_servers
+        output.print_json(summary_payload)
     else:
         if synced_servers:
             summary = f"{len(synced_servers)} server(s), {total_tools} tools total"
@@ -509,6 +522,8 @@ def mcp_sync(
                 output.print_success(f"Synced {summary}")
         if failed_servers:
             output.print_error(f"Failed to sync {len(failed_servers)} server(s): {', '.join(failed_servers)}")
+        if unattempted_servers:
+            output.print_info(f"Not attempted ({len(unattempted_servers)} server(s)): {', '.join(unattempted_servers)}")
     if failed_servers:
         raise typer.Exit(1)
 

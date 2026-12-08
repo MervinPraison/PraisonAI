@@ -10,6 +10,7 @@ import concurrent.futures
 import contextvars
 import inspect
 import logging
+import math
 import os
 import sys
 from praisonaiagents._logging import get_logger
@@ -189,7 +190,7 @@ def _wrap_httpx_factory_for_teardown(base_factory, owner):
         owner._delete_hook_installed = True
 
         async def _record_delete_status(response):
-            if getattr(response.request, "method", None) == "DELETE":
+            if _ACTIVE_TEARDOWN_OWNER.get() is owner:
                 owner._last_delete_status = response.status_code
 
         hooks = client.event_hooks
@@ -1052,19 +1053,29 @@ class HTTPStreamMCPClient:
 
     def wait_teardown(self, timeout: Optional[float] = None) -> bool:
         """Wait bounded time for an in-flight teardown on the owner loop; return True when done."""
+        wait_timeout = self._CLOSE_WAIT_TIMEOUT if timeout is None else timeout
+        if (
+            isinstance(wait_timeout, bool)
+            or not isinstance(wait_timeout, (int, float))
+            or not math.isfinite(wait_timeout)
+            or wait_timeout < 0
+            or wait_timeout > threading.TIMEOUT_MAX
+        ):
+            raise ValueError(f"Unsupported teardown timeout: {wait_timeout!r}")
         pending = self._pending_teardown_future()
         if pending is None:
             return True
         loop = getattr(self, "_loop", None)
         if loop is None or loop.is_closed() or not loop.is_running() or get_running_loop_or_none() is not None:
             return False
-        wait_timeout = self._CLOSE_WAIT_TIMEOUT if timeout is None else timeout
         try:
             pending.result(timeout=wait_timeout)
         except (TimeoutError, concurrent.futures.TimeoutError):
             return False
         except Exception:
-            return True
+            if not pending.done():
+                raise
+            return not self.teardown_pending
         return not self.teardown_pending
 
     def _wait_close_future(self, future):
