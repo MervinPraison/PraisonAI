@@ -1290,7 +1290,7 @@ def _load_scenarios_from_file(file_path: str, output) -> Optional[list]:
 def _register_sibling_commands() -> None:
     import importlib
 
-    for name in ("data", "benchmark", "serve", "remote", "run", "catalog"):
+    for name in ("data", "benchmark", "serve", "remote", "run", "catalog", "evaluate"):
         try:
             importlib.import_module(f"praisonai_train.cli.commands.{name}")
         except Exception:  # noqa: BLE001 - one bad command must not hide the rest
