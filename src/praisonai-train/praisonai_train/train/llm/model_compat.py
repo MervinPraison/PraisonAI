@@ -112,6 +112,38 @@ def unwrap_tokenizer(obj):
 OTHER_PRECISIONS = ("load_in_8bit", "load_in_16bit", "load_in_fp8", "full_finetuning")
 
 
+def gguf_load_kwargs(config: dict, flag, backend=None) -> dict:
+    """``gguf_file`` / ``gguf_packed`` for unsloth's from_pretrained, refusing
+    the combinations unsloth refuses (check_gguf_packed_request,
+    refuse_gguf_fast_inference, refuse_gguf_on_mlx) before any download."""
+    gguf_file, packed = config.get("gguf_file"), flag(config.get("gguf_packed"))
+    if packed and not gguf_file:
+        raise ValueError("gguf_packed: true needs gguf_file: <file>.gguf (the GGUF inside model_name).")
+    if not gguf_file:
+        return {}
+    if backend == "mlx":
+        raise ValueError("gguf_file does not load on Apple Silicon (MLX reads safetensors only); "
+                         "use the safetensors model_name, or train the GGUF on an NVIDIA GPU.")
+    refused = [k for k in ("fast_inference",) + (("full_finetuning", "load_in_fp8") if packed else ())
+               if flag(config.get(k))]
+    if refused:
+        raise ValueError(f"gguf_file{' with gguf_packed' if packed else ''} does not support "
+                         f"{', '.join(refused)}. Drop {' / '.join(refused)}"
+                         f"{', or drop gguf_packed to dequantize to 16-bit' if packed else ''}.")
+    return {"gguf_file": gguf_file, **({"gguf_packed": True} if packed else {})}
+
+
+def gguf_lora_problems(config: dict, flag) -> None:
+    """``gguf_lora: true`` exports the adapter itself; refuse what has none or needs a merged GGUF."""
+    if not flag(config.get("gguf_lora")):
+        return
+    if flag(config.get("full_finetuning")):
+        raise ValueError("gguf_lora: true exports a LoRA adapter; full_finetuning has none. Drop one.")
+    if flag(config.get("ollama_save")):
+        raise ValueError("gguf_lora: true writes an adapter GGUF, but ollama_save needs a merged "
+                         "model GGUF. Drop ollama_save, or gguf_lora.")
+
+
 def accepted_params(func, *, include_parent_init=False) -> frozenset:
     """Named parameters of ``func`` (empty when it only takes *args/**kwargs).
 

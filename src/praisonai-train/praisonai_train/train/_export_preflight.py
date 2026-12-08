@@ -41,6 +41,24 @@ _BF16_GGUF_RATIO = 1.07
 # Types llama.cpp's converter writes directly (no llama-quantize step needed).
 CONVERT_OUTTYPES = frozenset({"f32", "f16", "bf16", "q8_0"})
 ROUTES = ("unsloth", "direct")
+# Output types of unsloth's LoRA GGUF export (unsloth/save.py _LORA_GGUF_OUTTYPES,
+# llama.cpp convert_lora_to_gguf.py --outtype).
+LORA_GGUF_OUTTYPES = ("f32", "f16", "bf16", "q8_0", "auto")
+
+
+def lora_gguf_outtype(quant, route=None) -> str:
+    """Outtype for ``gguf_lora: true`` (unset = f16). unsloth swaps any other
+    type for f16 with only a warning; here it is refused."""
+    if isinstance(quant, (list, tuple)) and len(quant) == 1:
+        quant = quant[0]
+    out = str(quant or "f16").lower()
+    if out not in LORA_GGUF_OUTTYPES:
+        raise ValueError(f"quantization_method '{quant}' is not a LoRA GGUF type. With gguf_lora: "
+                         f"true choose one of: {', '.join(LORA_GGUF_OUTTYPES)} (default f16).")
+    if str(route or "").strip().lower() == "direct":
+        raise ValueError("gguf_route: direct converts a merged model; gguf_lora: true exports "
+                         "the adapter itself. Drop gguf_route.")
+    return out
 _UNLIMITED = 1 << 60  # cgroup v1 reports "no limit" as ~2^63
 
 
