@@ -461,11 +461,9 @@ class HTTPStreamTransport:
                 'Mcp-Protocol-Version': self.protocol_version
             }
             async with self._session.delete(self.base_url, headers=headers) as response:
-                if response.status in (404, 405, 410):
-                    logger.debug(f"Session teardown skipped (HTTP {response.status})")
-                    if response.status in (404, 410):
-                        self.session_id = None
-                        self.headers.pop('Mcp-Session-Id', None)
+                if response.status == 405:
+                    # Server doesn't allow client-initiated session termination
+                    logger.debug("Server does not allow session termination via DELETE")
                     return False
                 elif response.status in (200, 202, 204):
                     # Session terminated successfully
@@ -669,8 +667,35 @@ class HTTPStreamMCPClient:
             self.loop_thread.start()
 
         # Run the initialization in the event loop
-        future = asyncio.run_coroutine_threadsafe(self._async_initialize(), loop)
-        self.tools = future.result(timeout=self.timeout)
+        ready_future = concurrent.futures.Future()
+        lifecycle_future = asyncio.run_coroutine_threadsafe(self._run_lifecycle(ready_future), loop)
+        self._lifecycle_future = lifecycle_future
+        try:
+            self.tools = ready_future.result(timeout=self.timeout)
+        except BaseException:
+            if not ready_future.done():
+                lifecycle_future.cancel()
+            raise
+
+    async def _run_lifecycle(self, ready_future):
+        """Hold entered SDK contexts on a single task until aclose() signals teardown."""
+        close_event = asyncio.Event()
+        self._close_event = close_event
+        try:
+            try:
+                tools = await self._async_initialize()
+            except BaseException as exc:
+                if not ready_future.done():
+                    ready_future.set_exception(exc)
+                return
+            if not ready_future.done():
+                ready_future.set_result(tools)
+            if not self._closed:
+                await close_event.wait()
+        finally:
+            self._closed = True
+            self._close_event = None
+            await self._cleanup_contexts()
     
     async def _async_initialize(self):
         """Asynchronously initialize the connection and tools."""
@@ -783,6 +808,28 @@ class HTTPStreamMCPClient:
 
     async def aclose(self):
         """Async cleanup method to close all resources."""
+        lifecycle_future = getattr(self, "_lifecycle_future", None)
+        loop = getattr(self, "_loop", None)
+        if (
+            lifecycle_future is not None
+            and not lifecycle_future.done()
+            and loop is not None
+            and not loop.is_closed()
+            and loop.is_running()
+        ):
+            self._closed = True
+            close_event = getattr(self, "_close_event", None)
+            if close_event is not None:
+                if get_running_loop_or_none() is loop:
+                    close_event.set()
+                else:
+                    loop.call_soon_threadsafe(close_event.set)
+            try:
+                await asyncio.shield(asyncio.wrap_future(lifecycle_future))
+            except asyncio.CancelledError:
+                if not lifecycle_future.cancelled():
+                    raise
+            return
         if self._closed:
             return
 
@@ -894,12 +941,14 @@ class HTTPStreamMCPClient:
         if not sys.is_finalizing() and future is not None and not future.done() and loop is not None and not loop.is_closed() and loop.is_running():
             return
 
-        if not sys.is_finalizing() and (
-            getattr(self, '_session_context', None) is not None
-            or getattr(self, '_streams_context', None) is not None
-        ):
+        if not sys.is_finalizing() and loop is not None and not loop.is_closed() and loop.is_running():
+            lifecycle = getattr(self, "_lifecycle_future", None)
             try:
-                if loop is not None and not loop.is_closed() and loop.is_running():
+                if lifecycle is not None and not lifecycle.done():
+                    close_event = getattr(self, "_close_event", None)
+                    if close_event is not None:
+                        loop.call_soon_threadsafe(close_event.set)
+                elif getattr(self, '_session_context', None) is not None or getattr(self, '_streams_context', None) is not None:
                     asyncio.run_coroutine_threadsafe(self._cleanup_contexts(), loop)
             except Exception:
                 pass

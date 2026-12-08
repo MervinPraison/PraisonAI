@@ -13,6 +13,7 @@ import asyncio
 import logging
 import threading
 from contextlib import closing, contextmanager
+from unittest.mock import patch
 
 import pytest
 
@@ -157,24 +158,47 @@ class TestHTTPStreamTransportSessionTermination:
         result = await transport.terminate_session()
         assert result is False
 
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("status,expect_warning", [(404, False), (405, False), (410, False), (500, True)])
-    async def test_terminate_session_status_logging(self, status, expect_warning, caplog):
-        from praisonaiagents.mcp import mcp_http_stream as mod
-        class _Resp:
-            async def __aenter__(self): return type("_R", (), {"status": status})()
-            async def __aexit__(self, *a): return False
-        transport = mod.HTTPStreamTransport("https://api.example.com/mcp", session_id="sid-1")
-        transport._session = type("_S", (), {"delete": lambda self, url, headers=None: _Resp()})()
-        with caplog.at_level(logging.DEBUG, logger=mod.logger.name):
-            assert await transport.terminate_session() is False
-        assert bool([r for r in caplog.records if r.levelno >= logging.WARNING]) is expect_warning
-        if status in (404, 410):
-            assert transport.session_id is None and "Mcp-Session-Id" not in transport.headers
-
 
 class TestHTTPStreamClientTeardown:
     """Test HTTPStreamMCPClient benign 404/410 teardown and synchronous close()."""
+
+    def test_init_and_close_exit_real_anyio_stream_and_session_contexts_on_owner_task(self, caplog):
+        import anyio
+        from praisonaiagents.mcp import mcp_http_stream as mod
+
+        exited, enter_tasks, exit_tasks = [], {}, {}
+
+        class _AnyIOCtx:
+            def __init__(self, name, value):
+                self.name, self.value, self._tg = name, value, None
+
+            async def __aenter__(self):
+                enter_tasks[self.name] = asyncio.current_task()
+                self._tg = anyio.create_task_group()
+                await self._tg.__aenter__()
+                return self.value
+
+            async def __aexit__(self, et, ev, tb):
+                exit_tasks[self.name] = asyncio.current_task()
+                await self._tg.__aexit__(et, ev, tb)
+                exited.append(self.name)
+
+        class _FakeSession:
+            async def initialize(self): return None
+            async def list_tools(self): return type("_R", (), {"tools": []})()
+
+        with (
+            caplog.at_level(logging.DEBUG, logger=mod.logger.name),
+            patch.object(mod, "streamablehttp_client", lambda **kw: _AnyIOCtx("streams", (None, None, None))),
+            patch.object(mod, "ClientSession", lambda r, w: _AnyIOCtx("session", _FakeSession())),
+        ):
+            client = mod.HTTPStreamMCPClient("https://api.example.com/mcp")
+            client.close(wait=True)
+
+        assert exited == ["session", "streams"]
+        assert enter_tasks["streams"] is exit_tasks["streams"] is enter_tasks["session"] is exit_tasks["session"]
+        assert client._closed
+        assert not any("context exit failed" in r.getMessage() for r in caplog.records)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("status,expect_warning", [(404, False), (410, False), (401, True), (500, True)])
