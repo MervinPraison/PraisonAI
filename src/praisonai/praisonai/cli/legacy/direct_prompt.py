@@ -1333,7 +1333,7 @@ Now, {final_instruction.lower()}:"""
                 }
                 print(json.dumps(metrics_out))
             except Exception as exc:
-                print(f"[metrics-json] warning: could not extract metrics: {exc}", file=sys.stderr)
+                print(f"\\[metrics-json] warning: could not extract metrics: {exc}", file=sys.stderr)
                 # CRITICAL: Always emit JSON when --metrics-json is set
                 print(json.dumps({"cost_usd": 0.0, "tokens_in": 0, "tokens_out": 0, "model": "unknown", "request_count": 0}))
         
