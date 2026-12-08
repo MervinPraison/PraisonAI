@@ -47,6 +47,20 @@ def test_explicit_labels_are_kept():
     assert [r["label"] for r in rows] == [0.0, 0.5]
 
 
+@pytest.mark.parametrize("label", ["invalid", "nan", "inf", -0.5, 1.5])
+def test_bce_rejects_invalid_labels(label):
+    with pytest.raises(ValueError, match="Invalid label on row 1.*between 0 and 1"):
+        rr.to_labelled_rows([{"query": "q", "passage": "p", "label": label}])
+
+
+def test_listwise_keeps_finite_nonnegative_grades():
+    rows = [{"query": "q", "passage": "p", "label": "3"}]
+    assert rr.to_labelled_rows(rows, loss="lambda")[0]["label"] == 3.0
+    rows[0]["label"] = -1
+    with pytest.raises(ValueError, match="Invalid label on row 1.*nonnegative"):
+        rr.to_labelled_rows(rows, loss="listnet")
+
+
 def test_random_negatives_never_reuse_a_passage_of_the_same_query():
     src = [{"query": f"q{i}", "passage": f"p{i}"} for i in range(6)]
     src.append({"query": "q0", "passage": "p1"})  # q0 already pairs with p1
@@ -74,6 +88,67 @@ def test_eval_samples_and_listwise_rows_group_by_query():
                        {"query": "b", "positive": ["y"], "negative": []}]
     lw = rr.listwise_rows(rr.to_labelled_rows(src[:1]))
     assert lw == [{"query": "a", "docs": ["x", "z"], "labels": [1.0, 0.0]}]
+
+
+def test_load_dataset_splits_whole_queries_before_sampling(monkeypatch):
+    Dataset = pytest.importorskip("datasets").Dataset
+    rows = [{"query": f"q{i}", "passage": f"q{i}:p{label}", "label": label}
+            for i in range(8) for label in (0, 1)]
+    monkeypatch.setattr(rr.common, "load_raw_dataset", lambda config: Dataset.from_list(rows))
+    trainer = rr.RerankerTrainer(config={
+        "model_name": "m", "dataset": "d", "eval_size": 0.25,
+        "negatives_per_query": 1, "eval_negatives": 1,
+    })
+
+    train, evaluation = trainer.load_dataset()
+
+    train_queries = set(train["query"])
+    eval_queries = {row["query"] for row in evaluation}
+    assert len(train_queries) == 6 and len(eval_queries) == 2
+    assert train_queries.isdisjoint(eval_queries)
+    assert all(row["passage"].split(":")[0] in train_queries for row in train)
+    assert all(doc.split(":")[0] in eval_queries for row in evaluation
+               for doc in row["positive"] + row["negative"])
+
+
+def test_load_dataset_keeps_unlabelled_positives_in_mixed_data(monkeypatch):
+    Dataset = pytest.importorskip("datasets").Dataset
+    rows = [{"query": "q", "passage": "p", "label": None},
+            {"query": "q", "passage": "n", "label": 0}]
+    monkeypatch.setattr(rr.common, "load_raw_dataset", lambda config: Dataset.from_list(rows))
+    trainer = rr.RerankerTrainer(config={"model_name": "m", "dataset": "d", "eval_size": 0})
+
+    train, evaluation = trainer.load_dataset()
+
+    assert list(train["label"]) == [1.0, 0.0]
+    assert evaluation is None
+
+
+def test_load_dataset_skips_held_out_queries_without_negatives(monkeypatch):
+    Dataset = pytest.importorskip("datasets").Dataset
+    rows = [{"query": f"q{i}", "passage": f"p{i}"} for i in range(3)]
+    monkeypatch.setattr(rr.common, "load_raw_dataset", lambda config: Dataset.from_list(rows))
+    trainer = rr.RerankerTrainer(config={
+        "model_name": "m", "dataset": "d", "eval_size": 1, "negatives_per_query": 1,
+    })
+
+    train, evaluation = trainer.load_dataset()
+
+    assert len(train) == 4
+    assert evaluation is None
+
+
+@pytest.mark.parametrize("loss", ["bce", "listnet"])
+def test_load_dataset_rejects_positive_only_training(monkeypatch, loss):
+    Dataset = pytest.importorskip("datasets").Dataset
+    rows = [{"query": "q1", "passage": "p1"}, {"query": "q2", "passage": "p2"}]
+    monkeypatch.setattr(rr.common, "load_raw_dataset", lambda config: Dataset.from_list(rows))
+    trainer = rr.RerankerTrainer(config={
+        "model_name": "m", "dataset": "d", "eval_size": 0, "loss": loss,
+    })
+
+    with pytest.raises(ValueError, match="negatives_per_query"):
+        trainer.load_dataset()
 
 
 def test_config_errors():
@@ -168,12 +243,18 @@ def test_tiny_real_training_run_writes_model_and_eval(tmp_path, monkeypatch, ext
     if extra.get("lora_r"):
         pytest.importorskip("peft")
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+
+    def unexpected_push(*args, **kwargs):
+        pytest.fail("push_to_hub=False must keep the model local")
+
+    monkeypatch.setattr(st.CrossEncoder, "push_to_hub", unexpected_push)
     base, data = _tiny_bert(tmp_path)
     out = tmp_path / "out"
     t = rr.RerankerTrainer(config={
         "model_name": str(base), "dataset": str(data), "max_steps": 3,
         "per_device_train_batch_size": 8, "eval_size": 0.2, "output_dir": str(out),
-        "max_seq_length": 16, "negatives_per_query": 2, "eval_negatives": 4, **extra})
+        "max_seq_length": 16, "negatives_per_query": 2, "eval_negatives": 4,
+        "hf_model_name": "test/local-only", "push_to_hub": False, **extra})
     report = t.train()
     # 24 train pairs: 24 positives + 24 hard + 48 random negatives (or 24 lists).
     assert report["train_rows"] == (24 if extra.get("loss") else 96)
