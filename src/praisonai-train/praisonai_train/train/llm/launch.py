@@ -37,7 +37,17 @@ class TrainingDepsMissing(ImportError):
 
 # `task:` values that train a sentence-embedding model instead of a chat model.
 EMBEDDING_TASKS = frozenset({"embedding", "embeddings", "sentence-embedding"})
+# `task:` values that train a reranker (cross-encoder).
+RERANKER_TASKS = frozenset({"reranker", "rerank", "cross-encoder", "crossencoder"})
 _EMBEDDING_TRAINER = "praisonai_train.train.embedding.trainer"
+# `task:` value -> trainer module run with `python -m <module> train`.
+TASK_MODULES = {
+    **{t: _EMBEDDING_TRAINER for t in EMBEDDING_TASKS},
+    **{t: "praisonai_train.train.reranker.trainer" for t in RERANKER_TASKS},
+}
+# Task trainers that run on plain sentence-transformers, so unsloth is not
+# required where they run (the embedding trainer uses it when present).
+_NO_UNSLOTH_TASKS = EMBEDDING_TASKS | RERANKER_TASKS
 
 
 def _bool_or_none(value) -> Optional[bool]:
@@ -143,10 +153,15 @@ def wants_vision_trainer(config: Mapping,
     return is_image_model_config(model_config)
 
 
+def _task(config: Mapping) -> str:
+    return str(config.get("task") or "").strip().lower()
+
+
 def trainer_invocation(config: Mapping) -> List[str]:
     """Arguments after ``python -u`` that start the right trainer for the model."""
-    if str(config.get("task") or "").lower() in EMBEDDING_TASKS:
-        return ["-m", _EMBEDDING_TRAINER, "train"]
+    module = TASK_MODULES.get(_task(config))
+    if module:
+        return ["-m", module, "train"]
     if wants_vision_trainer(config):
         import praisonai_train
 
@@ -220,10 +235,9 @@ def launch(config: Mapping) -> None:
     """
     invocation = trainer_invocation(config)
     env = {**os.environ, "PYTHONUNBUFFERED": "1"}
-    if invocation[:2] == ["-m", _EMBEDDING_TRAINER]:
+    if _task(config) in _NO_UNSLOTH_TASKS:
         _stream([sys.executable, "-u", *invocation], env)
         return
-
     conda_cmd = ["conda", "run", "--no-capture-output", "--name", _CONDA_ENV,
                  "python", "-u", *invocation]
     if importlib.util.find_spec("unsloth") is None:
