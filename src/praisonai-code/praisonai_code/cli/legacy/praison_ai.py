@@ -697,9 +697,15 @@ class PraisonAI:
             return
 
         if args.command == 'train':
+            if 'init' in sys.argv:
+                # `train init` installs the training environment, so it must run
+                # before the dependency check that exists to point people at it.
+                _get_setup_conda_env_main()()
+                print("All packages installed")
+                return
             if not TRAIN_AVAILABLE:
                 print("[red]ERROR: Training dependencies not installed. Install with:[/red]")
-                print("\npip install \"praisonai[train]\"")
+                print("\npip install \"praisonai\\[train]\"")
                 print("Or run: praisonai train init\n")
                 sys.exit(1)
             config_yaml_destination = os.path.join(os.getcwd(), 'config.yaml')
@@ -735,12 +741,6 @@ class PraisonAI:
                 config["huggingface_save"] = "true"
             if args.ollama:
                 config["ollama_save"] = "true"
-
-            if 'init' in sys.argv:
-                setup_conda_main = _get_setup_conda_env_main()
-                setup_conda_main()
-                print("All packages installed")
-                return
 
             # Check if conda is available and environment exists
             conda_available = True
@@ -1127,9 +1127,13 @@ class PraisonAI:
                 sys.exit(0)
 
             elif args.command == 'train':
+                if 'init' in sys.argv:
+                    _get_setup_conda_env_main()()
+                    print("All packages installed")
+                    sys.exit(0)
                 if not TRAIN_AVAILABLE:
                     print("[red]ERROR: Training dependencies not installed. Install with:[/red]")
-                    print("\npip install \"praisonai[train]\"")
+                    print("\npip install \"praisonai\\[train]\"")
                     print("Or run: praisonai train init\n")
                     sys.exit(1)
                 package_root = os.path.dirname(os.path.abspath(__file__))

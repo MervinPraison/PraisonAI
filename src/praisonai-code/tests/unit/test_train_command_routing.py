@@ -150,3 +150,37 @@ def test_the_trainer_module_follows_the_installed_package(
 
     assert calls["train_argv"] is not None
     assert expected in calls["train_argv"], calls["train_argv"]
+
+
+def test_train_init_runs_the_installer_when_train_deps_are_missing(
+    monkeypatch, tmp_path, capsys
+):
+    """The hint says `praisonai train init`; it must work when deps are absent.
+
+    It used to sit after the TRAIN_AVAILABLE exit, so the very state that
+    prints the hint made the command unreachable.
+    """
+    pa = _load_module()
+    try:
+        from praisonai_code._wrapper_bridge import import_wrapper_module
+        import_wrapper_module("praisonai.cli.legacy.dispatch.argparse_builder")
+    except ImportError as exc:  # pragma: no cover
+        pytest.skip(f"wrapper argparse builder unavailable: {exc}")
+
+    ran = []
+    monkeypatch.setattr(pa, "TRAIN_AVAILABLE", False)
+    monkeypatch.setattr(pa, "_get_setup_conda_env_main", lambda: (lambda: ran.append(1)))
+    monkeypatch.setattr(pa.PraisonAI, "handle_direct_prompt",
+                        lambda self, *a, **k: "PROMPTED")
+    import sys as _sys
+    monkeypatch.setattr(_sys, "argv", ["praisonai", "train", "init"])
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    try:
+        pa.PraisonAI().main()
+    except SystemExit as exc:
+        assert not exc.code
+
+    assert ran == [1]
+    assert "Training dependencies not installed" not in capsys.readouterr().out

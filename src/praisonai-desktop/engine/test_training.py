@@ -101,6 +101,30 @@ class ParseMetric(unittest.TestCase):
         got = training.parse_metric("{'loss': 8.6e-05, 'learning_rate': 1e-4, 'epoch': 2.0}")
         self.assertAlmostEqual(got["loss"], 8.6e-05)
 
+    def test_transformers_4x_line_with_extra_keys(self):
+        got = training.parse_metric(
+            "{'loss': 1.8353, 'grad_norm': 0.9, 'learning_rate': 0.00019, "
+            "'epoch': 0.0123}")
+        self.assertEqual(got, {"loss": 1.8353, "learning_rate": 0.00019,
+                               "epoch": 0.0123})
+
+    def test_transformers_5x_quoted_numbers(self):
+        got = training.parse_metric(
+            "{'loss': '2.551e-05', 'grad_norm': '0.001067', "
+            "'learning_rate': '5.865e-05', 'epoch': '0.7343'}")
+        self.assertEqual(got, {"loss": 2.551e-05, "learning_rate": 5.865e-05,
+                               "epoch": 0.7343})
+
+    def test_keys_in_any_order_and_prefix_noise(self):
+        got = training.parse_metric(
+            "  3%|3 | 4/120 [00:09] {'epoch': '0.5', 'learning_rate': '1e-4', "
+            "'mean_token_accuracy': '0.8', 'loss': '1.5'}")
+        self.assertEqual(got, {"loss": 1.5, "learning_rate": 1e-4, "epoch": 0.5})
+
+    def test_eval_line_without_loss_is_none(self):
+        self.assertIsNone(training.parse_metric(
+            "{'eval_loss': '1.2', 'epoch': '1.0'}"))
+
     def test_a_partial_line_is_not_a_partial_metric(self):
         # A dict without learning_rate must yield nothing rather than a metric
         # with a missing field, which would plot as a hole or a zero.

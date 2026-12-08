@@ -582,7 +582,7 @@ body.studio .inner.studio-wrap{max-width:52rem}
             <div class="tf">
               <label for="tModel">Base model</label>
               <input id="tModel" name="model_name" required
-                     value="unsloth/Meta-Llama-3.1-8B-Instruct-bnb-4bit"/>
+                     value="unsloth/Qwen3.5-4B"/>
               <span class="hint">A Hugging Face id.</span>
             </div>
             <div class="tf">
@@ -674,6 +674,23 @@ body.studio .inner.studio-wrap{max-width:52rem}
                 <select id="tQuant" name="load_in_4bit">
                   <option value="true" selected>Yes — fits a consumer GPU</option>
                   <option value="false">No — full precision</option>
+                </select>
+              </div>
+              <div class="tf">
+                <label for="tDtype">Precision (dtype)</label>
+                <select id="tDtype" name="dtype">
+                  <option value="" selected>Auto</option>
+                  <option value="bfloat16">bfloat16</option>
+                  <option value="float16">float16</option>
+                </select>
+              </div>
+              <div class="tf">
+                <label for="tOptim">Optimiser</label>
+                <select id="tOptim" name="optim">
+                  <option value="adamw_8bit" selected>adamw_8bit</option>
+                  <option value="adamw_torch">adamw_torch</option>
+                  <option value="paged_adamw_8bit">paged_adamw_8bit</option>
+                  <option value="adafactor">adafactor</option>
                 </select>
               </div>
               <div class="tf">
@@ -3308,6 +3325,9 @@ function trainConfig(){
     // bare id here is the shape mismatch that would fail an hour into a run.
     dataset:[{name:get('dataset'),split_type:get('split_type')||'train'}],
     train:true, ollama_save:false, huggingface_save:false};
+  const dtype=get('dtype');
+  if(dtype) config.dtype=dtype;            // omitted = let unsloth choose
+  config.optim=get('optim')||'adamw_8bit';
   const steps=num('max_steps',0);
   if(steps>0) config.max_steps=steps;   // omitted, not zero: 0 means "no cap"
 
