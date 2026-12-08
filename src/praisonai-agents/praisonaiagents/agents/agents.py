@@ -1180,10 +1180,15 @@ class AgentTeam(SpawnAnnounceProtocol):
             # Propagate autonomy config to agents that don't already have it
             if self._autonomy is not None and self._autonomy is not False:
                 if not agent.autonomy_enabled:
-                    agent._init_autonomy(
-                        self._autonomy,
-                        verification_hooks=getattr(agent, "_verification_hooks", None),
-                    )
+                    retained_hooks = getattr(agent, "_verification_hooks", None)
+                    agent._init_autonomy(self._autonomy)
+                    if retained_hooks:
+                        # Keep agent hooks first and run each shared instance once.
+                        hooks_by_identity = {
+                            id(hook): hook
+                            for hook in (*retained_hooks, *agent._verification_hooks)
+                        }
+                        agent._verification_hooks = list(hooks_by_identity.values())
 
         self.agents: List[Agent] = agents
         self.tasks: Dict[int, Task] = {}

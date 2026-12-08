@@ -129,6 +129,36 @@ def test_team_autonomy_keeps_agent_verification_hooks():
     assert clone.autonomy_enabled is True
 
 
+@pytest.mark.parametrize("as_dict", [False, True], ids=["config", "dict"])
+def test_team_autonomy_combines_agent_and_team_verification_hooks(as_dict):
+    seen = []
+
+    class Hook:
+        def __init__(self, name, success):
+            self.name = name
+            self.success = success
+
+        def run(self):
+            seen.append(self)
+            return {"success": self.success}
+
+    agent_hook = Hook("agent-check", True)
+    shared_hook = Hook("shared-check", True)
+    team_hook = Hook("team-check", False)
+    agent = _disabled_agent_with_hook(agent_hook)
+    agent.add_verification(shared_hook)
+    settings = {"verification_hooks": [shared_hook, team_hook]}
+    autonomy = settings if as_dict else AutonomyConfig(**settings)
+
+    AgentTeam(agents=[agent], tasks=[Task(description="t", agent=agent)], autonomy=autonomy)
+
+    for candidate in (agent, agent.clone_for_channel()):
+        seen.clear()
+        feedback = candidate._verification_gate("done", 1)
+        assert feedback is not None and "[FAIL] team-check" in feedback
+        assert seen == [agent_hook, shared_hook, team_hook]
+
+
 def test_enabled_full_auto_is_unchanged():
     agent = Agent(name="a", instructions="x", autonomy=AutonomyConfig(level="full_auto"))
 
