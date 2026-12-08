@@ -57,7 +57,8 @@ from typing import Dict, List, Mapping, Optional
 
 from praisonai_train.train import _st_common as common
 from praisonai_train.train.llm.eval import build_report, evaluate, split_example
-from praisonai_train.train.llm.model_compat import (TrainedPromptTokenizer, passthrough_kwargs,
+from praisonai_train.train.llm.model_compat import (TrainedPromptTokenizer, accepted_params,
+                                                    passthrough_kwargs,
                                                     warmup_kwargs)
 from praisonai_train.train.tasks import cli
 
@@ -140,10 +141,12 @@ def peft_kwargs(config: Mapping) -> dict:
     return kw
 
 
-def training_args(config: Mapping, config_cls) -> dict:
-    """``DiffusionConfig`` keyword arguments: the run settings, then any of its
-    fields set at the top level (``diffusion_*``), then ``training_kwargs``."""
+def training_args(config: Mapping, config_cls, timeline=None) -> dict:
+    """``DiffusionConfig`` keyword arguments: the run settings (checkpoints in
+    the ``timeline``'s folder), then any of its fields set at the top level
+    (``diffusion_*``), then ``training_kwargs``."""
     kw = {"output_dir": config["output_dir"],
+          "save_strategy": "no",
           "per_device_train_batch_size": int(config["per_device_train_batch_size"]),
           "gradient_accumulation_steps": int(config["gradient_accumulation_steps"]),
           "num_train_epochs": float(config["num_train_epochs"]),
@@ -152,9 +155,12 @@ def training_args(config: Mapping, config_cls) -> dict:
           "logging_steps": int(config["logging_steps"]),
           "seed": int(config["seed"]),
           "max_length": int(config["max_seq_length"]),
-          "save_strategy": "no",
           "report_to": "none",
-          "push_to_hub": False}  # push_if_asked pushes the final model once
+          "push_to_hub": False}  # the timeline pushes the final model once
+    if timeline is not None:
+        known = accepted_params(config_cls, include_parent_init=True)
+        kw.update({k: v for k, v in common.checkpoint_args(timeline, config).items()
+                   if k in known})
     kw.update(warmup_kwargs(config_cls, config.get("warmup_ratio")))
     kw.update(passthrough_kwargs(config, config_cls, "training_kwargs", kw))
     return kw
@@ -253,6 +259,9 @@ class TextDiffusionTrainer:
     # -- run --------------------------------------------------------------
     def train(self):
         cfg = self.config
+        tl = common.open_timeline(cfg)
+        if tl.finished:
+            return common.finish(tl, cfg)
         _, trainer_cls, config_cls = _unsloth()
         if self.model is None:
             self.load_model()
@@ -261,24 +270,25 @@ class TextDiffusionTrainer:
         report = {"model": cfg["model_name"], "task": "text-diffusion",
                   "train_rows": len(train_ds), "eval_rows": len(examples),
                   "skipped_rows": self.skipped_rows}
-        results = {}
-        if examples:
-            results["base"] = self.score(examples)
-        trainer = trainer_cls(model=self.model, args=config_cls(**training_args(cfg, config_cls)),
+        trainer = trainer_cls(model=self.model,
+                              args=config_cls(**training_args(cfg, config_cls, tl)),
                               train_dataset=train_ds, processing_class=self.tokenizer)
-        trainer.train()
-        if examples:
-            results["tuned"] = self.score(examples)
-            report.update(build_report(examples, results, source="held-out"))
-            report["base"] = results["base"]["aggregate"]
-            report["tuned"] = results["tuned"]["aggregate"]
-        out = common.output_dir(cfg)
-        self.model.save_pretrained(out)
-        self.tokenizer.save_pretrained(out)
-        common.write_report(out, report)
-        common.print_report(report, ("exact_match", "token_f1", "cer"))
-        common.push_if_asked(self.model, cfg)
-        return report
+
+        def finalize(rep):
+            results = {"base": rep.pop("base"), "tuned": rep.pop("tuned")}
+            rep.update(build_report(examples, results, source="held-out"))
+            rep["base"] = results["base"]["aggregate"]
+            rep["tuned"] = results["tuned"]["aggregate"]
+
+        def save(out):
+            self.model.save_pretrained(out)
+            self.tokenizer.save_pretrained(out)
+
+        return common.run_stages(
+            tl, cfg, report, fit=lambda: common.fit(trainer, tl), save=save,
+            evaluate=(lambda: self.score(examples)) if examples else None,
+            finalize=finalize if examples else None,
+            metrics=("exact_match", "token_f1", "cer"))
 
 
 main = cli(TextDiffusionTrainer, "Fine-tune a text-diffusion language model")

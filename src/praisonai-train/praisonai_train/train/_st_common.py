@@ -221,8 +221,9 @@ def fit(trainer, timeline) -> dict:
     ckpt = timeline.last_checkpoint()
     if ckpt:
         print(f"Resuming training from {ckpt}")
-    trainer.train(resume_from_checkpoint=ckpt)
-    return {"global_step": int(trainer.state.global_step)}
+    trainer.train(**({"resume_from_checkpoint": ckpt} if ckpt else {}))
+    state = getattr(trainer, "state", None)
+    return {"global_step": int(getattr(state, "global_step", 0) or 0)}
 
 
 def hub_repo(config: Mapping) -> Optional[str]:

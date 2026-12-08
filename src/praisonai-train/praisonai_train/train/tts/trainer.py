@@ -121,6 +121,7 @@ class TTSTrainer:
         self.config = common.read_config(config_path, config, DEFAULTS, "a text-to-speech")
         self.format = formats.pick_format(self.config, required=False)
         self.model = self.tokenizer = self.codec = self._fast = self._asr = None
+        self.timeline = None
         self.eval_rows: List[tuple] = []
         self.skipped = 0
 
@@ -280,15 +281,16 @@ class TTSTrainer:
         from transformers import TrainingArguments
         from praisonai_train.train.llm.model_compat import warmup_kwargs
         cfg = self.config
-        kw = dict(output_dir=cfg["output_dir"], num_train_epochs=float(cfg["num_train_epochs"]),
+        kw = dict(num_train_epochs=float(cfg["num_train_epochs"]),
                   max_steps=int(cfg.get("max_steps") or -1),
                   per_device_train_batch_size=int(cfg["per_device_train_batch_size"]),
                   per_device_eval_batch_size=int(cfg["per_device_train_batch_size"]),
                   gradient_accumulation_steps=int(cfg["gradient_accumulation_steps"]),
                   learning_rate=float(cfg["learning_rate"]), weight_decay=float(cfg["weight_decay"]),
                   lr_scheduler_type=cfg["lr_scheduler_type"], seed=int(cfg["seed"]),
-                  logging_steps=int(cfg.get("logging_steps") or 10), save_strategy="no",
-                  report_to="none", remove_unused_columns=False)
+                  logging_steps=int(cfg.get("logging_steps") or 10),
+                  report_to="none", remove_unused_columns=False,
+                  **common.checkpoint_args(self.timeline or common.open_timeline(cfg), cfg))
         kw.update(warmup_kwargs(TrainingArguments, cfg.get("warmup_ratio")))
         kw.update(cfg.get("training_kwargs") or {})
         return TrainingArguments(**kw)
@@ -296,6 +298,9 @@ class TTSTrainer:
     def train(self):
         from transformers import Trainer
         cfg = self.config
+        self.timeline = tl = common.open_timeline(cfg)
+        if tl.finished:
+            return common.finish(tl, cfg)
         if self.model is None:
             self.load_model()
         train_ex, eval_ex = self.load_dataset()
@@ -307,18 +312,15 @@ class TTSTrainer:
         report = {"model": cfg["model_name"], "format": self._format().family,
                   "train_rows": len(train_ex), "eval_rows": len(eval_ex or []),
                   "skipped": self.skipped}
-        if eval_ex:
-            report["base"] = self.evaluate(trainer, eval_ex)
-        trainer.train()
-        if eval_ex:
-            report["tuned"] = self.evaluate(trainer, eval_ex)
-        out = common.output_dir(cfg)
-        self.model.save_pretrained(out)
-        self.tokenizer.save_pretrained(out)
-        common.write_report(out, report)
-        common.print_report(report, ("loss", "cer", "wer"))
-        common.push_if_asked(self.model, cfg)
-        return report
+
+        def save(out):
+            self.model.save_pretrained(out)
+            self.tokenizer.save_pretrained(out)
+
+        return common.run_stages(
+            tl, cfg, report, fit=lambda: common.fit(trainer, tl), save=save,
+            evaluate=(lambda: self.evaluate(trainer, eval_ex)) if eval_ex else None,
+            metrics=("loss", "cer", "wer"))
 
 
 main = cli(TTSTrainer, "Fine-tune a text-to-speech model")
