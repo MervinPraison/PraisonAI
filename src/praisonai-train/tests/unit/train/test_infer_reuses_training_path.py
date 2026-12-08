@@ -115,10 +115,11 @@ def test_infer_sends_the_system_message_first():
 
 
 def test_infer_cli_has_a_system_option():
-    from typer.testing import CliRunner
+    import typer
     from praisonai_train.cli.commands.run import app
-    out = CliRunner().invoke(app, ["infer", "--help"]).output
-    assert "--system" in out
+    cmd = typer.main.get_command(app).commands["infer"]
+    opts = {o for p in cmd.params for o in getattr(p, "opts", [])}
+    assert {"--system", "-s"} <= opts
 
 
 def test_generate_text_stops_at_the_template_end_of_turn():
