@@ -253,6 +253,55 @@ def refuse_scorer_route(config, what):
             f"AutoModelForSequenceClassification, or merged_save_dir for merged weights.")
 
 
+# UnslothTrainingArguments fields read only by UnslothTrainer.create_optimizer
+# (unsloth/trainer.py): LoRA+ (lora_B at learning_rate * ratio) and Q-GaLore.
+UNSLOTH_OPTIMIZER_KEYS = ("loraplus_lr_ratio", "q_galore_config")
+
+
+def unsloth_optimizer_options(config):
+    """The LoRA+ / Q-GaLore keys set, refused for a method UnslothTrainer does not run."""
+    found = {k: config[k] for k in UNSLOTH_OPTIMIZER_KEYS
+             if config.get(k) is not None and config.get(k) is not False}
+    method = str(config.get("method", "sft")).lower()
+    if found and method not in ("sft", "cpt"):
+        trainer = TRAINING_METHODS.get(method, {}).get("trainer", "its own trainer")
+        raise ValueError(f"{', '.join(found)} need unsloth's UnslothTrainer, which runs "
+                         f"method: sft and cpt only; method: {method} uses {trainer}. "
+                         f"Remove the key or use method: sft.")
+    return found
+
+
+def run_training(trainer, resume=None):
+    """``unsloth_train(trainer)`` where unsloth provides it, else ``trainer.train()``.
+
+    unsloth_train is unsloth's gradient-accumulation fix: its own loop on
+    transformers <= 4.45.2 (which takes no arguments), a plain train() after.
+    So a resume always goes to train(), which honours the checkpoint.
+    """
+    try:
+        from unsloth import unsloth_train
+    except ImportError:  # MLX's unsloth and older releases have none
+        unsloth_train = None
+    if unsloth_train is None or resume:
+        return trainer.train(resume_from_checkpoint=resume or None)
+    return unsloth_train(trainer)
+
+
+def _q_galore(value):
+    """QGaloreConfig from `q_galore_config: true` or a mapping of its fields."""
+    try:
+        from unsloth import QGaloreConfig
+    except ImportError as exc:
+        raise ValueError("q_galore_config needs unsloth's QGaloreConfig (CUDA builds of "
+                         "unsloth); this install has none. Remove q_galore_config.") from exc
+    if value is True:
+        return QGaloreConfig()
+    if not isinstance(value, dict):
+        raise ValueError("q_galore_config must be true or a mapping of QGaloreConfig fields "
+                         "(rank, update_proj_gap, scale, ...).")
+    return QGaloreConfig(**value)
+
+
 def resolve_mask_setting(mask_setting, supports_mask, markers, flag, texts=None):
     """Turn the configured value into "should we mask at all".
 
@@ -654,7 +703,7 @@ class TrainModel:
         "ollama_push",
         "method", "beta", "max_prompt_length", "desirable_weight", "undesirable_weight",
         "reward_funcs", "num_generations", "max_completion_length",
-        "embedding_learning_rate",
+        "embedding_learning_rate", *UNSLOTH_OPTIMIZER_KEYS,
         "hf_private", "save_method", "commit_message", "tags",
         # Model access: a gated repo (Llama, Gemma) needs a token, a
         # custom-code model needs trust_remote_code, and a multi-day run needs
@@ -750,6 +799,7 @@ class TrainModel:
 
     def validate_config(self):
         self.resolve_method(self.config)
+        unsloth_optimizer_options(self.config)
 
         # A warning, not a refusal: unsloth loads plenty of models it does not
         # map (loader.py falls through to a generic path), so refusing would
@@ -1603,6 +1653,14 @@ class TrainModel:
         # the method actually running. Filtering against SFTConfig here first
         # deleted every GRPO/DPO-only key given through training_arguments.
         spec = TRAINING_METHODS[method]
+        optimizer_options = unsloth_optimizer_options(self.config)
+        if optimizer_options:
+            # Only UnslothTrainer reads them; it is SFTTrainer with its own optimizer.
+            spec = {**spec, "trainer": "UnslothTrainer", "config": "UnslothTrainingArguments"}
+            if "loraplus_lr_ratio" in optimizer_options:
+                sft_params["loraplus_lr_ratio"] = float(optimizer_options["loraplus_lr_ratio"])
+            if "q_galore_config" in optimizer_options:
+                sft_params["q_galore_config"] = _q_galore(optimizer_options["q_galore_config"])
         if method == "reward" and not is_sequence_classifier(self.model):
             # A causal LM gives [batch, seq, vocab] logits; RewardTrainer would
             # "train" on vocabulary logits and save a model that scores nothing.
@@ -1675,6 +1733,13 @@ class TrainModel:
             # transformers 5 dropped warmup_ratio; warmup_steps < 1 is a ratio.
             sft_params["warmup_steps"] = float(sft_params.pop("warmup_ratio"))
         if valid:
+            # unsloth's MLX arguments take loraplus_lr_ratio as an alias.
+            valid |= set(getattr(cfg_cls, "_unsloth_mlx_argument_aliases", None) or ()) \
+                & set(UNSLOTH_OPTIMIZER_KEYS)
+            lost = sorted((set(sft_params) - valid) & set(UNSLOTH_OPTIMIZER_KEYS))
+            if lost:
+                raise ValueError(f"{spec['config']} here does not accept {lost}; this unsloth "
+                                 f"cannot run them. Remove them or upgrade unsloth.")
             dropped = [k for k in sft_params if k not in valid]
             if dropped:
                 print(f"WARNING: {spec['config']} does not accept "
@@ -1763,7 +1828,7 @@ class TrainModel:
                 _debug("DEBUG: resume_from_checkpoint=true but no checkpoint yet; starting fresh.")
                 resume = False
         _debug("DEBUG: Beginning trainer.train() ...")
-        trainer.train(resume_from_checkpoint=resume if resume else None)
+        run_training(trainer, resume)
         # Under DDP only rank 0 writes the final adapter (avoid a write race).
         if int(os.environ.get("RANK", os.environ.get("LOCAL_RANK", 0))) == 0:
             _debug("DEBUG: Training complete. Saving model and tokenizer locally...")
