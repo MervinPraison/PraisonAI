@@ -48,6 +48,17 @@ def test_a_first_run_writes_nothing_into_the_invocation_directory(tmp_path, monk
     assert yaml.safe_load(path.read_text()) == {"model_name": "m"}
 
 
+def test_a_tilde_output_dir_is_the_home_folder_not_a_literal_tilde(tmp_path, monkeypatch):
+    # transformers' TrainingArguments expands ~ for the real run folder, so the
+    # config must land there too, not in ./~/runs/a.
+    from praisonai_train.cli.commands.train import _materialize_config
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    path = _materialize_config({"model_name": "m", "output_dir": "~/runs/a"})
+    assert path.parent.resolve() == (tmp_path / "home" / "runs" / "a").resolve()
+    assert not (tmp_path / "~").exists()
+
+
 def test_launch_points_the_trainer_at_the_written_config(monkeypatch, tmp_path):
     from praisonai_train.train.llm import launch as launch_mod
 

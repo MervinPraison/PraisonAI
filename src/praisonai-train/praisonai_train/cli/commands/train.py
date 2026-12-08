@@ -423,7 +423,8 @@ def _materialize_config(resolved):
     if isinstance(dataset, str):
         to_write["dataset"] = [{"name": dataset}]
 
-    run_dir = Path(str(to_write.get("output_dir") or "outputs"))
+    # ~ as TrainingArguments reads it, never a literal ./~ folder.
+    run_dir = Path(str(to_write.get("output_dir") or "outputs")).expanduser()
     run_dir.mkdir(parents=True, exist_ok=True)
     config_path = run_dir / "praisonai-train-config.yaml"
     config_path.write_text(
