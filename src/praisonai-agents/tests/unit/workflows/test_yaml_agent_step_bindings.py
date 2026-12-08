@@ -99,7 +99,12 @@ steps:
 
 
 @pytest.mark.parametrize("nested", [False, True], ids=["top_level", "nested"])
-def test_transcribe_uses_declared_action_after_speech(monkeypatch, nested):
+@pytest.mark.parametrize(
+    "action",
+    ["transcribe", "{{operation}}", "transcribe {{previous_output}}", "{{operation}} {{previous_output}}"],
+    ids=["literal", "variable", "literal_with_payload", "variable_with_payload"],
+)
+def test_transcribe_uses_declared_action_after_speech(monkeypatch, nested, action):
     from unittest.mock import Mock
 
     import yaml
@@ -109,13 +114,13 @@ def test_transcribe_uses_declared_action_after_speech(monkeypatch, nested):
     transcribe = Mock(return_value="transcript")
     monkeypatch.setattr(AudioAgent, "speech", speech)
     monkeypatch.setattr(AudioAgent, "transcribe", transcribe)
-    transcription_step = {"agent": "audio", "action": "transcribe"}
+    transcription_step = {"agent": "audio", "action": action}
     if nested:
         transcription_step = {"if": {"condition": "True", "then": [transcription_step]}}
     workflow = YAMLWorkflowParser().parse_string(yaml.safe_dump({
         "agents": {"audio": {"agent": "AudioAgent"}},
         "steps": [{"agent": "audio", "action": "speech"}, transcription_step],
-        "variables": {"audio_output": "speech.mp3"},
+        "variables": {"audio_output": "speech.mp3", "operation": "transcribe"},
     }))
 
     assert workflow.start("Read this sentence")["output"] == "transcript"

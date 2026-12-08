@@ -371,15 +371,21 @@ def _parse_json_output(output: Any, step_name: str = "step") -> Any:
     logger.debug(f"Could not parse JSON from step '{step_name}' output")
     return output
 
-def _substitute_action_variables(action: str, all_variables: dict, previous_output: Any, task_input: str) -> str:
+def _substitute_action_variables(
+    action: str,
+    all_variables: dict,
+    previous_output: Any,
+    task_input: str,
+    *,
+    append_context: bool = True,
+) -> str:
     """
     Substitute templating placeholders in a prompt/action string.
 
     Performs, in order:
     - ``{{key}}`` substitution for each key/value in ``all_variables``
     - ``{{previous_output}}`` in-place replacement when present, otherwise
-      appending a "Context from previous step" section (only if there is a
-      previous output)
+      appending a "Context from previous step" section if enabled
     - ``{{input}}`` substitution
 
     Returns the rendered action string.
@@ -389,7 +395,7 @@ def _substitute_action_variables(action: str, all_variables: dict, previous_outp
     if previous_output:
         if "{{previous_output}}" in action:
             action = action.replace("{{previous_output}}", str(previous_output))
-        else:
+        elif append_context:
             # Auto-append context if not explicitly referenced
             action = f"{action}\n\nContext from previous step:\n{previous_output}"
     return action.replace("{{input}}", task_input)
@@ -2269,7 +2275,8 @@ class AgentFlow:
                         if agent_class_name in ('AudioAgent', 'VideoAgent', 'ImageAgent', 'OCRAgent', 'DeepResearchAgent'):
                             # Use specialized agent dispatch
                             output = self._execute_specialized_agent(
-                                step.agent, agent_class_name, action, step, all_variables, stream
+                                step.agent, agent_class_name, action, step, all_variables, stream,
+                                previous_output=previous_output, task_input=input,
                             )
                         else:
                             # Standard Agent with chat() method
@@ -3023,7 +3030,10 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
         action: str,
         step: 'Task',
         variables: Dict[str, Any],
-        stream: bool
+        stream: bool,
+        *,
+        previous_output: Any = None,
+        task_input: str = "",
     ) -> Any:
         """
         Execute a specialized agent (AudioAgent, VideoAgent, ImageAgent, OCRAgent).
@@ -3038,18 +3048,30 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
             step: The workflow step containing additional config
             variables: Current workflow variables
             stream: Whether to stream output
+            previous_output: Prior output available to explicit action templates
+            task_input: Workflow input available to explicit action templates
             
         Returns:
             Output from the agent execution
         """
         # AudioAgent - TTS (speech) or STT (transcribe)
         if agent_class_name == 'AudioAgent':
-            # Explicit YAML actions select the operation before prompt rendering
-            # appends context. Keep the rendered fallback for implicit actions.
-            if getattr(step, "_yaml_has_action", False):
-                yaml_action = step.action or action
-            else:
-                yaml_action = getattr(agent, "_yaml_action", None) or action
+            yaml_action = getattr(agent, "_yaml_action", None) or action
+            if getattr(step, "_yaml_has_action", False) and step.action:
+                # A literal operation takes precedence over interpolated
+                # content, such as a file called "speech.mp3".
+                template_variable = r"\{\{[^{}]+\}\}"
+                yaml_action = re.sub(template_variable, " ", step.action)
+                if not any(operation in yaml_action.lower() for operation in ("speech", "transcribe")):
+                    for slot in re.findall(template_variable, step.action):
+                        resolved = _substitute_action_variables(
+                            slot, variables, previous_output, task_input, append_context=False,
+                        )
+                        # An embedded variable can name an operation, while a
+                        # whole-action variable can supply the full command.
+                        if slot == step.action.strip() or resolved.strip().lower() in ("speech", "transcribe"):
+                            yaml_action = resolved
+                            break
 
             if yaml_action == 'speech' or 'speech' in yaml_action.lower():
                 # Text-to-Speech
@@ -3107,7 +3129,6 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
             source = variables.get('source') or variables.get('url') or variables.get('document')
             # If no explicit source variable, try to extract URL from action text
             if not source:
-                import re
                 url_pattern = r'https?://[^\s<>"{}|\\^`\[\]]+'
                 urls = re.findall(url_pattern, action)
                 source = urls[0] if urls else action
@@ -3513,7 +3534,8 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                 # Check if this is a specialized agent (AudioAgent, VideoAgent, ImageAgent, OCRAgent)
                 agent_class_name = agent.__class__.__name__
                 out = self._execute_specialized_agent(
-                    agent, agent_class_name, action, normalized, all_variables, stream
+                    agent, agent_class_name, action, normalized, all_variables, stream,
+                    previous_output=previous_output, task_input=input,
                 )
                 # Parse JSON output if output_json was requested
                 step_output_json, _ = _step_output_schema(normalized)
