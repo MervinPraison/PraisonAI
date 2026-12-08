@@ -116,7 +116,18 @@ class _Processor:
         self.saved_to = path
 
 
+class _KnowsEveryModelType:
+    def __contains__(self, _):
+        return True
+
+
 def _trainer(config, model_cfg, monkeypatch, tok=None, fast_model=True):
+    # The model-type preflight reads the INSTALLED transformers' CONFIG_MAPPING;
+    # transformers 5.17 (the Mac MLX venv) has no qwen4_moe, so these tests
+    # failed or passed by host. Pin the probe; its own test sets a real gap.
+    fake_tf = types.ModuleType("transformers")
+    fake_tf.CONFIG_MAPPING = _KnowsEveryModelType()
+    monkeypatch.setitem(sys.modules, "transformers", fake_tf)
     tok = tok if tok is not None else _ChatMLTok()
     flm = _Recorder("FastLanguageModel", tok)
     fm = _Recorder("FastModel", tok) if fast_model else None
@@ -311,10 +322,6 @@ def test_own_template_keeps_remote_code_tokenizer(monkeypatch):
         def apply_chat_template(self, *a, **k):
             raise NotImplementedError
 
-    fake_tf = types.ModuleType("transformers")
-    fake_tf.PreTrainedTokenizerBase = PreTrainedTokenizerBase
-    monkeypatch.setitem(sys.modules, "transformers", fake_tf)
-
     class _RemoteTok(PreTrainedTokenizerBase):
         def __init__(self):  # no super().__init__: a stand-in only
             self.__dict__.update(pad_token="<pad>", eos_token="<|im_end|>")
@@ -322,10 +329,18 @@ def test_own_template_keeps_remote_code_tokenizer(monkeypatch):
         def apply_chat_template(self, convo, **kw):
             return "rendered"
 
+    def use_fake_transformers():
+        fake_tf = types.ModuleType("transformers")
+        fake_tf.PreTrainedTokenizerBase = PreTrainedTokenizerBase
+        fake_tf.CONFIG_MAPPING = _KnowsEveryModelType()
+        monkeypatch.setitem(sys.modules, "transformers", fake_tf)
+
+    use_fake_transformers()
     assert mc.has_usable_template(_RemoteTok())
 
     called = []
     tm, _, fm = _trainer({"chat_template": "own"}, QWEN4_CFG, monkeypatch, tok=_RemoteTok())
+    use_fake_transformers()     # _trainer pinned its own model-type probe
     monkeypatch.setattr(trainer_mod, "get_chat_template",
                         lambda *a, **k: called.append(1), raising=False)
     tm.prepare_model()          # must not raise "has no chat template"
@@ -434,10 +449,10 @@ def test_unknown_model_type_names_the_upgrade():
 
 
 def test_prepare_model_stops_before_download_on_old_transformers(monkeypatch):
+    tm, flm, fm = _trainer({}, QWEN4_CFG, monkeypatch)
     fake_tf = types.ModuleType("transformers")
     fake_tf.CONFIG_MAPPING = {"llama": object()}
     monkeypatch.setitem(sys.modules, "transformers", fake_tf)
-    tm, flm, fm = _trainer({}, QWEN4_CFG, monkeypatch)
     with pytest.raises(ValueError, match="qwen4_moe"):
         tm.prepare_model()
     assert not fm.calls and not flm.calls
