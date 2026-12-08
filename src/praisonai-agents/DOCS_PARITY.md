@@ -21,11 +21,11 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Agent | 22 | 65 | 20688 |
 | ✅ Agent-to-Agent (A2A) | 1 | 7 | 3183 |
 | ✅ Agent-to-User (A2U) | 1 | 3 | 706 |
-| ✅ Approval | 1 | 8 | 4229 |
+| ✅ Approval | 1 | 8 | 4270 |
 | ✅ Audio | 2 | 12 | 1000 |
 | ✅ Auto Generation | 5 | 12 | 4208 |
 | ✅ Autonomy | 3 | 7 | 3080 |
-| ✅ Bots | 7 | 41 | 17429 |
+| ✅ Bots | 7 | 41 | 17456 |
 | ✅ Budget | 1 | 1 | 287 |
 | ✅ CLI | 5 | 125 | 40592 |
 | ✅ Chunking | 2 | 1 | 295 |
@@ -49,7 +49,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Hooks | 2 | 9 | 5383 |
 | ✅ Image | 1 | 11 | 1614 |
 | ✅ Knowledge | 4 | 17 | 5440 |
-| ✅ LLM | 3 | 19 | 7265 |
+| ✅ LLM | 3 | 19 | 7303 |
 | ✅ Loops | 4 | 5 | 1600 |
 | ✅ MCP | 1 | 68 | 17260 |
 | ✅ Memory | 6 | 17 | 6786 |
