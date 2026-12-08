@@ -70,6 +70,16 @@ class _FakeSource:
         return [self.skills_root]
 
 
+@pytest.fixture
+def isolated_skill_cache(tmp_path, monkeypatch):
+    from praisonaiagents.paths import get_cache_dir
+    from praisonaiagents.skills import discovery
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(discovery, "get_default_skill_dirs", discovery._cached_remote_skill_dirs)
+    return get_cache_dir() / "remote-skills"
+
+
 class TestFetchRemoteSkillDirs:
     def test_object_source_returns_dirs(self, tmp_path):
         from praisonaiagents.skills.remote import fetch_remote_skill_dirs
@@ -88,15 +98,15 @@ class TestFetchRemoteSkillDirs:
         dirs = fetch_remote_skill_dirs([12345], cache_dir=tmp_path / "c")
         assert dirs == []
 
-    def test_catalog_discovery_keeps_paths_within_the_checkout(self, tmp_path, monkeypatch):
+    def test_catalog_discovery_keeps_paths_within_the_checkout(self, tmp_path, monkeypatch, isolated_skill_cache):
         from praisonaiagents.skills import discovery
         from praisonaiagents.skills.remote import fetch_remote_skill_dirs
 
-        cache_parent = tmp_path / "cache"
-        cache = cache_parent / "remote-skills"
+        cache = isolated_skill_cache
         outside = tmp_path / "outside"
         _make_skill(outside / "external", "external")
-        primary = cache / "primary" / "current"
+        monkeypatch.setenv("PRAISON_TEST_CATALOG_NAME", "another-name")
+        primary = cache / "$PRAISON_TEST_CATALOG_NAME" / "current"
         second = cache / "second" / "current"
         catalog = primary / "skills"
         _make_skill(catalog / "valid", "valid")
@@ -113,12 +123,7 @@ class TestFetchRemoteSkillDirs:
 
         sources = [_FakeSource(primary), _FakeSource(second)]
         dirs = fetch_remote_skill_dirs(sources, cache_dir=cache)
-        assert dirs == [catalog / "valid"]
-
-        monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr(discovery, "get_cache_dir", lambda: cache_parent)
-        monkeypatch.setattr(discovery, "get_project_data_dir", lambda: tmp_path / "project")
-        monkeypatch.setattr(discovery, "get_skills_dir", lambda: tmp_path / "user-skills")
+        assert dirs == [(catalog / "valid").resolve()]
         assert [skill.name for skill in discovery.discover_skills()] == ["valid"]
 
 
@@ -138,7 +143,7 @@ class TestGitRemoteSkillSource:
             [str(d) for d in dirs], include_defaults=False)}
         assert "remote-skill" in names
 
-    def test_discovers_catalog_on_sync_and_from_offline_cache(self, tmp_path, monkeypatch):
+    def test_discovers_catalog_on_sync_and_from_offline_cache(self, tmp_path, isolated_skill_cache):
         from praisonaiagents.skills import discovery
         from praisonaiagents.skills.remote import GitRemoteSkillSource, fetch_remote_skill_dirs
 
@@ -151,21 +156,22 @@ class TestGitRemoteSkillSource:
         _git(["add", "-A"], repo)
         _git(["commit", "-m", "add skills catalog"], repo)
 
-        cache_parent = tmp_path / "cache"
-        cache = cache_parent / "remote-skills"
-        monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr(discovery, "get_cache_dir", lambda: cache_parent)
-        monkeypatch.setattr(discovery, "get_project_data_dir", lambda: tmp_path / "project")
-        monkeypatch.setattr(discovery, "get_skills_dir", lambda: tmp_path / "user-skills")
-        source = GitRemoteSkillSource(_bundle(repo))
-
+        cache = isolated_skill_cache
         expected = {"portable-skill", "second-skill"}
+        source = GitRemoteSkillSource(_bundle(repo))
         dirs = fetch_remote_skill_dirs([source], cache_dir=cache)
         assert {s.name for s in discovery.discover_skills(dirs, include_defaults=False)} == expected
 
+        shutil.rmtree(collection / "portable-skill")
+        _git(["add", "-A"], repo)
+        _git(["commit", "-m", "remove a catalog skill"], repo)
         Path(source.url).unlink()
-        assert fetch_remote_skill_dirs([source], cache_dir=cache) == dirs
-        assert expected <= {s.name for s in discovery.discover_skills()}
+        _bundle(repo)
+        assert {s.name for s in discovery.discover_skills(sources=[source])} == {"second-skill"}
+
+        Path(source.url).unlink()
+        assert {s.name for s in discovery.discover_skills(sources=[source])} == {"second-skill"}
+        assert {s.name for s in discovery.discover_skills()} == {"second-skill"}
 
     def test_offline_fallback_to_cache(self, tmp_path):
         from praisonaiagents.skills.remote import GitRemoteSkillSource

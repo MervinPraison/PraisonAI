@@ -62,29 +62,30 @@ def _has_skill(directory: Path) -> bool:
 
 def _catalog_skill_dirs(repository: Path) -> Iterator[Path]:
     """Yield skills under a remote repository's top-level ``skills/`` directory."""
-    catalog = repository / "skills"
-    if not catalog.is_dir():
-        return
-
-    from ..tools.path_safety import is_within_root
     from .parser import find_skill_md
 
-    if not is_within_root(str(catalog), str(repository)) or find_skill_md(catalog) is not None:
-        return
+    # Filesystem entries are literal paths. Resolve the cache alias once so
+    # validation and reading use the same versioned tree.
     try:
+        root = repository.resolve()
+        catalog = (root / "skills").resolve()
+        if not catalog.is_relative_to(root) or find_skill_md(catalog) is not None:
+            return
         children = sorted(catalog.iterdir())
-    except OSError:
+    except (OSError, RuntimeError):
         return
     for child in children:
-        if not child.is_dir() or not is_within_root(str(child), str(repository)):
+        try:
+            skill = child.resolve()
+            if not skill.is_relative_to(root) or not skill.is_dir():
+                continue
+            manifest = find_skill_md(skill)
+            if manifest is not None:
+                resolved_manifest = manifest.resolve()
+                if resolved_manifest.is_relative_to(root) and resolved_manifest.is_file():
+                    yield skill
+        except (OSError, RuntimeError):
             continue
-        manifest = find_skill_md(child)
-        if (
-            manifest is not None
-            and manifest.is_file()
-            and is_within_root(str(manifest), str(repository))
-        ):
-            yield child
 
 
 class GitRemoteSkillSource:
