@@ -75,6 +75,12 @@ def _branch_agent(agent: Any) -> Any:
         return agent
     clone = clones[id(agent)]
     if clone is None:
+        # Load a saved session into the shared agent once, before any sibling
+        # forks; forks never reload it, so a sibling cannot pick up turns an
+        # earlier sibling already saved.
+        restore = getattr(agent, "_restore_saved_history", None)
+        if restore is not None:
+            restore()
         # Preserve history accumulated earlier in the enclosing run/loop item
         # (e.g. a setup step before Parallel or a prior task before an async
         # batch) while keeping sibling branches isolated from each other.
@@ -171,6 +177,11 @@ def _scoped_history_state(agent: Any) -> Any:
     if state is None:
         from .async_safety import AsyncSafeState
 
+        # Load a saved session into the baseline first, so every scope starts
+        # from the same restored history.
+        restore = getattr(agent, "_restore_saved_history", None)
+        if restore is not None:
+            restore()
         baseline = (
             agent._baseline_chat_history()
             if hasattr(agent, "_baseline_chat_history")
@@ -180,8 +191,5 @@ def _scoped_history_state(agent: Any) -> Any:
         # Baseline messages predate this scope; start auto-save after them so
         # each scope saves only its own new messages once.
         state._auto_save_last_index = len(baseline)
-        # Messages past the seed are this scope's own turns; a deferred session
-        # restore keeps them out of the baseline.
-        state._seed_len = len(baseline)
         scoped[id(agent)] = state
     return state

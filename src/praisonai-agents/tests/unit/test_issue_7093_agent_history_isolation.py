@@ -520,7 +520,9 @@ class TestReviewFollowUpFixes:
             memory=MemoryConfig(history=True, session_id="saved-sess"),
         )
         with _history_scope([agent2]):
-            assert agent2.chat_history == []  # materializes scoped state before restore
+            # Reading chat_history materializes the scope; the saved session
+            # is restored into the baseline first, so the scope sees it.
+            assert any(m.get("content") == "Saved fact: pin is 9999" for m in agent2.chat_history)
             agent2.chat("Pre-materialized question")
         assert any("Saved fact: pin is 9999" in m for m in recorded[3][1])
         assert any(m.get("content") == "Saved fact: pin is 9999" for m in agent2.chat_history)
@@ -695,58 +697,81 @@ class TestReviewFollowUpFixes:
             assert all(f"Parallel step {other}" not in m for m in history)
         assert agent.chat_history == []
 
-    def test_deferred_session_restore_keeps_scope_turns_out_of_baseline(self, recorded, tmp_path):
-        from praisonaiagents import Agent, MemoryConfig
-        from praisonaiagents.agent._branch import _history_scope
-        from praisonaiagents.session.store import DefaultSessionStore
-
-        store = DefaultSessionStore(session_dir=str(tmp_path / "deferred_sessions"))
-        store.add_user_message("deferred-sess", "Saved fact: code is 4242")
-        store.add_assistant_message("deferred-sess", "Noted.")
-
-        agent = Agent(
-            name="DeferredResumer",
-            instructions="Be concise",
-            model="gpt-4o-mini",
-            output="silent",
-            memory=MemoryConfig(history=True, session_id="deferred-sess"),
-        )
-        agent._session_store = store
+    @staticmethod
+    def _store_outage(agent, store, *, writes_fail=False):
+        """Make the session unreadable (and optionally unwritable) until switched off."""
         real_read = agent._read_session_view
-        failures = [1]
+        outage = {"on": True}
 
-        def flaky_read(*args, **kwargs):
-            if failures[0]:
-                failures[0] -= 1
+        def read(*args, **kwargs):
+            if outage["on"]:
                 raise OSError("store offline")
             return real_read(*args, **kwargs)
 
-        agent._read_session_view = flaky_read
+        agent._read_session_view = read
+        if writes_fail:
+            for name in ("add_user_message", "add_assistant_message"):
+                real = getattr(store, name)
+
+                def write(*args, _real=real, **kwargs):
+                    if outage["on"]:
+                        raise OSError("store offline")
+                    return _real(*args, **kwargs)
+
+                setattr(store, name, write)
+        return outage, real_read
+
+    def test_restore_after_outage_keeps_scope_turns_out_of_baseline(self, recorded, tmp_path):
+        from praisonaiagents.agent._branch import _history_scope
+
+        agent, store = _resumed_agent("json", "DeferredResumer", tmp_path)
+        outage, _ = self._store_outage(agent, store)
 
         with _history_scope([agent]):
             agent.chat("Scoped turn during outage")
-            # The store now holds the saved fact plus that scoped exchange.
-            stored = [m["content"] for m in store.get_chat_history("deferred-sess")]
-            assert any("Scoped turn during outage" in c for c in stored), stored
-            agent.chat("Scoped turn after recovery")
+            agent.chat("Second scoped turn")
+        stored = [m["content"] for m in store.get_chat_history("DeferredResumer-sess")]
+        assert "Scoped turn during outage" in stored and "Second scoped turn" in stored, stored
+        # The scope still continues its own conversation.
+        assert any("Scoped turn during outage" in m for m in recorded[1][1]), recorded[1][1]
 
-        # The retry inside the scope sees the saved fact and its own first turn once.
-        prior = recorded[1][1]
-        assert sum("Saved fact: code is 4242" in m for m in prior) == 1, prior
-        assert sum("Scoped turn during outage" in m for m in prior) == 1, prior
-
-        # The baseline keeps the saved fact but not the scope's turns.
-        baseline = [m["content"] for m in agent.chat_history]
-        assert "Saved fact: code is 4242" in baseline, baseline
-        assert all("Scoped turn" not in c for c in baseline), baseline
-
+        outage["on"] = False
         with _history_scope([agent]):
             agent.chat("Later run")
-        later_prior = recorded[2][1]
-        assert any("Saved fact: code is 4242" in m for m in later_prior), later_prior
-        assert all("Scoped turn" not in m for m in later_prior), later_prior
 
-    def test_deferred_restore_with_bounded_view_keeps_partial_scope_turns_out(self, recorded, tmp_path):
+        later_prior = recorded[2][1]
+        assert sum("Saved fact: pin is 9999" in m for m in later_prior) == 1, later_prior
+        assert all("Scoped turn" not in m and "Second scoped" not in m for m in later_prior), later_prior
+        baseline = [m["content"] for m in agent.chat_history]
+        assert "Saved fact: pin is 9999" in baseline, baseline
+        assert all("Scoped" not in c and "reply#" not in c for c in baseline), baseline
+
+    def test_restore_after_outage_keeps_saved_turn_that_matches_an_unsaved_reply(self, recorded, tmp_path):
+        from praisonaiagents.agent._branch import _history_scope
+        from praisonaiagents.session.store import DefaultSessionStore
+
+        store = DefaultSessionStore(session_dir=str(tmp_path / "same_text_sessions"))
+        store.add_user_message("same-text-sess", "Old question")
+        # Same text as the reply the scope below gets but fails to save.
+        store.add_assistant_message("same-text-sess", "reply#1")
+        agent, _ = _resumed_agent("json", "SameText", tmp_path)
+        agent._session_id = "same-text-sess"
+        agent._session_store = store
+        outage, _ = self._store_outage(agent, store, writes_fail=True)
+
+        with _history_scope([agent]):
+            agent.chat("New question")
+            outage["on"] = False
+            agent.chat("Second scoped question")
+        agent.chat("After recovery")
+
+        # The saved exchange is restored whole, although its reply has the
+        # same text as the scope's reply that never reached the store.
+        assert recorded[2][1] == ["Old question"], recorded[2][1]
+        restored = [m["content"] for m in agent.chat_history]
+        assert restored[:2] == ["Old question", "reply#1"], restored
+
+    def test_restore_after_outage_with_bounded_view_keeps_scope_reply_out(self, recorded, tmp_path):
         from praisonaiagents import Agent, MemoryConfig
         from praisonaiagents.agent._branch import _history_scope
         from praisonaiagents.session.store import DefaultSessionStore
@@ -754,7 +779,6 @@ class TestReviewFollowUpFixes:
         store = DefaultSessionStore(session_dir=str(tmp_path / "bounded_sessions"))
         store.add_user_message("bounded-sess", "Saved fact: code is 4242")
         store.add_assistant_message("bounded-sess", "Noted.")
-
         agent = Agent(
             name="BoundedResumer",
             instructions="Be concise",
@@ -763,28 +787,19 @@ class TestReviewFollowUpFixes:
             memory=MemoryConfig(history=True, session_id="bounded-sess", history_limit=1),
         )
         agent._session_store = store
-        real_read = agent._read_session_view
-        failures = [1]
-
-        def flaky_read(*args, **kwargs):
-            if failures[0]:
-                failures[0] -= 1
-                raise OSError("store offline")
-            return real_read(*args, **kwargs)
-
-        agent._read_session_view = flaky_read
+        outage, real_read = self._store_outage(agent, store)
 
         with _history_scope([agent]):
             agent.chat("Scoped turn during outage")
-            # A one-message view holds only the scope's reply, not its prompt.
-            view = real_read("bounded-sess", max_messages=1)
-            assert [m["content"] for m in view] == ["reply#1"], view
-            agent.chat("Scoped turn after recovery")
-            scoped = [m["content"] for m in agent.chat_history]
+        outage["on"] = False
+        # A one-message view holds only the scope's reply, not its prompt.
+        assert [m["content"] for m in real_read("bounded-sess", max_messages=1)] == ["reply#1"]
 
-        assert scoped.count("reply#1") == 1, scoped
+        agent.chat("After recovery")
+
+        assert recorded[1][1] == [], recorded[1][1]
         baseline = [m["content"] for m in agent.chat_history]
-        assert all("reply#1" != c and "Scoped turn" not in c for c in baseline), baseline
+        assert all(c != "reply#1" and "Scoped turn" not in c for c in baseline), baseline
 
     def test_auto_save_cursor_isolated_per_scope_and_skips_baseline(self, recorded, tmp_path):
         from praisonaiagents import Agent, MemoryConfig
@@ -856,3 +871,103 @@ class TestReviewFollowUpFixes:
         agent.close()
         assert fake_memory.closed_count == 1
         assert not registry.is_auto_approved("demo_tool", agent._approval_scope_id)
+
+
+class _RecordingDb:
+    """DB adapter that stores persisted turns and returns them on resume."""
+
+    def __init__(self, saved):
+        self.messages = list(saved)
+        self.start_calls = 0
+
+    def on_agent_start(self, **kwargs):
+        self.start_calls += 1
+        return [SimpleNamespace(role=r, content=c) for r, c in self.messages]
+
+    def on_user_message(self, session_id, content, **kwargs):
+        self.messages.append(("user", content))
+
+    def on_agent_message(self, session_id, content, **kwargs):
+        self.messages.append(("assistant", content))
+
+    def on_run_start(self, **kwargs):
+        return None
+
+    def on_run_end(self, **kwargs):
+        return None
+
+    def on_message(self, **kwargs):
+        return None
+
+
+def _resumed_agent(kind, name, tmp_path):
+    from praisonaiagents import Agent, MemoryConfig
+
+    if kind == "json":
+        from praisonaiagents.session.store import DefaultSessionStore
+
+        store = DefaultSessionStore(session_dir=str(tmp_path / f"{name}_sessions"))
+        store.add_user_message(f"{name}-sess", "Saved fact: pin is 9999")
+        store.add_assistant_message(f"{name}-sess", "Noted.")
+        agent = Agent(
+            name=name,
+            instructions="Be concise",
+            model="gpt-4o-mini",
+            output="silent",
+            memory=MemoryConfig(history=True, session_id=f"{name}-sess"),
+        )
+        agent._session_store = store
+        return agent, store
+    db = _RecordingDb([("user", "Saved fact: pin is 9999"), ("assistant", "Noted.")])
+    agent = _agent(name)
+    agent._db = db
+    agent._session_id = f"{name}-sess"
+    return agent, db
+
+
+class TestResumedSessionSiblingBranches:
+    @pytest.mark.parametrize("kind", ["json", "db"])
+    @pytest.mark.parametrize("entry", ["start", "astart"])
+    def test_parallel_siblings_start_from_one_restored_baseline(self, recorded, tmp_path, kind, entry):
+        from praisonaiagents import Parallel, Task, Workflow
+
+        agent, _ = _resumed_agent(kind, f"Sibling{kind}{entry}", tmp_path)
+        wf = Workflow(steps=[
+            Parallel(
+                steps=[
+                    Task(name="branch_a", agent=agent, action="BranchA question"),
+                    Task(name="branch_b", agent=agent, action="BranchB question"),
+                ],
+                max_workers=1,
+            )
+        ])
+
+        if entry == "start":
+            wf.start("go")
+        else:
+            asyncio.run(wf.astart("go"))
+
+        assert len(recorded) == 2
+        for current, prior in recorded:
+            assert sum("Saved fact: pin is 9999" in m for m in prior) == 1, (current, prior)
+            other = "BranchB" if "BranchA" in current else "BranchA"
+            assert all(other not in m for m in prior), (current, prior)
+
+    @pytest.mark.parametrize("kind", ["json", "db"])
+    def test_team_runs_restore_once_and_later_runs_skip_earlier_turns(self, recorded, tmp_path, kind):
+        from praisonaiagents import AgentTeam, Task
+
+        agent, _ = _resumed_agent(kind, f"TeamResume{kind}", tmp_path)
+        team = AgentTeam(
+            agents=[agent],
+            tasks=[Task(description="Team question", expected_output="answer", agent=agent)],
+            output="silent",
+        )
+
+        team.start()
+        asyncio.run(team.astart())
+
+        assert len(recorded) == 2
+        for _, prior in recorded:
+            assert sum("Saved fact: pin is 9999" in m for m in prior) == 1, prior
+        assert all("Team question" not in m for m in recorded[1][1]), recorded[1][1]

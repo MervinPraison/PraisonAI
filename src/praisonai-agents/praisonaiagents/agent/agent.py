@@ -6,6 +6,7 @@ import logging
 from praisonaiagents._logging import get_logger
 import asyncio
 import contextlib
+import contextvars
 import threading
 from typing import List, Optional, Any, Dict, Union, Literal, TYPE_CHECKING, Callable
 from collections import OrderedDict
@@ -235,6 +236,12 @@ _COMPLETION_PATTERNS = (
 # naming a model silently falls back to OpenAI's default, which that endpoint
 # almost certainly does not serve.
 _LOCAL_ENDPOINT_DEFAULT_MODEL_WARNED = False
+
+
+# Agents whose saved history is being restored in this context.
+_RESTORING_SAVED_HISTORY: contextvars.ContextVar[frozenset] = contextvars.ContextVar(
+    "praisonai_restoring_saved_history", default=frozenset()
+)
 
 
 class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, UnifiedExecutionMixin, ToolExecutionMixin, ChatHandlerMixin, SessionManagerMixin, ChatMixin, ExecutionMixin, MemoryMixin, AsyncMemoryMixin):
@@ -2530,11 +2537,14 @@ Your Role: {self.role}
         # Seeded messages already belong to the parent/enclosing scope; start
         # the fork's auto-save cursor after them so they are not re-saved.
         fork_state._auto_save_last_index = len(seed)
-        fork_state._seed_len = len(seed)
         fork.__chat_history_state = fork_state
         # Shallow forks borrow the original agent's memory/approval resources;
         # mark non-ownership so GC/close on a fork never tears them down.
         fork._is_history_fork = True
+        # The saved session is restored on the original only. A fork that
+        # reloaded it would also get turns other forks saved since.
+        fork._session_store_initialized = True
+        fork._db_initialized = True
         return fork
 
     def clone_for_channel(self) -> "Agent":
@@ -2722,6 +2732,24 @@ Your Role: {self.role}
                 self.__telemetry = None
             self.__telemetry_initialized = True
         return self.__telemetry
+
+    def _restore_saved_history(self) -> None:
+        """Load the saved session or DB history into the baseline, once.
+
+        Called before a history scope or a concurrent branch copies the
+        baseline, so all of them start from the same restored history.
+        """
+        if getattr(self, "_is_history_fork", False):
+            return
+        restoring = _RESTORING_SAVED_HISTORY.get()
+        if id(self) in restoring:
+            return  # a restore that reads chat_history must not restart itself
+        token = _RESTORING_SAVED_HISTORY.set(restoring | {id(self)})
+        try:
+            self._init_db_session()
+            self._init_session_store()
+        finally:
+            _RESTORING_SAVED_HISTORY.reset(token)
 
     def _baseline_chat_history_state(self):
         """Return this agent's unscoped baseline AsyncSafeState for chat_history."""

@@ -87,18 +87,6 @@ from ._lazy_display import _get_console, _get_live, _get_display_functions
 from ._branch import _peek_scoped_history_state
 
 
-def _drop_stored_tail(view, turns, key):
-    """Return ``view`` without its longest suffix that is also a suffix of ``turns``.
-
-    A session view bounded by ``history_limit`` can start in the middle of
-    ``turns``, so only a trailing part of them may be present.
-    """
-    for k in range(min(len(view), len(turns)), 0, -1):
-        if list(map(key, view[-k:])) == list(map(key, turns[-k:])):
-            return view[:-k]
-    return view
-
-
 logger = logging.getLogger(__name__)
 
 
@@ -480,7 +468,7 @@ class MemoryMixin:
 
     def _init_db_session(self):
         """Initialize DB session if db adapter is provided (lazy, first chat only)."""
-        if self._db is None or self._db_initialized:
+        if self._db is None or self._db_initialized or self._restore_deferred_in_scope():
             return
 
         with self._get_db_session_init_lock().sync():
@@ -499,6 +487,16 @@ class MemoryMixin:
                 logger.warning(f"Failed to initialize DB session: {e}")
             self._db_initialized = True
             self._current_run_id = None
+
+    def _restore_deferred_in_scope(self) -> bool:
+        """True while a history scope for this agent is already running.
+
+        Saved history is restored before a scope or branch copies the
+        baseline. If that restore failed, it is retried only once the scope is
+        over, so the retry never has to tell the scope's own turns apart from
+        the saved ones.
+        """
+        return _peek_scoped_history_state(self) is not None
 
     def _get_db_session_init_lock(self):
         from .async_safety import DualLock
@@ -562,14 +560,6 @@ class MemoryMixin:
                 baseline_state = get_baseline()
                 with baseline_state.lock():
                     baseline_state.value.extend(entries)
-                scoped_state = _peek_scoped_history_state(self)
-                if scoped_state is not None and scoped_state is not baseline_state:
-                    with scoped_state.lock():
-                        scoped_state.value[:0] = [dict(e) for e in entries]
-                        scoped_state._auto_save_last_index = (
-                            getattr(scoped_state, "_auto_save_last_index", 0)
-                            + len(entries)
-                        )
             else:
                 self.chat_history.extend(entries)
             logger.info(f"Resumed session {self._session_id} with {len(history)} messages")
@@ -581,7 +571,7 @@ class MemoryMixin:
 
     async def _ainit_db_session(self) -> None:
         """Await session reads when the adapter supplies an async callback."""
-        if self._db is None or self._db_initialized:
+        if self._db is None or self._db_initialized or self._restore_deferred_in_scope():
             return
         callback = self._async_db_hook("on_agent_start")
         if callback is None:
@@ -640,7 +630,7 @@ class MemoryMixin:
         This is used when session_id is provided but no DB adapter.
         Enables automatic session persistence with zero configuration.
         """
-        if self._session_store_initialized:
+        if self._session_store_initialized or self._restore_deferred_in_scope():
             return
         # Serialize first-turn restore: concurrent achat() calls run this in
         # separate threads and could otherwise both prepend the saved history.
@@ -695,50 +685,31 @@ class MemoryMixin:
                 get_baseline = getattr(self, "_baseline_chat_history_state", None)
                 if get_baseline is not None:
                     baseline_state = get_baseline()
-                    scoped_state = _peek_scoped_history_state(self)
-                    if scoped_state is baseline_state:
-                        scoped_state = None
-                    # On a retry inside a scope, the store may already hold the
-                    # turns this scope ran while it was unreadable. Those turns
-                    # belong to the scope only, not to the baseline that seeds
-                    # later runs.
-                    baseline_view = history
-                    if scoped_state is not None and resume_pending:
-                        with scoped_state.lock():
-                            own = list(scoped_state.value[getattr(scoped_state, "_seed_len", 0):])
-                        baseline_view = _drop_stored_tail(history, own, key)
-                    restored_count = 0
                     with baseline_state.lock():
                         base_hist = baseline_state.value
                         if not base_hist or resume_pending:
-                            to_add = baseline_view
-                            n = len(base_hist)
-                            if n and list(map(key, to_add[-n:])) == list(map(key, base_hist)):
-                                to_add = to_add[:-n]  # those turns were already stored
+                            # On a retry, the store may end with turns this
+                            # agent (or a scope or fork of it) saved while it
+                            # was unreadable. Drop exactly those: the baseline
+                            # already holds its own, and a scope's turns never
+                            # belong to it.
+                            to_add = history
+                            written = len(getattr(self, "_writes_while_unread", None) or ())
+                            if resume_pending and written:
+                                to_add = to_add[:-written] if written < len(to_add) else []
                             # The store returns LLM-shaped dicts (to_llm_message), so
                             # keep tool_calls / tool_call_id intact (#6217).
                             base_hist[:0] = [dict(msg) for msg in to_add]
-                            restored_count = len(to_add)
                             # Restored turns already live in the auto-save session:
                             # move the cursor past them so they are not re-appended.
                             auto_save = getattr(self, "auto_save", None)
                             if auto_save and auto_save == self._session_id:
                                 baseline_state._auto_save_last_index = (
                                     getattr(baseline_state, "_auto_save_last_index", 0)
-                                    + restored_count
-                                )
-                    if scoped_state is not None and (restored_count or resume_pending):
-                        with scoped_state.lock():
-                            scoped_hist = scoped_state.value
-                            to_add = _drop_stored_tail(history, scoped_hist, key)
-                            if to_add:
-                                scoped_hist[:0] = [dict(msg) for msg in to_add]
-                                scoped_state._auto_save_last_index = (
-                                    getattr(scoped_state, "_auto_save_last_index", 0)
                                     + len(to_add)
                                 )
-                    if restored_count:
-                        logger.info(f"Restored session {self._session_id} with {restored_count} messages from JSON store")
+                            if to_add:
+                                logger.info(f"Restored session {self._session_id} with {len(to_add)} messages from JSON store")
                 elif not self.chat_history or resume_pending:
                     n = len(self.chat_history)
                     if n and list(map(key, history[-n:])) == list(map(key, self.chat_history)):
@@ -755,10 +726,14 @@ class MemoryMixin:
                         )
                     logger.info(f"Restored session {self._session_id} with {len(history)} messages from JSON store")
             self._session_resume_pending = False
+            self._writes_while_unread = None
         except OSError as e:
             # Transient storage error: keep the store and leave initialization
             # retryable so the next turn resumes once storage recovers.
             logger.warning(f"Session {self._session_id} history unavailable, retrying next turn: {e}")
+            if not getattr(self, "_session_resume_pending", False):
+                # Shared with forks made from now on, so their saved turns count too.
+                self._writes_while_unread = []
             self._session_resume_pending = True
             return
         except Exception as e:
@@ -933,6 +908,10 @@ class MemoryMixin:
                     self._add_message_with_tool_fields(
                         "tool", content, tool_call_id=tool_call_id
                     )
+                if getattr(self, "_session_resume_pending", False):
+                    unread = getattr(self, "_writes_while_unread", None)
+                    if unread is not None:
+                        unread.append(role)  # counts saved turns for the restore retry
                 # Keep auto_save index in sync when per-turn persist shares session_id
                 if self.auto_save and self.auto_save == self._session_id:
                     with self._history_lock:
