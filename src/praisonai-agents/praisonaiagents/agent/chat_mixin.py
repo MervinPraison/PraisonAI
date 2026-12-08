@@ -8,6 +8,7 @@ and response processing. Extracted from agent.py for maintainability.
 import asyncio
 import contextlib
 import contextvars
+from functools import wraps
 import os
 import re
 import sys
@@ -787,9 +788,15 @@ Your Role: {self.role}"""
         
         # Add memory context if memory is enabled
         if self._memory_instance:
-            # Use cache-optimized context if model supports prompt caching and cache boundary is requested
-            use_cache_boundaries = hasattr(self, '_model_supports_prompt_caching') and self._model_supports_prompt_caching()
-            if use_cache_boundaries and hasattr(self._memory_instance, 'build_cache_optimized_context'):
+            # Use cache-optimized context if model supports prompt caching and cache boundary is requested.
+            # Ask the memory first: the capability lookup imports litellm, and its
+            # answer is only used by a memory that can build a cache-optimized context.
+            use_cache_boundaries = (
+                hasattr(self._memory_instance, 'build_cache_optimized_context')
+                and hasattr(self, '_model_supports_prompt_caching')
+                and self._model_supports_prompt_caching()
+            )
+            if use_cache_boundaries:
                 try:
                     # Get the goal/task description for context building
                     task_desc = getattr(self, 'goal', '') or 'general assistance'
@@ -2724,14 +2731,17 @@ Your Role: {self.role}"""
             return self.context_manager.emergency_truncate(messages, ceiling)
         return compactor.shrink_to_fit(messages, ceiling)
 
-    def _can_restart_after_overflow(self, tools) -> bool:
+    def _can_restart_after_overflow(self, tools, tool_runs_at_start=None) -> bool:
         """Whether an overflow may restart the whole turn with shrunk messages.
 
-        The restart replays the turn from its outer messages, so without a
-        ContextManager it is limited to tool-free turns: a tool turn would
-        rerun already-completed tool calls. LiteLLM tool turns recover inside
-        the request loop instead (``LLM._shrink_on_context_overflow``).
+        The restart replays the turn from its outer messages, so it is refused
+        once a tool has run since ``tool_runs_at_start`` (a ContextManager does
+        not make that replay safe), and without a ContextManager it is limited
+        to tool-free turns. LiteLLM tool turns recover inside the request loop
+        instead (``LLM._shrink_on_context_overflow``).
         """
+        if tool_runs_at_start is not None and getattr(self, "_tool_run_count", 0) != tool_runs_at_start:
+            return False
         return bool(self.context_manager) or not (tools or self.tools)
 
     def _max_retry_depth(self) -> int:
@@ -2883,6 +2893,7 @@ Your Role: {self.role}"""
 
     def _chat_completion(self, messages, temperature=None, tools=None, stream=None, reasoning_steps=False, task_name=None, task_description=None, task_id=None, response_format=None, _retry_depth=0, _fallback_index=0, cancel_token=None):
         start_time = time.time()
+        _tool_runs_at_start = getattr(self, "_tool_run_count", 0)
 
         # Reset the agent-level finish-reason classification at the start of each
         # OpenAI-native turn so a provider block/refusal recorded on a previous
@@ -3165,7 +3176,7 @@ Your Role: {self.role}"""
             )
             
             # Execute recovery actions based on classification
-            if classification.should_compress_context and self._can_restart_after_overflow(tools):
+            if classification.should_compress_context and self._can_restart_after_overflow(tools, _tool_runs_at_start):
                 try:
                     truncated_messages = self._shrink_after_context_overflow(messages, model_name)
                     
@@ -3316,6 +3327,7 @@ Your Role: {self.role}"""
         _fallback_index=0,
         cancel_token=None,
         _sync_rate_limit=False,
+        _tool_runs_at_start=None,
     ):
         """
         Handle LLM errors in async context using structured classification.
@@ -3356,7 +3368,7 @@ Your Role: {self.role}"""
         )
         
         # Execute recovery actions based on classification (async-compatible)
-        if classification.should_compress_context and self._can_restart_after_overflow(tools):
+        if classification.should_compress_context and self._can_restart_after_overflow(tools, _tool_runs_at_start):
             try:
                 truncated_messages = self._shrink_after_context_overflow(messages, model_name)
                 
@@ -3381,6 +3393,7 @@ Your Role: {self.role}"""
                             stream_callback, emit_events, _retry_depth + 1, _fallback_index,
                             cancel_token=cancel_token,
                             _sync_rate_limit=_sync_rate_limit,
+                            _tool_runs_at_start=_tool_runs_at_start,
                         )
             except InterruptedError:
                 raise
@@ -3445,6 +3458,7 @@ Your Role: {self.role}"""
                         stream_callback, emit_events, _retry_depth + 1, _fallback_index + 1,
                         cancel_token=cancel_token,
                         _sync_rate_limit=_sync_rate_limit,
+                        _tool_runs_at_start=_tool_runs_at_start,
                     )
             else:
                 logger.warning(f"[{self.name}] {classification.user_message} (no more fallback models available)")
@@ -3693,6 +3707,7 @@ Your Role: {self.role}"""
         the same Agent never observe another turn's fallback model.
         """
         from ..llm import create_llm_dispatcher
+        _tool_runs_at_start = getattr(self, "_tool_run_count", 0)
         messages = self._fit_overflow_ceiling(messages, tools)
         
         # Resolve the dispatcher for THIS call. A caller-supplied dispatcher
@@ -3852,6 +3867,7 @@ Your Role: {self.role}"""
                 task_name, task_description, task_id, response_format, stream_callback, emit_events,
                 cancel_token=cancel_token,
                 _sync_rate_limit=_sync_rate_limit,
+                _tool_runs_at_start=_tool_runs_at_start,
             )
 
     def _execute_callback_and_display(self, prompt: str, response: str, generation_time: float, task_name=None, task_description=None, task_id=None):
@@ -6377,6 +6393,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         if _stream_cancel_token is not None and _stream_cancel_token.is_set():
             reason = getattr(_stream_cancel_token, "reason", None) or "cancelled before LLM call"
             raise InterruptedError(f"Agent stream cancelled: {reason}")
+        # Once the caller sees text or a local tool starts, replay is unsafe.
+        _yielded_text = False
+        _tools_ran = False
         try:
             # Reset the final display flag for each new conversation
             self._final_display_shown = False
@@ -6501,6 +6520,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # of this turn.
                     if _stream_cancel_token is not None:
                         stream_sampling_kwargs['cancel_token'] = _stream_cancel_token
+                    tool_executor = self._durable_sync_tool_executor(self.execute_tool)
+
+                    @wraps(tool_executor)
+                    def execute_stream_tool(*args, **tool_kwargs):
+                        nonlocal _tools_ran
+                        _tools_ran = True
+                        return tool_executor(*args, **tool_kwargs)
+
                     # Every model call this stream makes (the streamed one and
                     # any tool follow-ups) is recorded on the agent (F-08).
                     with self._llm_usage_sink(self.llm_instance):
@@ -6520,9 +6547,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             task_name=kwargs.get('task_name'),
                             task_description=kwargs.get('task_description'),
                             task_id=kwargs.get('task_id'),
-                            execute_tool_fn=self._durable_sync_tool_executor(
-                                self.execute_tool
-                            ),
+                            execute_tool_fn=execute_stream_tool,
                             parallel_tool_calls=getattr(getattr(self, "execution", None), "parallel_tool_calls", False),
                             max_tool_calls_per_turn=self._resolve_max_tool_calls(),
                             **stream_sampling_kwargs
@@ -6531,6 +6556,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             # Flush the growing partial turn so an interrupt mid
                             # stream retains it in the store (Issue #5407, debounced).
                             self._persist_assistant_delta(response_content)
+                            if chunk:
+                                _yielded_text = True
                             yield chunk
 
                     # Add complete response to chat history
@@ -6550,8 +6577,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     self._rollback_chat_history_to(chat_history_length)
                     raise
                 except Exception as e:
-                    # Rollback chat history on error
-                    self._rollback_chat_history_to(chat_history_length)
+                    if not _tools_ran:
+                        self._rollback_chat_history_to(chat_history_length)
                     logger.error(f"Custom LLM streaming error: {e}")
                     raise
                     
@@ -6736,8 +6763,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         if isinstance(reasoning, str) and reasoning:
                             response_reasoning.append(reasoning)
                         
-                        # Handle text content
-                        if delta.content is not None:
+                        # Ignore empty opening deltas when tracking emitted text.
+                        if delta.content:
                             chunk_content = delta.content
                             response_text += chunk_content
                             last_content_time = time_module.perf_counter()
@@ -6763,6 +6790,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             # debounced).
                             active_stream["text"] = response_text
                             self._persist_assistant_delta(response_text)
+                            _yielded_text = True
                             yield chunk_content
                         
                         # Handle tool calls (accumulate but don't yield as chunks)
@@ -6892,6 +6920,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                             else {}
                                         )
                                         _tool_started = time_module.perf_counter()
+                                        _tools_ran = True
                                         try:
                                             tool_result = executor(
                                                 tool_call['function']['name'],
@@ -7051,6 +7080,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     # (Issue #5407, debounced).
                                     active_stream["text"] = followup_text
                                     self._persist_assistant_delta(followup_text)
+                                    _yielded_text = True
                                     yield piece
                             if _followup_usage is not None:  # the follow-up is billed too (F-08)
                                 self._record_llm_usage(*self._extract_llm_usage(_followup_usage))
@@ -7130,9 +7160,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             finish_reason="error",
                             response_content=str(e),
                         )
-                    # Rollback chat history on error
-                    self._rollback_chat_history_to(chat_history_length)
                     logger.error(f"OpenAI streaming error: {e}")
+                    if not _tools_ran:
+                        self._rollback_chat_history_to(chat_history_length)
+                    if _tools_ran or _yielded_text:
+                        raise
                     # Fall back to simulated streaming
                     response = self._stream_fallback_chat(prompt, kwargs, e)
                     if response:
@@ -7154,10 +7186,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         except Exception as e:
             # Restore verbose mode on any error
             self.verbose = original_verbose
-            if getattr(e, '_praisonai_stream_fallback_exhausted', False):
-                # The inner fallback already ran chat() and it failed too.
-                # Running it a second time would only bury the streaming
-                # error one level deeper; surface the chained failure as-is.
+            if (_tools_ran or _yielded_text
+                    or getattr(e, '_praisonai_stream_fallback_exhausted', False)):
                 raise
             # Graceful fallback to non-streaming if streaming fails
             logger.warning(f"Streaming failed, falling back to regular response: {e}")

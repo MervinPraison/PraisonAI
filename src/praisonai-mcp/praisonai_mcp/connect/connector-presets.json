@@ -1,0 +1,105 @@
+{
+  "connectors": [
+    {
+      "auth": "oauth",
+      "description": "Access Jira and Confluence context through Atlassian MCP.",
+      "docs_url": "https://support.atlassian.com/atlassian-ai-gateway/docs/get-started-with-the-atlassian-remote-mcp-server/",
+      "id": "atlassian",
+      "label": "Atlassian",
+      "schema_version": 1,
+      "transport": "streamable-http",
+      "url": "https://mcp.atlassian.com/v2/mcp"
+    },
+    {
+      "auth": "oauth",
+      "description": "Access Cloudflare service context through Cloudflare MCP.",
+      "docs_url": "https://developers.cloudflare.com/agents/model-context-protocol/",
+      "id": "cloudflare",
+      "label": "Cloudflare",
+      "schema_version": 1,
+      "transport": "streamable-http",
+      "url": "https://mcp.cloudflare.com/mcp"
+    },
+    {
+      "auth": "none",
+      "description": "Search public repository documentation with DeepWiki.",
+      "docs_url": "https://docs.devin.ai/work-with-devin/deepwiki-mcp",
+      "id": "deepwiki",
+      "label": "DeepWiki",
+      "schema_version": 1,
+      "transport": "streamable-http",
+      "url": "https://mcp.deepwiki.com/mcp"
+    },
+    {
+      "auth": "oauth",
+      "description": "Use GitHub repository and issue information through GitHub MCP.",
+      "docs_url": "https://docs.github.com/en/copilot/how-tos/provide-context/use-mcp/set-up-the-github-mcp-server",
+      "id": "github",
+      "label": "GitHub",
+      "schema_version": 1,
+      "transport": "streamable-http",
+      "url": "https://api.githubcopilot.com/mcp/"
+    },
+    {
+      "auth": "oauth",
+      "description": "Find issue and project context in Linear.",
+      "docs_url": "https://linear.app/docs/mcp",
+      "id": "linear",
+      "label": "Linear",
+      "schema_version": 1,
+      "transport": "streamable-http",
+      "url": "https://mcp.linear.app/mcp"
+    },
+    {
+      "auth": "oauth",
+      "description": "Find workspace content using Notion MCP.",
+      "docs_url": "https://developers.notion.com/docs/mcp",
+      "id": "notion",
+      "label": "Notion",
+      "schema_version": 1,
+      "transport": "streamable-http",
+      "url": "https://mcp.notion.com/mcp"
+    },
+    {
+      "auth": "none",
+      "description": "Search and read OpenAI developer documentation.",
+      "docs_url": "https://developers.openai.com/api/docs/guides/tools-connectors-mcp",
+      "id": "openai-docs",
+      "label": "OpenAI Docs",
+      "schema_version": 1,
+      "transport": "streamable-http",
+      "url": "https://developers.openai.com/mcp"
+    },
+    {
+      "auth": "oauth",
+      "description": "Inspect issues and errors with Sentry MCP.",
+      "docs_url": "https://docs.sentry.io/product/sentry-mcp/",
+      "id": "sentry",
+      "label": "Sentry",
+      "schema_version": 1,
+      "transport": "streamable-http",
+      "url": "https://mcp.sentry.dev/mcp"
+    },
+    {
+      "auth": "oauth",
+      "description": "Look up Stripe account data with Stripe MCP.",
+      "docs_url": "https://docs.stripe.com/mcp",
+      "id": "stripe",
+      "label": "Stripe",
+      "schema_version": 1,
+      "transport": "streamable-http",
+      "url": "https://mcp.stripe.com"
+    },
+    {
+      "auth": "oauth",
+      "description": "Find project and deployment information through Vercel MCP.",
+      "docs_url": "https://vercel.com/docs/mcp/vercel-mcp",
+      "id": "vercel",
+      "label": "Vercel",
+      "schema_version": 1,
+      "transport": "streamable-http",
+      "url": "https://mcp.vercel.com"
+    }
+  ],
+  "schema_version": 1
+}

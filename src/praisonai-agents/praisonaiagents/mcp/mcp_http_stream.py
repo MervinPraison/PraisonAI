@@ -38,6 +38,7 @@ logger = get_logger("mcp-http-stream")
 # Import shared utilities for thread-safe event loop and schema fixing
 from ..trace.redact import redact_string
 from .mcp_schema_utils import ThreadLocalEventLoop, build_openai_tool_dict, build_tool_signature, get_running_loop_or_none, remote_tool_error
+from .mcp_utils import list_all_tools, wait_for_mcp_startup
 
 # Thread-local event loop for async operations (thread-safe)
 _event_loop_manager = ThreadLocalEventLoop()
@@ -646,7 +647,7 @@ class HTTPStreamMCPClient:
 
         # Run the initialization in the event loop
         future = asyncio.run_coroutine_threadsafe(self._async_initialize(), loop)
-        self.tools = future.result(timeout=self.timeout)
+        self.tools = wait_for_mcp_startup(future, self.timeout)
     
     async def _async_initialize(self):
         """Asynchronously initialize the connection and tools."""
@@ -692,14 +693,11 @@ class HTTPStreamMCPClient:
 
             # Initialize
             await self.session.initialize()
+            logger.debug("Listing tools...")
+            tools_data = await list_all_tools(self.session)
         except BaseException:
             await self._cleanup_contexts()
             raise
-
-        # List available tools
-        logger.debug("Listing tools...")
-        response = await self.session.list_tools()
-        tools_data = response.tools
         logger.debug(f"Found {len(tools_data)} tools: {[tool.name for tool in tools_data]}")
         
         # Create tool wrappers

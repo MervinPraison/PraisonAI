@@ -434,7 +434,7 @@ def schedule_update(
         changed = []
         if schedule:
             from ..scheduler.parser import parse_schedule
-            job.schedule = parse_schedule(schedule, tz=tz or None)
+            job.schedule = parse_schedule(schedule, tz=tz or job.schedule.tz)
             # A new cadence must be evaluated fresh: a stale ``last_run_at``
             # from the previous schedule would make an ``at:`` one-shot look
             # already-fired (never runs) and would offset ``every``/``cron``

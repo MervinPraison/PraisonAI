@@ -64,6 +64,8 @@ from .protocols import HealthResult, PlatformCapabilities, ProbeResult
 
 logger = logging.getLogger(__name__)
 
+_MAX_INLINE_RETRY_WAIT = 120.0
+
 __all__ = [
     "SendErrorKind",
     "SendStatus",
@@ -493,7 +495,6 @@ class BasePlatformAdapter(ABC):
     max_retries: int = 3
     #: Base backoff (seconds) for exponential retry when no ``retry_after``.
     retry_base_delay: float = 0.5
-
     # ------------------------------------------------------------------ #
     # Required contract — subclasses MUST implement these four primitives. #
     # ------------------------------------------------------------------ #
@@ -926,7 +927,12 @@ class BasePlatformAdapter(ABC):
             if attempt < attempts - 1:
                 delay = result.retry_after
                 if delay is None:
-                    delay = self.retry_base_delay * (2 ** attempt)
+                    delay = min(self.retry_base_delay * (2 ** attempt), _MAX_INLINE_RETRY_WAIT)
+                elif delay > _MAX_INLINE_RETRY_WAIT:
+                    # Platform asked for a longer wait than we hold a delivery
+                    # coroutine for: hand back the retryable result (carrying
+                    # ``retry_after``) so the caller can defer it.
+                    return result
                 if delay and delay > 0:
                     await asyncio.sleep(delay)
         return last

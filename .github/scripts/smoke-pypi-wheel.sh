@@ -49,6 +49,14 @@ import_module(module)
   if [[ "$package" != praisonaiagents ]]; then
     clean "$venv/bin/$package" --help > /dev/null
   fi
+  if [[ "$package" == praisonai-mcp ]]; then
+    clean "$python" -I -c '
+from praisonai_mcp.connect.connectors_catalog import get_connector
+
+entry = get_connector("openai-docs")
+assert entry and entry.url == "https://developers.openai.com/mcp"
+'
+  fi
 }
 
 smoke_install "$smoke_dir/fresh"

@@ -33,6 +33,8 @@ Read the [Python SDK guide](src/praisonai-agents/AGENTS.md) for Python changes a
 | Mobile app | [src/praisonai-mobile/](src/praisonai-mobile/) | [Mobile CI](.github/workflows/mobile.yml), including the TypeScript SDK build used by the app |
 | Agent-callable tools and new vendor `*_tools.py` | [PraisonAI-Tools](https://github.com/MervinPraison/PraisonAI-Tools) | Add new vendor tools in PraisonAI-Tools. Existing core tools are legacy. Run repo tests. |
 | Lifecycle plugins and optional sandbox extensions | [PraisonAI-Plugins](https://github.com/MervinPraison/PraisonAI-Plugins) | Use `praisonai.plugins` for lifecycle hooks and `praisonai.sandbox` for optional sandbox backends. See the Python SDK guide §6.2 and run the plugin repo tests. |
+| Remote MCP connector presets | [PraisonAI-Connectors](https://github.com/MervinPraison/PraisonAI-Connectors) | Author endpoint manifests there. Sync a checked snapshot into `praisonai-mcp`, which owns configuration, transport, and native authentication. |
+| Portable Agent Skills content | [PraisonAI-Skills](https://github.com/MervinPraison/PraisonAI-Skills) | Author and validate `SKILL.md` folders there. Core owns discovery and validation. `praisonai-code` owns the skills CLI. |
 | Documentation | [PraisonAIDocs](https://github.com/MervinPraison/PraisonAIDocs) | `nav-check` |
 
 For TS/JS issues and PRs, always read the TypeScript SDK guide. Implement fixes in this monorepo. The **Sync to praisonai-js** workflow updates the [npm mirror](https://github.com/MervinPraison/praisonai-js) from here. Include Mobile CI when changing SDK exports consumed by the app.

@@ -23,6 +23,16 @@ class _FakeIMAP:
         self.searches.append(criteria)
         return "OK", [b""]
 
+    def uid(self, command, charset, *criteria):
+        assert command == "SEARCH"
+        return self.search(charset, *criteria)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.logout()
+
     def logout(self):
         pass
 
@@ -103,6 +113,32 @@ def test_search_without_terms_uses_all():
     assert fake.searches == [("ALL",)]
 
 
+@pytest.mark.parametrize(("failed_command", "command_count"), [
+    (None, 4), ("COPY", 2), ("STORE", 3), ("EXPUNGE", 4),
+])
+def test_gmail_archive_uses_one_uid_and_checks_each_command(failed_command, command_count):
+    commands = [
+        mock.call("SEARCH", None, "HEADER", "Message-ID", '"<a@b.c>"'),
+        mock.call("COPY", b"7", '"[Gmail]/All Mail"'),
+        mock.call("STORE", b"7", "+FLAGS.SILENT", r"(\Deleted)"),
+        mock.call("EXPUNGE", b"7"),
+    ]
+    fake = mock.MagicMock()
+    fake.uid.side_effect = [
+        ("NO", [b"Command failed"]) if call.args[0] == failed_command else ("OK", [b"7"])
+        for call in commands[:command_count]
+    ]
+    with mock.patch.object(email_tools, "_imap_connect", return_value=(fake, "me@gmail.com")):
+        result = email_tools._smtp_archive_email("a@b.c")
+    assert fake.uid.call_args_list == commands[:command_count]
+    fake.expunge.assert_not_called()
+    fake.__exit__.assert_called_once()
+    if failed_command:
+        assert result.startswith("Failed to archive email")
+    else:
+        assert "archived successfully" in result
+
+
 # --- guard: every IMAP search in the repo quotes through _imap_quote ------------
 
 _REPO_SRC = Path(__file__).resolve().parents[3]
@@ -142,11 +178,13 @@ def test_guard_every_imap_search_argument_is_constant_or_quoted(path):
         if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         for node in ast.walk(func):
-            if isinstance(node, ast.Call) and getattr(node.func, "attr", None) == "search" \
-                    and node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value is None:
-                callers.add(func.name)
-                for arg in node.args[1:]:
-                    assert _is_safe_arg(arg), f"{path.name}:{node.lineno} unquoted IMAP search value"
+            if isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Constant):
+                method = getattr(node.func, "attr", None)
+                first = node.args[0].value
+                if (method, first) in (("search", None), ("uid", "SEARCH")):
+                    callers.add(func.name)
+                    for arg in node.args[1:]:
+                        assert _is_safe_arg(arg), f"{path.name}:{node.lineno} unquoted IMAP search value"
             # Anything added to ``criteria`` must be constant or quoted too.
             if isinstance(node, ast.AugAssign) and getattr(node.target, "id", None) == "criteria":
                 assert _is_safe_arg(node.value), f"{path.name}:{node.lineno}"

@@ -364,12 +364,12 @@ class PresentationApprovalHandler:
             ButtonStyle,
         )
         
-        # Format arguments for display
+        # Show the arguments in full. Do not clip them here: the channel
+        # renderer's ``adapt_presentation`` removes the Approve buttons when the
+        # card exceeds the channel limit, so a clipped card is deny-only.
         import json
         args_str = json.dumps(arguments, indent=2, default=str)
-        if len(args_str) > 500:
-            args_str = args_str[:497] + "..."
-        
+
         # Create prompt text
         risk_emoji = {"low": "🟢", "medium": "🟡", "high": "🔴"}.get(risk_level, "⚠️")
         prompt = f"{risk_emoji} **Tool Approval Required**\n\nTool: `{tool_name}`\nRisk: {risk_level}\n\nArguments:\n```\n{args_str}\n```"

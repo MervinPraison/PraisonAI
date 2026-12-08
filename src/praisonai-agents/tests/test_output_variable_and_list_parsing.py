@@ -34,15 +34,9 @@ steps:
         parser = YAMLWorkflowParser()
         workflow = parser.parse_string(yaml_content)
         
-        # The agent should have _yaml_output_variable set
-        assert workflow is not None
-        assert len(workflow.steps) > 0
-        
-        # Check that the agent has the output_variable attribute
-        step = workflow.steps[0]
-        output_var = getattr(step, '_yaml_output_variable', None)
-        assert output_var == 'my_topics', f"Expected 'my_topics', got {output_var}"
-    
+        (step,) = workflow.steps
+        assert step.output_variable == 'my_topics'
+
     def test_output_variable_used_in_workflow_execution(self):
         """Test that output_variable stores output in the specified variable name."""
         from praisonaiagents.workflows import Task

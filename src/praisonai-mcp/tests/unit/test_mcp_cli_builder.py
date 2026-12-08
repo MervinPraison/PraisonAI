@@ -8,12 +8,18 @@ validation, disabled-server handling, and project trust boundaries.
 
 from __future__ import annotations
 
+import json
+import sys
 import types
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from typer.testing import CliRunner
 
 from praisonai_mcp.cli.commands import mcp as mcp_cli
+
+if sys.version_info < (3, 11):
+    from exceptiongroup import ExceptionGroup
 
 
 class _FakeOutput:
@@ -55,7 +61,7 @@ def _record_mcp_init():
     return calls, stack
 
 
-def _invoke_sync(servers: dict, *, server=None, timeout: float = 30.0, json_mode: bool = False):
+def _invoke_sync(servers: dict, *, server=None, timeout: float = 30.0, json_mode: bool = False, expected_exit=0):
     from praisonai_code.cli.configuration import schema as schema_mod
 
     output = _FakeOutput(json_mode=json_mode)
@@ -63,12 +69,16 @@ def _invoke_sync(servers: dict, *, server=None, timeout: float = 30.0, json_mode
     loader.load.return_value = types.SimpleNamespace(mcp=types.SimpleNamespace(servers=servers))
 
     calls, patches = _record_mcp_init()
+    args = ["sync", "--timeout", str(timeout)]
+    if server is not None:
+        args.append(server)
     with patch.object(mcp_cli, "_require_code", lambda: None), \
          patch.object(mcp_cli, "get_config_loader", return_value=loader), \
          patch.object(mcp_cli, "get_output_controller", return_value=output), \
          patch.object(mcp_cli, "configuration_schema", return_value=schema_mod), \
          patches[0], patches[1], patches[2], patches[3]:
-        mcp_cli.mcp_sync(server=server, timeout=timeout)
+        result = CliRunner().invoke(mcp_cli.app, args, catch_exceptions=False)
+    assert result.exit_code == expected_exit, output.messages
     return calls, output
 
 
@@ -77,6 +87,80 @@ def _json_result(output: _FakeOutput) -> dict:
         if kind == "json":
             return payload  # type: ignore[return-value]
     raise AssertionError(f"No json output captured: {output.messages}")
+
+
+@pytest.fixture
+def run_sync(monkeypatch, tmp_path):
+    from praisonai_code.cli.configuration import schema
+    from praisonai_code.cli.output.console import OutputController, OutputMode
+    from praisonai_mcp.cli.commands import connectors
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+
+    def invoke(servers, *args, command="mcp", mode="text"):
+        config = types.SimpleNamespace(mcp=types.SimpleNamespace(servers=servers))
+        monkeypatch.setattr(mcp_cli, "get_config_loader", lambda: types.SimpleNamespace(load=lambda: config))
+        monkeypatch.setattr(mcp_cli, "configuration_schema", lambda: schema)
+        monkeypatch.setattr(mcp_cli, "get_output_controller", lambda: OutputController(OutputMode(mode), no_color=True))
+        return CliRunner().invoke(connectors.app if command == "connectors" else mcp_cli.app, ["sync", *args])
+
+    return invoke
+
+
+@pytest.mark.parametrize("command", ["mcp", "connectors"])
+@pytest.mark.parametrize("mode", ["text", "json"])
+def test_sync_partial_failure_reports_nonzero_and_keeps_results(run_sync, command, mode):
+    from praisonai_code.cli.configuration.schema import MCPRemoteConfig
+    from praisonaiagents.mcp import MCP
+
+    unavailable = MagicMock()
+    unavailable.get_tools.side_effect = TimeoutError()
+    available = MagicMock()
+    available.get_tools.return_value = [object()]
+    available.to_openai_tool.return_value = [{"function": {"name": "echo", "description": None}}]
+    servers = {
+        "unavailable": MCPRemoteConfig(url="https://unavailable.example/mcp"),
+        "available": MCPRemoteConfig(url="https://available.example/mcp"),
+    }
+
+    with patch.object(MCP, "from_config", side_effect=[unavailable, available]):
+        result = run_sync(servers, command=command, mode=mode)
+
+    assert result.exit_code == 1, result.output
+    assert "Failed to sync unavailable: TimeoutError" in result.stderr
+    unavailable.shutdown.assert_called_once_with()
+    available.shutdown.assert_called_once_with()
+    if mode == "json":
+        assert json.loads(result.stdout) == {
+            "synced_servers": ["available"],
+            "failed_servers": ["unavailable"],
+            "total_tools": 1,
+        }
+    else:
+        assert "- echo:" in result.stdout
+        assert "Partially synced 1 server(s), 1 tools total" in result.stdout
+        assert "Failed to sync 1 server(s): unavailable" in result.stderr
+
+
+@pytest.mark.parametrize("headers, show_hint", [({}, True), ({"Authorization": "Bearer test"}, False)])
+def test_sync_single_server_reports_unauthorized(run_sync, headers, show_hint):
+    from httpx import HTTPStatusError, Request, Response
+    from praisonai_code.cli.configuration.schema import MCPRemoteConfig
+    from praisonaiagents.mcp import MCP
+
+    url = "https://private.example/mcp"
+    request = Request("POST", url)
+    unauthorized = HTTPStatusError("", request=request, response=Response(401, request=request))
+    failure = ExceptionGroup("MCP handshake failed", [unauthorized])
+    config = MCPRemoteConfig(url=url, headers=headers)
+
+    with patch.object(MCP, "from_config", side_effect=failure):
+        result = run_sync({"private": config}, "private")
+
+    assert result.exit_code == 1, result.output
+    assert "Failed to sync private: HTTP 401 Unauthorized" in result.stderr
+    assert ("praisonai mcp auth private" in result.stderr) == show_hint
 
 
 class TestMcpSyncSharedBuilder:
@@ -117,7 +201,7 @@ class TestMcpSyncSharedBuilder:
             url="https://mcp.example/sse",
             headers={"Authorization": "Bearer tok"},
         )
-        calls, output = _invoke_sync({"legacy": srv}, json_mode=True)
+        calls, output = _invoke_sync({"legacy": srv}, json_mode=True, expected_exit=1)
 
         assert calls == []
         res = _json_result(output)
@@ -145,7 +229,7 @@ class TestMcpSyncSharedBuilder:
         from praisonai_code.cli.configuration.schema import MCPRemoteConfig
 
         srv = MCPRemoteConfig(url="touch MARKER")
-        calls, output = _invoke_sync({"bad": srv}, json_mode=True)
+        calls, output = _invoke_sync({"bad": srv}, json_mode=True, expected_exit=1)
 
         assert calls == []
         assert _json_result(output)["failed_servers"] == ["bad"]
@@ -154,7 +238,7 @@ class TestMcpSyncSharedBuilder:
         from praisonai_code.cli.configuration.schema import MCPRemoteConfig
 
         srv = MCPRemoteConfig(url="")
-        calls, output = _invoke_sync({"empty": srv}, json_mode=True)
+        calls, output = _invoke_sync({"empty": srv}, json_mode=True, expected_exit=1)
 
         assert calls == []
         assert _json_result(output)["failed_servers"] == ["empty"]

@@ -150,6 +150,36 @@ class TestDeclaredPlatformWins:
         assert "discord" in config.channels
 
 
+@pytest.mark.parametrize("has_agent_map", [False, True])
+def test_multi_channel_config_warns_without_changing_standalone_start(
+    clean_env, tmp_path, caplog, has_agent_map,
+):
+    config_file = tmp_path / "my bot.yaml"
+    config_file.write_text(
+        "agent:\n"
+        "  name: My Assistant\n"
+        "channels:\n"
+        "  telegram:\n"
+        "    token: tg-token\n"
+        "  slack:\n"
+        "    token: xoxb-token\n"
+        "    app_token: xapp-token\n"
+        + ("agents:\n  default:\n    name: My Assistant\n" if has_agent_map else "")
+    )
+    dispatched = []
+    clean_env.setattr(
+        BotHandler, "start_telegram", lambda self, **kwargs: dispatched.append(kwargs),
+    )
+
+    BotHandler().start_from_config(str(config_file))
+
+    assert len(dispatched) == 1
+    assert dispatched[0]["token"] == "tg-token"
+    assert "Skipping slack" in caplog.text
+    assert f"praisonai gateway start --config '{config_file}'" in caplog.text
+    assert ("Add an `agents:` mapping" in caplog.text) is not has_agent_map
+
+
 # ── Defect 2: bot slack must be able to start ───────────────────────────
 
 

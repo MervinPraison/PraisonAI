@@ -17,5 +17,6 @@ from praisonai_train.cli.commands import serve as _serve  # noqa: F401  register
 from praisonai_train.cli.commands import catalog as _catalog  # noqa: F401  registers models
 from praisonai_train.cli.commands import run as _run  # noqa: F401  registers checkpoints/infer
 from praisonai_train.cli.commands import remote as _remote  # noqa: F401  registers remote
+from praisonai_train.cli.commands import evaluate as _evaluate  # noqa: F401  registers eval
 
 __all__ = ["app"]

@@ -47,6 +47,9 @@ fn accel(mac: &str) -> Option<&str> {
     }
 }
 
+// `icon_as_template(bool)` is deprecated in favour of `icon_templated(icon)`,
+// which always templates; we template only on macOS, so keep the bool form.
+#[allow(deprecated)]
 pub fn build(app: &AppHandle<tauri::Wry>) -> tauri::Result<()> {
     let show = MenuItem::with_id(app, SHOW, "Open PraisonAI", true, None::<&str>)?;
     let engine = MenuItem::with_id(app, ENGINE, "Engine: starting…", false, None::<&str>)?;

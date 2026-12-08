@@ -33,7 +33,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Chat | 4 | 1 | 100 |
 | ✅ Chunking | 3 | 2 | 298 |
 | ✅ Citations | 3 | 1 | 156 |
-| ✅ Code Execution | 11 | 5 | 687 |
+| ✅ Code Execution | 11 | 4 | 657 |
 | ✅ Conditions | 1 | 1 | 372 |
 | ✅ Configuration | 5 | 1 | 272 |
 | ✅ Context Management | 36 | 2 | 345 |

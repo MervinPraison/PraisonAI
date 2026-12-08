@@ -1212,7 +1212,7 @@ steps:
         assert len(workflow.steps) == 2
         # Check that context is stored
         writer_step = workflow.steps[1]
-        assert hasattr(writer_step, '_yaml_context') or hasattr(writer_step, 'context_from')
+        assert writer_step.context == ['research_step']
 
 
 class TestWorkflowAgentAdvancedFields:
@@ -1828,10 +1828,8 @@ steps:
         
         assert workflow is not None
         # The step should have been parsed with action from description
-        researcher = parser._agents.get('researcher')
-        assert researcher is not None
-        assert hasattr(researcher, '_yaml_action')
-        assert researcher._yaml_action == "Research AI trends"
+        assert workflow.steps[0].agent is parser._agents['researcher']
+        assert workflow.steps[0].action == "Research AI trends"
     
     def test_full_agents_yaml_format(self):
         """Test that full agents.yaml format with roles, backstory, tasks is normalized."""
@@ -1929,9 +1927,8 @@ steps:
         
         assert workflow is not None
         assert workflow.name == "Canonical Test"
-        researcher = parser._agents.get('researcher')
-        assert researcher is not None
-        assert researcher._yaml_action == "Research AI trends"
+        assert workflow.steps[0].agent is parser._agents['researcher']
+        assert workflow.steps[0].action == "Research AI trends"
     
     def test_mixed_old_and_new_names(self):
         """Test that mixing old and new names works."""

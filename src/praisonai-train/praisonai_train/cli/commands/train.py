@@ -35,8 +35,14 @@ def train_callback():
 # now reachable -- `llm` was the only command that would not accept --config,
 # though `export` and `serve` both do, so changing a LoRA rank meant editing a
 # YAML file the CLI gave you no way to point at.
+from praisonai_train.train.llm.methods import TRAINING_METHODS as _METHODS
+
+# Registry entries marked "unavailable" are listed as such, not as choices.
+_METHOD_HELP = " | ".join(m for m, spec in _METHODS.items() if not spec.get("unavailable")) + (
+    "".join(f" (not available: {m})" for m, spec in _METHODS.items() if spec.get("unavailable")))
+
 _TRAIN_FLAGS = (
-    ("method", "--method", "sft | cpt | dpo | orpo | kto"),
+    ("method", "--method", _METHOD_HELP),
     ("max_seq_length", "--max-seq-length", "Sequence length."),
     ("num_train_epochs", "--epochs", "Epochs. Ignored if --max-steps is set."),
     ("max_steps", "--max-steps", "Stop after this many steps."),
@@ -67,7 +73,7 @@ def train_llm(
     remote_gpus: Optional[int] = typer.Option(
         None, "--remote-gpus", help="How many GPUs the run expects to find."),
     model: Optional[str] = typer.Option(None, "--model", "-m", help="Base model to fine-tune"),
-    method: Optional[str] = typer.Option(None, "--method", help="sft | cpt | dpo | orpo | kto"),
+    method: Optional[str] = typer.Option(None, "--method", help=_METHOD_HELP),
     max_seq_length: Optional[int] = typer.Option(None, "--max-seq-length"),
     num_train_epochs: Optional[float] = typer.Option(None, "--epochs"),
     max_steps: Optional[int] = typer.Option(None, "--max-steps"),
@@ -225,7 +231,7 @@ def _dispatch_remote(resolved, remote_overrides, config_path, dataset):
     from praisonai_train.remote.runner import RemoteError, RemoteRunner
 
     output = get_output_controller()
-    runner = RemoteRunner(host=block["host"], python=block["python"],
+    runner = RemoteRunner(alias=block["host"], python=block["python"],
                           workdir=block["workdir"])
 
     shipped = _write_shipped_config(resolved)
@@ -783,17 +789,18 @@ def train_export(
 
     try:
         trainer = TrainModel.for_export(cfg)
-        model, tokenizer = trainer.load_model()
-        trainer.model = model
-        trainer.hf_tokenizer = tokenizer
+        trainer.attach_loaded(*trainer.load_model())
         if target == "hf":
             trainer.save_model_merged()
         elif target == "gguf":
             # Always produce a LOCAL .gguf so it can be served (and paired with an
             # MTP drafter). Push to the Hub additionally only when --hf is set.
-            trainer.save_model_gguf()
+            saved_gguf = trainer.save_model_gguf()
             if hf:
-                trainer.push_model_gguf()
+                if saved_gguf:
+                    trainer.push_model_gguf(saved_gguf=saved_gguf)
+                else:
+                    trainer.push_model_gguf()
         else:
             trainer.create_and_push_ollama_model()
     except (ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
@@ -1283,7 +1290,7 @@ def _load_scenarios_from_file(file_path: str, output) -> Optional[list]:
 def _register_sibling_commands() -> None:
     import importlib
 
-    for name in ("data", "benchmark", "serve", "remote", "run", "catalog"):
+    for name in ("data", "benchmark", "serve", "remote", "run", "catalog", "evaluate"):
         try:
             importlib.import_module(f"praisonai_train.cli.commands.{name}")
         except Exception:  # noqa: BLE001 - one bad command must not hide the rest

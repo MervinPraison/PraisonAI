@@ -28,6 +28,27 @@ from ..llm._helpers import tool_parse_error_message  # noqa: F401 - re-exported 
 logger = logging.getLogger(__name__)
 
 
+def _class_tool_method(tool):
+    """Return the execution entry point for a registered tool class."""
+    if inspect.isclass(tool):
+        for name in ("_run", "run"):
+            if hasattr(tool, name):
+                return name
+    return None
+
+
+def _class_tool_arguments(method, arguments):
+    parameters = inspect.signature(method).parameters
+    accepts_extra_keywords = any(
+        parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
+    )
+    return {
+        key: value
+        for key, value in arguments.items()
+        if key != "self" and (accepts_extra_keywords or key in parameters)
+    }
+
+
 def _loaded_mcp_class():
     """The ``MCP`` class if its module is already imported, else ``None`` (X-16).
 
@@ -1352,10 +1373,15 @@ class ToolExecutionMixin:
             self._turn_tools_used = []
 
     def _record_turn_tool(self, function_name):
-        """Append a tool name to the per-turn buffer under lock."""
-        if getattr(self, "_in_skill_review", False):
-            return
+        """Append a tool name to the per-turn buffer under lock.
+
+        Also bumps ``_tool_run_count`` (never reset), which an overflow
+        restart compares against to avoid re-running completed tools.
+        """
         with self._get_turn_tools_lock().sync():
+            self._tool_run_count = getattr(self, "_tool_run_count", 0) + 1
+            if getattr(self, "_in_skill_review", False):
+                return
             turn_tools = getattr(self, "_turn_tools_used", None)
             if turn_tools is None:
                 turn_tools = []
@@ -4021,24 +4047,14 @@ class ToolExecutionMixin:
             bind_arguments = arguments
             try:
                 try:
-                    from .durable import get_durable_idempotency_key
+                    from .durable import _accepts_idempotency_key, get_durable_idempotency_key
 
                     durable_key = get_durable_idempotency_key()
                 except ImportError:
                     durable_key = None
 
                 def _with_durable_key(target, values):
-                    if not durable_key:
-                        return values
-                    try:
-                        parameters = inspect.signature(target).parameters.values()
-                    except (TypeError, ValueError):
-                        return values
-                    if not any(
-                        parameter.name == "idempotency_key"
-                        or parameter.kind == inspect.Parameter.VAR_KEYWORD
-                        for parameter in parameters
-                    ):
+                    if not durable_key or not _accepts_idempotency_key(target):
                         return values
                     scoped = dict(values)
                     scoped["idempotency_key"] = durable_key
@@ -4076,33 +4092,15 @@ class ToolExecutionMixin:
                     bind_arguments = casted_arguments
                     return _invoke_approved(func.run, casted_arguments)
                 
-                # Langchain: If it's a class with run but not _run, instantiate and call run
-                if inspect.isclass(func) and hasattr(func, 'run') and not hasattr(func, '_run'):
-                    instance = func()
-                    bind_target = instance.run
-                    keyed_arguments = _with_durable_key(instance.run, arguments)
-                    run_params = {k: v for k, v in keyed_arguments.items()
-                                  if k in inspect.signature(instance.run).parameters 
-                                  and k != 'self'}
-                    casted_params = self._cast_arguments(instance.run, run_params)
+                method_name = _class_tool_method(func)
+                if method_name:
+                    bind_target = getattr(func(), method_name)
+                    run_params = _class_tool_arguments(bind_target, arguments)
+                    casted_params = self._cast_arguments(bind_target, run_params)
+                    keyed_params = _with_durable_key(bind_target, casted_params)
                     from ..tools.injected import inject_into_plain_callable
-                    casted_params = inject_into_plain_callable(instance.run, casted_params)
-                    bind_arguments = casted_params
-                    return _invoke_approved(instance.run, casted_params)
-
-                # CrewAI: If it's a class with an _run method, instantiate and call _run
-                elif inspect.isclass(func) and hasattr(func, '_run'):
-                    instance = func()
-                    bind_target = instance._run
-                    keyed_arguments = _with_durable_key(instance._run, arguments)
-                    run_params = {k: v for k, v in keyed_arguments.items()
-                                  if k in inspect.signature(instance._run).parameters 
-                                  and k != 'self'}
-                    casted_params = self._cast_arguments(instance._run, run_params)
-                    from ..tools.injected import inject_into_plain_callable
-                    casted_params = inject_into_plain_callable(instance._run, casted_params)
-                    bind_arguments = casted_params
-                    return _invoke_approved(instance._run, casted_params)
+                    bind_arguments = inject_into_plain_callable(bind_target, keyed_params)
+                    return _invoke_approved(bind_target, bind_arguments)
 
                 # Otherwise treat as regular function
                 elif callable(func):
@@ -4791,24 +4789,15 @@ class ToolExecutionMixin:
         Without this an override-only ``restart_safe=False`` tool would be missed
         here and silently retried.
         """
-        tools = getattr(self, 'tools', [])
-        if not isinstance(tools, (list, tuple)):
-            tools = []
+        tools = self._dispatch_tools()
         if isinstance(tools_override, (list, tuple)):
-            # Override tools take precedence and are searched first.
-            tools = list(tools_override) + list(tools)
-        for tool in tools:
-            name_attr = getattr(tool, '__name__', None) or getattr(tool, 'name', None)
-            if name_attr == tool_name:
-                explicit = getattr(tool, 'idempotent', None)
-                if not isinstance(explicit, bool):
-                    # ``restart_safe`` is the public replay-safety contract on
-                    # ``@tool`` (FunctionTool) and ``BaseTool``: ``False`` marks an
-                    # effectful tool that must never be silently re-executed.
-                    explicit = getattr(tool, 'restart_safe', None)
-                if isinstance(explicit, bool):
-                    return not explicit
-                return False
+            tools = list(tools_override) + tools
+        tool = self._find_declared_tool(tool_name, tools)
+        if tool is not None:
+            explicit = getattr(tool, 'idempotent', None)
+            if not isinstance(explicit, bool):
+                explicit = getattr(tool, 'restart_safe', None)
+            return explicit is False
         # A tool from the process-global registry (only reachable under
         # ToolConfig(allow_global_tools=True)) can carry its own declaration;
         # ``_is_tool_idempotent`` consults it, so this must too.
@@ -4837,16 +4826,13 @@ class ToolExecutionMixin:
         read-only/mutating name registry (reused from the escalation loop guard).
         Unknown tools default to NOT idempotent (safe: surface the timeout once).
         """
-        tools = getattr(self, 'tools', [])
-        if not isinstance(tools, (list, tuple)):
-            tools = []
-        for tool in tools:
-            tool_name_attr = getattr(tool, '__name__', None) or getattr(tool, 'name', None)
-            if tool_name_attr == tool_name:
-                explicit = getattr(tool, 'idempotent', None)
-                if isinstance(explicit, bool):
-                    return explicit
-                break
+        tool = self._find_declared_tool(tool_name)
+        if tool is not None:
+            explicit = getattr(tool, 'idempotent', None)
+            if not isinstance(explicit, bool):
+                explicit = getattr(tool, 'restart_safe', None)
+            if isinstance(explicit, bool):
+                return explicit
         # A tool from the process-global registry (only reachable when
         # ToolConfig(allow_global_tools=True)) can carry its own explicit
         # ``idempotent`` flag even when its name is absent from the shared
@@ -4899,16 +4885,10 @@ class ToolExecutionMixin:
         """
         from ..tools.retry import RetryPolicy
 
-        # Check for tool-level retry policy first
-        tools = getattr(self, 'tools', [])
-        # Handle non-iterable tools (e.g., single MCP instance)
-        if not isinstance(tools, (list, tuple)):
-            tools = []  # MCP or single tool instance - no tool-level policy lookup
-        for tool in tools:
-            tool_name_attr = getattr(tool, '__name__', None) or getattr(tool, 'name', None)
-            tool_policy = getattr(tool, 'retry_policy', None) if hasattr(tool, 'retry_policy') else None
-            if tool_name_attr == tool_name and tool_policy is not None:
-                return tool_policy
+        tool = self._find_declared_tool(tool_name)
+        tool_policy = getattr(tool, 'retry_policy', None)
+        if tool_policy is not None:
+            return tool_policy
 
         # Check for agent-level retry policy
         agent_policy = getattr(self, '_tool_retry_policy', None)
