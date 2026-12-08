@@ -1038,14 +1038,13 @@ def _train_config(fields):
 class TrainForm(unittest.TestCase):
     BASE = {"method": "sft", "model_name": "m", "dataset": "d", "load_in_4bit": "true"}
 
-    def test_reward_cannot_be_chosen(self):
-        """The trainer refuses method: reward, so the menu must not offer it."""
-        options = _method_options()
-        self.assertIn("sft", [v for v, _, _ in options])
-        for value, label, disabled in options:
-            if value == "reward":
-                self.assertTrue(disabled, "reward is selectable")
-                self.assertIn("not available yet", label)
+    def test_reward_can_be_chosen(self):
+        """The trainer loads a reward model now, so the menu offers it."""
+        options = {v: (label, disabled) for v, label, disabled in _method_options()}
+        self.assertIn("sft", options)
+        label, disabled = options["reward"]
+        self.assertFalse(disabled, "reward is not selectable")
+        self.assertNotIn("not available", label)
 
     @unittest.skipUnless(shutil.which("node"), "node is not installed")
     def test_fp8_toggle_reaches_the_config_as_the_only_precision(self):

@@ -602,7 +602,7 @@ body.studio .inner.studio-wrap{max-width:52rem}
                 <option value="orpo">ORPO — odds-ratio preference</option>
                 <option value="kto">KTO — binary preference</option>
                 <option value="grpo">GRPO — reward-model-free RL</option>
-                <option value="reward" disabled>Reward — train a reward model (not available yet)</option>
+                <option value="reward">Reward — train a reward model (scores answers)</option>
                 <option value="cpo">CPO — contrastive preference</option>
               </select>
               <span class="hint" id="tMethodHint">Trains on completions.</span>
@@ -2980,7 +2980,7 @@ const METHOD_HINTS={
   orpo:'Needs prompt, chosen and rejected columns; no reference model.',
   kto:'Needs prompt, completion and label columns.',
   grpo:'Needs reward functions, which this form cannot supply — use the CLI.',
-  reward:'Not available yet: the trainer cannot load a reward model. Use DPO or ORPO on the same pairs.',
+  reward:'Needs chosen and rejected columns. Trains a scorer: no chat, no GGUF or Ollama export.',
   cpo:'Needs prompt, chosen and rejected columns; no reference model.'};
 
 let trainStream=null, trainCursor=-1, trainRunId=null, lossSeries=[], logLines=[];

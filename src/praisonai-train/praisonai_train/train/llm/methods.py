@@ -51,12 +51,11 @@ TRAINING_METHODS = {
         "trainer": "RewardTrainer", "config": "RewardConfig",
         "columns": ("chosen", "rejected"), "needs_ref_model": False,
         "summary": "train a reward model on preference pairs",
-        # TRL's RewardTrainer needs a sequence-classification model; loading
-        # one through unsloth is not wired yet, so the run is refused up front
-        # instead of after the model download.
-        "unavailable": ("method: reward needs a sequence-classification model "
-                        "(one score per answer); loading one is not supported yet. "
-                        "Use method: dpo or orpo to learn from the same chosen/rejected pairs."),
+        # A sequence classifier with one output: unsloth's FastModel loads it
+        # with auto_model=AutoModelForSequenceClassification, num_labels=1.
+        # It scores answers; it has no generate and no GGUF.
+        "scorer": True,
+        "mlx": False,
     },
     "cpo": {
         "trainer": "CPOTrainer", "config": "CPOConfig",

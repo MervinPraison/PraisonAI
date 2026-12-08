@@ -237,6 +237,22 @@ def model_access_kwargs(config, flag):
     return kwargs
 
 
+def is_scorer(config):
+    """True for a method whose model scores answers instead of writing them."""
+    spec = TRAINING_METHODS.get(str(config.get("method", "sft")).lower(), {})
+    return bool(spec.get("scorer"))
+
+
+def refuse_scorer_route(config, what):
+    """A reward model has no generate and no GGUF: say so instead of failing inside."""
+    if is_scorer(config):
+        raise ValueError(
+            f"{what} is not available for a reward model (method: reward): it scores "
+            f"answers and cannot write text, so it has no chat, no GGUF and no Ollama "
+            f"model. Use the saved folder with transformers' "
+            f"AutoModelForSequenceClassification, or merged_save_dir for merged weights.")
+
+
 def resolve_mask_setting(mask_setting, supports_mask, markers, flag, texts=None):
     """Turn the configured value into "should we mask at all".
 
@@ -767,6 +783,9 @@ class TrainModel:
                 )
         if self._flag(self.config.get("ollama_save")) and not self.config.get("ollama_model"):
             raise ValueError("ollama_model is required when ollama_save is enabled.")
+        for target in ("huggingface_save_gguf", "ollama_save"):
+            if self._flag(self.config.get(target)):
+                refuse_scorer_route(self.config, target)
 
         # --- Preflight: fail FAST with friendly messages BEFORE any model/GPU load,
         # so a non-developer gets a clear, actionable error in seconds instead of a
@@ -1001,7 +1020,8 @@ class TrainModel:
         Also the model preflight: a model_type the installed transformers does
         not register fails here, in seconds, naming the version to install.
         """
-        model_cfg = self._model_config_dict()
+        # An export of a reward model may name only final_model_dir.
+        model_cfg = self._model_config_dict() if self.config.get("model_name") else None
         try:
             from transformers import CONFIG_MAPPING
             problem = unsupported_model_type(model_cfg, CONFIG_MAPPING)
@@ -1009,13 +1029,19 @@ class TrainModel:
             problem = None
         if problem:
             raise ValueError(problem)
+        fast_model = globals().get("FastModel")
+        if is_scorer(self.config):
+            # auto_model / num_labels are FastModel.from_pretrained parameters.
+            if fast_model is None:
+                raise ValueError("method: reward needs unsloth's FastModel, which the installed "
+                                 "unsloth does not provide. Upgrade: pip install -U unsloth unsloth_zoo")
+            return fast_model
         if model_cfg is None and str(self.config.get("loader") or "auto").lower() == "auto":
             print(f"NOTE: could not read config.json for '{self.config['model_name']}' "
                   f"(offline, gated or a local folder without it); loading with "
                   f"FastLanguageModel. Set loader: model for a multimodal checkpoint.")
         choice = choose_loader(self.config, model_cfg)
         self._is_moe = is_moe_config(model_cfg)
-        fast_model = globals().get("FastModel")
         if choice == "model":
             if fast_model is None:
                 raise ValueError(
@@ -1052,6 +1078,10 @@ class TrainModel:
             if view.get(key) is not None:
                 load_kwargs[key] = self._flag(view[key])
         load_kwargs.update(model_access_kwargs(self.config, self._flag))
+        if is_scorer(self.config):
+            # One score per answer: TRL's RewardTrainer reads logits.squeeze(-1).
+            from transformers import AutoModelForSequenceClassification
+            load_kwargs.update(auto_model=AutoModelForSequenceClassification, num_labels=1)
         self._check_one_precision(load_kwargs)
         return load_kwargs
 
@@ -1168,6 +1198,12 @@ class TrainModel:
             raise ValueError(f"Set {', '.join(nested)} at the top level of the config, "
                              f"not inside peft_kwargs.")
         peft_kwargs.update(extra_peft)
+        saved = peft_kwargs.get("modules_to_save")
+        if is_scorer(self.config) and saved is not None:
+            # unsloth adds the new score head only when modules_to_save is None;
+            # with a user list it would stay frozen and never be saved.
+            saved = [saved] if isinstance(saved, str) else list(saved)
+            peft_kwargs["modules_to_save"] = saved + ([] if "score" in saved else ["score"])
         if peft_kwargs.get("target_modules") is None:
             peft_kwargs.pop("target_modules")
         # Selectors need FastModel's get_peft_model; without them keep the
@@ -1572,9 +1608,8 @@ class TrainModel:
             # "train" on vocabulary logits and save a model that scores nothing.
             raise ValueError(
                 "method: reward needs a sequence-classification model (one score per "
-                f"answer), but {type(self.model).__name__} was loaded. Reward-model "
-                "loading is not supported yet; use method: dpo or orpo to learn from "
-                "the same chosen/rejected pairs.")
+                f"answer), but {type(self.model).__name__} was loaded. Upgrade unsloth "
+                "(pip install -U unsloth unsloth_zoo) so FastModel honours auto_model.")
 
         if method == "cpt":
             # modules_to_save is what makes this continued pretraining rather
@@ -1770,6 +1805,7 @@ class TrainModel:
 
     def prepare_for_inference(self):
         """Switch the model to inference with the class that loads it."""
+        refuse_scorer_route(self.config, "Text generation")
         if self.config.get("model_name"):
             loader = self._resolve_loader()
         else:
@@ -1888,7 +1924,7 @@ class TrainModel:
         load_kwargs = self._load_kwargs(self.config.get("final_model_dir", "lora_model"),
                                          self.config.get("max_seq_length", 2048))
         loader_cls = FastLanguageModel
-        if self.config.get("model_name"):
+        if self.config.get("model_name") or is_scorer(self.config):
             loader_cls = self._resolve_loader()
         load_kwargs.update(passthrough_kwargs(
             self.config, loader_cls.from_pretrained, "model_kwargs", load_kwargs))
@@ -2127,6 +2163,7 @@ class TrainModel:
 
     def push_model_gguf(self, *, saved_gguf=None):
         """Push a new export or the direct artifact just saved by this caller."""
+        refuse_scorer_route(self.config, "GGUF export")
         from huggingface_hub.utils import HfHubHTTPError
         repo = self.config["hf_model_name"]
         route = None if saved_gguf else self._gguf_preflight(repo)
@@ -2166,6 +2203,7 @@ class TrainModel:
 
     def save_model_gguf(self, target=None):
         """Write a local GGUF. Returns its path on the direct and LoRA routes, else None."""
+        refuse_scorer_route(self.config, "GGUF export")
         target = target or self.config["hf_model_name"]
         route = self._gguf_preflight(target)
         if route == "direct":
@@ -2581,6 +2619,7 @@ class TrainModel:
             raise ValueError("Ollama needs a merged model GGUF, but gguf_lora: true exports only "
                              "the LoRA adapter. Drop gguf_lora for the Ollama export.")
         from .._ollama import create_and_push_ollama_model, ollama_cli_available
+        refuse_scorer_route(self.config, "Ollama export")
         if not ollama_cli_available():
             return self._ollama_missing_export()
         modelfile_content = self.prepare_modelfile_content()

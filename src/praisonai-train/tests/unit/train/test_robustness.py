@@ -532,7 +532,8 @@ def test_llm_trainer_forwards_ollama_push(monkeypatch, value, expected):
     assert captured["push"] is expected
 
 
-@pytest.mark.parametrize("method,refused", [("rloo", True), ("grpo", False), ("dpo", False)])
+@pytest.mark.parametrize("method,refused", [("rloo", True), ("reward", True), ("grpo", False),
+                                            ("dpo", False)])
 def test_methods_mlx_cannot_run_are_refused_before_any_download(monkeypatch, method, refused):
     monkeypatch.setenv("HF_TOKEN", "hf_fake")
     obj = _make_trainer(_valid_config(method=method), monkeypatch, gpu=False)
