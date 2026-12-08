@@ -116,10 +116,49 @@ def test_tiny_real_training_run_writes_model_and_eval(tmp_path, monkeypatch):
     t = emb.EmbeddingTrainer(config={
         "model_name": str(base), "dataset": str(data), "use_unsloth": False,
         "max_steps": 3, "per_device_train_batch_size": 8, "eval_size": 0.2,
-        "output_dir": str(out), "matryoshka_dims": [16], "max_seq_length": 16})
+        "output_dir": str(out), "matryoshka_dims": [16], "max_seq_length": 16,
+        "prompts": {"anchor": "query: ", "positive": "passage: "}})
     report = t.train()
     assert report["train_rows"] == 24 and report["eval_rows"] == 6
     assert any("ndcg@10" in k for k in report["tuned"]) and report["base"]
+    assert report["prompts"] == {"anchor": "query: ", "positive": "passage: "}
     saved = json.loads((out / "final" / "eval.json").read_text())
     assert saved["tuned"] == pytest.approx(report["tuned"])
     assert st.SentenceTransformer(str(out / "final")).encode(["w1"]).shape == (1, 32)
+
+
+# --- prompts: the model's own query/document prompts, for training and both evals --
+
+QWEN3_PROMPTS = {"query": "Instruct: Given a web search query, retrieve relevant passages\nQuery:",
+                 "document": ""}
+GEMMA_PROMPTS = {"query": "task: search result | query: ", "document": "title: none | text: ",
+                 "Retrieval-query": "task: search result | query: "}
+
+
+def test_model_prompts_used_by_default():
+    """modalities-ft (DGX, BioASQ): base scored without Qwen3-Embedding's prompt
+    was 0.523 NDCG@10, with it 0.586; the 'tuned' 0.589 was no real gain."""
+    assert emb.resolve_prompts({}, QWEN3_PROMPTS) == {"anchor": QWEN3_PROMPTS["query"]}
+    assert emb.resolve_prompts({}, GEMMA_PROMPTS) == {
+        "anchor": "task: search result | query: ", "positive": "title: none | text: ",
+        "negative": "title: none | text: "}
+    assert emb.resolve_prompts({}, GEMMA_PROMPTS, ["anchor", "positive"]) == {
+        "anchor": "task: search result | query: ", "positive": "title: none | text: "}
+    assert emb.resolve_prompts({}, None) == {}
+
+
+def test_prompts_config_overrides_by_name_or_text_and_false_disables():
+    cfg = {"prompts": {"query": "Retrieval-query", "positive": "passage: "}}
+    assert emb.resolve_prompts(cfg, GEMMA_PROMPTS) == {
+        "anchor": "task: search result | query: ", "positive": "passage: "}
+    assert emb.resolve_prompts({"prompts": False}, GEMMA_PROMPTS) == {}
+    legacy = {"training_kwargs": {"prompts": {"anchor": "q: "}}}
+    assert emb.resolve_prompts(legacy, GEMMA_PROMPTS) == {"anchor": "q: "}
+
+
+def test_evaluator_gets_the_same_prompts_for_base_and_tuned():
+    pytest.importorskip("sentence_transformers")
+    t = emb.EmbeddingTrainer(config={"model": "m", "dataset": "d"})
+    ev = t.build_evaluator({"anchor": ["a"], "positive": ["p"]},
+                           {"anchor": "query: ", "positive": "doc: "})
+    assert ev.query_prompt == "query: " and ev.corpus_prompt == "doc: "
