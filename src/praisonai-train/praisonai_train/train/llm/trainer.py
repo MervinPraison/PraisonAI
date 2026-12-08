@@ -32,6 +32,8 @@ from praisonai_train.train.llm.model_compat import (
     debug_enabled,
     OTHER_PRECISIONS,
     default_load_in_4bit,
+    gguf_load_kwargs,
+    gguf_lora_problems,
     passthrough_kwargs,
     detect_end_of_turn,
     disable_router_logits,
@@ -654,6 +656,9 @@ class TrainModel:
         # the direct route's intermediate type, and the resource preflight.
         "gguf_route", "gguf_intermediate", "gguf_merged_dir", "keep_merged",
         "model_size_gb", "export_check_memory",
+        # LoRA on a GGUF base (unsloth gguf_file / gguf_packed) and the adapter
+        # exported as a GGUF LoRA (save_pretrained_gguf save_method="lora").
+        "gguf_file", "gguf_packed", "gguf_lora",
         "hf_model_name", "ollama_model", "quantization_method", "remove_unused_columns",
         # compute backend: auto | cuda | mlx | cpu (train/backend.py)
         "backend",
@@ -768,6 +773,8 @@ class TrainModel:
                              f"there use one of {on_mlx}, or train {method} on an NVIDIA GPU.")
         if self._flag(self.config.get("train"), default=True) and self.backend == "cuda":
             self._check_cuda_arch()
+        gguf_load_kwargs(self.config, self._flag, backend=self.backend)
+        gguf_lora_problems(self.config, self._flag)
         # Shape checks for the multimodal/MoE keys, before any download.
         choose_loader(self.config)
         chat_template_kwargs(self.config)
@@ -827,7 +834,10 @@ class TrainModel:
             if isinstance(q, (list, tuple)) and len(q) == 1:
                 q = q[0]
                 self.config["quantization_method"] = q
-            if q is not None and str(q).lower() not in VALID_QUANTIZATION_METHODS:
+            if self._flag(self.config.get("gguf_lora")):
+                from .. import _export_preflight as pre
+                pre.lora_gguf_outtype(q, self.config.get("gguf_route"))
+            elif q is not None and str(q).lower() not in VALID_QUANTIZATION_METHODS:
                 raise ValueError(
                     f"quantization_method '{q}' is not valid. Choose one of: "
                     f"{', '.join(sorted(VALID_QUANTIZATION_METHODS))}."
@@ -1056,6 +1066,8 @@ class TrainModel:
             load_kwargs["device_map"] = {"": local_rank}
             _debug(f"DEBUG: DDP rank {local_rank}/{world_size} -> device_map {{'':{local_rank}}}")
         loader_cls = self._resolve_loader()
+        # The base load only: a saved adapter records its GGUF and unsloth reloads from that.
+        load_kwargs.update(gguf_load_kwargs(self.config, self._flag))
         load_kwargs.update(passthrough_kwargs(
             self.config, loader_cls.from_pretrained, "model_kwargs", load_kwargs))
         self._check_one_precision(load_kwargs)
@@ -1979,6 +1991,12 @@ class TrainModel:
         from .. import _export_preflight as pre
         from .._llamacpp import direct_route_available
 
+        if self._flag(self.config.get("gguf_lora")):
+            # The adapter only: no merge, no BF16 intermediate to size.
+            gguf_lora_problems(self.config, self._flag)
+            pre.lora_gguf_outtype(self.config.get("quantization_method"),
+                                  self.config.get("gguf_route"))
+            return "lora"
         quant = self.config.get("quantization_method", "q4_k_m")
         model_bytes = pre.model_bytes_16bit(
             getattr(self, "model", None),
@@ -2083,7 +2101,8 @@ class TrainModel:
         """Push a new export or the direct artifact just saved by this caller."""
         from huggingface_hub.utils import HfHubHTTPError
         repo = self.config["hf_model_name"]
-        if saved_gguf or self._gguf_preflight(repo) == "direct":
+        route = None if saved_gguf else self._gguf_preflight(repo)
+        if saved_gguf or route == "direct":
             gguf = saved_gguf or self._save_gguf_direct(repo)
             try:
                 self._upload_gguf(repo, gguf)
@@ -2096,25 +2115,34 @@ class TrainModel:
             self.model.push_to_hub_gguf(
                 repo,
                 self._saver(),
-                quantization_method=self.config.get("quantization_method", "q4_k_m"),
-                **({"imatrix_file": self.config["imatrix_file"]}
-                   if self.config.get("imatrix_file") else {}),
+                **self._gguf_save_kwargs(route),
                 **self.hub_push_kwargs()
             )
         except HfHubHTTPError as exc:
             self._raise_hf_push_error(exc, repo)
-        print(f"Pushed GGUF to {repo}. Run it with: ollama run hf.co/{repo}")
+        print(f"Pushed GGUF {'LoRA adapter ' if route == 'lora' else ''}to {repo}."
+              + ("" if route == "lora" else f" Run it with: ollama run hf.co/{repo}"))
+
+    def _gguf_save_kwargs(self, route):
+        """unsloth GGUF save options: the adapter as a GGUF LoRA, or the merged model."""
+        if route == "lora":
+            from .. import _export_preflight as pre
+            return {"quantization_method": pre.lora_gguf_outtype(
+                self.config.get("quantization_method")), "save_method": "lora"}
+        return {"quantization_method": self.config.get("quantization_method", "q4_k_m"),
+                **({"imatrix_file": self.config["imatrix_file"]}
+                   if self.config.get("imatrix_file") else {})}
 
     def save_model_gguf(self, target=None):
-        """Write a local GGUF. Returns its path on the direct route, else None."""
+        """Write a local GGUF. Returns its path on the direct and LoRA routes, else None."""
         target = target or self.config["hf_model_name"]
-        if self._gguf_preflight(target) == "direct":
+        route = self._gguf_preflight(target)
+        if route == "direct":
             return self._save_gguf_direct(target)
-        self.model.save_pretrained_gguf(
-            target,
-            self._saver(),
-            quantization_method=self.config.get("quantization_method", "q4_k_m"),
-        )
+        kwargs = self._gguf_save_kwargs(route)
+        kwargs.pop("imatrix_file", None)  # save_model_gguf never passed it
+        out = self.model.save_pretrained_gguf(target, self._saver(), **kwargs)
+        return out if route == "lora" else None
 
     def _unsloth_modelfile(self, output_model):
         """unsloth's own Modelfile for this tokenizer, or None.
