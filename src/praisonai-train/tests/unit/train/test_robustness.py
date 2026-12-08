@@ -11,6 +11,17 @@ import praisonai_train.train.llm.trainer as trainer_mod
 import praisonai_train.train._ollama as ollama_mod
 
 
+@pytest.fixture(autouse=True)
+def _ollama_installed(monkeypatch):
+    """These tests cover export WITH the ollama CLI (subprocess is faked);
+    without this they depended on the machine having ollama on PATH. The
+    missing-binary path has its own tests in test_gguf_export_preflight.py."""
+    real = ollama_mod.shutil.which
+    monkeypatch.setattr(ollama_mod.shutil, "which",
+                        lambda name, *a, **k: "/usr/bin/ollama" if name == "ollama"
+                        else real(name, *a, **k))
+
+
 # --------------------------------------------------------------------------- #
 # Helpers / fakes
 # --------------------------------------------------------------------------- #
