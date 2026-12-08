@@ -338,11 +338,14 @@ class TestMcpSyncSharedBuilder:
         assert calls[0][2]["headers"] == {"X": "${SOME_SECRET}"}
         assert "s3cret-value" not in repr(calls)
 
-    def test_batch_remote_sync_tears_down_sequentially_without_404_warning(self, caplog):
+    def test_batch_remote_sync_tears_down_sequentially_without_404_warning(self, caplog, monkeypatch, tmp_path):
         import asyncio
         import logging
         from praisonai_code.cli.configuration import schema as schema_mod
         from praisonaiagents.mcp import mcp_http_stream
+
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+        monkeypatch.chdir(tmp_path)
 
         sdk_logger = logging.getLogger("mcp.client.streamable_http")
         timeline: list[tuple[str, str]] = []
@@ -374,6 +377,7 @@ class TestMcpSyncSharedBuilder:
              patch.object(mcp_cli, "get_config_loader", return_value=loader), \
              patch.object(mcp_cli, "get_output_controller", return_value=output), \
              patch.object(mcp_cli, "configuration_schema", return_value=schema_mod), \
+             patch.object(mcp_http_stream, "_build_httpx_oauth", return_value=None), \
              patch.object(mcp_http_stream, "streamablehttp_client", lambda url, **kw: _FakeStreams(url)), \
              patch.object(mcp_http_stream, "ClientSession", lambda r, w: _FakeSession()):
             mcp_cli.mcp_sync(server=None, timeout=15.0)

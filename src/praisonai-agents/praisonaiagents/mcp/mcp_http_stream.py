@@ -869,11 +869,14 @@ class HTTPStreamMCPClient:
         coro = None
         try:
             loop = getattr(self, "_loop", None)
-            future = getattr(self, "_close_future", None)
-            if future is not None and not future.done():
+            pending = getattr(self, "_close_future", None)
+            if pending is None or pending.done():
+                lifecycle = getattr(self, "_lifecycle_future", None)
+                pending = lifecycle if (self._closed and lifecycle is not None and not lifecycle.done()) else None
+            if pending is not None and not pending.done():
                 if loop is not None and not loop.is_closed():
                     if wait and get_running_loop_or_none() is None and loop.is_running():
-                        self._wait_close_future(future)
+                        self._wait_close_future(pending)
                     return
                 self._force_cleanup()
                 return

@@ -172,8 +172,8 @@ class TestHTTPStreamClientTeardown:
         exit_done = threading.Event()
 
         class _AnyIOCtx:
-            def __init__(self, name, value):
-                self.name, self.value, self._tg = name, value, None
+            def __init__(self, name, value, gate=None, gate_reached=None):
+                self.name, self.value, self.gate, self.gate_reached, self._tg = name, value, gate, gate_reached, None
 
             async def __aenter__(self):
                 enter_tasks[self.name] = asyncio.current_task()
@@ -183,6 +183,10 @@ class TestHTTPStreamClientTeardown:
 
             async def __aexit__(self, et, ev, tb):
                 exit_tasks[self.name] = asyncio.current_task()
+                if self.gate is not None:
+                    if self.gate_reached is not None:
+                        self.gate_reached.set()
+                    await self.gate
                 await self._tg.__aexit__(et, ev, tb)
                 exited.append(self.name)
                 if len(exited) == 2:
@@ -203,6 +207,24 @@ class TestHTTPStreamClientTeardown:
             assert exited == ["session", "streams"]
             assert enter_tasks["streams"] is exit_tasks["streams"] is enter_tasks["session"] is exit_tasks["session"]
             assert client._closed and not any("context exit failed" in r.getMessage() for r in caplog.records)
+
+            # Sync close(wait=True) waits on an in-flight direct aclose().
+            exited.clear()
+            exit_done.clear()
+            aclose_gate, gate_reached = client._loop.create_future(), threading.Event()
+            with patch.object(mod, "streamablehttp_client", lambda **kw: _AnyIOCtx("streams", (None, None, None), aclose_gate, gate_reached)):
+                c2 = mod.HTTPStreamMCPClient("https://api.example.com/mcp", options={"oauth": False})
+            try:
+                t = threading.Thread(target=lambda: asyncio.run(c2.aclose()), daemon=True)
+                t.start()
+                assert gate_reached.wait(2.0) and c2._closed
+                orig_wait, waited = c2._wait_close_future, []
+                c2._wait_close_future = lambda fut: (waited.append(True), c2._loop.call_soon_threadsafe(lambda: None if aclose_gate.done() else aclose_gate.set_result(None)), orig_wait(fut))
+                c2.close(wait=True)
+                assert waited == [True] and exited == ["session", "streams"]
+                t.join(2)
+            finally:
+                c2._loop.call_soon_threadsafe(lambda: None if aclose_gate.done() else aclose_gate.set_result(None))
 
             exited.clear()
             exit_done.clear()
