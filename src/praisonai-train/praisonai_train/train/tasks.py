@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import difflib
 import logging
 import sys
 from dataclasses import dataclass
@@ -100,9 +101,27 @@ def registry() -> Dict[str, TaskSpec]:
     return table
 
 
+# ``task:`` values that mean the default LLM / vision trainers (or no task).
+DEFAULT_TASKS = ("", "llm", "text", "vision")
+
+
 def spec_for(task) -> Optional[TaskSpec]:
     """The task's spec, or None for the default LLM / vision trainers."""
     return registry().get(normalise(task))
+
+
+def require(task) -> Optional[TaskSpec]:
+    """Like :func:`spec_for`, but an unknown ``task:`` is an error instead of
+    a silent LLM run (a typo such as ``embeding`` would train the wrong thing)."""
+    name = normalise(task)
+    spec = registry().get(name)
+    if spec is not None or name in DEFAULT_TASKS:
+        return spec
+    known = sorted(set(registry()) | set(DEFAULT_TASKS[1:]))
+    close = difflib.get_close_matches(name, known, n=1)
+    hint = f" Did you mean {close[0]!r}?" if close else ""
+    raise ValueError(f"Unknown task {task!r}.{hint} Known tasks: {', '.join(known)} "
+                     "(leave task unset to fine-tune an LLM).")
 
 
 def tasks() -> List[TaskSpec]:
