@@ -117,6 +117,23 @@ def ir_eval_inputs(anchors: Sequence[str], positives: Sequence[str]):
     return queries, corpus, relevant
 
 
+# Linear layers that are output heads, never LoRA targets.
+_HEAD_NAMES = frozenset({"lm_head", "score", "classifier"})
+
+
+def linear_layer_names(model) -> List[str]:
+    """Short names of the model's Linear layers: the LoRA targets for any family.
+
+    unsloth's embedding default is BERT's names (query/key/value/dense), which
+    a Qwen3/Gemma embedding model does not have, so read the model instead.
+    """
+    import torch
+
+    names = {name.rsplit(".", 1)[-1] for name, mod in model.named_modules()
+             if isinstance(mod, torch.nn.Linear)}
+    return sorted(n for n in names - _HEAD_NAMES if not n.isdigit())
+
+
 class EmbeddingTrainer:
     """Reads the same config.yaml as the LLM trainer, with ``task: embedding``."""
 
@@ -155,7 +172,8 @@ class EmbeddingTrainer:
                 pooling_mode=cfg["pooling_mode"],
                 **extra)
             if cfg.get("lora_r"):
-                model = FastSentenceTransformer.get_peft_model(model, **self._lora_kwargs())
+                model = FastSentenceTransformer.get_peft_model(
+                    model, **self._lora_kwargs(model))
         else:
             try:
                 from sentence_transformers import SentenceTransformer
@@ -165,18 +183,20 @@ class EmbeddingTrainer:
             model.max_seq_length = int(cfg["max_seq_length"])
             if cfg.get("lora_r"):
                 from peft import LoraConfig, TaskType
-                kw = self._lora_kwargs()
+                kw = self._lora_kwargs(model)
                 model.add_adapter(LoraConfig(task_type=TaskType.FEATURE_EXTRACTION, **kw))
         self.model = model
         return model
 
-    def _lora_kwargs(self) -> dict:
+    def _lora_kwargs(self, model=None) -> dict:
         cfg = self.config
         kw = {"r": int(cfg["lora_r"]),
               "lora_alpha": int(cfg.get("lora_alpha") or cfg["lora_r"]),
               "lora_dropout": float(cfg.get("lora_dropout") or 0.0)}
         if cfg.get("lora_target_modules"):
             kw["target_modules"] = list(cfg["lora_target_modules"])
+        elif model is not None:
+            kw["target_modules"] = linear_layer_names(model)
         kw.update(cfg.get("peft_kwargs") or {})
         return kw
 

@@ -50,6 +50,29 @@ def test_config_requires_model_and_dataset():
     assert t._lora_kwargs() == {"r": 8, "lora_alpha": 8, "lora_dropout": 0.0}
 
 
+def test_lora_targets_come_from_the_model_not_bert_names():
+    """DGX smoke: unsloth's default targets (query/key/value/dense) do not exist
+    in Qwen3-Embedding, so LoRA failed before any step."""
+    torch = pytest.importorskip("torch")
+
+    class Attn(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.q_proj, self.o_proj = torch.nn.Linear(4, 4), torch.nn.Linear(4, 4)
+
+    class M(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = torch.nn.ModuleList([Attn()])
+            self.lm_head = torch.nn.Linear(4, 8)
+
+    assert emb.linear_layer_names(M()) == ["o_proj", "q_proj"]
+    t = emb.EmbeddingTrainer(config={"model": "m", "dataset": "d", "lora_r": 4})
+    assert t._lora_kwargs(M())["target_modules"] == ["o_proj", "q_proj"]
+    t.config["lora_target_modules"] = ["q_proj"]
+    assert t._lora_kwargs(M())["target_modules"] == ["q_proj"]
+
+
 def test_unsloth_can_be_turned_off():
     t = emb.EmbeddingTrainer(config={"model": "m", "dataset": "d", "use_unsloth": False})
     assert t._use_unsloth() is False
