@@ -204,8 +204,13 @@ def test_infer_precision_comes_from_the_config_unless_flagged(monkeypatch, tmp_p
             seen["cfg"] = dict(cfg)
             raise SystemExit(0)
 
+    import sys
+    import types
     import praisonai_train.train.llm.trainer as trainer_mod
     monkeypatch.setattr(trainer_mod, "TrainModel", FakeTM)
+    # CI has no transformers; infer imports TextStreamer before loading.
+    monkeypatch.setitem(sys.modules, "transformers",
+                        types.SimpleNamespace(TextStreamer=object))
     model_dir = tmp_path / "m"
     model_dir.mkdir()
     cfg = tmp_path / "c.yaml"
