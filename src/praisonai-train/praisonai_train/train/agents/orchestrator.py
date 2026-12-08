@@ -420,7 +420,9 @@ class AgentTrainer:
         """
         if self.human_mode:
             raise ValueError("Human mode is not supported in async training")
-        
-        # For now, delegate to sync version
-        # TODO: Implement true async with acompletion
-        return self.run()
+
+        # run() is blocking (agent calls, grading, storage I/O). Calling it
+        # directly here froze the caller's event loop for the whole session;
+        # a worker thread keeps the loop free and run() unchanged.
+        import asyncio
+        return await asyncio.to_thread(self.run)

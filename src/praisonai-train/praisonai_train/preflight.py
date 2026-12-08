@@ -1,7 +1,7 @@
 """Check the environment before the GPU time is spent.
 
 The floors were pip metadata only. `pyproject.toml` declares `torch>=2.6.0`,
-`transformers>=4.51.3`, `trl>=0.18.2` and so on, but nothing checked them at
+`transformers>=4.52.4`, `trl>=0.18.2` and so on, but nothing checked them at
 runtime — and pip is routinely bypassed. `pip install --no-deps`, a conda
 environment assembled by hand, `setup_conda_env.sh` pinning its own torch: all
 produce an environment whose versions were never enforced.
@@ -14,15 +14,23 @@ a CLI-shaped error naming the package to upgrade.
 
 from __future__ import annotations
 
-# Kept in step with pyproject.toml's [project.optional-dependencies] llm extra.
-# A test asserts they match, so the two cannot drift.
+# Every floor of pyproject.toml's [project.optional-dependencies] llm extra,
+# nothing more and nothing less: a test asserts the two are equal, so they
+# cannot drift. The values are unsloth 2026.12.4's own lower bounds (torch is
+# ours and higher). Only floors: upper bounds stay unsloth's, so a deliberate
+# `pip install --no-deps transformers>=5.26` (qwen4_moe) is not refused here.
 FLOORS = {
     "torch": "2.6.0",
-    "transformers": "4.51.3",
-    "unsloth": "2025.9.1",
+    "transformers": "4.52.4",
+    "unsloth": "2026.12.4",
+    "unsloth_zoo": "2026.12.3",
     "trl": "0.18.2",
-    "peft": "0.13.0",
-    "bitsandbytes": "0.45.0",
+    "peft": "0.18.0",
+    "accelerate": "0.34.1",
+    "bitsandbytes": "0.45.5",
+    "datasets": "3.4.1",
+    "sentencepiece": "0.2.0",
+    "huggingface_hub": "0.34.0",
 }
 
 
@@ -112,7 +120,8 @@ def build_tool_problems(include_dir=None, env=None, which=None) -> list:
             "(1) use a uv-managed Python, which ships headers: uv python install 3.12 && uv venv -p 3.12; "
             "(2) apt install python3-dev; "
             "(3) export CPATH=<dir containing Python.h>")
-    if not (which("gcc") or which("cc") or which("clang")):
+    cc = env.get("CC")
+    if not ((cc and which(cc.split()[0])) or which("gcc") or which("cc") or which("clang")):
         problems.append("No C compiler (gcc/cc/clang) on PATH; Triton needs one. "
                         "Install build-essential (or gcc).")
     return problems
