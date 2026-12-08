@@ -730,19 +730,21 @@ def _load_images(messages):
 
 
 def first_image(row, image_column=DEFAULT_IMAGE_COLUMN):
-    """The image of a dataset row: its image column, or the first image part
+    """The first image in the configured columns, or the first image part
     of a ``messages`` row (the form convert_sample also accepts)."""
-    if isinstance(row, dict) and row.get(image_column) is not None:
-        return row[image_column]
-    if isinstance(row, dict) and row.get("images"):
-        return list(row["images"])[0]
-    for msg in (row.get("messages") or []) if isinstance(row, dict) else []:
-        content = msg.get("content") if isinstance(msg, dict) else None
-        for part in content if isinstance(content, list) else []:
-            if isinstance(part, dict) and part.get("type") == "image":
-                img = part.get("image", part.get(image_column))
-                if img is not None:
-                    return img
+    if isinstance(row, dict):
+        columns = vision_data._as_list(image_column)
+        for column in (*columns, "images"):
+            images = vision_data._as_list(row.get(column))
+            if images:
+                return images[0]
+        for msg in row.get("messages") or []:
+            content = msg.get("content") if isinstance(msg, dict) else None
+            for part in content if isinstance(content, list) else []:
+                if isinstance(part, dict) and part.get("type") == "image":
+                    for key in ("image", *columns):
+                        if part.get(key) is not None:
+                            return part[key]
     raise KeyError(f"No '{image_column}' column and no image part in 'messages' "
                    f"in the first dataset row.")
 
