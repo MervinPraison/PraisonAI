@@ -1198,6 +1198,12 @@ class TrainModel:
             raise ValueError(f"Set {', '.join(nested)} at the top level of the config, "
                              f"not inside peft_kwargs.")
         peft_kwargs.update(extra_peft)
+        saved = peft_kwargs.get("modules_to_save")
+        if is_scorer(self.config) and saved is not None:
+            # unsloth adds the new score head only when modules_to_save is None;
+            # with a user list it would stay frozen and never be saved.
+            saved = [saved] if isinstance(saved, str) else list(saved)
+            peft_kwargs["modules_to_save"] = saved + ([] if "score" in saved else ["score"])
         if peft_kwargs.get("target_modules") is None:
             peft_kwargs.pop("target_modules")
         # Selectors need FastModel's get_peft_model; without them keep the

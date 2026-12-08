@@ -112,3 +112,37 @@ def test_reward_gguf_targets_refused_before_training(key):
         trainer_mod.refuse_scorer_route({"method": "reward", key: True}, key)
     trainer_mod.refuse_scorer_route({"method": "dpo", key: True}, key)
 
+
+
+@pytest.mark.parametrize("where", ["top", "peft_kwargs"])
+def test_reward_keeps_score_head_when_user_sets_modules_to_save(monkeypatch, where):
+    # unsloth adds the score head only when modules_to_save is None
+    # (unsloth/models/vision.py get_peft_model); a user list would leave the
+    # fresh head frozen and unsaved.
+    cfg = ({"modules_to_save": ["embed_tokens"]} if where == "top"
+           else {"peft_kwargs": {"modules_to_save": ["embed_tokens"]}})
+    tm, _, fm = _trainer(monkeypatch, cfg)
+    tm.prepare_model()
+    peft = _calls(fm, "get_peft_model")[0]
+    assert peft["modules_to_save"] == ["embed_tokens", "score"]
+    # the user's config is not mutated
+    src = cfg["modules_to_save"] if where == "top" else cfg["peft_kwargs"]["modules_to_save"]
+    assert src == ["embed_tokens"]
+
+
+def test_reward_without_modules_to_save_leaves_it_to_unsloth(monkeypatch):
+    tm, _, fm = _trainer(monkeypatch, {})
+    tm.prepare_model()
+    assert "modules_to_save" not in _calls(fm, "get_peft_model")[0]
+
+
+def test_reward_does_not_duplicate_score(monkeypatch):
+    tm, _, fm = _trainer(monkeypatch, {"modules_to_save": ["score"]})
+    tm.prepare_model()
+    assert _calls(fm, "get_peft_model")[0]["modules_to_save"] == ["score"]
+
+
+def test_non_scorer_modules_to_save_unchanged(monkeypatch):
+    tm, flm, _ = _trainer(monkeypatch, {"method": "dpo", "modules_to_save": ["lm_head"]})
+    tm.prepare_model()
+    assert _calls(flm, "get_peft_model")[0]["modules_to_save"] == ["lm_head"]
