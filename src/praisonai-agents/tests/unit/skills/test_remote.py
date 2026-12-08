@@ -192,6 +192,12 @@ class TestGitRemoteSkillSource:
         assert "<name>portable-skill</name>" not in agent.get_skills_prompt()
         assert "<name>new-skill</name>" in agent.get_skills_prompt()
         assert manager.invoke("replacement-skill") is None
+        assert manager.patch_skill("new-skill", "A remote skill", "Locally refined skill", propose=False)["success"]
+        assert "Locally refined skill" in agent.get_skills_prompt()
+        assert manager.get_instructions("new-skill") == "# new-skill"
+        assert manager.rollback_skill("new-skill")["success"]
+        assert "Locally refined skill" not in agent.get_skills_prompt()
+        assert manager.get_instructions("new-skill") == "# new-skill"
 
         manifest = collection / "second-skill" / "skill.md"
         manifest.write_text(manifest.read_text() + "\nUpdated instructions.\n")
