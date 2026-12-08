@@ -60,6 +60,10 @@ embedding = [
     "datasets>=3.4.1",
     "peft>=0.18.0",
 ]
+# `task: reranker`: CrossEncoder + CrossEncoderTrainer from sentence-transformers.
+reranker = [
+    "praisonai-train[embedding]",
+]
 all = [
     "praisonai-train[llm]",
 ]

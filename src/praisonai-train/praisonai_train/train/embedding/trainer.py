@@ -16,13 +16,12 @@ Heavy imports happen inside functions: importing this module needs only yaml.
 from __future__ import annotations
 
 import argparse
-import json
 import logging
-import os
 import sys
 from typing import Dict, List, Mapping, Optional, Sequence
 
-import yaml
+from praisonai_train.train import _st_common as common
+from praisonai_train.train._st_common import linear_layer_names  # noqa: F401  (public here too)
 
 logger = logging.getLogger(__name__)
 
@@ -57,28 +56,10 @@ def resolve_columns(column_names: Sequence[str],
     ``anchor_column`` / ``positive_column`` / ``negative_column`` in the config
     win; otherwise the first alias present. Anchor and positive are required.
     """
-    config = config or {}
-    names = list(column_names)
-    found: Dict[str, str] = {}
-    for role, aliases in COLUMN_ALIASES.items():
-        explicit = config.get(f"{role}_column")
-        if explicit:
-            if explicit not in names:
-                raise ValueError(f"{role}_column '{explicit}' is not in the dataset "
-                                 f"(columns: {', '.join(names)}).")
-            found[role] = explicit
-            continue
-        for alias in aliases:
-            if alias in names:
-                found[role] = alias
-                break
-    missing = [r for r in ("anchor", "positive") if r not in found]
-    if missing:
-        raise ValueError(
-            f"No {' or '.join(missing)} column. Name them anchor/positive[/negative] "
-            f"(or query/pos/neg, question/answer), or set "
-            f"{missing[0]}_column. Columns: {', '.join(names)}.")
-    return found
+    return common.resolve_roles(
+        column_names, COLUMN_ALIASES, ("anchor", "positive"), config,
+        hint="Name them anchor/positive[/negative] (or query/pos/neg, "
+             "question/answer), or ")
 
 
 def matryoshka_dims(config: Mapping, dimension: int) -> List[int]:
@@ -117,37 +98,11 @@ def ir_eval_inputs(anchors: Sequence[str], positives: Sequence[str]):
     return queries, corpus, relevant
 
 
-# Linear layers that are output heads, never LoRA targets.
-_HEAD_NAMES = frozenset({"lm_head", "score", "classifier"})
-
-
-def linear_layer_names(model) -> List[str]:
-    """Short names of the model's Linear layers: the LoRA targets for any family.
-
-    unsloth's embedding default is BERT's names (query/key/value/dense), which
-    a Qwen3/Gemma embedding model does not have, so read the model instead.
-    """
-    import torch
-
-    names = {name.rsplit(".", 1)[-1] for name, mod in model.named_modules()
-             if isinstance(mod, torch.nn.Linear)}
-    return sorted(n for n in names - _HEAD_NAMES if not n.isdigit())
-
-
 class EmbeddingTrainer:
     """Reads the same config.yaml as the LLM trainer, with ``task: embedding``."""
 
     def __init__(self, config_path: str = "config.yaml", config: Optional[Mapping] = None):
-        if config is None:
-            with open(config_path, "r") as fh:
-                config = yaml.safe_load(fh) or {}
-        self.config = {**DEFAULTS, **dict(config)}
-        if "model" in self.config and "model_name" not in self.config:
-            self.config["model_name"] = self.config["model"]
-        if not self.config.get("model_name"):
-            raise ValueError("Set model_name (an embedding model id or folder).")
-        if not self.config.get("dataset"):
-            raise ValueError("Set dataset (a hub id or a local json/jsonl/csv file).")
+        self.config = common.read_config(config_path, config, DEFAULTS, "an embedding")
         self.model = None
 
     # -- model ------------------------------------------------------------
@@ -189,43 +144,17 @@ class EmbeddingTrainer:
         return model
 
     def _lora_kwargs(self, model=None) -> dict:
-        cfg = self.config
-        kw = {"r": int(cfg["lora_r"]),
-              "lora_alpha": int(cfg.get("lora_alpha") or cfg["lora_r"]),
-              "lora_dropout": float(cfg.get("lora_dropout") or 0.0)}
-        if cfg.get("lora_target_modules"):
-            kw["target_modules"] = list(cfg["lora_target_modules"])
-        elif model is not None:
-            kw["target_modules"] = linear_layer_names(model)
-        kw.update(cfg.get("peft_kwargs") or {})
-        return kw
+        return common.lora_kwargs(self.config, model)
 
     # -- data -------------------------------------------------------------
     def load_dataset(self):
-        from datasets import load_dataset
         cfg = self.config
-        src = cfg["dataset"]
-        if isinstance(src, list):  # [{name: ..., split: ...}] like the LLM trainer
-            src = src[0]
-        name = src.get("name") if isinstance(src, Mapping) else src
-        split = (src.get("split") if isinstance(src, Mapping) else None) or "train"
-        ext = os.path.splitext(str(name))[1].lower()
-        if os.path.isfile(str(name)) and ext in (".json", ".jsonl", ".csv", ".parquet"):
-            kind = {".jsonl": "json"}.get(ext, ext.lstrip("."))
-            ds = load_dataset(kind, data_files=str(name), split="train")
-        else:
-            ds = load_dataset(name, split=split)
+        ds = common.load_raw_dataset(cfg)
         roles = resolve_columns(ds.column_names, cfg)
         keep = [roles[r] for r in ("anchor", "positive", "negative") if r in roles]
         ds = ds.select_columns(keep).rename_columns(
             {roles[r]: r for r in roles if roles[r] != r})
-        if cfg.get("max_samples"):
-            ds = ds.select(range(min(int(cfg["max_samples"]), len(ds))))
-        size = cfg.get("eval_size") or 0
-        if size and len(ds) > 1:
-            parts = ds.train_test_split(test_size=size, seed=int(cfg["seed"]))
-            return parts["train"], parts["test"]
-        return ds, None
+        return common.split_eval(ds, cfg)
 
     # -- loss / eval ------------------------------------------------------
     def build_loss(self, model):
@@ -279,24 +208,16 @@ class EmbeddingTrainer:
         trainer.train()
         if evaluator is not None:
             report["tuned"] = evaluator(model)
-        out = cfg.get("final_model_dir") or os.path.join(cfg["output_dir"], "final")
+        out = common.output_dir(cfg)
         model.save_pretrained(out)
-        with open(os.path.join(out, "eval.json"), "w") as fh:
-            json.dump(report, fh, indent=2, default=float)
+        common.write_report(out, report)
         self._print_report(report)
-        if cfg.get("hf_model_name") or cfg.get("push_to_hub"):
-            repo = cfg.get("hf_model_name") or cfg.get("hub_model_id")
-            if repo:
-                model.push_to_hub(repo, private=bool(cfg.get("hf_private", True)),
-                                  token=cfg.get("hf_token") or None)
+        common.push_if_asked(model, cfg)
         return report
 
     @staticmethod
     def _print_report(report: Mapping) -> None:
-        base, tuned = report.get("base") or {}, report.get("tuned") or {}
-        for key in sorted(tuned):
-            if any(m in key for m in ("ndcg@10", "mrr@10", "recall@10")):
-                print(f"{key}: {base.get(key, float('nan')):.4f} -> {tuned[key]:.4f}")
+        common.print_report(report, ("ndcg@10", "mrr@10", "recall@10"))
 
 
 def main(argv: Optional[List[str]] = None) -> None:
