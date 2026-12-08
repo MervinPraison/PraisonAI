@@ -1667,8 +1667,8 @@ class MCP:
     def _close_transport_clients(self, wait: bool = True) -> None:
         """Close SSE / HTTP-stream / WebSocket clients (best effort).
 
-        ``wait=False`` (finalizer path) schedules the WebSocket close instead of
-        waiting up to 5 s for it on the transport's event loop."""
+        ``wait=False`` (finalizer path) signals HTTP-stream and WebSocket
+        cleanup without waiting for their event loops."""
         # Shutdown SSE client if present
         if hasattr(self, 'sse_client') and self.sse_client is not None:
             try:
@@ -1683,6 +1683,8 @@ class MCP:
             try:
                 if hasattr(self.http_stream_client, 'shutdown'):
                     self.http_stream_client.shutdown()
+                elif not wait and hasattr(self.http_stream_client, '_force_cleanup'):
+                    self.http_stream_client._force_cleanup()
                 elif hasattr(self.http_stream_client, 'close'):
                     self.http_stream_client.close()
             except Exception:
