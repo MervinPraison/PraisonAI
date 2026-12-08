@@ -135,14 +135,16 @@ def test_the_dataset_reaches_the_trainer_via_the_written_config(tmp_path, monkey
     # config.yaml the trainer reads has already been written by then.
     ran = []
     import praisonai_train.train.llm.launch as launch_mod
-    monkeypatch.setattr(launch_mod, "launch", lambda config: ran.append(Path.cwd() / "config.yaml"))
+    monkeypatch.setattr(launch_mod, "launch",
+                        lambda config, config_path=None: ran.append(Path(config_path)))
 
     result = runner.invoke(app_mod.app, ["llm", "data.jsonl", "--lora-r", "8"])
     assert result.exit_code == 0, result.output
     assert ran, "the runner was never reached"
 
-    written = tmp_path / "config.yaml"
-    assert written.exists(), "the resolved config.yaml was not written"
+    written = ran[0]
+    assert written.exists(), "the resolved config the trainer reads was not written"
+    assert not (tmp_path / "config.yaml").exists()
     cfg = yaml.safe_load(written.read_text())
     assert cfg["dataset"] == [{"name": "data.jsonl"}], (
         "dataset must be normalised to the shape the trainer iterates")

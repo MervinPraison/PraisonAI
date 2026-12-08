@@ -167,15 +167,9 @@ def train_llm(
         )
         raise typer.Exit(1)
 
-    # The legacy `train` dispatcher reads ONLY ./config.yaml in the cwd and
-    # parses argv with parse_known_args(), so --config and every tuning flag
-    # (--lora-r, --epochs, ...) it does not declare are silently dropped -- the
-    # real run would then train from a different config than the --dry-run
-    # preview showed. Resolve the config here (file + flags, same precedence as
-    # the preview) and write it to the ./config.yaml the dispatcher (and the
-    # trainer subprocess it launches) actually loads, so the previewed config
-    # IS the one that trains. Pass a bare `train` so the dispatcher takes its
-    # "file exists, no model/dataset override" branch and reads our file as-is.
+    # Resolve the config here (file + flags, same precedence as the --dry-run
+    # preview) and hand the trainer exactly that file, so the previewed config
+    # IS the one that trains.
     resolved = _resolve_config(config, overrides)
 
     # Where before what. Resolved from the same file-then-flags precedence as
@@ -193,12 +187,12 @@ def train_llm(
 
     from praisonai_train.train.llm.launch import TrainingDepsMissing, launch
 
-    # The trainer reads ./config.yaml, so write the resolved config first: the
-    # config the --dry-run preview showed is the one that trains. Launched from
-    # this package directly; praisonai-code and the wrapper are not needed.
-    _materialize_config(resolved)
+    # Write the resolved config and point the trainer at it: the config the
+    # --dry-run preview showed is the one that trains. Launched from this
+    # package directly; praisonai-code and the wrapper are not needed.
+    config_path = _materialize_config(resolved)
     try:
-        launch(resolved)
+        launch(resolved, config_path=config_path)
     except TrainingDepsMissing:
         get_output_controller().print_error(
             "LLM fine-tuning dependencies not installed",
@@ -311,10 +305,8 @@ def _local_dataset_in(resolved):
 def _write_shipped_config(resolved):
     """The config to send, in a temp file. Returns its path.
 
-    Not _materialize_config: that writes ./config.yaml into the invocation
-    directory (and backs up whatever was there), which is the local
-    dispatcher's contract. Training elsewhere should not rewrite a file in the
-    directory the user happened to be standing in.
+    Not _materialize_config: that writes into the local run's output folder,
+    which is where a local run records what it trained from.
 
     The remote block is stripped. It says where this job goes, and it has
     already been obeyed -- leaving it in would have the far side read its own
@@ -413,8 +405,11 @@ def _print_resolved_config(config_path, overrides, remote_overrides=None):
 
 
 def _materialize_config(resolved):
-    """Write the resolved config to ./config.yaml (the file the legacy `train`
-    dispatcher and its trainer subprocess both read) and return its path.
+    """Write the resolved config into the run's output folder; return its path.
+
+    The trainer is started with ``--config`` pointing here. It used to be
+    ./config.yaml in the invocation directory, which rewrote (and had to back
+    up) whatever file the user kept there.
 
     A `dataset` given as a plain string (from the positional argument or a flag)
     is normalised to the ``[{name: ...}]`` shape the trainer requires; the
@@ -428,23 +423,9 @@ def _materialize_config(resolved):
     if isinstance(dataset, str):
         to_write["dataset"] = [{"name": dataset}]
 
-    config_path = Path.cwd() / "config.yaml"
-    # Back up whatever was there. This writes into the invocation directory
-    # unconditionally, so it has silently destroyed hand-written configs --
-    # including one in this repo's own working tree. The dispatcher only reads
-    # ./config.yaml, so the write has to happen; losing the previous contents
-    # does not.
-    if config_path.exists():
-        backup = config_path.with_suffix(".yaml.bak")
-        try:
-            previous = config_path.read_text()
-        except OSError:
-            previous = None
-        if previous is not None and previous != yaml.safe_dump(
-                to_write, sort_keys=True, default_flow_style=False):
-            backup.write_text(previous)
-            print(f"NOTE: {config_path.name} already existed; the previous "
-                  f"contents were saved to {backup.name}.")
+    run_dir = Path(str(to_write.get("output_dir") or "outputs"))
+    run_dir.mkdir(parents=True, exist_ok=True)
+    config_path = run_dir / "praisonai-train-config.yaml"
     config_path.write_text(
         yaml.safe_dump(to_write, sort_keys=True, default_flow_style=False))
     return config_path

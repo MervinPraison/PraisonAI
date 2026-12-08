@@ -53,3 +53,17 @@ def test_the_help_no_longer_claims_a_tamil_default():
     result = runner.invoke(app, ["validate", "--help"])
     assert "default is" not in result.output.lower()
     assert "script_range" in result.output
+
+
+def test_the_shipped_validate_template_assumes_no_language():
+    """setup/validate.yaml is the template people copy; it named Tamil."""
+    import yaml
+    from pathlib import Path
+
+    import praisonai_train
+
+    template = Path(praisonai_train.__file__).parent / "setup" / "validate.yaml"
+    cfg = yaml.safe_load(template.read_text())
+    res = score(ENGLISH, {**cfg, "near_dup": False})
+    assert "low_script_purity" not in res["drops"]
+    assert res["kept_n"] == len(ENGLISH)
