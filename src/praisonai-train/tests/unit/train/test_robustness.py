@@ -379,7 +379,8 @@ def test_export_gguf_saves_local_without_hf(monkeypatch, tmp_path):
     assert called.get("calls") == ["save_gguf"]
 
 
-def test_export_gguf_saves_local_and_pushes_with_hf(monkeypatch, tmp_path):
+@pytest.mark.parametrize("saved_gguf", [None, "new.Q4_K_M.gguf"])
+def test_export_gguf_saves_local_and_pushes_with_hf(monkeypatch, tmp_path, saved_gguf):
     """`export gguf --hf` must save locally AND push to the Hub."""
     import praisonai_train.cli.commands.train as cli
 
@@ -403,9 +404,11 @@ def test_export_gguf_saves_local_and_pushes_with_hf(monkeypatch, tmp_path):
 
         def save_model_gguf(self):
             called.setdefault("calls", []).append("save_gguf")
+            return saved_gguf
 
-        def push_model_gguf(self):
+        def push_model_gguf(self, **kwargs):
             called.setdefault("calls", []).append("push_gguf")
+            called["push_kwargs"] = kwargs
 
     monkeypatch.setattr(trainer_mod, "TrainModel", _FakeTrainer)
 
@@ -419,6 +422,7 @@ def test_export_gguf_saves_local_and_pushes_with_hf(monkeypatch, tmp_path):
         base_model="unsloth/gemma-2-2b",
     )
     assert called.get("calls") == ["save_gguf", "push_gguf"]
+    assert called["push_kwargs"] == ({"saved_gguf": saved_gguf} if saved_gguf else {})
 
 
 def test_export_command_bad_target_exits(monkeypatch, tmp_path):

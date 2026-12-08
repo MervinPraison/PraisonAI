@@ -371,21 +371,22 @@ def export_gguf_direct(
     final = out / f"{stem}.{quant.upper()}.gguf"
     script = convert_script or find_convert_script()
     py = python or sys.executable
-    if quant in CONVERT_OUTTYPES:
-        _run_step(build_convert_cmd(py, script, merged_dir, final, quant),
-                  "convert_hf_to_gguf.py", run)
-        return final
-    inter_type = str(intermediate or "q8_0").lower()
-    if inter_type not in CONVERT_OUTTYPES:
-        raise ValueError(f"gguf_intermediate '{intermediate}' must be one of "
-                         f"{', '.join(sorted(CONVERT_OUTTYPES))}.")
-    quantizer = quantize_bin or find_quantize_binary()
-    inter = out / f"{stem}.{inter_type.upper()}.intermediate.gguf"
-    _run_step(build_convert_cmd(py, script, merged_dir, inter, inter_type),
-              "convert_hf_to_gguf.py", run)
-    try:
-        _run_step(build_quantize_cmd(quantizer, inter, final, quant), "llama-quantize", run)
-    finally:
-        with contextlib.suppress(FileNotFoundError):
-            inter.unlink()
+    with tempfile.TemporaryDirectory(prefix=".gguf-", dir=out) as staging_dir:
+        staging = Path(staging_dir)
+        staged_final = staging / final.name
+        if quant in CONVERT_OUTTYPES:
+            _run_step(build_convert_cmd(py, script, merged_dir, staged_final, quant),
+                      "convert_hf_to_gguf.py", run)
+        else:
+            inter_type = str(intermediate or "q8_0").lower()
+            if inter_type not in CONVERT_OUTTYPES:
+                raise ValueError(f"gguf_intermediate '{intermediate}' must be one of "
+                                 f"{', '.join(sorted(CONVERT_OUTTYPES))}.")
+            quantizer = quantize_bin or find_quantize_binary()
+            inter = staging / f"{stem}.{inter_type.upper()}.intermediate.gguf"
+            _run_step(build_convert_cmd(py, script, merged_dir, inter, inter_type),
+                      "convert_hf_to_gguf.py", run)
+            _run_step(build_quantize_cmd(quantizer, inter, staged_final, quant),
+                      "llama-quantize", run)
+        staged_final.replace(final)
     return final

@@ -143,6 +143,51 @@ def test_explicit_unsloth_route_that_wont_fit_names_the_direct_route(tmp_path, m
         tm.save_model_gguf()
 
 
+@pytest.mark.parametrize("failure_stage", ["merge", "convert"])
+def test_direct_export_preserves_previous_merge_on_failure(tmp_path, monkeypatch, failure_stage):
+    trainer = _trainer(tmp_path)
+    out = tmp_path / "out"
+    old_weights = out / "merged_16bit" / "previous.safetensors"
+    old_weights.parent.mkdir(parents=True)
+    old_weights.write_text("previous export")
+    scratch = []
+    save = trainer.model.save_pretrained_merged
+
+    def save_merged(path, tokenizer, save_method):
+        scratch.append(Path(path))
+        save(path, tokenizer, save_method=save_method)
+        if failure_stage == "merge":
+            raise RuntimeError("export failed")
+
+    def fail_conversion(*args, **kwargs):
+        raise RuntimeError("export failed")
+
+    monkeypatch.setattr(trainer.model, "save_pretrained_merged", save_merged)
+    monkeypatch.setattr(_llamacpp, "export_gguf_direct", fail_conversion)
+
+    with pytest.raises(RuntimeError, match="export failed"):
+        trainer._save_gguf_direct(out)
+
+    assert old_weights.read_text() == "previous export"
+    assert scratch and all(not path.exists() for path in scratch)
+
+
+def test_direct_hub_export_uses_the_new_artifact(tmp_path, monkeypatch):
+    trainer = _trainer(tmp_path)
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "older-export.Q4_K_M.gguf").write_text("previous model")
+    current = out / "current-export.Q4_K_M.gguf"
+    monkeypatch.setattr(trainer, "_gguf_preflight", lambda repo: "direct")
+    monkeypatch.setattr(trainer, "_save_gguf_direct", lambda repo: str(current))
+    uploaded = []
+    monkeypatch.setattr(trainer, "_upload_gguf", lambda repo, path: uploaded.append(Path(path)))
+
+    trainer.push_model_gguf()
+
+    assert uploaded == [current]
+
+
 def test_unsloth_route_kept_when_it_fits(tmp_path, monkeypatch, quiet_host):
     monkeypatch.setattr(pre, "free_bytes", lambda d: 1000 * GB)
     tm = _trainer(tmp_path, model_size_gb=70)
@@ -182,10 +227,41 @@ def test_direct_export_converts_to_q8_then_quantizes(tmp_path):
 
 def test_direct_export_q8_is_one_step(tmp_path):
     ran = []
-    run = lambda cmd, **kw: ran.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", "")
-    _llamacpp.export_gguf_direct(tmp_path, tmp_path / "g", "q8_0", python="py",
-                                 convert_script="c.py", run=run)
+
+    def run(cmd, **kwargs):
+        ran.append(cmd)
+        Path(cmd[cmd.index("--outfile") + 1]).write_text("converted weights")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    path = _llamacpp.export_gguf_direct(tmp_path, tmp_path / "g", "q8_0", python="py",
+                                       convert_script="c.py", run=run)
     assert len(ran) == 1 and ran[0][-1] == "q8_0"
+    assert path.read_text() == "converted weights"
+
+
+@pytest.mark.parametrize("quant", ["q8_0", "q4_k_m"])
+def test_direct_conversion_failure_preserves_published_gguf(tmp_path, quant):
+    out = tmp_path / "gguf"
+    out.mkdir()
+    published = out / f"m.{quant.upper()}.gguf"
+    published.write_text("previous model")
+
+    def run(cmd, **kwargs):
+        converting = "--outfile" in cmd
+        output_index = cmd.index("--outfile") + 1 if converting else 3
+        Path(cmd[output_index]).write_text("incomplete model")
+        if converting and quant == "q4_k_m":
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return subprocess.CompletedProcess(cmd, 1, "", "export failed")
+
+    with pytest.raises(RuntimeError, match="export failed"):
+        _llamacpp.export_gguf_direct(
+            tmp_path, out, quant, name="m", python="py",
+            convert_script="c.py", quantize_bin="q", run=run,
+        )
+
+    assert published.read_text() == "previous model"
+    assert list(out.iterdir()) == [published]
 
 
 def test_direct_export_failure_is_a_clear_error(tmp_path):

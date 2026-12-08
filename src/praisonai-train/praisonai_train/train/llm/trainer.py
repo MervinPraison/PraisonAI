@@ -16,6 +16,7 @@ import shutil
 import difflib
 import textwrap
 import contextlib
+import tempfile
 import importlib
 import subprocess
 from functools import partial
@@ -1882,16 +1883,23 @@ class TrainModel:
         from .._llamacpp import export_gguf_direct
 
         quant = self.config.get("quantization_method", "q4_k_m")
-        merged = self.config.get("gguf_merged_dir") or os.path.join(out_dir, "merged_16bit")
-        self.model.save_pretrained_merged(merged, self._saver(), save_method="merged_16bit")
-        try:
+        merged_dir = self.config.get("gguf_merged_dir")
+        keep_merged = self._flag(self.config.get("keep_merged"))
+        if merged_dir:
+            source = contextlib.nullcontext(merged_dir)
+        else:
+            os.makedirs(out_dir, exist_ok=True)
+            if keep_merged:
+                source = contextlib.nullcontext(tempfile.mkdtemp(prefix="merged_16bit-", dir=out_dir))
+            else:
+                source = tempfile.TemporaryDirectory(prefix="merged_16bit-", dir=out_dir)
+        with source as merged:
+            self.model.save_pretrained_merged(merged, self._saver(), save_method="merged_16bit")
             path = export_gguf_direct(
                 merged, out_dir, quant, name=self._gguf_name(out_dir),
                 intermediate=self.config.get("gguf_intermediate", "q8_0"))
-        finally:
-            keep = self._flag(self.config.get("keep_merged")) or self.config.get("gguf_merged_dir")
-            if not keep and os.path.isdir(merged):
-                shutil.rmtree(merged)
+            if keep_merged and not merged_dir:
+                print(f"Merged model kept in {merged}")
         self._write_modelfile_beside(path)
         print(f"GGUF written to {path}")
         return str(path)
@@ -1908,11 +1916,12 @@ class TrainModel:
                                 repo_id=repo,
                                 commit_message=kw.get("commit_message") or "Upload GGUF")
 
-    def push_model_gguf(self):
+    def push_model_gguf(self, *, saved_gguf=None):
+        """Push a new export or the direct artifact just saved by this caller."""
         from huggingface_hub.utils import HfHubHTTPError
         repo = self.config["hf_model_name"]
-        if self._gguf_preflight(repo) == "direct":
-            gguf = self._existing_gguf(repo) or self._save_gguf_direct(repo)
+        if saved_gguf or self._gguf_preflight(repo) == "direct":
+            gguf = saved_gguf or self._save_gguf_direct(repo)
             try:
                 self._upload_gguf(repo, gguf)
             except HfHubHTTPError as exc:
