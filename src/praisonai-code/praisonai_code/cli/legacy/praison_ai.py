@@ -697,9 +697,15 @@ class PraisonAI:
             return
 
         if args.command == 'train':
+            if 'init' in sys.argv:
+                # `train init` installs the training environment, so it must run
+                # before the dependency check that exists to point people at it.
+                _get_setup_conda_env_main()()
+                print("All packages installed")
+                return
             if not TRAIN_AVAILABLE:
                 print("[red]ERROR: Training dependencies not installed. Install with:[/red]")
-                print("\npip install \"praisonai[train]\"")
+                print("\npip install \"praisonai\\[train]\"")
                 print("Or run: praisonai train init\n")
                 sys.exit(1)
             config_yaml_destination = os.path.join(os.getcwd(), 'config.yaml')
@@ -735,12 +741,11 @@ class PraisonAI:
                 config["huggingface_save"] = "true"
             if args.ollama:
                 config["ollama_save"] = "true"
-
-            if 'init' in sys.argv:
-                setup_conda_main = _get_setup_conda_env_main()
-                setup_conda_main()
-                print("All packages installed")
-                return
+            if args.hf or args.ollama:
+                # The trainer subprocess reads config.yaml, not this dict:
+                # publishing asked for on the command line must be in the file.
+                with open('config.yaml', 'w') as f:
+                    yaml.dump(config, f, default_flow_style=False, indent=2)
 
             # Check if conda is available and environment exists
             conda_available = True
@@ -1127,9 +1132,13 @@ class PraisonAI:
                 sys.exit(0)
 
             elif args.command == 'train':
+                if 'init' in sys.argv:
+                    _get_setup_conda_env_main()()
+                    print("All packages installed")
+                    sys.exit(0)
                 if not TRAIN_AVAILABLE:
                     print("[red]ERROR: Training dependencies not installed. Install with:[/red]")
-                    print("\npip install \"praisonai[train]\"")
+                    print("\npip install \"praisonai\\[train]\"")
                     print("Or run: praisonai train init\n")
                     sys.exit(1)
                 package_root = os.path.dirname(os.path.abspath(__file__))
@@ -1418,26 +1427,11 @@ class PraisonAI:
                         or os.path.exists(first)
                     )
                 )
-                if is_yaml_target and os.environ.get("PRAISONAI_IN_MODERN_RUN"):
-                    # We are already *inside* a modern ``run`` invocation
-                    # (``commands/run.py`` delegated the YAML to this legacy
-                    # executor). Re-dispatching to ``run_app`` would re-enter the
-                    # same Typer app and recurse forever ("maximum recursion depth
-                    # exceeded", issue #5597). Execute the YAML directly instead:
-                    # set it as the agent file and fall through to the normal
-                    # legacy execution path below.
-                    #
-                    # Prefer the constructor-provided ``agent_file`` over the
-                    # relative ``sys.argv`` token: the modern runner resolves the
-                    # target to an absolute path *before* a ``--worktree`` chdir
-                    # and passes it here (``self.agent_file`` is still pristine at
-                    # this point), so an untracked/ignored YAML absent from the
-                    # fresh worktree still loads. Fall back to ``first`` only when
-                    # no explicit path was supplied (default ``agents.yaml``
-                    # sentinel from ``__init__``).
-                    if self.agent_file and self.agent_file != "agents.yaml":
-                        pass  # keep the resolved constructor path
-                    else:
+                if os.environ.get("PRAISONAI_IN_MODERN_RUN"):
+                    # The modern YAML runner already selected the agent file.
+                    # Its flags may precede the path in unknown_args, and the
+                    # original relative path may be absent in a Git worktree.
+                    if is_yaml_target and self.agent_file == "agents.yaml":
                         self.agent_file = first
                     args.command = None
                 elif is_yaml_target:

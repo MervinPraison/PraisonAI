@@ -1429,7 +1429,7 @@ wheels = [
 
 [[package]]
 name = "praisonai-bot"
-version = "0.2.8"
+version = "0.2.10"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
@@ -1511,7 +1511,7 @@ provides-extras = ["gateway", "bot", "bot-whatsapp-web", "all"]
 
 [[package]]
 name = "praisonaiagents"
-version = "1.8.10"
+version = "1.8.12"
 source = { directory = "../praisonai-agents" }
 dependencies = [
     { name = "aiohttp" },

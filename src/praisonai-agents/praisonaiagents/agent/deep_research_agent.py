@@ -1391,11 +1391,11 @@ GUIDELINES:
             return interaction.outputs[-1].text if interaction.outputs else ""
         else:
             response = self.openai_client.responses.create(
-                model=model or "gpt-4.1-2025-04-14",
+                model=model or "gpt-6-luna",
                 instructions=clarifying_prompt,
                 input=query
             )
-            return response.output[0].content[0].text
+            return response.output_text
     
     def rewrite_query(
         self,
@@ -1435,11 +1435,11 @@ GUIDELINES:
             return interaction.outputs[-1].text if interaction.outputs else ""
         else:
             response = self.openai_client.responses.create(
-                model=model or "gpt-4.1-2025-04-14",
+                model=model or "gpt-6-luna",
                 instructions=rewriting_prompt,
                 input=query
             )
-            return response.output[0].content[0].text
+            return response.output_text
     
     def __repr__(self):
         return f"DeepResearchAgent(name='{self.name}', provider='{self.provider.value}', model='{self.model}')"

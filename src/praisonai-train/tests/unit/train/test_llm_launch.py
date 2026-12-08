@@ -14,7 +14,8 @@ def test_standard_model_runs_the_package_trainer():
         "-m", "praisonai_train.train.llm.trainer", "train"]
 
 
-def test_vision_model_runs_the_packaged_vision_script():
+def test_vision_model_runs_the_packaged_vision_script(monkeypatch):
+    monkeypatch.setattr(launch_mod, "read_model_config", lambda *a, **k: None)  # no network
     invocation = launch_mod.trainer_invocation({"model_name": "unsloth/Qwen2-VL-7B"})
     assert invocation[0].endswith("train_vision.py") and invocation[1] == "train"
 
@@ -59,6 +60,7 @@ def test_without_conda_runs_this_python(monkeypatch):
 
 def test_missing_training_stack_is_reported(monkeypatch):
     monkeypatch.setattr(launch_mod.importlib.util, "find_spec", lambda name: None)
+    monkeypatch.setattr(launch_mod, "_conda_env_has_unsloth", lambda *a, **k: False)
     with pytest.raises(launch_mod.TrainingDepsMissing):
         launch_mod.launch({"model_name": "m"})
 
@@ -68,6 +70,7 @@ def test_llm_command_reports_missing_training_stack(tmp_path, monkeypatch):
     from praisonai_train.cli.commands import train as train_cmd
 
     monkeypatch.setattr(launch_mod.importlib.util, "find_spec", lambda name: None)
+    monkeypatch.setattr(launch_mod, "_conda_env_has_unsloth", lambda *a, **k: False)
     with pytest.raises(typer.Exit) as excinfo:
         train_cmd.train_llm("data.jsonl", model=None, verbose=False)
     assert excinfo.value.exit_code == 1

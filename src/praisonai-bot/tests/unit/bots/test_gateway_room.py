@@ -1,6 +1,7 @@
 """Gateway enactment of multi-agent rooms (Issue #5768)."""
 
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 
@@ -84,6 +85,35 @@ def test_build_rooms_from_yaml_block_warns_on_missing_member(caplog):
     assert "ghost" in caplog.text
     out = room.chat("hi")
     assert "**researcher**" in out and "ghost" not in out
+
+
+def test_room_lead_from_yaml_answers_and_routes():
+    # Issue #7162: only the lead runs for an unaddressed message, then the
+    # member it @-mentions; the lead is told it routes.
+    agents = {"researcher": FakeAgent("researcher", mention="critic"),
+              "critic": FakeAgent("critic"),
+              "writer": FakeAgent("writer")}
+    room = build_rooms(
+        {"standup": {"agents": ["researcher", "critic", "writer"], "lead": "researcher"}},
+        agents,
+    )["room:standup"]
+    out = room.chat("plan the release")
+
+    assert out.count("**researcher**") == 1
+    assert out.count("**critic**") == 1
+    assert "**writer**" not in out
+    assert "You lead this room" in room.agents["researcher"].prompts[0]
+    assert "You lead this room" not in room.agents["critic"].prompts[0]
+
+
+def test_room_accepts_config_without_lead():
+    config = RoomConfig(name="standup", roster=["researcher"])
+    legacy_fields = config.to_dict()
+    legacy_fields.pop("lead")
+    legacy_config = SimpleNamespace(**legacy_fields, build_planner=config.build_planner)
+    room = GatewayRoom(legacy_config, {"researcher": FakeAgent("researcher")})
+
+    assert "**researcher**" in room.chat("hello")
 
 
 def test_build_rooms_rejects_bad_roster():

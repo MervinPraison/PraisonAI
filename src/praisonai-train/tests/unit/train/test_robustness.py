@@ -11,6 +11,17 @@ import praisonai_train.train.llm.trainer as trainer_mod
 import praisonai_train.train._ollama as ollama_mod
 
 
+@pytest.fixture(autouse=True)
+def _ollama_installed(monkeypatch):
+    """These tests cover export WITH the ollama CLI (subprocess is faked);
+    without this they depended on the machine having ollama on PATH. The
+    missing-binary path has its own tests in test_gguf_export_preflight.py."""
+    real = ollama_mod.shutil.which
+    monkeypatch.setattr(ollama_mod.shutil, "which",
+                        lambda name, *a, **k: "/usr/bin/ollama" if name == "ollama"
+                        else real(name, *a, **k))
+
+
 # --------------------------------------------------------------------------- #
 # Helpers / fakes
 # --------------------------------------------------------------------------- #
@@ -294,6 +305,10 @@ def test_export_command_dispatches_hf(monkeypatch, tmp_path):
         def load_model(self):
             return ("MODEL", "TOK")
 
+        def attach_loaded(self, model, tok):
+            self.model, self.hf_tokenizer = model, tok
+            return self
+
         def save_model_merged(self):
             called["target"] = "hf"
 
@@ -339,6 +354,10 @@ def test_export_gguf_saves_local_without_hf(monkeypatch, tmp_path):
         def load_model(self):
             return ("MODEL", "TOK")
 
+        def attach_loaded(self, model, tok):
+            self.model, self.hf_tokenizer = model, tok
+            return self
+
         def save_model_gguf(self):
             called.setdefault("calls", []).append("save_gguf")
 
@@ -377,6 +396,10 @@ def test_export_gguf_saves_local_and_pushes_with_hf(monkeypatch, tmp_path):
 
         def load_model(self):
             return ("MODEL", "TOK")
+
+        def attach_loaded(self, model, tok):
+            self.model, self.hf_tokenizer = model, tok
+            return self
 
         def save_model_gguf(self):
             called.setdefault("calls", []).append("save_gguf")
@@ -449,6 +472,10 @@ def _ollama_export_cfg(monkeypatch, tmp_path, push, config_push=None):
 
         def load_model(self):
             return ("MODEL", "TOK")
+
+        def attach_loaded(self, model, tok):
+            self.model, self.hf_tokenizer = model, tok
+            return self
 
         def create_and_push_ollama_model(self):
             seen.update(self.config)

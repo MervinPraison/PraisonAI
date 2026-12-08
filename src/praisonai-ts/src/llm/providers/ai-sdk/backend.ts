@@ -175,7 +175,7 @@ export class AISDKBackend implements LLMProvider {
     
     // Execute with retry logic
     let lastError: unknown;
-    const maxRetries = this.config.maxRetries || SAFE_DEFAULTS.maxRetries;
+    const maxRetries = this.config.maxRetries ?? SAFE_DEFAULTS.maxRetries;
     
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       // Caller cancellation is terminal — never spend a retry (and its
@@ -383,7 +383,7 @@ export class AISDKBackend implements LLMProvider {
       maxOutputTokens: options.maxTokens || this.config.maxOutputTokens,
       maxTokens: options.maxTokens || this.config.maxOutputTokens,
       temperature: options.temperature,
-      maxRetries: options.maxRetries || this.config.maxRetries,
+      maxRetries: options.maxRetries ?? this.config.maxRetries,
     };
     
     // Add telemetry settings if configured

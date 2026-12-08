@@ -145,6 +145,26 @@ class _LRUSessionCache(OrderedDict):
         self.move_to_end(key)
         return value
 
+    # On Python 3.10, OrderedDict.pop()/popitem() call an overridden
+    # __getitem__ after unlinking the key, so move_to_end() raises KeyError.
+    # Both bypass __getitem__ here so recency is never touched on removal.
+    _MISSING = object()
+
+    def pop(self, key, default=_MISSING):
+        if key in self:
+            value = OrderedDict.__getitem__(self, key)
+            OrderedDict.__delitem__(self, key)
+            return value
+        if default is self._MISSING:
+            raise KeyError(key)
+        return default
+
+    def popitem(self, last=True):
+        if not self:
+            raise KeyError("dictionary is empty")
+        key = next(reversed(self)) if last else next(iter(self))
+        return key, self.pop(key)
+
     def __setitem__(self, key, value):
         if key in self:
             super().__setitem__(key, value)

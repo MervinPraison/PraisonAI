@@ -3162,7 +3162,7 @@ wheels = [
 
 [[package]]
 name = "praisonaiagents"
-version = "1.8.10"
+version = "1.8.12"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
