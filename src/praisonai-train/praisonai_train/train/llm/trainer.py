@@ -237,7 +237,7 @@ def model_access_kwargs(config, flag):
     return kwargs
 
 
-def resolve_mask_setting(mask_setting, supports_mask, markers, flag):
+def resolve_mask_setting(mask_setting, supports_mask, markers, flag, texts=None):
     """Turn the configured value into "should we mask at all".
 
     Extracted so a test can CALL it. Its test used to hold a copy of this
@@ -246,9 +246,14 @@ def resolve_mask_setting(mask_setting, supports_mask, markers, flag):
     that whole PR existed to fix was undetectable by its own test file.
 
     `auto` enables masking when EITHER route is usable; decide_masking then
-    picks which.
+    picks which. ``texts`` (a sample of the formatted corpus) turns `auto` off
+    for plain text: with no assistant marker in any sample, marker masking
+    would mask every label and leave nothing to train on.
     """
     if isinstance(mask_setting, str) and mask_setting.strip().lower() == "auto":
+        if (not supports_mask and markers and texts is not None
+                and not any(markers[-1] in str(t) for t in texts)):
+            return False
         return supports_mask or bool(markers)
     return flag(mask_setting)
 
@@ -1473,8 +1478,14 @@ class TrainModel:
             # path even when valid turn markers were available -- defeating the whole
             # fallback. Enable it when EITHER route is usable, and let decide_masking
             # pick which one.
+            columns = getattr(raw_dataset, "column_names", None) or ()
+            sample = (raw_dataset.select(range(min(64, len(raw_dataset))))["text"]
+                      if "text" in columns else None)
             use_mask = resolve_mask_setting(
-                mask_setting, supports_mask, markers, self._flag)
+                mask_setting, supports_mask, markers, self._flag, texts=sample)
+            if markers and sample is not None and not use_mask and not supports_mask:
+                print("NOTE: the dataset is plain text (no assistant turns), so the loss "
+                      "covers the whole text.")
             route = decide_masking(use_mask, supports_mask, markers)
             if route == "assistant_only_loss":
                 sft_params["assistant_only_loss"] = True
