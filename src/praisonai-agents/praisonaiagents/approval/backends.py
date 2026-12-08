@@ -227,6 +227,9 @@ class ConsoleBackend:
         Console = _get_rich_console()
         Panel = _get_rich_panel()
         Prompt = _get_rich_prompt()
+        # Same convention as _render_diff_markup: text the tool supplied is
+        # escaped, so only this module's own tags are read as markup.
+        from rich.markup import escape
 
         console = Console()
 
@@ -238,10 +241,13 @@ class ConsoleBackend:
         }
         risk_color = risk_colors.get(request.risk_level, "white")
 
-        tool_info = f"[bold]Function:[/] {request.tool_name}\n"
-        tool_info += f"[bold]Risk Level:[/] [{risk_color}]{request.risk_level.upper()}[/{risk_color}]\n"
+        tool_info = f"[bold]Function:[/] {escape(str(request.tool_name))}\n"
+        tool_info += (
+            f"[bold]Risk Level:[/] [{risk_color}]"
+            f"{escape(str(request.risk_level).upper())}[/{risk_color}]\n"
+        )
         if request.agent_name:
-            tool_info += f"[bold]Agent:[/] {request.agent_name}\n"
+            tool_info += f"[bold]Agent:[/] {escape(str(request.agent_name))}\n"
 
         # For file-mutating tools a rendered unified diff is attached to the
         # request context so the reviewer sees the actual change (path plus
@@ -257,7 +263,7 @@ class ConsoleBackend:
                 str_value = str(value)
                 if len(str_value) > 100:
                     str_value = str_value[:97] + "..."
-                tool_info += f"  {key}: {str_value}\n"
+                tool_info += f"  {escape(str(key))}: {escape(str_value)}\n"
 
         console.print(Panel(
             tool_info.strip(),
@@ -271,9 +277,9 @@ class ConsoleBackend:
 
         try:
             console.print(
-                f"[{risk_color}]Allow {request.tool_name}?[/{risk_color}]  "
-                f"[o] once   [s] this session   [a] {always_label}   "
-                f"[n] no   [d] deny & redirect"
+                f"[{risk_color}]Allow {escape(str(request.tool_name))}?[/{risk_color}]  "
+                f"\\[o] once   \\[s] this session   \\[a] {escape(always_label)}   "
+                f"\\[n] no   \\[d] deny & redirect"
             )
             choice = Prompt.ask(
                 "Choice",
