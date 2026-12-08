@@ -5523,11 +5523,13 @@ Summary:"""
         Lazy-loaded RAG instance for advanced retrieval with citations.
         
         Returns RAG instance configured with agent's knowledge and retrieval_config.
-        Returns None if no knowledge is configured.
+        Returns None if no knowledge is configured. Unlike ``agent.query()``,
+        calls on this instance are not scoped to the agent automatically.
         
         Usage:
             agent = Agent(knowledge=["doc.pdf"], retrieval_config={"citations": True})
-            result = agent.rag.query("What is the main finding?")
+            result = agent.rag.query("What is the main finding?",
+                                     user_id=agent.user_id, agent_id=agent.agent_id)
             print(result.answer)
             for citation in result.citations:
                 print(f"[{citation.id}] {citation.source}")
@@ -5754,7 +5756,7 @@ Summary:"""
             ImportError: If RAG module is not available
             
         Usage:
-            agent = Agent(knowledge=["doc.pdf"], rag_config={"include_citations": True})
+            agent = Agent(knowledge=["doc.pdf"], retrieval_config={"citations": True})
             result = agent.rag_query("What is the main finding?")
             print(result.answer)
             for citation in result.citations:
