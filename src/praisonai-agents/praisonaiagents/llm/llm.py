@@ -270,6 +270,10 @@ _TIMEOUT_UNSET = object()
 # in ``_setup_event_tracking`` so concurrent instances don't corrupt them.
 _EVENT_TRACKING_LOCK = threading.Lock()
 
+# Serializes the one-time LiteLLM setup in ``LLM._ensure_configured`` so two
+# first instances cannot reset the global callback lists in turn.
+_CONFIGURE_LOCK = threading.Lock()
+
 
 def _request_stop_reason(method):
     """Keep nested response calls from replacing their caller's outcome."""
@@ -669,7 +673,7 @@ Respond with ONLY a valid JSON tool call in this format:
     OLLAMA_SUMMARY_ITERATION_THRESHOLD = 1
 
     @classmethod
-    def _configure_logging(cls):
+    def _configure_logging(cls, *, keep_callbacks: bool = False):
         """Configure logging settings once for all LLM instances."""
         # First, configure litellm via the centralized logging module
         from .._logging import configure_litellm
@@ -682,19 +686,20 @@ Respond with ONLY a valid JSON tool call in this format:
             
             # Set litellm options globally
             litellm.set_verbose = False
-            # Preserve externally-set callbacks (e.g., from observability providers)
-            _existing_callbacks = getattr(litellm, 'callbacks', []) or []
-            _existing_success = getattr(litellm, 'success_callback', []) or []
-            _obs_callbacks = [c for c in _existing_callbacks if isinstance(c, str) and c in (
-                'langsmith', 'langfuse', 'datadog', 'opik', 'braintrust', 'mlflow', 'langwatch',
-            )]
-            _obs_success = [c for c in _existing_success if isinstance(c, str) and c in (
-                'langsmith', 'langfuse', 'datadog', 'opik', 'braintrust', 'mlflow', 'langwatch',
-            )]
-            litellm.success_callback = _obs_success
-            litellm._async_success_callback = []
-            litellm.callbacks = _obs_callbacks
-            
+            if not keep_callbacks:
+                # Preserve externally-set callbacks (e.g., from observability providers)
+                _existing_callbacks = getattr(litellm, 'callbacks', []) or []
+                _existing_success = getattr(litellm, 'success_callback', []) or []
+                _obs_callbacks = [c for c in _existing_callbacks if isinstance(c, str) and c in (
+                    'langsmith', 'langfuse', 'datadog', 'opik', 'braintrust', 'mlflow', 'langwatch',
+                )]
+                _obs_success = [c for c in _existing_success if isinstance(c, str) and c in (
+                    'langsmith', 'langfuse', 'datadog', 'opik', 'braintrust', 'mlflow', 'langwatch',
+                )]
+                litellm.success_callback = _obs_success
+                litellm._async_success_callback = []
+                litellm.callbacks = _obs_callbacks
+
             # Suppress all litellm debug info
             litellm.suppress_debug_info = True
             if hasattr(litellm, '_logging'):
@@ -731,6 +736,15 @@ Respond with ONLY a valid JSON tool call in this format:
         except ImportError:
             # If litellm not installed, we'll handle it in __init__
             pass
+
+    @staticmethod
+    def _ensure_configured(*, keep_callbacks: bool = False) -> None:
+        """Run first-use LiteLLM setup, optionally keeping application callbacks."""
+        if LLM._logging_configured:
+            return
+        with _CONFIGURE_LOCK:
+            if not LLM._logging_configured:
+                LLM._configure_logging(keep_callbacks=keep_callbacks)
 
     def _should_log_config(self, verbose=None):
         """Cheap predicate for whether debug config logging is enabled.
@@ -837,9 +851,8 @@ Respond with ONLY a valid JSON tool call in this format:
         **extra_settings
     ):
         # Configure logging only once at the class level
-        if not LLM._logging_configured:
-            LLM._configure_logging()
-            
+        LLM._ensure_configured()
+
         # Use cached LiteLLM module or import once (avoids repeated import overhead)
         if LLM._litellm_module is None:
             try:
@@ -9138,7 +9151,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             return response_text.strip() if response_text else ""
 
         except Exception as error:
-            _get_display_functions()['display_error'](f"Error in response: {str(error)}")
+            if verbose:
+                _get_display_functions()['display_error'](f"Error in response: {str(error)}")
             raise
 
     # Async version of response function. Response without tool calls
@@ -9233,7 +9247,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             return response_text.strip() if response_text else ""
 
         except Exception as error:
-            _get_display_functions()['display_error'](f"Error in response_async: {str(error)}")
+            if verbose:
+                _get_display_functions()['display_error'](f"Error in response_async: {str(error)}")
             raise
 
     def _generate_tool_definition(self, function_or_name) -> Optional[Dict]:
