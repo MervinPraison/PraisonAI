@@ -86,6 +86,25 @@ def test_build_rooms_from_yaml_block_warns_on_missing_member(caplog):
     assert "**researcher**" in out and "ghost" not in out
 
 
+def test_room_lead_from_yaml_answers_and_routes():
+    # Issue #7162: only the lead runs for an unaddressed message, then the
+    # member it @-mentions; the lead is told it routes.
+    agents = {"researcher": FakeAgent("researcher", mention="critic"),
+              "critic": FakeAgent("critic"),
+              "writer": FakeAgent("writer")}
+    room = build_rooms(
+        {"standup": {"agents": ["researcher", "critic", "writer"], "lead": "researcher"}},
+        agents,
+    )["room:standup"]
+    out = room.chat("plan the release")
+
+    assert out.count("**researcher**") == 1
+    assert out.count("**critic**") == 1
+    assert "**writer**" not in out
+    assert "You lead this room" in room.agents["researcher"].prompts[0]
+    assert "You lead this room" not in room.agents["critic"].prompts[0]
+
+
 def test_build_rooms_rejects_bad_roster():
     with pytest.raises(ValueError):
         build_rooms({"standup": {"agents": "researcher"}}, {})

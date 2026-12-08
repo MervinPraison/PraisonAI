@@ -167,6 +167,74 @@ def test_room_custom_planner_gets_current_round_not_roundrobin_labels():
     assert all(e.round == 0 for e in produced)
 
 
+# ── Issue #7162: optional lead answers unaddressed messages ───────────────
+
+
+def _scripted(calls, replies):
+    def make(aid):
+        async def reply(_prompt):
+            calls.append(aid)
+            return replies[aid]
+        return reply
+    return {aid: make(aid) for aid in replies}
+
+
+def test_room_lead_answers_and_routes_unaddressed_message():
+    calls = []
+    cfg = RoomConfig(name="s", roster=["writer", "coder", "reviewer"], lead="coder")
+    room = Room(cfg, _scripted(calls, {
+        "writer": "words", "coder": "on it, @reviewer check", "reviewer": "lgtm",
+    }))
+    turns = asyncio.run(room.on_message(RoomEvent(speaker="user", content="fix it")))
+
+    assert calls == ["coder", "reviewer"]
+    assert [(t.speaker, t.round) for t in turns] == [("coder", 0), ("reviewer", 1)]
+    # Replay of the persisted transcript is settled: no re-run.
+    assert room.planner.plan_next(cfg.roster, list(room.transcript)) is None
+
+
+def test_room_lead_without_mentions_answers_alone():
+    calls = []
+    cfg = RoomConfig(name="s", roster=["a", "b", "c"], lead="b")
+    room = Room(cfg, _scripted(calls, {"a": "x", "b": "done", "c": "y"}))
+    asyncio.run(room.on_message(RoomEvent(speaker="user", content="hi")))
+    assert calls == ["b"]
+
+
+def test_room_lead_empty_reply_falls_back_to_roster():
+    calls = []
+    cfg = RoomConfig(name="s", roster=["a", "b", "c"], lead="b")
+    room = Room(cfg, _scripted(calls, {"a": "x", "b": "", "c": "y"}))
+    asyncio.run(room.on_message(RoomEvent(speaker="user", content="hi")))
+    assert calls == ["b", "a", "c"]
+
+
+def test_room_lead_missing_agent_falls_back_to_roster():
+    calls = []
+    cfg = RoomConfig(name="s", roster=["a", "ghost"], lead="ghost")
+    room = Room(cfg, _scripted(calls, {"a": "x"}))
+    turns = asyncio.run(room.on_message(RoomEvent(speaker="user", content="hi")))
+    assert [(t.speaker, t.passed) for t in turns] == [("ghost", True), ("a", False)]
+
+
+def test_room_human_mention_bypasses_lead():
+    calls = []
+    cfg = RoomConfig(name="s", roster=["a", "b"], lead="a")
+    room = Room(cfg, _scripted(calls, {"a": "x", "b": "y"}))
+    asyncio.run(room.on_message(RoomEvent(speaker="user", content="@b please")))
+    assert calls == ["b"]
+
+
+def test_room_config_lead_validation_and_yaml():
+    with pytest.raises(ValueError):
+        RoomConfig(name="s", roster=["a"], lead="z")
+    cfg = RoomConfig.from_dict("s", {"agents": ["a", "b"], "lead": "b"})
+    assert cfg.lead == "b"
+    assert cfg.build_planner().lead == "b"
+    assert cfg.to_dict()["lead"] == "b"
+    assert RoomConfig.from_dict("s", {"agents": ["a"]}).lead is None
+
+
 # ── Issue #6289: human @mention routing through the runtime ───────────────
 
 

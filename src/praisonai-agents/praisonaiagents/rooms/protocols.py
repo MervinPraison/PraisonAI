@@ -106,6 +106,11 @@ class RoundRobinRoomPlanner:
       were ``@``-mentioned by an agent during round *N* — and only agents that
       are actually on the roster. Mentions are honoured in roster order and an
       agent speaks at most once per round.
+    * **Lead (optional).** With ``lead`` set to a roster id, an unaddressed
+      opener admits only the lead in round 0; the lead answers and
+      ``@``-mentions whoever else should reply, which admits them to round 1
+      under the rule above. If the lead passes or replies empty, the rest of
+      the roster takes round 0 so the room never goes silent.
     * **Bounded.** Hard caps stop a room ever looping unbounded:
         - ``max_rounds`` — no turns are scheduled at or beyond this round.
         - ``max_messages`` — no turns once the transcript reaches this many
@@ -118,6 +123,7 @@ class RoundRobinRoomPlanner:
 
     max_rounds: int = 3
     max_messages: int = 20
+    lead: Optional[str] = None
 
     def __post_init__(self) -> None:
         if self.max_rounds < 1:
@@ -197,7 +203,8 @@ class RoundRobinRoomPlanner:
         """Return the agents admitted to round ``rnd`` of the current activity.
 
         ``activity`` starts at the human message that opened it. Round 0 admits
-        the agents that human ``@``-mentioned, else the whole roster. A later
+        the agents that human ``@``-mentioned, else the ``lead`` (when set and
+        it has not passed or replied empty), else the whole roster. A later
         round admits only agents ``@``-mentioned by an agent during the
         previous round.
         """
@@ -207,6 +214,13 @@ class RoundRobinRoomPlanner:
                 addressed = [n for n in extract_mentions(opener.content) if n in roster_set]
                 if addressed:
                     return addressed
+            if self.lead in roster_set:
+                lead_turn = next(
+                    (ev for ev in activity if ev.round == 0 and ev.speaker == self.lead),
+                    None,
+                )
+                if lead_turn is None or (lead_turn.content and not lead_turn.passed):
+                    return [self.lead]
             return roster_list
         admitted: List[str] = []
         for ev in activity:

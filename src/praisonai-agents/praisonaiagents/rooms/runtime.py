@@ -47,6 +47,8 @@ class RoomConfig:
         planner: Planner selector; ``"round_robin"`` -> :class:`RoundRobinRoomPlanner`.
         max_rounds: Hard cap on turn-taking rounds (passed to the planner).
         max_messages: Hard cap on messages per human-initiated activity.
+        lead: Optional roster id that alone answers an unaddressed message and
+            ``@``-mentions who else should reply (``None`` = everyone replies).
     """
 
     name: str
@@ -54,10 +56,15 @@ class RoomConfig:
     planner: str = "round_robin"
     max_rounds: int = 3
     max_messages: int = 20
+    lead: Optional[str] = None
 
     def __post_init__(self) -> None:
         if not self.name:
             raise ValueError("RoomConfig.name must be a non-empty string")
+        if self.lead is not None and self.lead not in self.roster:
+            raise ValueError(
+                f"RoomConfig {self.name!r}: lead {self.lead!r} must be on the roster"
+            )
         if self.planner != "round_robin":
             raise ValueError(
                 f"Unknown room planner {self.planner!r}; expected 'round_robin'"
@@ -70,7 +77,9 @@ class RoomConfig:
     def build_planner(self) -> RoomTurnPlannerProtocol:
         """Construct the planner this config selects."""
         return RoundRobinRoomPlanner(
-            max_rounds=self.max_rounds, max_messages=self.max_messages
+            max_rounds=self.max_rounds,
+            max_messages=self.max_messages,
+            lead=self.lead,
         )
 
     def to_dict(self) -> Dict[str, object]:
@@ -81,6 +90,7 @@ class RoomConfig:
             "planner": self.planner,
             "max_rounds": self.max_rounds,
             "max_messages": self.max_messages,
+            "lead": self.lead,
         }
 
     @classmethod
@@ -119,6 +129,7 @@ class RoomConfig:
             planner=str(data.get("planner", "round_robin")),
             max_rounds=int(data.get("max_rounds", 3)),
             max_messages=int(data.get("max_messages", 20)),
+            lead=None if data.get("lead") is None else str(data.get("lead")),
         )
 
 
