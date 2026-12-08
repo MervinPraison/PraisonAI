@@ -270,6 +270,12 @@ _TIMEOUT_UNSET = object()
 # in ``_setup_event_tracking`` so concurrent instances don't corrupt them.
 _EVENT_TRACKING_LOCK = threading.Lock()
 
+# Serializes the one-time LiteLLM setup in ``LLM.ensure_configured`` so two
+# first instances cannot reset the global callback lists in turn.
+_CONFIGURE_LOCK = threading.RLock()
+
+_LITELLM_CALLBACK_LISTS = ("callbacks", "success_callback", "_async_success_callback")
+
 
 def _request_stop_reason(method):
     """Keep nested response calls from replacing their caller's outcome."""
@@ -732,6 +738,37 @@ Respond with ONLY a valid JSON tool call in this format:
             # If litellm not installed, we'll handle it in __init__
             pass
 
+    @classmethod
+    def ensure_configured(cls, *, keep_callbacks: bool = False) -> None:
+        """Run the one-time LiteLLM setup if it has not run yet.
+
+        The setup resets LiteLLM's global callback lists to the known
+        observability providers. With ``keep_callbacks=True`` the callbacks an
+        application registered before the first ``LLM`` was built are kept;
+        use it from code that wraps ``LLM`` for an application which may have
+        registered its own LiteLLM callbacks.
+        """
+        if LLM._logging_configured:
+            return
+        with _CONFIGURE_LOCK:
+            if LLM._logging_configured:
+                return
+            saved = {}
+            if keep_callbacks:
+                try:
+                    import litellm
+                except ImportError:
+                    litellm = None
+                if litellm is not None:
+                    saved = {name: list(getattr(litellm, name, None) or []) for name in _LITELLM_CALLBACK_LISTS}
+            LLM._configure_logging()
+            if any(saved.values()):
+                with _EVENT_TRACKING_LOCK:
+                    for name, value in saved.items():
+                        if value:
+                            live = list(getattr(litellm, name, None) or [])
+                            setattr(litellm, name, value + [cb for cb in live if cb not in value])
+
     def _should_log_config(self, verbose=None):
         """Cheap predicate for whether debug config logging is enabled.
 
@@ -837,9 +874,8 @@ Respond with ONLY a valid JSON tool call in this format:
         **extra_settings
     ):
         # Configure logging only once at the class level
-        if not LLM._logging_configured:
-            LLM._configure_logging()
-            
+        LLM.ensure_configured()
+
         # Use cached LiteLLM module or import once (avoids repeated import overhead)
         if LLM._litellm_module is None:
             try:
@@ -9138,7 +9174,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             return response_text.strip() if response_text else ""
 
         except Exception as error:
-            _get_display_functions()['display_error'](f"Error in response: {str(error)}")
+            if verbose:
+                _get_display_functions()['display_error'](f"Error in response: {str(error)}")
             raise
 
     # Async version of response function. Response without tool calls
@@ -9233,7 +9270,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             return response_text.strip() if response_text else ""
 
         except Exception as error:
-            _get_display_functions()['display_error'](f"Error in response_async: {str(error)}")
+            if verbose:
+                _get_display_functions()['display_error'](f"Error in response_async: {str(error)}")
             raise
 
     def _generate_tool_definition(self, function_or_name) -> Optional[Dict]:

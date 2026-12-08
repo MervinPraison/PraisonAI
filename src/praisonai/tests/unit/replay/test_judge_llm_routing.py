@@ -248,10 +248,9 @@ def test_first_core_llm_keeps_application_litellm_callbacks(complete, monkeypatc
     assert app_logger in litellm._async_success_callback
 
 
-def test_first_core_llm_keeps_callbacks_registered_meanwhile(complete, monkeypatch):
+def test_first_core_llm_keeps_callbacks_registered_meanwhile(monkeypatch):
     import litellm
     from praisonaiagents.llm import LLM
-    from praisonai.replay.judge import _new_core_llm
 
     def app_logger(*args, **kwargs):
         pass
@@ -259,21 +258,79 @@ def test_first_core_llm_keeps_callbacks_registered_meanwhile(complete, monkeypat
     def other_thread_handler(*args, **kwargs):
         pass
 
-    class RacingLLM(LLM):
-        def __init__(self, **kwargs):
-            super().__init__(**kwargs)
-            # Another instance registers its events after logging is configured.
-            litellm.success_callback.append(other_thread_handler)
-            litellm.callbacks.append(other_thread_handler)
+    configure = LLM._configure_logging
+
+    def configure_then_register():
+        configure()
+        # Another instance registers its events right after the reset.
+        litellm.success_callback.append(other_thread_handler)
+        litellm.callbacks.append(other_thread_handler)
 
     monkeypatch.setattr(LLM, "_logging_configured", False)
+    monkeypatch.setattr(LLM, "_configure_logging", staticmethod(configure_then_register))
     monkeypatch.setattr(litellm, "callbacks", [app_logger])
     monkeypatch.setattr(litellm, "success_callback", [app_logger])
     monkeypatch.setattr(litellm, "_async_success_callback", [app_logger])
 
-    _new_core_llm(RacingLLM, model="openai/gpt-4o-mini")
+    LLM.ensure_configured(keep_callbacks=True)
 
     for name in ("callbacks", "success_callback"):
         live = getattr(litellm, name)
         assert app_logger in live and other_thread_handler in live, (name, live)
     assert app_logger in litellm._async_success_callback
+
+
+def test_first_use_setup_runs_once_while_another_llm_is_built(monkeypatch):
+    import threading
+
+    import litellm
+    from praisonaiagents.llm import LLM
+
+    def app_logger(*args, **kwargs):
+        pass
+
+    configure = LLM._configure_logging
+    calls = []
+    other = {}
+
+    def slow_configure():
+        calls.append(threading.current_thread().name)
+        if len(calls) == 1:
+            # A plain LLM is built while the judge's first-use setup runs.
+            other["thread"] = threading.Thread(
+                target=lambda: LLM(model="openai/gpt-4o-mini"), name="other"
+            )
+            other["thread"].start()
+            other["thread"].join(timeout=0.3)
+        configure()
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setattr(LLM, "_logging_configured", False)
+    monkeypatch.setattr(LLM, "_configure_logging", staticmethod(slow_configure))
+    monkeypatch.setattr(litellm, "callbacks", [app_logger])
+    monkeypatch.setattr(litellm, "success_callback", [app_logger])
+    monkeypatch.setattr(litellm, "_async_success_callback", [])
+
+    LLM.ensure_configured(keep_callbacks=True)
+    other["thread"].join(timeout=5)
+
+    assert not other["thread"].is_alive()
+    assert calls == ["MainThread"]
+    assert app_logger in litellm.callbacks
+    assert app_logger in litellm.success_callback
+
+
+def test_handled_provider_failure_prints_nothing(monkeypatch, capsys):
+    from praisonai.replay.judge import _llm_summarize, _read_image_for_judge
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    # Skip the core client's retry back-off; the retries themselves still run.
+    monkeypatch.setattr("praisonaiagents.llm.llm.time.sleep", lambda _seconds: None)
+    with patch("litellm.completion", side_effect=RuntimeError("provider down")) as completion:
+        summary = _llm_summarize("A" * 500 + "B" * 500, max_chars=200, model="openai/gpt-4o-mini")
+        image = _read_image_for_judge("https://example.com/pic.png", model="openai/gpt-4o-mini")
+
+    assert completion.called
+    assert "TRUNCATED" in summary
+    assert image.startswith("[Failed to read image: provider down")
+    assert capsys.readouterr().out == ""

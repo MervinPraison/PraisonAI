@@ -12,42 +12,12 @@ import json
 import logging
 import os
 import re
-import sys
-from contextlib import nullcontext
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
-
-
-def _new_core_llm(llm_cls: Any, **kwargs: Any) -> Any:
-    """Build a core LLM without dropping the application's LiteLLM callbacks.
-
-    The first ``LLM`` built in a process resets LiteLLM's global callback lists
-    to a fixed allowlist. The judge used to call LiteLLM directly and never
-    touched them, so keep whatever the application registered.
-    """
-    if getattr(llm_cls, "_logging_configured", True):
-        return llm_cls(**kwargs)
-    try:
-        import litellm
-    except ImportError:
-        return llm_cls(**kwargs)
-    names = ("callbacks", "success_callback", "_async_success_callback")
-    saved = {name: list(getattr(litellm, name, None) or []) for name in names}
-    # Core registers per-instance callbacks under this lock; merge under it too
-    # so a callback another thread registered meanwhile is kept.
-    lock = getattr(sys.modules.get(llm_cls.__module__), "_EVENT_TRACKING_LOCK", None)
-    try:
-        return llm_cls(**kwargs)
-    finally:
-        with lock if lock is not None else nullcontext():
-            for name, value in saved.items():
-                if value:
-                    live = list(getattr(litellm, name, None) or [])
-                    setattr(litellm, name, value + [cb for cb in live if cb not in value])
 
 
 def _complete(
@@ -60,7 +30,10 @@ def _complete(
     """Run a non-streaming completion through the core LLM client."""
     from praisonaiagents.llm import LLM
 
-    llm = _new_core_llm(LLM, model=model, max_tokens=max_tokens)
+    # The judge used to call LiteLLM directly and never touched its global
+    # callback lists, so keep what the application registered there.
+    LLM.ensure_configured(keep_callbacks=True)
+    llm = LLM(model=model, max_tokens=max_tokens)
     return llm.response(
         prompt, temperature=temperature, stream=False, verbose=False,
     ) or ""
