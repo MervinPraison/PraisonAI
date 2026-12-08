@@ -10,8 +10,11 @@ offending session's worker on ``WorkerWedgedError`` instead of exiting the
 whole process.
 """
 
+import asyncio
 import sys
 import types
+from contextlib import contextmanager
+from contextvars import Context
 from pathlib import Path
 
 import pytest
@@ -26,7 +29,8 @@ from praisonaiagents.gateway import (
     TurnPlacement,
     WorkerWedgedError,
 )
-from praisonai_bot.gateway.server import WebSocketGateway
+from praisonai_bot.bots._correlation import current_correlation_id, use_correlation_id
+from praisonai_bot.gateway.server import GatewaySession, WebSocketGateway
 
 
 class _Agent:
@@ -152,36 +156,39 @@ def test_trace_hook_defaults_to_null():
     assert WebSocketGateway()._trace is NULL_GATEWAY_TRACE_HOOK
 
 
-@pytest.mark.asyncio
-async def test_drive_turn_fires_agent_run_trace_stage():
-    """Issue #7127: a supplied ``GatewayTraceHook`` sees an ``agent.run`` span
-    around the turn, carrying the session and the active correlation id."""
-    from contextlib import contextmanager
+class _TraceRecorder:
+    def __init__(self):
+        self.events = []
 
+    @contextmanager
+    def stage(self, name, *, correlation_id=None, parent_carrier=None, **attrs):
+        self.events.append(("enter", name, correlation_id, attrs.get("session")))
+        try:
+            yield
+        finally:
+            self.events.append(("exit", name))
+
+    def inject_context(self, carrier):
+        return None
+
+    def extract_carrier(self, carrier):
+        return None
+
+
+class _IsolatedExecutor(InProcessTurnExecutor):
+    async def execute_turn(self, placement, turn, *, cancel_token=None, limits=None):
+        # Emulate a worker that does not inherit the caller's context variables.
+        return await Context().run(asyncio.create_task, turn())
+
+
+@pytest.mark.asyncio
+async def test_drive_turn_propagates_existing_correlation_into_executor():
     from praisonaiagents.agent.interrupt import InterruptController
     from praisonaiagents.gateway.protocols import GatewayTraceHook
-    from praisonai_bot.bots._correlation import use_correlation_id
 
-    events = []
-
-    class _Recorder:
-        @contextmanager
-        def stage(self, name, *, correlation_id=None, parent_carrier=None, **attrs):
-            events.append(("enter", name, correlation_id, attrs.get("session")))
-            try:
-                yield
-            finally:
-                events.append(("exit", name))
-
-        def inject_context(self, carrier):
-            return None
-
-        def extract_carrier(self, carrier):
-            return None
-
-    rec = _Recorder()
+    rec = _TraceRecorder()
     assert isinstance(rec, GatewayTraceHook)
-    gw = WebSocketGateway(trace_hook=rec)
+    gw = WebSocketGateway(config=GatewayConfig(executor=_IsolatedExecutor()), trace_hook=rec)
 
     with use_correlation_id("cid-42"):
         result = await gw._drive_turn(
@@ -189,10 +196,39 @@ async def test_drive_turn_fires_agent_run_trace_stage():
         )
 
     assert result == "r:m"
-    assert events == [
+    assert rec.events == [
         ("enter", "agent.run", "cid-42", "s7"),
         ("exit", "agent.run"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_queued_turns_use_distinct_correlations_in_trace_and_agent():
+    seen = []
+
+    class Agent:
+        async def arun(self, content, cancel_token=None):
+            seen.append((content, current_correlation_id()))
+            return content
+
+    rec = _TraceRecorder()
+    gw = WebSocketGateway(trace_hook=rec)
+    session = GatewaySession(_session_id="s8", _agent_id="a")
+    await session.queue_message("first")
+    await session.queue_message("second")
+
+    await gw._run_session_queue(session, Agent(), "")
+
+    ids = [cid for _, cid in seen]
+    assert [content for content, _ in seen] == ["first", "second"]
+    assert all(ids) and ids[0] != ids[1]
+    assert rec.events == [
+        ("enter", "agent.run", ids[0], "s8"),
+        ("exit", "agent.run"),
+        ("enter", "agent.run", ids[1], "s8"),
+        ("exit", "agent.run"),
+    ]
+    assert current_correlation_id() is None
 
 
 if __name__ == "__main__":
