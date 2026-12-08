@@ -57,6 +57,13 @@ def _lazy_import_vision_deps():
     transformers or trl imported before it is left unpatched (unsloth warns
     "Unsloth should be imported before transformers").
     """
+    # Same floors check as the LLM trainer, before any import or download.
+    from praisonai_train.preflight import check, describe
+    problems = check()
+    if problems:
+        raise ImportError(
+            "Vision training dependencies are missing or too old.\n" + describe(problems))
+
     try:
         import unsloth  # noqa: F401  (must precede torch/transformers/trl)
         from unsloth import FastVisionModel, is_bf16_supported

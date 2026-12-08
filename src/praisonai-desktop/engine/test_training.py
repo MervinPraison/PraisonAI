@@ -980,5 +980,85 @@ class RunLifecycle(unittest.TestCase):
         self.assertEqual(loaded, config)
 
 
+# --- the Train form in ui/index.html ------------------------------------------
+
+UI = pathlib.Path(__file__).resolve().parent.parent / "ui" / "index.html"
+
+
+def _method_options():
+    """(value, label, disabled) for each option of the Train form's method menu."""
+    from html.parser import HTMLParser
+
+    class Options(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.inside, self.current, self.found = False, None, []
+
+        def handle_starttag(self, tag, attrs):
+            attrs = dict(attrs)
+            if tag == "select":
+                self.inside = attrs.get("id") == "tMethod"
+            elif tag == "option" and self.inside:
+                self.current = [attrs.get("value"), "", "disabled" in attrs]
+                self.found.append(self.current)
+
+        def handle_endtag(self, tag):
+            if tag == "select":
+                self.inside = False
+
+        def handle_data(self, data):
+            if self.current is not None and self.inside:
+                self.current[1] += data
+
+    parser = Options()
+    parser.feed(UI.read_text(encoding="utf-8"))
+    return [(v, label.strip(), disabled) for v, label, disabled in parser.found]
+
+
+def _train_config(fields):
+    """Run the page's own trainConfig() in node against these form values."""
+    import json
+    src = UI.read_text(encoding="utf-8")
+    start = src.index("function trainConfig(){")
+    depth, end = 0, start
+    for end in range(src.index("{", start), len(src)):
+        depth += {"{": 1, "}": -1}.get(src[end], 0)
+        if depth == 0:
+            break
+    script = (
+        "const FIELDS=" + json.dumps(fields) + ";\n"
+        "class FormData{get(k){return k in FIELDS?FIELDS[k]:null;}}\n"
+        "const trainForm={};\n" + src[start:end + 1] + "\n"
+        "process.stdout.write(JSON.stringify(trainConfig()));\n")
+    out = subprocess.run(["node", "-e", script], capture_output=True, text=True,
+                         check=True, timeout=30)
+    return json.loads(out.stdout)
+
+
+class TrainForm(unittest.TestCase):
+    BASE = {"method": "sft", "model_name": "m", "dataset": "d", "load_in_4bit": "true"}
+
+    def test_reward_cannot_be_chosen(self):
+        """The trainer refuses method: reward, so the menu must not offer it."""
+        options = _method_options()
+        self.assertIn("sft", [v for v, _, _ in options])
+        for value, label, disabled in options:
+            if value == "reward":
+                self.assertTrue(disabled, "reward is selectable")
+                self.assertIn("not available yet", label)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_fp8_toggle_reaches_the_config_as_the_only_precision(self):
+        config = _train_config(dict(self.BASE, load_in_fp8="true"))
+        self.assertIs(config["load_in_fp8"], True)
+        self.assertIs(config["load_in_4bit"], False)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_fp8_is_omitted_when_off(self):
+        config = _train_config(dict(self.BASE, load_in_fp8="false"))
+        self.assertNotIn("load_in_fp8", config)
+        self.assertIs(config["load_in_4bit"], True)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

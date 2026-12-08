@@ -200,11 +200,50 @@ class TestImportOrder:
                 return fakes[name]
             return real_import(name, globals, locals, fromlist, level)
 
+        from praisonai_train import preflight
+        monkeypatch.setattr(preflight, "check", lambda floors=None: [])
         monkeypatch.setattr(builtins, "__import__", recording_import)
         mod._lazy_import_vision_deps()
         assert order[0] == "unsloth"
         for heavy in ("torch", "trl"):
             assert order.index("unsloth") < order.index(heavy)
+
+
+    def test_preflight_refuses_before_unsloth_is_imported(self, mod, monkeypatch):
+        """Same floors check as the LLM trainer, before any model download."""
+        from praisonai_train import preflight
+        monkeypatch.setattr(preflight, "check",
+                            lambda floors=None: [("trl", "0.1.0", "0.18.2")])
+        imported = []
+        real_import = builtins.__import__
+
+        def recording_import(name, globals=None, locals=None, fromlist=(), level=0):
+            imported.append(name)
+            return real_import(name, globals, locals, fromlist, level)
+
+        monkeypatch.setattr(builtins, "__import__", recording_import)
+        with pytest.raises(ImportError, match="trl 0.1.0 is older than the required 0.18.2"):
+            mod._lazy_import_vision_deps()
+        assert "unsloth" not in imported
+
+    def test_upload_imports_unsloth_before_torch(self, monkeypatch):
+        upload = _load("upload_vision_order_under_test", "upload_vision.py")
+        order = []
+        fakes = {
+            "unsloth": types.SimpleNamespace(FastVisionModel=object),
+            "torch": types.SimpleNamespace(),
+        }
+        real_import = builtins.__import__
+
+        def recording_import(name, globals=None, locals=None, fromlist=(), level=0):
+            if name in fakes:
+                order.append(name)
+                return fakes[name]
+            return real_import(name, globals, locals, fromlist, level)
+
+        monkeypatch.setattr(builtins, "__import__", recording_import)
+        upload._lazy_import_vision_upload_deps()
+        assert order.index("unsloth") < order.index("torch")
 
 
 # --- training -----------------------------------------------------------------

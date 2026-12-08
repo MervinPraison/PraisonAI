@@ -602,7 +602,7 @@ body.studio .inner.studio-wrap{max-width:52rem}
                 <option value="orpo">ORPO — odds-ratio preference</option>
                 <option value="kto">KTO — binary preference</option>
                 <option value="grpo">GRPO — reward-model-free RL</option>
-                <option value="reward">Reward — train a reward model</option>
+                <option value="reward" disabled>Reward — train a reward model (not available yet)</option>
                 <option value="cpo">CPO — contrastive preference</option>
               </select>
               <span class="hint" id="tMethodHint">Trains on completions.</span>
@@ -674,6 +674,13 @@ body.studio .inner.studio-wrap{max-width:52rem}
                 <select id="tQuant" name="load_in_4bit">
                   <option value="true" selected>Yes — fits a consumer GPU</option>
                   <option value="false">No — full precision</option>
+                </select>
+              </div>
+              <div class="tf">
+                <label for="tFp8">Load in FP8</label>
+                <select id="tFp8" name="load_in_fp8">
+                  <option value="false" selected>No</option>
+                  <option value="true">Yes — FP8 weights, replaces 4-bit</option>
                 </select>
               </div>
               <div class="tf">
@@ -2973,7 +2980,7 @@ const METHOD_HINTS={
   orpo:'Needs prompt, chosen and rejected columns; no reference model.',
   kto:'Needs prompt, completion and label columns.',
   grpo:'Needs reward functions, which this form cannot supply — use the CLI.',
-  reward:'Needs chosen and rejected columns. Trains a reward model, not a chat model.',
+  reward:'Not available yet: the trainer cannot load a reward model. Use DPO or ORPO on the same pairs.',
   cpo:'Needs prompt, chosen and rejected columns; no reference model.'};
 
 let trainStream=null, trainCursor=-1, trainRunId=null, lossSeries=[], logLines=[];
@@ -3328,6 +3335,9 @@ function trainConfig(){
   const dtype=get('dtype');
   if(dtype) config.dtype=dtype;            // omitted = let unsloth choose
   config.optim=get('optim')||'adamw_8bit';
+  if(get('load_in_fp8')==='true'){         // the trainer takes one precision only
+    config.load_in_fp8=true; config.load_in_4bit=false;
+  }
   const steps=num('max_steps',0);
   if(steps>0) config.max_steps=steps;   // omitted, not zero: 0 means "no cap"
 

@@ -41,6 +41,20 @@ def test_llm_trainer_refuses_cpu_with_the_mac_hint(monkeypatch, tmp_path):
         t.validate_config()
 
 
+def test_llm_trainer_knows_the_backend_key(monkeypatch, tmp_path, capsys):
+    from types import SimpleNamespace
+    from praisonai_train.train.llm import trainer as llm
+    monkeypatch.setattr(backend, "mlx_available", lambda: True)
+    no_gpu = SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False))
+    monkeypatch.setattr(llm, "torch", no_gpu, raising=False)
+    t = llm.TrainModel.__new__(llm.TrainModel)
+    t.config = {"model_name": "m", "max_seq_length": 8, "dataset": [{"name": "d"}],
+                "output_dir": str(tmp_path), "backend": "mlx"}
+    t.validate_config()
+    assert t.backend == "mlx"
+    assert "unrecognized config key" not in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("trainer_path, cls, method", [
     ("praisonai_train.train.classification.trainer", "ClassificationTrainer", "_use_unsloth"),
     ("praisonai_train.train.embedding.trainer", "EmbeddingTrainer", "_use_unsloth"),

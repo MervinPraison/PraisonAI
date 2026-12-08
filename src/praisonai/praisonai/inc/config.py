@@ -42,7 +42,7 @@ def generate_config(
         "huggingface_save": "false" if huggingface_save is None else huggingface_save,
         "train": train if train is not None else "true",
 
-        "model_name": model_name or "unsloth/Meta-Llama-3.1-8B-Instruct-bnb-4bit",
+        "model_name": model_name or "unsloth/Qwen3-8B-unsloth-bnb-4bit",
         "hf_model_name": hf_model_name or None,
         "ollama_model": ollama_model_name or None,
         "model_parameters": model_parameters if model_parameters is not None else "8b",
@@ -51,7 +51,6 @@ def generate_config(
             {
                 "name": "yahma/alpaca-cleaned",
                 "split_type": "train",
-                "processing_func": "format_prompts",
                 "rename": {"input": "input", "output": "output", "instruction": "instruction"},
                 "filter_data": False,
                 "filter_column_value": "id",
@@ -91,6 +90,6 @@ def generate_config(
         "seed": seed if seed is not None else 3407,
         "output_dir": output_dir if output_dir is not None else "outputs",
 
-        "quantization_method": quantization_method if quantization_method is not None else ["q4_k_m"]
+        "quantization_method": quantization_method if quantization_method is not None else "q4_k_m"
     }
     return config

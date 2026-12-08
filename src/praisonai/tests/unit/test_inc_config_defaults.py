@@ -35,3 +35,10 @@ def test_explicit_names_pass_through():
                           huggingface_save="true", ollama_save="true")
     assert cfg["hf_model_name"] == "me/x" and cfg["huggingface_save"] == "true"
     assert cfg["ollama_model"] == "x" and cfg["ollama_save"] == "true"
+
+
+def test_defaults_match_the_shipped_train_config():
+    cfg = generate_config()
+    assert cfg["model_name"] == "unsloth/Qwen3-8B-unsloth-bnb-4bit"
+    assert cfg["quantization_method"] == "q4_k_m"
+    assert all("processing_func" not in source for source in cfg["dataset"])
