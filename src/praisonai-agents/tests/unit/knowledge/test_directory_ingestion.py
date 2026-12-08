@@ -5,22 +5,7 @@ and file contents (not paths) are stored.
 import os
 import tempfile
 import shutil
-import importlib.util
 import pytest
-
-# Check if knowledge dependencies are installed
-_KNOWLEDGE_DEPS_INSTALLED = importlib.util.find_spec("chromadb") is not None
-# No credential requirement: _offline_embeddings below replaces the embedding
-# call, so these run anywhere chromadb is installed. The old guard excluded one
-# placeholder by value ("not-needed") while CI exports 'sk-not-a-real-key', so it
-# never skipped -- the tests hit the real OpenAI endpoint, got a 401, and failed
-# on "assert 0 > 0" because add() swallows the embedding error into its result
-# rather than raising. The in-test `except ... pytest.skip("api_key")` guards
-# never fired for the same reason: nothing escapes add() to catch.
-requires_knowledge = pytest.mark.skipif(
-    not _KNOWLEDGE_DEPS_INSTALLED,
-    reason="Knowledge dependencies (chromadb) not installed."
-)
 
 
 @pytest.fixture(autouse=True)
@@ -73,7 +58,7 @@ def _make_knowledge_or_skip():
         raise
 
 
-@requires_knowledge
+@pytest.mark.usefixtures("knowledge_dependencies")
 class TestDirectoryIngestion:
     """Test that directories are properly processed and file contents stored."""
     
@@ -184,7 +169,7 @@ class TestDirectoryIngestion:
             assert metadata['filename'] == 'policy.txt'
 
 
-@requires_knowledge
+@pytest.mark.usefixtures("knowledge_dependencies")
 class TestContextBuilderUsesText:
     """Test that context builder injects text, not paths."""
     

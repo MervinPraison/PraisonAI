@@ -11,6 +11,7 @@ were visible.
 """
 
 import hashlib
+from importlib.util import find_spec
 
 import pytest
 
@@ -49,6 +50,14 @@ def _isolated_knowledge_store(tmp_path, monkeypatch):
     dimension of 256, got 1536".
     """
     monkeypatch.chdir(tmp_path)
+
+
+@pytest.fixture
+def knowledge_dependencies():
+    """Require the optional local chunker and vector store for ingestion."""
+    for package in ("chonkie", "chromadb"):
+        if find_spec(package) is None:
+            pytest.skip(f"Optional knowledge dependency {package} is not installed")
 
 
 @pytest.fixture(autouse=True)
