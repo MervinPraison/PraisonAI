@@ -308,6 +308,9 @@ def memory_info(cgroup_root="/sys/fs/cgroup", shm_path="/dev/shm",
         ):
             limit, used = _read_int(limit_f), _read_int(used_f)
             if limit is not None and limit < _UNLIMITED and used is not None:
+                # Page cache the kernel can drop is part of "current"/"usage";
+                # count only the working set (as kubelet does).
+                used = max(0, used - _inactive_file(limit_f.parent / "memory.stat"))
                 return MemoryInfo(source, limit, used, max(0, limit - used), shm)
     avail = (host_available or _host_available)()
     if avail is None:
@@ -315,6 +318,35 @@ def memory_info(cgroup_root="/sys/fs/cgroup", shm_path="/dev/shm",
     if shm:
         avail = max(0, avail - shm)
     return MemoryInfo("host", available=avail, shm_used=shm)
+
+
+def _inactive_file(stat_path: Path) -> int:
+    """Reclaimable file cache from a cgroup memory.stat (v2 or v1), else 0."""
+    try:
+        for line in stat_path.read_text().splitlines():
+            key, _, value = line.partition(" ")
+            if key in ("inactive_file", "total_inactive_file"):
+                return int(value)
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+def merge_ram_fraction(info: MemoryInfo, default: float = 0.75) -> Optional[float]:
+    """unsloth's ``maximum_memory_usage`` that keeps a merge inside a cgroup.
+
+    unsloth budgets a 16-bit merge from the HOST's free RAM (psutil) and spills
+    the rest to disk; in a container that budget can exceed the cgroup limit,
+    which kills the job. Returns a smaller fraction when the cgroup has less
+    headroom than the host reports, else None (leave unsloth's default).
+    """
+    if not info.source.startswith("cgroup") or not info.available:
+        return None
+    host = _host_available()
+    if not host or host <= 0:
+        return None
+    fraction = 0.9 * info.available / host
+    return None if fraction >= default else max(0.01, fraction)
 
 
 def _host_available() -> Optional[int]:
@@ -354,8 +386,12 @@ def gpu_processes(run: Callable = subprocess.run, which: Callable = shutil.which
 
 
 def check_merge_memory(model_bytes: Optional[int], info: MemoryInfo,
-                       gpu_procs: Optional[List[str]] = None) -> List[str]:
-    """Raise when the 16-bit merge cannot fit in RAM; return warnings otherwise."""
+                       gpu_procs: Optional[List[str]] = None,
+                       refuse: bool = True) -> List[str]:
+    """Raise when the 16-bit merge cannot fit in RAM; return warnings otherwise.
+
+    ``refuse=False`` (a merge unsloth streams and spills to disk) warns instead.
+    """
     warnings: List[str] = []
     if gpu_procs:
         warnings.append(
@@ -372,6 +408,12 @@ def check_merge_memory(model_bytes: Optional[int], info: MemoryInfo,
     where = (f"{info.source}: limit {_fmt(info.limit)}, used {_fmt(info.used)}, "
              f"available {_fmt(info.available)}" if info.limit is not None
              else f"{info.source}: available {_fmt(info.available)}")
+    if model_bytes > info.available and not refuse:
+        warnings.append(
+            f"the 16-bit merge (~{_fmt(model_bytes)}) is larger than the memory left "
+            f"({where}).{shm_note} unsloth keeps part in RAM and writes the rest to disk, "
+            "so it is slower; stop other jobs first if you can.")
+        return warnings
     if model_bytes > info.available:
         raise RuntimeError(
             f"Not enough memory for the 16-bit merge: needs ~{_fmt(model_bytes)} of host "
