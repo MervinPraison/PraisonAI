@@ -15,7 +15,20 @@ Usage:
 """
 
 import inspect
-from typing import Any, Callable, Dict, List, Union, get_type_hints, get_origin, get_args
+from concurrent.futures import Future, TimeoutError as FutureTimeoutError
+from typing import Any, Callable, Dict, List, TypeVar, Union, get_type_hints, get_origin, get_args
+
+
+_T = TypeVar("_T")
+
+
+def wait_for_mcp_startup(future: Future[_T], timeout: float) -> _T:
+    """Cancel pending connection and discovery when the caller times out."""
+    try:
+        return future.result(timeout=timeout)
+    except FutureTimeoutError:
+        future.cancel()
+        raise
 
 
 async def list_all_tools(session: Any) -> list[Any]:

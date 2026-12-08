@@ -17,6 +17,7 @@ Protocol Revision: 2025-11-25
 """
 
 import asyncio
+from contextlib import AsyncExitStack
 import json
 from praisonaiagents._logging import get_logger
 import threading
@@ -28,7 +29,7 @@ logger = get_logger("mcp-websocket")
 # Import shared utilities for thread-safe event loop and schema fixing
 from ..trace.redact import redact_string
 from .mcp_schema_utils import ThreadLocalEventLoop, build_openai_tool_dict, build_tool_signature, get_running_loop_or_none, remote_tool_error
-from .mcp_utils import list_all_tools
+from .mcp_utils import list_all_tools, wait_for_mcp_startup
 
 def is_websocket_url(url: str) -> bool:
     """
@@ -407,7 +408,7 @@ class WebSocketMCPClient:
         
         # Run initialization
         future = asyncio.run_coroutine_threadsafe(self._async_initialize(), loop)
-        self.tools = future.result(timeout=self.timeout)
+        self.tools = wait_for_mcp_startup(future, self.timeout)
     
     async def _async_initialize(self):
         """Asynchronously initialize connection and discover tools."""
@@ -427,22 +428,17 @@ class WebSocketMCPClient:
             auth_token=self.auth_token,
             timeout=self.timeout
         )
-        await self.transport.connect()
-        
-        # Create read/write streams for ClientSession
-        # The ClientSession expects async iterators for read/write
-        read_stream = self._create_read_stream()
-        write_stream = self._create_write_stream()
-        
-        # Create and initialize session
-        self._session_context = ClientSession(read_stream, write_stream)
-        self.session = await self._session_context.__aenter__()
-        
-        await self.session.initialize()
-        
-        # Discover tools
-        logger.debug("Listing tools...")
-        tools_data = await list_all_tools(self.session)
+        async with AsyncExitStack() as startup:
+            startup.push_async_callback(self.transport.close)
+            await self.transport.connect()
+            read_stream = self._create_read_stream()
+            write_stream = self._create_write_stream()
+            self._session_context = ClientSession(read_stream, write_stream)
+            self.session = await startup.enter_async_context(self._session_context)
+            await self.session.initialize()
+            logger.debug("Listing tools...")
+            tools_data = await list_all_tools(self.session)
+            startup.pop_all()
         logger.debug(f"Found {len(tools_data)} tools: {[t.name for t in tools_data]}")
         
         # Create tool wrappers

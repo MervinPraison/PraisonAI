@@ -2,12 +2,9 @@
 
 import sys
 import textwrap
+from concurrent.futures import Future, TimeoutError as FutureTimeoutError
 
 import pytest
-
-pytest.importorskip("mcp")
-
-from mcp import types
 
 PAGED_SERVER = textwrap.dedent(
     """
@@ -39,6 +36,7 @@ PAGED_SERVER = textwrap.dedent(
 
 
 def test_stdio_discovers_tools_from_every_page(tmp_path):
+    pytest.importorskip("mcp.types")
     from praisonaiagents.mcp.mcp import MCP
 
     script = tmp_path / "paged_server.py"
@@ -53,6 +51,7 @@ def test_stdio_discovers_tools_from_every_page(tmp_path):
 
 class _PagedSession:
     def __init__(self, pages):
+        self.types = pytest.importorskip("mcp.types")
         self.pages = pages
         self.cursors = []
 
@@ -60,8 +59,8 @@ class _PagedSession:
         cursor = params.cursor if params else None
         self.cursors.append(cursor)
         name, next_cursor = self.pages[cursor]
-        tool = types.Tool(name=name, inputSchema={"type": "object"})
-        return types.ListToolsResult(tools=[tool], nextCursor=next_cursor)
+        tool = self.types.Tool(name=name, inputSchema={"type": "object"})
+        return self.types.ListToolsResult(tools=[tool], nextCursor=next_cursor)
 
 
 @pytest.mark.asyncio
@@ -74,3 +73,14 @@ async def test_list_all_tools_stops_on_a_repeated_cursor():
 
     assert [tool.name for tool in tools] == ["first", "second"]
     assert session.cursors == [None, "again"]
+
+
+def test_startup_timeout_cancels_pending_discovery():
+    from praisonaiagents.mcp.mcp_utils import wait_for_mcp_startup
+
+    future = Future()
+
+    with pytest.raises(FutureTimeoutError):
+        wait_for_mcp_startup(future, timeout=0)
+
+    assert future.cancelled()

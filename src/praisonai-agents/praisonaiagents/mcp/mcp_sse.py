@@ -5,6 +5,7 @@ over SSE transport.
 """
 
 import asyncio
+from contextlib import AsyncExitStack
 from praisonaiagents._logging import get_logger
 import threading
 import json
@@ -24,7 +25,7 @@ logger = get_logger("mcp-sse")
 # Import shared utilities for thread-safe event loop and schema fixing
 from ..trace.redact import redact_string
 from .mcp_schema_utils import ThreadLocalEventLoop, build_openai_tool_dict, build_tool_signature, get_running_loop_or_none, remote_tool_error
-from .mcp_utils import list_all_tools
+from .mcp_utils import list_all_tools, wait_for_mcp_startup
 
 # Thread-local event loop for async operations (thread-safe)
 _event_loop_manager = ThreadLocalEventLoop()
@@ -145,25 +146,21 @@ class SSEMCPClient:
         
         # Run the initialization in the event loop
         future = asyncio.run_coroutine_threadsafe(self._async_initialize(), loop)
-        self.tools = future.result(timeout=self.timeout)
+        self.tools = wait_for_mcp_startup(future, self.timeout)
     
     async def _async_initialize(self):
         """Asynchronously initialize the connection and tools."""
         logger.debug(f"Connecting to MCP server at {redact_string(self.server_url)}")
         
-        # Create SSE client
-        self._streams_context = sse_client(url=self.server_url)
-        streams = await self._streams_context.__aenter__()
-        
-        self._session_context = ClientSession(*streams)
-        self.session = await self._session_context.__aenter__()
-        
-        # Initialize
-        await self.session.initialize()
-        
-        # List available tools
-        logger.debug("Listing tools...")
-        tools_data = await list_all_tools(self.session)
+        async with AsyncExitStack() as startup:
+            self._streams_context = sse_client(url=self.server_url)
+            streams = await startup.enter_async_context(self._streams_context)
+            self._session_context = ClientSession(*streams)
+            self.session = await startup.enter_async_context(self._session_context)
+            await self.session.initialize()
+            logger.debug("Listing tools...")
+            tools_data = await list_all_tools(self.session)
+            startup.pop_all()
         logger.debug(f"Found {len(tools_data)} tools: {[tool.name for tool in tools_data]}")
         
         # Create tool wrappers
