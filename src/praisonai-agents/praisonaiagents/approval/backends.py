@@ -227,9 +227,7 @@ class ConsoleBackend:
         Console = _get_rich_console()
         Panel = _get_rich_panel()
         Prompt = _get_rich_prompt()
-        # Same convention as _render_diff_markup: text the tool supplied is
-        # escaped, so only this module's own tags are read as markup.
-        from rich.markup import escape
+        from rich.text import Text
 
         console = Console()
 
@@ -241,13 +239,16 @@ class ConsoleBackend:
         }
         risk_color = risk_colors.get(request.risk_level, "white")
 
-        tool_info = f"[bold]Function:[/] {escape(str(request.tool_name))}\n"
-        tool_info += (
-            f"[bold]Risk Level:[/] [{risk_color}]"
-            f"{escape(str(request.risk_level).upper())}[/{risk_color}]\n"
+        tool_info = Text.assemble(
+            ("Function: ", "bold"),
+            f"{request.tool_name}\n",
+            ("Risk Level: ", "bold"),
+            (str(request.risk_level).upper(), risk_color),
+            "\n",
         )
         if request.agent_name:
-            tool_info += f"[bold]Agent:[/] {escape(str(request.agent_name))}\n"
+            tool_info.append("Agent: ", "bold")
+            tool_info.append(f"{request.agent_name}\n")
 
         # For file-mutating tools a rendered unified diff is attached to the
         # request context so the reviewer sees the actual change (path plus
@@ -255,18 +256,19 @@ class ConsoleBackend:
         # argument summary when no diff is present (non-edit tools).
         diff = (request.context or {}).get("diff")
         if diff:
-            tool_info += "[bold]Diff:[/]\n"
-            tool_info += self._render_diff_markup(diff)
+            tool_info.append("Diff:\n", "bold")
+            tool_info.append(Text.from_markup(self._render_diff_markup(diff), emoji=False))
         else:
-            tool_info += "[bold]Arguments:[/]\n"
+            tool_info.append("Arguments:\n", "bold")
             for key, value in request.arguments.items():
                 str_value = str(value)
                 if len(str_value) > 100:
                     str_value = str_value[:97] + "..."
-                tool_info += f"  {escape(str(key))}: {escape(str_value)}\n"
+                tool_info.append(f"  {key}: {str_value}\n")
 
+        tool_info.rstrip()
         console.print(Panel(
-            tool_info.strip(),
+            tool_info,
             title="🔒 Tool Approval Required",
             border_style=risk_color,
             title_align="left",
@@ -276,11 +278,11 @@ class ConsoleBackend:
         always_label = f"always ({suggested})" if suggested else "always"
 
         try:
-            console.print(
-                f"[{risk_color}]Allow {escape(str(request.tool_name))}?[/{risk_color}]  "
-                f"\\[o] once   \\[s] this session   \\[a] {escape(always_label)}   "
-                f"\\[n] no   \\[d] deny & redirect"
-            )
+            console.print(Text.assemble(
+                (f"Allow {request.tool_name}?", risk_color),
+                f"  [o] once   [s] this session   [a] {always_label}   "
+                "[n] no   [d] deny & redirect",
+            ))
             choice = Prompt.ask(
                 "Choice",
                 choices=["o", "s", "a", "n", "d"],
