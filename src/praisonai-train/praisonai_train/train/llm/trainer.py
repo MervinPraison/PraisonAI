@@ -601,11 +601,7 @@ class TrainModel:
         if isinstance(q, (list, tuple)) and len(q) == 1:
             q = q[0]
             obj.config["quantization_method"] = q
-        if q is not None and str(q).lower() not in VALID_QUANTIZATION_METHODS:
-            raise ValueError(
-                f"quantization_method '{q}' is not valid. Choose one of: "
-                f"{', '.join(sorted(VALID_QUANTIZATION_METHODS))}."
-            )
+        obj._check_quantization(q)
         obj.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         obj.model = None
         obj.hf_tokenizer = None
@@ -714,6 +710,18 @@ class TrainModel:
                                     getattr(torch, "__version__", None))
         if problem:
             raise ValueError(problem)
+
+    def _check_quantization(self, q):
+        """quantization_method for this config: a LoRA GGUF type with
+        gguf_lora: true, else a merged-model GGUF type."""
+        if self._flag(self.config.get("gguf_lora")):
+            from .. import _export_preflight as pre
+            pre.lora_gguf_outtype(q, self.config.get("gguf_route"))
+        elif q is not None and str(q).lower() not in VALID_QUANTIZATION_METHODS:
+            raise ValueError(
+                f"quantization_method '{q}' is not valid. Choose one of: "
+                f"{', '.join(sorted(VALID_QUANTIZATION_METHODS))}."
+            )
 
     def validate_config(self):
         self.resolve_method(self.config)
@@ -834,14 +842,7 @@ class TrainModel:
             if isinstance(q, (list, tuple)) and len(q) == 1:
                 q = q[0]
                 self.config["quantization_method"] = q
-            if self._flag(self.config.get("gguf_lora")):
-                from .. import _export_preflight as pre
-                pre.lora_gguf_outtype(q, self.config.get("gguf_route"))
-            elif q is not None and str(q).lower() not in VALID_QUANTIZATION_METHODS:
-                raise ValueError(
-                    f"quantization_method '{q}' is not valid. Choose one of: "
-                    f"{', '.join(sorted(VALID_QUANTIZATION_METHODS))}."
-                )
+            self._check_quantization(q)
 
         # --- Unknown keys: collect ALL, suggest the closest known key, print once. ---
         unknown = [k for k in self.config if k not in self.KNOWN_KEYS]
@@ -2108,8 +2109,11 @@ class TrainModel:
                 self._upload_gguf(repo, gguf)
             except HfHubHTTPError as exc:
                 self._raise_hf_push_error(exc, repo, kept=gguf)
-            print(f"Pushed {os.path.basename(gguf)} to {repo}. Run it with: "
-                  f"ollama run hf.co/{repo}")
+            adapter = self._flag(self.config.get("gguf_lora"))
+            print(f"Pushed {os.path.basename(gguf)} to {repo}."
+                  + (" It is a LoRA adapter: load it beside its base model "
+                     "(llama.cpp --lora)." if adapter else
+                     f" Run it with: ollama run hf.co/{repo}"))
             return
         try:
             self.model.push_to_hub_gguf(
@@ -2546,6 +2550,9 @@ class TrainModel:
         return gguf
 
     def create_and_push_ollama_model(self):
+        if self._flag(self.config.get("gguf_lora")):
+            raise ValueError("Ollama needs a merged model GGUF, but gguf_lora: true exports only "
+                             "the LoRA adapter. Drop gguf_lora for the Ollama export.")
         from .._ollama import create_and_push_ollama_model, ollama_cli_available
         if not ollama_cli_available():
             return self._ollama_missing_export()
