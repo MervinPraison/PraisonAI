@@ -15,6 +15,7 @@ a CLI-shaped error naming the package to upgrade.
 from __future__ import annotations
 
 import logging
+import shlex
 
 logger = logging.getLogger(__name__)
 
@@ -135,18 +136,15 @@ _TRUE = {"1", "true", "yes", "on"}
 
 
 def _cache_dirs(env) -> list:
-    """(name, path, how to move it) for the folders compiled code is loaded from."""
+    """Names and paths of the caches used for compiled helpers."""
     import os
 
-    home = os.path.expanduser("~")
-    xdg = env.get("XDG_CACHE_HOME") or os.path.join(home, ".cache")
+    triton_home = env.get("TRITON_HOME") or os.path.expanduser("~")
     return [
-        ("HF_HOME", env.get("HF_HOME") or os.path.join(xdg, "huggingface"),
-         "export HF_HOME=<folder on an exec mount>"),
-        ("TRITON_CACHE_DIR", env.get("TRITON_CACHE_DIR") or os.path.join(home, ".triton"),
-         "export TRITON_CACHE_DIR=<folder on an exec mount>"),
-        ("unsloth compiled cache", os.path.join(os.getcwd(), "unsloth_compiled_cache"),
-         "run from a folder on an exec mount"),
+        ("TRITON_CACHE_DIR",
+         env.get("TRITON_CACHE_DIR") or os.path.join(triton_home, ".triton", "cache")),
+        ("UNSLOTH_COMPILE_LOCATION",
+         env.get("UNSLOTH_COMPILE_LOCATION") or "unsloth_compiled_cache"),
     ]
 
 
@@ -157,7 +155,8 @@ def _noexec(path, statvfs) -> bool:
     flag = getattr(os, "ST_NOEXEC", None)
     if flag is None:  # not Linux: statvfs has no such flag
         return False
-    while path and not os.path.exists(path):
+    path = os.path.abspath(path)
+    while not os.path.exists(path):
         parent = os.path.dirname(path)
         if parent == path:
             return False
@@ -169,43 +168,59 @@ def _noexec(path, statvfs) -> bool:
         return False
 
 
-def environment_problems(model_name=None, env=None, statvfs=None, is_cached=None) -> list:
+def environment_problems(
+    model_name=None, env=None, statvfs=None, is_cached=None, *, revision=None, cache_dir=None
+) -> list:
     """Setup problems that otherwise surface minutes into a run.
 
     - A cache folder on a noexec mount (common for /workspace or /dev/shm on
       rented pods): Triton and unsloth compile helpers there and the loader
       refuses to run them.
-    - ``HF_HUB_OFFLINE`` set while the model is not in the local cache: the
-      load fails with a connection error that does not mention the variable.
+    - ``HF_HUB_OFFLINE`` set while the requested model or adapter config is missing
+      from the local cache.
     """
     import os
 
     env = os.environ if env is None else env
-    statvfs = os.statvfs if statvfs is None else statvfs
+    statvfs = getattr(os, "statvfs", None) if statvfs is None else statvfs
     problems = []
-    for name, path, fix in _cache_dirs(env):
-        if _noexec(path, statvfs):
-            problems.append(f"{name} ({path}) is on a noexec mount; compiled kernels "
-                            f"there cannot load. Fix: {fix}.")
-    offline = str(env.get("HF_HUB_OFFLINE", "")).strip().lower() in _TRUE
-    if offline and model_name and not os.path.isdir(str(model_name)):
-        cached = (is_cached or _hub_cached)(str(model_name))
+    if statvfs is not None:
+        for name, path in _cache_dirs(env):
+            if _noexec(path, statvfs):
+                problems.append(
+                    f"{name} ({path}) is on a noexec mount; compiled helpers there may "
+                    f"fail to load. Set {name} to a folder on an exec mount."
+                )
+    offline = str(env.get("HF_HUB_OFFLINE", "")).lower() in _TRUE
+    if offline and model_name and not os.path.isdir(os.path.expanduser(str(model_name))):
+        cached = (is_cached or _hub_cached)(str(model_name), revision=revision, cache_dir=cache_dir)
         if cached is False:
+            command = ["hf", "download", str(model_name)]
+            if revision:
+                command.extend(("--revision", str(revision)))
+            if cache_dir:
+                command.extend(("--cache-dir", str(cache_dir)))
             problems.append(
-                f"HF_HUB_OFFLINE is set but {model_name} is not in the local Hugging Face "
-                f"cache, so loading it will fail. Fix: unset HF_HUB_OFFLINE, or download "
-                f"it first: hf download {model_name}")
+                f"HF_HUB_OFFLINE is set but no model or adapter config for {model_name} "
+                f"(revision {revision or 'main'}) was not found in the local Hugging Face cache. "
+                f"Unset HF_HUB_OFFLINE before populating the cache: {shlex.join(command)}"
+            )
     return problems
 
 
-def _hub_cached(repo_id: str):
+def _hub_cached(repo_id: str, *, revision=None, cache_dir=None):
     """True/False when the cache can be read; None when huggingface_hub is absent."""
     try:
         from huggingface_hub import try_to_load_from_cache
     except ImportError:
         return None
     try:
-        return isinstance(try_to_load_from_cache(repo_id, "config.json"), str)
+        return any(
+            isinstance(try_to_load_from_cache(
+                repo_id, filename, revision=revision, cache_dir=cache_dir
+            ), str)
+            for filename in ("config.json", "adapter_config.json")
+        )
     except Exception as exc:  # an invalid repo id: let the real load report it
         logger.debug("cache lookup for %s failed: %s", repo_id, exc)
         return None

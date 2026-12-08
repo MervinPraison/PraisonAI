@@ -77,7 +77,37 @@ def test_the_template_passes_validation_without_warnings(shipped, monkeypatch, c
     monkeypatch.setattr(trainer_mod.TrainModel, "_has_hf_credentials",
                         staticmethod(lambda: False))
     monkeypatch.setattr("praisonai_train.preflight.build_tool_problems", lambda *a, **k: [])
+    monkeypatch.setattr("praisonai_train.preflight.environment_problems", lambda *a, **k: [])
     obj = trainer_mod.TrainModel.__new__(trainer_mod.TrainModel)
     obj.config = shipped
     obj.validate_config()
     assert "WARNING" not in capsys.readouterr().out
+
+
+def test_trainer_warns_before_loading_when_the_pinned_model_is_offline(
+    shipped, monkeypatch, capsys
+):
+    from praisonai_train import preflight
+
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setattr(trainer_mod, "torch", _Torch(), raising=False)
+    monkeypatch.setattr(trainer_mod.shutil, "disk_usage", lambda *a, **k: _Disk())
+    monkeypatch.setattr(preflight, "build_tool_problems", lambda: [])
+    monkeypatch.setattr(preflight, "_cache_dirs", lambda env: [])
+    seen = []
+
+    def missing(repo, **kwargs):
+        seen.append((repo, kwargs))
+        return False
+
+    monkeypatch.setattr(preflight, "_hub_cached", missing)
+    obj = trainer_mod.TrainModel.__new__(trainer_mod.TrainModel)
+    obj.config = {
+        **shipped,
+        "revision": "base",
+        "model_kwargs": {"revision": "pinned", "cache_dir": "my-cache"},
+    }
+    obj.validate_config()
+
+    assert seen == [(shipped["model_name"], {"revision": "pinned", "cache_dir": "my-cache"})]
+    assert "WARNING: HF_HUB_OFFLINE" in capsys.readouterr().out
