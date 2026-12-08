@@ -2395,7 +2395,7 @@ wheels = [
 
 [[package]]
 name = "praisonai-train"
-version = "0.2.13"
+version = "0.2.14"
 source = { editable = "." }
 dependencies = [
     { name = "click" },
@@ -2475,6 +2475,13 @@ llm = [
     { name = "unsloth" },
     { name = "unsloth-zoo" },
 ]
+mlx = [
+    { name = "datasets" },
+    { name = "huggingface-hub" },
+    { name = "sentencepiece" },
+    { name = "unsloth", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'" },
+    { name = "unsloth-zoo", extra = ["mlx"], marker = "platform_machine == 'arm64' and sys_platform == 'darwin'" },
+]
 reranker = [
     { name = "datasets" },
     { name = "peft" },
@@ -2520,9 +2527,11 @@ requires-dist = [
     { name = "datasets", marker = "extra == 'embedding'", specifier = ">=3.4.1" },
     { name = "datasets", marker = "extra == 'image'", specifier = ">=3.4.1" },
     { name = "datasets", marker = "extra == 'llm'", specifier = ">=3.4.1" },
+    { name = "datasets", marker = "extra == 'mlx'", specifier = ">=3.4.1" },
     { name = "datasets", marker = "extra == 'tts'", specifier = ">=3.4.1" },
     { name = "diffusers", marker = "extra == 'image'", specifier = ">=0.32.0" },
     { name = "huggingface-hub", marker = "extra == 'llm'", specifier = ">=0.34.0" },
+    { name = "huggingface-hub", marker = "extra == 'mlx'", specifier = ">=0.34.0" },
     { name = "litellm", specifier = ">=1.0" },
     { name = "peft", marker = "extra == 'audio'", specifier = ">=0.18.0" },
     { name = "peft", marker = "extra == 'classification'", specifier = ">=0.18.0" },
@@ -2543,6 +2552,7 @@ requires-dist = [
     { name = "scipy", marker = "extra == 'tts'", specifier = ">=1.10" },
     { name = "sentence-transformers", marker = "extra == 'embedding'", specifier = ">=5.0.0" },
     { name = "sentencepiece", marker = "extra == 'llm'", specifier = ">=0.2.0" },
+    { name = "sentencepiece", marker = "extra == 'mlx'", specifier = ">=0.2.0" },
     { name = "snac", marker = "extra == 'tts'", specifier = ">=1.2.1" },
     { name = "soundfile", marker = "extra == 'audio'", specifier = ">=0.12.1" },
     { name = "soundfile", marker = "extra == 'tts'", specifier = ">=0.12.1" },
@@ -2557,10 +2567,12 @@ requires-dist = [
     { name = "transformers", marker = "extra == 'tts'", specifier = ">=4.52.4" },
     { name = "trl", marker = "extra == 'llm'", specifier = ">=0.18.2" },
     { name = "typer", specifier = ">=0.12.0" },
+    { name = "unsloth", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'mlx'", specifier = ">=2026.12.4" },
     { name = "unsloth", marker = "extra == 'llm'", specifier = ">=2026.12.4" },
     { name = "unsloth-zoo", marker = "extra == 'llm'", specifier = ">=2026.12.3" },
+    { name = "unsloth-zoo", extras = ["mlx"], marker = "platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'mlx'", specifier = ">=2026.12.4" },
 ]
-provides-extras = ["llm", "vision", "embedding", "audio", "reranker", "image", "classification", "tts", "all"]
+provides-extras = ["llm", "vision", "mlx", "embedding", "audio", "reranker", "image", "classification", "tts", "all"]
 
 [[package]]
 name = "praisonaiagents"
@@ -4536,6 +4548,13 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/41/43/3a7a47ae6b0d3949cb541388c0a033495fac74807cab9c06054e18d19e84/unsloth_zoo-2026.12.4.tar.gz", hash = "sha256:10ac43329a6e721bd66b9817932b2a0973ec5e5330d017c1aadf63c0b55c6c5c", size = 8685013, upload-time = "2026-12-08T13:26:54.1Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/2f/8e/17b219e3e449c625fb280b90b85e0f73ce7c7aa21a4c1e1c850cf815c484/unsloth_zoo-2026.12.4-py3-none-any.whl", hash = "sha256:fdd3c3fbeca5678b5fd56ad058963fc39532e6633adcd4397fb19d8431cf6e1c", size = 4095595, upload-time = "2026-12-08T13:26:34.822Z" },
+]
+
+[package.optional-dependencies]
+mlx = [
+    { name = "mlx" },
+    { name = "mlx-lm" },
+    { name = "mlx-vlm" },
 ]
 
 [[package]]
