@@ -171,22 +171,25 @@ USAGE_PLACEHOLDERS = ("short|all", "name", "args...")
 def _unstyled_tags(value):
     """Bracket tokens in a literal that the message cannot mean as styling.
 
-    Rich reads any ``[a-z#/@]...`` as a tag, so the only tokens allowed to disappear are
-    the ones opening a styled run -- a name Rich can parse whose ``[/name]`` closer is in
-    the same literal. Anything else is text the reader needs.
+    Rich reads any ``[a-z#/@]...`` as a tag, so the tokens allowed to disappear are only the
+    ones opening a styled run: a name Rich can parse that the same literal closes with its
+    own ``[/name]``, or -- when the literal uses Rich's ``[/]`` close-all shorthand -- any
+    name Rich can parse. Everything else is text the reader needs.
     """
     closers = set(_CLOSE_TAG.findall(value))
+    close_all = "[/]" in value
     for match in _OPEN_TAG.finditer(value):
         name = match.group(1)
         if name.startswith("/"):
             continue
-        if name in closers:
-            try:
-                Style.parse(name)
-            except Exception:
-                pass
-            else:
-                continue
+        try:
+            Style.parse(name)
+        except Exception:
+            parses = False
+        else:
+            parses = True
+        if parses and (close_all or name in closers):
+            continue
         yield name
 
 
@@ -227,3 +230,6 @@ def test_control_probe_the_detector_actually_detects():
     assert "[y]" not in _render("  [y] Use this message and commit")
     assert "[short|all]" not in _render("praisonai memory clear [short|all]")
     assert "[short|all]" in _render("praisonai memory clear \\[short|all]")
+    # the styling carve-out itself, so a rule change cannot silently widen or narrow it
+    assert list(_unstyled_tags("[bold]Saved[/bold] with praisonai[ui]")) == ["ui"]
+    assert list(_unstyled_tags("[bold]Saved[/] named [name]")) == ["name"]
