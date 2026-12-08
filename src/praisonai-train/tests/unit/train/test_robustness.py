@@ -108,7 +108,7 @@ def test_main_wrapper_keyboardinterrupt_clean(monkeypatch, capsys):
 # --------------------------------------------------------------------------- #
 def test_no_gpu_raises_friendly(monkeypatch):
     obj = _make_trainer(_valid_config(), monkeypatch, gpu=False)
-    with pytest.raises(ValueError, match="No CUDA GPU detected"):
+    with pytest.raises(ValueError, match="No GPU detected"):
         obj.validate_config()
 
 
