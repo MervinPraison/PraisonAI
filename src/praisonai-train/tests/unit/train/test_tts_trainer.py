@@ -220,7 +220,7 @@ def test_tiny_real_run_base_and_tuned_saved_and_reloads(tmp_path, monkeypatch):
     data.write_text("\n".join(json.dumps(r) for r in rows))
 
     monkeypatch.setitem(formats.CODECS, "fake", lambda c: FakeCodec())
-    monkeypatch.setattr(tts.TTSTrainer, "load_asr", staticmethod(lambda name: (lambda a: {"text": "says hello"})))
+    monkeypatch.setattr(tts.TTSTrainer, "load_asr", staticmethod(lambda name, device=None: (lambda a: {"text": "says hello"})))
     tokens = {k: getattr(small_orpheus(v), k) for k in (
         "start_of_human", "end_of_human", "start_of_ai", "end_of_ai", "start_of_speech",
         "end_of_speech", "end_of_text", "audio_offset")}
@@ -241,3 +241,27 @@ def test_tiny_real_run_base_and_tuned_saved_and_reloads(tmp_path, monkeypatch):
     from peft import AutoPeftModelForCausalLM
     again = AutoPeftModelForCausalLM.from_pretrained(tmp_path / "out" / "final")
     assert again.config.vocab_size == cfg.vocab_size
+
+
+def test_asr_eval_resamples_to_the_asr_rate_without_torchaudio(monkeypatch):
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("scipy")
+    import sys
+    import types
+    seen = {}
+
+    class FakeASR:
+        feature_extractor = types.SimpleNamespace(sampling_rate=16000)
+
+        def __call__(self, audio):
+            seen.update(audio)
+            return {"text": "hi"}
+
+    def pipeline(task, model, device=None):
+        seen["device"] = device
+        return FakeASR()
+
+    monkeypatch.setitem(sys.modules, "transformers", types.SimpleNamespace(pipeline=pipeline))
+    asr = tts.TTSTrainer.load_asr("asr-model", "cuda")
+    assert asr({"raw": np.ones(2400, dtype="float32"), "sampling_rate": 24000}) == {"text": "hi"}
+    assert seen["sampling_rate"] == 16000 and len(seen["raw"]) == 1600 and seen["device"] == "cuda"

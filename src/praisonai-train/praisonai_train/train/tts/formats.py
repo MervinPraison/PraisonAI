@@ -31,7 +31,7 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Protocol, Sequence, runtime_checkable
 
-from praisonai_train.train._audio import load_waveform  # noqa: F401  (shared audio reader)
+from praisonai_train.train._audio import codec_device, load_waveform  # noqa: F401  (load_waveform: shared reader)
 
 logger = logging.getLogger(__name__)
 
@@ -140,7 +140,7 @@ def _codec(cls_name: str):
 
 
 CODECS = {"snac": lambda cfg: SNACCodec(cfg.get("snac_model") or "hubertsiuzdak/snac_24khz",
-                                         cfg.get("codec_device") or "cpu"),
+                                         codec_device(cfg)),
           "xcodec2": _codec("XCodec2Codec"), "bicodec": _codec("BiCodecCodec"),
           "dac": _codec("OuteDacCodec")}
 
