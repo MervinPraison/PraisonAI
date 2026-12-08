@@ -111,7 +111,7 @@ def is_image_model_config(model_config: Optional[Mapping]) -> bool:
 
 
 def wants_vision_trainer(config: Mapping,
-                         read_config: Callable[[str, Mapping], Optional[dict]] = read_model_config
+                         read_config: Optional[Callable[[str, Mapping], Optional[dict]]] = None
                          ) -> bool:
     """Route to train_vision.py (image training) or the LLM trainer.
 
@@ -132,7 +132,7 @@ def wants_vision_trainer(config: Mapping,
     model = str(config.get("model_name", ""))
     if not any(marker in model.lower() for marker in _VISION_MARKERS):
         return False
-    model_config = read_config(model, config)
+    model_config = (read_config or read_model_config)(model, config)
     if model_config is None:
         return True
     return is_image_model_config(model_config)
@@ -186,7 +186,11 @@ def _conda_env_has_unsloth() -> bool:
     install is not a side effect of a missing package; ``praisonai-train``'s
     conda setup does that on request).
     """
-    probe = "import importlib.util,sys; sys.exit(0 if importlib.util.find_spec('unsloth') else 1)"
+    # The env runs `python -m praisonai_train...`, so it needs this package
+    # too: an env made by the installer alone passed an unsloth-only probe and
+    # then failed with ModuleNotFoundError.
+    probe = ("import importlib.util as u,sys; "
+             "sys.exit(0 if u.find_spec('unsloth') and u.find_spec('praisonai_train') else 1)")
     try:
         if not _conda_has_env():
             return False
@@ -213,8 +217,9 @@ def launch(config: Mapping) -> None:
     if importlib.util.find_spec("unsloth") is None:
         if not _conda_env_has_unsloth():
             raise TrainingDepsMissing(
-                f"unsloth is not installed in this Python ({sys.executable}) "
-                f"nor in a '{_CONDA_ENV}' conda environment")
+                f"unsloth is not installed in this Python ({sys.executable}), and no "
+                f"'{_CONDA_ENV}' conda environment has both unsloth and praisonai-train "
+                f"(add it with: conda run -n {_CONDA_ENV} pip install praisonai-train)")
         print(f"unsloth not in this Python; training in conda environment '{_CONDA_ENV}'...")
         _stream(conda_cmd, env)  # no fallback: this Python cannot train
         return

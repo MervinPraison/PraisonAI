@@ -439,3 +439,15 @@ class TestModelfile:
         inst.config = {"model_name": "x"}
         inst.prepare_model()
         assert seen["model_name"] == "lora_vision_model"
+
+
+def test_first_image_reads_messages_rows():
+    """Review: inference required a top-level image column even for the
+    messages rows that training accepts."""
+    from praisonai_train.train_vision import first_image
+    assert first_image({"image": "I"}) == "I"
+    row = {"messages": [{"role": "user", "content": [{"type": "image", "image": "J"},
+                                                     {"type": "text", "text": "x"}]}]}
+    assert first_image(row) == "J"
+    with pytest.raises(KeyError):
+        first_image({"messages": [{"role": "user", "content": "text only"}]})

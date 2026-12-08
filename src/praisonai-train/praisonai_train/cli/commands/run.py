@@ -100,7 +100,9 @@ def infer(
     max_new_tokens: int = typer.Option(256, "--max-new-tokens"),
     temperature: float = typer.Option(0.7, "--temperature"),
     max_seq_length: int = typer.Option(2048, "--max-seq-length"),
-    load_in_4bit: bool = typer.Option(True, "--load-in-4bit/--no-load-in-4bit"),
+    load_in_4bit: Optional[bool] = typer.Option(
+        None, "--load-in-4bit/--no-load-in-4bit",
+        help="Override the precision. Default: the training config's, else 4-bit."),
     system: Optional[str] = typer.Option(
         None, "--system", "-s",
         help="System message to send first. Use the one the model was trained with: "
@@ -125,7 +127,8 @@ def infer(
         import yaml
         cfg = yaml.safe_load(config.read_text()) or {}
     cfg.update(final_model_dir=str(model_dir), max_seq_length=max_seq_length)
-    cfg.setdefault("load_in_4bit", load_in_4bit)
+    if load_in_4bit is not None:  # explicit flag wins; otherwise the config's
+        cfg["load_in_4bit"] = load_in_4bit   # precision and its default apply
     cfg.setdefault("model_name", base_model_of(model_dir))
     # Same loader, processor unwrap, router-logit switch and template kwargs
     # as training: a multimodal/MoE model reloads the way it was trained.

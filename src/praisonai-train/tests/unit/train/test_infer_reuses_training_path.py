@@ -166,3 +166,52 @@ def test_generate_text_stops_at_the_template_end_of_turn():
     assert calls["generate"]["eos_token_id"] == [7, 9]
     tm.generate_text([{"role": "user", "content": "hi"}], eos_token_id=5)
     assert calls["generate"]["eos_token_id"] == 5
+
+
+def test_stops_keep_the_saved_generation_config_ids():
+    """Review: an explicit eos_token_id replaced the saved list, so a model
+    emitting the checkpoint's own eos no longer stopped there."""
+    class Tok:
+        eos_token = "<|im_end|>"
+        unk_token_id = None
+        all_special_tokens = ["<|im_end|>"]
+
+        def apply_chat_template(self, messages, tokenize=False, **kw):
+            return "".join(f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n"
+                           for m in messages)
+
+        def convert_tokens_to_ids(self, t):
+            return {"<|im_end|>": 2}.get(t)
+
+    class Model:
+        generation_config = type("G", (), {"eos_token_id": [2, 0]})()
+
+    tm = TrainModel.__new__(TrainModel)
+    tm.config, tm.model, tm.hf_tokenizer = {}, Model(), Tok()
+    assert tm._stop_token_ids() == [2, 0]
+
+
+def test_infer_precision_comes_from_the_config_unless_flagged(monkeypatch, tmp_path):
+    """Review: infer forced load_in_4bit=True next to a config's load_in_8bit."""
+    import yaml
+    from typer.testing import CliRunner
+    from praisonai_train.cli.commands import run as run_mod
+    seen = {}
+
+    class FakeTM:
+        @classmethod
+        def for_export(cls, cfg):
+            seen["cfg"] = dict(cfg)
+            raise SystemExit(0)
+
+    import praisonai_train.train.llm.trainer as trainer_mod
+    monkeypatch.setattr(trainer_mod, "TrainModel", FakeTM)
+    model_dir = tmp_path / "m"
+    model_dir.mkdir()
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text(yaml.safe_dump({"model_name": "x/y", "load_in_8bit": True}))
+    CliRunner().invoke(run_mod.app, ["infer", "hi", "-d", str(model_dir), "-c", str(cfg)])
+    assert "load_in_4bit" not in seen["cfg"] and seen["cfg"]["load_in_8bit"] is True
+    CliRunner().invoke(run_mod.app, ["infer", "hi", "-d", str(model_dir), "-c", str(cfg),
+                                     "--no-load-in-4bit"])
+    assert seen["cfg"]["load_in_4bit"] is False

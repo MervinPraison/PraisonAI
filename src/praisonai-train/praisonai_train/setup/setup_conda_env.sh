@@ -31,7 +31,8 @@ detect_accelerator() {
         echo "cuda"; return
     fi
     # nvidia-smi can be absent on a machine that does have the driver.
-    if [ -d /proc/driver/nvidia/gpus ] && [ -n "$(ls -A /proc/driver/nvidia/gpus 2>/dev/null)" ]; then
+    local procdir="${PRAISONAI_NVIDIA_PROC_DIR:-/proc/driver/nvidia/gpus}"
+    if [ -d "$procdir" ] && [ -n "$(ls -A "$procdir" 2>/dev/null)" ]; then
         echo "cuda"; return
     fi
     if command -v rocminfo &> /dev/null || command -v amd-smi &> /dev/null; then
@@ -154,10 +155,14 @@ case "$ACCELERATOR" in
         ;;
 esac
 
-# Unsloth and its companions, installed in ONE pip resolve so unsloth's own
-# bounds (its torch, trl, transformers and datasets upper limits) hold:
-# separate pip calls after it could move a companion outside them. The floors
-# equal the `llm` extra in pyproject.toml (a test keeps them equal).
+# Two pip steps:
+#   1. torch + torchvision from the selected PyTorch index ONLY (--index-url):
+#      with PyPI also in view, pip picks PyPI's newest torch, which may be built
+#      for a newer CUDA than this driver runs.
+#   2. Unsloth and its companions in ONE resolve, with torch/torchvision held
+#      at what step 1 installed (a constraints file), so unsloth's own bounds
+#      (trl, transformers, datasets upper limits) hold and torch cannot move.
+# The floors equal the `llm` extra in pyproject.toml (a test keeps them equal).
 PIP_PACKAGES=(
     "unsloth>=2026.12.4"
     "unsloth_zoo>=2026.12.3"
@@ -171,18 +176,27 @@ PIP_PACKAGES=(
     "protobuf"
     "huggingface_hub>=0.34.0"
     "wandb"
+    # The trainer itself: `praisonai-train llm` runs `python -m praisonai_train...`
+    # inside this env. PRAISONAI_TRAIN_SPEC pins it (e.g. a local checkout path).
+    "${PRAISONAI_TRAIN_SPEC:-praisonai-train}"
 )
-PIP_INDEX_ARGS=()
+TORCH_PACKAGES=("torch>=2.6.0" "torchvision")
+TORCH_INDEX_URL=""
 if [ -n "$TORCH_INDEX" ]; then
-    # torch and torchvision resolve together with unsloth. The PyTorch index
-    # is an EXTRA index, so everything else still comes from PyPI.
-    PIP_PACKAGES=("torch>=2.6.0" "torchvision" "${PIP_PACKAGES[@]}")
-    PIP_INDEX_ARGS=(--extra-index-url "https://download.pytorch.org/whl/$TORCH_INDEX")
+    TORCH_INDEX_URL="https://download.pytorch.org/whl/$TORCH_INDEX"
 fi
+# Opt-in: a newer transformers than unsloth allows (new architectures such as
+# qwen4_moe need >=5.26 while unsloth 2026.12.4 caps it at 5.17). "latest" or a
+# version; installed with --no-deps after everything else.
+TRANSFORMERS_OVERRIDE="${PRAISONAI_TRANSFORMERS:-}"
 
 echo "Miniconda: $MINICONDA_URL"
 echo "PyTorch wheel index: ${TORCH_INDEX:-conda (macOS)}"
+[ -n "$TORCH_INDEX_URL" ] && echo "PyTorch packages: ${TORCH_PACKAGES[*]} (only from $TORCH_INDEX_URL)"
 echo "Packages: ${PIP_PACKAGES[*]}"
+if [ -n "$TRANSFORMERS_OVERRIDE" ]; then
+    echo "transformers override: $TRANSFORMERS_OVERRIDE (--no-deps, outside unsloth's tested range)"
+fi
 
 if [ -n "$PRAISONAI_SETUP_DRY_RUN" ]; then
     echo "Dry run: nothing installed."
@@ -255,6 +269,27 @@ conda install -y cmake
 PIP_FULL_PATH=$(conda run -n "$ENV_NAME" which pip)
 
 $PIP_FULL_PATH install --upgrade pip
-$PIP_FULL_PATH install "${PIP_INDEX_ARGS[@]}" "${PIP_PACKAGES[@]}"
+CONSTRAINT_ARGS=()
+if [ -n "$TORCH_INDEX_URL" ]; then
+    $PIP_FULL_PATH install --index-url "$TORCH_INDEX_URL" "${TORCH_PACKAGES[@]}"
+    TORCH_VER="$($PIP_FULL_PATH show torch 2>/dev/null | sed -n 's/^Version: //p')"
+    VISION_VER="$($PIP_FULL_PATH show torchvision 2>/dev/null | sed -n 's/^Version: //p')"
+    if [ -z "$TORCH_VER" ] || [ -z "$VISION_VER" ]; then
+        echo "ERROR: torch/torchvision did not install from $TORCH_INDEX_URL." >&2
+        exit 1
+    fi
+    CONSTRAINTS="$(mktemp)"
+    printf 'torch==%s\ntorchvision==%s\n' "$TORCH_VER" "$VISION_VER" > "$CONSTRAINTS"
+    CONSTRAINT_ARGS=(-c "$CONSTRAINTS")
+    echo "torch $TORCH_VER, torchvision $VISION_VER held for the next step."
+fi
+$PIP_FULL_PATH install "${CONSTRAINT_ARGS[@]}" "${PIP_PACKAGES[@]}"
+if [ -n "$TRANSFORMERS_OVERRIDE" ]; then
+    if [ "$TRANSFORMERS_OVERRIDE" = "latest" ]; then
+        $PIP_FULL_PATH install -U --no-deps transformers
+    else
+        $PIP_FULL_PATH install --no-deps "transformers==$TRANSFORMERS_OVERRIDE"
+    fi
+fi
 
 echo "Setup completed successfully!"

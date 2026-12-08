@@ -13,6 +13,7 @@ import yaml
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 
 from praisonai_train.cli.commands import train as train_cmd  # noqa: E402
+from praisonai_train.remote.runner import RemoteRunner as _REAL_RUNNER  # noqa: E402  (before the fixture patches it)
 
 
 class FakeRun:
@@ -302,7 +303,7 @@ class TestTheCommandActuallyDispatches:
 
 def test_fake_runner_matches_the_real_constructor():
     import inspect
-    from praisonai_train.remote.runner import RemoteRunner
-    real = list(inspect.signature(RemoteRunner.__init__).parameters)
+    assert _REAL_RUNNER is not FakeRunner
+    real = list(inspect.signature(_REAL_RUNNER.__init__).parameters)
     fake = list(inspect.signature(FakeRunner.__init__).parameters)
     assert real == fake

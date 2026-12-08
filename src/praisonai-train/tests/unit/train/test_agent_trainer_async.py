@@ -55,3 +55,35 @@ def test_human_mode_is_still_refused(tmp_path):
                            human_mode=True)
     with pytest.raises(ValueError, match="Human mode"):
         asyncio.run(trainer.run_async())
+
+
+def test_overlapping_runs_on_one_trainer_are_refused():
+    """Review: two run_async calls ran run() at once in two threads and could
+    save over each other's iterations."""
+    import asyncio
+    import threading
+    from praisonai_train.train.agents.orchestrator import AgentTrainer
+
+    started, release = threading.Event(), threading.Event()
+    t = AgentTrainer.__new__(AgentTrainer)
+    t.human_mode = False
+
+    def run():
+        started.set()
+        release.wait(5)
+        return "report"
+
+    t.run = run
+
+    async def both():
+        first = asyncio.ensure_future(t.run_async())
+        await asyncio.to_thread(started.wait, 5)
+        try:
+            await t.run_async()
+            second = "ran"
+        except RuntimeError:
+            second = "refused"
+        release.set()
+        return await first, second
+
+    assert asyncio.run(both()) == ("report", "refused")

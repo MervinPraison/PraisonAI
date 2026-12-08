@@ -183,3 +183,27 @@ class TestReadModelConfig:
                              timeout=60)
         assert out.returncode == 0, out.stderr
         assert out.stdout.strip() == "False False"
+
+
+def test_read_config_is_resolved_when_called(monkeypatch):
+    """Review: the default argument captured the original reader, so patching
+    launch.read_model_config had no effect."""
+    from praisonai_train.train.llm import launch
+    monkeypatch.setattr(launch, "read_model_config",
+                        lambda model, cfg: {"architectures": ["Qwen2VLForConditionalGeneration"],
+                                            "vision_config": {}})
+    launch.wants_vision_trainer({"model_name": "unsloth/Qwen2-VL-7B"})  # must not touch the Hub
+
+
+def test_conda_probe_needs_the_trainer_package_too(monkeypatch):
+    from praisonai_train.train.llm import launch
+    seen = {}
+    monkeypatch.setattr(launch, "_conda_has_env", lambda: True)
+
+    def fake_run(cmd, **kw):
+        seen["probe"] = cmd[-1]
+        return type("R", (), {"returncode": 0})()
+
+    monkeypatch.setattr(launch.subprocess, "run", fake_run)
+    assert launch._conda_env_has_unsloth()
+    assert "praisonai_train" in seen["probe"] and "unsloth" in seen["probe"]

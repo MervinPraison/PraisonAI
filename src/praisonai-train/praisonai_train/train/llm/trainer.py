@@ -27,6 +27,7 @@ from praisonai_train.train.llm.model_compat import (
     derive_response_markers,
     choose_loader,
     debug_enabled,
+    OTHER_PRECISIONS,
     default_load_in_4bit,
     passthrough_kwargs,
     detect_end_of_turn,
@@ -914,22 +915,38 @@ class TrainModel:
     def _load_kwargs(self, model_name, max_seq_length):
         """from_pretrained kwargs shared by training and reloading, so a model
         is reloaded with the precision it was trained under."""
+        extra = self.config.get("model_kwargs") or {}
+        if isinstance(extra, dict) and "model_name" in extra:
+            # The reload identity: from model_kwargs it would also replace
+            # final_model_dir on export/infer and reload the base, not the adapter.
+            raise ValueError("Set model_name at the top level of the config, "
+                             "not inside model_kwargs.")
+        # Precision switches count from either place, so `model_kwargs:
+        # {load_in_8bit: true}` alone turns the 4-bit default off.
+        view = dict(self.config)
+        if isinstance(extra, dict):
+            view.update({k: v for k, v in extra.items()
+                         if k == "load_in_4bit" or k in OTHER_PRECISIONS})
         dtype_cfg = self.config.get("dtype")  # None | "float16" | "bfloat16"
         load_kwargs = dict(
             model_name=model_name,
             max_seq_length=max_seq_length,
             dtype=getattr(torch, dtype_cfg) if isinstance(dtype_cfg, str) else None,
-            load_in_4bit=default_load_in_4bit(self.config, self._flag),
+            load_in_4bit=default_load_in_4bit(view, self._flag),
         )
-        for key in ("load_in_8bit", "load_in_16bit", "load_in_fp8", "full_finetuning"):
-            if self.config.get(key) is not None:
-                load_kwargs[key] = self._flag(self.config[key])
+        for key in OTHER_PRECISIONS:
+            if view.get(key) is not None:
+                load_kwargs[key] = self._flag(view[key])
         load_kwargs.update(model_access_kwargs(self.config, self._flag))
+        self._check_one_precision(load_kwargs)
+        return load_kwargs
+
+    @staticmethod
+    def _check_one_precision(load_kwargs):
         chosen = [k for k in ("load_in_4bit", "load_in_8bit", "load_in_16bit", "load_in_fp8")
                   if load_kwargs.get(k)]
         if len(chosen) > 1:
             raise ValueError(f"Set only one of {' / '.join(chosen)}, not several.")
-        return load_kwargs
 
     def prepare_model(self):
         _debug("DEBUG: Preparing model and tokenizer...")
@@ -947,6 +964,7 @@ class TrainModel:
         loader_cls = self._resolve_loader()
         load_kwargs.update(passthrough_kwargs(
             self.config, loader_cls.from_pretrained, "model_kwargs", load_kwargs))
+        self._check_one_precision(load_kwargs)
         self.model, original_tokenizer = loader_cls.from_pretrained(**load_kwargs)
         _debug("DEBUG: Model and original tokenizer loaded.")
         # FastModel returns a processor for multimodal checkpoints. Padding,
@@ -1027,6 +1045,12 @@ class TrainModel:
         extra_peft = self.config.get("peft_kwargs") or {}
         if not isinstance(extra_peft, dict):
             raise ValueError("peft_kwargs must be a mapping of keyword arguments.")
+        nested = sorted(set(extra_peft) & set(FINETUNE_SELECTORS))
+        if nested:
+            # Selectors also choose the loader and the default targets, which
+            # are settled before peft_kwargs is read: set them at the top level.
+            raise ValueError(f"Set {', '.join(nested)} at the top level of the config, "
+                             f"not inside peft_kwargs.")
         peft_kwargs.update(extra_peft)
         if peft_kwargs.get("target_modules") is None:
             peft_kwargs.pop("target_modules")
@@ -1643,7 +1667,13 @@ class TrainModel:
         (Qwen3.5 wrote <|im_end|> and then kept going).
         """
         tok = self.hf_tokenizer
-        ids = []
+        # Keep the stops the saved generation config already lists: explicit
+        # eos_token_id replaces them, and save_final keeps the checkpoint's own
+        # eos there next to the template's end of turn.
+        saved = getattr(getattr(self.model, "generation_config", None), "eos_token_id", None)
+        if isinstance(saved, int):
+            saved = [saved]
+        ids = [t for t in (saved or []) if isinstance(t, int)]
         for name in (detect_end_of_turn(tok, chat_template_kwargs(self.config)),
                      getattr(tok, "eos_token", None)):
             if not name:
@@ -1712,6 +1742,7 @@ class TrainModel:
             loader_cls = self._resolve_loader()
         load_kwargs.update(passthrough_kwargs(
             self.config, loader_cls.from_pretrained, "model_kwargs", load_kwargs))
+        self._check_one_precision(load_kwargs)
         model, tokenizer = loader_cls.from_pretrained(**load_kwargs)
         disable_router_logits(model)
         return model, tokenizer

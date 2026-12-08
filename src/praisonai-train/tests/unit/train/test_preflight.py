@@ -190,7 +190,9 @@ esac""")
 
 
 def _run(tmp_path, bin_dir, dry_run=True, extra_env=None):
-    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(tmp_path / "home")}
+    # The host's own /proc/driver/nvidia must not decide a simulated host.
+    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(tmp_path / "home"),
+           "PRAISONAI_NVIDIA_PROC_DIR": str(tmp_path / "no-nvidia-proc")}
     if dry_run:
         env["PRAISONAI_SETUP_DRY_RUN"] = "1"
     env.update(extra_env or {})
@@ -213,8 +215,6 @@ def test_the_installer_chooses_the_wheel_for_this_host(
         tmp_path, os_name, arch, cap, driver, index, miniconda):
     out = _run(tmp_path, _stubs(tmp_path, os_name, arch, cap, driver))
     assert out.returncode == 0, out.stdout + out.stderr
-    if index == "cpu" and "accelerator: cuda" in out.stdout:
-        pytest.skip("this host has a real NVIDIA driver under /proc")
     assert f"PyTorch wheel index: {index}" in out.stdout, out.stdout
     assert f"Miniconda3-latest-{miniconda}.sh" in out.stdout
     assert "Dry run: nothing installed." in out.stdout
@@ -239,12 +239,16 @@ def test_an_unknown_linux_architecture_is_refused(tmp_path):
     assert "Unsupported Linux architecture: riscv64" in out.stdout
 
 
-def _full_run(tmp_path, os_name, arch, cap=None, driver=None):
+def _full_run(tmp_path, os_name, arch, cap=None, driver=None, extra_env=None):
     """Run the real script end to end with every side-effecting tool stubbed."""
     bin_dir = _stubs(tmp_path, os_name, arch, cap, driver)
     log = tmp_path / "calls.log"
     pip = bin_dir / "fake-pip"
-    pip.write_text(_STUB.format(body=f'echo "pip $*" >> {log}'))
+    pip.write_text(_STUB.format(body=f'''echo "pip $*" >> {log}
+case "$1 $2" in
+  "show torch") echo "Version: 2.13.0+cu130";;
+  "show torchvision") echo "Version: 0.28.0+cu130";;
+esac'''))
     pip.chmod(0o755)
     for name, body in {
         "conda": f'echo "conda $*" >> {log}; [ "$1" = run ] && echo {pip}; true',
@@ -257,23 +261,51 @@ def _full_run(tmp_path, os_name, arch, cap=None, driver=None):
     activate = tmp_path / "home" / "miniconda" / "bin" / "activate"
     activate.parent.mkdir(parents=True)
     activate.write_text("")
-    out = _run(tmp_path, bin_dir, dry_run=False)
+    out = _run(tmp_path, bin_dir, dry_run=False, extra_env=extra_env)
     assert out.returncode == 0, out.stdout + out.stderr
     return log.read_text().splitlines()
 
 
-def test_unsloth_and_its_companions_install_in_one_resolve(tmp_path):
+def _installs(calls):
+    return [c for c in calls if c.startswith("pip install") and "--upgrade pip" not in c]
+
+
+def test_torch_comes_only_from_the_selected_index(tmp_path):
+    """With PyPI as an extra index, pip took PyPI's newest torch, which can be
+    built for a newer CUDA than the driver runs. --index-url allows only the
+    selected build."""
+    installs = _installs(_full_run(tmp_path, "Linux", "aarch64", "12.1", "13.0"))
+    torch_line = installs[0]
+    assert "--index-url https://download.pytorch.org/whl/cu130" in torch_line
+    assert "--extra-index-url" not in torch_line
+    assert "torch>=" in torch_line and "torchvision" in torch_line
+    assert "unsloth" not in torch_line
+
+
+def test_unsloth_and_its_companions_install_in_one_resolve_with_torch_held(tmp_path):
     """Separate pip calls after unsloth could move trl / datasets /
-    transformers outside the bounds unsloth set; one resolve cannot."""
+    transformers outside the bounds unsloth set; one resolve cannot. torch is
+    held at what the first step installed."""
     calls = _full_run(tmp_path, "Linux", "aarch64", "12.1", "13.0")
-    installs = [c for c in calls if c.startswith("pip install") and "--upgrade pip" not in c]
-    assert len(installs) == 1, installs
-    line = installs[0]
+    rest = [c for c in _installs(calls) if "unsloth>=" in c]
+    assert len(rest) == 1, calls
+    line = rest[0]
     for pkg in ("unsloth>=", "unsloth_zoo>=", "trl>=", "transformers>=", "datasets>=",
-                "peft>=", "bitsandbytes>=", "torch>=", "torchvision"):
+                "peft>=", "bitsandbytes>=", "praisonai-train"):
         assert pkg in line, f"{pkg} is not in the single resolve"
-    assert "--extra-index-url https://download.pytorch.org/whl/cu130" in line
+    assert " -c " in line and "torch>=" not in line
+    constraints = line.split(" -c ", 1)[1].split()[0]
+    assert open(constraints).read().split() == ["torch==2.13.0+cu130", "torchvision==0.28.0+cu130"]
     assert "hf_transfer" not in line
+
+
+def test_newer_transformers_is_opt_in_and_no_deps(tmp_path):
+    default = _installs(_full_run(tmp_path, "Linux", "aarch64", "12.1", "13.0"))
+    assert not any("--no-deps" in c for c in default)
+    (tmp_path / "b").mkdir()
+    calls = _installs(_full_run(tmp_path / "b", "Linux", "aarch64", "12.1", "13.0",
+                                extra_env={"PRAISONAI_TRANSFORMERS": "5.27.0"}))
+    assert calls[-1] == "pip install --no-deps transformers==5.27.0"
 
 
 def test_linux_conda_no_longer_pins_a_cuda_build(tmp_path):
@@ -286,6 +318,9 @@ def test_the_installer_specs_equal_the_llm_extra(tmp_path):
     out = _run(tmp_path, _stubs(tmp_path, "Linux", "x86_64", "8.6", "12.8"))
     line = next(l for l in out.stdout.splitlines() if l.startswith("Packages: "))
     script = {_spec_name(s): s for s in line[len("Packages: "):].split()}
+    torch_line = next(l for l in out.stdout.splitlines() if l.startswith("PyTorch packages: "))
+    script.update({_spec_name(s): s for s in torch_line[len("PyTorch packages: "):]
+                   .split(" (only", 1)[0].split()})
     for spec in _llm_specs():
         name = _spec_name(spec)
         assert name in script, f"{name} is in the llm extra but not installed"
@@ -296,8 +331,6 @@ def test_a_cpu_host_is_warned_that_training_will_refuse(tmp_path):
     # trainer.py raises on a missing CUDA GPU, so an installer that silently
     # builds a CPU env hands the user a working-looking dead end.
     out = _run(tmp_path, _stubs(tmp_path, "Linux", "x86_64"))
-    if "accelerator: cuda" in out.stdout:
-        pytest.skip("this host has a real NVIDIA driver under /proc")
     assert "no GPU detected" in out.stdout
 
 

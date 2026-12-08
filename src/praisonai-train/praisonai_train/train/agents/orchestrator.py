@@ -425,4 +425,23 @@ class AgentTrainer:
         # directly here froze the caller's event loop for the whole session;
         # a worker thread keeps the loop free and run() unchanged.
         import asyncio
-        return await asyncio.to_thread(self.run)
+        import threading
+        # Two overlapping runs would each replace self._storage and could save
+        # over each other's iterations. The lock is held in the worker thread,
+        # so it stays held until run() really exits, even if the awaiting task
+        # is cancelled.
+        lock = self.__dict__.setdefault("_run_lock", threading.Lock())
+        if lock.locked():
+            raise RuntimeError("This AgentTrainer is already running; "
+                               "await the first run_async() before starting another.")
+
+        def _guarded():
+            if not lock.acquire(blocking=False):
+                raise RuntimeError("This AgentTrainer is already running; "
+                                   "await the first run_async() before starting another.")
+            try:
+                return self.run()
+            finally:
+                lock.release()
+
+        return await asyncio.to_thread(_guarded)

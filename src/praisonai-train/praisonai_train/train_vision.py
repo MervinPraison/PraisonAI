@@ -541,6 +541,22 @@ class TrainVisionModel:
             self.create_and_push_ollama_model()
 
 
+def first_image(row, image_column=DEFAULT_IMAGE_COLUMN):
+    """The image of a dataset row: its image column, or the first image part
+    of a ``messages`` row (the form convert_sample also accepts)."""
+    if isinstance(row, dict) and row.get(image_column) is not None:
+        return row[image_column]
+    for msg in (row.get("messages") or []) if isinstance(row, dict) else []:
+        content = msg.get("content") if isinstance(msg, dict) else None
+        for part in content if isinstance(content, list) else []:
+            if isinstance(part, dict) and part.get("type") == "image":
+                img = part.get("image", part.get(image_column))
+                if img is not None:
+                    return img
+    raise KeyError(f"No '{image_column}' column and no image part in 'messages' "
+                   f"in the first dataset row.")
+
+
 def main():
     import argparse
     parser = argparse.ArgumentParser(description="PraisonAI Vision Training Script")
@@ -556,7 +572,8 @@ def main():
         instr = trainer_obj._instruction()
         ds_info = trainer_obj.config["dataset"][0]
         ds = load_dataset(ds_info["name"], split=ds_info.get("split_type", "train"))
-        sample_image = ds[0][trainer_obj.config.get("image_column", DEFAULT_IMAGE_COLUMN)]
+        sample_image = first_image(ds[0], trainer_obj.config.get("image_column",
+                                                                 DEFAULT_IMAGE_COLUMN))
         if trainer_obj.model is None or trainer_obj.hf_tokenizer is None:
             trainer_obj.prepare_model()
         trainer_obj.vision_inference(instr, sample_image)

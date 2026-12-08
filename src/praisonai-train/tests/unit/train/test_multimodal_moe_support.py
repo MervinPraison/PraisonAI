@@ -163,6 +163,16 @@ def test_model_kwargs_reach_the_loader_on_the_training_path(monkeypatch):
     assert _calls(fm, "from_pretrained")[0]["brand_new_option"] == 7
 
 
+def test_selectors_inside_peft_kwargs_are_refused(monkeypatch):
+    """They also pick the loader and default targets, which are settled before
+    peft_kwargs is read: nested, they were silently ignored."""
+    tm, flm, fm = _trainer({"load_in_4bit": False,
+                            "peft_kwargs": {"finetune_mlp_modules": False}},
+                           LLAMA_CFG, monkeypatch)
+    with pytest.raises(ValueError, match="finetune_mlp_modules at the top level"):
+        tm.prepare_model()
+
+
 def test_choose_loader_rejects_unknown_value():
     with pytest.raises(ValueError, match="loader"):
         mc.choose_loader({"loader": "vision-ish"}, None)

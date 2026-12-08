@@ -37,7 +37,9 @@ def train_callback():
 # YAML file the CLI gave you no way to point at.
 from praisonai_train.train.llm.methods import TRAINING_METHODS as _METHODS
 
-_METHOD_HELP = " | ".join(_METHODS)
+# Registry entries marked "unavailable" are listed as such, not as choices.
+_METHOD_HELP = " | ".join(m for m, spec in _METHODS.items() if not spec.get("unavailable")) + (
+    "".join(f" (not available: {m})" for m, spec in _METHODS.items() if spec.get("unavailable")))
 
 _TRAIN_FLAGS = (
     ("method", "--method", _METHOD_HELP),

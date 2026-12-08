@@ -135,8 +135,8 @@ def train_serve(
                 typer.echo(f"Fetching stock MTP drafter for {model_name} ...")
                 draft_path = _mtp.fetch_drafter(model_name, dest)
                 typer.echo(f"  drafter -> {draft_path}")
-            except (ValueError, RuntimeError) as exc:
-                output.print_warning(
+            except Exception as exc:  # optional speed-up: hub/network/disk errors
+                output.print_warning(   # must not stop the target model serving
                     f"Could not fetch the MTP drafter ({exc}). Serving without it."
                 )
                 draft_path = None
