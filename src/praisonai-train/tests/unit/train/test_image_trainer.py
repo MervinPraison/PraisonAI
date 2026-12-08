@@ -1,0 +1,292 @@
+"""task: image — adapter registry, column mapping, folder captions, splits,
+routing, and (when diffusers + peft are installed) real tiny LoRA runs on a
+Stable Diffusion (UNet, DDPM) and an SD3 (transformer, flow matching) pipeline
+built locally in tmp_path."""
+import json
+
+import pytest
+
+from praisonai_train.train.image import adapters
+from praisonai_train.train.image import trainer as img
+from praisonai_train.train.llm.launch import trainer_invocation
+
+
+@pytest.mark.parametrize("name", ["image", "image-lora", "text-to-image", "diffusion_lora"])
+def test_every_name_routes_to_the_image_trainer(name):
+    assert trainer_invocation({"task": name, "model_name": "m"}) == [
+        "-m", "praisonai_train.train.image.trainer", "train"]
+
+
+def test_adapter_chosen_by_pipeline_class_and_family_override():
+    assert isinstance(adapters.adapter_for("StableDiffusionPipeline"), adapters.UNetAdapter)
+    sdxl = adapters.adapter_for("StableDiffusionPipeline", "SDXL")
+    assert isinstance(sdxl, adapters.SDXLAdapter) and sdxl.denoiser == "unet"
+    sd3 = adapters.adapter_for("StableDiffusion3Pipeline")
+    assert (sd3.denoiser, sd3.objective) == ("transformer", "flow")
+
+
+def test_unimplemented_family_names_what_is_missing():
+    with pytest.raises(NotImplementedError, match="FluxPipeline.*packed 2x2 latents"):
+        adapters.adapter_for("FluxPipeline")
+    with pytest.raises(NotImplementedError, match="QwenImagePipeline"):
+        adapters.adapter_for("x", "qwen-image")
+    with pytest.raises(ValueError, match="image_family.*sdxl") as err:
+        adapters.adapter_for("KandinskyPipeline")
+    assert "flux" not in str(err.value)
+
+
+def test_pipeline_class_read_from_model_index(tmp_path):
+    (tmp_path / "model_index.json").write_text(json.dumps(
+        {"_class_name": "StableDiffusionXLPipeline"}))
+    assert adapters.pipeline_class_name(str(tmp_path)) == "StableDiffusionXLPipeline"
+
+
+def test_columns_by_alias_and_caption_optional_with_instance_prompt():
+    assert img.resolve_columns(["file", "caption", "id"]) == {"image": "file", "caption": "caption"}
+    assert img.resolve_columns(["path", "prompt"]) == {"image": "path", "caption": "prompt"}
+    with pytest.raises(ValueError, match="caption.*instance_prompt"):
+        img.resolve_columns(["image", "label"])
+    assert img.resolve_columns(["image"], {"instance_prompt": "a sks dog"}) == {"image": "image"}
+    assert img.resolve_columns(["pic", "text"], {"image_column": "pic"})["image"] == "pic"
+
+
+def test_records_fill_missing_captions_from_instance_prompt():
+    rows = [{"image": "a.png", "text": "red"}, {"image": "b.png", "text": ""}, {"image": "c.png"}]
+    assert img.records(rows, {"instance_prompt": "sks"}) == [
+        ("a.png", "red"), ("b.png", "sks"), ("c.png", "sks")]
+    with pytest.raises(ValueError, match="no caption"):
+        img.records(rows, {})
+
+
+def test_folder_rows_from_metadata_or_sidecar_text(tmp_path):
+    for n in ("a.png", "b.jpg", "notes.md"):
+        (tmp_path / n).write_bytes(b"")
+    (tmp_path / "a.txt").write_text("a red square\n")
+    rows = img.folder_rows(str(tmp_path))
+    assert [r.get("text") for r in rows] == ["a red square", None]
+    assert rows[1]["image"].endswith("b.jpg")
+    (tmp_path / "metadata.jsonl").write_text(json.dumps({"file_name": "b.jpg", "caption": "blue"}))
+    rows = img.folder_rows(str(tmp_path))
+    assert rows == [{"file_name": str(tmp_path / "b.jpg"), "caption": "blue"}]
+    (tmp_path / "empty").mkdir()
+    with pytest.raises(ValueError, match="No images"):
+        img.folder_rows(str(tmp_path / "empty"))
+
+
+def test_split_is_seeded_disjoint_and_keeps_a_train_row():
+    train, held = img.split_indices(8, 0.25, 1)
+    assert len(held) == 2 and not set(train) & set(held) and len(train) + len(held) == 8
+    assert img.split_indices(8, 0.25, 1) == (train, held)
+    assert len(img.split_indices(8, 3, 1)[1]) == 3
+    assert img.split_indices(2, 0.9, 1)[0] and img.split_indices(5, 0, 1)[1] == []
+
+
+def test_eval_prompts_default_to_heldout_captions_then_instance_prompt():
+    assert img.eval_prompts({"eval_prompts": "x"}, ["a"]) == ["x"]
+    assert img.eval_prompts({"eval_num_prompts": 2}, ["a", "a", "b", "c"]) == ["a", "b"]
+    assert img.eval_prompts({"instance_prompt": "sks"}, []) == ["sks"]
+
+
+def test_config_defaults_and_checks():
+    t = img.ImageTrainer(config={"model": "m", "dataset": "d"})
+    assert t.config["model_name"] == "m" and t.config["cache_latents"] is True
+    with pytest.raises(ValueError, match="mixed_precision"):
+        img.ImageTrainer(config={"model": "m", "dataset": "d", "mixed_precision": "fp8"})
+    with pytest.raises(ValueError, match="dataset"):
+        img.ImageTrainer(config={"model": "m"})
+
+
+# -- real tiny runs ------------------------------------------------------------
+def _tokenizer(path):
+    """A CLIP BPE tokenizer over single letters, written locally (no network)."""
+    from transformers import CLIPTokenizer
+    letters = "abcdefghijklmnopqrstuvwxyz"
+    vocab = {"<|startoftext|>": 0, "<|endoftext|>": 1, "!": 2}
+    for ch in letters:
+        vocab[ch] = len(vocab)
+        vocab[ch + "</w>"] = len(vocab)
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "vocab.json").write_text(json.dumps(vocab))
+    (path / "merges.txt").write_text("#version: 0.2\n")
+    return CLIPTokenizer(str(path / "vocab.json"), str(path / "merges.txt"),
+                         pad_token="!", model_max_length=16), len(vocab)
+
+
+def _clip_config(vocab, **kw):
+    from transformers import CLIPTextConfig
+    return CLIPTextConfig(bos_token_id=0, eos_token_id=1, pad_token_id=2, vocab_size=vocab,
+                          hidden_size=16, intermediate_size=32, num_attention_heads=2,
+                          num_hidden_layers=1, max_position_embeddings=16, **kw)
+
+
+def _vae(blocks):
+    from diffusers import AutoencoderKL
+    return AutoencoderKL(in_channels=3, out_channels=3, latent_channels=4, norm_num_groups=2,
+                         block_out_channels=blocks, layers_per_block=1,
+                         down_block_types=["DownEncoderBlock2D"] * len(blocks),
+                         up_block_types=["UpDecoderBlock2D"] * len(blocks))
+
+
+def _sd_pipeline(root):
+    import torch
+    from diffusers import DDPMScheduler, StableDiffusionPipeline, UNet2DConditionModel
+    from transformers import CLIPTextModel
+    torch.manual_seed(0)
+    tok, vocab = _tokenizer(root / "tok")
+    unet = UNet2DConditionModel(
+        sample_size=8, in_channels=4, out_channels=4, layers_per_block=1,
+        block_out_channels=(8, 16), norm_num_groups=4, cross_attention_dim=16,
+        attention_head_dim=4,
+        down_block_types=("CrossAttnDownBlock2D", "DownBlock2D"),
+        up_block_types=("UpBlock2D", "CrossAttnUpBlock2D"))
+    pipe = StableDiffusionPipeline(
+        vae=_vae((4, 8)), text_encoder=CLIPTextModel(_clip_config(vocab)), tokenizer=tok,
+        unet=unet, scheduler=DDPMScheduler(num_train_timesteps=100), safety_checker=None,
+        feature_extractor=None, requires_safety_checker=False)
+    pipe.save_pretrained(root / "sd")
+    return StableDiffusionPipeline, root / "sd"
+
+
+def _sdxl_pipeline(root):
+    import torch
+    from diffusers import (EulerDiscreteScheduler, StableDiffusionXLPipeline,
+                           UNet2DConditionModel)
+    from transformers import CLIPTextModel, CLIPTextModelWithProjection
+    torch.manual_seed(0)
+    tok, vocab = _tokenizer(root / "tok")
+    unet = UNet2DConditionModel(
+        sample_size=8, in_channels=4, out_channels=4, layers_per_block=1,
+        block_out_channels=(8, 16), norm_num_groups=4, cross_attention_dim=32,
+        attention_head_dim=4, addition_embed_type="text_time", addition_time_embed_dim=8,
+        projection_class_embeddings_input_dim=8 * 6 + 16,
+        down_block_types=("CrossAttnDownBlock2D", "DownBlock2D"),
+        up_block_types=("UpBlock2D", "CrossAttnUpBlock2D"))
+    pipe = StableDiffusionXLPipeline(
+        vae=_vae((4, 8)), text_encoder=CLIPTextModel(_clip_config(vocab)), tokenizer=tok,
+        text_encoder_2=CLIPTextModelWithProjection(_clip_config(vocab, projection_dim=16)),
+        tokenizer_2=tok, unet=unet,
+        scheduler=EulerDiscreteScheduler(num_train_timesteps=100,
+                                         prediction_type="v_prediction"))
+    pipe.save_pretrained(root / "sdxl")
+    return StableDiffusionXLPipeline, root / "sdxl"
+
+
+# SD3 without its T5 encoder, the way it is commonly loaded to save memory.
+NO_T5 = {"text_encoder_3": None, "tokenizer_3": None}
+
+
+def _sd3_pipeline(root):
+    import torch
+    from diffusers import (FlowMatchEulerDiscreteScheduler, SD3Transformer2DModel,
+                           StableDiffusion3Pipeline)
+    from transformers import CLIPTextModelWithProjection
+    torch.manual_seed(0)
+    tok, vocab = _tokenizer(root / "tok")
+    transformer = SD3Transformer2DModel(
+        sample_size=16, patch_size=1, in_channels=4, out_channels=4, num_layers=1,
+        attention_head_dim=8, num_attention_heads=2, caption_projection_dim=16,
+        joint_attention_dim=32, pooled_projection_dim=32)
+    enc = [CLIPTextModelWithProjection(_clip_config(vocab, projection_dim=16)) for _ in "ab"]
+    vae = _vae((4,))
+    vae.register_to_config(shift_factor=0.06, scaling_factor=1.5)
+    pipe = StableDiffusion3Pipeline(
+        transformer=transformer, scheduler=FlowMatchEulerDiscreteScheduler(shift=3.0),
+        vae=vae, text_encoder=enc[0], tokenizer=tok, text_encoder_2=enc[1],
+        tokenizer_2=tok, text_encoder_3=None, tokenizer_3=None)
+    pipe.save_pretrained(root / "sd3")
+    return StableDiffusion3Pipeline, root / "sd3"
+
+
+def _images(folder, captions):
+    from PIL import Image
+    folder.mkdir()
+    colours = [(200, 30, 30), (30, 200, 30), (30, 30, 200), (200, 200, 30)]
+    meta = []
+    for i in range(8):
+        name = f"{i}.png"
+        Image.new("RGB", (20 + i, 18), colours[i % 4]).save(folder / name)
+        if captions:
+            meta.append(json.dumps({"file_name": name, "text": f"a {'rgby'[i % 4]} square"}))
+    if captions:
+        (folder / "metadata.jsonl").write_text("\n".join(meta))
+    return folder
+
+
+def _clip_model(root, vocab_tok_dir):
+    from transformers import (CLIPImageProcessor, CLIPModel, CLIPProcessor,
+                              CLIPConfig, CLIPVisionConfig)
+    tok, vocab = _tokenizer(vocab_tok_dir)
+    cfg = CLIPConfig(text_config=_clip_config(vocab).to_dict(), projection_dim=8,
+                     vision_config=CLIPVisionConfig(hidden_size=16, intermediate_size=32,
+                                                    num_attention_heads=2, num_hidden_layers=1,
+                                                    image_size=16, patch_size=8).to_dict())
+    CLIPModel(cfg).save_pretrained(root)
+    proc = CLIPImageProcessor(size={"shortest_edge": 16}, crop_size={"height": 16, "width": 16})
+    CLIPProcessor(image_processor=proc, tokenizer=tok).save_pretrained(root)
+    return str(root)
+
+
+def _run(tmp_path, pipeline_dir, data, **extra):
+    config = {"model_name": str(pipeline_dir), "dataset": str(data), "resolution": 16,
+              "max_steps": 2, "learning_rate": 5e-2, "lora_r": 4, "eval_size": 0.25,
+              "eval_inference_steps": 2, "train_batch_size": 2, "device": "cpu",
+              "output_dir": str(tmp_path / "out"), "logging_steps": 1, **extra}
+    report = img.ImageTrainer(config=config).train()
+    out = tmp_path / "out" / "final"
+    saved = json.loads((out / "eval.json").read_text())
+    assert saved["base"]["denoise_loss"] > 0 and saved["tuned"]["denoise_loss"] > 0
+    assert saved == json.loads(json.dumps(report, default=float))
+    assert (out / "samples_base.png").exists() and (out / "samples_tuned.png").exists()
+    return out, saved
+
+
+def _reloads_and_changes_output(cls, pipeline_dir, out, denoiser, prompt, **load):
+    import numpy as np
+    import torch
+    pipe = cls.from_pretrained(str(pipeline_dir), **load)
+    pipe.set_progress_bar_config(disable=True)
+
+    def sample():
+        return np.asarray(pipe(prompt, num_inference_steps=2, height=16, width=16,
+                               generator=torch.Generator().manual_seed(0),
+                               output_type="np").images)
+
+    before = sample()
+    pipe.load_lora_weights(str(out))
+    assert any("lora" in n for n, _ in getattr(pipe, denoiser).named_modules())
+    assert not np.allclose(before, sample())
+
+
+def test_tiny_stable_diffusion_lora_trains_evaluates_and_reloads(tmp_path):
+    pytest.importorskip("diffusers")
+    pytest.importorskip("peft")
+    cls, sd = _sd_pipeline(tmp_path)
+    clip = _clip_model(tmp_path / "clip", tmp_path / "cliptok")
+    out, report = _run(tmp_path, sd, _images(tmp_path / "data", captions=True),
+                       eval_clip_model=clip)
+    assert report["adapter"] == "UNetAdapter" and report["train_rows"] == 6
+    assert report["eval_prompts"] and set(report["base"]) == {"denoise_loss", "clip_score"}
+    assert 0 <= report["tuned"]["clip_score"] <= 100
+    assert (out / "pytorch_lora_weights.safetensors").exists()
+    _reloads_and_changes_output(cls, sd, out, "unet", "a r square")
+
+
+def test_tiny_sd3_flow_matching_lora_with_instance_prompt(tmp_path):
+    pytest.importorskip("diffusers")
+    pytest.importorskip("peft")
+    cls, sd3 = _sd3_pipeline(tmp_path)
+    out, report = _run(tmp_path, sd3, _images(tmp_path / "data", captions=False),
+                       instance_prompt="a sks square", random_flip=True,
+                       cache_latents=False, image_family="sd3", model_kwargs=NO_T5)
+    assert report["adapter"] == "FlowTransformerAdapter"
+    assert report["eval_prompts"] == ["a sks square"]
+    _reloads_and_changes_output(cls, sd3, out, "transformer", "a sks square", **NO_T5)
+
+
+def test_tiny_sdxl_v_prediction_lora_trains_and_reloads(tmp_path):
+    pytest.importorskip("diffusers")
+    pytest.importorskip("peft")
+    cls, sdxl = _sdxl_pipeline(tmp_path)
+    out, report = _run(tmp_path, sdxl, _images(tmp_path / "data", captions=True))
+    assert report["adapter"] == "SDXLAdapter"
+    _reloads_and_changes_output(cls, sdxl, out, "unet", "a g square")
