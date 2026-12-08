@@ -91,18 +91,18 @@ def _catalog_skill_dirs(repository: Path) -> Iterator[Path]:
 def _validate_catalog_links(checkout: Path) -> None:
     """Ensure a newly published catalog cannot repoint a cached skill outside it."""
     root = checkout.resolve()
-    catalog = root / "skills"
-
-    def check_link(path: Path) -> None:
-        if path.is_symlink() and (
-            path.readlink().is_absolute() or not path.resolve().is_relative_to(root)
-        ):
-            raise ValueError(f"Remote skill catalog link must stay within the checkout: {path.relative_to(root)}")
-
-    check_link(catalog)
-    for directory, dirs, files in os.walk(catalog):
-        for name in dirs + files:
-            check_link(Path(directory) / name)
+    pending = [root / "skills"]
+    visited = set()
+    while pending:
+        path = pending.pop()
+        if path.is_symlink():
+            target = path.resolve()
+            if path.readlink().is_absolute() or not target.is_relative_to(root):
+                raise ValueError(f"Invalid remote skill catalog link: {path.relative_to(root)}")
+            path = target
+        if path not in visited and path.is_dir():
+            visited.add(path)
+            pending.extend(path.iterdir())
 
 
 class GitRemoteSkillSource:

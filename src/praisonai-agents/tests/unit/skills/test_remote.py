@@ -197,7 +197,8 @@ class TestGitRemoteSkillSource:
         assert {s.name for s in discovery.discover_skills()} == after_refresh
 
     @pytest.mark.skipif(os.name == "nt", reason="Git may check out symlinks as plain files on Windows")
-    def test_catalog_link_validation_preserves_last_good_snapshot(self, tmp_path, isolated_skill_cache):
+    @pytest.mark.parametrize("linked_directory", [False, True], ids=["direct", "linked-directory"])
+    def test_catalog_link_validation_preserves_last_good_snapshot(self, tmp_path, isolated_skill_cache, linked_directory):
         from praisonaiagents.skills.discovery import discover_skills
         from praisonaiagents.skills.remote import GitRemoteSkillSource
 
@@ -213,6 +214,11 @@ class TestGitRemoteSkillSource:
         base = source._cache_base(isolated_skill_cache)
         snapshot, = (path for _, path in source._snapshots(base))
 
+        if linked_directory:
+            shared = repo / "shared"
+            skill.rename(shared)
+            skill.symlink_to("../shared", target_is_directory=True)
+            skill = shared
         manifest = skill / "SKILL.md"
         manifest.unlink()
         manifest.symlink_to(tmp_path / "external.md")
