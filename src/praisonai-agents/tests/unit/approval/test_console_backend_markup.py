@@ -40,3 +40,29 @@ def test_approval_dialog_shows_literal_text_and_menu_keys(monkeypatch):
     assert f"[a] always ({scope})" in rendered
     for choice in prompt.ask.call_args.kwargs["choices"]:
         assert f"[{choice}]" in rendered
+
+
+def test_diff_context_renders_literal_text(monkeypatch):
+    output = StringIO()
+    console = Console(file=output, width=200, no_color=True)
+    prompt = Mock()
+    prompt.ask.return_value = "o"
+    monkeypatch.setattr(backends, "_get_rich_console", lambda: lambda: console)
+    monkeypatch.setattr(backends, "_get_rich_prompt", lambda: prompt)
+    monkeypatch.setattr(backends, "_suggest_scope_pattern", lambda request: None)
+
+    diff = "+++ b/[weird].py\n@@ -1 +1 @@\n-old[x]\n+new[/]keep\n"
+    request = ApprovalRequest(
+        tool_name="edit",
+        arguments={},
+        risk_level="low",
+        context={"diff": diff},
+    )
+    decision = ConsoleBackend().request_approval_sync(request)
+    rendered = output.getvalue()
+
+    assert decision.approved is True
+    assert "+++ b/[weird].py" in rendered
+    assert "-old[x]" in rendered
+    assert "+new[/]keep" in rendered
+    assert "[bold]" not in rendered and "[dim]" not in rendered
