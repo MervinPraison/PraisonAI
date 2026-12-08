@@ -138,3 +138,91 @@ def test_rank_zero_saves_everything(monkeypatch):
     main = _trainer_for_save(monkeypatch, rank=0, fsdp2=True)
     main.save_after_training("out")
     assert main.model.saved == ["out", "rank0-extras"]
+
+
+# --- review fixes -----------------------------------------------------------
+
+@pytest.mark.parametrize("visible,count", [
+    ("0,-1,1", 1),        # CUDA enumerates up to the first invalid entry
+    ("-1", 0),
+    ("", 0),
+    ("0,1", 2),
+    ("1, 0", 2),
+    ("0,x,1", 1),
+    ("GPU-8a1b,GPU-9c2d", 2),  # UUIDs are valid entries
+])
+def test_visible_gpu_count_stops_at_the_first_invalid_entry(monkeypatch, visible, count):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible)
+    assert launch_mod.visible_gpu_count() == count
+
+
+def test_distill_is_refused_on_several_gpus():
+    # Distillation under torchrun is untested: the refusal must be real.
+    assert methods_mod.TRAINING_METHODS["distill"].get("multi_gpu") is False
+    with pytest.raises(ValueError, match="method 'distill'"):
+        launch_mod.distributed_plan({"model_name": "m", "method": "distill",
+                                     "teacher_model": "t", "num_gpus": 2}, gpu_count=2)
+
+
+@pytest.mark.parametrize("value", ["1", "true"])
+def test_exported_unsloth_fsdp2_counts_as_fsdp2_for_exports(monkeypatch, value):
+    monkeypatch.setenv("UNSLOTH_FSDP2", value)
+    with pytest.raises(ValueError, match="merged_save_dir"):
+        launch_mod.distributed_plan({"model_name": "m", "num_gpus": 2,
+                                     "merged_save_dir": "out"}, gpu_count=2)
+
+
+def test_exported_unsloth_fsdp2_on_one_gpu_changes_nothing(monkeypatch):
+    monkeypatch.setenv("UNSLOTH_FSDP2", "1")
+    assert launch_mod.distributed_plan({"model_name": "m", "merged_save_dir": "out"},
+                                       gpu_count=2) is None
+
+
+def test_plain_ddp_keeps_its_exports(monkeypatch):
+    monkeypatch.delenv("UNSLOTH_FSDP2", raising=False)
+    nproc, _ = launch_mod.distributed_plan({"model_name": "m", "num_gpus": 2,
+                                            "merged_save_dir": "out"}, gpu_count=2)
+    assert nproc == 2
+
+
+_MIG_LIST = ("GPU 0: NVIDIA A100-SXM4-80GB (UUID: GPU-1111)\n"
+             "  MIG 3g.40gb     Device  0: (UUID: MIG-aaaa)\n"
+             "  MIG 3g.40gb     Device  1: (UUID: MIG-bbbb)\n"
+             "GPU 1: NVIDIA A100-SXM4-80GB (UUID: GPU-2222)\n")
+
+
+def _nvidia_smi(monkeypatch, out):
+    class _Done:
+        stdout = out
+    monkeypatch.setattr(launch_mod.subprocess, "run", lambda *a, **k: _Done())
+
+
+def test_mig_instances_refuse_multi_gpu(monkeypatch):
+    _nvidia_smi(monkeypatch, _MIG_LIST)
+    with pytest.raises(ValueError, match="MIG"):
+        launch_mod.distributed_plan({"model_name": "m", "num_gpus": 2}, gpu_count=2)
+
+
+def test_no_mig_lines_allow_multi_gpu(monkeypatch):
+    _nvidia_smi(monkeypatch, "GPU 0: A6000 (UUID: GPU-1)\nGPU 1: A6000 (UUID: GPU-2)\n")
+    assert launch_mod.distributed_plan({"model_name": "m", "num_gpus": 2}, gpu_count=2)[0] == 2
+
+
+def test_mig_does_not_touch_single_gpu_runs(monkeypatch):
+    _nvidia_smi(monkeypatch, _MIG_LIST)
+    assert launch_mod.distributed_plan({"model_name": "m"}, gpu_count=1) is None
+
+
+def test_refusal_reaches_the_cli_as_a_clean_error(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    import praisonai_train.cli.app as app_mod
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "data.jsonl").write_text('{"text": "x"}\n')
+    (tmp_path / "c.yaml").write_text("model_name: m\nfsdp2: true\ndataset: data.jsonl\n")
+    monkeypatch.setattr(launch_mod, "visible_gpu_count", lambda: 1)
+    res = CliRunner().invoke(app_mod.app, ["llm", "-c", "c.yaml"])
+    assert res.exit_code == 1, (res.exit_code, repr(res.exception), res.output)
+    assert not isinstance(res.exception, ValueError), repr(res.exception)
+    assert "at least 2 GPUs" in res.output

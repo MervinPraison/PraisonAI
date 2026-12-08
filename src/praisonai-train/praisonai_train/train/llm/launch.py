@@ -164,21 +164,43 @@ def trainer_invocation(config: Mapping) -> List[str]:
     return ["-m", "praisonai_train.train.llm.trainer", "train"]
 
 
+def _nvidia_smi_list() -> str:
+    """``nvidia-smi -L`` output, or "" when it cannot run."""
+    try:
+        return subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True,
+                              timeout=_PROBE_TIMEOUT_S).stdout or ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _valid_device(entry: str) -> bool:
+    """One CUDA_VISIBLE_DEVICES entry CUDA accepts: an index >= 0 or a UUID."""
+    if entry.startswith(("GPU-", "MIG-")):
+        return True
+    return entry.isdigit()
+
+
 def visible_gpu_count() -> int:
     """CUDA GPUs this launch can use, without importing torch.
 
     ``CUDA_VISIBLE_DEVICES`` when set (what torchrun's ranks will see),
-    otherwise ``nvidia-smi -L``; 0 when neither answers.
+    otherwise ``nvidia-smi -L``; 0 when neither answers. Like CUDA, the list is
+    read up to its first invalid entry: ``"0,-1,1"`` is one GPU.
     """
     visible = os.environ.get("CUDA_VISIBLE_DEVICES")
     if visible is not None:
-        return len([d for d in visible.split(",") if d.strip() not in ("", "-1")])
-    try:
-        out = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True,
-                             timeout=_PROBE_TIMEOUT_S).stdout
-    except (OSError, subprocess.SubprocessError):
-        return 0
-    return sum(1 for line in out.splitlines() if line.startswith("GPU "))
+        count = 0
+        for entry in visible.split(","):
+            if not _valid_device(entry.strip()):
+                break
+            count += 1
+        return count
+    return sum(1 for line in _nvidia_smi_list().splitlines() if line.startswith("GPU "))
+
+
+def _mig_in_use() -> bool:
+    """True when ``nvidia-smi -L`` lists MIG instances (one per process only)."""
+    return any(line.strip().startswith("MIG ") for line in _nvidia_smi_list().splitlines())
 
 
 def distributed_plan(config: Mapping, gpu_count: Optional[int] = None
@@ -208,11 +230,19 @@ def distributed_plan(config: Mapping, gpu_count: Optional[int] = None
         raise ValueError(f"{what} cannot run with fast_inference (vLLM); set fast_inference: false.")
     exports = [k for k in _FSDP2_EXPORTS if _bool_or_none(config.get(k)) or
                (k == "merged_save_dir" and config.get(k))]
-    if fsdp2 and exports:
+    # An exported UNSLOTH_FSDP2 reaches every rank too: unsloth shards anyway.
+    sharded = fsdp2 or os.environ.get("UNSLOTH_FSDP2", "").strip().lower() in (
+        "1", "true", "yes", "on", "native")
+    if sharded and exports:
         # Merging needs the whole model in one process; the trainer runs it on
         # rank 0 only, which an FSDP2-sharded model cannot do.
-        raise ValueError(f"fsdp2: true saves the LoRA adapter only; drop {exports} and "
-                         "export from the saved adapter in a single-GPU run.")
+        raise ValueError(f"fsdp2 (fsdp2: true or UNSLOTH_FSDP2) saves the LoRA adapter "
+                         f"only; drop {exports} and export from the saved adapter in a "
+                         "single-GPU run.")
+    if _mig_in_use():
+        raise ValueError(f"{what} cannot run on MIG instances: CUDA gives each process one "
+                         "MIG device, so torchrun's ranks cannot share them. Train on one "
+                         "MIG instance, or disable MIG for multi-GPU training.")
     gpus = visible_gpu_count() if gpu_count is None else gpu_count
     try:
         nproc = gpus if wanted is None else int(wanted)

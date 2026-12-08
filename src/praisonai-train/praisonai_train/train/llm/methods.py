@@ -69,6 +69,8 @@ TRAINING_METHODS = {
         "trainer": "DistillationTrainer", "config": "DistillationConfig",
         "columns": ("prompt",), "needs_ref_model": False,
         "needs_teacher": True, "mlx": False,
+        # Untested under torchrun: num_gpus / fsdp2 are refused for it.
+        "multi_gpu": False,
         "summary": "distil a teacher model (teacher_model) into the student, prompts only",
     },
     "kto": {
