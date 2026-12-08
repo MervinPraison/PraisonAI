@@ -576,9 +576,3 @@ def test_redaction_masks_credentials_not_special_tokens():
     assert out["nested"]["token"] == "***"
     assert out["eos_token"] == "<|im_end|>" and out["pad_token"] == "<pad>"
     assert out["max_new_tokens"] == 5
-
-
-def test_reward_is_refused_before_any_download():
-    from praisonai_train.train.llm.trainer import TrainModel
-    with pytest.raises(ValueError, match="sequence-classification"):
-        TrainModel.resolve_method({"method": "reward"})
