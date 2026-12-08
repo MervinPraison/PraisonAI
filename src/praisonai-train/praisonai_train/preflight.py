@@ -290,17 +290,21 @@ def cuda_arch_problem(capability, arch_list, torch_version=None) -> "str | None"
     if not capability or not arch_list:
         return None
     gpu = (int(capability[0]), int(capability[1]))
+    known = False
     for arch in arch_list:
         kind, _, num = str(arch).partition("_")
         digits = num.rstrip("abcdefghijklmnopqrstuvwxyz")
-        if len(digits) < 2 or not digits.isdigit():
+        if kind not in ("sm", "compute") or len(digits) < 2 or not digits.isdigit():
             continue
+        known = True
         built = (int(digits[:-1]), int(digits[-1]))
         if kind == "sm" and (built == gpu or (digits == num and built[0] == gpu[0]
                                                and built[1] <= gpu[1])):
             return None
         if kind == "compute" and built <= gpu:
             return None
+    if not known:  # no CUDA targets at all (a ROCm build lists gfx*): nothing to judge
+        return None
     name = f"sm_{gpu[0]}{gpu[1]}"
     return (
         f"This PyTorch ({torch_version or 'installed'}) has no kernels for this GPU ({name}); "
