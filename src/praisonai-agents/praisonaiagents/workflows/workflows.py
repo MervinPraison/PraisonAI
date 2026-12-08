@@ -27,6 +27,7 @@ import time
 import logging
 import collections
 import inspect
+from contextlib import nullcontext
 from praisonaiagents._logging import get_logger
 from praisonaiagents.utils.safe_path import safe_child
 from pathlib import Path
@@ -4530,6 +4531,18 @@ CONCISE SUMMARY:"""
             control_introduced = set()
             preexisting_writes = set(getattr(all_variables, "written_keys", None) or ())
             prev_control_keys: set = set()
+            # This scope isolates the in-memory transcript. Keep
+            # explicit session and database histories on their existing path.
+            loop_agents = [
+                agent for agent in _step_agents(steps_to_run)
+                if getattr(agent, "_session_id", None) is None
+                and getattr(agent, "_db", None) is None
+                and not getattr(agent, "auto_save", False)
+            ]
+            if loop_agents:
+                from ..agent.agent import Agent, _isolate_agent_histories
+
+                loop_agents = [agent for agent in loop_agents if isinstance(agent, Agent)]
             try:
                 for idx, item in enumerate(items):
                     # Add current item (and loop_index / item.<key>) to variables
@@ -4551,25 +4564,26 @@ CONCISE SUMMARY:"""
                                 control_saved[key] = all_variables[key]
                     all_variables.update(control)
 
-                    # Execute all steps sequentially within this iteration
+                    # Keep one agent's runtime state while isolating each item's history.
                     iteration_output = previous_output
                     iteration_stopped = False
-                    for step_idx, step in enumerate(steps_to_run):
-                        step_result = self._execute_single_step_internal(
-                            step, iteration_output, input, all_variables, model, verbose, step_idx, stream=stream, depth=depth+1
-                        )
-                        iteration_output = step_result.get("output")
-                        # Update variables if step set any. The step writes into the
-                        # dict it was handed, so guard against self-update.
-                        step_vars = step_result.get("variables")
-                        if step_vars and step_vars is not all_variables:
-                            all_variables.update(step_vars)
-                        # A failed step with on_error="stop" signals a stop; halt this
-                        # iteration instead of feeding later steps the error forward.
-                        if step_result.get("stop"):
-                            iteration_stopped = True
-                            break
-
+                    history_scope = (
+                        _isolate_agent_histories(loop_agents, _BRANCH_AGENTS.get())
+                        if loop_agents else nullcontext()
+                    )
+                    with history_scope:
+                        for step_idx, step in enumerate(steps_to_run):
+                            step_result = self._execute_single_step_internal(
+                                step, iteration_output, input, all_variables, model, verbose, step_idx, stream=stream, depth=depth+1
+                            )
+                            iteration_output = step_result.get("output")
+                            # The step writes into the dict it receives. Guard against self-update.
+                            step_vars = step_result.get("variables")
+                            if step_vars and step_vars is not all_variables:
+                                all_variables.update(step_vars)
+                            if step_result.get("stop"):
+                                iteration_stopped = True
+                                break
                     results.append({"step": f"loop_{idx}", "output": iteration_output})
                     outputs.append(iteration_output)
                     previous_output = iteration_output
