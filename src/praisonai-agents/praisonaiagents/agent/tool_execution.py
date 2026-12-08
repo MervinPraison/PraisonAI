@@ -1373,10 +1373,15 @@ class ToolExecutionMixin:
             self._turn_tools_used = []
 
     def _record_turn_tool(self, function_name):
-        """Append a tool name to the per-turn buffer under lock."""
-        if getattr(self, "_in_skill_review", False):
-            return
+        """Append a tool name to the per-turn buffer under lock.
+
+        Also bumps ``_tool_run_count`` (never reset), which an overflow
+        restart compares against to avoid re-running completed tools.
+        """
         with self._get_turn_tools_lock().sync():
+            self._tool_run_count = getattr(self, "_tool_run_count", 0) + 1
+            if getattr(self, "_in_skill_review", False):
+                return
             turn_tools = getattr(self, "_turn_tools_used", None)
             if turn_tools is None:
                 turn_tools = []
