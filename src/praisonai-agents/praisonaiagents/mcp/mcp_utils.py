@@ -15,7 +15,59 @@ Usage:
 """
 
 import inspect
-from typing import Any, Callable, Dict, List, Union, get_type_hints, get_origin, get_args
+from concurrent.futures import Future, TimeoutError as FutureTimeoutError
+from typing import Any, Callable, Dict, List, TypeVar, Union, get_type_hints, get_origin, get_args
+
+from ..errors import PraisonAIError
+
+
+_T = TypeVar("_T")
+_MAX_TOOL_DISCOVERY_PAGES = 1_000
+
+
+class _MCPStartupError(RuntimeError, PraisonAIError):
+    """Failure while initializing the MCP session or discovering its tools."""
+
+
+def wait_for_mcp_startup(future: Future[_T], timeout: float) -> _T:
+    """Cancel pending connection and discovery when the caller times out."""
+    try:
+        return future.result(timeout=timeout)
+    except FutureTimeoutError:
+        future.cancel()
+        raise
+
+
+async def list_all_tools(session: Any) -> list[Any]:
+    """Return the tools from every page of a server's ``tools/list``.
+
+    A repeated ``nextCursor`` ends discovery. A server that keeps returning
+    new cursors must still finish within the page limit.
+
+    Args:
+        session: An initialized MCP ``ClientSession``
+
+    Returns:
+        List of MCP tools from all pages
+    """
+    result = await session.list_tools()
+    tools = list(result.tools)
+    seen = set()
+    cursor = getattr(result, "nextCursor", None)
+    while isinstance(cursor, str) and cursor not in seen:
+        if len(seen) + 1 >= _MAX_TOOL_DISCOVERY_PAGES:
+            raise _MCPStartupError(
+                f"MCP tool discovery exceeded {_MAX_TOOL_DISCOVERY_PAGES} pages"
+            )
+        from mcp import types
+
+        seen.add(cursor)
+        result = await session.list_tools(
+            params=types.PaginatedRequestParams(cursor=cursor)
+        )
+        tools.extend(result.tools)
+        cursor = getattr(result, "nextCursor", None)
+    return tools
 
 
 def python_type_to_json_schema(python_type: Any) -> Dict[str, Any]:
