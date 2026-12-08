@@ -52,9 +52,9 @@ def test_crash_reruns_only_the_failed_section(tmp_path):
 def test_changed_config_or_resume_false_starts_afresh_and_drops_checkpoints(tmp_path):
     cfg = _cfg(tmp_path)
     tl = Timeline(str(tmp_path), cfg)
-    (tmp_path / "checkpoints" / tl.fp / "checkpoint-4").mkdir(parents=True)
-    (tmp_path / "checkpoints" / tl.fp / "checkpoint-12").mkdir()
-    (tmp_path / "checkpoints" / tl.fp / "checkpoint-x").mkdir()
+    for name in ("checkpoint-4", "checkpoint-12", "checkpoint-x"):
+        (tmp_path / "checkpoints" / tl.fp / name).mkdir(parents=True)
+        (tmp_path / "checkpoints" / tl.fp / name / "trainer_state.json").write_text("{}")
     tl.run("a", lambda: 1)
     assert Timeline(str(tmp_path), cfg).last_checkpoint().endswith("checkpoint-12")
     assert not Timeline(str(tmp_path), {**cfg, "learning_rate": 2.0}).done("a")
@@ -110,3 +110,18 @@ def test_finished_run_pushes_once_per_repo(tmp_path, monkeypatch):
     _stages(tmp_path, {**cfg, "hf_model_name": "me/a"}, [])
     _stages(tmp_path, {**cfg, "hf_model_name": "me/b", "push_to_hub": False}, [])
     assert pushed == ["me/a"]
+
+
+def test_a_checkpoint_cut_short_mid_save_is_skipped(tmp_path):
+    """Seen on a real kill -9: checkpoint-300 held only README.md."""
+    tl = Timeline(str(tmp_path), _cfg(tmp_path))
+    root = tmp_path / "checkpoints" / tl.fp
+    (root / "checkpoint-200").mkdir(parents=True)
+    (root / "checkpoint-200" / "trainer_state.json").write_text("{}")
+    (root / "checkpoint-250").mkdir()
+    (root / "checkpoint-250" / "state.pt").write_bytes(b"x")  # the image loop's marker
+    (root / "checkpoint-300").mkdir()
+    (root / "checkpoint-300" / "README.md").write_text("")
+    assert tl.last_checkpoint().endswith("checkpoint-250")
+    (root / "checkpoint-250" / "state.pt").unlink()
+    assert tl.last_checkpoint().endswith("checkpoint-200")

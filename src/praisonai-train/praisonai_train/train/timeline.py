@@ -26,6 +26,11 @@ from typing import Any, Callable, Mapping, Optional
 logger = logging.getLogger(__name__)
 
 STATE_FILE = "timeline.json"
+# A checkpoint folder is complete once its last file is written: the HF
+# Trainer writes trainer_state.json after the weights, optimizer and rng; the
+# image loop renames state.pt into place. A run killed mid-save leaves a folder
+# without it, which resuming must skip.
+COMPLETE_MARKERS = ("trainer_state.json", "state.pt")
 # Keys that change neither the data nor the weights: a run with only these
 # changed continues the same timeline.
 VOLATILE_KEYS = frozenset({
@@ -69,13 +74,19 @@ class Timeline:
         return os.path.join(self.run_dir, "checkpoints", self.fp)
 
     def last_checkpoint(self) -> Optional[str]:
-        """The newest ``checkpoint-N`` folder of this config, or None."""
+        """The newest complete ``checkpoint-N`` folder of this config, or None
+        (a folder a kill cut short mid-save is skipped, with a note)."""
         if not os.path.isdir(self.checkpoint_dir):
             return None
-        steps = [int(n.rsplit("-", 1)[1]) for n in os.listdir(self.checkpoint_dir)
-                 if n.startswith("checkpoint-") and n.rsplit("-", 1)[1].isdigit()
-                 and os.path.isdir(os.path.join(self.checkpoint_dir, n))]
-        return os.path.join(self.checkpoint_dir, f"checkpoint-{max(steps)}") if steps else None
+        steps = sorted((int(n.rsplit("-", 1)[1]) for n in os.listdir(self.checkpoint_dir)
+                        if n.startswith("checkpoint-") and n.rsplit("-", 1)[1].isdigit()
+                        and os.path.isdir(os.path.join(self.checkpoint_dir, n))), reverse=True)
+        for step in steps:
+            path = os.path.join(self.checkpoint_dir, f"checkpoint-{step}")
+            if any(os.path.exists(os.path.join(path, m)) for m in COMPLETE_MARKERS):
+                return path
+            print(f"Skipping {path}: its save did not finish.")
+        return None
 
     def done(self, name: str) -> bool:
         return self.state["stages"].get(name, {}).get("status") == "done"
