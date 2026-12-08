@@ -1,10 +1,10 @@
 type: xychart
 label: "On one Nvidia B300, fine-tuned Qwen 4 missed 0 of 129 urgent tickets, against 19 for plain Qwen 4, and raised fewer false alarms."
 eyebrow: "Qwen4-35B-A3B on 1x B300 · lower is better"
-title: "Left bar: plain Qwen 4 · right bar: fine-tuned"
-xLabels: ["Missed urgent (of 129)", "False alarms (600 test)", "False alarms (300 hard)"]
-yMin: 0
-yMax: 20
+title: "Plain vs fine-tuned Qwen 4"
+xCategories: ["Missed urgent (of 129)", "False alarms (600 test)", "False alarms (300 hard)"]
+yRange: [0, 20]
+yLabel: Tickets
 width: 760
 series:
   - { kind: bar, title: Plain Qwen 4, values: [19, 7, 6] }
