@@ -127,13 +127,13 @@ def test_chunked_evaluator_uses_core_llm(complete):
     assert options["stream"] is False
 
 
-def test_evaluate_tool_call_uses_core_llm(complete):
+def test_evaluate_tool_call_uses_core_llm(complete, tmp_path):
     from praisonai.replay.judge import ContextEffectivenessJudge
 
     complete.return_value = _model_answer(
         "INPUT_SCORE: 9\nOUTPUT_SCORE: 8\nCOMPLETENESS_SCORE: 10\nISSUES: none\nREASONING: Clean call"
     )
-    judge = ContextEffectivenessJudge(model="openai/gpt-4o-mini")
+    judge = ContextEffectivenessJudge(model="openai/gpt-4o-mini", reports_dir=tmp_path)
 
     with patch.object(judge, "_get_litellm", side_effect=AssertionError("_get_litellm must not be called")):
         evaluation = judge._evaluate_tool_call(
@@ -152,7 +152,7 @@ def test_evaluate_tool_call_uses_core_llm(complete):
     assert options["stream"] is False
 
 
-def test_judge_agent_uses_core_llm(complete):
+def test_judge_agent_uses_core_llm(complete, tmp_path):
     from praisonai.replay.judge import ContextEffectivenessJudge
 
     complete.return_value = _model_answer(
@@ -160,7 +160,9 @@ def test_judge_agent_uses_core_llm(complete):
         "HALLUCINATION_SCORE: 10\nERROR_SCORE: 10\nFAILURE_DETECTED: false\n"
         "REASONING: Solid\nSUGGESTIONS:\n- Keep it up"
     )
-    judge = ContextEffectivenessJudge(model="openai/gpt-4o-mini", temperature=0.15, max_tokens=750)
+    judge = ContextEffectivenessJudge(
+        model="openai/gpt-4o-mini", temperature=0.15, max_tokens=750, reports_dir=tmp_path
+    )
     agent_info = {
         "inputs": ["Summarize"],
         "outputs": ["Summary"],
@@ -184,7 +186,7 @@ def test_judge_agent_uses_core_llm(complete):
     assert options["stream"] is False
 
 
-def test_judge_agent_chunked_uses_core_llm(complete):
+def test_judge_agent_chunked_uses_core_llm(complete, tmp_path):
     from praisonai.replay.judge import ContextEffectivenessJudge
 
     complete.return_value = _model_answer(
@@ -198,6 +200,7 @@ def test_judge_agent_chunked_uses_core_llm(complete):
         max_tokens=700,
         chunked=True,
         chunk_size=1000,
+        reports_dir=tmp_path,
     )
     agent_info = {
         "inputs": ["Analyze"],
@@ -242,4 +245,35 @@ def test_first_core_llm_keeps_application_litellm_callbacks(complete, monkeypatc
     assert LLM._logging_configured is True
     assert app_logger in litellm.callbacks
     assert app_logger in litellm.success_callback
+    assert app_logger in litellm._async_success_callback
+
+
+def test_first_core_llm_keeps_callbacks_registered_meanwhile(complete, monkeypatch):
+    import litellm
+    from praisonaiagents.llm import LLM
+    from praisonai.replay.judge import _new_core_llm
+
+    def app_logger(*args, **kwargs):
+        pass
+
+    def other_thread_handler(*args, **kwargs):
+        pass
+
+    class RacingLLM(LLM):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            # Another instance registers its events after logging is configured.
+            litellm.success_callback.append(other_thread_handler)
+            litellm.callbacks.append(other_thread_handler)
+
+    monkeypatch.setattr(LLM, "_logging_configured", False)
+    monkeypatch.setattr(litellm, "callbacks", [app_logger])
+    monkeypatch.setattr(litellm, "success_callback", [app_logger])
+    monkeypatch.setattr(litellm, "_async_success_callback", [app_logger])
+
+    _new_core_llm(RacingLLM, model="openai/gpt-4o-mini")
+
+    for name in ("callbacks", "success_callback"):
+        live = getattr(litellm, name)
+        assert app_logger in live and other_thread_handler in live, (name, live)
     assert app_logger in litellm._async_success_callback

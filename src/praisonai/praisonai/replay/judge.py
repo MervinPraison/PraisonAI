@@ -12,6 +12,8 @@ import json
 import logging
 import os
 import re
+import sys
+from contextlib import nullcontext
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
 from pathlib import Path
@@ -35,12 +37,17 @@ def _new_core_llm(llm_cls: Any, **kwargs: Any) -> Any:
         return llm_cls(**kwargs)
     names = ("callbacks", "success_callback", "_async_success_callback")
     saved = {name: list(getattr(litellm, name, None) or []) for name in names}
+    # Core registers per-instance callbacks under this lock; merge under it too
+    # so a callback another thread registered meanwhile is kept.
+    lock = getattr(sys.modules.get(llm_cls.__module__), "_EVENT_TRACKING_LOCK", None)
     try:
         return llm_cls(**kwargs)
     finally:
-        for name, value in saved.items():
-            if value:
-                setattr(litellm, name, value)
+        with lock if lock is not None else nullcontext():
+            for name, value in saved.items():
+                if value:
+                    live = list(getattr(litellm, name, None) or [])
+                    setattr(litellm, name, value + [cb for cb in live if cb not in value])
 
 
 def _complete(
