@@ -46,6 +46,8 @@ class _FreeDisk:
 def _make_trainer(config, monkeypatch, gpu=True, free_gb=500):
     """Build a bare TrainModel with a controllable GPU/disk environment."""
     monkeypatch.setattr(trainer_mod, "torch", _FakeTorch(gpu), raising=False)
+    from praisonai_train.train import backend
+    monkeypatch.setattr(backend, "mlx_available", lambda: False)  # same on a Mac
     monkeypatch.setattr(trainer_mod.shutil, "disk_usage", lambda *_a, **_k: _FreeDisk(free_gb))
     obj = trainer_mod.TrainModel.__new__(trainer_mod.TrainModel)
     obj.config = config

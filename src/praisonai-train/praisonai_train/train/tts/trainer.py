@@ -58,7 +58,7 @@ import logging
 import os
 from typing import Dict, List, Mapping, Optional, Sequence
 
-from praisonai_train.train import _st_common as common
+from praisonai_train.train import _st_common as common, backend
 from praisonai_train.train import eval_metrics
 from praisonai_train.train.tasks import cli
 from praisonai_train.train.tts import formats
@@ -135,7 +135,7 @@ class TTSTrainer:
         return self.format
 
     def _unsloth(self, native: bool):
-        if self.config.get("use_unsloth") is False:
+        if not backend.torch_unsloth(self.config):
             return None
         try:
             import unsloth

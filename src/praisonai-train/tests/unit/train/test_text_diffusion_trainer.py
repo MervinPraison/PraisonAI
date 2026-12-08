@@ -15,7 +15,7 @@ from typing import Optional
 
 import pytest
 
-from praisonai_train.train import tasks
+from praisonai_train.train import backend, tasks
 from praisonai_train.train.llm.launch import trainer_invocation
 from praisonai_train.train.text_diffusion import trainer as td
 
@@ -283,6 +283,20 @@ def test_full_finetuning_skips_lora(tmp_path, fake_unsloth):
     t.load_model()
     assert CALLS["from_pretrained"]["full_finetuning"] is True
     assert "get_peft_model" not in CALLS
+
+
+@pytest.fixture(autouse=True)
+def _not_a_mac(monkeypatch):
+    """These tests fake unsloth's CUDA classes; on a Mac with MLX the trainer
+    would (rightly) refuse before reaching them."""
+    monkeypatch.setattr(backend, "mlx_available", lambda: False)
+
+
+def test_refused_on_mlx_with_a_clear_reason(monkeypatch):
+    monkeypatch.setattr(backend, "mlx_available", lambda: True)
+    t = td.TextDiffusionTrainer(config={"model": "m", "dataset": "d"})
+    with pytest.raises(RuntimeError, match="needs an NVIDIA GPU"):
+        t.load_model()
 
 
 def test_missing_unsloth_names_the_extra(monkeypatch):

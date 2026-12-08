@@ -49,7 +49,7 @@ import logging
 import os
 from typing import Dict, List, Mapping, Optional, Sequence
 
-from praisonai_train.train import _st_common as common
+from praisonai_train.train import _st_common as common, backend
 from praisonai_train.train._audio import load_waveform
 from praisonai_train.train import eval_metrics
 from praisonai_train.train.tasks import cli
@@ -133,7 +133,7 @@ class SpeechTrainer:
 
     # -- model ------------------------------------------------------------
     def _use_unsloth(self) -> bool:
-        if self.config.get("use_unsloth") is False:
+        if not backend.torch_unsloth(self.config):
             return False
         try:
             from unsloth import FastModel  # noqa: F401

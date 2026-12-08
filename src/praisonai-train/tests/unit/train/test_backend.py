@@ -15,14 +15,11 @@ def test_explicit_backend_wins_and_bad_names_are_refused(monkeypatch):
 
 
 def test_auto_prefers_mlx_then_cuda_then_cpu(monkeypatch):
-    torch = pytest.importorskip("torch")
     monkeypatch.setattr(backend, "mlx_available", lambda: True)
-    assert backend.resolve({}) == "mlx" and backend.resolve(None) == "mlx"
+    assert backend.resolve({}, cuda=lambda: True) == "mlx" and backend.resolve(None) == "mlx"
     monkeypatch.setattr(backend, "mlx_available", lambda: False)
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    assert backend.resolve({"backend": "auto"}) == "cuda"
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-    assert backend.resolve({}) == "cpu"
+    assert backend.resolve({"backend": "auto"}, cuda=lambda: True) == "cuda"
+    assert backend.resolve({}, cuda=lambda: False) == "cpu"
 
 
 def test_mlx_only_on_apple_silicon(monkeypatch):
@@ -31,15 +28,36 @@ def test_mlx_only_on_apple_silicon(monkeypatch):
 
 
 def test_llm_trainer_refuses_cpu_with_the_mac_hint(monkeypatch, tmp_path):
-    pytest.importorskip("torch")
+    from types import SimpleNamespace
     from praisonai_train.train.llm import trainer as llm
     monkeypatch.setattr(backend, "mlx_available", lambda: False)
     monkeypatch.setattr(backend, "apple_silicon", lambda: True)
-    import torch
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-    monkeypatch.setattr(llm, "torch", torch, raising=False)  # the trainer loads it lazily
+    no_gpu = SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False))
+    monkeypatch.setattr(llm, "torch", no_gpu, raising=False)  # the trainer loads it lazily
     t = llm.TrainModel.__new__(llm.TrainModel)
     t.config = {"model_name": "m", "max_seq_length": 8, "dataset": [{"name": "d"}],
                 "output_dir": str(tmp_path)}
     with pytest.raises(ValueError, match="Apple Silicon Mac.*praisonai-train\\[mlx\\]"):
         t.validate_config()
+
+
+@pytest.mark.parametrize("trainer_path, cls, method", [
+    ("praisonai_train.train.classification.trainer", "ClassificationTrainer", "_use_unsloth"),
+    ("praisonai_train.train.embedding.trainer", "EmbeddingTrainer", "_use_unsloth"),
+    ("praisonai_train.train.speech.trainer", "SpeechTrainer", "_use_unsloth"),
+])
+def test_task_trainers_skip_unsloth_classes_on_mlx(monkeypatch, trainer_path, cls, method):
+    """On MLX unsloth hands back MLX models; the PyTorch task trainers must use
+    their transformers path (the Mac GPU through MPS) instead."""
+    import importlib
+    mod = importlib.import_module(trainer_path)
+    monkeypatch.setattr(backend, "mlx_available", lambda: True)
+    t = getattr(mod, cls)(config={"model_name": "m", "dataset": "d"})
+    assert getattr(t, method)() is False
+
+
+def test_tts_skips_unsloth_on_mlx(monkeypatch):
+    from praisonai_train.train.tts import trainer as tts
+    monkeypatch.setattr(backend, "mlx_available", lambda: True)
+    t = tts.TTSTrainer(config={"model_name": "m", "dataset": "d", "tts_format": "orpheus"})
+    assert t._unsloth(native=False) is None

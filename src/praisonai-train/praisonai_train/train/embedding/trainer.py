@@ -21,7 +21,7 @@ from __future__ import annotations
 import logging
 from typing import Dict, List, Mapping, Optional, Sequence
 
-from praisonai_train.train import _st_common as common
+from praisonai_train.train import _st_common as common, backend
 from praisonai_train.train.tasks import cli
 from praisonai_train.train._st_common import linear_layer_names  # noqa: F401  (public here too)
 
@@ -244,7 +244,7 @@ class EmbeddingTrainer:
 
     # -- model ------------------------------------------------------------
     def _use_unsloth(self) -> bool:
-        if self.config.get("use_unsloth") is False:
+        if not backend.torch_unsloth(self.config):
             return False
         try:
             from unsloth import FastSentenceTransformer  # noqa: F401
