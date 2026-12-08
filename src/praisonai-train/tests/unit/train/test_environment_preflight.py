@@ -11,6 +11,12 @@ from praisonai_train import preflight as pf
 NOEXEC = 8
 
 
+@pytest.fixture(autouse=True)
+def no_kernels_package(monkeypatch):
+    """Tests opt in to the `kernels` package; the test venv may have it."""
+    monkeypatch.setattr(pf, "_kernels_installed", lambda: False, raising=False)
+
+
 @pytest.fixture
 def linux_flag(monkeypatch):
     monkeypatch.setattr(os, "ST_NOEXEC", NOEXEC, raising=False)
@@ -120,3 +126,55 @@ def test_offline_probe_uses_requested_revision_and_cache(tmp_path, monkeypatch):
         ("config.json", "adapter"), ("adapter_config.json", "adapter"),
     ]
     assert all(model == repo and cache == options["cache_dir"] for model, _, _, cache in seen)
+
+
+# --- the `kernels` package (hub kernels such as kernels-community/activation) ---
+# B300 run, 8 Dec 2026: HF_HOME=/dev/shm/hf (noexec) made the kernel .so fail
+# with "failed to map segment"; HF_HUB_OFFLINE=1 blocked the kernel download.
+
+
+@pytest.fixture
+def kernels_package(monkeypatch):
+    monkeypatch.setattr(pf, "_kernels_installed", lambda: True, raising=False)
+
+
+def test_kernels_cache_on_noexec_is_reported(tmp_path, linux_flag, kernels_package, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    shm = tmp_path / "shm"
+    shm.mkdir()
+    env = {"HF_HOME": str(shm / "hf"), "TRITON_CACHE_DIR": str(tmp_path / "triton")}
+    probs = pf.environment_problems(env=env, statvfs=_statvfs([shm]))
+    assert len(probs) == 1
+    assert "KERNELS_CACHE" in probs[0] and str(shm / "hf" / "hub") in probs[0]
+
+
+def test_kernels_cache_follows_kernels_cache_variable(tmp_path, linux_flag, kernels_package,
+                                                      monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    shm, disk = tmp_path / "shm", tmp_path / "disk"
+    shm.mkdir()
+    disk.mkdir()
+    env = {"HF_HOME": str(shm), "KERNELS_CACHE": str(disk / "kernels"),
+           "TRITON_CACHE_DIR": str(disk / "triton")}
+    assert pf.environment_problems(env=env, statvfs=_statvfs([shm])) == []
+
+
+def test_offline_without_cached_hub_kernels_is_reported(tmp_path, kernels_package, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    env = {"HF_HUB_OFFLINE": "1", "HF_HOME": str(tmp_path / "hf")}
+    probs = pf.environment_problems(env=env, statvfs=_statvfs([]))
+    assert len(probs) == 1
+    assert "HF_HUB_OFFLINE" in probs[0] and "kernels-community" in probs[0]
+
+
+def test_offline_with_cached_hub_kernels_is_quiet(tmp_path, kernels_package, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "hf" / "hub" / "models--kernels-community--activation").mkdir(parents=True)
+    env = {"HF_HUB_OFFLINE": "1", "HF_HOME": str(tmp_path / "hf")}
+    assert pf.environment_problems(env=env, statvfs=_statvfs([])) == []
+
+
+def test_offline_without_kernels_package_is_quiet(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    env = {"HF_HUB_OFFLINE": "1", "HF_HOME": str(tmp_path / "hf")}
+    assert pf.environment_problems(env=env, statvfs=_statvfs([])) == []

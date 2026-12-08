@@ -148,6 +148,39 @@ def _cache_dirs(env) -> list:
     ]
 
 
+def _kernels_installed() -> bool:
+    """True when the `kernels` package (hub kernels for unsloth/transformers) is here."""
+    import importlib.util
+
+    try:
+        return importlib.util.find_spec("kernels") is not None
+    except (ImportError, ValueError) as exc:
+        logger.debug("kernels lookup failed: %s", exc)
+        return False
+
+
+def _kernels_cache(env) -> str:
+    """Where `kernels` keeps downloaded kernels: KERNELS_CACHE, else the Hub cache."""
+    import os
+
+    for name in ("KERNELS_CACHE", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"):
+        if env.get(name):
+            return env[name]
+    home = env.get("HF_HOME") or os.path.join(
+        env.get("XDG_CACHE_HOME") or os.path.expanduser(os.path.join("~", ".cache")),
+        "huggingface")
+    return os.path.join(home, "hub")
+
+
+def _has_hub_kernels(cache) -> bool:
+    import os
+
+    try:
+        return any(n.startswith("models--kernels-community--") for n in os.listdir(cache))
+    except OSError:
+        return False
+
+
 def _noexec(path, statvfs) -> bool:
     """True when the nearest existing folder of ``path`` is on a noexec mount."""
     import os
@@ -192,6 +225,23 @@ def environment_problems(
                     f"fail to load. Set {name} to a folder on an exec mount."
                 )
     offline = str(env.get("HF_HUB_OFFLINE", "")).lower() in _TRUE
+    # Hub kernels (kernels-community/activation...) are .so files loaded from
+    # the Hub cache: a noexec HF_HOME (/dev/shm on rented pods) fails with
+    # "failed to map segment", and offline mode blocks their download.
+    if _kernels_installed():
+        kernels_cache = _kernels_cache(env)
+        if statvfs is not None and _noexec(kernels_cache, statvfs):
+            problems.append(
+                f"The hub kernels cache ({kernels_cache}) is on a noexec mount; the kernels "
+                f"package loads compiled .so files from it (kernels-community/*), which fails "
+                f"with 'failed to map segment'. Set KERNELS_CACHE (or HF_HOME) to a folder "
+                f"on an exec mount; model weights can stay where they are.")
+        if offline and not _has_hub_kernels(kernels_cache):
+            problems.append(
+                f"HF_HUB_OFFLINE is set and no kernels-community kernel is cached in "
+                f"{kernels_cache}; unsloth/transformers fetch hub kernels such as "
+                f"kernels-community/activation at train start and offline mode blocks it. "
+                f"Unset HF_HUB_OFFLINE (cached weights still load from the cache).")
     if offline and model_name and not os.path.isdir(os.path.expanduser(str(model_name))):
         cached = (is_cached or _hub_cached)(str(model_name), revision=revision, cache_dir=cache_dir)
         if cached is False:
