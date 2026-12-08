@@ -272,9 +272,7 @@ _EVENT_TRACKING_LOCK = threading.Lock()
 
 # Serializes the one-time LiteLLM setup in ``LLM.ensure_configured`` so two
 # first instances cannot reset the global callback lists in turn.
-_CONFIGURE_LOCK = threading.RLock()
-
-_LITELLM_CALLBACK_LISTS = ("callbacks", "success_callback", "_async_success_callback")
+_CONFIGURE_LOCK = threading.Lock()
 
 
 def _request_stop_reason(method):
@@ -675,7 +673,7 @@ Respond with ONLY a valid JSON tool call in this format:
     OLLAMA_SUMMARY_ITERATION_THRESHOLD = 1
 
     @classmethod
-    def _configure_logging(cls):
+    def _configure_logging(cls, *, keep_callbacks: bool = False):
         """Configure logging settings once for all LLM instances."""
         # First, configure litellm via the centralized logging module
         from .._logging import configure_litellm
@@ -688,19 +686,20 @@ Respond with ONLY a valid JSON tool call in this format:
             
             # Set litellm options globally
             litellm.set_verbose = False
-            # Preserve externally-set callbacks (e.g., from observability providers)
-            _existing_callbacks = getattr(litellm, 'callbacks', []) or []
-            _existing_success = getattr(litellm, 'success_callback', []) or []
-            _obs_callbacks = [c for c in _existing_callbacks if isinstance(c, str) and c in (
-                'langsmith', 'langfuse', 'datadog', 'opik', 'braintrust', 'mlflow', 'langwatch',
-            )]
-            _obs_success = [c for c in _existing_success if isinstance(c, str) and c in (
-                'langsmith', 'langfuse', 'datadog', 'opik', 'braintrust', 'mlflow', 'langwatch',
-            )]
-            litellm.success_callback = _obs_success
-            litellm._async_success_callback = []
-            litellm.callbacks = _obs_callbacks
-            
+            if not keep_callbacks:
+                # Preserve externally-set callbacks (e.g., from observability providers)
+                _existing_callbacks = getattr(litellm, 'callbacks', []) or []
+                _existing_success = getattr(litellm, 'success_callback', []) or []
+                _obs_callbacks = [c for c in _existing_callbacks if isinstance(c, str) and c in (
+                    'langsmith', 'langfuse', 'datadog', 'opik', 'braintrust', 'mlflow', 'langwatch',
+                )]
+                _obs_success = [c for c in _existing_success if isinstance(c, str) and c in (
+                    'langsmith', 'langfuse', 'datadog', 'opik', 'braintrust', 'mlflow', 'langwatch',
+                )]
+                litellm.success_callback = _obs_success
+                litellm._async_success_callback = []
+                litellm.callbacks = _obs_callbacks
+
             # Suppress all litellm debug info
             litellm.suppress_debug_info = True
             if hasattr(litellm, '_logging'):
@@ -738,36 +737,14 @@ Respond with ONLY a valid JSON tool call in this format:
             # If litellm not installed, we'll handle it in __init__
             pass
 
-    @classmethod
-    def ensure_configured(cls, *, keep_callbacks: bool = False) -> None:
-        """Run the one-time LiteLLM setup if it has not run yet.
-
-        The setup resets LiteLLM's global callback lists to the known
-        observability providers. With ``keep_callbacks=True`` the callbacks an
-        application registered before the first ``LLM`` was built are kept;
-        use it from code that wraps ``LLM`` for an application which may have
-        registered its own LiteLLM callbacks.
-        """
+    @staticmethod
+    def ensure_configured(*, keep_callbacks: bool = False) -> None:
+        """Run first-use LiteLLM setup, optionally keeping application callbacks."""
         if LLM._logging_configured:
             return
         with _CONFIGURE_LOCK:
-            if LLM._logging_configured:
-                return
-            saved = {}
-            if keep_callbacks:
-                try:
-                    import litellm
-                except ImportError:
-                    litellm = None
-                if litellm is not None:
-                    saved = {name: list(getattr(litellm, name, None) or []) for name in _LITELLM_CALLBACK_LISTS}
-            LLM._configure_logging()
-            if any(saved.values()):
-                with _EVENT_TRACKING_LOCK:
-                    for name, value in saved.items():
-                        if value:
-                            live = list(getattr(litellm, name, None) or [])
-                            setattr(litellm, name, value + [cb for cb in live if cb not in value])
+            if not LLM._logging_configured:
+                LLM._configure_logging(keep_callbacks=keep_callbacks)
 
     def _should_log_config(self, verbose=None):
         """Cheap predicate for whether debug config logging is enabled.

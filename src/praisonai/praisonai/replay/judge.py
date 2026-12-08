@@ -30,9 +30,20 @@ def _complete(
     """Run a non-streaming completion through the core LLM client."""
     from praisonaiagents.llm import LLM
 
-    # The judge used to call LiteLLM directly and never touched its global
-    # callback lists, so keep what the application registered there.
-    LLM.ensure_configured(keep_callbacks=True)
+    configure = getattr(LLM, "ensure_configured", None)
+    if configure is None:
+        # Supported older SDKs reset application callbacks on first use.
+        # Preserve the judge's prior completion path until those SDKs age out.
+        from litellm import completion
+
+        options = {"temperature": temperature} if temperature is not None else {}
+        response = completion(
+            model=model, messages=[{"role": "user", "content": prompt}],
+            max_tokens=max_tokens, **options,
+        )
+        return response.choices[0].message.content or ""
+
+    configure(keep_callbacks=True)
     llm = LLM(model=model, max_tokens=max_tokens)
     return llm.response(
         prompt, temperature=temperature, stream=False, verbose=False,

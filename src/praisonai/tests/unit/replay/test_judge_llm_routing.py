@@ -20,6 +20,21 @@ def complete(monkeypatch):
         yield complete
 
 
+@pytest.mark.parametrize("prompt", ["Judge this", [{"type": "text", "text": "Describe this"}]])
+def test_supported_older_sdk_keeps_judge_completion(monkeypatch, prompt):
+    import litellm
+    from praisonaiagents.llm import LLM
+    from praisonai.replay.judge import _complete
+
+    monkeypatch.delattr(LLM, "ensure_configured")
+    with patch.object(litellm, "completion", return_value=_model_answer("provider response")) as complete:
+        result = _complete(prompt, model="gpt-4o-mini", max_tokens=25)
+
+    assert result == "provider response"
+    complete.assert_called_once_with(
+        model="gpt-4o-mini", messages=[{"role": "user", "content": prompt}], max_tokens=25,
+    )
+
 def test_read_image_for_judge_url_uses_core_llm(complete):
     from praisonai.replay.judge import _read_image_for_judge
 
@@ -237,6 +252,9 @@ def test_first_core_llm_keeps_application_litellm_callbacks(complete, monkeypatc
     monkeypatch.setattr(litellm, "callbacks", [app_logger])
     monkeypatch.setattr(litellm, "success_callback", [app_logger])
     monkeypatch.setattr(litellm, "_async_success_callback", [app_logger])
+    callbacks, success, async_success = (
+        litellm.callbacks, litellm.success_callback, litellm._async_success_callback
+    )
     complete.return_value = _model_answer("Key facts preserved.")
 
     _llm_summarize("x" * 3000, max_chars=900, model="openai/gpt-4o-mini", context="agent output")
@@ -245,39 +263,9 @@ def test_first_core_llm_keeps_application_litellm_callbacks(complete, monkeypatc
     assert LLM._logging_configured is True
     assert app_logger in litellm.callbacks
     assert app_logger in litellm.success_callback
-    assert app_logger in litellm._async_success_callback
-
-
-def test_first_core_llm_keeps_callbacks_registered_meanwhile(monkeypatch):
-    import litellm
-    from praisonaiagents.llm import LLM
-
-    def app_logger(*args, **kwargs):
-        pass
-
-    def other_thread_handler(*args, **kwargs):
-        pass
-
-    configure = LLM._configure_logging
-
-    def configure_then_register():
-        configure()
-        # Another instance registers its events right after the reset.
-        litellm.success_callback.append(other_thread_handler)
-        litellm.callbacks.append(other_thread_handler)
-
-    monkeypatch.setattr(LLM, "_logging_configured", False)
-    monkeypatch.setattr(LLM, "_configure_logging", staticmethod(configure_then_register))
-    monkeypatch.setattr(litellm, "callbacks", [app_logger])
-    monkeypatch.setattr(litellm, "success_callback", [app_logger])
-    monkeypatch.setattr(litellm, "_async_success_callback", [app_logger])
-
-    LLM.ensure_configured(keep_callbacks=True)
-
-    for name in ("callbacks", "success_callback"):
-        live = getattr(litellm, name)
-        assert app_logger in live and other_thread_handler in live, (name, live)
-    assert app_logger in litellm._async_success_callback
+    assert litellm.callbacks is callbacks
+    assert litellm.success_callback is success
+    assert litellm._async_success_callback is async_success
 
 
 def test_first_use_setup_runs_once_while_another_llm_is_built(monkeypatch):
@@ -293,7 +281,7 @@ def test_first_use_setup_runs_once_while_another_llm_is_built(monkeypatch):
     calls = []
     other = {}
 
-    def slow_configure():
+    def slow_configure(*, keep_callbacks):
         calls.append(threading.current_thread().name)
         if len(calls) == 1:
             # A plain LLM is built while the judge's first-use setup runs.
@@ -302,7 +290,7 @@ def test_first_use_setup_runs_once_while_another_llm_is_built(monkeypatch):
             )
             other["thread"].start()
             other["thread"].join(timeout=0.3)
-        configure()
+        configure(keep_callbacks=keep_callbacks)
 
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     monkeypatch.setattr(LLM, "_logging_configured", False)
