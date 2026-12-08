@@ -122,7 +122,7 @@ class GatewayRoom:
             lead_hint = (
                 "You lead this room: answer the latest message yourself and "
                 "@mention only the participants who should also reply. "
-                if agent_id == self.config.lead
+                if agent_id == getattr(self.config, "lead", None)
                 else ""
             )
             prompt = (

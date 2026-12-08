@@ -1,6 +1,7 @@
 """Gateway enactment of multi-agent rooms (Issue #5768)."""
 
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 
@@ -103,6 +104,16 @@ def test_room_lead_from_yaml_answers_and_routes():
     assert "**writer**" not in out
     assert "You lead this room" in room.agents["researcher"].prompts[0]
     assert "You lead this room" not in room.agents["critic"].prompts[0]
+
+
+def test_room_accepts_config_without_lead():
+    config = RoomConfig(name="standup", roster=["researcher"])
+    legacy_fields = config.to_dict()
+    legacy_fields.pop("lead")
+    legacy_config = SimpleNamespace(**legacy_fields, build_planner=config.build_planner)
+    room = GatewayRoom(legacy_config, {"researcher": FakeAgent("researcher")})
+
+    assert "**researcher**" in room.chat("hello")
 
 
 def test_build_rooms_rejects_bad_roster():

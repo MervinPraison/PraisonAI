@@ -193,6 +193,14 @@ class RoundRobinRoomPlanner:
                 return name
         return None
 
+    def _opening_addresses(
+        self, opener: RoomEvent, roster_list: List[str], roster_set: set
+    ) -> List[str]:
+        mentions = extract_mentions(opener.content)
+        if self.lead and "all" in mentions and "all" not in roster_set:
+            return roster_list
+        return [name for name in mentions if name in roster_set]
+
     def admitted(
         self,
         roster_list: List[str],
@@ -211,7 +219,7 @@ class RoundRobinRoomPlanner:
         if rnd == 0:
             opener = activity[0] if activity and activity[0].speaker not in roster_set else None
             if opener is not None:
-                addressed = [n for n in extract_mentions(opener.content) if n in roster_set]
+                addressed = self._opening_addresses(opener, roster_list, roster_set)
                 if addressed:
                     return addressed
             if self.lead in roster_set:
@@ -219,7 +227,7 @@ class RoundRobinRoomPlanner:
                     (ev for ev in activity if ev.round == 0 and ev.speaker == self.lead),
                     None,
                 )
-                if lead_turn is None or (lead_turn.content and not lead_turn.passed):
+                if lead_turn is None or (lead_turn.content.strip() and not lead_turn.passed):
                     return [self.lead]
             return roster_list
         admitted: List[str] = []

@@ -18,6 +18,7 @@ the planner guarantees the identical schedule resumes.
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable, Dict, List, Optional, Sequence
@@ -25,6 +26,8 @@ from typing import Awaitable, Callable, Dict, List, Optional, Sequence
 from .protocols import RoomEvent, RoomTurnPlannerProtocol, RoundRobinRoomPlanner
 
 __all__ = ["RoomConfig", "Room"]
+
+logger = logging.getLogger(__name__)
 
 
 # An agent turn: given the rendered transcript, produce this speaker's reply.
@@ -227,8 +230,18 @@ class Room:
         async with self._lock:
             self.transcript.append(event)
             produced: List[RoomEvent] = []
+            roster = self.config.roster
+            roster_set = set(roster)
+            routing_lead = None
+            if (
+                isinstance(self.planner, RoundRobinRoomPlanner)
+                and self.planner.lead in roster_set
+                and event.speaker not in roster_set
+                and not self.planner._opening_addresses(event, roster, roster_set)
+            ):
+                routing_lead = self.planner.lead
             while True:
-                nxt = self.planner.plan_next(self.config.roster, self.transcript)
+                nxt = self.planner.plan_next(roster, self.transcript)
                 if nxt is None:
                     break
                 rnd = self._scheduled_round(nxt)
@@ -238,8 +251,26 @@ class Room:
                     # instead of re-scheduling the same missing agent forever.
                     turn = RoomEvent(speaker=nxt, content="", round=rnd, passed=True)
                 else:
-                    content = await reply(self._render(self.transcript))
-                    turn = RoomEvent(speaker=nxt, content=content or "", round=rnd)
+                    prompt = self._render(self.transcript)
+                    is_routing_turn = rnd == 0 and nxt == routing_lead
+                    try:
+                        content = await reply(prompt) or ""
+                    except InterruptedError:
+                        raise
+                    except Exception:
+                        if not is_routing_turn:
+                            raise
+                        logger.warning(
+                            "Room %r lead %r failed, continuing with the roster",
+                            self.config.name,
+                            nxt,
+                            exc_info=True,
+                        )
+                        content = ""
+                    if is_routing_turn and not content.strip():
+                        turn = RoomEvent(speaker=nxt, content="", round=rnd, passed=True)
+                    else:
+                        turn = RoomEvent(speaker=nxt, content=content, round=rnd)
                 self.transcript.append(turn)
                 produced.append(turn)
             return produced

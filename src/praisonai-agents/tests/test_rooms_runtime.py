@@ -174,7 +174,10 @@ def _scripted(calls, replies):
     def make(aid):
         async def reply(_prompt):
             calls.append(aid)
-            return replies[aid]
+            outcome = replies[aid]
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
         return reply
     return {aid: make(aid) for aid in replies}
 
@@ -201,12 +204,42 @@ def test_room_lead_without_mentions_answers_alone():
     assert calls == ["b"]
 
 
-def test_room_lead_empty_reply_falls_back_to_roster():
+@pytest.mark.parametrize("outcome", ["", "   ", RuntimeError("lead failed")])
+def test_room_lead_no_reply_falls_back_to_roster(outcome):
     calls = []
     cfg = RoomConfig(name="s", roster=["a", "b", "c"], lead="b")
-    room = Room(cfg, _scripted(calls, {"a": "x", "b": "", "c": "y"}))
-    asyncio.run(room.on_message(RoomEvent(speaker="user", content="hi")))
+    room = Room(cfg, _scripted(calls, {"a": "x", "b": outcome, "c": "y"}))
+    turns = asyncio.run(room.on_message(RoomEvent(speaker="user", content="hi")))
     assert calls == ["b", "a", "c"]
+    assert turns[0].passed and turns[0].content == ""
+    assert room.planner.plan_next(cfg.roster, room.transcript) is None
+
+
+@pytest.mark.parametrize("error", [InterruptedError, asyncio.CancelledError])
+def test_room_lead_cancellation_does_not_start_other_agents(error):
+    calls = []
+    cfg = RoomConfig(name="s", roster=["a", "b"], lead="b")
+    room = Room(cfg, _scripted(calls, {"a": "x", "b": error()}))
+    with pytest.raises(error):
+        asyncio.run(room.on_message(RoomEvent(speaker="user", content="hi")))
+    assert calls == ["b"]
+
+
+def test_room_all_mention_bypasses_lead():
+    calls = []
+    cfg = RoomConfig(name="s", roster=["a", "b", "c"], lead="b")
+    room = Room(cfg, _scripted(calls, {"a": "x", "b": "y", "c": "z"}))
+    asyncio.run(room.on_message(RoomEvent(speaker="user", content="@all please")))
+    assert calls == ["a", "b", "c"]
+
+
+def test_room_explicitly_addressed_lead_error_propagates():
+    calls = []
+    cfg = RoomConfig(name="s", roster=["a", "b"], lead="b")
+    room = Room(cfg, _scripted(calls, {"a": "x", "b": RuntimeError("lead failed")}))
+    with pytest.raises(RuntimeError, match="lead failed"):
+        asyncio.run(room.on_message(RoomEvent(speaker="user", content="@b please")))
+    assert calls == ["b"]
 
 
 def test_room_lead_missing_agent_falls_back_to_roster():
