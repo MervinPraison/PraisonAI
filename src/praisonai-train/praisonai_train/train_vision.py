@@ -18,6 +18,13 @@ import yaml
 import shutil
 import subprocess
 import gc  # For garbage collection
+import json
+
+from praisonai_train.train import vision_data
+from praisonai_train.train.llm.model_compat import (
+    OTHER_PRECISIONS, accepted_params, chat_template_kwargs, default_load_in_4bit,
+    derive_response_markers, passthrough_kwargs,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -191,23 +198,32 @@ class TrainVisionModel:
     def load_kwargs(self):
         """Keyword arguments for FastVisionModel.from_pretrained.
 
-        Same config names as the LLM trainer: load_in_4bit (default True; the
-        old code raised KeyError when it was omitted), load_in_8bit, dtype,
-        hf_token (unsloth's ``token``), trust_remote_code, revision.
+        Same rules and names as the LLM trainer's ``_load_kwargs``: 4-bit is the
+        default unless another precision is chosen (load_in_8bit,
+        load_in_16bit, load_in_fp8, full_finetuning, from the top level or
+        ``model_kwargs:``); load_in_4bit: false with none of them loads the
+        checkpoint's own dtype. dtype, hf_token (unsloth's ``token``),
+        trust_remote_code, revision; any other unsloth option by its own name
+        or through ``model_kwargs:``.
         """
         cfg = self.config
-        eight = self._flag(cfg.get("load_in_8bit"), default=False)
-        # 8-bit asked and 4-bit left unset means "8-bit", not "both".
-        four = self._flag(cfg.get("load_in_4bit"), default=not eight)
-        if four and eight:
-            raise ValueError("Set only one of load_in_4bit / load_in_8bit, not both.")
+        extra = cfg.get("model_kwargs") or {}
+        if not isinstance(extra, dict):
+            raise ValueError("model_kwargs must be a mapping of keyword arguments.")
+        if "model_name" in extra:
+            raise ValueError("Set model_name at the top level of the config, "
+                             "not inside model_kwargs.")
+        view = dict(cfg)
+        view.update({k: v for k, v in extra.items()
+                     if k == "load_in_4bit" or k in OTHER_PRECISIONS})
         kwargs = dict(
             model_name=cfg["model_name"],
-            load_in_4bit=four,
+            load_in_4bit=default_load_in_4bit(view, self._flag),
             use_gradient_checkpointing="unsloth",
         )
-        if cfg.get("load_in_8bit") is not None:
-            kwargs["load_in_8bit"] = eight
+        for key in OTHER_PRECISIONS:
+            if view.get(key) is not None:
+                kwargs[key] = self._flag(view[key])
         dtype_cfg = cfg.get("dtype")
         if isinstance(dtype_cfg, str) and dtype_cfg.strip():
             kwargs["dtype"] = getattr(torch, dtype_cfg.strip())
@@ -219,6 +235,12 @@ class TrainVisionModel:
             kwargs["revision"] = cfg["revision"]
         if cfg.get("hf_token"):
             kwargs["token"] = cfg["hf_token"]
+        kwargs.update(passthrough_kwargs(
+            cfg, FastVisionModel.from_pretrained, "model_kwargs", kwargs))
+        chosen = [k for k in ("load_in_4bit", "load_in_8bit", "load_in_16bit", "load_in_fp8")
+                  if kwargs.get(k)]
+        if len(chosen) > 1:
+            raise ValueError(f"Set only one of {' / '.join(chosen)}, not several.")
         return kwargs
 
     def prepare_model(self):
@@ -240,6 +262,9 @@ class TrainVisionModel:
         if hasattr(self.hf_tokenizer, 'model_max_length'):
             self.hf_tokenizer.model_max_length = self.config.get("max_seq_length", 2048)
 
+        if self._flag(self.config.get("full_finetuning")):
+            print("DEBUG: full_finetuning enabled; training the base weights, no LoRA.")
+            return
         # Add vision-specific LoRA adapters
         self.model = FastVisionModel.get_peft_model(
             self.model,
@@ -263,61 +288,38 @@ class TrainVisionModel:
         print("DEBUG: Vision LoRA adapters added.")
 
     def _instruction(self):
-        return (self.config.get("instruction")
-                or self.config.get("vision_instruction")
-                or DEFAULT_INSTRUCTION)
+        return vision_data.instruction(self.config, DEFAULT_INSTRUCTION)
 
     def convert_sample(self, sample):
         """One dataset row as a ``{"messages": [...]}`` conversation.
 
-        A row that already carries ``messages`` is used as it is. Otherwise the
-        image and the answer come from ``image_column`` / ``caption_column``
-        (defaults ``image`` / ``caption``) and the user turn is ``instruction``
-        (``vision_instruction`` is still read; the old radiographer text stays
-        the default), so any image+text dataset trains without code changes.
+        Column rows (image column(s), optional per-row prompt column, answer
+        column; the fixed ``instruction`` when there is no prompt column) and
+        chat rows (``messages`` with an ``images`` column or inline images)
+        both come out in one form, every image inline. See
+        ``praisonai_train.train.vision_data``.
         """
-        if isinstance(sample, dict) and sample.get("messages"):
-            return dict(sample)
-        image_col = self.config.get("image_column", DEFAULT_IMAGE_COLUMN)
-        caption_col = self.config.get("caption_column", DEFAULT_CAPTION_COLUMN)
-        missing = [c for c in (image_col, caption_col) if c not in sample]
-        if missing:
-            raise KeyError(
-                f"Vision dataset row has no column {missing[0]!r} (columns: "
-                f"{sorted(sample)}). Set image_column / caption_column in the "
-                f"config, or give the dataset a 'messages' column.")
-        conversation = [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": self._instruction()},
-                    {"type": "image", "image": sample[image_col]}
-                ]
-            },
-            {
-                "role": "assistant",
-                "content": [
-                    {"type": "text", "text": sample[caption_col]}
-                ]
-            },
-        ]
+        return vision_data.to_messages(sample, self.config, DEFAULT_INSTRUCTION)
 
-        return {"messages": conversation}
+    def _load_rows(self, dataset_info):
+        """Rows of one dataset entry: a Hub id or a builder (json, csv,
+        imagefolder...) with ``data_files``."""
+        if isinstance(dataset_info, str):
+            dataset_info = {"name": dataset_info}
+        kwargs = {"split": dataset_info.get("split_type", dataset_info.get("split", "train"))}
+        for key in ("data_files", "data_dir"):
+            if dataset_info.get(key):
+                kwargs[key] = dataset_info[key]
+        ds = load_dataset(dataset_info["name"], **kwargs)
+        print("DEBUG: Dataset size:", len(ds))
+        print("DEBUG: Dataset features:", getattr(ds, "features", None))
+        return [self.convert_sample(sample) for sample in ds]
 
     def load_datasets(self):
         all_converted = []
         for dataset_info in self.config["dataset"]:
             print("\nDEBUG: Loading vision dataset:", dataset_info)
-            ds = load_dataset(
-                dataset_info["name"],
-                split=dataset_info.get("split_type", "train")
-            )
-            print("DEBUG: Dataset size:", len(ds))
-            print("DEBUG: Dataset features:", ds.features)
-
-            print("\nDEBUG: Converting dataset to vision conversation format...")
-            converted_ds = [self.convert_sample(sample) for sample in ds]
-            all_converted.extend(converted_ds)
+            all_converted.extend(self._load_rows(dataset_info))
 
         print("\nDEBUG: Combined vision dataset has", len(all_converted), "examples.")
         return all_converted
@@ -407,9 +409,144 @@ class TrainVisionModel:
             return max(ckpts, key=lambda p: int(p.rsplit("-", 1)[-1]))
         return resume or None
 
+    # --- answer-only loss ---------------------------------------------------
+
+    def response_markers(self):
+        """(user-turn opener, assistant-turn opener) for answer-only loss.
+
+        ``response_markers: [user, assistant]`` in the config wins; otherwise
+        they are read off the processor's own chat template (any family, no
+        per-model table). None when the template cannot be probed.
+        """
+        given = self.config.get("response_markers")
+        if given:
+            if not (isinstance(given, (list, tuple)) and len(given) == 2
+                    and all(isinstance(m, str) and m for m in given)):
+                raise ValueError("response_markers must be two non-empty strings: "
+                                 "[user turn opener, assistant turn opener].")
+            return tuple(given)
+        if self.hf_tokenizer is None:
+            return None
+        return derive_response_markers(_TemplateProbe(self.hf_tokenizer),
+                                       chat_template_kwargs(self.config))
+
+    def collator_kwargs(self, collator_cls):
+        """Extra UnslothVisionDataCollator arguments: answer-only loss.
+
+        ``train_on_responses_only``: auto (default) masks the prompt, system
+        turn and image tokens out of the loss when the turn markers are known
+        and the installed collator supports it; true insists (an error when it
+        cannot); false trains on the whole sequence (the old behaviour: only
+        padding and image tokens were masked).
+        """
+        setting = self.config.get("train_on_responses_only", "auto")
+        auto = isinstance(setting, str) and setting.strip().lower() == "auto"
+        if not auto and not self._flag(setting):
+            return {}
+        accepted = accepted_params(collator_cls)
+        if "train_on_responses_only" not in accepted:
+            msg = ("the installed unsloth UnslothVisionDataCollator has no "
+                   "train_on_responses_only; upgrade unsloth / unsloth_zoo")
+            if not auto:
+                raise ValueError(f"train_on_responses_only: true, but {msg}.")
+            logger.warning("Answer-only loss off: %s.", msg)
+            print(f"NOTE: answer-only loss off: {msg}.")
+            return {}
+        markers = self.response_markers()
+        if not markers:
+            msg = ("could not read the user/assistant turn markers from the chat "
+                   "template; set response_markers: [user_opener, assistant_opener]")
+            if not auto:
+                raise ValueError(f"train_on_responses_only: true, but {msg}.")
+            logger.warning("Answer-only loss off: %s.", msg)
+            print(f"NOTE: answer-only loss off (training on the whole sequence): {msg}.")
+            return {}
+        print(f"DEBUG: answer-only loss; instruction_part={markers[0]!r} "
+              f"response_part={markers[1]!r}")
+        return dict(train_on_responses_only=True,
+                    instruction_part=markers[0], response_part=markers[1])
+
+    # --- held-out generation eval -------------------------------------------
+
+    def holdout(self, rows):
+        """(train rows, eval rows) for the generation eval.
+
+        ``eval_dataset`` (a dataset entry, a list of them, or a Hub id) gives
+        a separate set; otherwise ``eval_size`` (fraction < 1 or row count)
+        holds rows out of training. Default: no eval.
+        """
+        source = self.config.get("eval_dataset")
+        if source:
+            entries = source if isinstance(source, list) else [source]
+            held = [r for entry in entries for r in self._load_rows(entry)]
+            return rows, held
+        return vision_data.holdout_split(rows, self.config.get("eval_size") or 0,
+                                         int(self.config.get("seed", 3407)))
+
+    def generate_answer(self, messages):
+        """Greedy answer of the current model to one prompt (turns before the answer)."""
+        processor = self.hf_tokenizer
+        text = processor.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True,
+            **chat_template_kwargs(self.config))
+        images = _load_images(messages)
+        proc_kwargs = dict(text=[text], return_tensors="pt", add_special_tokens=False)
+        if images:
+            proc_kwargs["images"] = [images]
+        inputs = processor(**proc_kwargs)
+        device = getattr(self.model, "device", None) or self.device
+        if hasattr(inputs, "to"):
+            inputs = inputs.to(device)
+        prompt_len = inputs["input_ids"].shape[1]
+        out = self.model.generate(
+            **dict(inputs),
+            max_new_tokens=int(self.config.get("eval_max_new_tokens", 256)),
+            do_sample=False, use_cache=True)
+        decoder = processor if hasattr(processor, "batch_decode") else processor.tokenizer
+        return decoder.batch_decode(out[:, prompt_len:], skip_special_tokens=True)[0].strip()
+
+    def evaluate(self, rows, label="tuned"):
+        """Generate on up to ``eval_max_samples`` rows and score them."""
+        from praisonai_train.train.eval_metrics import compute_metrics
+        limit = int(self.config.get("eval_max_samples", 50))
+        rows = rows[:limit] if limit > 0 else rows
+        FastVisionModel.for_inference(self.model)
+        preds, refs, samples = [], [], []
+        try:
+            for i, row in enumerate(rows):
+                prompt, ref = vision_data.split_for_generation(row["messages"])
+                pred = self.generate_answer(prompt)
+                preds.append(pred)
+                refs.append(ref)
+                samples.append({"index": i, "reference": ref, "prediction": pred})
+                print(f"DEBUG: eval[{label}] {i + 1}/{len(rows)}")
+        finally:
+            FastVisionModel.for_training(self.model)
+        return compute_metrics(preds, refs), samples
+
+    def write_eval(self, tuned, samples, base=None, base_samples=None):
+        """Print the table and write ``eval.json`` into output_dir."""
+        from praisonai_train.train.eval_metrics import compare_metrics, format_report
+        report = {"model_name": self.config.get("model_name"), "tuned": tuned,
+                  "samples": samples}
+        if base is not None:
+            report["base"] = base
+            report["change"] = compare_metrics(base, tuned)
+            for s, b in zip(samples, base_samples or []):
+                s["base_prediction"] = b["prediction"]
+        out_dir = self.config.get("output_dir", "outputs")
+        os.makedirs(out_dir, exist_ok=True)
+        path = os.path.join(out_dir, "eval.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(report, handle, ensure_ascii=False, indent=2, default=str)
+        print(format_report(tuned, base))
+        print(f"Eval written to {path}")
+        return path
+
     def train_model(self):
         print("DEBUG: Starting vision training...")
-        train_rows, eval_rows = self.split_eval(self.load_datasets())
+        train_rows, holdout_rows = self.holdout(self.load_datasets())
+        train_rows, eval_rows = self.split_eval(train_rows)
 
         params = self.sft_params(has_eval=eval_rows is not None)
         training_args = SFTConfig(**params)
@@ -419,10 +556,18 @@ class TrainVisionModel:
         # an earlier for_inference() trains with the KV cache on.
         FastVisionModel.for_training(self.model)
 
+        base = base_samples = None
+        if holdout_rows and self._flag(self.config.get("eval_base")):
+            # LoRA B starts at zero, so the freshly wrapped model is the base.
+            print("DEBUG: Scoring the base model on the held-out rows...")
+            base, base_samples = self.evaluate(holdout_rows, label="base")
+
         trainer_kwargs = dict(
             model=self.model,
             processing_class=self.hf_tokenizer,
-            data_collator=UnslothVisionDataCollator(self.model, self.hf_tokenizer),
+            data_collator=UnslothVisionDataCollator(
+                self.model, self.hf_tokenizer,
+                **self.collator_kwargs(UnslothVisionDataCollator)),
             train_dataset=train_rows,
             args=training_args,
         )
@@ -436,6 +581,9 @@ class TrainVisionModel:
         self.model.save_pretrained(final_dir)
         self.hf_tokenizer.save_pretrained(final_dir)
         print(f"DEBUG: Saved vision model and tokenizer to '{final_dir}'.")
+        if holdout_rows:
+            tuned, samples = self.evaluate(holdout_rows, label="tuned")
+            self.write_eval(tuned, samples, base, base_samples)
 
     def save_merged_locally(self):
         """Merged weights to ``merged_save_dir`` (no Hub needed); None when unset."""
@@ -541,11 +689,53 @@ class TrainVisionModel:
             self.create_and_push_ollama_model()
 
 
+class _TemplateProbe:
+    """A processor seen as a tokenizer by ``derive_response_markers``.
+
+    The probe renders plain-string turns; vision processors want content as a
+    list of parts, so each string is wrapped. Special tokens come from the
+    tokenizer inside the processor.
+    """
+
+    def __init__(self, processor):
+        self._processor = processor
+        inner = getattr(processor, "tokenizer", None)
+        self._tok = inner if inner is not None else processor
+        self.all_special_tokens = getattr(self._tok, "all_special_tokens", None) or []
+        self.added_tokens_decoder = getattr(self._tok, "added_tokens_decoder", None) or {}
+        self.bos_token = getattr(self._tok, "bos_token", None)
+
+    def apply_chat_template(self, chat, **kwargs):
+        wrapped = [{**m, "content": [{"type": "text", "text": m["content"]}]}
+                   if isinstance(m.get("content"), str) else m for m in chat]
+        return self._processor.apply_chat_template(wrapped, **kwargs)
+
+
+def _load_images(messages):
+    """The images of a prompt as PIL images, loaded the way unsloth's collator
+    loads them (path, URL, base64 or PIL); None when the prompt has none."""
+    refs = vision_data.images_in(messages)
+    if not refs:
+        return None
+    try:
+        from unsloth_zoo.vision_utils import process_vision_info
+    except ImportError:
+        process_vision_info = None
+    if process_vision_info is not None:
+        return process_vision_info([messages])[0]
+    if not any(isinstance(r, str) for r in refs):
+        return refs  # already images (PIL objects from a datasets Image column)
+    from PIL import Image
+    return [Image.open(r).convert("RGB") if isinstance(r, str) else r for r in refs]
+
+
 def first_image(row, image_column=DEFAULT_IMAGE_COLUMN):
     """The image of a dataset row: its image column, or the first image part
     of a ``messages`` row (the form convert_sample also accepts)."""
     if isinstance(row, dict) and row.get(image_column) is not None:
         return row[image_column]
+    if isinstance(row, dict) and row.get("images"):
+        return list(row["images"])[0]
     for msg in (row.get("messages") or []) if isinstance(row, dict) else []:
         content = msg.get("content") if isinstance(msg, dict) else None
         for part in content if isinstance(content, list) else []:

@@ -311,9 +311,13 @@ class TestDataset:
         assert user["content"][1]["image"] == "P"
         assert assistant["content"][0]["text"] == "42"
 
-    def test_a_messages_dataset_is_used_as_is(self, mod):
+    def test_a_messages_dataset_gets_its_images_inline(self, mod):
+        """Chat rows keep their turns; the `images` column fills the placeholders
+        (one form for the collator and the eval generator)."""
         row = {"messages": [{"role": "user", "content": [{"type": "image"}]}], "images": ["x"]}
-        assert make(mod, {}).convert_sample(row) == row
+        assert make(mod, {}).convert_sample(row) == {
+            "messages": [{"role": "user", "content": [{"type": "image", "image": "x"}]}]}
+        assert row["messages"][0]["content"][0] == {"type": "image"}  # input untouched
 
     def test_missing_column_names_the_config_keys(self, mod):
         with pytest.raises(KeyError, match="image_column"):
