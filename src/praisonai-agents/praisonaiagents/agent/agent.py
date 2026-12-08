@@ -2673,6 +2673,8 @@ Your Role: {self.role}
         clone = self.__class__(**{k: v for k, v in clone_kwargs.items() if v is not None})
         # The clone receives the resolved model even when it was an SDK default.
         clone._llm_explicit = self._llm_explicit
+        # Team autonomy and runtime registration can change the live hook list.
+        clone._verification_hooks = list(self._verification_hooks or [])
         plugin_owners = getattr(self, "_plugin_tool_owners", None)
         if plugin_owners:
             inherited_owners = {
@@ -3460,6 +3462,19 @@ Summary:"""
             t for t in new_tools if getattr(t, "__name__", None) not in existing
         ]
 
+    def _disable_autonomy(self) -> None:
+        """Set the attributes of an agent that runs without autonomy."""
+        self.autonomy_enabled = False
+        self.autonomy_config = {}
+        self._autonomy_trigger = None
+        self._doom_loop_tracker = None
+        self._file_snapshot = None
+        self._snapshot_stack = []
+        self._redo_stack = []
+        self._autonomy_turn_tool_count = 0
+        self._consecutive_no_tool_turns = 0
+        self._doom_recovery_active = False
+
     def _init_autonomy(self, autonomy: Any, verification_hooks: Optional[List[Any]] = None) -> None:
         """Initialize autonomy features (agent-centric escalation/doom-loop).
         
@@ -3474,16 +3489,7 @@ Summary:"""
         self._init_goal_state()
 
         if autonomy is None or autonomy is False:
-            self.autonomy_enabled = False
-            self.autonomy_config = {}
-            self._autonomy_trigger = None
-            self._doom_loop_tracker = None
-            self._file_snapshot = None
-            self._snapshot_stack = []
-            self._redo_stack = []
-            self._autonomy_turn_tool_count = 0
-            self._consecutive_no_tool_turns = 0
-            self._doom_recovery_active = False
+            self._disable_autonomy()
             return
         
         self.autonomy_enabled = True
@@ -3495,14 +3501,8 @@ Summary:"""
             config = AutonomyConfig()
         elif isinstance(autonomy, dict):
             config = AutonomyConfig.from_dict(autonomy)
-            # Extract verification_hooks from dict if provided
-            if "verification_hooks" in autonomy and not verification_hooks:
-                self._verification_hooks = autonomy.get("verification_hooks", [])
         elif isinstance(autonomy, AutonomyConfig):
             config = autonomy
-            # Extract verification_hooks from AutonomyConfig if provided
-            if autonomy.verification_hooks and not verification_hooks:
-                self._verification_hooks = autonomy.verification_hooks
         elif isinstance(autonomy, str):
             # String preset: "suggest", "auto_edit", "full_auto"
             from ..config.presets import AUTONOMY_PRESETS
@@ -3512,28 +3512,21 @@ Summary:"""
                 config = AutonomyConfig.from_dict(preset_config)
             else:
                 # Unknown string preset — disable autonomy
-                self.autonomy_enabled = False
-                self.autonomy_config = {}
-                self._autonomy_trigger = None
-                self._doom_loop_tracker = None
-                self._file_snapshot = None
-                self._snapshot_stack = []
-                self._redo_stack = []
-                self._autonomy_turn_tool_count = 0
-                self._consecutive_no_tool_turns = 0
-                self._doom_recovery_active = False
+                self._disable_autonomy()
                 return
         else:
-            self.autonomy_enabled = False
-            self.autonomy_config = {}
-            self._autonomy_trigger = None
-            self._doom_loop_tracker = None
-            self._file_snapshot = None
-            self._snapshot_stack = []
-            self._redo_stack = []
-            self._autonomy_turn_tool_count = 0
-            self._consecutive_no_tool_turns = 0
-            self._doom_recovery_active = False
+            self._disable_autonomy()
+            return
+
+        if not verification_hooks and config.verification_hooks:
+            self._verification_hooks = config.verification_hooks
+
+        # AutonomyConfig(enabled=False) / {"enabled": False}: nothing below applies,
+        # including what the level would configure.
+        if not config.enabled:
+            self._disable_autonomy()
+            # Keep the explicit off setting when cloning the agent.
+            self._autonomy_config_obj = config
             return
         
         # Preserve ALL AutonomyConfig fields in the dict (G14 fix: no lossy extraction)
