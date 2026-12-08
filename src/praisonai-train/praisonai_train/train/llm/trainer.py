@@ -1554,10 +1554,12 @@ class TrainModel:
                 # The processor's own template would win on reload.
                 saver.chat_template = self.hf_tokenizer.chat_template
         saver.save_pretrained(final_dir)
-        # A PEFT adapter save does not write generation_config.json; without it
-        # the new stop token is lost on reload.
+        # A PEFT adapter save does not write generation_config.json, so a reload
+        # takes the BASE config's eos (Qwen3.5: <|endoftext|>) even when the
+        # in-memory one was right -- HF's Trainer aligns it during training,
+        # which is why checking for "changed" was not enough. Always write it.
         gen = getattr(self.model, "generation_config", None)
-        if gen is not None and getattr(self, "_eos_note", None):
+        if gen is not None and getattr(self, "_eot", None):
             gen.save_pretrained(final_dir)
 
     def finalize_for_generation(self):
@@ -1572,11 +1574,12 @@ class TrainModel:
         """
         if disable_router_logits(self.model):
             _debug("DEBUG: output_router_logits=False set for inference/export.")
-        self._eos_note = None
+        self._eos_note = self._eot = None
         tok = self.hf_tokenizer
         if tok is None or self.model is None:
             return None
         eot = detect_end_of_turn(tok, chat_template_kwargs(self.config))
+        self._eot = eot
         self._eos_note = align_eos(tok, self.model, eot)
         if self._eos_note:
             print(f"NOTE: generation now stops at the template's end of turn: {self._eos_note}")

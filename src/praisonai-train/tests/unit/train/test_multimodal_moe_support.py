@@ -314,14 +314,27 @@ def test_switched_template_saves_eos_and_generation_config(monkeypatch, tmp_path
     assert gen["eos_token_id"] == [2, 0]     # end of turn first, old eos kept
 
 
-def test_eos_already_right_changes_nothing(monkeypatch, tmp_path):
+def test_generation_config_saved_even_when_already_aligned(monkeypatch, tmp_path):
+    """HF's Trainer aligns the in-memory eos during training, but a PEFT save
+    drops it: a reload then takes the base config's eos and never stops (H8)."""
     tok = _ChatMLTok()
     tok.eos_token = "<|im_end|>"
     tm, _, _ = _trainer({}, LLAMA_CFG, monkeypatch, tok=tok)
     tm.hf_tokenizer = tok
     tm.model = _Model(eos=2)
     tm.save_final(str(tmp_path))
-    assert tm._eos_note is None
+    assert tm._eos_note is None          # nothing needed changing in memory
+    gen = json.loads((tmp_path / "generation_config.json").read_text())
+    assert gen["eos_token_id"] == 2      # but it is written for the reload
+
+
+def test_no_end_of_turn_writes_no_generation_config(monkeypatch, tmp_path):
+    tok = _ChatMLTok()
+    tok.apply_chat_template = lambda convo, **kw: "plain text, no special tokens"
+    tm, _, _ = _trainer({}, LLAMA_CFG, monkeypatch, tok=tok)
+    tm.hf_tokenizer = tok
+    tm.model = _Model(eos=0)
+    tm.save_final(str(tmp_path))
     assert not (tmp_path / "generation_config.json").exists()
 
 
