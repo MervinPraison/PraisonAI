@@ -20,6 +20,7 @@ from typing import Any, Callable, Dict, List, TypeVar, Union, get_type_hints, ge
 
 
 _T = TypeVar("_T")
+_MAX_TOOL_DISCOVERY_PAGES = 1_000
 
 
 def wait_for_mcp_startup(future: Future[_T], timeout: float) -> _T:
@@ -34,8 +35,8 @@ def wait_for_mcp_startup(future: Future[_T], timeout: float) -> _T:
 async def list_all_tools(session: Any) -> list[Any]:
     """Return the tools from every page of a server's ``tools/list``.
 
-    A repeated ``nextCursor`` ends the loop, so a server that does not advance
-    its cursor cannot hang discovery.
+    A repeated ``nextCursor`` ends discovery. A server that keeps returning
+    new cursors must still finish within the page limit.
 
     Args:
         session: An initialized MCP ``ClientSession``
@@ -48,6 +49,8 @@ async def list_all_tools(session: Any) -> list[Any]:
     seen = set()
     cursor = getattr(result, "nextCursor", None)
     while isinstance(cursor, str) and cursor not in seen:
+        if len(seen) + 1 >= _MAX_TOOL_DISCOVERY_PAGES:
+            raise RuntimeError(f"MCP tool discovery exceeded {_MAX_TOOL_DISCOVERY_PAGES} pages")
         from mcp import types
 
         seen.add(cursor)

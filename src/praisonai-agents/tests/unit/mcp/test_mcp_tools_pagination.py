@@ -35,9 +35,18 @@ PAGED_SERVER = textwrap.dedent(
 )
 
 
-def test_stdio_discovers_tools_from_every_page(tmp_path):
+def test_stdio_discovers_tools_from_every_page(tmp_path, caplog):
     pytest.importorskip("mcp.types")
+    from praisonaiagents._logging import get_logger
     from praisonaiagents.mcp.mcp import MCP
+
+    # MCP sets these process-wide levels during construction.
+    for name in (
+        "mcp-wrapper", "mcp-sse", "mcp.client", "sse", "mcp-server",
+        "mcp-client", "_client", "httpx", "llm",
+    ):
+        logger = get_logger(name)
+        caplog.set_level(logger.level, logger=logger.name)
 
     script = tmp_path / "paged_server.py"
     script.write_text(PAGED_SERVER)
@@ -73,6 +82,23 @@ async def test_list_all_tools_stops_on_a_repeated_cursor():
 
     assert [tool.name for tool in tools] == ["first", "second"]
     assert session.cursors == [None, "again"]
+
+
+@pytest.mark.asyncio
+async def test_list_all_tools_stops_at_the_page_limit(monkeypatch):
+    from praisonaiagents.mcp import mcp_utils
+
+    monkeypatch.setattr(mcp_utils, "_MAX_TOOL_DISCOVERY_PAGES", 2)
+    pages = {None: ("first", "next"), "next": ("second", None)}
+    tools = await mcp_utils.list_all_tools(_PagedSession(pages))
+    assert [tool.name for tool in tools] == ["first", "second"]
+
+    pages["next"] = ("second", "last")
+    pages["last"] = ("third", None)
+    session = _PagedSession(pages)
+    with pytest.raises(RuntimeError, match="MCP tool discovery exceeded 2 pages"):
+        await mcp_utils.list_all_tools(session)
+    assert session.cursors == [None, "next"]
 
 
 def test_startup_timeout_cancels_pending_discovery():
