@@ -3460,6 +3460,19 @@ Summary:"""
             t for t in new_tools if getattr(t, "__name__", None) not in existing
         ]
 
+    def _disable_autonomy(self) -> None:
+        """Set the attributes of an agent that runs without autonomy."""
+        self.autonomy_enabled = False
+        self.autonomy_config = {}
+        self._autonomy_trigger = None
+        self._doom_loop_tracker = None
+        self._file_snapshot = None
+        self._snapshot_stack = []
+        self._redo_stack = []
+        self._autonomy_turn_tool_count = 0
+        self._consecutive_no_tool_turns = 0
+        self._doom_recovery_active = False
+
     def _init_autonomy(self, autonomy: Any, verification_hooks: Optional[List[Any]] = None) -> None:
         """Initialize autonomy features (agent-centric escalation/doom-loop).
         
@@ -3474,16 +3487,7 @@ Summary:"""
         self._init_goal_state()
 
         if autonomy is None or autonomy is False:
-            self.autonomy_enabled = False
-            self.autonomy_config = {}
-            self._autonomy_trigger = None
-            self._doom_loop_tracker = None
-            self._file_snapshot = None
-            self._snapshot_stack = []
-            self._redo_stack = []
-            self._autonomy_turn_tool_count = 0
-            self._consecutive_no_tool_turns = 0
-            self._doom_recovery_active = False
+            self._disable_autonomy()
             return
         
         self.autonomy_enabled = True
@@ -3512,28 +3516,16 @@ Summary:"""
                 config = AutonomyConfig.from_dict(preset_config)
             else:
                 # Unknown string preset — disable autonomy
-                self.autonomy_enabled = False
-                self.autonomy_config = {}
-                self._autonomy_trigger = None
-                self._doom_loop_tracker = None
-                self._file_snapshot = None
-                self._snapshot_stack = []
-                self._redo_stack = []
-                self._autonomy_turn_tool_count = 0
-                self._consecutive_no_tool_turns = 0
-                self._doom_recovery_active = False
+                self._disable_autonomy()
                 return
         else:
-            self.autonomy_enabled = False
-            self.autonomy_config = {}
-            self._autonomy_trigger = None
-            self._doom_loop_tracker = None
-            self._file_snapshot = None
-            self._snapshot_stack = []
-            self._redo_stack = []
-            self._autonomy_turn_tool_count = 0
-            self._consecutive_no_tool_turns = 0
-            self._doom_recovery_active = False
+            self._disable_autonomy()
+            return
+        
+        # AutonomyConfig(enabled=False) / {"enabled": False}: nothing below applies,
+        # including what the level would configure.
+        if not config.enabled:
+            self._disable_autonomy()
             return
         
         # Preserve ALL AutonomyConfig fields in the dict (G14 fix: no lossy extraction)
