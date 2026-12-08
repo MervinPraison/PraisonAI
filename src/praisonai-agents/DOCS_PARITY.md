@@ -18,16 +18,16 @@ This report compares **Python SDK feature categories** against **Python document
 | Category | Features | Docs | Lines |
 |----------|----------|------|-------|
 | ✅ AGUI | 1 | 2 | 640 |
-| ✅ Agent | 22 | 65 | 20688 |
+| ✅ Agent | 22 | 64 | 20309 |
 | ✅ Agent-to-Agent (A2A) | 1 | 7 | 3183 |
 | ✅ Agent-to-User (A2U) | 1 | 3 | 706 |
 | ✅ Approval | 1 | 8 | 4270 |
-| ✅ Audio | 2 | 12 | 1000 |
+| ✅ Audio | 2 | 12 | 1004 |
 | ✅ Auto Generation | 5 | 12 | 4208 |
 | ✅ Autonomy | 3 | 7 | 3080 |
 | ✅ Bots | 7 | 41 | 17456 |
 | ✅ Budget | 1 | 1 | 287 |
-| ✅ CLI | 5 | 125 | 40719 |
+| ✅ CLI | 5 | 124 | 39434 |
 | ✅ Chunking | 2 | 1 | 295 |
 | ✅ Citations | 2 | 1 | 202 |
 | ✅ Code Execution | 2 | 14 | 5052 |
@@ -51,7 +51,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Knowledge | 4 | 17 | 5494 |
 | ✅ LLM | 3 | 19 | 7307 |
 | ✅ Loops | 4 | 5 | 1600 |
-| ✅ MCP | 1 | 68 | 17288 |
+| ✅ MCP | 1 | 68 | 17308 |
 | ✅ Memory | 6 | 17 | 6786 |
 | ✅ OCR | 2 | 1 | 237 |
 | ✅ Observability | 2 | 23 | 2869 |
@@ -81,7 +81,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Video | 2 | 11 | 1458 |
 | ✅ Vision | 2 | 1 | 329 |
 | ✅ Web | 3 | 10 | 2909 |
-| ✅ Workflows | 5 | 22 | 9667 |
+| ✅ Workflows | 5 | 22 | 9732 |
 
 ## Documentation Without Features
 
