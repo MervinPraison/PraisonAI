@@ -59,31 +59,49 @@ def check_service_python(config_path: str) -> Optional[str]:
     python = service_python()
     if not python:
         return "Cannot determine the Python interpreter for the service."
-    norm = os.path.abspath(python).replace("\\", "/")
-    tmp_dirs = {os.path.abspath(tempfile.gettempdir()), os.path.realpath(tempfile.gettempdir())}
-    in_tmp = any(norm.startswith(t.replace("\\", "/").rstrip("/") + "/") for t in tmp_dirs)
-    if in_tmp or any(m in norm for m in _DISPOSABLE_PYTHON_MARKERS):
+    locations = tuple(
+        os.path.normcase(path).replace("\\", "/")
+        for path in (os.path.abspath(python), os.path.realpath(python))
+    )
+    tmp_dirs = [tempfile.gettempdir()]
+    if os.name != "nt":
+        tmp_dirs.extend(("/tmp", "/var/tmp"))
+    tmp_prefixes = tuple(
+        os.path.normcase(path).replace("\\", "/").rstrip("/") + "/"
+        for directory in tmp_dirs
+        for path in (directory, os.path.realpath(directory))
+    )
+    if any(
+        path.startswith(tmp_prefixes) or any(marker in path for marker in _DISPOSABLE_PYTHON_MARKERS)
+        for path in locations
+    ):
         return (
             f"Refusing to install a service that runs a temporary interpreter ({python}); "
             "it can be deleted after this session. Install praisonai-bot into a "
             "persistent environment (for example a virtualenv or `pipx install`) "
             "and run the install command from there."
         )
-    # The service gets no PYTHONPATH and starts in the config's folder.
-    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-    cwd = os.path.dirname(os.path.abspath(config_path))
+    if not os.path.isabs(python) or _UNSAFE_SERVICE_PATH.search(python):
+        return f"Python interpreter path cannot be used in a service file: {python!r}"
+
+    cwd = os.path.dirname(service_config_path(config_path))
+    if not os.path.isdir(cwd):
+        return f"The service working directory does not exist: {cwd!r}"
+
+    # Validate the actual CLI entry point without starting the gateway or
+    # depending on Python-specific exports from the installer's shell.
+    env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
     try:
         proc = subprocess.run(
-            [python, "-c", "import praisonai_bot"],
-            env=env, cwd=cwd if os.path.isdir(cwd) else None,
-            capture_output=True, timeout=60,
+            [python, "-E", "-m", "praisonai_bot", "gateway", "start", "--help"],
+            env=env, cwd=cwd, capture_output=True, timeout=60,
         )
     except (OSError, subprocess.TimeoutExpired) as e:
         return f"Cannot run the service interpreter {python}: {e}"
     if proc.returncode != 0:
         return (
-            f"{python} cannot import praisonai_bot without PYTHONPATH, so the service "
-            f"would fail at boot. Install it with `{python} -m pip install praisonai-bot` "
+            f"{python} cannot load the praisonai_bot gateway CLI without the shell's "
+            f"Python settings. Install it with `{python} -m pip install praisonai-bot` "
             "and run the install command again."
         )
     return None
