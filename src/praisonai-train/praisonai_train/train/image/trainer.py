@@ -281,7 +281,8 @@ class ImageTrainer:
         cfg = self.config
         path = common.local_dataset_path(cfg)
         if path and os.path.isdir(path):
-            rows, base = folder_rows(path), ""  # folder_rows already joins the folder
+            base = os.path.abspath(path)
+            rows = folder_rows(base)
         else:
             ds = common.load_raw_dataset(cfg)
             rows = [dict(r) for r in ds]
