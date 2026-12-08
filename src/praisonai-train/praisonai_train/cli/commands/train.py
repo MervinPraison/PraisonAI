@@ -225,7 +225,7 @@ def _dispatch_remote(resolved, remote_overrides, config_path, dataset):
     from praisonai_train.remote.runner import RemoteError, RemoteRunner
 
     output = get_output_controller()
-    runner = RemoteRunner(host=block["host"], python=block["python"],
+    runner = RemoteRunner(alias=block["host"], python=block["python"],
                           workdir=block["workdir"])
 
     shipped = _write_shipped_config(resolved)
