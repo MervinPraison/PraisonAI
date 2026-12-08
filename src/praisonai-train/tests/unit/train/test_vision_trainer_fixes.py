@@ -455,3 +455,24 @@ def test_first_image_reads_messages_rows():
     assert first_image(row) == "J"
     with pytest.raises(KeyError):
         first_image({"messages": [{"role": "user", "content": "text only"}]})
+
+
+@pytest.mark.parametrize(("row", "column", "expected"), [
+    ({"images": "page.png"}, "image", "page.png"),
+    ({"images": ["first.png", "second.png"]}, "image", "first.png"),
+    ({"image": ["first.png", "second.png"]}, "image", "first.png"),
+    ({"front": "front.png", "back": "back.png"}, ["front", "back"], "front.png"),
+])
+def test_first_image_selects_a_whole_image(row, column, expected):
+    from praisonai_train.train_vision import first_image
+
+    assert first_image(row, column) == expected
+
+
+def test_first_image_keeps_inline_pil_image():
+    from praisonai_train.train_vision import first_image
+
+    image_module = pytest.importorskip("PIL.Image")
+    with image_module.new("RGB", (1, 1)) as image:
+        row = {"messages": [{"role": "user", "content": [{"type": "image", "image": image}]}]}
+        assert first_image(row) is image

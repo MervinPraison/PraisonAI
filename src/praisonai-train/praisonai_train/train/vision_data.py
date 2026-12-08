@@ -168,8 +168,7 @@ def to_messages(row: Mapping, config: Mapping, default_instruction: str) -> Dict
     chat = row.get("messages") or row.get("conversations")
     if chat:
         messages = _normalize_messages(chat)
-        images = [_resolve_image(i, root) for i in _as_list(row.get("images"))]
-        _fill_images(messages, images)
+        _fill_images(messages, _as_list(row.get("images")))
         for m in messages:
             for p in m["content"]:
                 if p.get("type") == "image" and "image" in p:

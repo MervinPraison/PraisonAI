@@ -1,5 +1,6 @@
 """vision_data: dataset rows -> chat messages for any vision-language model."""
 import copy
+from pathlib import Path
 
 import pytest
 
@@ -141,6 +142,16 @@ class TestSystemAndPaths:
                     image_root="/data")
         assert [p["image"] for p in user_parts(msgs, "image")] == [
             "/data/a.png", "/abs/b.png", "https://h/c.png"]
+
+    @pytest.mark.parametrize("uses_placeholder", [True, False], ids=["placeholder", "inserted"])
+    def test_chat_image_root_is_applied_once(self, uses_placeholder, tmp_path):
+        absolute = str(tmp_path / "absolute.png")
+        images = ["a.png", absolute]
+        content = [{"type": "image"} for _ in images] if uses_placeholder else []
+        row = {"messages": [{"role": "user", "content": content}], "images": images}
+
+        assert vd.images_in(conv(row, image_root="assets")) == [
+            str(Path("assets") / "a.png"), absolute]
 
 
 class TestEvalHelpers:
