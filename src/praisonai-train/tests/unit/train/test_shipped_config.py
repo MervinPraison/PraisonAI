@@ -76,6 +76,7 @@ def test_the_template_passes_validation_without_warnings(shipped, monkeypatch, c
     monkeypatch.setattr(trainer_mod.shutil, "disk_usage", lambda *_a, **_k: _Disk())
     monkeypatch.setattr(trainer_mod.TrainModel, "_has_hf_credentials",
                         staticmethod(lambda: False))
+    # Host checks (headers, mounts, HF_HUB_OFFLINE, which CI sets) are not the template's.
     monkeypatch.setattr("praisonai_train.preflight.build_tool_problems", lambda *a, **k: [])
     monkeypatch.setattr("praisonai_train.preflight.environment_problems", lambda *a, **k: [])
     obj = trainer_mod.TrainModel.__new__(trainer_mod.TrainModel)
