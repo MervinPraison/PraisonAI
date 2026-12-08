@@ -6,6 +6,7 @@ import logging
 from praisonaiagents._logging import get_logger
 import asyncio
 import contextlib
+from contextvars import ContextVar
 import threading
 from typing import List, Optional, Any, Dict, Union, Literal, TYPE_CHECKING, Callable
 from collections import OrderedDict
@@ -57,6 +58,20 @@ _llm_module = None
 _RULES_NOTICE_SEEN: set[tuple[tuple[str, ...], int]] = set()
 _hooks_module = None
 _stream_emitter_class = None
+
+_SCOPED_CHAT_HISTORY = ContextVar("praisonai_scoped_chat_history", default=None)
+
+
+@contextlib.contextmanager
+def _isolate_agent_histories(agents, branch_agents):
+    """Keep the original agents and isolate only their histories in this scope."""
+    scope = ({id(agent) for agent in agents}, branch_agents or {}, {}, _SCOPED_CHAT_HISTORY.get())
+    token = _SCOPED_CHAT_HISTORY.set(scope)
+    try:
+        yield
+    finally:
+        _SCOPED_CHAT_HISTORY.reset(token)
+
 
 def _get_llm_functions():
     """Lazy load LLM functions (thread-safe)."""
@@ -2706,18 +2721,37 @@ Your Role: {self.role}
     @property
     def chat_history(self):
         """Get chat history (read-only access, use context managers for modifications)."""
-        return self.__chat_history_state.get()
+        return self._history_lock.get()
     
     @chat_history.setter
     def chat_history(self, value):
         """Set chat history (updates the underlying async-safe state with lock)."""
-        with self.__chat_history_state.lock():
-            self.__chat_history_state.value = value
+        state = self._history_lock
+        with state.lock():
+            state.value = value
     
     @property
     def _history_lock(self):
         """Get appropriate lock for chat history based on execution context."""
-        return self.__chat_history_state
+        scope = _SCOPED_CHAT_HISTORY.get()
+        return self.__chat_history_state if scope is None else self._history_state_for(scope)
+
+    def _history_state_for(self, scope):
+        if scope is None:
+            return self.__chat_history_state
+        agent_ids, branch_agents, states, parent = scope
+        key = id(self)
+        if key in states:
+            return states[key]
+        baseline = self._history_state_for(parent)
+        # Parallel branches create a fork only if the agent is used. Match
+        # the live fork if there is one, preserving its original lifecycle.
+        if (key in agent_ids and key not in branch_agents) or any(
+            branch_agents.get(original_id) is self for original_id in agent_ids
+        ):
+            states[key] = AsyncSafeState(list(baseline.get()))
+            return states[key]
+        return baseline
     
     def _append_to_chat_history(self, message: dict):
         """Thread-safe append to chat history using proper locking.

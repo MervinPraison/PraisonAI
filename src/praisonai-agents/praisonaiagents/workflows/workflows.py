@@ -27,6 +27,7 @@ import time
 import logging
 import collections
 import inspect
+from contextlib import nullcontext
 from praisonaiagents._logging import get_logger
 from praisonaiagents.utils.safe_path import safe_child
 from pathlib import Path
@@ -211,7 +212,9 @@ _BRANCH_AGENTS: "contextvars.ContextVar[Optional[dict]]" = contextvars.ContextVa
 )
 
 
-def _step_agents(step: Any, _seen: Optional[set] = None) -> List[Any]:
+def _step_agents(
+    step: Any, _seen: Optional[set] = None, *, include_composed: bool = False,
+) -> List[Any]:
     """Return every Agent a step runs on, including inside nested patterns."""
     seen = set() if _seen is None else _seen
     if step is None or id(step) in seen:
@@ -230,9 +233,15 @@ def _step_agents(step: Any, _seen: Optional[set] = None) -> List[Any]:
         children = [step.then_steps, step.else_steps]
     elif isinstance(step, (Parallel, Loop, Repeat)):
         children = [getattr(step, "step", None), getattr(step, "steps", None)]
+    # Sequential scopes can follow composed calls without changing which
+    # agents are cloned by the existing parallel dispatch.
+    elif include_composed and isinstance(step, Discussion):
+        children = step.agents
+    elif include_composed and isinstance(step, Include) and isinstance(step.workflow, AgentFlow):
+        children = [step.workflow.steps]
     else:
         return []
-    return [a for child in children for a in _step_agents(child, seen)]
+    return [a for child in children for a in _step_agents(child, seen, include_composed=include_composed)]
 
 
 def _enter_branch(shared_agents) -> "contextvars.Token":
@@ -2246,17 +2255,18 @@ class AgentFlow:
                             output = str(result)
                             
                     elif step.agent:
-                        # Direct agent with tools
+                        # An included workflow can run inside an existing branch.
+                        agent = _branch_agent(step.agent)
                         # Propagate context management to existing agent if workflow has it enabled
-                        if self.context and hasattr(step.agent, '_context_manager_initialized'):
-                            if not step.agent._context_manager_initialized:
-                                step.agent._context_param = self.context
+                        if self.context and hasattr(agent, '_context_manager_initialized'):
+                            if not agent._context_manager_initialized:
+                                agent._context_param = self.context
                             # Share session deduplication cache for cross-agent deduplication
                             if self._session_dedup_cache:
-                                step.agent._session_dedup_cache = self._session_dedup_cache
+                                agent._session_dedup_cache = self._session_dedup_cache
                                 # Also set on existing context manager if already initialized
-                                if step.agent._context_manager and hasattr(step.agent._context_manager, '_session_cache'):
-                                    step.agent._context_manager._session_cache = self._session_dedup_cache
+                                if agent._context_manager and hasattr(agent._context_manager, '_session_cache'):
+                                    agent._context_manager._session_cache = self._session_dedup_cache
                         
                         # Substitute variables in action
                         action = step.action or input
@@ -2271,11 +2281,11 @@ class AgentFlow:
                             action = f"{action}\n\nPrevious attempt feedback: {validation_feedback}"
                         
                         # Check if this is a specialized agent (AudioAgent, VideoAgent, ImageAgent, OCRAgent)
-                        agent_class_name = step.agent.__class__.__name__
+                        agent_class_name = agent.__class__.__name__
                         if agent_class_name in ('AudioAgent', 'VideoAgent', 'ImageAgent', 'OCRAgent', 'DeepResearchAgent'):
                             # Use specialized agent dispatch
                             output = self._execute_specialized_agent(
-                                step.agent, agent_class_name, action, step, all_variables, stream,
+                                agent, agent_class_name, action, step, all_variables, stream,
                                 previous_output=previous_output, task_input=input,
                             )
                         else:
@@ -2294,11 +2304,11 @@ class AgentFlow:
                             
                             # Pass tool_choice from YAML if specified (auto, required, none)
                             # This forces the LLM to use tools when tool_choice='required'
-                            yaml_tool_choice = getattr(step.agent, '_yaml_tool_choice', None)
+                            yaml_tool_choice = getattr(agent, '_yaml_tool_choice', None)
                             if yaml_tool_choice:
                                 chat_kwargs["tool_choice"] = yaml_tool_choice
                             
-                            output = step.agent.chat(action, **chat_kwargs)
+                            output = agent.chat(action, **chat_kwargs)
                             
                             # Parse JSON output if output_json was requested and output is a string
                             if chat_kwargs.get("output_json") and output and isinstance(output, str):
@@ -4530,6 +4540,18 @@ CONCISE SUMMARY:"""
             control_introduced = set()
             preexisting_writes = set(getattr(all_variables, "written_keys", None) or ())
             prev_control_keys: set = set()
+            # This scope isolates the in-memory transcript. Keep
+            # explicit session and database histories on their existing path.
+            loop_agents = [
+                agent for agent in _step_agents(steps_to_run, include_composed=True)
+                if getattr(agent, "_session_id", None) is None
+                and getattr(agent, "_db", None) is None
+                and not getattr(agent, "auto_save", False)
+            ]
+            if loop_agents:
+                from ..agent.agent import Agent, _isolate_agent_histories
+
+                loop_agents = [agent for agent in loop_agents if isinstance(agent, Agent)]
             try:
                 for idx, item in enumerate(items):
                     # Add current item (and loop_index / item.<key>) to variables
@@ -4551,25 +4573,26 @@ CONCISE SUMMARY:"""
                                 control_saved[key] = all_variables[key]
                     all_variables.update(control)
 
-                    # Execute all steps sequentially within this iteration
+                    # Keep one agent's runtime state while isolating each item's history.
                     iteration_output = previous_output
                     iteration_stopped = False
-                    for step_idx, step in enumerate(steps_to_run):
-                        step_result = self._execute_single_step_internal(
-                            step, iteration_output, input, all_variables, model, verbose, step_idx, stream=stream, depth=depth+1
-                        )
-                        iteration_output = step_result.get("output")
-                        # Update variables if step set any. The step writes into the
-                        # dict it was handed, so guard against self-update.
-                        step_vars = step_result.get("variables")
-                        if step_vars and step_vars is not all_variables:
-                            all_variables.update(step_vars)
-                        # A failed step with on_error="stop" signals a stop; halt this
-                        # iteration instead of feeding later steps the error forward.
-                        if step_result.get("stop"):
-                            iteration_stopped = True
-                            break
-
+                    history_scope = (
+                        _isolate_agent_histories(loop_agents, _BRANCH_AGENTS.get())
+                        if loop_agents else nullcontext()
+                    )
+                    with history_scope:
+                        for step_idx, step in enumerate(steps_to_run):
+                            step_result = self._execute_single_step_internal(
+                                step, iteration_output, input, all_variables, model, verbose, step_idx, stream=stream, depth=depth+1
+                            )
+                            iteration_output = step_result.get("output")
+                            # The step writes into the dict it receives. Guard against self-update.
+                            step_vars = step_result.get("variables")
+                            if step_vars and step_vars is not all_variables:
+                                all_variables.update(step_vars)
+                            if step_result.get("stop"):
+                                iteration_stopped = True
+                                break
                     results.append({"step": f"loop_{idx}", "output": iteration_output})
                     outputs.append(iteration_output)
                     previous_output = iteration_output
