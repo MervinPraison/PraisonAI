@@ -45,7 +45,12 @@ class UploadVisionModel:
         """Load the trained model for uploading."""
         print("DEBUG: Loading trained model and tokenizer...")
         self.model, original_tokenizer = FastVisionModel.from_pretrained(
-            model_name=self.config.get("output_dir", "lora_model"),
+            # Where train_vision.py saved the adapter: final_model_dir, else the
+            # old output_dir key, else the trainer's default folder (the old
+            # default "lora_model" is the LLM trainer's folder, never written here).
+            model_name=(self.config.get("final_model_dir")
+                        or self.config.get("output_dir")
+                        or "lora_vision_model"),
             load_in_4bit=self.config.get("load_in_4bit", True)
         )
         self.hf_tokenizer = original_tokenizer
@@ -80,29 +85,19 @@ class UploadVisionModel:
         print("DEBUG: GGUF model pushed to Hugging Face Hub successfully.")
 
     def prepare_modelfile_content(self):
-        """Prepare Ollama modelfile content using Llama 3.2 vision template."""
-        output_model = self.config["hf_model_name"]
-        
-        # Using Llama 3.2 vision template format
-        template = """{{- range $index, $_ := .Messages }}<|start_header_id|>{{ .Role }}<|end_header_id|>
+        """Ollama Modelfile in the base model's own chat format.
 
-{{ .Content }}
-{{- if gt (len (slice $.Messages $index)) 1 }}<|eot_id|>
-{{- else if ne .Role "assistant" }}<|eot_id|><|start_header_id|>assistant<|end_header_id|>
-
-{{ end }}
-{{- end }}"""
-        
-        # Assemble the modelfile content with Llama 3.2 vision parameters
-        modelfile = f"FROM {output_model}\n"
-        modelfile += "TEMPLATE \"""" + template + "\"""\n"
-        modelfile += "PARAMETER temperature 0.6\n"
-        modelfile += "PARAMETER top_p 0.9\n"
-        return modelfile
+        Shares train_vision.build_vision_modelfile: unsloth's template mapper /
+        the processor's own template first, the old Llama-3.2 text only as a
+        fallback (it used to be written for every vision model).
+        """
+        from praisonai_train.train_vision import build_vision_modelfile
+        return build_vision_modelfile(
+            self.hf_tokenizer, self.config.get("model_name"), self.config["hf_model_name"])
 
     def create_and_push_ollama_model(self):
         """Create and push model to Ollama."""
-        from .train._ollama import create_and_push_ollama_model
+        from praisonai_train.train._ollama import create_and_push_ollama_model
         print(f"DEBUG: Creating Ollama model: {self.config['ollama_model']}:{self.config['model_parameters']}")
         modelfile_content = self.prepare_modelfile_content()
         print("DEBUG: Starting Ollama server and creating model...")

@@ -13,6 +13,7 @@ import yaml
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 
 from praisonai_train.cli.commands import train as train_cmd  # noqa: E402
+from praisonai_train.remote.runner import RemoteRunner as _REAL_RUNNER  # noqa: E402  (before the fixture patches it)
 
 
 class FakeRun:
@@ -24,8 +25,11 @@ class FakeRunner:
 
     instances = []
 
-    def __init__(self, host, python, workdir):
-        self.host, self.python, self.workdir = host, python, workdir
+    # Same parameter names as RemoteRunner.__init__ (checked below): the fake
+    # once took `host`, so the dispatch's `host=` keyword passed here and
+    # raised TypeError against the real runner.
+    def __init__(self, alias, python="python3", workdir="~/.praisonai-train"):
+        self.host, self.python, self.workdir = alias, python, workdir
         self.started_with = None
         self.tailed = False
         # The vocabulary the real runner speaks, not one invented here. It
@@ -295,3 +299,11 @@ class TestTheCommandActuallyDispatches:
                                     "remote": {"host": "gpubox"}})
         train_cmd.train_llm(config=config, dry_run=True)
         assert FakeRunner.instances == [], "--dry-run started a real run"
+
+
+def test_fake_runner_matches_the_real_constructor():
+    import inspect
+    assert _REAL_RUNNER is not FakeRunner
+    real = list(inspect.signature(_REAL_RUNNER.__init__).parameters)
+    fake = list(inspect.signature(FakeRunner.__init__).parameters)
+    assert real == fake

@@ -21,9 +21,16 @@ runner = CliRunner()
 
 @pytest.fixture(autouse=True)
 def _clear_cache():
+    import sys
+
+    before = {m for m in sys.modules if m == "unsloth" or m.startswith("unsloth.")}
     cat.known_models.cache_clear()
     yield
     cat.known_models.cache_clear()
+    # A fake unsloth imported during a test must not leak into the next one.
+    for m in [m for m in sys.modules if (m == "unsloth" or m.startswith("unsloth."))
+              and m not in before]:
+        del sys.modules[m]
 
 
 # --------------------------------------------------------------------------- #
@@ -61,33 +68,110 @@ def test_it_reads_unsloths_mapper_when_available(monkeypatch):
 def test_a_missing_unsloth_falls_back_rather_than_raising(monkeypatch):
     # The CLI is importable without the training extra; `models` and config
     # validation must still work there.
-    import builtins
+    import importlib.util
+    import sys
 
-    real = builtins.__import__
-
-    def _no_unsloth(name, *a, **k):
-        if name.startswith("unsloth"):
-            raise ImportError("no unsloth here")
-        return real(name, *a, **k)
-
-    monkeypatch.setattr(builtins, "__import__", _no_unsloth)
+    monkeypatch.delitem(sys.modules, "unsloth.models.mapper", raising=False)
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a, **k: None)
     cat.known_models.cache_clear()
     assert cat.known_models() == tuple(cat.CURATED)
+
+
+def _fake_unsloth(tmp_path, monkeypatch, init_body, mapper_body):
+    """An installed-looking unsloth package on sys.path, outside the repo."""
+    import sys
+
+    pkg = tmp_path / "site" / "unsloth"
+    (pkg / "models").mkdir(parents=True)
+    (pkg / "__init__.py").write_text(init_body)
+    (pkg / "models" / "__init__.py").write_text("")
+    (pkg / "models" / "mapper.py").write_text(mapper_body)
+    monkeypatch.syspath_prepend(str(tmp_path / "site"))
+    for mod in [m for m in sys.modules if m == "unsloth" or m.startswith("unsloth.")]:
+        monkeypatch.delitem(sys.modules, mod)
+    cat.known_models.cache_clear()
+
+
+_MAPPER = """
+INT_TO_FLOAT_MAPPER = {"unsloth/Fake-8B-bnb-4bit": "unsloth/Fake-8B",
+                       "unsloth/fake-8b-bnb-4bit": "unsloth/fake-8b"}
+FLOAT_TO_INT_MAPPER = {"Org/Fake-8B": "unsloth/Fake-8B-bnb-4bit"}
+FLOAT_TO_FP8_BLOCK_MAPPER = {"unsloth/fake-8b": "unsloth/Fake-8B-FP8-Block"}
+FLOAT_TO_FP8_ROW_MAPPER = {"unsloth/fake-8b": "unsloth/Fake-8B-FP8-Dynamic"}
+"""
+
+
+def test_an_unsloth_that_cannot_import_still_yields_its_catalog(tmp_path, monkeypatch):
+    """`import unsloth.models.mapper` runs unsloth/__init__.py, which imports
+    torch and patches transformers. On a Mac or a GPU-less host that raises
+    something other than ImportError, which used to escape config validation
+    (and failed this test file). The mapper is plain data: read it alone."""
+    _fake_unsloth(tmp_path, monkeypatch,
+                  "raise RuntimeError('Unsloth cannot find any torch accelerator')\n",
+                  _MAPPER)
+    names = cat.known_models()
+    assert "unsloth/Fake-8B-bnb-4bit" in names
+    assert "Org/Fake-8B" in names
+
+
+def test_fp8_checkpoints_are_known(tmp_path, monkeypatch):
+    # FP8 repos appear only in the FP8 tables; leaving those out warns that a
+    # supported checkpoint is unknown.
+    _fake_unsloth(tmp_path, monkeypatch, "", _MAPPER)
+    assert cat.is_known("unsloth/Fake-8B-FP8-Block")
+    assert cat.is_known("unsloth/Fake-8B-FP8-Dynamic")
+
+
+def test_the_lower_cased_duplicates_are_not_listed_twice(tmp_path, monkeypatch):
+    _fake_unsloth(tmp_path, monkeypatch, "", _MAPPER)
+    names = cat.known_models()
+    assert "unsloth/Fake-8B-bnb-4bit" in names
+    assert "unsloth/fake-8b-bnb-4bit" not in names
+
+
+def test_lookup_ignores_case(tmp_path, monkeypatch):
+    # unsloth's own loader lower-cases the name before it looks it up.
+    _fake_unsloth(tmp_path, monkeypatch, "", _MAPPER)
+    assert cat.is_known("UNSLOTH/fake-8B-BNB-4BIT")
+
+
+def test_curated_models_are_always_known(tmp_path, monkeypatch):
+    # A recommended starting point must never trigger the unknown warning,
+    # even when the installed unsloth's map predates it.
+    _fake_unsloth(tmp_path, monkeypatch, "", _MAPPER)
+    for name in cat.CURATED:
+        assert cat.is_known(name), name
 
 
 def test_the_curated_set_is_a_real_starting_point():
     # One current model per major family, so "I have not chosen yet" has an
     # answer that is not just the first alphabetically.
-    families = {"llama", "qwen", "gemma", "mistral", "phi"}
+    families = {"llama", "qwen", "gemma", "ministral", "phi", "gpt-oss"}  # Mistral AI's current small line
     joined = " ".join(cat.CURATED).lower()
     for family in families:
         assert family in joined, f"nothing curated for {family}"
 
 
+def test_the_curated_set_is_current():
+    # The 2024 list (Qwen2.5, gemma-2, Phi-3.5, mistral v0.3) is what the
+    # fallback offered after Qwen3.5, Gemma 4 and Phi-4 shipped.
+    joined = " ".join(cat.CURATED).lower()
+    for stale in ("qwen2.5", "gemma-2-", "phi-3.5", "mistral-7b-instruct-v0.3"):
+        assert stale not in joined, f"{stale} is still curated"
+    for current in ("qwen3.5", "gemma-4", "phi-4"):
+        assert current in joined, f"nothing curated for {current}"
+
+
 # --------------------------------------------------------------------------- #
 # Suggestions
 # --------------------------------------------------------------------------- #
-def test_a_typo_suggests_the_model_meant():
+def test_a_typo_suggests_the_model_meant(monkeypatch):
+    import importlib.util
+    import sys
+
+    monkeypatch.delitem(sys.modules, "unsloth.models.mapper", raising=False)
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a, **k: None)
+    cat.known_models.cache_clear()
     hits = cat.suggest("unsloth/Meta-Llama-3.1-8B-Instrct-bnb-4bit")
     assert "unsloth/Meta-Llama-3.1-8B-Instruct-bnb-4bit" in hits
 
@@ -143,6 +227,15 @@ def test_a_near_miss_leads_with_the_correction():
     assert "Instruct" in msg
 
 
+def test_a_newer_unsloth_model_is_not_called_unloadable():
+    """Qwen3.5 / Qwen4 are not in unsloth 2026.12.4's map yet load fine; the
+    old message told the user they "may not load"."""
+    msg = cat.describe_unknown("unsloth/Qwen9-4B")
+    assert "may not load" not in msg
+    assert "newer than this unsloth release" in msg
+    assert "pip install -U unsloth" in msg
+
+
 def test_a_wild_miss_offers_a_starting_point_instead():
     msg = cat.describe_unknown("completely-unrelated/xyzzy-9000")
     assert "Did you mean" not in msg
@@ -186,3 +279,13 @@ def test_json_output_is_a_list():
 
     result = runner.invoke(app_mod.app, ["models", "--json"])
     assert isinstance(json.loads(result.output), list)
+
+
+def test_a_new_family_is_not_steered_to_an_old_one(tmp_path, monkeypatch):
+    # Qwen4-35B-A3B loosely resembles Qwen3-30B-A3B; offering that as "did you
+    # mean" sends the user to a different model.
+    _fake_unsloth(tmp_path, monkeypatch, "",
+                  'INT_TO_FLOAT_MAPPER = {"unsloth/Qwen3-30B-A3B-bnb-4bit": "unsloth/Qwen3-30B-A3B"}\n'
+                  'FLOAT_TO_INT_MAPPER = {}\n')
+    msg = cat.describe_unknown("unsloth/Qwen4-35B-A3B")
+    assert "Did you mean" not in msg

@@ -88,8 +88,10 @@ def test_fetch_drafter_downloads(monkeypatch, tmp_path):
 
 
 def test_fetch_drafter_unsupported_family(monkeypatch, tmp_path):
-    # Must fail BEFORE trying to import/download.
-    with pytest.raises(ValueError, match="Gemma-4"):
+    # No table entry and nothing published: fail before any download, naming
+    # the repo that was searched. (Discovery is stubbed: no network in tests.)
+    monkeypatch.setattr(mtp, "discover_drafter", lambda *a, **k: None)
+    with pytest.raises(ValueError, match="unsloth/qwen2.5-7b-GGUF/MTP"):
         mtp.fetch_drafter("qwen2.5-7b", tmp_path)
 
 

@@ -320,10 +320,10 @@ def validate_data(
 ):
     """Quality-check a dataset (dedup, boilerplate/refusal, script purity, diversity).
 
-    Script purity checks outputs against a target Unicode block. The default is
-    the Tamil block (U+0B80–U+0BFF); set 'script_range' in the config to your
-    language (e.g. [65, 591] for Latin) — otherwise non-Tamil outputs are dropped
-    as 'low_script_purity'. See praisonai_train/setup/validate.yaml.
+    Script purity is off unless the config sets 'script_range' to the target
+    Unicode block of your language (e.g. [2944, 3071] for Tamil, [65, 591] for
+    Latin); outputs below 'script_drop' are then dropped as 'low_script_purity'.
+    See praisonai_train/setup/validate.yaml.
 
     Example: praisonai-train validate data.jsonl --out clean.jsonl
              praisonai-train validate --config qc.yaml

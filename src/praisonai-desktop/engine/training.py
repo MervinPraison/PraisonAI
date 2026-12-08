@@ -43,11 +43,15 @@ PENDING, RUNNING, STOPPING, DONE, FAILED, CANCELLED = (
     "pending", "running", "stopping", "done", "failed", "cancelled")
 TERMINAL = frozenset({DONE, FAILED, CANCELLED})
 
-# trl/transformers print one dict per logging step. This is the only line shape
-# worth parsing; everything else is noise the log view can show verbatim.
+# trl/transformers print one dict per logging step. transformers 4.x logs
+# numbers bare (`{'loss': 1.2, ...}`); 5.x logs them as quoted strings
+# (`{'loss': '2.551e-05', ...}`). Keys come in any order with extra keys
+# (grad_norm, mean_token_accuracy, ...), so parse key/value pairs, not a fixed
+# sequence. Everything else is noise the log view can show verbatim.
+_DICT = re.compile(r"\{[^{}]*\}")
 _METRIC = re.compile(
-    r"\{'loss':\s*([0-9.eE+-]+).*?'learning_rate':\s*([0-9.eE+-]+)"
-    r".*?'epoch':\s*([0-9.eE+-]+)")
+    r"""['"](\w+)['"]\s*:\s*['"]?\s*([0-9.eE+-]+)\s*['"]?""")
+_METRIC_KEYS = ("loss", "learning_rate", "epoch")
 _STEP = re.compile(r"(\d+)\s*/\s*(\d+)\s*\[")
 
 
@@ -57,14 +61,15 @@ def parse_metric(line):
     Returns None rather than partial values: a chart plotting a loss with no
     step is worse than a chart with a gap.
     """
-    m = _METRIC.search(line or "")
-    if not m:
-        return None
-    try:
-        return {"loss": float(m.group(1)), "learning_rate": float(m.group(2)),
-                "epoch": float(m.group(3))}
-    except (TypeError, ValueError):
-        return None
+    for block in _DICT.findall(line or ""):
+        pairs = dict(_METRIC.findall(block))
+        if not all(k in pairs for k in _METRIC_KEYS):
+            continue
+        try:
+            return {k: float(pairs[k]) for k in _METRIC_KEYS}
+        except (TypeError, ValueError):
+            return None
+    return None
 
 
 def parse_progress(line):
