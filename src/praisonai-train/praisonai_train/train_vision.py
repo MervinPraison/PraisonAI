@@ -20,7 +20,7 @@ import subprocess
 import gc  # For garbage collection
 import json
 
-from praisonai_train.train import vision_data
+from praisonai_train.train import _st_common as common, vision_data
 from praisonai_train.train.llm.model_compat import (
     OTHER_PRECISIONS, accepted_params, chat_template_kwargs, default_load_in_4bit,
     derive_response_markers, passthrough_kwargs,
@@ -310,9 +310,20 @@ class TrainVisionModel:
         for key in ("data_files", "data_dir"):
             if dataset_info.get(key):
                 kwargs[key] = dataset_info[key]
-        ds = load_dataset(dataset_info["name"], **kwargs)
+        name = str(dataset_info["name"])
+        ext = os.path.splitext(name)[1].lower()
+        local = not kwargs.get("data_files") and os.path.isfile(name) \
+            and ext in common.LOCAL_DATA_EXTENSIONS
+        if local:  # a data file on disk, not a Hub id; its images sit beside it
+            ds = load_dataset({".jsonl": "json"}.get(ext, ext.lstrip(".")),
+                              data_files=name, split="train")
+        else:
+            ds = load_dataset(dataset_info["name"], **kwargs)
         print("DEBUG: Dataset size:", len(ds))
         print("DEBUG: Dataset features:", getattr(ds, "features", None))
+        if local and not self.config.get("image_root"):
+            config = {**self.config, "image_root": os.path.dirname(os.path.abspath(name))}
+            return [vision_data.to_messages(s, config, DEFAULT_INSTRUCTION) for s in ds]
         return [self.convert_sample(sample) for sample in ds]
 
     def load_datasets(self):

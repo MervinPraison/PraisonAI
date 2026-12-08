@@ -22,6 +22,7 @@ def test_vision_model_runs_the_packaged_vision_script(monkeypatch):
 
 def _ready_deps(monkeypatch):
     monkeypatch.setattr(launch_mod.importlib.util, "find_spec", lambda name: object())
+    monkeypatch.setattr(launch_mod.backend, "mlx_available", lambda: False)  # not this machine's
 
 
 def test_uses_conda_env_when_present(monkeypatch):
@@ -88,3 +89,21 @@ def test_llm_command_runs_without_praisonai_code_or_wrapper(tmp_path, monkeypatc
     launched.assert_called_once()
     assert (tmp_path / "config.yaml").exists()
 
+
+
+def test_mlx_mac_trains_in_this_python_and_never_touches_conda(monkeypatch):
+    _ready_deps(monkeypatch)
+    monkeypatch.setattr(launch_mod.backend, "mlx_available", lambda: True)
+    monkeypatch.setattr(launch_mod, "_conda_env_ready", lambda: pytest.fail("no conda on MLX"))
+    with patch.object(launch_mod, "_stream") as stream:
+        launch_mod.launch({"model_name": "m"})
+    assert stream.call_count == 1 and stream.call_args.args[0][:2] == [sys.executable, "-u"]
+
+
+def test_backend_cuda_on_a_mac_keeps_the_conda_path(monkeypatch):
+    _ready_deps(monkeypatch)
+    monkeypatch.setattr(launch_mod.backend, "mlx_available", lambda: True)
+    monkeypatch.setattr(launch_mod, "_conda_env_ready", lambda: True)
+    with patch.object(launch_mod, "_stream") as stream:
+        launch_mod.launch({"model_name": "m", "backend": "cuda"})
+    assert stream.call_args.args[0][0] == "conda"

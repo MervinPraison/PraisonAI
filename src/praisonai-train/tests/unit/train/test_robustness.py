@@ -530,3 +530,17 @@ def test_llm_trainer_forwards_ollama_push(monkeypatch, value, expected):
     )
     trainer_mod.TrainModel.create_and_push_ollama_model(fake)
     assert captured["push"] is expected
+
+
+@pytest.mark.parametrize("method,refused", [("rloo", True), ("grpo", False), ("dpo", False)])
+def test_methods_mlx_cannot_run_are_refused_before_any_download(monkeypatch, method, refused):
+    monkeypatch.setenv("HF_TOKEN", "hf_fake")
+    obj = _make_trainer(_valid_config(method=method), monkeypatch, gpu=False)
+    from praisonai_train.train import backend
+    monkeypatch.setattr(backend, "mlx_available", lambda: True)
+    if refused:
+        with pytest.raises(ValueError, match=r"does not run on Apple Silicon.*grpo"):
+            obj.validate_config()
+    else:
+        obj.validate_config()
+        assert obj.backend == "mlx"

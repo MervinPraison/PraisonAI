@@ -220,3 +220,45 @@ def test_infer_precision_comes_from_the_config_unless_flagged(monkeypatch, tmp_p
     CliRunner().invoke(run_mod.app, ["infer", "hi", "-d", str(model_dir), "-c", str(cfg),
                                      "--no-load-in-4bit"])
     assert seen["cfg"]["load_in_4bit"] is False
+
+
+def test_generate_text_on_mlx_uses_fast_generate_with_the_rendered_prompt():
+    """An MLX model has no torch .device or generate(**tensors): infer and the
+    eval reach unsloth's MLX fast_generate with the templated prompt."""
+    import types
+    calls = {}
+
+    class Tok:
+        eos_token = "<|endoftext|>"
+        unk_token_id = None
+        IDS = {"<|im_end|>": 7, "<|endoftext|>": 9}
+        all_special_tokens = list(IDS)
+
+        def apply_chat_template(self, messages, tokenize=False, **kw):
+            assert tokenize is False
+            calls["template"] = kw
+            return "".join(f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n"
+                           for m in messages)
+
+        def convert_tokens_to_ids(self, t):
+            return self.IDS.get(t)
+
+    class MLXModel:
+        def __getattr__(self, name):  # mlx.nn.Module: unknown attributes raise
+            raise AttributeError(name)
+
+        def fast_generate(self, prompt, **kw):
+            calls["fast_generate"] = (prompt, kw)
+            return [types.SimpleNamespace(text="42")]
+
+    printed = []
+    streamer = types.SimpleNamespace(on_finalized_text=lambda t, stream_end: printed.append(t))
+    tm = TrainModel.__new__(TrainModel)
+    tm.config = {"enable_thinking": False}
+    tm.model, tm.hf_tokenizer = MLXModel(), Tok()
+    out = tm.generate_text([{"role": "user", "content": "12+30?"}], max_new_tokens=9,
+                           temperature=0, streamer=streamer)
+    prompt, kw = calls["fast_generate"]
+    assert out == "42" and printed == ["42"]
+    assert prompt.endswith("12+30?<|im_end|>\n") and calls["template"]["enable_thinking"] is False
+    assert kw == {"max_tokens": 9, "temperature": 0.0, "stop_strings": ("<|im_end|>",)}
