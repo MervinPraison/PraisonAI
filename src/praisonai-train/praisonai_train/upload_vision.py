@@ -18,8 +18,10 @@ import subprocess
 def _lazy_import_vision_upload_deps():
     """Import heavy vision deps only when needed (mirrors train_vision.py)."""
     try:
-        import torch
+        # unsloth first: it patches transformers/peft only when imported first.
+        import unsloth  # noqa: F401
         from unsloth import FastVisionModel
+        import torch
         globals().update({"torch": torch, "FastVisionModel": FastVisionModel})
     except ImportError as e:
         raise ImportError(

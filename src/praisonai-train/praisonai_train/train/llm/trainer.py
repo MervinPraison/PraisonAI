@@ -655,6 +655,8 @@ class TrainModel:
         "gguf_route", "gguf_intermediate", "gguf_merged_dir", "keep_merged",
         "model_size_gb", "export_check_memory",
         "hf_model_name", "ollama_model", "quantization_method", "remove_unused_columns",
+        # compute backend: auto | cuda | mlx | cpu (train/backend.py)
+        "backend",
         # quantization / precision
         "dtype", "load_in_8bit", "full_finetuning",
         # advanced LoRA
