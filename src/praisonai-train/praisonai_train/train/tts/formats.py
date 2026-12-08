@@ -9,9 +9,16 @@ Two small protocols keep model families apart:
   for the round-trip eval.
 
 ``FORMATS`` maps a family to its format; ``pick_format`` chooses it from
-``tts_format:`` or the model's name / ``model_type``. Families unsloth can
-train but that are not built here yet are listed with what they still need, so
-asking for one fails at once with a clear message.
+``tts_format:`` or the model's name / ``model_type``. ``CODECS`` maps a codec
+name to a factory; the codec wrappers for OuteTTS (DAC), Spark-TTS (BiCodec)
+and Llasa (XCodec2) live in ``codecs.py`` and say how to install their package
+when it is missing.
+
+OuteTTS, Spark-TTS and Llasa write audio as named tokens in the LM's own
+vocabulary (``<|c1_5|>``, ``<|bicodec_semantic_5|>``, ``<|s_5|>``), so they
+share :class:`TokenTextFormat`: a prompt string, an audio string, and a regex
+that reads codec ids back out of generated text. Layouts follow Unsloth's TTS
+notebooks.
 
 Heavy imports happen inside functions: importing this module needs nothing.
 """
@@ -20,6 +27,8 @@ from __future__ import annotations
 import io
 import logging
 import os
+import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Protocol, Sequence, runtime_checkable
 
@@ -121,8 +130,17 @@ class SNACCodec:
             return self.model.decode(codes).reshape(-1).float().cpu().numpy()
 
 
+def _codec(cls_name: str):
+    def make(cfg):
+        from praisonai_train.train.tts import codecs
+        return getattr(codecs, cls_name)(cfg)
+    return make
+
+
 CODECS = {"snac": lambda cfg: SNACCodec(cfg.get("snac_model") or "hubertsiuzdak/snac_24khz",
-                                         cfg.get("codec_device") or "cpu")}
+                                         cfg.get("codec_device") or "cpu"),
+          "xcodec2": _codec("XCodec2Codec"), "bicodec": _codec("BiCodecCodec"),
+          "dac": _codec("OuteDacCodec")}
 
 
 def make_codec(name: str, config: Mapping) -> AudioCodec:
@@ -218,18 +236,188 @@ class CsmFormat:
         return audio[0].float().cpu().numpy()
 
 
-@dataclass(frozen=True)
-class Unsupported:
-    family: str
-    needs: str
+class TokenTextFormat:
+    """Base for families whose codec ids are named tokens of the LM.
+
+    A subclass gives ``prompt`` (text up to where the model starts speaking),
+    ``audio`` (codec ids rendered as tokens, ending with ``stop``) and
+    ``codes`` (codec ids read back from generated text). Only the audio part
+    is trained unless ``train_on_text``.
+    """
+    native = False
+    stop = ""
+
+    def prompt(self, ctx, text: str, speaker) -> str:
+        raise NotImplementedError
+
+    def audio(self, ctx, text: str, waveform) -> str:
+        raise NotImplementedError
+
+    def codes(self, ctx, generated: str) -> List[int]:
+        raise NotImplementedError
+
+    def build(self, ctx, text, speaker, waveform):
+        enc = ctx.tokenizer.encode
+        prompt = enc(self.prompt(ctx, text, speaker), add_special_tokens=False)
+        audio = enc(self.audio(ctx, text, waveform), add_special_tokens=False)
+        ids = prompt + audio
+        labels = list(ids) if ctx.train_on_text else [IGNORE] * len(prompt) + audio
+        return {"input_ids": ids, "labels": labels, "attention_mask": [1] * len(ids)}
+
+    def synthesize(self, ctx, model, text, speaker, **generate_kwargs):
+        import torch
+        tok = ctx.tokenizer
+        ids = torch.tensor([tok.encode(self.prompt(ctx, text, speaker), add_special_tokens=False)],
+                           device=model.device)
+        out = model.generate(input_ids=ids, attention_mask=torch.ones_like(ids),
+                             eos_token_id=tok.convert_tokens_to_ids(self.stop), **generate_kwargs)
+        said = tok.decode(out[0, ids.shape[1]:].tolist(), skip_special_tokens=False)
+        return ctx.codec.decode(self.codes(ctx, said))
+
+
+def _ids(pattern: str, text: str) -> List[int]:
+    return [int(x) for x in re.findall(pattern, text)]
+
+
+def _with_speaker(text: str, speaker) -> str:
+    return text if speaker in (None, "") else f"{speaker}: {text}"
+
+
+class LlasaFormat(TokenTextFormat):
+    """Llasa: a Llama chat turn, XCodec2 ids (one codebook, 16 kHz) as
+    ``<|s_N|>``. User: ``Convert the text to speech:<|TEXT_UNDERSTANDING_START|>
+    text<|TEXT_UNDERSTANDING_END|>``; assistant: ``<|SPEECH_GENERATION_START|>``
+    then the speech tokens and ``<|SPEECH_GENERATION_END|>``."""
+    family = "llasa"
+    codec = "xcodec2"
+    lora_targets = ("q_proj", "v_proj")
+    stop = "<|SPEECH_GENERATION_END|>"
+
+    def prompt(self, ctx, text, speaker):
+        chat = [{"role": "user", "content": "Convert the text to speech:<|TEXT_UNDERSTANDING_START|>"
+                 f"{_with_speaker(text, speaker)}<|TEXT_UNDERSTANDING_END|>"},
+                {"role": "assistant", "content": "<|SPEECH_GENERATION_START|>"}]
+        return ctx.tokenizer.apply_chat_template(chat, tokenize=False, continue_final_message=True)
+
+    def audio(self, ctx, text, waveform):
+        return "".join(f"<|s_{c}|>" for c in ctx.codec.encode(waveform)) + self.stop
+
+    def codes(self, ctx, generated):
+        return _ids(r"<\|s_(\d+)\|>", generated)
+
+
+class SparkFormat(TokenTextFormat):
+    """Spark-TTS: a Qwen LM (the ``LLM`` folder of the checkpoint) over BiCodec
+    ids, a fixed run of global (speaker) tokens then semantic tokens:
+    ``<|task_tts|><|start_content|>text<|end_content|><|start_global_token|>``
+    globals ``<|end_global_token|><|start_semantic_token|>`` semantics
+    ``<|end_semantic_token|><|im_end|>``. The codec's ids are the globals
+    followed by the semantics (``codec.global_count`` of the first kind)."""
+    family = "spark"
+    codec = "bicodec"
+    lora_targets = LLAMA_TARGETS
+    stop = "<|im_end|>"
+    subfolder = "LLM"
+
+    def prompt(self, ctx, text, speaker):
+        return f"<|task_tts|><|start_content|>{_with_speaker(text, speaker)}<|end_content|><|start_global_token|>"
+
+    def audio(self, ctx, text, waveform):
+        ids, n = ctx.codec.encode(waveform), ctx.codec.global_count
+        return ("".join(f"<|bicodec_global_{c}|>" for c in ids[:n])
+                + "<|end_global_token|><|start_semantic_token|>"
+                + "".join(f"<|bicodec_semantic_{c}|>" for c in ids[n:])
+                + "<|end_semantic_token|>" + self.stop)
+
+    def codes(self, ctx, generated):
+        glob = _ids(r"<\|bicodec_global_(\d+)\|>", generated)
+        sem = _ids(r"<\|bicodec_semantic_(\d+)\|>", generated)
+        # the speaker encoder needs exactly global_count ids; an early stop is unusable
+        return glob + sem if len(glob) == ctx.codec.global_count and sem else []
+
+    def model_path(self, name: str) -> str:
+        """The LM inside a Spark checkpoint (``<repo>/LLM``), downloading a hub id."""
+        if os.path.basename(os.path.normpath(name)) == self.subfolder:
+            return name
+        if not os.path.isdir(name):
+            from huggingface_hub import snapshot_download
+            name = snapshot_download(name)
+        return os.path.join(name, self.subfolder)
+
+
+def oute_normalize(text: str) -> str:
+    """The text clean-up OuteTTS applies before its prompt (quotes, dashes,
+    spacing around punctuation)."""
+    text = unicodedata.normalize("NFKC", str(text)).replace("\u2026", "...")
+    for pat, rep in ((r"\.{2,}", "..."), (r"[\u201c\u201d\u201e\u201f\u00ab\u00bb]", '"'),
+                     (r"[\u2018\u2019\u201b\u2039\u203a`\u00b4]", "'"),
+                     (r"[\u2013\u2014\u2015\u2212\u2010]", "-"), (r"-{2,}", "-"),
+                     (r"[\x00-\x1F\x7F-\x9F\u00AD\u200B-\u200D\uFEFF]", ""), (r"\s+", " "),
+                     (r"\s+([,.?!:;])", r"\1"), (r"([,.?!:;])(?=[^\s,.?!:;])", r"\1 "),
+                     (r"([?!])\1+", r"\1"), (r"\s+", " ")):
+        text = re.sub(pat, rep, text)
+    return text.replace('"', "").strip()
+
+
+class OuteFormat(TokenTextFormat):
+    """OuteTTS 1.0 (v3 prompt): DAC ids (two codebooks, 75 frames a second,
+    24 kHz) grouped by word, each word with its duration and energy /
+    spectral-centroid / pitch tokens, after the clip's global features.
+    Word timings come from the codec's aligner (Whisper, as the notebook).
+    The speaker is not part of the prompt (OuteTTS clones from a reference)."""
+    family = "oute"
+    codec = "dac"
+    lora_targets = ("q_proj", "v_proj")
+    stop = "<|audio_end|>"
+    frames_per_second = 75
+    max_extension = 20   # frames added before the first and after the last word
+
+    def prompt(self, ctx, text, speaker):
+        return f"<|im_start|>\n<|text_start|>{oute_normalize(text)}<|text_end|>\n<|audio_start|>\n"
+
+    @staticmethod
+    def features(f: Mapping) -> str:
+        return "".join(f"<|{k}_{f.get(k, 0)}|>" for k in ("energy", "spectral_centroid", "pitch"))
+
+    def word_spans(self, words: Sequence[Mapping], n_frames: int) -> List[tuple]:
+        """(start, end) frame of each word: back to back, the first and last
+        widened by ``max_extension`` frames."""
+        tps, spans, start = self.frames_per_second, [], None
+        for i, w in enumerate(words):
+            if start is None:
+                start = max(0, int(w["start"] * tps) - self.max_extension)
+            end = min(n_frames, int(w["end"] * tps) + self.max_extension) \
+                if i == len(words) - 1 else int(w["end"] * tps)
+            spans.append((start, end))
+            start = end
+        return spans
+
+    def audio(self, ctx, text, waveform):
+        codec, sr = ctx.codec, ctx.sample_rate
+        ids = codec.encode(waveform)
+        c1, c2 = ids[0::2], ids[1::2]
+        words = codec.align(waveform, text)
+        out = []
+        for w, (a, b) in zip(words, self.word_spans(words, len(c1))):
+            seg = waveform[int(w["start"] * sr):int(w["end"] * sr)]
+            pairs = "".join(f"<|c1_{x}|><|c2_{y}|>" for x, y in zip(c1[a:b], c2[a:b]))
+            out.append(f"<|word_start|>{w['word'].strip()}<|features|>"
+                       f"<|t_{len(c1[a:b]) / self.frames_per_second:.2f}|>"
+                       f"{self.features(codec.features(seg))}<|code|>{pairs}<|word_end|>")
+        return (f"<|global_features_start|>{self.features(codec.features(waveform))}"
+                f"<|global_features_end|>\n" + "\n".join(out) + f"\n{self.stop}\n<|im_end|>\n")
+
+    def codes(self, ctx, generated):
+        c1, c2 = _ids(r"<\|c1_(\d+)\|>", generated), _ids(r"<\|c2_(\d+)\|>", generated)
+        return [x for pair in zip(c1, c2) for x in pair]
 
 
 FORMATS: Dict[str, Any] = {
     "orpheus": OrpheusFormat,
     "csm": CsmFormat,
-    "oute": Unsupported("oute", "the OuteTTS DAC codec and its word-timed prompt (outetts package)"),
-    "spark": Unsupported("spark", "Spark-TTS BiCodec global + semantic tokens (SparkAudio repo)"),
-    "llasa": Unsupported("llasa", "the XCodec2 codec (xcodec2 package) and Llasa's speech-token layout"),
+    "oute": OuteFormat,
+    "spark": SparkFormat,
+    "llasa": LlasaFormat,
 }
 
 # Name / model_type fragments that pick a family, first match wins.
@@ -258,8 +446,6 @@ def pick_format(config: Mapping, model_type: str = "", required: bool = True):
     entry = FORMATS.get(family)
     if entry is None:
         raise ValueError(f"tts_format '{family}' is unknown. Choose one of: {', '.join(FORMATS)}.")
-    if isinstance(entry, Unsupported):
-        raise NotImplementedError(f"tts_format '{family}' is not supported yet: it needs {entry.needs}.")
     try:
         return entry(**(config.get("tts_tokens") or {}))
     except TypeError as exc:

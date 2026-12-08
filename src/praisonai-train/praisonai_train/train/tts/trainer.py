@@ -6,8 +6,17 @@ Families (``tts_format:``, else read from the model name / ``model_type``):
   unsloth orpheus-3b). Audio is encoded with SNAC 24 kHz (``snac`` package).
 * ``csm``: Sesame CSM (``CsmForConditionalGeneration``); its processor builds
   inputs and labels, the Mimi codec is inside the model.
-* ``oute``, ``spark``, ``llasa``: listed, not built yet (the error names what
-  is missing). See ``formats.py`` to add one.
+* ``llasa``: a Llama chat turn over XCodec2 ids (``<|s_N|>``, 16 kHz;
+  ``xcodec2`` package).
+* ``spark``: Spark-TTS, the Qwen LM in the checkpoint's ``LLM`` folder over
+  BiCodec global + semantic ids (16 kHz; the SparkAudio repo on PYTHONPATH).
+* ``oute``: OuteTTS 1.0, DAC ids grouped by word with timings (a Whisper
+  aligner) and energy / centroid / pitch tokens (24 kHz;
+  ``descript-audio-codec``).
+
+Llasa, Spark and OuteTTS codec packages are not in the extra (old torch pins
+or not on PyPI): a missing one fails with its install line. See
+``formats.py`` / ``codecs.py`` to add a family.
 
 The model loads through unsloth (FastLanguageModel, or FastModel with
 ``auto_model=CsmForConditionalGeneration``) when it is importable, otherwise
@@ -29,7 +38,8 @@ to ``eval.json`` next to the saved model and print as ``base -> tuned``.
 Config keys (defaults in ``DEFAULTS``):
   model_name / model, dataset, max_samples, eval_size, seed, output_dir,
   final_model_dir; tts_format, tts_tokens (Orpheus token id overrides),
-  tts_codec, snac_model, codec_device; text_column, audio_column,
+  tts_codec, snac_model, xcodec2_model, spark_model, spark_global_tokens,
+  dac_model, oute_aligner_model, codec_device; text_column, audio_column,
   speaker_column, audio_dir; max_seq_length (longer examples are dropped),
   max_audio_seconds (longer clips are dropped), train_on_text (also learn the
   text tokens; default only the audio); lora_r (0 = full fine-tune),
@@ -135,7 +145,7 @@ class TTSTrainer:
     def load_model(self):
         from praisonai_train.train.llm.model_compat import passthrough_kwargs
         cfg, fmt = self.config, self._format()
-        name = cfg["model_name"]
+        name = getattr(fmt, "model_path", str)(cfg["model_name"])  # Spark: <repo>/LLM
         try:
             import transformers
         except ImportError as exc:

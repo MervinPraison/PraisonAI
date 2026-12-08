@@ -74,10 +74,9 @@ def test_format_picked_from_name_model_type_or_override():
         formats.pick_format({"model_name": "my/x"})
     with pytest.raises(ValueError, match="unknown"):
         formats.pick_format({"model_name": "m", "tts_format": "vits"})
-    with pytest.raises(NotImplementedError, match="xcodec2"):
-        formats.pick_format({"model_name": "HKUSTAudio/Llasa-1B"})
-    with pytest.raises(NotImplementedError, match="BiCodec"):
-        formats.pick_format({"model_name": "unsloth/Spark-TTS-0.5B"})
+    assert formats.pick_format({"model_name": "HKUSTAudio/Llasa-1B"}).family == "llasa"
+    assert formats.pick_format({"model_name": "unsloth/Spark-TTS-0.5B"}).family == "spark"
+    assert formats.pick_format({"model_name": "OuteAI/Llama-OuteTTS-1.0-1B"}).family == "oute"
 
 
 def test_token_overrides_and_bad_ones():
@@ -159,8 +158,7 @@ def test_config_defaults_and_early_refusal():
     assert t.config["eval_asr_model"] is None and t.config["train_on_text"] is False
     with pytest.raises(ValueError, match="model_name"):
         tts.TTSTrainer(config={"dataset": "d"})
-    with pytest.raises(NotImplementedError, match="OuteTTS"):
-        tts.TTSTrainer(config={"model": "OuteAI/Llama-OuteTTS-1.0-1B", "dataset": "d"})
+    assert tts.TTSTrainer(config={"model": "OuteAI/Llama-OuteTTS-1.0-1B", "dataset": "d"}).format.family == "oute"
     assert tts.TTSTrainer(config={"model": "x", "dataset": "d"}).format is None
 
 
