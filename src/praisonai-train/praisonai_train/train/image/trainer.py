@@ -23,8 +23,14 @@ Config keys (defaults in DEFAULTS):
   model_name            diffusers pipeline id or folder (``model`` also works)
   dataset               hub id, data file or image folder; ``max_samples`` caps rows
   image_column, caption_column, instance_prompt   see Data above
-  image_family          sd | sd1 | sd2 | sdxl | sd3 (or a pipeline class name)
-  resolution            square training size in pixels
+  image_family          sd | sd1 | sd2 | sdxl | sd3 | flux | qwen-image | pixart
+                        (= pixart-sigma) | pixart-alpha (or a pipeline class name)
+  max_sequence_length   text tokens for Flux / Qwen-Image / PixArt prompts
+                        (default: the pipeline's own)
+  train_guidance_scale  Flux guidance-distilled checkpoints (dev): the guidance
+                        embedding value while training (default 3.5)
+  resolution            square training size in pixels (Flux / Qwen-Image: a
+                        multiple of 16, their latents are packed 2x2)
   center_crop           centre crop after resizing (False: random crop)
   random_flip           horizontal flip half of the time (on the cached latent
                         when cache_latents is on)
@@ -183,6 +189,17 @@ def to_pixels(img, resolution: int, center_crop: bool, rng: random.Random):
     return torch.from_numpy(arr).permute(2, 0, 1)
 
 
+def cat_padded(tensors):
+    """Concatenate on dim 0, zero-padding dim 1 to the longest: prompt states and
+    masks of captions encoded in different batches can differ in length."""
+    import torch
+    if tensors[0].dim() > 1:
+        n = max(t.shape[1] for t in tensors)
+        tensors = [torch.nn.functional.pad(t, [0, 0] * (t.dim() - 2) + [0, n - t.shape[1]])
+                   for t in tensors]
+    return torch.cat(tensors)
+
+
 def make_grid(images):
     from PIL import Image
     cols = min(4, len(images))
@@ -230,7 +247,7 @@ class ImageTrainer:
         cfg = self.config
         self.adapter = adapters.adapter_for(
             "" if cfg.get("image_family") else adapters.pipeline_class_name(cfg["model_name"]),
-            cfg.get("image_family"))
+            cfg.get("image_family"), cfg)
         dtype = {"fp16": torch.float16, "bf16": torch.bfloat16}.get(
             cfg["mixed_precision"], torch.float32)
         pipe = DiffusionPipeline.from_pretrained(cfg["model_name"], torch_dtype=dtype,
@@ -249,7 +266,7 @@ class ImageTrainer:
         lora.setdefault("target_modules", list(self.adapter.lora_targets))
         lora.setdefault("init_lora_weights", "gaussian")
         self.lora_config = LoraConfig(**lora)
-        den.add_adapter(self.lora_config)
+        self.adapter.add_lora(den, self.lora_config)
         for p in den.parameters():
             if p.requires_grad:  # LoRA weights train in fp32
                 p.data = p.data.float()
@@ -306,7 +323,7 @@ class ImageTrainer:
         x = torch.cat(x).to(dev)
         if not self.config["cache_latents"]:
             x = self.adapter.to_latents(self.pipe, x)
-        cond = {k: torch.cat([c[k] for _, c in items]).to(dev) for k in items[0][1]}
+        cond = {k: cat_padded([c[k] for _, c in items]).to(dev) for k in items[0][1]}
         return x, cond
 
     # -- objective --------------------------------------------------------
@@ -317,11 +334,9 @@ class ImageTrainer:
         b = latents.shape[0]
         noise = torch.randn(latents.shape, generator=gen).to(latents.device)
         if ad.objective == "flow":
-            shift = float(pipe.scheduler.config.get("shift", 1.0) or 1.0)
-            s = torch.sigmoid(torch.randn(b, generator=gen))  # logit-normal sigmas
-            s = (shift * s / (1 + (shift - 1) * s)).to(latents.device)
-            sv = s.view(-1, *[1] * (latents.dim() - 1))
-            noisy, target = (1 - sv) * latents + sv * noise, noise - latents
+            s = adapters.flow_sigmas(b, gen, adapters.flow_shift(pipe.scheduler.config)
+                                     ).to(latents.device)
+            noisy, target = adapters.flow_mix(latents, noise, s)
             t = s * ad.timestep_scale
         else:
             sched = self._ddpm
@@ -368,6 +383,7 @@ class ImageTrainer:
         cfg = self.config
         kw = {"num_inference_steps": int(cfg["eval_inference_steps"]),
               "height": int(cfg["resolution"]), "width": int(cfg["resolution"])}
+        kw.update(self.adapter.sample_kwargs)
         if cfg.get("eval_guidance_scale") is not None:
             kw["guidance_scale"] = float(cfg["eval_guidance_scale"])
         gens = [torch.Generator().manual_seed(int(cfg["seed"]) + i) for i in range(len(prompts))]
@@ -398,10 +414,10 @@ class ImageTrainer:
                   "train_rows": len(train_items), "eval_rows": len(held_items),
                   "eval_prompts": prompts, "base": {}, "tuned": {}}
 
-        den.disable_adapters()  # base = the model as downloaded
+        self.adapter.set_lora(den, False)  # base = the model as downloaded
         report["base"]["denoise_loss"] = self.heldout_loss(held_items)
         base_images = self.samples(prompts, "base", out)
-        den.enable_adapters()
+        self.adapter.set_lora(den, True)
 
         params = [p for p in den.parameters() if p.requires_grad]
         opt = torch.optim.AdamW(params, lr=float(cfg["learning_rate"]))
@@ -445,18 +461,8 @@ class ImageTrainer:
         return report
 
     def save_lora(self, out: str) -> None:
-        """LoRA weights in the pipeline's own format (``load_lora_weights`` reads them)."""
-        from diffusers.utils import convert_state_dict_to_diffusers
-        from peft.utils import get_peft_model_state_dict
-        from praisonai_train.train.llm.model_compat import accepted_params
-        name = self.adapter.denoiser
-        den = getattr(self.pipe, name)
-        kw = {f"{name}_lora_layers": convert_state_dict_to_diffusers(
-            get_peft_model_state_dict(den))}
-        save = type(self.pipe).save_lora_weights
-        if f"{name}_lora_adapter_metadata" in accepted_params(save):  # keeps alpha on reload
-            kw[f"{name}_lora_adapter_metadata"] = self.lora_config.to_dict()
-        save(out, safe_serialization=True, **kw)
+        """LoRA weights in the family's format (see the adapter's ``save_lora``)."""
+        self.adapter.save_lora(self.pipe, out, self.lora_config)
 
     def _push(self, out: str) -> None:
         repo = self.config.get("hf_model_name")
