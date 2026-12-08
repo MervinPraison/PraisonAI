@@ -74,6 +74,9 @@ def _rag_agent(sample_documents, collection, retrieval_k=None):
     return Agent(
         name="TestAgent",
         instructions="You are a helpful assistant that answers questions based on provided knowledge.",
+        # Pinned: the openai_api_key fixture gates on an OpenAI key, so an
+        # inherited OPENAI_MODEL_NAME must not route these calls elsewhere.
+        llm="gpt-4o-mini",
         knowledge=config,
     )
 
