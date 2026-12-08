@@ -43,3 +43,25 @@ def test_llm_trainer_refuses_cpu_with_the_mac_hint(monkeypatch, tmp_path):
                 "output_dir": str(tmp_path)}
     with pytest.raises(ValueError, match="Apple Silicon Mac.*praisonai-train\\[mlx\\]"):
         t.validate_config()
+
+
+@pytest.mark.parametrize("trainer_path, cls, method", [
+    ("praisonai_train.train.classification.trainer", "ClassificationTrainer", "_use_unsloth"),
+    ("praisonai_train.train.embedding.trainer", "EmbeddingTrainer", "_use_unsloth"),
+    ("praisonai_train.train.speech.trainer", "SpeechTrainer", "_use_unsloth"),
+])
+def test_task_trainers_skip_unsloth_classes_on_mlx(monkeypatch, trainer_path, cls, method):
+    """On MLX unsloth hands back MLX models; the PyTorch task trainers must use
+    their transformers path (the Mac GPU through MPS) instead."""
+    import importlib
+    mod = importlib.import_module(trainer_path)
+    monkeypatch.setattr(backend, "mlx_available", lambda: True)
+    t = getattr(mod, cls)(config={"model_name": "m", "dataset": "d"})
+    assert getattr(t, method)() is False
+
+
+def test_tts_skips_unsloth_on_mlx(monkeypatch):
+    from praisonai_train.train.tts import trainer as tts
+    monkeypatch.setattr(backend, "mlx_available", lambda: True)
+    t = tts.TTSTrainer(config={"model_name": "m", "dataset": "d", "tts_format": "orpheus"})
+    assert t._unsloth(native=False) is None

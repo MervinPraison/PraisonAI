@@ -39,6 +39,14 @@ def _torch_cuda() -> bool:
     return bool(torch.cuda.is_available())
 
 
+def torch_unsloth(config: Optional[Mapping] = None) -> bool:
+    """Whether a PyTorch task trainer may load unsloth's classes. Not on MLX:
+    there unsloth hands back MLX models, so the trainer runs its plain
+    transformers / peft path on the Mac's GPU (MPS) instead."""
+    config = config or {}
+    return config.get("use_unsloth") is not False and resolve(config) != "mlx"
+
+
 def resolve(config: Optional[Mapping] = None,
             cuda: Optional[Callable[[], bool]] = None) -> str:
     """The backend for ``config`` (see the module docstring); ``cuda`` says

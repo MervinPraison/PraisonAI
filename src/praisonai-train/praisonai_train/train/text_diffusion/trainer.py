@@ -55,7 +55,7 @@ from __future__ import annotations
 import logging
 from typing import Dict, List, Mapping, Optional
 
-from praisonai_train.train import _st_common as common
+from praisonai_train.train import _st_common as common, backend
 from praisonai_train.train.llm.eval import build_report, evaluate, split_example
 from praisonai_train.train.llm.model_compat import (TrainedPromptTokenizer, accepted_params,
                                                     passthrough_kwargs,
@@ -93,6 +93,9 @@ _DTYPES = {"bfloat16": "bfloat16", "bf16": "bfloat16", "float16": "float16",
 
 def _unsloth():
     """unsloth's diffusion classes, or a RuntimeError with the install hint."""
+    if backend.resolve() == "mlx":
+        raise RuntimeError("text-diffusion training needs an NVIDIA GPU: unsloth's "
+                           "FastDiffusionModel has no MLX path yet.")
     try:
         from unsloth import DiffusionConfig, DiffusionTrainer, FastDiffusionModel
     except ImportError as exc:
