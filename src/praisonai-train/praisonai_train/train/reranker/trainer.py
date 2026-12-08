@@ -26,10 +26,18 @@ Causal-LM rerankers such as Qwen3-Reranker score with the "yes"/"no" token
 logits of a chat prompt; CrossEncoder would give them a new random head
 instead, so they are not supported yet.
 
-Evaluation reranks held-out queries (their positives plus negatives, with
-``eval_negatives`` random ones added) with CrossEncoderRerankingEvaluator:
-NDCG@10, MRR@10 and MAP for the base model and the tuned one, saved as
-``eval.json`` next to the model and printed base -> tuned.
+Evaluation (CrossEncoderRerankingEvaluator: NDCG@10, MRR@10 and MAP for the
+base model and the tuned one, saved as ``eval.json`` and printed base -> tuned):
+
+* By default it reranks held-out queries: their labelled positives plus
+  ``eval_negatives`` random passages. Random negatives are easy, so these
+  scores run higher than a real rerank.
+* ``eval_queries`` ({query, relevant: [ids]}) + ``eval_corpus`` ({id, text}),
+  the same files as ``task: embedding``, + ``eval_retriever`` (an embedding
+  model) give a real rerank: the retriever's top ``eval_top_k`` passages of
+  the corpus per query are reranked, every relevant id counts, and a relevant
+  passage the retriever missed counts as a miss. The retriever's own ranking
+  is reported too (``*_base`` keys). Training then uses every row.
 
 Heavy imports happen inside functions: importing this module needs only yaml.
 """
@@ -71,6 +79,7 @@ DEFAULTS = {
     "loss": "bce",
     "negatives_per_query": 0,
     "eval_negatives": 9,
+    "eval_top_k": 20,
 }
 
 
@@ -153,6 +162,35 @@ def eval_samples(rows: Sequence[Mapping], eval_negatives: int, seed: int,
     return [g for g in group_by_query(labelled) if g["positive"]]
 
 
+def retrieved_samples(cfg: Mapping) -> List[Dict]:
+    """``eval_queries`` + ``eval_corpus``: each query's top ``eval_top_k`` corpus
+    passages by ``eval_retriever`` (ranked), with every relevant passage."""
+    from praisonai_train.train.embedding.trainer import load_eval_corpus, load_eval_queries
+    if not (cfg.get("eval_corpus") and cfg.get("eval_retriever")):
+        raise ValueError("eval_queries needs eval_corpus (the passages its relevant ids "
+                         "name) and eval_retriever (an embedding model that picks each "
+                         "query's top eval_top_k passages to rerank).")
+    corpus = load_eval_corpus(cfg["eval_corpus"])
+    queries, relevant = load_eval_queries(cfg["eval_queries"], corpus)
+    top_k = int(cfg["eval_top_k"])
+    if top_k < 1:
+        raise ValueError(f"eval_top_k must be 1 or more (got {top_k}).")
+    try:
+        from sentence_transformers import SentenceTransformer, util
+    except ImportError as exc:
+        raise RuntimeError(f"sentence-transformers is needed: {INSTALL_HINT}") from exc
+    retriever = SentenceTransformer(cfg["eval_retriever"])
+    ids, qids = list(corpus), list(queries)
+    hits = util.semantic_search(
+        retriever.encode([queries[q] for q in qids], convert_to_tensor=True),
+        retriever.encode([corpus[i] for i in ids], convert_to_tensor=True),
+        top_k=min(top_k, len(ids)))
+    return [{"query": queries[q],
+             "positive": [corpus[i] for i in sorted(relevant[q])],
+             "documents": [corpus[ids[h["corpus_id"]]] for h in found]}
+            for q, found in zip(qids, hits)]
+
+
 class RerankerTrainer:
     """Reads the same config.yaml as the LLM trainer, with ``task: reranker``."""
 
@@ -210,7 +248,9 @@ class RerankerTrainer:
         roles = resolve_columns(ds.column_names, cfg)
         rows = [{role: row[column] for role, column in roles.items()} for row in ds]
         train_raw, eval_raw = rows, []
-        if cfg.get("eval_size"):
+        if cfg.get("eval_queries"):  # evaluated from the files: train on every row
+            pass
+        elif cfg.get("eval_size"):
             queries = dict.fromkeys(row["query"] for row in rows)
             _, held_out = common.split_eval(Dataset.from_dict({"query": list(queries)}), cfg)
             if held_out is not None:
@@ -231,9 +271,20 @@ class RerankerTrainer:
             within_query = " per query" if loss != "bce" else ""
             raise ValueError(f"Reranker training requires different relevance labels{within_query}. "
                              "Supply labelled rows, explicit negatives, or set negatives_per_query.")
+        if cfg.get("eval_queries"):
+            return Dataset.from_list(training_rows), retrieved_samples(cfg)
         samples = eval_samples(eval_raw, cfg["eval_negatives"], seed, loss=loss)
         # Queries with only positives score perfectly without testing the ranking.
         samples = [sample for sample in samples if sample["negative"]]
+        if samples:
+            logger.warning(
+                "Reranker eval: each held-out query's labelled positives against %d random "
+                "passages. Random negatives are easy (and may be unlabelled relevant "
+                "passages), so this is not a real rerank score: set eval_queries + "
+                "eval_corpus + eval_retriever for one.", cfg["eval_negatives"])
+            if any(len(sample["positive"]) > 1 for sample in samples):
+                logger.warning("Reranker eval: queries have several relevant passages; "
+                               "relevant ones left unlabelled count as negatives.")
         return Dataset.from_list(training_rows), samples or None
 
     # -- loss / eval ------------------------------------------------------
@@ -252,7 +303,10 @@ class RerankerTrainer:
             return None
         from sentence_transformers.cross_encoder.evaluation import (
             CrossEncoderRerankingEvaluator)
+        # Retrieved lists: a positive the retriever missed stays a miss.
+        ranked = "documents" in samples[0]
         return CrossEncoderRerankingEvaluator(samples, at_k=10, name="eval",
+                                              always_rerank_positives=not ranked,
                                               show_progress_bar=False, write_csv=False)
 
     # -- run --------------------------------------------------------------

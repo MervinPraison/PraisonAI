@@ -264,3 +264,81 @@ def test_tiny_real_training_run_writes_model_and_eval(tmp_path, monkeypatch, ext
     assert saved["tuned"] == pytest.approx(report["tuned"])
     scores = st.CrossEncoder(str(out / "final")).predict([("w1 w2", "w2 w3 w1")])
     assert len(scores) == 1
+
+
+# -- real rerank eval: eval_queries + eval_corpus + eval_retriever ------------
+def _eval_files(tmp_path):
+    corpus = [{"id": "a", "text": "cats purr"}, {"id": "b", "text": "dogs bark"},
+              {"id": "c", "text": "cats sleep all day"}, {"id": "d", "text": "fish swim"}]
+    (tmp_path / "corpus.jsonl").write_text("\n".join(json.dumps(r) for r in corpus))
+    (tmp_path / "q.jsonl").write_text(json.dumps({"query": "cats", "relevant": ["a", "c"]}))
+    return {"eval_queries": str(tmp_path / "q.jsonl"), "eval_corpus": str(tmp_path / "corpus.jsonl"),
+            "eval_retriever": "fake", "eval_top_k": 2}
+
+
+class _WordRetriever:
+    """Embeds by word overlap with a fixed vocabulary: 'cats' finds a and c."""
+    VOCAB = ["cats", "purr", "dogs", "bark", "sleep", "fish"]
+
+    def __init__(self, name):
+        pass
+
+    def encode(self, texts, convert_to_tensor=True):
+        import torch
+        return torch.tensor([[float(w in t.split()) for w in self.VOCAB] for t in texts])
+
+
+class _Scorer:
+    """A cross-encoder that scores by a fixed table."""
+    def __init__(self, scores):
+        import types
+        self.scores = scores
+        self.model_card_data = types.SimpleNamespace(set_evaluation_metrics=lambda *a: None)
+
+    def predict(self, pairs, **kw):
+        import numpy as np
+        return np.array([self.scores.get(p, 0.0) for _, p in pairs])
+
+
+def test_retrieved_samples_rank_top_k_and_a_missed_positive_counts_as_a_miss(tmp_path, monkeypatch):
+    st = pytest.importorskip("sentence_transformers")
+    monkeypatch.setattr(st, "SentenceTransformer", _WordRetriever)
+    cfg = {**rr.DEFAULTS, **_eval_files(tmp_path)}
+    samples = rr.retrieved_samples(cfg)
+    assert samples[0]["positive"] == ["cats purr", "cats sleep all day"]
+    assert len(samples[0]["documents"]) == 2 and "fish swim" not in samples[0]["documents"]
+    ev = rr.RerankerTrainer.build_evaluator(samples)
+    perfect = {"cats purr": 2.0, "cats sleep all day": 1.0}
+    assert ev(_Scorer(perfect))["eval_ndcg@10"] == pytest.approx(1.0)
+    cfg["eval_top_k"] = 1  # the retriever now misses one relevant passage
+    ev = rr.RerankerTrainer.build_evaluator(rr.retrieved_samples(cfg))
+    assert ev(_Scorer(perfect))["eval_ndcg@10"] < 1.0
+
+
+def test_external_eval_trains_on_every_row(tmp_path, monkeypatch):
+    Dataset = pytest.importorskip("datasets").Dataset
+    st = pytest.importorskip("sentence_transformers")
+    monkeypatch.setattr(st, "SentenceTransformer", _WordRetriever)
+    rows = [{"query": f"q{i}", "passage": f"p{i}", "negative": f"n{i}"} for i in range(10)]
+    monkeypatch.setattr(rr.common, "load_raw_dataset", lambda config: Dataset.from_list(rows))
+    t = rr.RerankerTrainer(config={"model_name": "m", "dataset": "x", **_eval_files(tmp_path)})
+    train, samples = t.load_dataset()
+    assert len(train) == 20 and len(samples) == 1 and "documents" in samples[0]
+
+
+def test_external_eval_needs_corpus_and_retriever(tmp_path):
+    cfg = {**rr.DEFAULTS, **_eval_files(tmp_path)}
+    for drop in ("eval_corpus", "eval_retriever"):
+        with pytest.raises(ValueError, match="eval_retriever"):
+            rr.retrieved_samples({**cfg, drop: None})
+
+
+def test_random_negative_eval_warns_that_it_is_not_a_real_rerank(monkeypatch, caplog):
+    Dataset = pytest.importorskip("datasets").Dataset
+    rows = [{"query": f"q{i % 5}", "passage": f"p{i}", "negative": f"n{i}"} for i in range(20)]
+    monkeypatch.setattr(rr.common, "load_raw_dataset", lambda config: Dataset.from_list(rows))
+    t = rr.RerankerTrainer(config={"model_name": "m", "dataset": "x", "eval_size": 2})
+    with caplog.at_level("WARNING"):
+        t.load_dataset()
+    text = caplog.text
+    assert "not a real rerank score" in text and "several relevant passages" in text
