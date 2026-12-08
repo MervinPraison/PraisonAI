@@ -1,0 +1,152 @@
+"""train_model() end to end with fake TRL classes: what reaches the config.
+
+The fakes are dataclasses with the field sets TRL 1.15 really has (checked
+on a live install): no `warmup_ratio` (transformers 5 removed it), no
+`max_prompt_length` on DPOConfig, method-only keys on the method's config.
+"""
+
+import dataclasses
+import types
+
+import pytest
+
+from praisonai_train.train.llm import trainer as trainer_mod
+
+_COMMON = dict(output_dir="o", per_device_train_batch_size=1, gradient_accumulation_steps=1,
+               warmup_steps=0.0, learning_rate=0.0, fp16=False, bf16=False, logging_steps=1,
+               logging_first_step=True, optim="x", weight_decay=0.0, lr_scheduler_type="x",
+               seed=0, report_to="none", max_steps=-1, num_train_epochs=1.0,
+               save_strategy="no", save_steps=1, max_length=0)
+
+
+def _cfg_class(name, extra):
+    fields = [(k, type(v), dataclasses.field(default=v)) for k, v in {**_COMMON, **extra}.items()]
+    return dataclasses.make_dataclass(name, fields)
+
+
+FakeSFTConfig = _cfg_class("SFTConfig", {"dataset_text_field": "text", "dataset_num_proc": 0,
+                                         "packing": False, "assistant_only_loss": False})
+# A preference config whose own knob does NOT exist on SFTConfig.
+FakeDPOConfig = _cfg_class("DPOConfig", {"beta": 0.1, "loss_type": "sigmoid"})
+
+
+class _Trainer:
+    last = None
+
+    def __init__(self, **kw):
+        self.kw = kw
+        _Trainer.last = self
+
+    def train(self, resume_from_checkpoint=None):
+        pass
+
+
+class _DS(list):
+    column_names = ["prompt", "chosen", "rejected"]
+
+
+class _Model:
+    generation_config = None
+    config = None
+
+    def save_pretrained(self, path):
+        pass
+
+
+class _Tok:
+    chat_template = None
+
+    def save_pretrained(self, path):
+        pass
+
+    def apply_chat_template(self, *a, **k):
+        raise ValueError("no template")
+
+
+def _run(monkeypatch, tmp_path, config, method="dpo"):
+    monkeypatch.setattr(trainer_mod, "is_bfloat16_supported", lambda: False, raising=False)
+    monkeypatch.setattr(trainer_mod, "SFTConfig", FakeSFTConfig, raising=False)
+    monkeypatch.setattr(trainer_mod, "DPOConfig", FakeDPOConfig, raising=False)
+    monkeypatch.setattr(trainer_mod, "DPOTrainer", _Trainer, raising=False)
+    monkeypatch.setattr(trainer_mod, "SFTTrainer", _Trainer, raising=False)
+    tm = trainer_mod.TrainModel.__new__(trainer_mod.TrainModel)
+    tm.config = {"model_name": "m", "max_seq_length": 64, "method": method,
+                 "final_model_dir": str(tmp_path / "out"), "output_dir": str(tmp_path),
+                 "max_steps": 1, **config}
+    tm.model, tm.hf_tokenizer, tm.processor = _Model(), _Tok(), None
+    tm.load_datasets = lambda: _DS([{"prompt": "p", "chosen": "c", "rejected": "r"}])
+    tm.train_model()
+    return _Trainer.last.kw["args"]
+
+
+def _warnings_about(key, capsys):
+    return [ln for ln in capsys.readouterr().out.splitlines()
+            if "WARNING" in ln and key in ln]
+
+
+def test_training_arguments_reach_a_non_sft_config(monkeypatch, tmp_path):
+    """P0-5: an SFTConfig-only filter deleted every DPO/GRPO-only key."""
+    args = _run(monkeypatch, tmp_path, {"training_arguments": {"loss_type": "ipo"}})
+    assert args.loss_type == "ipo"
+
+
+def test_warmup_ratio_becomes_fractional_warmup_steps(monkeypatch, tmp_path, capsys):
+    """P1-3: transformers 5 has no warmup_ratio; warmup_steps < 1 is a ratio."""
+    args = _run(monkeypatch, tmp_path, {"warmup_ratio": 0.1})
+    assert args.warmup_steps == pytest.approx(0.1)
+    assert not _warnings_about("warmup_ratio", capsys)
+
+
+def test_max_prompt_length_not_forced_on_configs_without_it(monkeypatch, tmp_path, capsys):
+    """P1-4: TRL 1.15 DPOConfig has no max_prompt_length; setting it by
+    default only produced a WARNING on every preference run."""
+    _run(monkeypatch, tmp_path, {})
+    assert not _warnings_about("max_prompt_length", capsys)
+
+
+def test_max_prompt_length_set_by_default_where_the_config_takes_it(monkeypatch, tmp_path):
+    old = _cfg_class("DPOConfig", {"beta": 0.1, "max_prompt_length": 0})
+    monkeypatch.setattr(trainer_mod, "DPOConfig", old, raising=False)
+    monkeypatch.setattr(trainer_mod, "is_bfloat16_supported", lambda: False, raising=False)
+    monkeypatch.setattr(trainer_mod, "SFTConfig", FakeSFTConfig, raising=False)
+    monkeypatch.setattr(trainer_mod, "DPOTrainer", _Trainer, raising=False)
+    tm = trainer_mod.TrainModel.__new__(trainer_mod.TrainModel)
+    tm.config = {"model_name": "m", "max_seq_length": 64, "method": "dpo", "max_steps": 1,
+                 "final_model_dir": str(tmp_path / "o"), "output_dir": str(tmp_path)}
+    tm.model, tm.hf_tokenizer, tm.processor = _Model(), _Tok(), None
+    tm.load_datasets = lambda: _DS([{}])
+    tm.train_model()
+    assert _Trainer.last.kw["args"].max_prompt_length == 32
+
+
+def test_orpo_and_cpo_found_in_trl_experimental(monkeypatch):
+    """P0-4: TRL 1.x keeps ORPO/CPO only in trl.experimental.*"""
+    import sys
+
+    def mod(name, **attrs):
+        m = types.ModuleType(name)
+        m.__dict__.update(attrs)
+        monkeypatch.setitem(sys.modules, name, m)
+        return m
+
+    for name in ("unsloth", "unsloth.chat_templates", "torch", "transformers", "datasets", "psutil"):
+        mod(name, FastLanguageModel=object(), FastModel=object(), is_bfloat16_supported=object(),
+            standardize_sharegpt=object(), get_chat_template=object(), TextStreamer=object(),
+            TrainingArguments=object(), load_dataset=object(), concatenate_datasets=object(),
+            virtual_memory=object(), UnslothTrainer=object(), UnslothTrainingArguments=object())
+    mod("trl", SFTTrainer=object(), SFTConfig=object())
+    mod("trl.experimental")
+    mod("trl.experimental.orpo", ORPOTrainer="orpoT", ORPOConfig="orpoC")
+    mod("trl.experimental.cpo", CPOTrainer="cpoT", CPOConfig="cpoC")
+    from praisonai_train import preflight
+    monkeypatch.setattr(preflight, "check", lambda *a, **k: [])
+    keep = dict(trainer_mod.__dict__)
+    try:
+        trainer_mod._lazy_import_training_deps()
+        found = {k: trainer_mod.__dict__.get(k) for k in
+                 ("ORPOTrainer", "ORPOConfig", "CPOTrainer", "CPOConfig")}
+    finally:
+        trainer_mod.__dict__.clear()
+        trainer_mod.__dict__.update(keep)
+    assert found == {"ORPOTrainer": "orpoT", "ORPOConfig": "orpoC",
+                     "CPOTrainer": "cpoT", "CPOConfig": "cpoC"}

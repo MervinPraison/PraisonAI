@@ -14,6 +14,7 @@ import shutil
 import difflib
 import textwrap
 import contextlib
+import importlib
 import subprocess
 from functools import partial
 
@@ -382,6 +383,15 @@ def _lazy_import_training_deps():
                 _pref[_name] = getattr(__import__("trl", fromlist=[_name]), _name)
             except (ImportError, AttributeError):
                 pass
+        # TRL 1.x moved ORPO and CPO out of the top level into trl.experimental.
+        for _name, _mod in (("ORPOTrainer", "orpo"), ("ORPOConfig", "orpo"),
+                            ("CPOTrainer", "cpo"), ("CPOConfig", "cpo")):
+            if _name not in _pref:
+                try:
+                    _pref[_name] = getattr(
+                        importlib.import_module(f"trl.experimental.{_mod}"), _name)
+                except (ImportError, AttributeError):
+                    pass
         from datasets import load_dataset, concatenate_datasets
         from psutil import virtual_memory
         # Make available in global scope for the rest of the module
@@ -1389,16 +1399,9 @@ class TrainModel:
                 sft_params["save_steps"] = ss
                 sft_params["eval_steps"] = es
 
-        # Drop any field the installed TRL/Transformers SFTConfig doesn't accept, so
-        # version differences (e.g. save_safetensors/group_by_length come and go) warn
-        # instead of crashing the run.
-        import dataclasses
-        valid_fields = {f.name for f in dataclasses.fields(SFTConfig)}
-        dropped = sorted(k for k in sft_params if k not in valid_fields)
-        if dropped:
-            print(f"WARNING: SFTConfig (this TRL version) does not accept {dropped}; ignoring.")
-            sft_params = {k: v for k, v in sft_params.items() if k in valid_fields}
-
+        # Unknown fields are dropped once, below, against the config class of
+        # the method actually running. Filtering against SFTConfig here first
+        # deleted every GRPO/DPO-only key given through training_arguments.
         spec = TRAINING_METHODS[method]
 
         if method == "cpt":
@@ -1420,8 +1423,8 @@ class TrainModel:
             for only_sft in ("dataset_text_field", "packing", "dataset_num_proc"):
                 sft_params.pop(only_sft, None)
             sft_params["max_length"] = self.config["max_seq_length"]
-            sft_params["max_prompt_length"] = int(self.config.get(
-                "max_prompt_length", self.config["max_seq_length"] // 2))
+            if self.config.get("max_prompt_length") is not None:
+                sft_params["max_prompt_length"] = int(self.config["max_prompt_length"])
             if self.config.get("beta") is not None:
                 sft_params["beta"] = float(self.config["beta"])
             if method == "kto":
@@ -1448,12 +1451,22 @@ class TrainModel:
         trainer_cls = globals().get(spec["trainer"])
         if cfg_cls is None or trainer_cls is None:
             raise RuntimeError(
-                f"method '{method}' needs {spec['trainer']} and {spec['config']} from TRL, "
-                f"which this TRL version does not provide. Upgrade trl, or use method: sft.")
+                f"method '{method}' needs {spec['trainer']} and {spec['config']}, found "
+                f"neither in trl nor in trl.experimental. Check the installed trl, or "
+                f"use method: sft.")
 
-        # The same drop-unknown-fields guard the SFT path uses: a preference
-        # config is a different class with a different field set.
+        # Drop-unknown-fields guard, against the method's own config class:
+        # version differences (save_safetensors, group_by_length...) warn
+        # instead of crashing the run.
         valid = _accepted_config_fields(cfg_cls)
+        if valid and method not in ("sft", "cpt") and "max_prompt_length" in valid \
+                and "max_prompt_length" not in sft_params:
+            # Older TRL preference configs still take it; TRL 1.15 removed it.
+            sft_params["max_prompt_length"] = int(self.config["max_seq_length"] // 2)
+        if valid and "warmup_ratio" in sft_params and "warmup_ratio" not in valid \
+                and "warmup_steps" in valid:
+            # transformers 5 dropped warmup_ratio; warmup_steps < 1 is a ratio.
+            sft_params["warmup_steps"] = float(sft_params.pop("warmup_ratio"))
         if valid:
             dropped = [k for k in sft_params if k not in valid]
             if dropped:
