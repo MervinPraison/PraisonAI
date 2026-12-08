@@ -124,10 +124,10 @@ def train_serve(
                 "Could not determine the base model name, so MTP support can't be "
                 "checked — serving without a drafter. Pass --base-model to enable MTP."
             )
-        elif not _mtp.is_mtp_supported(model_name):
+        elif not _mtp.is_mtp_supported(model_name, discover=True):
             output.print_warning(
-                f"MTP fast inference isn't available for '{model_name}' "
-                "(only the Gemma-4 family). Serving without a drafter."
+                f"No published MTP drafter found for '{model_name}'. "
+                "Serving without a drafter."
             )
         else:
             try:

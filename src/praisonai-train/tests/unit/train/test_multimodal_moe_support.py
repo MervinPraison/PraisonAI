@@ -154,12 +154,21 @@ def test_choose_loader(cfg, config, want):
     assert mc.choose_loader(config, cfg) == want
 
 
+def test_model_kwargs_reach_the_loader_on_the_training_path(monkeypatch):
+    """P2-1: `model_kwargs:` options reach from_pretrained in prepare_model,
+    not only in load_model (export / infer)."""
+    tm, flm, fm = _trainer({"load_in_4bit": False, "model_kwargs": {"brand_new_option": 7}},
+                           QWEN4_CFG, monkeypatch)
+    tm.prepare_model()
+    assert _calls(fm, "from_pretrained")[0]["brand_new_option"] == 7
+
+
 def test_choose_loader_rejects_unknown_value():
     with pytest.raises(ValueError, match="loader"):
         mc.choose_loader({"loader": "vision-ish"}, None)
 
 
-def test_qwen4_loads_with_fastmodel_and_attention_only_lora(monkeypatch):
+def test_qwen4_loads_with_fastmodel_and_language_only_lora(monkeypatch):
     inner = _ChatMLTok()
     tm, flm, fm = _trainer({"load_in_4bit": False}, QWEN4_CFG, monkeypatch, tok=_Processor(inner))
     tm.prepare_model()
@@ -170,7 +179,10 @@ def test_qwen4_loads_with_fastmodel_and_attention_only_lora(monkeypatch):
     assert inner.pad_token == inner.eos_token
     assert tm.processor is not None and tm.processor.tokenizer is inner
     peft = _calls(fm, "get_peft_model")[0]
-    assert peft["finetune_mlp_modules"] is False and peft["finetune_attention_modules"] is True
+    # No per-family recipe: a text run adapts the language side (attention +
+    # MLP, like the seven-name causal default); MoE expert choice is the
+    # user's finetune_mlp_modules.
+    assert peft["finetune_mlp_modules"] is True and peft["finetune_attention_modules"] is True
     assert peft["finetune_vision_layers"] is False and peft["finetune_language_layers"] is True
     assert "target_modules" not in peft
 
@@ -197,13 +209,34 @@ def test_llama_keeps_fastlanguagemodel_and_seven_modules(monkeypatch):
     assert not any(k in peft for k in mc.FINETUNE_SELECTORS)
 
 
-def test_dense_vlm_without_selectors_keeps_legacy_peft_path(monkeypatch):
-    """Qwen3.5 configs that trained on 0.2.10 keep the same LoRA call."""
+def test_lora_is_added_by_the_class_that_loaded_the_model(monkeypatch):
+    """A FastModel-loaded model gets FastModel.get_peft_model, with the vision
+    tower left out of a text run."""
     tm, flm, fm = _trainer({}, {"architectures": ["Qwen3_5ForConditionalGeneration"]},
                            monkeypatch)
     tm.prepare_model()
     assert _calls(fm, "from_pretrained")
-    assert _calls(flm, "get_peft_model") and not _calls(fm, "get_peft_model")
+    assert _calls(fm, "get_peft_model") and not _calls(flm, "get_peft_model")
+    assert _calls(fm, "get_peft_model")[0]["finetune_vision_layers"] is False
+
+
+def test_explicit_target_modules_win_on_fastmodel(monkeypatch):
+    tm, flm, fm = _trainer({"lora_target_modules": ["q_proj"]},
+                           {"architectures": ["Qwen3_5ForConditionalGeneration"]}, monkeypatch)
+    tm.prepare_model()
+    peft = _calls(fm, "get_peft_model")[0]
+    assert peft["target_modules"] == ["q_proj"] and "finetune_vision_layers" not in peft
+
+
+def test_causal_moe_keeps_the_language_loader(monkeypatch):
+    """Qwen3-30B-A3B / gpt-oss / Mixtral loaded with FastLanguageModel on
+    0.2.10; being MoE alone does not change that."""
+    tm, flm, fm = _trainer({}, {"architectures": ["Qwen3MoeForCausalLM"], "num_experts": 128},
+                           monkeypatch)
+    tm.prepare_model()
+    assert _calls(flm, "from_pretrained") and not _calls(fm, "from_pretrained")
+    peft = _calls(flm, "get_peft_model")[0]
+    assert "down_proj" in peft["target_modules"]
 
 
 # --------------------------------------------------------------------------
@@ -375,9 +408,11 @@ def test_export_reload_uses_fastmodel_and_router_off(monkeypatch):
 # --------------------------------------------------------------------------
 # 5. preflight: model type and build tools
 # --------------------------------------------------------------------------
-def test_unknown_model_type_names_the_transformers_needed():
+def test_unknown_model_type_names_the_upgrade():
     msg = mc.unsupported_model_type(QWEN4_CFG, registered={"llama", "qwen3_5"})
-    assert "transformers>=5.26.0" in msg and "--no-deps" in msg
+    assert "qwen4_moe" in msg and "pip install -U transformers --no-deps" in msg
+    other = mc.unsupported_model_type({"model_type": "brand_new_arch"}, registered=set())
+    assert "brand_new_arch" in other and "--no-deps" in other
     assert mc.unsupported_model_type(QWEN4_CFG, registered={"qwen4_moe"}) is None
     assert mc.unsupported_model_type({**QWEN4_CFG, "auto_map": {"x": "y"}}, set()) is None
 
@@ -386,7 +421,7 @@ def test_prepare_model_stops_before_download_on_old_transformers(monkeypatch):
     import transformers
     monkeypatch.setattr(transformers, "CONFIG_MAPPING", {"llama": object()})
     tm, flm, fm = _trainer({}, QWEN4_CFG, monkeypatch)
-    with pytest.raises(ValueError, match="5.26.0"):
+    with pytest.raises(ValueError, match="qwen4_moe"):
         tm.prepare_model()
     assert not fm.calls and not flm.calls
 
@@ -481,3 +516,30 @@ def test_text_dataset_never_takes_trl_assistant_only_loss(monkeypatch):
     assert tm._supports_assistant_mask(["messages"]) is True
     assert tm._supports_assistant_mask() is False
     assert tm._supports_assistant_mask(["text"]) is False
+
+
+def test_cc_counts_as_a_compiler(tmp_path):
+    from praisonai_train.preflight import build_tool_problems
+    found = {"/opt/x/bin/my-cc"}
+    which = lambda name: name if name in found else None
+    inc = tmp_path / "inc"
+    inc.mkdir()
+    (inc / "Python.h").write_text("")
+    probs = build_tool_problems(include_dir=str(inc), env={"CC": "/opt/x/bin/my-cc -O2"}, which=which)
+    assert not any("compiler" in p for p in probs)
+    assert any("compiler" in p for p in build_tool_problems(include_dir=str(inc), env={}, which=which))
+
+
+def test_redaction_masks_credentials_not_special_tokens():
+    out = mc.redact_config({"hf_token": "hf_x", "wandb_api_key": "k", "eos_token": "<|im_end|>",
+                            "pad_token": "<pad>", "max_new_tokens": 5, "nested": {"token": "t"}})
+    assert out["hf_token"] == "***" and out["wandb_api_key"] == "***"
+    assert out["nested"]["token"] == "***"
+    assert out["eos_token"] == "<|im_end|>" and out["pad_token"] == "<pad>"
+    assert out["max_new_tokens"] == 5
+
+
+def test_reward_is_refused_before_any_download():
+    from praisonai_train.train.llm.trainer import TrainModel
+    with pytest.raises(ValueError, match="sequence-classification"):
+        TrainModel.resolve_method({"method": "reward"})

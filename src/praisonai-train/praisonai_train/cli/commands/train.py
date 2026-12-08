@@ -35,8 +35,12 @@ def train_callback():
 # now reachable -- `llm` was the only command that would not accept --config,
 # though `export` and `serve` both do, so changing a LoRA rank meant editing a
 # YAML file the CLI gave you no way to point at.
+from praisonai_train.train.llm.methods import TRAINING_METHODS as _METHODS
+
+_METHOD_HELP = " | ".join(_METHODS)
+
 _TRAIN_FLAGS = (
-    ("method", "--method", "sft | cpt | dpo | orpo | kto"),
+    ("method", "--method", _METHOD_HELP),
     ("max_seq_length", "--max-seq-length", "Sequence length."),
     ("num_train_epochs", "--epochs", "Epochs. Ignored if --max-steps is set."),
     ("max_steps", "--max-steps", "Stop after this many steps."),
@@ -67,7 +71,7 @@ def train_llm(
     remote_gpus: Optional[int] = typer.Option(
         None, "--remote-gpus", help="How many GPUs the run expects to find."),
     model: Optional[str] = typer.Option(None, "--model", "-m", help="Base model to fine-tune"),
-    method: Optional[str] = typer.Option(None, "--method", help="sft | cpt | dpo | orpo | kto"),
+    method: Optional[str] = typer.Option(None, "--method", help=_METHOD_HELP),
     max_seq_length: Optional[int] = typer.Option(None, "--max-seq-length"),
     num_train_epochs: Optional[float] = typer.Option(None, "--epochs"),
     max_steps: Optional[int] = typer.Option(None, "--max-steps"),
@@ -783,9 +787,7 @@ def train_export(
 
     try:
         trainer = TrainModel.for_export(cfg)
-        model, tokenizer = trainer.load_model()
-        trainer.model = model
-        trainer.hf_tokenizer = tokenizer
+        trainer.attach_loaded(*trainer.load_model())
         if target == "hf":
             trainer.save_model_merged()
         elif target == "gguf":

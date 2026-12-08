@@ -171,3 +171,73 @@ def test_reward_accepts_a_sequence_classifier_under_peft():
 
     assert is_sequence_classifier(PeftModel())
     assert not is_sequence_classifier(_Model())
+
+
+def _kwargs_subclass(base, name):
+    """unsloth's patched configs: a dataclass parent and an __init__(**kwargs)
+    that forwards to it (unsloth 2026.12.4 UnslothSFTConfig / UnslothDPOConfig)."""
+    def __init__(self, *args, vllm_sampling_params=None, **kwargs):
+        base.__init__(self, *args, **kwargs)
+    return type(name, (base,), {"__init__": __init__})
+
+
+def test_kwargs_configs_still_get_warmup_steps_from_warmup_ratio(monkeypatch, tmp_path, capsys):
+    """Review item 3: with **kwargs the filter used to give up, so warmup_ratio
+    reached a config without the field and warmup became 0."""
+    monkeypatch.setattr(trainer_mod, "DPOConfig",
+                        _kwargs_subclass(FakeDPOConfig, "UnslothDPOConfig"), raising=False)
+    monkeypatch.setattr(trainer_mod, "is_bfloat16_supported", lambda: False, raising=False)
+    monkeypatch.setattr(trainer_mod, "SFTConfig", FakeSFTConfig, raising=False)
+    monkeypatch.setattr(trainer_mod, "DPOTrainer", _Trainer, raising=False)
+    tm = trainer_mod.TrainModel.__new__(trainer_mod.TrainModel)
+    tm.config = {"model_name": "m", "max_seq_length": 64, "method": "dpo", "max_steps": 1,
+                 "final_model_dir": str(tmp_path / "o"), "output_dir": str(tmp_path),
+                 "warmup_ratio": 0.1, "training_arguments": {"not_a_field": 1}}
+    tm.model, tm.hf_tokenizer, tm.processor = _Model(), _Tok(), None
+    tm.load_datasets = lambda: _DS([{}])
+    tm.train_model()
+    args = _Trainer.last.kw["args"]
+    assert args.warmup_steps == pytest.approx(0.1)
+    assert _warnings_about("not_a_field", capsys), "unknown keys must be named"
+
+
+def test_every_method_trainer_is_imported_from_trl_or_experimental(monkeypatch):
+    """The TRL imports come from TRAINING_METHODS: a method added there is
+    found at the top level or in trl.experimental.<method>, with no import code."""
+    import sys
+    from praisonai_train.train.llm.methods import TRAINING_METHODS
+
+    def mod(name, **attrs):
+        m = types.ModuleType(name)
+        m.__dict__.update(attrs)
+        monkeypatch.setitem(sys.modules, name, m)
+
+    stub = dict(FastLanguageModel=object(), FastModel=object(), is_bfloat16_supported=object(),
+                standardize_sharegpt=object(), get_chat_template=object(), TextStreamer=object(),
+                TrainingArguments=object(), load_dataset=object(), concatenate_datasets=object(),
+                virtual_memory=object(), UnslothTrainer=object(), UnslothTrainingArguments=object())
+    for name in ("unsloth", "unsloth.chat_templates", "torch", "transformers", "datasets", "psutil"):
+        mod(name, **stub)
+    top, exp = {"SFTTrainer": 1, "SFTConfig": 1}, {}
+    for i, (method, spec) in enumerate(TRAINING_METHODS.items()):
+        if method in ("sft", "cpt"):
+            continue
+        target = top if i % 2 else exp.setdefault(method, {})
+        target.update({spec["trainer"]: f"{method}T", spec["config"]: f"{method}C"})
+    mod("trl", **top)
+    mod("trl.experimental")
+    for method, attrs in exp.items():
+        mod(f"trl.experimental.{method}", **attrs)
+    from praisonai_train import preflight
+    monkeypatch.setattr(preflight, "check", lambda *a, **k: [])
+    keep = dict(trainer_mod.__dict__)
+    try:
+        trainer_mod._lazy_import_training_deps()
+        got = dict(trainer_mod.__dict__)
+    finally:
+        trainer_mod.__dict__.clear()
+        trainer_mod.__dict__.update(keep)
+    for method, spec in TRAINING_METHODS.items():
+        if method not in ("sft", "cpt"):
+            assert got.get(spec["trainer"]) == f"{method}T", method
+            assert got.get(spec["config"]) == f"{method}C", method

@@ -294,6 +294,10 @@ def test_export_command_dispatches_hf(monkeypatch, tmp_path):
         def load_model(self):
             return ("MODEL", "TOK")
 
+        def attach_loaded(self, model, tok):
+            self.model, self.hf_tokenizer = model, tok
+            return self
+
         def save_model_merged(self):
             called["target"] = "hf"
 
@@ -339,6 +343,10 @@ def test_export_gguf_saves_local_without_hf(monkeypatch, tmp_path):
         def load_model(self):
             return ("MODEL", "TOK")
 
+        def attach_loaded(self, model, tok):
+            self.model, self.hf_tokenizer = model, tok
+            return self
+
         def save_model_gguf(self):
             called.setdefault("calls", []).append("save_gguf")
 
@@ -377,6 +385,10 @@ def test_export_gguf_saves_local_and_pushes_with_hf(monkeypatch, tmp_path):
 
         def load_model(self):
             return ("MODEL", "TOK")
+
+        def attach_loaded(self, model, tok):
+            self.model, self.hf_tokenizer = model, tok
+            return self
 
         def save_model_gguf(self):
             called.setdefault("calls", []).append("save_gguf")
@@ -449,6 +461,10 @@ def _ollama_export_cfg(monkeypatch, tmp_path, push, config_push=None):
 
         def load_model(self):
             return ("MODEL", "TOK")
+
+        def attach_loaded(self, model, tok):
+            self.model, self.hf_tokenizer = model, tok
+            return self
 
         def create_and_push_ollama_model(self):
             seen.update(self.config)

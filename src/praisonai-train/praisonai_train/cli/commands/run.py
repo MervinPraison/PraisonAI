@@ -73,6 +73,19 @@ def checkpoints(
     typer.echo(f"\n{len(found)} checkpoint(s); newest is step {found[0]['step']}.")
 
 
+def base_model_of(model_dir) -> Optional[str]:
+    """The model a saved folder was trained from: the adapter's base, or the
+    folder itself for full/merged weights. None when neither file is there."""
+    model_dir = Path(model_dir)
+    adapter = model_dir / "adapter_config.json"
+    if adapter.is_file():
+        try:
+            return json.loads(adapter.read_text()).get("base_model_name_or_path")
+        except (OSError, ValueError):
+            return None
+    return str(model_dir) if (model_dir / "config.json").is_file() else None
+
+
 @app.command("infer")
 def infer(
     prompt: str = typer.Argument(..., help="What to send the model."),
@@ -82,34 +95,35 @@ def infer(
     temperature: float = typer.Option(0.7, "--temperature"),
     max_seq_length: int = typer.Option(2048, "--max-seq-length"),
     load_in_4bit: bool = typer.Option(True, "--load-in-4bit/--no-load-in-4bit"),
+    config: Optional[Path] = typer.Option(
+        None, "--config", "-c", exists=True,
+        help="The training config: reuses its chat template switches (enable_thinking...), "
+             "loader and precision."),
 ):
     """Generate once from a model you just trained."""
     try:
-        from unsloth import FastLanguageModel
         from transformers import TextStreamer
+        from praisonai_train.train.llm.trainer import TrainModel
     except ImportError as exc:
         _out().print_error(
             "Inference dependencies not installed",
             remediation='pip install "praisonai-train[llm]"')
         raise typer.Exit(1) from exc
 
-    model, tokenizer = FastLanguageModel.from_pretrained(
-        model_name=str(model_dir),
-        max_seq_length=max_seq_length,
-        load_in_4bit=load_in_4bit,
-    )
-    FastLanguageModel.for_inference(model)
-    inputs = tokenizer.apply_chat_template(
-        [{"role": "user", "content": prompt}],
-        tokenize=True, add_generation_prompt=True, return_tensors="pt",
-    ).to(model.device)
+    cfg = {}
+    if config is not None:
+        import yaml
+        cfg = yaml.safe_load(config.read_text()) or {}
+    cfg.update(final_model_dir=str(model_dir), max_seq_length=max_seq_length)
+    cfg.setdefault("load_in_4bit", load_in_4bit)
+    cfg.setdefault("model_name", base_model_of(model_dir))
+    # Same loader, processor unwrap, router-logit switch and template kwargs
+    # as training: a multimodal/MoE model reloads the way it was trained.
+    tm = TrainModel.for_export(cfg)
+    tm.attach_loaded(*tm.load_model()).prepare_for_inference()
     # Streamed rather than returned in one lump: the first token is the answer
     # to "is this model alive", and on a large model it arrives long before the
     # last one.
-    from praisonai_train.train.llm.model_compat import generate_kwargs
-    model.generate(
-        **generate_kwargs(inputs, temperature=temperature),
-        streamer=TextStreamer(tokenizer, skip_prompt=True),
-        max_new_tokens=max_new_tokens,
-        use_cache=True,
-    )
+    tm.generate_text([{"role": "user", "content": prompt}], max_new_tokens=max_new_tokens,
+                     temperature=temperature,
+                     streamer=TextStreamer(tm.hf_tokenizer, skip_prompt=True))

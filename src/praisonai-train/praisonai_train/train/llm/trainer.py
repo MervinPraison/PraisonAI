@@ -24,8 +24,11 @@ from praisonai_train.train.llm.model_compat import (
     generate_kwargs,
     is_sequence_classifier,
     chat_template_kwargs,
+    derive_response_markers,
     choose_loader,
     debug_enabled,
+    default_load_in_4bit,
+    passthrough_kwargs,
     detect_end_of_turn,
     disable_router_logits,
     has_usable_template,
@@ -53,54 +56,7 @@ def _debug(*args, **kwargs):
 # Each entry names the TRL trainer and config class, the columns the dataset must
 # provide, and whether the method needs a frozen reference model. Adding a method
 # is one entry plus its import.
-TRAINING_METHODS = {
-    "sft": {
-        "trainer": "SFTTrainer", "config": "SFTConfig",
-        "columns": (), "needs_ref_model": False,
-        "summary": "supervised fine-tuning on completions",
-    },
-    "cpt": {
-        # Continued pretraining. Same trainer as SFT, but the embedding layers
-        # need their own, much lower learning rate -- which lives on
-        # UnslothTrainer, not SFTTrainer (unsloth/trainer.py:445-524).
-        "trainer": "UnslothTrainer", "config": "UnslothTrainingArguments",
-        "columns": ("text",), "needs_ref_model": False,
-        "summary": "continued pretraining on a raw-text corpus",
-    },
-    "dpo": {
-        "trainer": "DPOTrainer", "config": "DPOConfig",
-        "columns": ("prompt", "chosen", "rejected"), "needs_ref_model": True,
-        "summary": "direct preference optimisation on chosen/rejected pairs",
-    },
-    "orpo": {
-        "trainer": "ORPOTrainer", "config": "ORPOConfig",
-        # ORPO folds the reference model into its loss, so there is none to hold.
-        "columns": ("prompt", "chosen", "rejected"), "needs_ref_model": False,
-        "summary": "odds-ratio preference optimisation, no reference model",
-    },
-    "grpo": {
-        "trainer": "GRPOTrainer", "config": "GRPOConfig",
-        # GRPO generates its own completions, so the corpus is prompts only.
-        "columns": ("prompt",), "needs_ref_model": False,
-        "needs_rewards": True,
-        "summary": "group-relative policy optimisation, scored by reward functions",
-    },
-    "reward": {
-        "trainer": "RewardTrainer", "config": "RewardConfig",
-        "columns": ("chosen", "rejected"), "needs_ref_model": False,
-        "summary": "train a reward model on preference pairs",
-    },
-    "cpo": {
-        "trainer": "CPOTrainer", "config": "CPOConfig",
-        "columns": ("prompt", "chosen", "rejected"), "needs_ref_model": False,
-        "summary": "contrastive preference optimisation, no reference model",
-    },
-    "kto": {
-        "trainer": "KTOTrainer", "config": "KTOConfig",
-        "columns": ("prompt", "completion", "label"), "needs_ref_model": True,
-        "summary": "Kahneman-Tversky optimisation on thumbs-up/down labels",
-    },
-}
+from praisonai_train.train.llm.methods import TRAINING_METHODS  # noqa: E402  (re-exported)
 
 # Turn markers for masking the prompt out of the loss.
 #
@@ -217,9 +173,12 @@ def _accepted_config_fields(cfg_cls):
         params = inspect.signature(cfg_cls.__init__).parameters
     except (TypeError, ValueError):
         return fields or None
-    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
-        return None          # **kwargs: it accepts anything, filter nothing
-    fields.update(n for n in params if n != "self")
+    # A **kwargs __init__ (unsloth's patched Unsloth*Config classes) still
+    # forwards to the dataclass parent, which takes only its fields. Treating
+    # **kwargs as "accept anything" let warmup_ratio through to a
+    # transformers 5 config that silently drops it (no warmup at all).
+    fields.update(n for n, p in params.items()
+                  if n != "self" and p.kind not in (p.VAR_KEYWORD, p.VAR_POSITIONAL))
     return fields or None
 
 
@@ -230,6 +189,17 @@ PEFT_PASSTHROUGH = (
     "modules_to_save", "rank_pattern", "alpha_pattern", "use_dora",
     "finetune_last_n_layers", "layers_to_transform", "layers_pattern",
     "target_parameters", "init_lora_weights",
+)
+
+
+# unsloth from_pretrained options a config may name at the top level. Listed
+# only so validate_config does not call them unknown: they are forwarded by
+# the loader's live signature (passthrough_kwargs), and any option not here
+# still reaches unsloth through `model_kwargs:`.
+LOADER_OPTIONS = (
+    "text_only", "qat_scheme", "offload_embedding", "unsloth_tiled_mlp",
+    "float8_kv_cache", "use_exact_model_name", "rope_scaling",
+    "float32_mixed_precision", "resize_model_vocab", "fix_tokenizer",
 )
 
 
@@ -382,23 +352,20 @@ def _lazy_import_training_deps():
             UnslothTrainer = UnslothTrainingArguments = None
         # Imported lazily and individually: a TRL old enough to lack one of these
         # should still be able to run the others rather than failing at import.
+        # The names come from TRAINING_METHODS, so a method added there needs
+        # no import code. TRL 1.x keeps some (ORPO, CPO) only in
+        # trl.experimental.<method>, so that is tried second.
         _pref = {}
-        for _name in ("DPOTrainer", "DPOConfig", "ORPOTrainer", "ORPOConfig",
-                      "KTOTrainer", "KTOConfig", "GRPOTrainer", "GRPOConfig",
-                      "RewardTrainer", "RewardConfig", "CPOTrainer", "CPOConfig"):
-            try:
-                _pref[_name] = getattr(__import__("trl", fromlist=[_name]), _name)
-            except (ImportError, AttributeError):
-                pass
-        # TRL 1.x moved ORPO and CPO out of the top level into trl.experimental.
-        for _name, _mod in (("ORPOTrainer", "orpo"), ("ORPOConfig", "orpo"),
-                            ("CPOTrainer", "cpo"), ("CPOConfig", "cpo")):
-            if _name not in _pref:
-                try:
-                    _pref[_name] = getattr(
-                        importlib.import_module(f"trl.experimental.{_mod}"), _name)
-                except (ImportError, AttributeError):
-                    pass
+        for _method, _spec in TRAINING_METHODS.items():
+            if _method in ("sft", "cpt"):
+                continue
+            for _name in (_spec["trainer"], _spec["config"]):
+                for _where in ("trl", f"trl.experimental.{_method}"):
+                    try:
+                        _pref[_name] = getattr(importlib.import_module(_where), _name)
+                        break
+                    except (ImportError, AttributeError):
+                        continue
         from datasets import load_dataset, concatenate_datasets
         from psutil import virtual_memory
         # Make available in global scope for the rest of the module
@@ -647,7 +614,8 @@ class TrainModel:
         # loader to use, which parts get LoRA, and chat-template switches such
         # as thinking off -- passed to every apply_chat_template call.
         "loader", *FINETUNE_SELECTORS,
-        "chat_template_kwargs", "enable_thinking", "reasoning_effort",
+        "chat_template_kwargs", "enable_thinking", "reasoning_effort", "response_markers",
+        "model_kwargs", "peft_kwargs", "load_in_16bit", "load_in_fp8", *LOADER_OPTIONS,
     })
 
     @staticmethod
@@ -659,6 +627,8 @@ class TrainModel:
             raise ValueError(
                 f"method '{method}' is not supported. Choose one of: "
                 + ", ".join(f"{k} ({v['summary']})" for k, v in TRAINING_METHODS.items()))
+        if TRAINING_METHODS[method].get("unavailable"):
+            raise ValueError(TRAINING_METHODS[method]["unavailable"])
         config["method"] = method
         return method
 
@@ -673,7 +643,7 @@ class TrainModel:
         if name:
             from praisonai_train.models import describe_unknown, is_known
             if not is_known(name):
-                print(f"WARNING: {describe_unknown(name)}")
+                print(f"NOTE: {describe_unknown(name)}")
 
         required = ["model_name", "max_seq_length", "dataset"]
         missing = [k for k in required if not self.config.get(k)]
@@ -820,6 +790,27 @@ class TrainModel:
                 return True
         return False
 
+    def _response_markers_for_run(self):
+        """Turn markers for train_on_responses_only, most specific first:
+        `response_markers: [user_opener, assistant_opener]` in the config, then
+        the markers read off the tokenizer's actual template (any family, no
+        table), then the name table as a last resort."""
+        given = self.config.get("response_markers")
+        if given:
+            if not (isinstance(given, (list, tuple)) and len(given) == 2
+                    and all(isinstance(m, str) and m for m in given)):
+                raise ValueError("response_markers must be two non-empty strings: "
+                                 "[user turn opener, assistant turn opener].")
+            return tuple(given)
+        tok = getattr(self, "hf_tokenizer", None)
+        if tok is not None and has_usable_template(tok):
+            derived = derive_response_markers(tok, chat_template_kwargs(self.config))
+            if derived:
+                return derived
+        tpl = self.config.get("chat_template")
+        return resolve_response_markers(
+            None if wants_own_template(tpl) else tpl, self.config.get("model_name", ""))
+
     def _supports_assistant_mask(self, dataset_columns=("text",)):
         """True iff assistant-only loss will actually produce a usable mask for this
         tokenizer (mirrors TRL's runtime check), so we can auto-enable it without
@@ -835,7 +826,7 @@ class TrainModel:
         template = getattr(tok, "chat_template", None)
         # Without a {% generation %} block transformers can only warn and return
         # an all-zero mask; skip the probe instead of printing that warning.
-        if not template or "generation" not in str(template):
+        if not template or "{% generation" not in str(template).replace("{%-", "{%"):
             return False
         dummy = [{"role": "user", "content": "ping"},
                  {"role": "assistant", "content": "pong"}]
@@ -903,6 +894,10 @@ class TrainModel:
             problem = None
         if problem:
             raise ValueError(problem)
+        if model_cfg is None and str(self.config.get("loader") or "auto").lower() == "auto":
+            print(f"NOTE: could not read config.json for '{self.config['model_name']}' "
+                  f"(offline, gated or a local folder without it); loading with "
+                  f"FastLanguageModel. Set loader: model for a multimodal checkpoint.")
         choice = choose_loader(self.config, model_cfg)
         self._is_moe = is_moe_config(model_cfg)
         fast_model = globals().get("FastModel")
@@ -916,6 +911,26 @@ class TrainModel:
             return fast_model
         return globals().get("FastLanguageModel")
 
+    def _load_kwargs(self, model_name, max_seq_length):
+        """from_pretrained kwargs shared by training and reloading, so a model
+        is reloaded with the precision it was trained under."""
+        dtype_cfg = self.config.get("dtype")  # None | "float16" | "bfloat16"
+        load_kwargs = dict(
+            model_name=model_name,
+            max_seq_length=max_seq_length,
+            dtype=getattr(torch, dtype_cfg) if isinstance(dtype_cfg, str) else None,
+            load_in_4bit=default_load_in_4bit(self.config, self._flag),
+        )
+        for key in ("load_in_8bit", "load_in_16bit", "load_in_fp8", "full_finetuning"):
+            if self.config.get(key) is not None:
+                load_kwargs[key] = self._flag(self.config[key])
+        load_kwargs.update(model_access_kwargs(self.config, self._flag))
+        chosen = [k for k in ("load_in_4bit", "load_in_8bit", "load_in_16bit", "load_in_fp8")
+                  if load_kwargs.get(k)]
+        if len(chosen) > 1:
+            raise ValueError(f"Set only one of {' / '.join(chosen)}, not several.")
+        return load_kwargs
+
     def prepare_model(self):
         _debug("DEBUG: Preparing model and tokenizer...")
         # --- Multi-GPU / DDP detection (torchrun sets LOCAL_RANK/WORLD_SIZE) ---
@@ -923,27 +938,15 @@ class TrainModel:
         world_size = int(os.environ.get("WORLD_SIZE", 1))
         self._distributed = world_size > 1
         # --- Quantization / precision flexibility ---
-        dtype_cfg = self.config.get("dtype")  # None | "float16" | "bfloat16"
-        dtype = getattr(torch, dtype_cfg) if isinstance(dtype_cfg, str) else None
-        load_kwargs = dict(
-            model_name=self.config["model_name"],
-            max_seq_length=self.config["max_seq_length"],
-            dtype=dtype,
-            load_in_4bit=self._flag(self.config.get("load_in_4bit"), default=True),
-        )
-        if self.config.get("load_in_8bit") is not None:
-            load_kwargs["load_in_8bit"] = self._flag(self.config["load_in_8bit"])
-        load_kwargs.update(model_access_kwargs(self.config, self._flag))
-        if self.config.get("full_finetuning") is not None:
-            load_kwargs["full_finetuning"] = self._flag(self.config["full_finetuning"])
-        if load_kwargs.get("load_in_4bit") and load_kwargs.get("load_in_8bit"):
-            raise ValueError("Set only one of load_in_4bit / load_in_8bit, not both.")
+        load_kwargs = self._load_kwargs(self.config["model_name"], self.config["max_seq_length"])
         if self._distributed:
             # Under DDP each rank loads the FULL model on its own GPU. Do NOT use
             # "auto"/"balanced" (that is single-process model-parallel and conflicts).
             load_kwargs["device_map"] = {"": local_rank}
             _debug(f"DEBUG: DDP rank {local_rank}/{world_size} -> device_map {{'':{local_rank}}}")
         loader_cls = self._resolve_loader()
+        load_kwargs.update(passthrough_kwargs(
+            self.config, loader_cls.from_pretrained, "model_kwargs", load_kwargs))
         self.model, original_tokenizer = loader_cls.from_pretrained(**load_kwargs)
         _debug("DEBUG: Model and original tokenizer loaded.")
         # FastModel returns a processor for multimodal checkpoints. Padding,
@@ -991,15 +994,15 @@ class TrainModel:
             return
         selectors = {k: self._flag(self.config[k]) for k in FINETUNE_SELECTORS
                      if self.config.get(k) is not None}
-        if (not selectors and getattr(self, "_is_moe", False)
-                and loader_cls is globals().get("FastModel")
+        fast_model = globals().get("FastModel")
+        on_fast_model = fast_model is not None and loader_cls is fast_model
+        if (on_fast_model and not selectors
                 and self.config.get("lora_target_modules") is None):
-            # Unsloth's MoE recipe (Qwen4): LoRA on the language attention only.
-            # The seven-name default would also hit the shared-expert MLP.
+            # FastModel's own default also adapts the vision tower; a text
+            # dataset never trains it. Language attention + MLP, as the
+            # seven-name default does for a causal LM.
             selectors = {"finetune_vision_layers": False, "finetune_language_layers": True,
-                         "finetune_attention_modules": True, "finetune_mlp_modules": False}
-            print("NOTE: MoE checkpoint: LoRA on language attention only "
-                  "(set finetune_mlp_modules / lora_target_modules to change).")
+                         "finetune_attention_modules": True, "finetune_mlp_modules": True}
         default_targets = None if selectors else [
             "q_proj", "k_proj", "v_proj", "o_proj",
             "gate_proj", "up_proj", "down_proj"]
@@ -1021,12 +1024,18 @@ class TrainModel:
         # finetune_* selectors pick LoRA targets by role (vision/language,
         # attention/MLP) instead of by module name; only FastModel takes them.
         peft_kwargs.update(selectors)
+        extra_peft = self.config.get("peft_kwargs") or {}
+        if not isinstance(extra_peft, dict):
+            raise ValueError("peft_kwargs must be a mapping of keyword arguments.")
+        peft_kwargs.update(extra_peft)
         if peft_kwargs.get("target_modules") is None:
             peft_kwargs.pop("target_modules")
         # Selectors need FastModel's get_peft_model; without them keep the
         # FastLanguageModel path every existing config was tuned on.
-        fast_model = globals().get("FastModel")
-        peft_cls = fast_model if (selectors and fast_model is not None) else FastLanguageModel
+        # LoRA is added by the class that loaded the model; selectors exist
+        # only on FastModel, so they also force it.
+        peft_cls = fast_model if (on_fast_model or (selectors and fast_model is not None)) \
+            else FastLanguageModel
         self.model = peft_cls.get_peft_model(self.model, **peft_kwargs)
         _debug("DEBUG: LoRA adapters added.")
 
@@ -1320,9 +1329,7 @@ class TrainModel:
         # would corrupt the run. Skip the whole decision for those methods.
         method = self.config.get("method", "sft")
         if method == "sft":
-            tpl = self.config.get("chat_template")
-            markers = resolve_response_markers(
-                None if wants_own_template(tpl) else tpl, self.config.get("model_name", ""))
+            markers = self._response_markers_for_run()
 
             mask_setting = self.config.get(
                 "assistant_only_loss", self.config.get("train_on_responses_only", "auto"))
@@ -1347,7 +1354,8 @@ class TrainModel:
                     f"assistant_only_loss is enabled but neither masking route is "
                     f"available for '{self.config['model_name']}': the chat template has "
                     f"no {{% generation %}} markers, and no turn markers are known for it. "
-                    f"Set assistant_only_loss: false to train on the full sequence, or "
+                    f"Set assistant_only_loss: false to train on the full sequence, set "
+                    f"response_markers: [user opener, assistant opener], or "
                     f"choose a chat_template from: "
                     f"{', '.join(sorted(set(TEMPLATE_TO_MARKERS)))}."
                 )
@@ -1576,23 +1584,60 @@ class TrainModel:
             self.save_final(final_dir)
             _debug(f"DEBUG: Saved model and tokenizer to '{final_dir}'.")
 
-    def save_final(self, final_dir):
-        """Save the adapter, tokenizer (or processor) and generation config."""
-        self.finalize_for_generation()
-        self.model.save_pretrained(final_dir)
-        # A processor (multimodal checkpoint) is saved whole, so the folder
-        # loads back as the same kind of model; it wraps hf_tokenizer.
+    def _saver(self):
+        """What to save next to the weights: the processor for a multimodal
+        checkpoint (so it reloads as the same kind of model), synced with the
+        trained tokenizer; otherwise the tokenizer."""
         saver = getattr(self, "processor", None) or self.hf_tokenizer
         if saver is not self.hf_tokenizer:
             saver.tokenizer = self.hf_tokenizer
             if getattr(self, "_template_switched", False) and hasattr(saver, "chat_template"):
                 # The processor's own template would win on reload.
                 saver.chat_template = self.hf_tokenizer.chat_template
-        saver.save_pretrained(final_dir)
+        return saver
+
+    def attach_loaded(self, model, tokenizer_or_processor):
+        """Adopt a model reloaded with load_model() for export or inference."""
+        self.model = model
+        tok = unwrap_tokenizer(tokenizer_or_processor)
+        self.processor = tokenizer_or_processor if tok is not tokenizer_or_processor else None
+        self.hf_tokenizer = tok
+        disable_router_logits(model)
+        return self
+
+    def prepare_for_inference(self):
+        """Switch the model to inference with the class that loads it."""
+        if self.config.get("model_name"):
+            loader = self._resolve_loader()
+        else:
+            from unsloth import FastLanguageModel as loader
+        loader.for_inference(self.model)
+        disable_router_logits(self.model)
+        return self
+
+    def generate_text(self, messages, max_new_tokens=256, temperature=0.0, **gen_kwargs):
+        """One generation through the trained chat template (thinking switch
+        and other chat_template_kwargs included). Returns the new text."""
+        inputs = self.hf_tokenizer.apply_chat_template(
+            messages, tokenize=True, add_generation_prompt=True, return_tensors="pt",
+            **chat_template_kwargs(self.config))
+        inputs = inputs.to(self.model.device)
+        kwargs = generate_kwargs(inputs, temperature=temperature)
+        out = self.model.generate(**kwargs, max_new_tokens=max_new_tokens, use_cache=True,
+                                  **gen_kwargs)
+        prompt_len = kwargs["input_ids"].shape[-1]
+        return self.hf_tokenizer.decode(out[0][prompt_len:], skip_special_tokens=True)
+
+    def save_final(self, final_dir):
+        """Save the adapter, tokenizer (or processor) and generation config."""
+        self.finalize_for_generation()
+        self.model.save_pretrained(final_dir)
+        self._saver().save_pretrained(final_dir)
         # A PEFT adapter save does not write generation_config.json, so a reload
         # takes the BASE config's eos (Qwen3.5: <|endoftext|>) even when the
         # in-memory one was right -- HF's Trainer aligns it during training,
-        # which is why checking for "changed" was not enough. Always write it.
+        # which is why checking for "changed" was not enough. Write it whenever
+        # the template's end of turn is known.
         gen = getattr(self.model, "generation_config", None)
         if gen is not None and getattr(self, "_eot", None):
             gen.save_pretrained(final_dir)
@@ -1621,46 +1666,23 @@ class TrainModel:
         return self._eos_note
 
     def inference(self, instruction, input_text):
-        self._resolve_loader().for_inference(self.model)
-        disable_router_logits(self.model)
+        self.prepare_for_inference()
         messages = [{"role": "user", "content": f"{instruction}\n\nInput: {input_text}"}]
-        inputs = self.hf_tokenizer.apply_chat_template(
-            messages,
-            tokenize=True,
-            add_generation_prompt=True,
-            return_tensors="pt",
-            **chat_template_kwargs(self.config),
-        ).to(self.device)
-        outputs = self.model.generate(
-            **generate_kwargs(inputs, temperature=1.5),
-            max_new_tokens=64,
-            use_cache=True,
-            min_p=0.1
-        )
-        _debug("DEBUG: Inference output:", self.hf_tokenizer.batch_decode(outputs))
+        text = self.generate_text(messages, max_new_tokens=64, temperature=1.5, min_p=0.1)
+        _debug("DEBUG: Inference output:", text)
 
     def load_model(self):
         from unsloth import FastLanguageModel  # noqa: F811 (export path imports lazily)
         # Reload with the SAME precision/quantization the model was trained under,
         # otherwise an 8-bit (or full-precision) model gets reloaded in 4-bit — a
         # different memory footprint that can OOM or silently change behaviour.
-        dtype_cfg = self.config.get("dtype")
-        load_kwargs = dict(
-            model_name=self.config.get("final_model_dir", "lora_model"),
-            max_seq_length=self.config.get("max_seq_length", 2048),
-            dtype=getattr(torch, dtype_cfg) if isinstance(dtype_cfg, str) else None,
-            load_in_4bit=self._flag(self.config.get("load_in_4bit"), default=True),
-        )
-        if self.config.get("load_in_8bit") is not None:
-            load_kwargs["load_in_8bit"] = self._flag(self.config["load_in_8bit"])
-            if load_kwargs["load_in_8bit"]:
-                load_kwargs["load_in_4bit"] = False
-        load_kwargs.update(model_access_kwargs(self.config, self._flag))
-        if self.config.get("full_finetuning") is not None:
-            load_kwargs["full_finetuning"] = self._flag(self.config["full_finetuning"])
+        load_kwargs = self._load_kwargs(self.config.get("final_model_dir", "lora_model"),
+                                         self.config.get("max_seq_length", 2048))
         loader_cls = FastLanguageModel
         if self.config.get("model_name"):
             loader_cls = self._resolve_loader()
+        load_kwargs.update(passthrough_kwargs(
+            self.config, loader_cls.from_pretrained, "model_kwargs", load_kwargs))
         model, tokenizer = loader_cls.from_pretrained(**load_kwargs)
         disable_router_logits(model)
         return model, tokenizer
@@ -1710,7 +1732,7 @@ class TrainModel:
         method = self.config.get("save_method", "merged_16bit")
         _debug(f"DEBUG: writing {method} weights to {target}")
         self.model.save_pretrained_merged(
-            target, self.hf_tokenizer, save_method=method)
+            target, self._saver(), save_method=method)
         print(f"Merged model written to {target}")
         return target
 
@@ -1721,7 +1743,7 @@ class TrainModel:
         try:
             self.model.push_to_hub_merged(
                 repo,
-                self.hf_tokenizer,
+                self._saver(),
                 save_method=self.config.get("save_method", "merged_16bit"),
                 **self.hub_push_kwargs()
             )
@@ -1734,7 +1756,7 @@ class TrainModel:
         try:
             self.model.push_to_hub_gguf(
                 repo,
-                self.hf_tokenizer,
+                self._saver(),
                 quantization_method=self.config.get("quantization_method", "q4_k_m"),
                 **({"imatrix_file": self.config["imatrix_file"]}
                    if self.config.get("imatrix_file") else {}),
@@ -1746,12 +1768,36 @@ class TrainModel:
     def save_model_gguf(self):
         self.model.save_pretrained_gguf(
             self.config["hf_model_name"],
-            self.hf_tokenizer,
+            self._saver(),
             quantization_method=self.config.get("quantization_method", "q4_k_m"),
         )
 
+    def _unsloth_modelfile(self, output_model):
+        """unsloth's own Modelfile for this tokenizer, or None.
+
+        unsloth keeps current Ollama templates for every chat template it
+        ships (tokenizer._ollama_modelfile, set by get_chat_template, else a
+        lookup by model name), so the trained format and the served format
+        come from the same place. The table below is only the fallback.
+        """
+        tok = getattr(self, "hf_tokenizer", None)
+        if tok is None:
+            return None
+        try:
+            from unsloth.save import create_ollama_modelfile
+            content = create_ollama_modelfile(tok, self.config["model_name"], output_model)
+        except Exception as exc:  # unsloth missing/older: use the fallback table
+            _debug(f"DEBUG: unsloth Modelfile unavailable: {exc}")
+            return None
+        if not content or not str(content).lstrip().upper().startswith("FROM"):
+            return None
+        return str(content).rstrip() + "\n"
+
     def prepare_modelfile_content(self):
         output_model = self.config["hf_model_name"]
+        from_unsloth = self._unsloth_modelfile(output_model)
+        if from_unsloth:
+            return from_unsloth
         model_name = self.config["model_name"].lower()
         # Mapping from model name keywords to their default TEMPLATE and stop tokens (and optional SYSTEM/num_ctx)
         mapping = {
@@ -1924,7 +1970,18 @@ class TrainModel:
     {{ .Prompt }}<|im_end|>
     {{ end }}<|im_start|>assistant
     {{ end }}{{ .Response }}{{ if .Response }}<|im_end|>{{ end }}""",
-                "stop_tokens": ["</s>", "USER:", "ASSSISTANT:"]
+                "stop_tokens": ["</s>", "USER:", "ASSISTANT:"]
+            },
+            "gemma-4": {
+                # Gemma 4 renders <|turn>role ... <turn|> (not Gemma 2/3's
+                # <start_of_turn>); same unsloth gemma-4 Ollama template.
+                "template": """<|turn>user
+    {{ if .System }}{{ .System }}
+    {{ end }}{{ .Prompt }}<turn|>
+    <|turn>model
+    {{ .Response }}<turn|>
+    """,
+                "stop_tokens": ["<turn|>", "<|turn>"]
             },
             "gemma": {
                 # Gemma uses <start_of_turn>/<end_of_turn> and has no system role;
@@ -1939,11 +1996,13 @@ class TrainModel:
                 "stop_tokens": ["<end_of_turn>", "<start_of_turn>"]
             }
         }
-        # Select mapping by checking if any key is in the model_name.
+        # Select mapping by the longest key found in the model name, so
+        # "gemma-4" wins over "gemma" ("gemma4" written either way).
         chosen = None
-        for key, settings in mapping.items():
-            if key in model_name:
-                chosen = settings
+        squashed = model_name.replace("-", "")
+        for key in sorted(mapping, key=len, reverse=True):
+            if key in model_name or key.replace("-", "") in squashed:
+                chosen = mapping[key]
                 break
         if chosen is None:
             # No known family matched the model name — the generic Llama-style

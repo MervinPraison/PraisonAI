@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 # them only makes sense on the FastModel path.
 FINETUNE_SELECTORS = (
     "finetune_vision_layers", "finetune_language_layers",
-    "finetune_attention_modules", "finetune_mlp_modules",
+    "finetune_attention_modules", "finetune_mlp_modules", "finetune_audio_layers",
 )
 
 LOADER_CHOICES = ("auto", "language", "model")
@@ -31,13 +31,6 @@ LOADER_CHOICES = ("auto", "language", "model")
 # Values of `chat_template` that mean "keep the model's own template".
 OWN_TEMPLATE_VALUES = frozenset({"own", "model", "native", "default", "auto"})
 
-# First transformers release that registers a model_type unsloth cannot
-# supply itself (the checkpoint ships no remote modelling code). Verified
-# against the transformers tags: models/qwen4_moe/ first appears at v5.26.0.
-MIN_TRANSFORMERS_FOR_MODEL_TYPE = {
-    "qwen4_moe": "5.26.0",
-    "qwen4_moe_text": "5.26.0",
-}
 
 
 def wants_own_template(chat_template) -> bool:
@@ -67,9 +60,10 @@ def choose_loader(config: dict, model_config: dict | None = None) -> str:
 
     An explicit ``loader:`` wins. Otherwise FastModel is chosen for checkpoints
     whose architecture is ``*ForConditionalGeneration``, that carry a
-    ``vision_config``, that are MoE, or when any ``finetune_*`` selector is set
-    (only FastModel understands them). Everything else keeps FastLanguageModel,
-    so existing Llama/Qwen2.5 configs behave exactly as before.
+    ``vision_config``, or when any ``finetune_*`` selector is set (only
+    FastModel understands them). Everything else, causal MoE included
+    (Qwen3-30B-A3B, gpt-oss, Mixtral), keeps FastLanguageModel, so existing
+    configs behave exactly as before.
     """
     explicit = str(config.get("loader") or "auto").strip().lower()
     if explicit not in LOADER_CHOICES:
@@ -84,7 +78,7 @@ def choose_loader(config: dict, model_config: dict | None = None) -> str:
         archs = model_config.get("architectures") or []
         if any(str(a).endswith("ForConditionalGeneration") for a in archs):
             return "model"
-        if model_config.get("vision_config") or is_moe_config(model_config):
+        if model_config.get("vision_config"):
             return "model"
     return "language"
 
@@ -93,10 +87,67 @@ def unwrap_tokenizer(obj):
     """The text tokenizer inside a processor, or the object itself.
 
     FastModel returns a processor for multimodal checkpoints; padding, chat
-    templating and loss masking all need the tokenizer it wraps.
+    templating and loss masking all need the tokenizer it wraps. Only a real
+    processor is unwrapped: transformers 5's Mistral backend also has a
+    ``.tokenizer`` (a raw mistral_common one) that is not a HF tokenizer.
     """
     inner = getattr(obj, "tokenizer", None)
-    return inner if inner is not None else obj
+    if inner is None:
+        return obj
+    try:
+        from transformers import ProcessorMixin
+    except Exception:
+        ProcessorMixin = None
+    if ProcessorMixin is not None and isinstance(obj, ProcessorMixin):
+        return inner
+    # No transformers (tests, odd installs): unwrap only when the inner object
+    # is itself a chat tokenizer and the outer one is not.
+    if (callable(getattr(inner, "apply_chat_template", None))
+            and not hasattr(obj, "pad_token")):
+        return inner
+    return obj
+
+
+# Precision switches that replace 4-bit loading when one of them is on.
+OTHER_PRECISIONS = ("load_in_8bit", "load_in_16bit", "load_in_fp8", "full_finetuning")
+
+
+def accepted_params(func) -> frozenset:
+    """Named parameters of ``func`` (empty when it only takes *args/**kwargs)."""
+    import inspect
+    try:
+        params = inspect.signature(func).parameters.values()
+    except (TypeError, ValueError):
+        return frozenset()
+    return frozenset(p.name for p in params
+                     if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY))
+
+
+def passthrough_kwargs(config: dict, func, mapping_key: str, already: dict) -> dict:
+    """Extra keyword arguments for an unsloth call, read from the config.
+
+    Two sources, so a new unsloth option needs no code change here:
+    any top-level config key that ``func`` names as a parameter (unsloth's own
+    name, so its meaning is unsloth's), and the free-form ``mapping_key``
+    mapping (``model_kwargs:`` / ``peft_kwargs:``), which always wins. Keys the
+    trainer already set are left alone unless the mapping names them.
+    """
+    out = {}
+    for name in accepted_params(func):
+        if name in config and name not in already and config[name] is not None:
+            out[name] = config[name]
+    extra = config.get(mapping_key) or {}
+    if not isinstance(extra, dict):
+        raise ValueError(f"{mapping_key} must be a mapping of keyword arguments.")
+    out.update(extra)
+    return out
+
+
+def default_load_in_4bit(config: dict, flag) -> bool:
+    """4-bit stays the default unless another precision was chosen."""
+    if config.get("load_in_4bit") is not None:
+        return flag(config["load_in_4bit"])
+    return not any(flag(config.get(k), default=False) for k in OTHER_PRECISIONS)
 
 
 def chat_template_kwargs(config: dict) -> dict:
@@ -181,6 +232,93 @@ def detect_end_of_turn(tok, template_kwargs: dict | None = None):
         if tail.startswith(name):
             return name
     return None
+
+
+_U1, _A1, _U2, _A2 = "PRAISON_U1_q", "PRAISON_A1_q", "PRAISON_U2_q", "PRAISON_A2_q"
+
+
+def _leading_special(text: str, specials):
+    text = text.lstrip()
+    for name in specials:
+        if text.startswith(name):
+            return name
+    return None
+
+
+def _strip_closers(segment: str, closers) -> str:
+    """Drop the tokens that close the previous turn (and whitespace) from the
+    start of ``segment``, leaving the opening marker of the next turn."""
+    seg = segment.lstrip()
+    changed = True
+    while changed:
+        changed = False
+        for name in closers:
+            if seg.startswith(name) and seg[len(name):].strip():
+                seg = seg[len(name):].lstrip("\n ")
+                changed = True
+    return seg
+
+
+def _common_prefix(a: str, b: str) -> str:
+    n = 0
+    for x, y in zip(a, b):
+        if x != y:
+            break
+        n += 1
+    return a[:n]
+
+
+def derive_response_markers(tok, template_kwargs: dict | None = None):
+    """(instruction_part, response_part) read off the tokenizer's own template.
+
+    Renders a two-exchange chat and a generation prompt through the real
+    template, then takes the text that opens a user turn and the text that
+    opens an assistant turn. Works for any family (ChatML, Llama 3, Gemma,
+    Phi-4, harmony, Mistral...) without a per-model table. None when the
+    template cannot render the probe or the markers are not usable.
+    """
+    kwargs = dict(template_kwargs or {})
+    chat = [{"role": "user", "content": _U1}, {"role": "assistant", "content": _A1},
+            {"role": "user", "content": _U2}, {"role": "assistant", "content": _A2}]
+    try:
+        full = tok.apply_chat_template(chat, tokenize=False, add_generation_prompt=False, **kwargs)
+        gen = tok.apply_chat_template(chat[:1], tokenize=False, add_generation_prompt=True, **kwargs)
+    except Exception as exc:
+        logger.debug("response-marker probe failed: %s", exc)
+        return None
+    if isinstance(full, list):
+        full = full[0] if full else ""
+    if isinstance(gen, list):
+        gen = gen[0] if gen else ""
+    if not all(isinstance(t, str) for t in (full, gen)):
+        return None
+    pos = [full.find(m) for m in (_U1, _A1, _U2, _A2)]
+    if -1 in pos or pos != sorted(pos) or _U1 not in gen:
+        return None
+    specials = _special_tokens(tok)
+    # Closers: the special token right after each turn's text (end-of-turn,
+    # eos...), plus a per-turn bos. Read from the render, not from a table.
+    closers = set()
+    for marker, at in ((_U1, pos[0]), (_A1, pos[1]), (_U2, pos[2]), (_A2, pos[3])):
+        tok_after = _leading_special(full[at + len(marker):], specials)
+        if tok_after:
+            closers.add(tok_after)
+    bos = getattr(tok, "bos_token", None)
+    if isinstance(bos, str) and bos:
+        closers.add(bos)
+    closers = sorted(closers, key=len, reverse=True)
+    instruction = _strip_closers(full[pos[1] + len(_A1):pos[2]], closers)
+    # The assistant opener as a generation prompt and as rendered history can
+    # differ (thinking templates add <think></think> to one of them); the
+    # shared part is what every assistant turn starts with.
+    r_hist = _strip_closers(full[pos[0] + len(_U1):pos[1]], closers)
+    r_gen = _strip_closers(gen[gen.find(_U1) + len(_U1):], closers)
+    response = _common_prefix(r_hist, r_gen) if r_gen else r_hist
+    if not instruction.strip() or not response.strip() or instruction == response:
+        return None
+    if full.count(response) < 2 or full.count(instruction) < 1:
+        return None
+    return instruction, response
 
 
 def _token_id(tok, token):
@@ -321,30 +459,32 @@ def unsupported_model_type(model_config: dict | None, registered) -> str | None:
         have = version("transformers")
     except Exception:
         have = "unknown"
-    need = MIN_TRANSFORMERS_FOR_MODEL_TYPE.get(model_type)
-    if need:
-        return (
-            f"This model's type '{model_type}' needs transformers>={need}; installed is "
-            f"{have}. unsloth pins an older transformers, so override it after "
-            f"installing unsloth: pip install -U \"transformers>={need}\" --no-deps")
     return (
-        f"The installed transformers ({have}) does not know model_type '{model_type}'. "
-        f"Upgrade it: pip install -U transformers --no-deps (unsloth may pin an older one).")
+        f"The installed transformers ({have}) does not know model_type '{model_type}', "
+        f"so this checkpoint needs a newer transformers. unsloth pins an older one, so "
+        f"upgrade it after installing unsloth: pip install -U transformers --no-deps")
 
 
-_SECRET_SUFFIXES = ("token", "key", "secret", "password")
+# Names that hold credentials. Matched on the key's last "_" part (token,
+# key, secret, password) EXCEPT the tokenizer's special-token names, which
+# are vocabulary, not secrets (eos_token, pad_token...).
+_SECRET_PARTS = ("token", "key", "secret", "password")
+_NOT_SECRET = frozenset({"eos_token", "pad_token", "bos_token", "unk_token", "sep_token",
+                         "cls_token", "mask_token", "max_new_tokens", "num_tokens"})
+
+
+def _is_secret_key(key) -> bool:
+    k = str(key).lower()
+    if k in _NOT_SECRET or k.endswith("_token_id") or "tokens" in k:
+        return False
+    return k.rsplit("_", 1)[-1] in _SECRET_PARTS or k.endswith(_SECRET_PARTS)
 
 
 def redact_config(config):
     """A copy of ``config`` with token/key/secret/password values masked."""
     if isinstance(config, dict):
-        out = {}
-        for k, v in config.items():
-            if any(str(k).lower().endswith(s) for s in _SECRET_SUFFIXES) and v:
-                out[k] = "***"
-            else:
-                out[k] = redact_config(v)
-        return out
+        return {k: ("***" if v and _is_secret_key(k) else redact_config(v))
+                for k, v in config.items()}
     if isinstance(config, list):
         return [redact_config(v) for v in config]
     return config

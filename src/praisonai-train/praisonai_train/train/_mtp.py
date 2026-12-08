@@ -63,9 +63,57 @@ def _detect_size(model_name: str) -> Optional[str]:
     return None
 
 
-def is_mtp_supported(model_name: str) -> bool:
-    """True if a stock MTP drafter exists for this model's family+size."""
-    return _detect_size(model_name) is not None
+# Preference when the asked-for precision is not published for a model.
+_FALLBACK_ORDER = ("Q8_0", "Q6_K", "BF16", "F16", "Q5_K", "Q4_K")
+_QUANT_SUFFIXES = ("-unsloth-bnb-4bit", "-bnb-4bit", "-gguf")
+
+
+def _gguf_repo_for(model_name: str) -> str:
+    """unsloth's GGUF repo for a base model id: unsloth/<name>-GGUF."""
+    base = model_name.rstrip("/").rsplit("/", 1)[-1]
+    for suffix in _QUANT_SUFFIXES:
+        if base.lower().endswith(suffix):
+            base = base[: -len(suffix)]
+    return f"unsloth/{base}-GGUF"
+
+
+def discover_drafter(model_name: str, precision: str = "q8_0",
+                     list_files=None) -> Optional[Tuple[str, str]]:
+    """Find a published MTP drafter for any family by reading the GGUF repo.
+
+    unsloth publishes drafters as ``MTP/*.gguf`` inside ``unsloth/<model>-GGUF``
+    (Gemma 4, Qwen4 MoE, ...), so a new family needs no table entry. Picks the
+    asked-for precision, else the closest published one. None when the repo or
+    the folder is absent, or the Hub cannot be reached.
+    """
+    repo_id = _gguf_repo_for(model_name)
+    if list_files is None:
+        try:
+            from huggingface_hub import list_repo_files
+        except ImportError:
+            return None
+        list_files = lambda repo: list_repo_files(repo, token=os.environ.get("HF_TOKEN"))
+    try:
+        files = [f for f in list_files(repo_id)
+                 if f.startswith("MTP/") and f.lower().endswith(".gguf")]
+    except Exception:
+        return None
+    if not files:
+        return None
+    wanted = (precision or "").upper()
+    for prec in (wanted, *_FALLBACK_ORDER):
+        for f in files:
+            if prec and f.upper().endswith(f"-{prec}.GGUF"):
+                return repo_id, f
+    return repo_id, sorted(files)[0]
+
+
+def is_mtp_supported(model_name: str, discover: bool = False) -> bool:
+    """True if a stock MTP drafter exists for this model: from the Gemma 4
+    table, or (``discover=True``, needs the Hub) from the model's GGUF repo."""
+    if _detect_size(model_name) is not None:
+        return True
+    return bool(discover and discover_drafter(model_name))
 
 
 def resolve_drafter(model_name: str, precision: str = "q8_0") -> Optional[Tuple[str, str]]:
@@ -115,12 +163,13 @@ def fetch_drafter(
         ValueError: If the model family has no stock MTP drafter (with actionable
             guidance).
     """
-    resolved = resolve_drafter(model_name, precision=precision)
+    resolved = resolve_drafter(model_name, precision=precision) \
+        or discover_drafter(model_name, precision=precision)
     if resolved is None:
         raise ValueError(
-            f"No stock MTP drafter is available for '{model_name}'. MTP fast inference "
-            "is currently supported only for the Gemma-4 family (E2B, E4B, 12B). "
-            "Serve without a drafter, or pick a Gemma-4 target."
+            f"No stock MTP drafter is published for '{model_name}' (looked in "
+            f"{_gguf_repo_for(model_name)}/MTP/). Serve without a drafter, or pass the "
+            f"base model id (e.g. --base-model) whose GGUF repo has an MTP/ folder."
         )
     repo_id, filename = resolved
 
