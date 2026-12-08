@@ -72,7 +72,14 @@ def _is_transient_llm_error(exc: BaseException) -> bool:
     """
     from praisonaiagents.llm.error_classifier import ErrorCategory, classify_error
 
-    return classify_error(exc) in (ErrorCategory.RATE_LIMIT, ErrorCategory.TRANSIENT)
+    category = classify_error(exc)
+    if category == ErrorCategory.CONTEXT_LIMIT:
+        return False
+    # Preserve retries for upstream gateway 5xx codes the SDK does not classify.
+    status = getattr(exc, "status_code", None)
+    return category in (ErrorCategory.RATE_LIMIT, ErrorCategory.TRANSIENT) or (
+        isinstance(status, int) and 500 <= status <= 599
+    )
 
 
 def _retry_after_seconds(exc: BaseException) -> Optional[float]:

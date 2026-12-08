@@ -386,7 +386,7 @@ class TestAutoGeneratorLiteLLMFallback:
 
     @pytest.mark.parametrize("status, retryable", [
         (408, True), (429, True), (500, True), (502, True), (503, True),
-        (504, True), (529, True),
+        (504, True), (520, True), (522, True), (529, True),
         (400, False), (401, False), (403, False), (404, False), (413, False),
         (422, False),
     ])
