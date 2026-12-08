@@ -630,6 +630,20 @@ def tokenize_function(examples, hf_tokenizer, max_length):
     )
     return {key: value.tolist() for key, value in tokenized.items()}
 
+def method_trainer_kwargs(spec, config):
+    """Trainer arguments a method needs besides model, data and args."""
+    extra = {}
+    if spec["needs_ref_model"]:
+        # None means "use the frozen base weights". With a PEFT adapter that
+        # is exactly right, and it avoids a second full model in VRAM.
+        extra["ref_model"] = None
+    if spec.get("needs_teacher"):
+        # A model id/path: DistillationTrainer loads it with
+        # teacher_model_init_kwargs (settable through training_arguments).
+        extra["teacher_model"] = str(config["teacher_model"])
+    return extra
+
+
 #####################################
 # Main Training Class
 #####################################
@@ -717,6 +731,8 @@ class TrainModel:
         # vLLM rollouts. GRPO always ran the slow HF-generate path because
         # fast_inference was never passed (unsloth/models/loader.py:429).
         "fast_inference", "gpu_memory_utilization", "max_lora_rank",
+        # method: distill -- the teacher the student learns from.
+        "teacher_model",
         # PEFT selectors. The target-module list was hardcoded to seven names,
         # so last-N-layer tuning and MoE expert adapters were impossible.
         "finetune_last_n_layers", "layers_to_transform", "layers_pattern",
@@ -771,6 +787,9 @@ class TrainModel:
                 + ", ".join(f"{k} ({v['summary']})" for k, v in TRAINING_METHODS.items()))
         if TRAINING_METHODS[method].get("unavailable"):
             raise ValueError(TRAINING_METHODS[method]["unavailable"])
+        if TRAINING_METHODS[method].get("needs_teacher") and not config.get("teacher_model"):
+            raise ValueError(f"method '{method}' needs teacher_model: the model id or path of "
+                             "the teacher (same tokenizer as the student).")
         config["method"] = method
         return method
 
@@ -1716,6 +1735,8 @@ class TrainModel:
             for key in ("num_generations", "max_completion_length"):
                 if self.config.get(key) is not None:
                     sft_params[key] = int(self.config[key])
+        if spec.get("needs_teacher") and self.config.get("max_completion_length") is not None:
+            sft_params["max_completion_length"] = int(self.config["max_completion_length"])
 
         cfg_cls = globals().get(spec["config"])
         trainer_cls = globals().get(spec["trainer"])
@@ -1762,10 +1783,7 @@ class TrainModel:
         }
         if reward_fns:
             trainer_kwargs["reward_funcs"] = reward_fns
-        if spec["needs_ref_model"]:
-            # None means "use the frozen base weights". With a PEFT adapter that
-            # is exactly right, and it avoids a second full model in VRAM.
-            trainer_kwargs["ref_model"] = None
+        trainer_kwargs.update(method_trainer_kwargs(spec, self.config))
         trainer = trainer_cls(**trainer_kwargs)
 
         if self._response_markers:

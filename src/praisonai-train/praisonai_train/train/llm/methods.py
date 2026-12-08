@@ -62,6 +62,15 @@ TRAINING_METHODS = {
         "columns": ("prompt", "chosen", "rejected"), "needs_ref_model": False,
         "summary": "contrastive preference optimisation, no reference model",
     },
+    "distill": {
+        # TRL's on-policy DistillationTrainer (stable in TRL 1.x; unsloth
+        # patches distillation_trainer): the student writes completions to the
+        # prompts and learns the teacher's next-token distribution on them.
+        "trainer": "DistillationTrainer", "config": "DistillationConfig",
+        "columns": ("prompt",), "needs_ref_model": False,
+        "needs_teacher": True, "mlx": False,
+        "summary": "distil a teacher model (teacher_model) into the student, prompts only",
+    },
     "kto": {
         "trainer": "KTOTrainer", "config": "KTOConfig",
         "columns": ("prompt", "completion", "label"), "needs_ref_model": True,
