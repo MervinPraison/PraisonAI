@@ -788,9 +788,15 @@ Your Role: {self.role}"""
         
         # Add memory context if memory is enabled
         if self._memory_instance:
-            # Use cache-optimized context if model supports prompt caching and cache boundary is requested
-            use_cache_boundaries = hasattr(self, '_model_supports_prompt_caching') and self._model_supports_prompt_caching()
-            if use_cache_boundaries and hasattr(self._memory_instance, 'build_cache_optimized_context'):
+            # Use cache-optimized context if model supports prompt caching and cache boundary is requested.
+            # Ask the memory first: the capability lookup imports litellm, and its
+            # answer is only used by a memory that can build a cache-optimized context.
+            use_cache_boundaries = (
+                hasattr(self._memory_instance, 'build_cache_optimized_context')
+                and hasattr(self, '_model_supports_prompt_caching')
+                and self._model_supports_prompt_caching()
+            )
+            if use_cache_boundaries:
                 try:
                     # Get the goal/task description for context building
                     task_desc = getattr(self, 'goal', '') or 'general assistance'
