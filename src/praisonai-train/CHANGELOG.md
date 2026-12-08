@@ -1,5 +1,22 @@
 # praisonai-train changelog
 
+## 0.2.15
+
+### New
+- `method: reward` trains a one-score reward model (a sequence classifier loaded through unsloth's FastModel) on chosen/rejected pairs. Chat, GGUF and Ollama exports are refused for it, and the desktop form offers it again (#7230).
+- `method: distill` with `teacher_model` runs TRL's on-policy DistillationTrainer. GRPO needs no separate `PatchFastRL` call: unsloth applies it at import (#7236).
+- Training runs through `unsloth_train`. New top-level keys `loraplus_lr_ratio` (LoRA+) and `q_galore_config` (Q-GaLore), for sft and cpt (#7231).
+- Multi-GPU: `num_gpus: N` runs N ranks through torchrun, and `fsdp2: true` uses unsloth's native FSDP2. Every rank joins the final save (#7235).
+
+### Fixes
+- The CUDA-arch check passes ROCm builds, and `backend: cuda` on a host without CUDA gives a clear error (#7237).
+- Merged exports keep unsloth's RAM budget inside the container's memory limit instead of refusing, and cgroup memory no longer counts reclaimable page cache as used (#7238).
+- `gguf_lora: true` on the export command: LoRA outtypes (`auto`) are accepted, Ollama export is refused, and an adapter push prints no `ollama run` line (#7239).
+- `train_on_responses_only: auto` stays off for a plain-text corpus; before, it masked every label (#7240).
+- Login hints say `hf auth login`: huggingface_hub 1.x ships only `hf` (#7241).
+- `praisonai-train train` writes the resolved config into the run folder, not `./config.yaml`, and `~` in `output_dir` is expanded. validate.yaml no longer defaults to a Tamil script check (#7233).
+- Tests no longer depend on the host's transformers version or free disk (#7234, #7242).
+
 ## 0.2.14
 
 ### New
