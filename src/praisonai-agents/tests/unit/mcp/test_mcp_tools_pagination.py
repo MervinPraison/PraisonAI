@@ -86,6 +86,7 @@ async def test_list_all_tools_stops_on_a_repeated_cursor():
 
 @pytest.mark.asyncio
 async def test_list_all_tools_stops_at_the_page_limit(monkeypatch):
+    from praisonaiagents.errors import PraisonAIError
     from praisonaiagents.mcp import mcp_utils
 
     monkeypatch.setattr(mcp_utils, "_MAX_TOOL_DISCOVERY_PAGES", 2)
@@ -96,8 +97,9 @@ async def test_list_all_tools_stops_at_the_page_limit(monkeypatch):
     pages["next"] = ("second", "last")
     pages["last"] = ("third", None)
     session = _PagedSession(pages)
-    with pytest.raises(RuntimeError, match="MCP tool discovery exceeded 2 pages"):
+    with pytest.raises(PraisonAIError, match="^MCP tool discovery exceeded 2 pages$") as exc:
         await mcp_utils.list_all_tools(session)
+    assert isinstance(exc.value, RuntimeError)
     assert session.cursors == [None, "next"]
 
 

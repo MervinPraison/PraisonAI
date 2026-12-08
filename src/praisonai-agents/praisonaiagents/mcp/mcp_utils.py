@@ -18,9 +18,15 @@ import inspect
 from concurrent.futures import Future, TimeoutError as FutureTimeoutError
 from typing import Any, Callable, Dict, List, TypeVar, Union, get_type_hints, get_origin, get_args
 
+from ..errors import PraisonAIError
+
 
 _T = TypeVar("_T")
 _MAX_TOOL_DISCOVERY_PAGES = 1_000
+
+
+class _MCPStartupError(RuntimeError, PraisonAIError):
+    """Failure while initializing the MCP session or discovering its tools."""
 
 
 def wait_for_mcp_startup(future: Future[_T], timeout: float) -> _T:
@@ -50,7 +56,9 @@ async def list_all_tools(session: Any) -> list[Any]:
     cursor = getattr(result, "nextCursor", None)
     while isinstance(cursor, str) and cursor not in seen:
         if len(seen) + 1 >= _MAX_TOOL_DISCOVERY_PAGES:
-            raise RuntimeError(f"MCP tool discovery exceeded {_MAX_TOOL_DISCOVERY_PAGES} pages")
+            raise _MCPStartupError(
+                f"MCP tool discovery exceeded {_MAX_TOOL_DISCOVERY_PAGES} pages"
+            )
         from mcp import types
 
         seen.add(cursor)
