@@ -795,9 +795,12 @@ def train_export(
         elif target == "gguf":
             # Always produce a LOCAL .gguf so it can be served (and paired with an
             # MTP drafter). Push to the Hub additionally only when --hf is set.
-            trainer.save_model_gguf()
+            saved_gguf = trainer.save_model_gguf()
             if hf:
-                trainer.push_model_gguf()
+                if saved_gguf:
+                    trainer.push_model_gguf(saved_gguf=saved_gguf)
+                else:
+                    trainer.push_model_gguf()
         else:
             trainer.create_and_push_ollama_model()
     except (ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
