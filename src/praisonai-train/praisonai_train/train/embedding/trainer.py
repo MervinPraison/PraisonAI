@@ -7,9 +7,12 @@ prefixes of the vector stay useful. The model loads through unsloth's
 FastSentenceTransformer when it is installed, otherwise through plain
 sentence-transformers; LoRA is optional either way.
 
-Evaluation is retrieval on held-out pairs (NDCG@10, MRR@10, Recall@k), run on
-the base model and on the tuned one, and saved as ``eval.json`` next to the
-model, so a run says whether it helped.
+Evaluation is retrieval (accuracy@1, NDCG@10, MRR@10, Recall@k), run on the
+base model and on the tuned one, and saved as ``eval.json`` next to the model,
+so a run says whether it helped. By default the held-out pairs are searched
+among their own positives; ``eval_corpus`` (a passage file, {id, text}) gives
+a realistic pool to search, and ``eval_queries`` ({query, relevant: [ids]})
+gives held-out questions with every relevant passage counted.
 
 Heavy imports happen inside functions: importing this module needs only yaml.
 """
@@ -96,6 +99,99 @@ def ir_eval_inputs(anchors: Sequence[str], positives: Sequence[str]):
         queries[qid] = a
         relevant[qid] = {cid}
     return queries, corpus, relevant
+
+
+# Held-out retrieval eval from files: a passage pool to search, and queries
+# that may each have several relevant passages (BioASQ, BEIR style).
+_CORPUS_ID = ("id", "_id", "doc_id", "pid", "corpus_id")
+_CORPUS_TEXT = ("text", "passage", "document", "contents", "content")
+_QUERY_ID = ("id", "_id", "qid", "query_id")
+_QUERY_TEXT = ("query", "question", "anchor", "text")
+_QUERY_RELEVANT = ("relevant", "relevant_ids", "positive_ids", "documents", "corpus_ids")
+
+
+def _read_rows(path: str) -> List[dict]:
+    """Rows of a .jsonl file, or a .json list (or {"data": [...]})."""
+    import json
+    with open(path, encoding="utf-8") as fh:
+        if str(path).lower().endswith(".jsonl"):
+            return [json.loads(line) for line in fh if line.strip()]
+        data = json.load(fh)
+    if isinstance(data, Mapping):
+        data = next((v for v in data.values() if isinstance(v, list)), [])
+    return list(data)
+
+
+def _pick(row: Mapping, names: Sequence[str], what: str, path: str):
+    for n in names:
+        if n in row and row[n] is not None:
+            return row[n]
+    raise ValueError(f"{path}: a row has no {what} field (one of {', '.join(names)}). "
+                     f"Fields: {', '.join(map(str, row))}")
+
+
+def load_eval_corpus(path: str) -> Dict[str, str]:
+    """``eval_corpus`` file → {id: text}. A ``title`` is put in front of the text."""
+    corpus: Dict[str, str] = {}
+    for row in _read_rows(path):
+        text = str(_pick(row, _CORPUS_TEXT, "text", path))
+        if row.get("title"):
+            text = f"{row['title']}. {text}"
+        corpus[str(_pick(row, _CORPUS_ID, "id", path))] = text
+    if not corpus:
+        raise ValueError(f"eval_corpus {path} has no rows.")
+    return corpus
+
+
+def load_eval_queries(path: str, corpus: Mapping[str, str]):
+    """``eval_queries`` file → (queries, relevant_docs), every relevant id kept.
+
+    Relevant ids not in the corpus are dropped; a query left with none is
+    skipped (it cannot be scored), and both counts are logged.
+    """
+    queries: Dict[str, str] = {}
+    relevant: Dict[str, set] = {}
+    missing = skipped = 0
+    for i, row in enumerate(_read_rows(path)):
+        ids = _pick(row, _QUERY_RELEVANT, "relevant ids", path)
+        ids = [ids] if isinstance(ids, (str, int)) else list(ids)
+        found = {str(x) for x in ids if str(x) in corpus}
+        missing += len({str(x) for x in ids}) - len(found)
+        if not found:
+            skipped += 1
+            continue
+        qid = str(next((row[n] for n in _QUERY_ID if row.get(n) is not None), f"q{i}"))
+        queries[qid] = str(_pick(row, _QUERY_TEXT, "query text", path))
+        relevant[qid] = found
+    if missing or skipped:
+        logger.warning("eval_queries: %d relevant ids not in eval_corpus; %d queries "
+                       "skipped with none left.", missing, skipped)
+    if not queries:
+        raise ValueError(f"eval_queries {path}: no query has a relevant id in eval_corpus.")
+    return queries, relevant
+
+
+def ir_eval_with_corpus(anchors: Sequence[str], positives: Sequence[str],
+                        corpus: Mapping[str, str]):
+    """Held-out pairs searched against a bigger passage pool.
+
+    Each positive is matched to an equal text in ``corpus`` when there is one,
+    otherwise added, so the right answer is always in the pool.
+    """
+    pool = dict(corpus)
+    by_text = {t: i for i, t in pool.items()}
+    queries: Dict[str, str] = {}
+    relevant: Dict[str, set] = {}
+    for i, (a, p) in enumerate(zip(anchors, positives)):
+        cid = by_text.get(p)
+        if cid is None:
+            cid = f"heldout{i}"
+            while cid in pool:
+                cid += "_"
+            pool[cid] = by_text[p] = p
+        queries[f"q{i}"] = a
+        relevant[f"q{i}"] = {cid}
+    return queries, pool, relevant
 
 
 # The model's own prompt names (config_sentence_transformers.json "prompts")
@@ -196,6 +292,8 @@ class EmbeddingTrainer:
         keep = [roles[r] for r in ("anchor", "positive", "negative") if r in roles]
         ds = ds.select_columns(keep).rename_columns(
             {roles[r]: r for r in roles if roles[r] != r})
+        if cfg.get("eval_queries"):  # evaluated from the files: train on every row
+            return ds, None
         return common.split_eval(ds, cfg)
 
     # -- loss / eval ------------------------------------------------------
@@ -209,12 +307,34 @@ class EmbeddingTrainer:
             loss = losses.MatryoshkaLoss(model, loss, matryoshka_dims=dims)
         return loss
 
-    def build_evaluator(self, eval_ds, prompts: Optional[Mapping] = None):
+    def eval_inputs(self, eval_ds):
+        """(queries, corpus, relevant_docs) for the retrieval eval, or None.
+
+        ``eval_queries`` + ``eval_corpus`` (files) win; ``eval_corpus`` alone
+        is searched with the held-out pairs; otherwise the held-out pairs'
+        own positives are the corpus (small, so scores run high).
+        """
+        cfg = self.config
+        corpus = load_eval_corpus(cfg["eval_corpus"]) if cfg.get("eval_corpus") else None
+        if cfg.get("eval_queries"):
+            if corpus is None:
+                raise ValueError("eval_queries needs eval_corpus (the passages its "
+                                 "relevant ids point at).")
+            q, rel = load_eval_queries(cfg["eval_queries"], corpus)
+            return q, corpus, rel
         if eval_ds is None:
+            return None
+        if corpus is not None:
+            return ir_eval_with_corpus(eval_ds["anchor"], eval_ds["positive"], corpus)
+        return ir_eval_inputs(eval_ds["anchor"], eval_ds["positive"])
+
+    def build_evaluator(self, eval_ds, prompts: Optional[Mapping] = None):
+        inputs = self.eval_inputs(eval_ds)
+        if inputs is None:
             return None
         from sentence_transformers.evaluation import InformationRetrievalEvaluator
         prompts = prompts or {}
-        q, c, rel = ir_eval_inputs(eval_ds["anchor"], eval_ds["positive"])
+        q, c, rel = inputs
         # Same prompts for the base and the tuned score, so the change is fair.
         return InformationRetrievalEvaluator(q, c, rel, name="eval",
                                              query_prompt=prompts.get("anchor"),
@@ -235,6 +355,9 @@ class EmbeddingTrainer:
         report = {"model": cfg["model_name"], "train_rows": len(train_ds),
                   "eval_rows": len(eval_ds) if eval_ds is not None else 0,
                   "prompts": prompts}
+        if evaluator is not None:
+            report["eval_queries"] = len(evaluator.queries)
+            report["eval_corpus"] = len(evaluator.corpus)
         if prompts:
             print("Prompts: " + ", ".join(f"{k}={v!r}" for k, v in prompts.items()))
         extra = dict(cfg.get("training_kwargs") or {})
@@ -272,7 +395,7 @@ class EmbeddingTrainer:
 
     @staticmethod
     def _print_report(report: Mapping) -> None:
-        common.print_report(report, ("ndcg@10", "mrr@10", "recall@10"))
+        common.print_report(report, ("accuracy@1", "ndcg@10", "mrr@10", "recall@10"))
 
 
 def main(argv: Optional[List[str]] = None) -> None:

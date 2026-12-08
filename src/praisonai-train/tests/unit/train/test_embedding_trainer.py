@@ -89,11 +89,8 @@ def test_other_tasks_still_route_to_the_llm_trainer():
         "praisonai_train.train.llm.trainer"
 
 
-def test_tiny_real_training_run_writes_model_and_eval(tmp_path, monkeypatch):
-    """A 2-layer random BERT built locally (no network) trains end to end."""
-    st = pytest.importorskip("sentence_transformers")
-    transformers = pytest.importorskip("transformers")
-    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+def _tiny_bert(tmp_path, transformers):
+    """A 2-layer random BERT saved locally (no network)."""
     from tokenizers import Tokenizer, models, pre_tokenizers
 
     words = [f"w{i}" for i in range(40)]
@@ -108,6 +105,15 @@ def test_tiny_real_training_run_writes_model_and_eval(tmp_path, monkeypatch):
     base = tmp_path / "base"
     transformers.BertModel(cfg).save_pretrained(base)
     fast.save_pretrained(base)
+    return base
+
+
+def test_tiny_real_training_run_writes_model_and_eval(tmp_path, monkeypatch):
+    """A 2-layer random BERT built locally (no network) trains end to end."""
+    st = pytest.importorskip("sentence_transformers")
+    transformers = pytest.importorskip("transformers")
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    base = _tiny_bert(tmp_path, transformers)
 
     rows = [{"query": f"w{i} w{i+1}", "pos": f"w{i+1} w{i+2} w{i}"} for i in range(30)]
     data = tmp_path / "pairs.jsonl"
@@ -162,3 +168,82 @@ def test_evaluator_gets_the_same_prompts_for_base_and_tuned():
     ev = t.build_evaluator({"anchor": ["a"], "positive": ["p"]},
                            {"anchor": "query: ", "positive": "doc: "})
     assert ev.query_prompt == "query: " and ev.corpus_prompt == "doc: "
+
+
+# --- eval_corpus / eval_queries: a fair pool, every relevant passage counted --
+
+def _jsonl(path, rows):
+    path.write_text("\n".join(json.dumps(r) for r in rows))
+    return str(path)
+
+
+def test_eval_queries_keep_every_relevant_id_and_drop_unknown(tmp_path, caplog):
+    """modalities-ft: BioASQ questions have several relevant passages each."""
+    corpus = emb.load_eval_corpus(_jsonl(tmp_path / "c.jsonl", [
+        {"_id": "d1", "title": "T", "text": "one"}, {"id": "d2", "passage": "two"},
+        {"id": 3, "text": "three"}]))
+    assert corpus == {"d1": "T. one", "d2": "two", "3": "three"}
+    q, rel = emb.load_eval_queries(_jsonl(tmp_path / "q.jsonl", [
+        {"id": "a", "question": "q a", "relevant": ["d1", "d2", "gone"]},
+        {"query": "q b", "relevant_ids": 3},
+        {"query": "q c", "relevant": ["gone"]}]), corpus)
+    assert q == {"a": "q a", "q1": "q b"}
+    assert rel == {"a": {"d1", "d2"}, "q1": {"3"}}
+    assert "1 queries skipped" in caplog.text
+
+
+def test_eval_queries_need_a_corpus_and_a_scorable_query(tmp_path):
+    q = _jsonl(tmp_path / "q.jsonl", [{"query": "x", "relevant": ["d9"]}])
+    t = emb.EmbeddingTrainer(config={"model": "m", "dataset": "d", "eval_queries": q})
+    with pytest.raises(ValueError, match="needs eval_corpus"):
+        t.eval_inputs(None)
+    t.config["eval_corpus"] = _jsonl(tmp_path / "c.jsonl", [{"id": "d1", "text": "t"}])
+    with pytest.raises(ValueError, match="no query has a relevant id"):
+        t.eval_inputs(None)
+    with pytest.raises(ValueError, match="no text field"):
+        emb.load_eval_corpus(_jsonl(tmp_path / "bad.jsonl", [{"id": "d1", "body": "t"}]))
+
+
+def test_eval_corpus_alone_searches_held_out_pairs_in_the_bigger_pool(tmp_path):
+    c = _jsonl(tmp_path / "c.jsonl", [{"id": "d1", "text": "x"}, {"id": "d2", "text": "z"}])
+    t = emb.EmbeddingTrainer(config={"model": "m", "dataset": "d", "eval_corpus": c})
+    q, pool, rel = t.eval_inputs({"anchor": ["a", "b"], "positive": ["x", "y"]})
+    assert rel["q0"] == {"d1"}                    # matched to the corpus passage
+    assert pool[next(iter(rel["q1"]))] == "y"     # added so the answer is in the pool
+    assert len(pool) == 3 and q == {"q0": "a", "q1": "b"}
+
+
+def test_without_eval_files_the_held_out_pairs_are_the_corpus():
+    t = emb.EmbeddingTrainer(config={"model": "m", "dataset": "d"})
+    assert t.eval_inputs(None) is None
+    q, c, rel = t.eval_inputs({"anchor": ["a"], "positive": ["x"]})
+    assert c == {"d0": "x"}
+
+
+def test_summary_prints_accuracy_at_1(capsys):
+    emb.EmbeddingTrainer._print_report({
+        "base": {"eval_cosine_accuracy@1": 0.712, "eval_cosine_ndcg@10": 0.586},
+        "tuned": {"eval_cosine_accuracy@1": 0.686, "eval_cosine_ndcg@10": 0.594,
+                  "eval_cosine_precision@1": 0.686}})
+    out = capsys.readouterr().out
+    assert "eval_cosine_accuracy@1: 0.7120 -> 0.6860" in out
+    assert "precision" not in out
+
+
+def test_tiny_run_with_eval_files_trains_on_every_row(tmp_path, monkeypatch):
+    pytest.importorskip("sentence_transformers")
+    transformers = pytest.importorskip("transformers")
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    base = _tiny_bert(tmp_path, transformers)
+    rows = [{"query": f"w{i}", "pos": f"w{i+1} w{i}"} for i in range(20)]
+    corpus = [{"id": f"p{i}", "text": f"w{i+1} w{i}"} for i in range(30)]
+    queries = [{"query": f"w{i}", "relevant": [f"p{i}", f"p{i+1}"]} for i in range(5)]
+    out = tmp_path / "out"
+    report = emb.EmbeddingTrainer(config={
+        "model_name": str(base), "dataset": _jsonl(tmp_path / "d.jsonl", rows),
+        "use_unsloth": False, "max_steps": 2, "per_device_train_batch_size": 4,
+        "output_dir": str(out), "eval_corpus": _jsonl(tmp_path / "c.jsonl", corpus),
+        "eval_queries": _jsonl(tmp_path / "q.jsonl", queries), "prompts": False}).train()
+    assert report["train_rows"] == 20 and report["eval_rows"] == 0
+    assert report["eval_queries"] == 5 and report["eval_corpus"] == 30
+    assert "eval_cosine_accuracy@1" in report["tuned"]
