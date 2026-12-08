@@ -1,8 +1,8 @@
 """Start local LLM fine-tuning from praisonai-train itself.
 
 Runs the trainer in the ``praison_env`` conda environment when conda has it,
-otherwise with this Python. The trainer reads ``./config.yaml``, which the
-caller writes first. Same steps as the legacy ``praisonai train`` dispatcher,
+otherwise with this Python. The trainer reads the config file the caller
+writes first (``config_path``; ``./config.yaml`` when none is given). Same steps as the legacy ``praisonai train`` dispatcher,
 without needing praisonai-code or the praisonai wrapper.
 """
 
@@ -216,7 +216,7 @@ def _conda_env_has_unsloth() -> bool:
         return False
 
 
-def launch(config: Mapping) -> None:
+def launch(config: Mapping, config_path=None) -> None:
     """Run the trainer for ``config``; raises ``CalledProcessError`` if it fails.
 
     Embedding training uses the current Python with the embedding extra.
@@ -226,6 +226,8 @@ def launch(config: Mapping) -> None:
     ``TrainingDepsMissing`` raised.
     """
     invocation = trainer_invocation(config)
+    if config_path is not None:
+        invocation = [*invocation, "--config", str(config_path)]
     env = {**os.environ, "PYTHONUNBUFFERED": "1"}
     spec = require(_task(config))
     if spec and not spec.needs_unsloth:

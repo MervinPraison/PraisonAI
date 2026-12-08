@@ -329,10 +329,9 @@ def export_trials(
 def _export_qc_cfg(cfg: Optional[dict]) -> dict:
     """QC config for exported trajectories, with the script-purity check disabled.
 
-    ``data.qc``'s script-purity default (``script_range``) is the Tamil block, but
-    agent trajectories are English by construction — the trainer's own captured
-    turns, not a translation corpus. Applying the Tamil floor would drop 100% of
-    them as ``low_script_purity``. So default ``script_drop``/``script_flag`` to 0
+    Agent trajectories are English by construction — the trainer's own captured
+    turns, not a translation corpus — so a non-Latin ``script_range`` would drop
+    100% of them as ``low_script_purity``. So default ``script_drop``/``script_flag`` to 0
     (nothing can fall below the floor) while keeping dedup, boilerplate/refusal,
     length and diversity intact.
 

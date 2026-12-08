@@ -87,7 +87,7 @@ def test_llm_command_runs_without_praisonai_code_or_wrapper(tmp_path, monkeypatc
     with patch.object(launch_mod, "launch") as launched:
         train_cmd.train_llm("data.jsonl", model=None, verbose=False)
     launched.assert_called_once()
-    assert (tmp_path / "config.yaml").exists()
+    assert launched.call_args.kwargs["config_path"].exists()
 
 
 
