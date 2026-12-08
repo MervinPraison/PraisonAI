@@ -73,10 +73,12 @@ class _FakeSource:
 @pytest.fixture
 def isolated_skill_cache(tmp_path, monkeypatch):
     from praisonaiagents.paths import get_cache_dir
-    from praisonaiagents.skills import discovery
+    from praisonaiagents.skills import bundles, discovery
 
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(discovery, "get_default_skill_dirs", discovery._cached_remote_skill_dirs)
+    monkeypatch.setattr(bundles, "get_default_skill_dirs", discovery._cached_remote_skill_dirs)
     return get_cache_dir() / "remote-skills"
 
 
@@ -169,21 +171,27 @@ class TestGitRemoteSkillSource:
         assert "portable-skill" in agent.get_skills_prompt()
         manager = agent.skill_manager
 
-        shutil.rmtree(collection / "portable-skill")
+        replaced = collection / "portable-skill" / "SKILL.md"
+        replaced.write_text(
+            "---\nname: replacement-skill\ndescription: A different skill\n"
+            "user-invocable: false\n---\n\n# replacement-skill\n"
+        )
         _make_skill(collection / "new-skill", "new-skill")
         _git(["add", "-A"], repo)
         _git(["commit", "-m", "replace a catalog skill"], repo)
         _bundle(repo)
-        after_refresh = {"second-skill", "new-skill"}
+        after_refresh = {"second-skill", "new-skill", "replacement-skill"}
         assert {s.name for s in discovery.discover_skills(sources=[source])} == after_refresh
         assert manager.get_instructions("second-skill") == "# second-skill"
+        assert manager.invoke("portable-skill") is None
 
         changes = manager.reload()
-        assert changes["added"] == ["new-skill"]
+        assert changes["added"] == ["new-skill", "replacement-skill"]
         assert changes["removed"] == ["portable-skill"]
         assert agent.skill_manager is manager
-        assert "portable-skill" not in agent.get_skills_prompt()
-        assert "new-skill" in agent.get_skills_prompt()
+        assert "<name>portable-skill</name>" not in agent.get_skills_prompt()
+        assert "<name>new-skill</name>" in agent.get_skills_prompt()
+        assert manager.invoke("replacement-skill") is None
 
         manifest = collection / "second-skill" / "skill.md"
         manifest.write_text(manifest.read_text() + "\nUpdated instructions.\n")
