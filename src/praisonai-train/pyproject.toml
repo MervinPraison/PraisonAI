@@ -75,6 +75,15 @@ image = [
     "pillow>=10.0",
     "safetensors>=0.4",
 ]
+# `task: classification`: AutoModelForSequenceClassification + peft LoRA;
+# unsloth (from [llm]) is used when present for FastModel, otherwise plain PyTorch.
+classification = [
+    "torch>=2.6.0",
+    "transformers>=4.52.4",
+    "datasets>=3.4.1",
+    "peft>=0.18.0",
+    "accelerate>=0.34.1",
+]
 all = [
     "praisonai-train[llm]",
 ]
