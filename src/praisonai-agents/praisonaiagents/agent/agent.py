@@ -2673,6 +2673,8 @@ Your Role: {self.role}
         clone = self.__class__(**{k: v for k, v in clone_kwargs.items() if v is not None})
         # The clone receives the resolved model even when it was an SDK default.
         clone._llm_explicit = self._llm_explicit
+        # Team autonomy and runtime registration can change the live hook list.
+        clone._verification_hooks = list(self._verification_hooks or [])
         plugin_owners = getattr(self, "_plugin_tool_owners", None)
         if plugin_owners:
             inherited_owners = {
@@ -3521,12 +3523,12 @@ Summary:"""
         else:
             self._disable_autonomy()
             return
-        
+
         # AutonomyConfig(enabled=False) / {"enabled": False}: nothing below applies,
         # including what the level would configure.
         if not config.enabled:
             self._disable_autonomy()
-            # clone_for_channel() forwards this, including its verification hooks.
+            # Keep the explicit off setting when cloning the agent.
             self._autonomy_config_obj = config
             return
         

@@ -87,6 +87,10 @@ def test_team_autonomy_keeps_agent_verification_hooks():
     AgentTeam(agents=[agent], tasks=[Task(description="t", agent=agent)], autonomy=True)
 
     assert agent._verification_hooks == [hook]
+    clone = agent.clone_for_channel()
+    assert clone._verification_hooks == [hook]
+    assert clone._verification_hooks is not agent._verification_hooks
+    assert clone.autonomy_enabled is True
 
 
 def test_enabled_full_auto_is_unchanged():
