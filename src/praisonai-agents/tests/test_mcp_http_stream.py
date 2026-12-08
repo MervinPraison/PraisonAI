@@ -163,22 +163,34 @@ class TestHTTPStreamClientTeardown:
     """Test HTTPStreamMCPClient benign 404/410 teardown and synchronous close()."""
 
     def test_init_and_close_exit_real_anyio_stream_and_session_contexts_on_owner_task(self, caplog, monkeypatch, tmp_path):
+        import gc
+        import weakref
         import anyio
         from praisonaiagents.mcp import mcp_http_stream as mod
 
         monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
         monkeypatch.chdir(tmp_path)
-        exited, enter_tasks, exit_tasks = [], {}, {}
+        exited, enter_tasks, exit_tasks, child_alive = [], {}, {}, set()
         exit_done = threading.Event()
 
         class _AnyIOCtx:
-            def __init__(self, name, value, gate=None, gate_reached=None):
-                self.name, self.value, self.gate, self.gate_reached, self._tg = name, value, gate, gate_reached, None
+            def __init__(self, name, value, gate=None, gate_reached=None, with_child=False):
+                self.name, self.value, self.gate, self.gate_reached = name, value, gate, gate_reached
+                self.with_child, self._tg = with_child, None
 
             async def __aenter__(self):
                 enter_tasks[self.name] = asyncio.current_task()
                 self._tg = anyio.create_task_group()
                 await self._tg.__aenter__()
+                if self.with_child:
+                    async def _child(*, task_status=anyio.TASK_STATUS_IGNORED):
+                        child_alive.add(self.name)
+                        task_status.started()
+                        try:
+                            await anyio.sleep_forever()
+                        finally:
+                            child_alive.discard(self.name)
+                    await self._tg.start(_child)
                 return self.value
 
             async def __aexit__(self, et, ev, tb):
@@ -187,6 +199,7 @@ class TestHTTPStreamClientTeardown:
                     if self.gate_reached is not None:
                         self.gate_reached.set()
                     await self.gate
+                self._tg.cancel_scope.cancel()
                 await self._tg.__aexit__(et, ev, tb)
                 exited.append(self.name)
                 if len(exited) == 2:
@@ -198,15 +211,29 @@ class TestHTTPStreamClientTeardown:
 
         with (
             caplog.at_level(logging.DEBUG, logger=mod.logger.name),
-            patch.object(mod, "streamablehttp_client", lambda **kw: _AnyIOCtx("streams", (None, None, None))),
+            patch.object(mod, "streamablehttp_client", lambda **kw: _AnyIOCtx("streams", (None, None, None), with_child=True)),
             patch.object(mod, "ClientSession", lambda r, w: _AnyIOCtx("session", _FakeSession())),
         ):
             client = mod.HTTPStreamMCPClient("https://api.example.com/mcp", options={"oauth": False})
+            assert "streams" in child_alive
             client.close(wait=True)
 
-            assert exited == ["session", "streams"]
+            assert exited == ["session", "streams"] and not child_alive
             assert enter_tasks["streams"] is exit_tasks["streams"] is enter_tasks["session"] is exit_tasks["session"]
             assert client._closed and not any("context exit failed" in r.getMessage() for r in caplog.records)
+
+            # Dropping last caller ref with an active AnyIO child must trigger GC teardown.
+            exited.clear()
+            exit_done.clear()
+            child_alive.clear()
+            gc_client = mod.HTTPStreamMCPClient("https://api.example.com/mcp", options={"oauth": False})
+            gc_ref = weakref.ref(gc_client)
+            assert "streams" in child_alive
+            del gc_client
+            gc.collect()
+            assert gc_ref() is None
+            assert exit_done.wait(2.0) and exited == ["session", "streams"] and not child_alive
+            assert not any("context exit failed" in r.getMessage() for r in caplog.records)
 
             # Sync close(wait=True) waits on an in-flight direct aclose().
             exited.clear()

@@ -386,6 +386,88 @@ class TestMcpSyncSharedBuilder:
         assert not [r for r in caplog.records if "Session termination failed: 404" in r.getMessage()]
         assert _json_result(output) == {"synced_servers": ["sentry", "notion", "linear"], "failed_servers": [], "total_tools": 3}
 
+    def test_remote_sync_real_streamable_http_delete_404_has_no_warning(self, caplog, monkeypatch, tmp_path):
+        import json
+        import logging
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from praisonai_code.cli.configuration import schema as schema_mod
+        from praisonaiagents.mcp import mcp_http_stream
+
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+        monkeypatch.chdir(tmp_path)
+        methods: list[str] = []
+
+        class _Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                methods.append("POST")
+                length = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(length) or b"{}")
+                method = req.get("method")
+                if method == "initialize":
+                    result = {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "serverInfo": {"name": "mock", "version": "1.0"},
+                    }
+                    payload = json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": result}).encode()
+                elif method == "tools/list":
+                    result = {"tools": [{"name": "ping", "description": "Ping", "inputSchema": {"type": "object", "properties": {}}}]}
+                    payload = json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": result}).encode()
+                else:
+                    self.send_response(202)
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Mcp-Session-Id", "sess-404")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Mcp-Session-Id", "sess-404")
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_GET(self):
+                methods.append("GET")
+                self.send_response(405)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_DELETE(self):
+                methods.append("DELETE")
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_address[1]}/mcp"
+            servers = {"api": schema_mod.MCPRemoteConfig(url=url)}
+            loader = MagicMock(load=MagicMock(return_value=types.SimpleNamespace(mcp=types.SimpleNamespace(servers=servers))))
+            output = _FakeOutput(json_mode=True)
+            with caplog.at_level(logging.WARNING), \
+                 patch.object(mcp_cli, "_require_code", lambda: None), \
+                 patch.object(mcp_cli, "get_config_loader", return_value=loader), \
+                 patch.object(mcp_cli, "get_output_controller", return_value=output), \
+                 patch.object(mcp_cli, "configuration_schema", return_value=schema_mod), \
+                 patch.object(mcp_http_stream, "_build_httpx_oauth", return_value=None):
+                mcp_cli.mcp_sync(server=None, timeout=15.0)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+
+        assert "DELETE" in methods
+        assert not [r for r in caplog.records if "Session termination failed: 404" in r.getMessage()]
+        assert _json_result(output) == {"synced_servers": ["api"], "failed_servers": [], "total_tools": 1}
+
     def test_sync_still_shuts_down_when_stdout_flush_fails(self, monkeypatch):
         from praisonai_code.cli.configuration import schema as schema_mod
         from praisonaiagents.mcp import MCP
