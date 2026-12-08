@@ -431,7 +431,7 @@ class TrainVisionModel:
                                        chat_template_kwargs(self.config))
 
     def collator_kwargs(self, collator_cls):
-        """Extra UnslothVisionDataCollator arguments: answer-only loss.
+        """Extra UnslothVisionDataCollator arguments for rendering and masking.
 
         ``train_on_responses_only``: auto (default) masks the prompt, system
         turn and image tokens out of the loss when the turn markers are known
@@ -439,11 +439,23 @@ class TrainVisionModel:
         cannot); false trains on the whole sequence (the old behaviour: only
         padding and image tokens were masked).
         """
+        # The public Unsloth wrapper forwards kwargs to its Zoo base. Other
+        # collators can consume kwargs locally, so use their advertised signature.
+        unsloth_wrapper = (
+            getattr(collator_cls, "__module__", None) == "unsloth.trainer"
+            and getattr(collator_cls, "__name__", None) == "UnslothVisionDataCollator"
+        )
+        accepted = accepted_params(collator_cls, include_parent_init=unsloth_wrapper)
+        kwargs = {}
+        if "chat_template_kwargs" in accepted:
+            template_kwargs = chat_template_kwargs(self.config)
+            if template_kwargs:
+                kwargs["chat_template_kwargs"] = template_kwargs
+
         setting = self.config.get("train_on_responses_only", "auto")
         auto = isinstance(setting, str) and setting.strip().lower() == "auto"
         if not auto and not self._flag(setting):
-            return {}
-        accepted = accepted_params(collator_cls)
+            return kwargs
         if "train_on_responses_only" not in accepted:
             msg = ("the installed unsloth UnslothVisionDataCollator has no "
                    "train_on_responses_only; upgrade unsloth / unsloth_zoo")
@@ -451,7 +463,7 @@ class TrainVisionModel:
                 raise ValueError(f"train_on_responses_only: true, but {msg}.")
             logger.warning("Answer-only loss off: %s.", msg)
             print(f"NOTE: answer-only loss off: {msg}.")
-            return {}
+            return kwargs
         markers = self.response_markers()
         if not markers:
             msg = ("could not read the user/assistant turn markers from the chat "
@@ -460,11 +472,12 @@ class TrainVisionModel:
                 raise ValueError(f"train_on_responses_only: true, but {msg}.")
             logger.warning("Answer-only loss off: %s.", msg)
             print(f"NOTE: answer-only loss off (training on the whole sequence): {msg}.")
-            return {}
+            return kwargs
         print(f"DEBUG: answer-only loss; instruction_part={markers[0]!r} "
               f"response_part={markers[1]!r}")
-        return dict(train_on_responses_only=True,
-                    instruction_part=markers[0], response_part=markers[1])
+        kwargs.update(train_on_responses_only=True,
+                      instruction_part=markers[0], response_part=markers[1])
+        return kwargs
 
     # --- held-out generation eval -------------------------------------------
 
