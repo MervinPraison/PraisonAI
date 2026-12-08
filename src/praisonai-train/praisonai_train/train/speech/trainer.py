@@ -192,21 +192,26 @@ class SpeechTrainer:
         return kw
 
     # -- data -------------------------------------------------------------
-    def load_raw(self):
-        """(train, held-out or None) raw rows; see ``eval_dataset``."""
+    def load_raw(self, config: Optional[Mapping] = None):
+        """Raw rows of ``config``'s ``dataset`` (default: this run's): a hub
+        id, a local file, or a folder of clips (datasets ``audiofolder``)."""
         from datasets import load_dataset
-        path = common.local_dataset_path(self.config)
+        config = self.config if config is None else config
+        path = common.local_dataset_path(config)
         if path and os.path.isdir(path):
-            _, split = common.dataset_source(self.config)
+            _, split = common.dataset_source(config)
             ds = load_dataset("audiofolder", data_dir=path, split=split or "train")
-            if self.config.get("max_samples"):
-                ds = ds.select(range(min(int(self.config["max_samples"]), len(ds))))
-        else:
-            ds = common.load_raw_dataset(self.config)
+            if config.get("max_samples"):
+                ds = ds.select(range(min(int(config["max_samples"]), len(ds))))
+            return ds
+        return common.load_raw_dataset(config)
+
+    def load_raw_splits(self):
+        """(train, held-out or None): ``eval_dataset`` when set, else a split."""
+        ds = self.load_raw()
         if not self.config.get("eval_dataset"):
             return common.split_eval(ds, self.config)
-        held = common.load_raw_dataset({"dataset": self.config["eval_dataset"]})
-        return ds, held
+        return ds, self.load_raw({"dataset": self.config["eval_dataset"]})
 
     def load_dataset(self):
         """(train, held-out) of {input features, labels, text}; held-out may be None."""
@@ -216,7 +221,7 @@ class SpeechTrainer:
             self.load_model()
         fe, tok = self.processor.feature_extractor, self.processor.tokenizer
         name, rate = fe.model_input_names[0], int(fe.sampling_rate)
-        train, held = self.load_raw()
+        train, held = self.load_raw_splits()
         roles = resolve_columns(train.column_names, cfg)
         a_col, t_col = roles["audio"], roles["text"]
 
