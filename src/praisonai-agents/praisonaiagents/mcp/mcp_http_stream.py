@@ -767,13 +767,18 @@ class HTTPStreamMCPClient:
 
     @staticmethod
     async def _exit_contexts(session_context, streams_context):
-        for label, context in (("session", session_context), ("streams", streams_context)):
+        async def exit_context(label, context):
             if context is None:
-                continue
+                return
             try:
                 await context.__aexit__(None, None, None)
             except Exception:
                 logger.debug("HTTP-stream MCP: %s context exit failed", label, exc_info=True)
+
+        try:
+            await exit_context("session", session_context)
+        finally:
+            await exit_context("streams", streams_context)
 
     async def aclose(self):
         """Async cleanup method to close all resources."""

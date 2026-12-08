@@ -21,10 +21,10 @@ def http_lifecycle(monkeypatch):
     owner = asyncio.new_event_loop()
     idle = asyncio.new_event_loop()
     owner_ready = Event()
-    initialize_started = Event()
+    startup_stalled = Event()
     stream_closed = Event()
     exited = []
-    stall = False
+    stall_at = None
     exit_gate = None
     exit_started = Future()
     caller = get_ident()
@@ -46,29 +46,34 @@ def http_lifecycle(monkeypatch):
     @asynccontextmanager
     async def fake_session(*args):
         async def initialize():
-            initialize_started.set()
-            if stall:
+            if stall_at == "initialize":
+                startup_stalled.set()
                 await asyncio.Event().wait()
+            if stall_at == "session_exit":
+                raise RuntimeError("handshake failed")
 
         async def list_tools():
             return SimpleNamespace(tools=[])
 
         with anyio.CancelScope():
             yield SimpleNamespace(initialize=initialize, list_tools=list_tools)
-        exited.append("session")
+            exited.append("session")
+            if stall_at == "session_exit":
+                startup_stalled.set()
+                await asyncio.Event().wait()
 
     monkeypatch.setattr(transport, "get_event_loop", lambda: owner if get_ident() == caller else idle)
     monkeypatch.setattr(transport, "streamablehttp_client", fake_stream)
     monkeypatch.setattr(transport, "ClientSession", fake_session)
 
-    def connect(*, stall_initialize=False, pause_exit=None):
-        nonlocal stall, exit_gate
-        stall = stall_initialize
+    def connect(*, stall_startup_at=None, pause_exit=None):
+        nonlocal stall_at, exit_gate
+        stall_at = stall_startup_at
         exit_gate = pause_exit
         return transport.HTTPStreamMCPClient("https://unused.invalid/mcp", options={"oauth": False})
 
     try:
-        yield connect, stream_closed, exited, initialize_started, exit_started
+        yield connect, stream_closed, exited, startup_stalled, exit_started
     finally:
         owner.call_soon_threadsafe(owner.stop)
         thread.join(3)
@@ -131,21 +136,22 @@ def test_cancelled_close_waiter_leaves_shared_cleanup_running(http_lifecycle):
     assert exited == ["session", "stream"]
 
 
-def test_startup_timeout_exits_entered_contexts(http_lifecycle, monkeypatch):
+@pytest.mark.parametrize("stall_at", ["initialize", "session_exit"])
+def test_startup_timeout_exits_entered_contexts(http_lifecycle, monkeypatch, stall_at):
     from concurrent.futures import TimeoutError as StartupTimeoutError
 
     from praisonaiagents.mcp import mcp_http_stream as transport
 
-    connect, stream_closed, exited, initialize_started, _ = http_lifecycle
+    connect, stream_closed, exited, startup_stalled, _ = http_lifecycle
     wait_for_startup = transport.wait_for_mcp_startup
 
-    def timeout_after_entering_session(future, timeout):
-        assert initialize_started.wait(3)
+    def timeout_after_stall(future, timeout):
+        assert startup_stalled.wait(3)
         return wait_for_startup(future, 0)
 
-    monkeypatch.setattr(transport, "wait_for_mcp_startup", timeout_after_entering_session)
+    monkeypatch.setattr(transport, "wait_for_mcp_startup", timeout_after_stall)
     with pytest.raises(StartupTimeoutError):
-        connect(stall_initialize=True)
+        connect(stall_startup_at=stall_at)
 
     assert stream_closed.wait(3)
     assert exited == ["session", "stream"]
