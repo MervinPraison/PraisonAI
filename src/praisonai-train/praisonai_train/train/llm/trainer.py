@@ -1898,6 +1898,7 @@ class TrainModel:
         if not target:
             return None
         method = self.config.get("save_method", "merged_16bit")
+        self._merge_preflight(method, target)
         _debug(f"DEBUG: writing {method} weights to {target}")
         self.model.save_pretrained_merged(
             target, self._saver(), save_method=method)
@@ -1907,6 +1908,7 @@ class TrainModel:
     def save_model_merged(self):
         from huggingface_hub.utils import HfHubHTTPError
         repo = self.config["hf_model_name"]
+        self._merge_preflight(self.config.get("save_method", "merged_16bit"))
         self._clean_local_repo_dir()
         try:
             self.model.push_to_hub_merged(
@@ -1917,6 +1919,31 @@ class TrainModel:
             )
         except HfHubHTTPError as exc:
             self._raise_hf_push_error(exc, repo)
+
+    def _merge_preflight(self, method, target_dir=None):
+        """Before a 16-bit merge: refuse when RAM (or the target disk) is short.
+
+        A merge beside a training job once pushed a pod over its memory limit
+        and training was killed without a traceback.
+        """
+        if str(method) != "merged_16bit":
+            return
+        from .. import _export_preflight as pre
+        model_bytes = pre.model_bytes_16bit(
+            getattr(self, "model", None),
+            [self.config.get("final_model_dir"), self.config.get("model_name")],
+            self.config.get("model_size_gb"))
+        if target_dir and model_bytes:
+            free = pre.free_bytes(target_dir)
+            if free is not None and model_bytes > free:
+                raise RuntimeError(
+                    f"Not enough disk for the 16-bit merge: needs ~{model_bytes / pre.GB:.1f} GB, "
+                    f"{free / pre.GB:.1f} GB free on '{os.path.abspath(str(target_dir))}'. "
+                    "Free space or set merged_save_dir to a bigger volume.")
+        if self._flag(self.config.get("export_check_memory"), default=True):
+            for warning in pre.check_merge_memory(
+                    model_bytes, pre.memory_info(), pre.gpu_processes()):
+                print(f"WARNING: {warning}")
 
     # ---------------------------------------------------------------- GGUF export
     def _gguf_preflight(self, target_dir):
