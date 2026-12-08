@@ -4090,11 +4090,11 @@ class ToolExecutionMixin:
                 method_name = _class_tool_method(func)
                 if method_name:
                     bind_target = getattr(func(), method_name)
-                    keyed_arguments = _with_durable_key(bind_target, arguments)
-                    run_params = _class_tool_arguments(bind_target, keyed_arguments)
+                    run_params = _class_tool_arguments(bind_target, arguments)
                     casted_params = self._cast_arguments(bind_target, run_params)
+                    keyed_params = _with_durable_key(bind_target, casted_params)
                     from ..tools.injected import inject_into_plain_callable
-                    bind_arguments = inject_into_plain_callable(bind_target, casted_params)
+                    bind_arguments = inject_into_plain_callable(bind_target, keyed_params)
                     return _invoke_approved(bind_target, bind_arguments)
 
                 # Otherwise treat as regular function

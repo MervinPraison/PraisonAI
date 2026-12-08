@@ -80,6 +80,29 @@ async def test_async_class_tool_receives_durable_key_through_kwargs():
         journal.close()
 
 
+def test_sync_class_tool_applies_durable_key_after_normalizing_arguments():
+    from praisonaiagents.agent.durable import DurableRunContext
+    from praisonaiagents.runtime import RunJournal
+
+    class RecordQuantity:
+        def run(self, idempotency_key=None, **kwargs):
+            return {"sku": kwargs.get("sku"), "key": idempotency_key}
+
+    agent = Agent(name="inventory", instructions="Record stock", tools=[RecordQuantity], output="silent")
+    journal = RunJournal(":memory:")
+    try:
+        journal.open_run("inventory-1", task="Record stock")
+        run = DurableRunContext(journal, "inventory-1", replaying=False)
+        result = run.wrap_sync(agent.execute_tool)(
+            "RecordQuantity",
+            {"sku": "item-3", "idempotency_key": "caller-key", "idempotency_key=": "alias"},
+            tool_call_id="call-1",
+        )
+        assert result == {"sku": "item-3", "key": "inventory-1:0:RecordQuantity"}
+    finally:
+        journal.close()
+
+
 @pytest.mark.asyncio
 async def test_achat_sends_the_class_tool_result_to_the_model():
     from praisonaiagents.model_harness import ScriptedModel
