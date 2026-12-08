@@ -88,6 +88,39 @@ class TestFetchRemoteSkillDirs:
         dirs = fetch_remote_skill_dirs([12345], cache_dir=tmp_path / "c")
         assert dirs == []
 
+    def test_catalog_discovery_keeps_paths_within_the_checkout(self, tmp_path, monkeypatch):
+        from praisonaiagents.skills import discovery
+        from praisonaiagents.skills.remote import fetch_remote_skill_dirs
+
+        cache_parent = tmp_path / "cache"
+        cache = cache_parent / "remote-skills"
+        outside = tmp_path / "outside"
+        _make_skill(outside / "external", "external")
+        primary = cache / "primary" / "current"
+        second = cache / "second" / "current"
+        catalog = primary / "skills"
+        _make_skill(catalog / "valid", "valid")
+        (catalog / "linked-manifest").mkdir()
+        second.mkdir(parents=True)
+        try:
+            (second / "skills").symlink_to(outside, target_is_directory=True)
+            (catalog / "linked-child").symlink_to(outside / "external", target_is_directory=True)
+            (catalog / "linked-manifest" / "SKILL.md").symlink_to(outside / "external" / "SKILL.md")
+        except OSError:
+            if os.name == "nt":
+                pytest.skip("Creating symlinks is unavailable on this Windows runner")
+            raise
+
+        sources = [_FakeSource(primary), _FakeSource(second)]
+        dirs = fetch_remote_skill_dirs(sources, cache_dir=cache)
+        assert dirs == [catalog / "valid"]
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(discovery, "get_cache_dir", lambda: cache_parent)
+        monkeypatch.setattr(discovery, "get_project_data_dir", lambda: tmp_path / "project")
+        monkeypatch.setattr(discovery, "get_skills_dir", lambda: tmp_path / "user-skills")
+        assert [skill.name for skill in discovery.discover_skills()] == ["valid"]
+
 
 class TestGitRemoteSkillSource:
     def test_fetch_and_discover(self, tmp_path):
