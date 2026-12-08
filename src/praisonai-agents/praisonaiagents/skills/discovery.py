@@ -53,16 +53,18 @@ def get_default_skill_dirs() -> List[Path]:
     # Remote skill cache populated by `praisonai skills sync` (declarative
     # remote sources). Each source keeps a `current` alias pointing at its
     # last-good versioned tree; adding those makes synced remote skills
-    # discoverable by every agent without re-running install. Cheap: a couple
-    # of `exists()` checks, no network and no YAML parsing. Lowest precedence
-    # (appended after user skills) so local always wins.
+    # discoverable by every agent without re-running install, without accessing
+    # the network. Append after user skills to preserve their precedence.
     remote_cache = get_cache_dir() / "remote-skills"
     if remote_cache.exists() and remote_cache.is_dir():
+        from .remote import _catalog_skill_dirs
+
         try:
             for source_dir in remote_cache.iterdir():
                 current = source_dir / "current"
                 if current.exists() and current.is_dir() and current not in dirs:
                     dirs.append(current)
+                    dirs.extend(skill for skill in _catalog_skill_dirs(current) if skill not in dirs)
         except OSError:
             pass
 

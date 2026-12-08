@@ -105,6 +105,34 @@ class TestGitRemoteSkillSource:
             [str(d) for d in dirs], include_defaults=False)}
         assert "remote-skill" in names
 
+    def test_discovers_catalog_on_sync_and_from_offline_cache(self, tmp_path, monkeypatch):
+        from praisonaiagents.skills import discovery
+        from praisonaiagents.skills.remote import GitRemoteSkillSource, fetch_remote_skill_dirs
+
+        repo = _make_git_repo(tmp_path, "portable-skill")
+        collection = repo / "skills"
+        collection.mkdir()
+        (repo / "portable-skill").rename(collection / "portable-skill")
+        _make_skill(collection / "second-skill", "second-skill")
+        _git(["add", "-A"], repo)
+        _git(["commit", "-m", "add skills catalog"], repo)
+
+        cache_parent = tmp_path / "cache"
+        cache = cache_parent / "remote-skills"
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(discovery, "get_cache_dir", lambda: cache_parent)
+        monkeypatch.setattr(discovery, "get_project_data_dir", lambda: tmp_path / "project")
+        monkeypatch.setattr(discovery, "get_skills_dir", lambda: tmp_path / "user-skills")
+        source = GitRemoteSkillSource(_bundle(repo))
+
+        expected = {"portable-skill", "second-skill"}
+        dirs = fetch_remote_skill_dirs([source], cache_dir=cache)
+        assert {s.name for s in discovery.discover_skills(dirs, include_defaults=False)} == expected
+
+        Path(source.url).unlink()
+        assert fetch_remote_skill_dirs([source], cache_dir=cache) == dirs
+        assert expected <= {s.name for s in discovery.discover_skills()}
+
     def test_offline_fallback_to_cache(self, tmp_path):
         from praisonaiagents.skills.remote import GitRemoteSkillSource
 

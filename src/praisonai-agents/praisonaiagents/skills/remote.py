@@ -3,8 +3,8 @@
 A remote skill source is fetched at discovery time, cached under
 ``~/.praisonai/cache/remote-skills/<source-id>/`` in a versioned directory, and
 published when the remote changes. Sync is opt-in, offline-safe
-(falls back to the last-good cache), and adds zero import-time cost — the module
-is only imported when a caller passes ``sources=`` to ``discover_skills``.
+(falls back to the last-good cache). Discovery only imports this module when
+explicit remote sources or previously synced repositories are present.
 
 Remote content is untrusted: callers re-run the existing skill validator on the
 returned directories before injecting anything into a prompt.
@@ -58,6 +58,33 @@ def _has_skill(directory: Path) -> bool:
     return False
 
 
+def _catalog_skill_dirs(repository: Path) -> Iterator[Path]:
+    """Yield skills under a remote repository's top-level ``skills/`` directory."""
+    catalog = repository / "skills"
+    if not catalog.is_dir():
+        return
+
+    from ..tools.path_safety import is_within_root
+    from .parser import find_skill_md
+
+    if not is_within_root(str(catalog), str(repository)) or find_skill_md(catalog) is not None:
+        return
+    try:
+        children = sorted(catalog.iterdir())
+    except OSError:
+        return
+    for child in children:
+        if not child.is_dir() or not is_within_root(str(child), str(repository)):
+            continue
+        manifest = find_skill_md(child)
+        if (
+            manifest is not None
+            and manifest.is_file()
+            and is_within_root(str(manifest), str(repository))
+        ):
+            yield child
+
+
 class GitRemoteSkillSource:
     """Default remote skill source backed by a shallow git clone.
 
@@ -81,12 +108,12 @@ class GitRemoteSkillSource:
         base = self._cache_base(cache_dir)
         for name in (_CURRENT_LINK, _PREVIOUS_LINK):
             candidate = base / name
-            if _has_skill(candidate) or _has_skill(candidate / "skills"):
+            if _has_skill(candidate) or next(_catalog_skill_dirs(candidate), None) is not None:
                 return [candidate]
 
         # Published snapshots can still be used if both entries are unusable.
         for _, snapshot in sorted(self._snapshots(base), reverse=True):
-            if _has_skill(snapshot) or _has_skill(snapshot / "skills"):
+            if _has_skill(snapshot) or next(_catalog_skill_dirs(snapshot), None) is not None:
                 logger.debug("Using remote skill cache snapshot %s", snapshot)
                 return [snapshot]
         return []
@@ -279,16 +306,9 @@ def fetch_remote_skill_dirs(sources, cache_dir: Optional[Path] = None) -> List[P
         try:
             for d in impl.fetch(root):
                 p = Path(d)
-                if not (p.exists() and p.is_dir()):
-                    continue
-                # discover_skills scans the *children* of each returned dir for
-                # skill subdirectories, but also treats a returned dir that is
-                # *itself* a skill (SKILL.md at its root) as a single skill.
-                # So we always return the fetched dir as-is: never its parent,
-                # which for a root-level skill would also contain the versioned
-                # cache dir and its ``current`` alias and double-count the skill.
                 if _has_skill(p) and p not in dirs:
                     dirs.append(p)
+                dirs.extend(skill for skill in _catalog_skill_dirs(p) if skill not in dirs)
         except Exception as exc:  # noqa: BLE001 - never break discovery
             logger.warning("Remote skill source failed: %s", exc)
     return dirs
