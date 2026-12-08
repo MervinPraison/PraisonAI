@@ -1395,7 +1395,7 @@ GUIDELINES:
                 instructions=clarifying_prompt,
                 input=query
             )
-            return response.output[0].content[0].text
+            return response.output_text
     
     def rewrite_query(
         self,
@@ -1439,7 +1439,7 @@ GUIDELINES:
                 instructions=rewriting_prompt,
                 input=query
             )
-            return response.output[0].content[0].text
+            return response.output_text
     
     def __repr__(self):
         return f"DeepResearchAgent(name='{self.name}', provider='{self.provider.value}', model='{self.model}')"
