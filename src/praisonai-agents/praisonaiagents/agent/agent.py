@@ -3501,14 +3501,8 @@ Summary:"""
             config = AutonomyConfig()
         elif isinstance(autonomy, dict):
             config = AutonomyConfig.from_dict(autonomy)
-            # Extract verification_hooks from dict if provided
-            if "verification_hooks" in autonomy and not verification_hooks:
-                self._verification_hooks = autonomy.get("verification_hooks", [])
         elif isinstance(autonomy, AutonomyConfig):
             config = autonomy
-            # Extract verification_hooks from AutonomyConfig if provided
-            if autonomy.verification_hooks and not verification_hooks:
-                self._verification_hooks = autonomy.verification_hooks
         elif isinstance(autonomy, str):
             # String preset: "suggest", "auto_edit", "full_auto"
             from ..config.presets import AUTONOMY_PRESETS
@@ -3523,6 +3517,9 @@ Summary:"""
         else:
             self._disable_autonomy()
             return
+
+        if not verification_hooks and config.verification_hooks:
+            self._verification_hooks = config.verification_hooks
 
         # AutonomyConfig(enabled=False) / {"enabled": False}: nothing below applies,
         # including what the level would configure.

@@ -56,6 +56,42 @@ def test_channel_clone_keeps_hooks_and_stays_off():
     assert clone.autonomy_enabled is False
 
 
+@pytest.mark.parametrize("enabled", [False, True], ids=["disabled", "enabled"])
+def test_declarative_verification_stays_live_and_respects_removal_on_clone(enabled):
+    agent = Agent(
+        name="a",
+        instructions="x",
+        autonomy={
+            "enabled": enabled,
+            "verification": [{"name": "required-file", "file": "required.txt"}],
+        },
+    )
+
+    for candidate in (agent, agent.clone_for_channel()):
+        feedback = candidate._verification_gate("done", 1)
+        assert feedback is not None and "[FAIL] required-file" in feedback
+
+    assert agent.remove_verification("required-file")
+    assert agent.clone_for_channel()._verification_gate("done", 1) is None
+
+
+def test_dict_autonomy_combines_explicit_and_declarative_hooks():
+    hook = object()
+    agent = Agent(
+        name="a",
+        instructions="x",
+        autonomy={
+            "enabled": False,
+            "verification_hooks": [hook],
+            "verification": [{"name": "required-file", "file": "required.txt"}],
+        },
+    )
+
+    explicit, declarative = agent._verification_hooks
+    assert explicit is hook
+    assert declarative.name == "required-file"
+
+
 @pytest.mark.parametrize("use_async", [False, True], ids=["run_goal", "run_goal_async"])
 def test_goal_run_keeps_verification_hooks(monkeypatch, use_async):
     hook = object()
