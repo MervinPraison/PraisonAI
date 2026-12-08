@@ -219,3 +219,27 @@ def test_judge_agent_chunked_uses_core_llm(complete):
         assert options["temperature"] == 0.1
         assert options["max_tokens"] == 700
         assert options["stream"] is False
+
+
+def test_first_core_llm_keeps_application_litellm_callbacks(complete, monkeypatch):
+    import litellm
+    from praisonaiagents.llm import LLM
+    from praisonai.replay.judge import _llm_summarize
+
+    def app_logger(*args, **kwargs):
+        pass
+
+    # The judge is the first core LLM user in this process.
+    monkeypatch.setattr(LLM, "_logging_configured", False)
+    monkeypatch.setattr(litellm, "callbacks", [app_logger])
+    monkeypatch.setattr(litellm, "success_callback", [app_logger])
+    monkeypatch.setattr(litellm, "_async_success_callback", [app_logger])
+    complete.return_value = _model_answer("Key facts preserved.")
+
+    _llm_summarize("x" * 3000, max_chars=900, model="openai/gpt-4o-mini", context="agent output")
+
+    complete.assert_called_once()
+    assert LLM._logging_configured is True
+    assert app_logger in litellm.callbacks
+    assert app_logger in litellm.success_callback
+    assert app_logger in litellm._async_success_callback

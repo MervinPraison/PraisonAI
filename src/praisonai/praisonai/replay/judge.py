@@ -20,6 +20,29 @@ from typing import Any, Dict, List, Optional
 logger = logging.getLogger(__name__)
 
 
+def _new_core_llm(llm_cls: Any, **kwargs: Any) -> Any:
+    """Build a core LLM without dropping the application's LiteLLM callbacks.
+
+    The first ``LLM`` built in a process resets LiteLLM's global callback lists
+    to a fixed allowlist. The judge used to call LiteLLM directly and never
+    touched them, so keep whatever the application registered.
+    """
+    if getattr(llm_cls, "_logging_configured", True):
+        return llm_cls(**kwargs)
+    try:
+        import litellm
+    except ImportError:
+        return llm_cls(**kwargs)
+    names = ("callbacks", "success_callback", "_async_success_callback")
+    saved = {name: list(getattr(litellm, name, None) or []) for name in names}
+    try:
+        return llm_cls(**kwargs)
+    finally:
+        for name, value in saved.items():
+            if value:
+                setattr(litellm, name, value)
+
+
 def _complete(
     prompt: Any,
     *,
@@ -30,7 +53,7 @@ def _complete(
     """Run a non-streaming completion through the core LLM client."""
     from praisonaiagents.llm import LLM
 
-    llm = LLM(model=model, max_tokens=max_tokens)
+    llm = _new_core_llm(LLM, model=model, max_tokens=max_tokens)
     return llm.response(
         prompt, temperature=temperature, stream=False, verbose=False,
     ) or ""
