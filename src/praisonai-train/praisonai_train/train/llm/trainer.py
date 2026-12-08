@@ -1856,9 +1856,19 @@ class TrainModel:
         return model, tokenizer
 
     @staticmethod
-    def _raise_hf_push_error(exc, repo):
-        """Translate a Hugging Face Hub HTTP error into an actionable message."""
+    def _raise_hf_push_error(exc, repo, kept=None):
+        """Translate a Hugging Face Hub HTTP error into an actionable message.
+
+        ``kept`` is a local artifact that is still on disk after the failure.
+        """
         status = getattr(getattr(exc, "response", None), "status_code", None)
+        if "storage limit" in str(exc).lower():
+            where = f" The file is kept at {kept}; do not delete it yet." if kept else ""
+            raise RuntimeError(
+                f"Hugging Face refused the push to '{repo}': the account's private storage "
+                f"limit is reached (the Hub checks it only at commit, after the upload).{where} "
+                "Free private storage on the Hub, or push it public with hf_private: false."
+            ) from exc
         if status == 401:
             raise RuntimeError(
                 "Hugging Face rejected the token (401). It is invalid or expired — "
@@ -2043,6 +2053,11 @@ class TrainModel:
             paths.append(modelfile)
 
         kw = self.hub_push_kwargs()
+        if kw.get("private", True):
+            size = sum(os.path.getsize(p) for p in paths) / 1024 ** 3
+            print(f"NOTE: uploading {size:.1f} GB to the private repo {repo}. The Hub checks "
+                  "private storage only at commit, after the upload: check the account's "
+                  "free private storage first.")
         api = HfApi(token=kw.get("token"))
         api.create_repo(repo, private=kw.get("private", True), exist_ok=True)
         for path in paths:
@@ -2059,7 +2074,7 @@ class TrainModel:
             try:
                 self._upload_gguf(repo, gguf)
             except HfHubHTTPError as exc:
-                self._raise_hf_push_error(exc, repo)
+                self._raise_hf_push_error(exc, repo, kept=gguf)
             print(f"Pushed {os.path.basename(gguf)} to {repo}. Run it with: "
                   f"ollama run hf.co/{repo}")
             return
