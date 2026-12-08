@@ -709,6 +709,10 @@ class TrainModel:
         cuda = torch.cuda
         if not (hasattr(cuda, "get_device_capability") and hasattr(cuda, "get_arch_list")):
             return
+        if not cuda.is_available():  # backend: cuda forced on a host without it
+            raise ValueError("backend: cuda was set, but this PyTorch "
+                             f"({getattr(torch, '__version__', 'installed')}) has no CUDA GPU "
+                             "to use. Install a CUDA build of torch, or remove backend: cuda.")
         from praisonai_train.preflight import cuda_arch_problem
         problem = cuda_arch_problem(cuda.get_device_capability(), cuda.get_arch_list(),
                                     getattr(torch, "__version__", None))
