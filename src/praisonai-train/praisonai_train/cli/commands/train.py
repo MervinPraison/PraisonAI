@@ -8,7 +8,7 @@ Provides two types of training:
 
 import json
 import subprocess
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Optional
 
 import typer
@@ -235,7 +235,7 @@ def _dispatch_remote(resolved, remote_overrides, config_path, dataset):
     if not block:
         return False
 
-    from praisonai_train.remote.runner import RemoteError, RemoteRunner
+    from praisonai_train.remote.runner import RemoteError, RemoteRunner, validate_remote_rel
 
     output = get_output_controller()
     runner = RemoteRunner(alias=block["host"], python=block["python"],
@@ -274,9 +274,24 @@ def _dispatch_remote(resolved, remote_overrides, config_path, dataset):
     # run that did not complete.
     if state.startswith("failed"):
         raise typer.Exit(1)
-    typer.echo("fetch: " + remote_settings.fetch_hint(
-        block["host"], run.run_id, str(resolved.get("final_model_dir") or "lora_model"),
-        block["python"], block["workdir"]))
+    if state != "completed":
+        return True
+
+    configured_dir = resolved.get("final_model_dir")
+    if configured_dir:
+        try:
+            candidates = [validate_remote_rel(str(configured_dir))]
+        except RemoteError as exc:
+            typer.echo(f"Fetch hint unavailable. {exc}")
+            return True
+    else:
+        # The text, vision and task trainers use different default directories.
+        task_dir = PurePosixPath(str(resolved.get("output_dir") or "outputs")) / "final"
+        candidates = ["lora_model", "lora_vision_model", str(task_dir)]
+    artifact = runner._find_saved_model(run, candidates)
+    if artifact:
+        typer.echo("fetch: " + remote_settings.fetch_hint(
+            block["host"], run.run_id, artifact, block["python"], block["workdir"]))
     return True
 
 

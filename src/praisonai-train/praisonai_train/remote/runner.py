@@ -422,6 +422,28 @@ class RemoteRunner:
         return probe.stdout.strip() or "unknown"
 
     # -- fetch ------------------------------------------------------------ #
+    def _find_saved_model(self, run: RemoteRun, candidates: List[str]) -> Optional[str]:
+        """Find an existing model directory that the fetch command can accept."""
+        paths = []
+        for candidate in candidates:
+            try:
+                paths.append(validate_remote_rel(candidate))
+            except RemoteError:
+                continue
+        if not paths:
+            return None
+        try:
+            probe = self.host.run(
+                f"cd {shlex.quote(run.remote_dir)} && for path in {shlex.join(paths)}; do "
+                'if test -d "$path"; then printf "%s\\n" "$path"; fi; done',
+                timeout=10,
+            )
+        except RemoteError:
+            # A missing hint must not turn successful training into a CLI error.
+            return None
+        found = probe.stdout.splitlines()
+        return found[0] if probe.ok and len(found) == 1 and found[0] in paths else None
+
     def fetch(self, run: RemoteRun, remote_rel: str, dest: Path) -> Path:
         """Bring an artifact back from the run directory to ``dest`` locally."""
         dest = Path(dest)

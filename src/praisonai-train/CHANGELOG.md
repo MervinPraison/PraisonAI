@@ -6,7 +6,7 @@
 - GGUF export sets `VIRTUAL_ENV` to the running venv or conda env for the export call only, so unsloth's `uv pip install gguf ...` no longer stops with "No virtual environment found" in a `uv venv`. A system Python without pip and without the converter packages is refused up front with their names.
 - The `[llm]` extra and conda installer include `gguf>=0.10.0`. Loading a `gguf_file` checks that requirement before asking Unsloth to load the model.
 - The model card no longer prints "? training rows, ? held-out rows" when the run does not know the counts (text LLM runs); it names the dataset and stops.
-- A finished `llm --remote-host` run prints the `praisonai-train remote fetch ...` command that brings the saved folder back.
+- A completed `llm --remote-host` run prints a `praisonai-train remote fetch ...` command when it finds the saved model inside the run directory.
 - `praisonai-train llm` now refuses `push_to_hub: true`, because it uploads every training checkpoint (training_args.bin, local paths) without the personal-info check. Use `huggingface_save: true` with `hf_model_name` (pushed through the check), or set `allow_personal_info: true` / `--allow-personal-info` to push anyway.
 - Floors raised to `unsloth>=2026.12.5` and `unsloth_zoo>=2026.12.4` (main and Apple Silicon MLX lines); `preflight.FLOORS` follows.
 - When Unsloth fails to import and PyTorch cannot see a GPU, `llm` training, `infer`, and `export` can report a CUDA major-version mismatch between PyTorch and the NVIDIA driver (#7289).

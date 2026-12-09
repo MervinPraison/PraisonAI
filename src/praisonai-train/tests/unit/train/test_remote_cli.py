@@ -11,6 +11,8 @@ commands exist, that failures exit non-zero rather than printing and carrying
 on, and that a run id survives long enough to be reattached to.
 """
 
+import shlex
+import subprocess
 import sys
 
 import pytest
@@ -410,5 +412,34 @@ def test_fetch_hint_names_the_run_and_keeps_a_tilde_for_the_remote_shell():
     from praisonai_train.remote.settings import fetch_hint
     assert fetch_hint("gpubox", "run-1") == "praisonai-train remote fetch gpubox run-1 lora_model"
     hint = fetch_hint("gpubox", "run-1", "out/final", "~/venv/bin/python", "~/work")
-    assert hint == ("praisonai-train remote fetch gpubox run-1 out/final "
-                    "--python '~/venv/bin/python' --workdir '~/work'")
+    assert hint == ("praisonai-train remote fetch --python '~/venv/bin/python' --workdir '~/work' "
+                    "gpubox run-1 out/final")
+
+
+def test_fetch_hint_can_be_pasted_with_an_option_like_path(fake):
+    from praisonai_train.remote.settings import fetch_hint
+
+    remote = fake["install"]()
+    result = runner.invoke(app_mod.app, shlex.split(fetch_hint("gpubox", "run-1", "-adapter"))[1:])
+    assert result.exit_code == 0, result.output
+    assert ("fetch", "run-1", "-adapter", ".") in remote.calls
+
+
+def test_fetch_probe_selects_one_existing_run_relative_model(tmp_path, monkeypatch):
+    from praisonai_train.remote.runner import RemoteHost, RemoteRun, RemoteRunner, _Completed
+
+    run_dir = tmp_path / "run dir"
+    model_dir = "my outputs/final"
+    (run_dir / model_dir).mkdir(parents=True)
+    run = RemoteRun("gpubox", "run-1", str(run_dir), str(run_dir / "train.log"))
+    remote = RemoteRunner(alias=run.host)
+
+    def local_probe(_host, command, timeout=None):
+        proc = subprocess.run(["sh", "-c", command], capture_output=True, text=True, timeout=timeout)
+        return _Completed(proc.returncode, proc.stdout, proc.stderr)
+
+    monkeypatch.setattr(RemoteHost, "run", local_probe)
+    assert remote._find_saved_model(run, ["lora_model", str(run_dir), model_dir]) == model_dir
+    assert remote._find_saved_model(run, ["lora_model"]) is None
+    (run_dir / "lora_model").mkdir()
+    assert remote._find_saved_model(run, ["lora_model", model_dir]) is None
