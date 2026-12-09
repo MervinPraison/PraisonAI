@@ -117,23 +117,28 @@ export interface HandoffErrorOptions {
  * called "Support Bot" produced `handoff_to_Support Bot`, which contains a
  * space and is rejected by the OpenAI tool-name rule `^[a-zA-Z0-9_-]{1,64}$`.
  *
- * Any character Python's transform leaves unsafe is folded to `_` as a final
- * guard; for every name Python handles correctly the two agree byte for byte.
- *
- * The whole result is finally capped at the provider's 64-character function
- * name limit (`^[a-zA-Z0-9_-]{1,64}$`). Python does not truncate, so an agent
- * name over 52 characters produces an over-length name there that the API
- * rejects outright; capping here keeps the common case byte-identical while
- * turning that pathological case from a hard API rejection into a usable name.
+ * Names that need folding or truncation carry the same deterministic suffix
+ * as Python so distinct targets can still be reached.
  *
  * @param agentName - The target agent's name.
  * @returns A provider-legal tool name (<=64 chars), e.g. `transfer_to_support_bot`.
  */
 export function defaultHandoffToolName(agentName: string): string {
-  const snake = String(agentName ?? '').toLowerCase().replace(/ /g, '_');
-  const safe = snake.replace(/[^a-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '');
-  const name = `transfer_to_${safe || 'agent'}`;
-  return name.length > 64 ? name.slice(0, 64).replace(/_+$/g, '') : name;
+  const prefix = 'transfer_to_';
+  const normalized = String(agentName ?? '').toLowerCase().replace(/ /g, '_');
+  const room = 64 - prefix.length;
+  if (normalized.length <= room && !/[^a-z0-9_-]/.test(normalized)) {
+    return `${prefix}${normalized}`;
+  }
+
+  // FNV-1a over UTF-8, matching Python's _default_tool_name.
+  let digest = 0x811c9dc5;
+  for (const byte of new TextEncoder().encode(normalized)) {
+    digest = Math.imul(digest ^ byte, 0x01000193) >>> 0;
+  }
+  const stem = normalized.replace(/[^a-z0-9_-]+/g, '_').slice(0, room - 10).replace(/^_+|_+$/g, '');
+  // Uppercase H distinguishes a generated suffix from a valid lowercased name.
+  return `${prefix}${stem ? `${stem}_` : ''}H${digest.toString(16).padStart(8, '0')}`;
 }
 
 /**
