@@ -47,7 +47,7 @@ function installEventSource(w, streams) {
   };
 }
 
-async function boot({ status = { run: null, metrics: [] }, start, runs = { runs: [] } } = {}) {
+async function boot({ status = { run: null, metrics: [] }, start, runs = { runs: [] }, preflight } = {}) {
   const calls = [];
   const streams = [];
   const dom = new JSDOM(HTML, {
@@ -62,6 +62,9 @@ async function boot({ status = { run: null, metrics: [] }, start, runs = { runs:
         if (u.includes('/train/start')) {
           const reply = start || { ok: true, run: { id: 'run-1', state: 'pending', step: 0, total: 0, elapsed: 0 } };
           return { ok: reply.ok !== false, status: reply.status || 200, json: async () => reply };
+        }
+        if (u.includes('/train/preflight') && preflight) {
+          return { ok: true, status: 200, json: async () => preflight };
         }
         if (u.includes('/train/stop')) return { ok: true, status: 200, json: async () => ({ ok: true }) };
         if (u.includes('/train/status')) return { ok: true, status: 200, json: async () => status };
@@ -142,6 +145,26 @@ test('starting a run sends dataset as a list of sources, not a string', async ()
   assert.equal(cfg.dataset[0].split_type, 'train');
   assert.equal(cfg.model_name, 'unsloth/tiny');
   assert.equal(cfg.method, 'sft');
+});
+
+test('preflight problems are shown before Start and block it once', async () => {
+  const { doc, calls } = await boot({ preflight: {
+    ok: true, problems: ['PyTorch cannot see a CUDA GPU'],
+    warnings: ['GGUF export needs about 37.3 GB free; this disk has 10.0 GB'] } });
+  click(doc.getElementById('viewTrain'));
+  await settle();
+  const submit = () => doc.getElementById('trainForm').dispatchEvent(
+    new doc.defaultView.Event('submit', { bubbles: true, cancelable: true }));
+  submit();
+  await settle();
+  assert.equal(posted(calls, '/train/preflight').length, 1);
+  assert.equal(posted(calls, '/train/start').length, 0, 'started despite a preflight problem');
+  assert.match(doc.getElementById('tError').textContent, /CUDA GPU/);
+  assert.match(doc.getElementById('tError').textContent, /37\.3 GB/);
+  assert.equal(doc.getElementById('tStart').disabled, false);
+  submit();                     // the same config again: the user chose to run anyway
+  await settle();
+  assert.equal(posted(calls, '/train/start').length, 1);
 });
 
 test('max steps of zero is omitted rather than sent as a zero cap', async () => {

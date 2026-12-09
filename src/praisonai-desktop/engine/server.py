@@ -2476,6 +2476,17 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": True, "gateway": status})
             return
 
+        if self.path == "/train/preflight":
+            # Dataset, package, CUDA and disk checks before anything downloads.
+            # The UI asks before Start; the trainer still enforces its own.
+            config = self._body().get("config")
+            if not isinstance(config, dict):
+                self._json({"ok": False, "error": "config must be an object"}, 400)
+                return
+            from training import preflight
+            self._json({"ok": True, **preflight(config, DATA_DIR)})
+            return
+
         if self.path == "/train/start":
             payload = self._body()
             config = payload.get("config") or {}

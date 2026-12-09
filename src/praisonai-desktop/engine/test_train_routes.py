@@ -388,6 +388,36 @@ class MethodPreflight(unittest.TestCase):
         self.assertEqual(status, 200, body)
 
 
+class EnvironmentPreflight(unittest.TestCase):
+    """POST /train/preflight answers before Start, and starts nothing."""
+
+    @classmethod
+    def setUpClass(cls):
+        # PRAISONAI_TRAIN_CMD is set, so the engine must not judge its own torch.
+        cls.engine = EngineProcess(_python("print('ok')"))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.engine.close()
+
+    def test_a_missing_dataset_file_is_reported_with_disk_numbers(self):
+        missing = os.path.join(self.engine.home, "absent.jsonl")
+        status, body = self.engine.request("/train/preflight", {"config": {
+            "model_name": "unsloth/Qwen3-8B", "dataset": [{"name": missing}]}})
+        self.assertEqual(status, 200, body)
+        self.assertTrue(any("not found" in p for p in body["problems"]), body)
+        self.assertTrue(any("skipped" in w for w in body["warnings"]), body)
+        self.assertEqual(body["disk"]["export_need_gb"], 37.3)
+        self.assertIsInstance(body["disk"]["free_gb"], float)
+        self.assertNotIn("path", body["disk"])
+        _, runs = self.engine.request("/train/runs")
+        self.assertEqual(runs["runs"], [])            # a check is not a run
+
+    def test_a_config_that_is_not_an_object_is_refused(self):
+        status, body = self.engine.request("/train/preflight", {"config": ["x"]})
+        self.assertEqual(status, 400, body)
+
+
 class TrainConcurrency(unittest.TestCase):
     """The long-running case: start, refuse a second, stop, and confirm."""
 

@@ -28,6 +28,7 @@ import itertools
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import threading
@@ -623,6 +624,136 @@ def check_method_requirements(config):
                 "line instead") if cli_only else ""
         raise ValueError(f"{method} needs {', '.join(missing)}{hint}")
     return method
+
+
+GB = 1024 ** 3
+_DATA_SUFFIXES = (".json", ".jsonl", ".csv")
+# unsloth's GGUF export writes a merged 16-bit copy, then an f16 GGUF, then the
+# quantized file beside them: ~2 + 2 + 0.6 bytes per parameter, rounded up.
+_GGUF_BYTES_PER_PARAM = 5
+_PARAMS = re.compile(r"(?<![\d.])(\d+(?:\.\d+)?)\s*[Bb](?![A-Za-z])")
+
+
+def _dataset_names(dataset):
+    items = dataset if isinstance(dataset, list) else [dataset]
+    return [str((d.get("name") if isinstance(d, dict) else d) or "").strip()
+            for d in items]
+
+
+def dataset_problems(dataset, method="sft"):
+    """What is wrong with the local dataset files, read before any download.
+
+    Hub ids are left to the trainer: knowing their columns means fetching them.
+    """
+    problems = []
+    for name in filter(None, _dataset_names(dataset)):
+        path = os.path.expanduser(name)
+        if not os.path.isabs(path):
+            if name.lower().endswith(_DATA_SUFFIXES + (".parquet",)):
+                problems.append(f"dataset {name!r} is a relative path; the trainer runs "
+                                "inside the run folder, so give the full path")
+            continue
+        if not os.path.isfile(path):
+            problems.append(f"dataset file not found: {name}")
+            continue
+        if not path.lower().endswith(_DATA_SUFFIXES):
+            continue                     # parquet etc.: the trainer reads it
+        try:
+            first = _first_row(path)
+        except (OSError, ValueError) as exc:
+            problems.append(f"could not read dataset {name}: {exc}")
+            continue
+        if not first:
+            problems.append(f"dataset {name} has no rows")
+            continue
+        missing = [c for c in METHOD_COLUMNS.get(method, ()) if c not in first]
+        if missing:
+            problems.append(f"{method} needs column(s) {', '.join(missing)}; "
+                            f"{os.path.basename(path)} has {', '.join(sorted(first))}")
+    return problems
+
+
+def _first_row(path):
+    """The first record of a JSON, JSONL or CSV file, as a dict (or None)."""
+    import csv
+    with open(path, encoding="utf-8") as fh:
+        if path.lower().endswith(".csv"):
+            return next(csv.DictReader(fh), None)
+        if path.lower().endswith(".jsonl"):
+            line = next((ln for ln in fh if ln.strip()), None)
+            return json.loads(line) if line else None
+        data = json.load(fh)
+    row = data[0] if isinstance(data, list) and data else data
+    if row is not None and not isinstance(row, dict):
+        raise ValueError("expected a list of objects")
+    return row or None
+
+
+def estimate_gguf_bytes(model_name):
+    """Disk a GGUF export needs, from the parameter count in the model name.
+
+    None when the name does not say ("Qwen3-8B" does; a local folder may not).
+    """
+    m = _PARAMS.search(os.path.basename(str(model_name or "").rstrip("/\\")))
+    return int(float(m.group(1)) * 1e9 * _GGUF_BYTES_PER_PARAM) if m else None
+
+
+def _train_helpers():
+    """praisonai_train.preflight, or None when this environment lacks it."""
+    try:
+        from praisonai_train import preflight
+    except ImportError:
+        return None
+    return preflight
+
+
+def _cuda_available():
+    """True/False from torch (a CPU-only wheel is False), None without torch.
+
+    Imported only here, on request: torch costs seconds the engine never pays
+    otherwise. A missing torch is already reported by the version floors.
+    """
+    try:
+        import torch
+        return bool(torch.cuda.is_available())
+    except Exception:                                  # noqa: BLE001
+        return None
+
+
+def preflight(config, home, *, helpers=None, cuda=None, disk_usage=None):
+    """Problems (start would fail) and warnings, checked before any download."""
+    method = (config.get("method") or "sft").lower()
+    problems = dataset_problems(config.get("dataset"), method)
+    warnings = []
+    if config.get("remote") or os.environ.get("PRAISONAI_TRAIN_CMD", "").strip():
+        warnings.append("GPU checks skipped: the trainer runs in another environment")
+    else:
+        helpers = helpers or _train_helpers()
+        if helpers is None:
+            problems.append('praisonai-train is not installed: pip install "praisonai-train[llm]"')
+        else:
+            stale = helpers.check()
+            if stale:
+                problems.append(helpers.describe(stale))
+            mismatch = helpers.torch_driver_problem()
+            if mismatch:
+                problems.append(mismatch)
+            elif (cuda or _cuda_available)() is False:
+                problems.append("PyTorch cannot see a CUDA GPU (torch.cuda.is_available() "
+                                "is False); training needs an NVIDIA GPU")
+    runs = os.path.join(str(home), "runs")
+    probe = runs if os.path.isdir(runs) else str(home)
+    try:
+        free = (disk_usage or shutil.disk_usage)(probe).free
+    except OSError:
+        free = None
+    need = estimate_gguf_bytes(config.get("model_name"))
+    if need and free is not None and free < need:
+        warnings.append(f"GGUF export needs about {need / GB:.1f} GB free; "
+                        f"this disk has {free / GB:.1f} GB")
+    return {"problems": problems, "warnings": warnings,
+            "disk": {"free_gb": round(free / GB, 1) if free is not None else None,
+                     "export_need_gb": round(need / GB, 1) if need else None}}
 
 
 def _new_process_group():
