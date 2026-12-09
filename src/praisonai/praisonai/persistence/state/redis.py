@@ -53,12 +53,9 @@ class RedisStateStore(StateStore):
             socket_timeout: Socket timeout in seconds
             max_connections: Max connections in pool (for compatibility, not used)
         """
-        # Build URL from components if not provided
+        # Pass the password separately so URL parsing cannot alter it.
         if not url:
-            if password:
-                url = f"redis://:{password}@{host}:{port}/{db}"
-            else:
-                url = f"redis://{host}:{port}/{db}"
+            url = f"redis://{host}:{port}/{db}"
         
         # Use the canonical storage adapter
         self._adapter = RedisStorageAdapter(
@@ -75,11 +72,7 @@ class RedisStateStore(StateStore):
         # Keep reference to redis client for advanced operations
         self._client = self._adapter._get_client()
         
-        # Mask password in log output
-        log_url = url
-        if password and "@" in url:
-            log_url = url.replace(f":{password}@", ":****@")
-        logger.info(f"Connected to Redis at {log_url}")
+        logger.info("Redis state store initialized")
     
     def _key(self, key: str) -> str:
         """Add prefix to key."""
