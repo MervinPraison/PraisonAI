@@ -21,9 +21,9 @@ import json
 import time
 import sys
 import hashlib
-import re
 import logging
 from praisonaiagents._logging import get_logger
+from praisonaiagents.utils._cjk import CJK_RUN_RE, cjk_terms
 from praisonaiagents.utils.safe_path import safe_child
 import threading
 import weakref
@@ -57,13 +57,6 @@ def _shared_store_lock(path):
         return lock
 
 
-# Han ideographs, Hiragana/Katakana and Hangul (syllables and jamo).
-_CJK_RUN_RE = re.compile(
-    "[\u1100-\u11ff\u3040-\u30ff\u3130-\u318f\u3400-\u4dbf"
-    "\u4e00-\u9fff\uac00-\ud7a3\uf900-\ufaff]+"
-)
-
-
 def _match_terms(text: str) -> Set[str]:
     """Whitespace words, plus character bigrams of Han, kana and Hangul runs.
 
@@ -75,11 +68,8 @@ def _match_terms(text: str) -> Set[str]:
     terms: Set[str] = set()
     for word in text.split():
         terms.add(word)
-        for run in _CJK_RUN_RE.findall(word):
-            if len(run) == 1:
-                terms.add(run)
-            else:
-                terms.update(run[i:i + 2] for i in range(len(run) - 1))
+        for run in CJK_RUN_RE.findall(word):
+            terms.update(cjk_terms(run))
     return terms
 
 
@@ -899,7 +889,7 @@ class FileMemory:
         query_words = _match_terms(query_lower)
         single_cjk = {
             word for word in query_words
-            if len(word) == 1 and _CJK_RUN_RE.fullmatch(word)
+            if len(word) == 1 and CJK_RUN_RE.fullmatch(word)
         }
         
         def score_match(text: str) -> float:
