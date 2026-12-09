@@ -164,8 +164,8 @@ esac
 #      (trl, transformers, datasets upper limits) hold and torch cannot move.
 # The floors equal the `llm` extra in pyproject.toml (a test keeps them equal).
 PIP_PACKAGES=(
-    "unsloth>=2026.12.4"
-    "unsloth_zoo>=2026.12.3"
+    "unsloth>=2026.12.5"
+    "unsloth_zoo>=2026.12.4"
     "transformers>=4.52.4"
     "trl>=0.18.2"
     "peft>=0.18.0"

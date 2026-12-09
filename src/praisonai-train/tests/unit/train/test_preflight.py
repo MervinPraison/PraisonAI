@@ -61,11 +61,11 @@ def test_the_floors_match_pyproject():
     assert floors == _declared_floors()
 
 
-# unsloth 2026.12.4's own lower bounds (pypi.org/pypi/unsloth/2026.12.4/json,
+# unsloth 2026.12.5's own lower bounds (pypi.org/pypi/unsloth/2026.12.5/json,
 # requires_dist). Our floor may be higher (torch), never lower: below it pip
 # would build an environment unsloth refuses at import.
-UNSLOTH_2026_12_4_FLOORS = {
-    "unsloth_zoo": "2026.12.3", "torch": "2.4.0", "transformers": "4.52.4",
+UNSLOTH_2026_12_5_FLOORS = {
+    "unsloth_zoo": "2026.12.4", "torch": "2.4.0", "transformers": "4.52.4",
     "trl": "0.18.2", "peft": "0.18.0", "accelerate": "0.34.1",
     "bitsandbytes": "0.45.5", "datasets": "3.4.1", "sentencepiece": "0.2.0",
     "huggingface_hub": "0.34.0",
@@ -73,10 +73,14 @@ UNSLOTH_2026_12_4_FLOORS = {
 
 
 def test_no_floor_is_below_what_unsloth_requires():
-    for package, floor in UNSLOTH_2026_12_4_FLOORS.items():
+    for package, floor in UNSLOTH_2026_12_5_FLOORS.items():
         assert package in pf.FLOORS, f"{package} is not checked"
         assert pf.satisfies(pf.FLOORS[package], floor), (
             f"{package} floor {pf.FLOORS[package]} is below unsloth's {floor}")
+
+
+def test_unsloth_floor_is_2026_12_5():
+    assert pf.FLOORS["unsloth"] == "2026.12.5"
 
 
 def test_no_upper_bound_blocks_a_newer_transformers():
