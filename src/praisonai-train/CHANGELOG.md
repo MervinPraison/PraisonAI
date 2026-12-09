@@ -16,6 +16,7 @@
 - `--remote-host` with `num_gpus: N` expects N GPUs on the remote host unless `--remote-gpus` (or `remote.gpus`) says otherwise; before, preflight expected 1 and a short box failed later.
 - LoRA base formats keep their value: `load_in_4bit: nvfp4 | mxfp4 | nf4`, `load_in_8bit: int8` (rotated int8 base), `load_in_fp8: block`. Before, each was read as false and 4-bit stayed on.
 - `float8_training` (`true`, `int8`, `fp8_lora`, ...) and `offload_layers` (`auto` or a number) reach unsloth's loader as written; `offload_layers` also reaches `get_peft_model`. `float8_training` turns the 4-bit default off.
+- Opt in to a bounded preview of actual SFT labels during training with `--preview-tokens` or `preview_tokens: true`.
 
 ## 0.2.15
 

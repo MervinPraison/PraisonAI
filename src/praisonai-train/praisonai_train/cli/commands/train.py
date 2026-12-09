@@ -89,6 +89,9 @@ def train_llm(
     dry_run: bool = typer.Option(
         False, "--dry-run",
         help="Print the resolved config and exit, without training."),
+    preview_tokens: bool = typer.Option(
+        False, "--preview-tokens",
+        help="Print a decoded SFT sample with masked (-100) spans marked during training."),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Verbose output"),
 ):
     """
@@ -134,6 +137,7 @@ def train_llm(
     remote_workdir = _v(remote_workdir)
     remote_gpus = _v(remote_gpus)
     dry_run = _v(dry_run) or False
+    preview_tokens = _v(preview_tokens) or False
     verbose = _v(verbose) or False
 
     from ..output.console import get_output_controller
@@ -149,6 +153,8 @@ def train_llm(
         overrides["model_name"] = model
     if dataset:
         overrides["dataset"] = dataset
+    if preview_tokens:
+        overrides["preview_tokens"] = True
 
     # Where the run executes, not what it trains. Kept out of `overrides` so it
     # never lands in the trainer's own settings.

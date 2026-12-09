@@ -726,7 +726,7 @@ class TrainModel:
     # Known config keys — anything else is flagged so typos/unsupported keys are not
     # silently ignored (important for people and agents writing configs by hand).
     KNOWN_KEYS = frozenset({
-        "allow_personal_info", "model_card",
+        "allow_personal_info", "model_card", "preview_tokens",
         "model", "model_name", "model_parameters", "max_seq_length", "load_in_4bit",
         "chat_template", "lora_r", "lora_alpha", "lora_dropout", "lora_bias",
         "lora_target_modules", "use_gradient_checkpointing", "use_rslora", "loftq_config",
@@ -1837,6 +1837,10 @@ class TrainModel:
                 trainer, instruction_part=instruction_part, response_part=response_part)
             _debug(f"DEBUG: masking prompt tokens via train_on_responses_only "
                   f"(instruction={instruction_part!r}, response={response_part!r})")
+        if method == "sft" and self._flag(self.config.get("preview_tokens")):
+            from praisonai_train.train.llm.token_preview import report_dataset
+
+            report_dataset(trainer, self.hf_tokenizer)
         final_dir = self.config.get("final_model_dir", "lora_model")
         # One clear summary of what will run — so people and agents can confirm the
         # config resolved as intended without reading the DEBUG noise.
