@@ -21,14 +21,14 @@ logger = logging.getLogger(__name__)
 
 # Every floor of pyproject.toml's [project.optional-dependencies] llm extra,
 # nothing more and nothing less: a test asserts the two are equal, so they
-# cannot drift. The values are unsloth 2026.12.4's own lower bounds (torch is
+# cannot drift. The values are unsloth 2026.12.5's own lower bounds (torch is
 # ours and higher). Only floors: upper bounds stay unsloth's, so a deliberate
 # `pip install --no-deps transformers>=5.26` (qwen4_moe) is not refused here.
 FLOORS = {
     "torch": "2.6.0",
     "transformers": "4.52.4",
-    "unsloth": "2026.12.4",
-    "unsloth_zoo": "2026.12.3",
+    "unsloth": "2026.12.5",
+    "unsloth_zoo": "2026.12.4",
     "trl": "0.18.2",
     "peft": "0.18.0",
     "accelerate": "0.34.1",

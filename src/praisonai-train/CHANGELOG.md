@@ -1,5 +1,10 @@
 # praisonai-train changelog
 
+## Unreleased
+
+### Changes
+- Floors raised to `unsloth>=2026.12.5` and `unsloth_zoo>=2026.12.4` (main and Apple Silicon MLX lines); `preflight.FLOORS` follows.
+
 ## 0.2.15
 
 ### New
