@@ -56,8 +56,8 @@ def _join_sdk_hierarchy() -> None:
     with _JOIN_LOCK:
         if _SDK_BASE_JOINED:
             return
-    sdk_errors = sys.modules.get("praisonaiagents.errors")
-    sdk_cls = getattr(sdk_errors, "PraisonAIError", None)
+        sdk_errors = sys.modules.get("praisonaiagents.errors")
+        sdk_cls = getattr(sdk_errors, "PraisonAIError", None)
     if sdk_cls is None:
         return
     if sdk_cls not in _WrapperError.__mro__:
@@ -69,14 +69,11 @@ class _SdkErrorsFinder(importlib.abc.MetaPathFinder):
     """One-shot import hook that joins _WrapperError when praisonaiagents.errors loads."""
 
     def find_spec(self, fullname, path, target=None):
-        if fullname != "praisonaiagents.errors":
+        if fullname != "praisonaiagents.errors" or _SDK_BASE_JOINED:
             return None
-        try:
-            idx = sys.meta_path.index(self)
-            sys.meta_path.pop(idx)
-        except ValueError:
-            idx = 0
-        for finder in sys.meta_path[idx:]:
+        for finder in list(sys.meta_path):
+            if finder is self:
+                continue
             spec = finder.find_spec(fullname, path, target)
             if spec is not None and spec.loader is not None:
                 orig_exec = spec.loader.exec_module
@@ -84,6 +81,11 @@ class _SdkErrorsFinder(importlib.abc.MetaPathFinder):
                 def _exec_and_join(module, _orig=orig_exec):
                     _orig(module)
                     _join_sdk_hierarchy()
+                    if _SDK_BASE_JOINED:
+                        try:
+                            sys.meta_path.remove(self)
+                        except ValueError:
+                            pass
 
                 spec.loader.exec_module = _exec_and_join
                 return spec
