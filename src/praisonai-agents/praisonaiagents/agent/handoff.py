@@ -181,8 +181,9 @@ def _default_tool_name(prefix: str, agent_name: str) -> str:
     digest = 0x811C9DC5
     for byte in normalized.encode("utf-8"):
         digest = ((digest ^ byte) * 0x01000193) & 0xFFFFFFFF
-    stem = _UNSAFE_TOOL_NAME.sub("_", normalized)[:room - 9].strip("_")
-    return f"{prefix}{stem + '_' if stem else ''}{digest:08x}"
+    stem = _UNSAFE_TOOL_NAME.sub("_", normalized)[:room - 10].strip("_")
+    # Uppercase H distinguishes a generated suffix from a valid lowercased name.
+    return f"{prefix}{stem + '_' if stem else ''}H{digest:08x}"
 
 
 # Per-task/per-thread storage for tracking handoff chains.
