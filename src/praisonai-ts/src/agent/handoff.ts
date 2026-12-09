@@ -136,8 +136,9 @@ export function defaultHandoffToolName(agentName: string): string {
   for (const byte of new TextEncoder().encode(normalized)) {
     digest = Math.imul(digest ^ byte, 0x01000193) >>> 0;
   }
-  const stem = normalized.replace(/[^a-z0-9_-]+/g, '_').slice(0, room - 9).replace(/^_+|_+$/g, '');
-  return `${prefix}${stem ? `${stem}_` : ''}${digest.toString(16).padStart(8, '0')}`;
+  const stem = normalized.replace(/[^a-z0-9_-]+/g, '_').slice(0, room - 10).replace(/^_+|_+$/g, '');
+  // Uppercase H distinguishes a generated suffix from a valid lowercased name.
+  return `${prefix}${stem ? `${stem}_` : ''}H${digest.toString(16).padStart(8, '0')}`;
 }
 
 /**

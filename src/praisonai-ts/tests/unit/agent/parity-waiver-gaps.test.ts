@@ -210,6 +210,9 @@ describe('default handoff tool name (Python: transfer_to_<snake_case agent>)', (
 
   it('keeps legal defaults and distinguishes names that would fold together', () => {
     expect(defaultHandoffToolName('_Support  Bot_')).toBe('transfer_to__support__bot_');
+    const folded = defaultHandoffToolName('Ops/Tier 2');
+    expect(folded).toBe('transfer_to_ops_tier_2_H90c51e4d');
+    expect(defaultHandoffToolName(folded.slice('transfer_to_'.length))).not.toBe(folded);
     for (const [first, second] of [
       ['고객 지원', '결제 지원'],
       ['Sales/EU', 'Sales_EU'],
@@ -218,8 +221,8 @@ describe('default handoff tool name (Python: transfer_to_<snake_case agent>)', (
     ]) {
       const firstName = defaultHandoffToolName(first);
       const secondName = defaultHandoffToolName(second);
-      expect(firstName).toMatch(/^[a-z0-9_-]{1,64}$/);
-      expect(secondName).toMatch(/^[a-z0-9_-]{1,64}$/);
+      expect(firstName).toMatch(/^[A-Za-z0-9_-]{1,64}$/);
+      expect(secondName).toMatch(/^[A-Za-z0-9_-]{1,64}$/);
       expect(firstName).not.toBe(secondName);
     }
   });
