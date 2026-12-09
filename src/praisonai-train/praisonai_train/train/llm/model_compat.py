@@ -56,6 +56,17 @@ def is_moe_config(model_config: dict | None) -> bool:
     return False
 
 
+def default_find_unused_parameters(model_config: dict | None) -> bool:
+    """Keep DDP unused-parameter detection enabled unless the model is dense causal text."""
+    if not model_config or is_moe_config(model_config):
+        return True
+    if any(model_config.get(key) for key in ("vision_config", "audio_config", "speech_config")):
+        return True
+    architectures = model_config.get("architectures") or ()
+    return not architectures or not all(str(name).endswith("ForCausalLM")
+                                       for name in architectures)
+
+
 def choose_loader(config: dict, model_config: dict | None = None) -> str:
     """Return ``"model"`` (unsloth FastModel) or ``"language"`` (FastLanguageModel).
 
