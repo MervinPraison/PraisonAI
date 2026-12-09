@@ -333,5 +333,100 @@ class MiniMaxImageTests(unittest.TestCase):
             request.assert_not_called()
 
 
+def _json_response(payload):
+    return io.BytesIO(json.dumps(payload).encode())
+
+
+class YirMediaTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="desktop-yir-")
+        self.addCleanup(self.tmp.cleanup)
+        self.sup = media.MediaSupervisor(Path(self.tmp.name))
+        for patcher in (
+            patch.dict(os.environ, {"YIR_API_KEY": "yir-key"}, clear=True),
+            patch("pathlib.Path.home", return_value=Path(self.tmp.name)),
+            patch("media.time.sleep"),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_image_job_is_submitted_polled_and_saved(self):
+        image = b"generated-png"
+        done = {"id": "job_1", "status": "succeeded",
+                "result": {"files": [{"url": "https://files.example/a.png"}]}}
+        with patch("media.urllib.request.urlopen", side_effect=[
+            _json_response({"id": "job_1", "status": "queued"}),
+            _json_response({"id": "job_1", "status": "running"}),
+            _json_response(done),
+            io.BytesIO(image),
+        ]) as request:
+            result = self.sup.generate_image(
+                "a lighthouse", settings={}, model="yir/google/nano-banana-2", size="1792x1024"
+            )
+        submit, poll = request.call_args_list[0].args[0], request.call_args_list[1].args[0]
+        self.assertEqual(submit.full_url, "https://gateway.yir.ai/v1/images/generations")
+        self.assertEqual(submit.get_header("Authorization"), "Bearer yir-key")
+        self.assertEqual(submit.get_header("User-agent"), media.YIR_USER_AGENT)
+        self.assertTrue(submit.get_header("Idempotency-key"))
+        self.assertEqual(json.loads(submit.data), {
+            "model": "google/nano-banana-2",
+            "input": {"type": "text", "prompt": "a lighthouse"},
+            "parameters": {"aspect_ratio": "16:9"},
+        })
+        self.assertEqual(poll.full_url, "https://gateway.yir.ai/v1/jobs/job_1")
+        self.assertEqual(poll.get_method(), "GET")
+        self.assertEqual(poll.get_header("User-agent"), media.YIR_USER_AGENT)
+        self.assertEqual(request.call_args_list[3].args[0], "https://files.example/a.png")
+        self.assertEqual(Path(result["path"]).read_bytes(), image)
+        self.assertEqual(result["data_url"], "data:image/png;base64," + base64.b64encode(image).decode())
+        self.assertIn("yir/google/nano-banana-2", self.sup.capabilities()["image_models"])
+
+    def test_video_job_downloads_result(self):
+        by_id = {m["id"]: m for m in self.sup.list_video_models()}
+        self.assertTrue(by_id["yir/bytedance/seedance-2.0-mini"]["configured"])
+        done = {"id": "job_2", "status": "succeeded",
+                "result": {"files": [{"url": "https://files.example/v.mp4"}]}}
+        with patch("media.urllib.request.urlopen", side_effect=[
+            _json_response(done), io.BytesIO(b"mp4-bytes"),
+        ]) as request:
+            result = self.sup.generate_video("a drone shot", settings={}, model="yir/bytedance/seedance-2.0-mini")
+        submit = request.call_args_list[0].args[0]
+        self.assertEqual(submit.full_url, "https://gateway.yir.ai/v1/videos/generations")
+        self.assertEqual(json.loads(submit.data)["model"], "bytedance/seedance-2.0-mini")
+        self.assertEqual(Path(result["path"]).read_bytes(), b"mp4-bytes")
+        self.assertEqual(result["url"], "https://files.example/v.mp4")
+
+    def test_failed_and_empty_jobs_raise_without_saving(self):
+        for job, message in [
+            ({"id": "j", "status": "failed", "error": {"code": "YIR_INPUT_REJECTED", "message": "prompt rejected"}},
+             "failed: prompt rejected"),
+            ({"id": "j", "status": "succeeded", "result": {"files": []}}, "returned no files"),
+            ({"status": "queued"}, "no job id"),
+        ]:
+            with self.subTest(job=job), patch("media.urllib.request.urlopen", return_value=_json_response(job)),                     self.assertRaisesRegex(RuntimeError, message):
+                self.sup.generate_image("a lighthouse", settings={}, model="yir/openai/gpt-image-2")
+        self.assertEqual(list((self.sup.out / "images").iterdir()), [])
+
+    def test_http_error_message_is_surfaced(self):
+        body = io.BytesIO(json.dumps({"error": {"code": "YIR_UNAUTHORIZED", "message": "invalid key"}}).encode())
+        error = media.urllib.error.HTTPError("https://gateway.yir.ai", 401, "Unauthorized", {}, body)
+        with patch("media.urllib.request.urlopen", side_effect=error), self.assertRaisesRegex(RuntimeError, "invalid key"):
+            self.sup.generate_image("a lighthouse", settings={}, model="yir/openai/gpt-image-2")
+
+    def test_unfinished_job_reports_possible_charge(self):
+        with patch("media.urllib.request.urlopen", return_value=_json_response({"id": "j", "status": "running"})),                 patch("media.time.monotonic", side_effect=[0, 1000]),                 self.assertRaisesRegex(RuntimeError, "may still complete and be charged"):
+            self.sup.generate_video("a drone shot", settings={}, model="yir/bytedance/seedance-2.0-mini")
+
+    def test_key_size_and_model_are_checked_before_request(self):
+        with patch("media.urllib.request.urlopen") as request:
+            with self.assertRaisesRegex(ValueError, "Unknown Yir image model"):
+                self.sup.generate_image("a lighthouse", settings={}, model="yir/unknown")
+            with self.assertRaisesRegex(ValueError, "size must be one of"):
+                self.sup.generate_image("a lighthouse", settings={}, model="yir/openai/gpt-image-2", size="512x512")
+            with patch.dict(os.environ, {}, clear=True), self.assertRaisesRegex(ValueError, "YIR_API_KEY"):
+                self.sup.generate_image("a lighthouse", settings={}, model="yir/openai/gpt-image-2")
+            request.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

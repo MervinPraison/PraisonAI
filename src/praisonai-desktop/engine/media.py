@@ -23,6 +23,13 @@ MINIMAX_IMAGE_ENDPOINTS = {
     "cn_zh": "https://api.minimaxi.com/v1/image_generation",
 }
 
+YIR_API_BASE = "https://gateway.yir.ai/v1"
+YIR_IMAGE_MODELS = ("yir/google/nano-banana-2", "yir/openai/gpt-image-2")
+# Yir image models take an aspect ratio rather than exact pixels.
+YIR_ASPECT_RATIOS = {"1024x1024": "1:1", "1792x1024": "16:9", "1024x1792": "9:16"}
+# Lets Yir identify which integration a request comes from; carries no user data.
+YIR_USER_AGENT = "praisonai-desktop/0.1.0"
+
 # Video model catalog. Each entry declares the env key that unlocks it, so the
 # desktop can show a model picker instead of the old hardcoded Replicate path.
 # Replicate stays a preset (not the sole path); SDK providers route through
@@ -51,6 +58,12 @@ VIDEO_MODELS = [
         "display_name": "Google Veo 3.1",
         "provider": "gemini",
         "env": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    },
+    {
+        "id": "yir/bytedance/seedance-2.0-mini",
+        "display_name": "Seedance 2.0 Mini (Yir)",
+        "provider": "yir",
+        "env": ("YIR_API_KEY",),
     },
 ]
 
@@ -86,13 +99,13 @@ class MediaSupervisor:
 
         return {
             "image": True,
-            "image_models": ["dall-e-3", "dall-e-2", MINIMAX_IMAGE_MODEL, *MINIMAX_H3_IMAGE_MODELS],
+            "image_models": ["dall-e-3", "dall-e-2", MINIMAX_IMAGE_MODEL, *MINIMAX_H3_IMAGE_MODELS, *YIR_IMAGE_MODELS],
             "video": bool(os.environ.get("REPLICATE_API_TOKEN") or os.environ.get("REPLICATE_API_KEY")),
             "video_models": self.list_video_models(),
             "video_hint": (
                 "Set a provider key in ~/.praisonai/.env for video generation "
                 "(REPLICATE_API_TOKEN for MiniMax, OPENAI_API_KEY for Sora, "
-                "GEMINI_API_KEY for Veo)."
+                "GEMINI_API_KEY for Veo, YIR_API_KEY for Seedance)."
             ),
         }
 
@@ -115,6 +128,13 @@ class MediaSupervisor:
         prompt = (prompt or "").strip()
         if not prompt:
             raise ValueError("prompt is required")
+        if model.startswith("yir/"):
+            if model not in YIR_IMAGE_MODELS:
+                raise ValueError(f"Unknown Yir image model: {model!r}")
+            if size not in YIR_ASPECT_RATIOS:
+                raise ValueError(f"Yir image size must be one of: {', '.join(YIR_ASPECT_RATIOS)}")
+            url = self._yir_job("images", model, prompt, {"aspect_ratio": YIR_ASPECT_RATIOS[size]})
+            return self._save_image(url, None, model=model, prompt=prompt)
         is_h3 = model in MINIMAX_H3_IMAGE_MODELS
         if model.startswith("minimax/"):
             req = self._minimax_image_request(prompt, model=model, size=size)
@@ -184,6 +204,9 @@ class MediaSupervisor:
                 raise RuntimeError(item["error"].get("message") or "image generation failed")
             url = item.get("url")
             b64 = item.get("b64_json")
+        return self._save_image(url, b64, model=model, prompt=prompt)
+
+    def _save_image(self, url: str | None, b64: str | None, *, model: str, prompt: str) -> dict:
         file_id = f"img_{int(time.time())}_{uuid.uuid4().hex[:8]}"
         local_path = self.out / "images" / f"{file_id}.png"
 
@@ -259,6 +282,48 @@ class MediaSupervisor:
             },
         )
 
+    def _yir_job(self, kind: str, model: str, prompt: str, parameters: dict, *, wait: int = 600) -> str:
+        """Submit a Yir job, poll it to a terminal state and return the first result URL."""
+        import os
+
+        if not os.environ.get("YIR_API_KEY"):
+            try:  # Same ~/.praisonai/.env fallback as the MiniMax key above.
+                import bots
+
+                bots.load_dotenv_file(pathlib.Path.home() / ".praisonai" / ".env")
+            except Exception:  # noqa: BLE001 - key stays empty, handled below
+                pass
+        api_key = str(os.environ.get("YIR_API_KEY") or "").strip()
+        if not api_key:
+            raise ValueError("Yir API key required (YIR_API_KEY)")
+        headers = {"Authorization": f"Bearer {api_key}", "User-Agent": YIR_USER_AGENT}
+        body = {"model": model.split("/", 1)[1], "input": {"type": "text", "prompt": prompt}, "parameters": parameters}
+        job = _yir_call(urllib.request.Request(
+            f"{YIR_API_BASE}/{kind}/generations", data=json.dumps(body).encode(), method="POST",
+            headers={**headers, "Content-Type": "application/json", "Idempotency-Key": uuid.uuid4().hex},
+        ))
+        job_id = job.get("id")
+        if not isinstance(job_id, str) or not job_id:
+            raise RuntimeError("Yir returned no job id")
+        deadline = time.monotonic() + wait
+        while job.get("status") not in ("succeeded", "failed", "cancelled"):
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"Yir job {job_id} did not finish within {wait}s (status: {job.get('status')}). "
+                    "It may still complete and be charged."
+                )
+            time.sleep(3)
+            job = _yir_call(urllib.request.Request(f"{YIR_API_BASE}/jobs/{job_id}", headers=headers))
+        if job["status"] != "succeeded":
+            error = job.get("error") if isinstance(job.get("error"), dict) else {}
+            raise RuntimeError(f"Yir job {job['status']}: {error.get('message') or 'no detail provided'}")
+        result = job.get("result")
+        files = result.get("files") if isinstance(result, dict) else None
+        url = files[0].get("url") if isinstance(files, list) and files and isinstance(files[0], dict) else None
+        if not isinstance(url, str) or not url:
+            raise RuntimeError(f"Yir job {job_id} returned no files")
+        return url
+
     def generate_video(
         self,
         prompt: str,
@@ -277,6 +342,8 @@ class MediaSupervisor:
             )
         if model == "replicate/minimax/video-01":
             return self._generate_video_replicate(prompt)
+        if model.startswith("yir/"):
+            return self._generate_video_yir(prompt, model=model)
         return self._generate_video_sdk(prompt, model=model)
 
     def _generate_video_sdk(self, prompt: str, *, model: str) -> dict:
@@ -329,6 +396,18 @@ class MediaSupervisor:
             "model": model,
             "prompt": prompt,
         }
+
+    def _generate_video_yir(self, prompt: str, *, model: str) -> dict:
+        url = self._yir_job("videos", model, prompt, {}, wait=900)
+        file_id = f"vid_{int(time.time())}_{uuid.uuid4().hex[:8]}"
+        local_path = self.out / "videos" / f"{file_id}.mp4"
+        # Result URLs are pre-signed, so the download carries no Yir credentials.
+        with urllib.request.urlopen(url, timeout=300) as vid:
+            local_path.write_bytes(vid.read())
+        if not local_path.stat().st_size:
+            local_path.unlink()
+            raise RuntimeError("video download was empty")
+        return {"id": file_id, "path": str(local_path), "url": url, "model": model, "prompt": prompt}
 
     def _generate_video_replicate(self, prompt: str) -> dict:
         import os
@@ -392,3 +471,21 @@ class MediaSupervisor:
                 }
             )
         return out
+
+
+def _yir_call(req: urllib.request.Request) -> dict:
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            job = json.loads(resp.read().decode())
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode(errors="replace")
+        try:
+            detail = json.loads(detail)["error"]["message"]
+        except (ValueError, KeyError, TypeError):
+            pass
+        raise RuntimeError(f"Yir: {str(detail)[:400] or exc}") from exc
+    except (urllib.error.URLError, TimeoutError) as exc:
+        raise RuntimeError(f"Yir request failed: {exc}") from exc
+    if not isinstance(job, dict):
+        raise RuntimeError("Malformed Yir job response")
+    return job
