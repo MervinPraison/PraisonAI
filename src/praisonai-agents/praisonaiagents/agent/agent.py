@@ -14,7 +14,7 @@ import inspect
 import uuid
 
 # Decomposed agent functionality - real implementations in mixin files
-from .chat_mixin import ChatMixin, _deadline_scope
+from .chat_mixin import ChatMixin, _TurnCancelToken, _deadline_scope
 from .execution_mixin import ExecutionMixin
 from .memory_mixin import MemoryMixin, _memory_write_metadata
 from .async_memory_mixin import AsyncMemoryMixin
@@ -4122,7 +4122,8 @@ Summary:"""
             # CancelledError propagates.
             await asyncio.to_thread(self._take_pre_autonomous_snapshot)
 
-            # Execute the autonomous loop
+            # Include stop signals from the enclosing workflow or background task.
+            interrupt = _TurnCancelToken(self.interrupt_controller)
             while iterations < effective_max_iter:
                 iterations += 1
                 await execute_callback('autonomy_iteration', iteration=iterations,
@@ -4135,8 +4136,8 @@ Summary:"""
                     return _timed_out
                 
                 # G2: Check for interrupt request (cooperative cancellation)
-                if self.interrupt_controller and self.interrupt_controller.is_set():
-                    reason = self.interrupt_controller.reason or "unknown"
+                if interrupt.is_set():
+                    reason = interrupt.reason or "unknown"
                     return AutonomyResult(
                         success=False,
                         output=f"Task interrupted: {reason}",

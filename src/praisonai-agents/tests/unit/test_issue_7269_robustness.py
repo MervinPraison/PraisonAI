@@ -2,7 +2,6 @@
 
 import asyncio
 import threading
-import time
 
 import pytest
 
@@ -22,18 +21,16 @@ def _make_agent(monkeypatch, tmp_path):
     from praisonaiagents import Agent
 
     agent = Agent(name="bg", instructions="test")
-    state = {"stopped": threading.Event(), "started": 0, "tokens": []}
+    state = {"entered": threading.Event(), "stopped": threading.Event(), "started": 0}
 
-    def fake_start(prompt, cancel_token=None):
+    def fake_start(prompt):
+        from praisonaiagents.agent.chat_mixin import _run_stops
+
         state["started"] += 1
-        state["tokens"].append(cancel_token)
-        deadline = time.monotonic() + 3
-        while time.monotonic() < deadline:
-            if cancel_token is not None and cancel_token.is_set():
-                state["stopped"].set()
-                return None
-            time.sleep(0.01)
-        return "ran to completion"
+        state["entered"].set()
+        stops = _run_stops.get()
+        if stops and stops[-1].wait(5):
+            state["stopped"].set()
 
     agent.start = fake_start
     return agent, state
@@ -45,7 +42,7 @@ def test_cancel_task_stops_agent_worker(monkeypatch, tmp_path):
     async def scenario():
         runner = BackgroundRunner()
         task = await runner.submit_agent(agent, "go")
-        await asyncio.sleep(0.1)
+        assert await asyncio.to_thread(state["entered"].wait, 2)
         assert await runner.cancel_task(task.id) is True
         assert task.status == TaskStatus.CANCELLED
         return await asyncio.to_thread(state["stopped"].wait, 1.0)
@@ -58,8 +55,11 @@ def test_timeout_stops_agent_worker(monkeypatch, tmp_path):
 
     async def scenario():
         runner = BackgroundRunner()
-        task = await runner.submit_agent(agent, "go", timeout=0.1)
-        await asyncio.sleep(0.3)
+        finished = asyncio.Event()
+        task = await runner.submit_agent(
+            agent, "go", timeout=0.5, on_complete=lambda _: finished.set()
+        )
+        await asyncio.wait_for(finished.wait(), 2)
         assert task.status == TaskStatus.FAILED
         return await asyncio.to_thread(state["stopped"].wait, 1.0)
 
@@ -72,9 +72,9 @@ def test_stop_cancels_queued_tasks(monkeypatch, tmp_path):
     async def scenario():
         runner = BackgroundRunner(BackgroundConfig(max_concurrent_tasks=1))
         tasks = [await runner.submit_agent(agent, "go") for _ in range(3)]
-        await asyncio.sleep(0.1)
+        assert await asyncio.to_thread(state["entered"].wait, 2)
         await runner.stop()
-        await asyncio.sleep(0.2)
+        assert await asyncio.to_thread(state["stopped"].wait, 2)
         return tasks
 
     tasks = asyncio.run(scenario())
@@ -97,6 +97,23 @@ def test_non_agent_callable_gets_no_cancel_token():
 
     assert asyncio.run(scenario()) == "ok"
     assert calls == [{}]
+
+
+def test_context_agent_background_start_accepts_legacy_signature(monkeypatch, tmp_path):
+    from praisonaiagents.agent.context_agent import ContextAgent
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    agent = ContextAgent(auto_analyze=False, rules=False)
+    monkeypatch.setattr(agent, "_parse_structured_input", lambda prompt: {"goal": prompt})
+    monkeypatch.setattr(agent, "_generate_goal_focused_analysis", lambda path, goal: goal)
+
+    async def scenario():
+        runner = BackgroundRunner()
+        task = await runner.submit_agent(agent, "go")
+        return await task.wait(timeout=2)
+
+    assert asyncio.run(scenario()) == "go"
 
 
 # ── 2. Exhausted credit is permanent, not a rate limit ───────────────────────
@@ -141,15 +158,20 @@ def test_every_interval(expr, seconds):
     assert s.every_seconds == seconds
 
 
-@pytest.mark.parametrize("expr", ["*/0m", "*/0s", "every 0 minutes", "every 15", "daily 2"])
-def test_rejects_zero_interval_and_bare_hours(expr):
+@pytest.mark.parametrize("expr", ["*/0m", "*/0s", "every 0 minutes"])
+def test_rejects_zero_interval(expr):
     with pytest.raises(ValueError):
         parse_schedule(expr)
 
 
 @pytest.mark.parametrize(
     "expr,cron",
-    [("every monday 9", "0 9 * * 1"), ("every day at 9am", "0 9 * * *")],
+    [
+        ("every monday 9", "0 9 * * 1"),
+        ("every day at 9am", "0 9 * * *"),
+        ("every 15", "0 15 * * *"),
+        ("daily 2", "0 2 * * *"),
+    ],
 )
 def test_clock_forms_still_work(expr, cron):
     pytest.importorskip("croniter")

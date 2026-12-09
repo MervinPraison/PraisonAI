@@ -159,14 +159,9 @@ def _natural_to_cron(expr: str):
         if clock is not None:
             return None
         clock = parsed
-        bare_hour = joined.isdigit()
         i += 1
 
     if clock is None:
-        return None
-    # A bare number ("every 15", "every 1 day", "daily 2") is too ambiguous to
-    # read as an hour unless a day-of-week anchors it ("every monday 9").
-    if bare_hour and not dow_parts:
         return None
     hour, minute = clock
     dow = ",".join(dow_parts) if dow_parts else "*"
