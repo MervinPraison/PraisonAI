@@ -38,6 +38,10 @@ elif command == ["api", "--paginate"]:
         if os.environ.get("GH_COMMENT_HISTORY_FAILURE"):
             raise SystemExit(3)
         print(os.environ.get("GH_COMMENT_HISTORY", ""))
+    elif "/actions/workflows/claude.yml/runs?" in args[2]:
+        ids = os.environ.get("GH_DAILY_RUN_IDS", "")
+        if ids:
+            print(ids)
 elif args[1].endswith("/pulls/17"):
     head = os.environ["PR_HEAD"]
     if "--jq" in args:
@@ -294,6 +298,48 @@ class OwnerClaudeTest(unittest.TestCase):
         self.assertIn("Maintainer review required", result.stderr)
         self.assertFalse(any(call[:2] == ["pr", "create"] for call in self.calls()))
 
+    def test_daily_limit_skips_automatic_issue_runs_at_cap(self):
+        twenty_ids = "\n".join(str(1000 + i) for i in range(20))
+        self.run_handler(
+            "fix-issue", "prepare",
+            GITHUB_EVENT_NAME="issues",
+            CLAUDE_MAX_DAILY_RUNS="20",
+            GH_DAILY_RUN_IDS=twenty_ids,
+        )
+        self.assertIn("skip=true", (self.root / "output").read_text())
+        self.assertIn("Daily automatic Claude limit reached (20/20", (self.root / "summary").read_text())
+        self.assertFalse(any(call[-1].endswith("/issues/17") for call in self.calls()))
+
+    def test_daily_limit_allows_below_cap_and_workflow_dispatch_override(self):
+        out_path = self.root / "output"
+        nineteen_ids = "\n".join(str(1000 + i) for i in range(19))
+        self.run_handler(
+            "fix-issue", "prepare",
+            GITHUB_EVENT_NAME="issues",
+            CLAUDE_MAX_DAILY_RUNS="20",
+            GH_DAILY_RUN_IDS=nineteen_ids,
+        )
+        self.assertNotIn("skip=true", out_path.read_text())
+
+        twenty_five_ids = "\n".join(str(2000 + i) for i in range(25))
+        out_path.write_text("")
+        self.run_handler(
+            "fix-issue", "prepare",
+            GITHUB_EVENT_NAME="workflow_dispatch",
+            CLAUDE_MAX_DAILY_RUNS="20",
+            GH_DAILY_RUN_IDS=twenty_five_ids,
+        )
+        self.assertNotIn("skip=true", out_path.read_text())
+
+        out_path.write_text("")
+        self.run_handler(
+            "fix-issue", "prepare",
+            GITHUB_EVENT_NAME="issues",
+            CLAUDE_MAX_DAILY_RUNS="0",
+            GH_DAILY_RUN_IDS=twenty_five_ids,
+        )
+        self.assertNotIn("skip=true", out_path.read_text())
+
 
 class ClaudeWorkflowRoutingTest(unittest.TestCase):
     """Evaluate the actual claude.yml routing expressions across event scenarios."""
@@ -377,7 +423,7 @@ class ClaudeWorkflowRoutingTest(unittest.TestCase):
                         "triggering_actor": "MervinPraison",
                         "event": {
                             "action": "opened",
-                            "issue": {"state": "open", "user": {"type": "User"}, "labels": []},
+                            "issue": {"state": "open", "author_association": "OWNER", "user": {"type": "User"}, "labels": []},
                             "label": {"name": ""},
                         },
                     },
@@ -399,7 +445,7 @@ class ClaudeWorkflowRoutingTest(unittest.TestCase):
                         "triggering_actor": "MervinPraison",
                         "event": {
                             "action": "opened",
-                            "issue": {"state": "open", "user": {"type": "User"}, "labels": [{"name": "claude"}]},
+                            "issue": {"state": "open", "author_association": "OWNER", "user": {"type": "User"}, "labels": [{"name": "claude"}]},
                             "label": {"name": ""},
                         },
                     },
@@ -409,6 +455,68 @@ class ClaudeWorkflowRoutingTest(unittest.TestCase):
                 False,
                 "fix-issue",
                 True,
+            ),
+            (
+                "contributor opens issue -> fix-issue",
+                {
+                    "github": {
+                        **base_github,
+                        "event_name": "issues",
+                        "actor": "established-contrib",
+                        "actor_id": "123456",
+                        "triggering_actor": "established-contrib",
+                        "event": {
+                            "action": "opened",
+                            "issue": {"state": "open", "author_association": "CONTRIBUTOR", "user": {"type": "User"}, "labels": []},
+                            "label": {"name": ""},
+                        },
+                    },
+                    "inputs": {"mode": ""},
+                    "needs": {"prepare": {"outputs": {"publish": "true"}}},
+                },
+                True,
+                "fix-issue",
+                True,
+            ),
+            (
+                "owner reruns contributor issue -> fix-issue allowed",
+                {
+                    "github": {
+                        **base_github,
+                        "event_name": "issues",
+                        "actor": "established-contrib",
+                        "actor_id": "123456",
+                        "triggering_actor": "MervinPraison",
+                        "event": {
+                            "action": "opened",
+                            "issue": {"state": "open", "author_association": "CONTRIBUTOR", "user": {"type": "User"}, "labels": []},
+                            "label": {"name": ""},
+                        },
+                    },
+                    "inputs": {"mode": ""},
+                    "needs": {"prepare": {"outputs": {"publish": "true"}}},
+                },
+                True,
+                "fix-issue",
+                True,
+            ),
+            (
+                "contributor cannot trigger workflow_dispatch -> blocked",
+                {
+                    "github": {
+                        **base_github,
+                        "event_name": "workflow_dispatch",
+                        "actor": "established-contrib",
+                        "actor_id": "123456",
+                        "triggering_actor": "established-contrib",
+                        "event": {},
+                    },
+                    "inputs": {"mode": "fix-issue"},
+                    "needs": {"prepare": {"outputs": {"publish": "true"}}},
+                },
+                False,
+                "fix-issue",
+                False,
             ),
             (
                 "owner labels open issue with claude -> fix-issue",
@@ -421,7 +529,7 @@ class ClaudeWorkflowRoutingTest(unittest.TestCase):
                         "triggering_actor": "MervinPraison",
                         "event": {
                             "action": "labeled",
-                            "issue": {"state": "open", "user": {"type": "User"}, "labels": [{"name": "claude"}]},
+                            "issue": {"state": "open", "author_association": "NONE", "user": {"type": "User"}, "labels": [{"name": "claude"}]},
                             "label": {"name": "claude"},
                         },
                     },
@@ -433,7 +541,7 @@ class ClaudeWorkflowRoutingTest(unittest.TestCase):
                 True,
             ),
             (
-                "outsider opens issue -> read-only triage-issue, no fix jobs",
+                "outsider (NONE) opens issue -> read-only triage-issue, no fix jobs",
                 {
                     "github": {
                         **base_github,
@@ -443,7 +551,7 @@ class ClaudeWorkflowRoutingTest(unittest.TestCase):
                         "triggering_actor": "external-user",
                         "event": {
                             "action": "opened",
-                            "issue": {"state": "open", "user": {"type": "User"}, "labels": []},
+                            "issue": {"state": "open", "author_association": "NONE", "user": {"type": "User"}, "labels": []},
                             "label": {"name": ""},
                         },
                     },
@@ -465,7 +573,7 @@ class ClaudeWorkflowRoutingTest(unittest.TestCase):
                         "triggering_actor": "other-collaborator",
                         "event": {
                             "action": "opened",
-                            "issue": {"state": "open", "user": {"type": "User"}, "labels": []},
+                            "issue": {"state": "open", "author_association": "OWNER", "user": {"type": "User"}, "labels": []},
                             "label": {"name": ""},
                         },
                     },

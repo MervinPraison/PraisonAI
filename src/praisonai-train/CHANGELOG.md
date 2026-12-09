@@ -7,13 +7,14 @@
 - Floors raised to `unsloth>=2026.12.5` and `unsloth_zoo>=2026.12.4` (main and Apple Silicon MLX lines); `preflight.FLOORS` follows.
 
 ### New
-- Opt in to a bounded preview of actual SFT labels during training with `--preview-tokens` or `preview_tokens: true`.
+- GRPO/RLOO variants are named, checked top-level keys: `loss_type`, `importance_sampling_level`, `epsilon`, `epsilon_high`, `delta`, `scale_rewards`, `reward_weights`, `mask_truncated_completions`, `temperature`, `top_p`. A bad value is refused at config load with the allowed list.
 - Vision runs forward `float8_training` and `offload_layers` to unsloth like text runs do, and `float8_training` in `model_kwargs` turns the 4-bit default off.
 - `--remote-host` with `num_gpus: N` expects N GPUs on the remote host unless `--remote-gpus` (or `remote.gpus`) says otherwise; before, preflight expected 1 and a short box failed later.
 - LoRA base formats keep their value: `load_in_4bit: nvfp4 | mxfp4 | nf4`, `load_in_8bit: int8` (rotated int8 base), `load_in_fp8: block`. Before, each was read as false and 4-bit stayed on.
 - `float8_training` (`true`, `int8`, `fp8_lora`, ...) and `offload_layers` (`auto` or a number) reach unsloth's loader as written; `offload_layers` also reaches `get_peft_model`. `float8_training` turns the 4-bit default off.
 
 ## 0.2.15
+- Opt in to a bounded preview of actual SFT labels during training with `--preview-tokens` or `preview_tokens: true`.
 
 ### New
 - `method: reward` trains a one-score reward model (a sequence classifier loaded through unsloth's FastModel) on chosen/rejected pairs. Chat, GGUF and Ollama exports are refused for it, and the desktop form offers it again (#7230).

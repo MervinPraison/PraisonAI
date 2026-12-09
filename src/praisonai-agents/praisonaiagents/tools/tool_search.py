@@ -19,9 +19,12 @@ Architecture invariants (ported from Hermes):
 
 import re
 import math
+from unicodedata import normalize
 from typing import Dict, List, Optional, Union, Protocol, Set, FrozenSet, Tuple, Any
 from dataclasses import dataclass, field
 from collections import defaultdict
+
+from ..utils._cjk import CJK_RUN_RE, cjk_terms
 
 # Type definitions matching Hermes patterns
 ToolDef = Dict[str, Any]  # OpenAI function schema
@@ -206,6 +209,13 @@ def should_defer_tools(
     else:
         return False
 
+_WORD_RE = re.compile(r"\w+")
+
+
+def _normalize_text(text: str) -> str:
+    return normalize("NFC", text.lower())
+
+
 class BM25ToolSearcher:
     """
     Simple BM25 implementation for tool search.
@@ -228,18 +238,36 @@ class BM25ToolSearcher:
         self._build_index()
     
     def _tokenize(self, text: str) -> List[str]:
-        """Simple tokenization - lowercase, alphanumeric + underscores."""
+        """Lowercase word tokens; Han, kana and Hangul runs become bigrams.
+
+        Chinese and Japanese are written without spaces, and Korean attaches
+        particles to words ("날씨를"), so whole runs would almost never
+        match a query term. Overlapping character bigrams let "날씨" match
+        "날씨를" and "翻訳" match "翻訳します".
+        """
         if not text:
             return []
-        return re.findall(r'\b[a-zA-Z0-9_]+\b', text.lower())
+        tokens: List[str] = []
+        for word in _WORD_RE.findall(_normalize_text(text)):
+            runs = CJK_RUN_RE.findall(word)
+            if not runs:
+                tokens.append(word)
+                continue
+            tokens.extend(part for part in CJK_RUN_RE.split(word) if part)
+            for run in runs:
+                tokens.extend(cjk_terms(run))
+        return tokens
     
     def _build_index(self):
         """Build BM25 index from catalog."""
         total_length = 0
         # Calculate term frequencies for each document
         for item in self.catalog:
-            doc_text = f"{item['name']} {item['description']}"
+            name = item["name"]
+            doc_text = f"{name} {item['description']}"
             tokens = self._tokenize(doc_text)
+            if "_" in name:
+                tokens.extend(self._tokenize(name.replace("_", " ")))
             
             # Term frequency for this doc
             tf = defaultdict(int)
@@ -282,8 +310,8 @@ class BM25ToolSearcher:
             for token in query_tokens:
                 if token in tf:
                     # BM25 formula
-                    idf = math.log((self.total_docs - self.doc_frequencies[token] + 0.5) / 
-                                 (self.doc_frequencies[token] + 0.5))
+                    df = self.doc_frequencies[token]
+                    idf = math.log1p((self.total_docs - df + 0.5) / (df + 0.5))
                     term_freq = tf[token]
                     score += idf * (term_freq * (k1 + 1)) / (
                         term_freq + k1 * (1 - b + b * (doc_length / self._cached_avg_doc_length))
@@ -321,7 +349,7 @@ def search_catalog(
     for tool_def in deferrable_tools:
         function_def = tool_def.get("function", {})
         name = function_def.get("name", "")
-        description = function_def.get("description", "")
+        description = function_def.get("description") or ""
         
         if name:  # Only include tools with names
             catalog.append({
@@ -333,7 +361,8 @@ def search_catalog(
         return []
     
     # Use BM25 search if query is substantial, otherwise substring fallback
-    if len(query.strip()) >= 3:
+    query_lower = _normalize_text(query)
+    if len(query_lower.strip()) >= 3:
         searcher = BM25ToolSearcher(catalog)
         results = searcher.search(query, limit)
         
@@ -342,10 +371,9 @@ def search_catalog(
             return results
     
     # Fallback: simple substring matching on tool names
-    query_lower = query.lower()
     matches = []
     for item in catalog:
-        if query_lower in item["name"].lower() or query_lower in item["description"].lower():
+        if query_lower in _normalize_text(item["name"]) or query_lower in _normalize_text(item["description"]):
             matches.append(item)
             if len(matches) >= limit:
                 break
