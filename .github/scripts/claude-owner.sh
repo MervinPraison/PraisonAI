@@ -13,13 +13,19 @@ base="${GITHUB_SHA:?missing main commit}"
 check_daily_limit() {
   local max_daily="${CLAUDE_MAX_DAILY_RUNS:-20}"
   [[ "${GITHUB_EVENT_NAME:-}" == 'issues' ]] || return 0
-  [[ "$max_daily" =~ ^[0-9]+$ ]] || max_daily=20
+  [[ "$max_daily" =~ ^[0-9]{1,9}$ ]] || max_daily=20
+  max_daily=$((10#$max_daily))
   (( max_daily > 0 )) || return 0
-  local today count
+  local today ids count
   today=$(date -u +%Y-%m-%d)
-  count=$(gh api --paginate "repos/$repo/actions/workflows/claude.yml/runs?created=%3E%3D${today}T00:00:00Z&per_page=100" \
-    --jq ".workflow_runs[] | select((.id | tostring) != \"${GITHUB_RUN_ID:-0}\" and .event == \"issues\" and .conclusion != \"skipped\" and .conclusion != \"cancelled\") | .id" |
-    grep -c . || true)
+  if ! ids=$(gh api --paginate "repos/$repo/actions/workflows/claude.yml/runs?created=%3E%3D${today}T00:00:00Z&per_page=100" \
+    --jq ".workflow_runs[] | select((.id | tostring) != \"${GITHUB_RUN_ID:-0}\" and .event == \"issues\" and .conclusion != \"skipped\" and .conclusion != \"cancelled\") | .id"); then
+    printf 'Could not verify the daily automatic Claude limit. Skipping #%s; use workflow_dispatch to override.\n' \
+      "$number" >> "$GITHUB_STEP_SUMMARY"
+    echo 'skip=true' >> "$GITHUB_OUTPUT"
+    return 1
+  fi
+  count=$(grep -c . <<< "$ids" || true)
   if (( count >= max_daily )); then
     printf 'Daily automatic Claude limit reached (%s/%s runs on %s UTC). Skipping #%s; use workflow_dispatch to override.\n' \
       "$count" "$max_daily" "$today" "$number" >> "$GITHUB_STEP_SUMMARY"
