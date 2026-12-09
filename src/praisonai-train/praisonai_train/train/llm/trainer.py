@@ -753,6 +753,18 @@ def tokenize_function(examples, hf_tokenizer, max_length):
     )
     return {key: value.tolist() for key, value in tokenized.items()}
 
+def method_length_params(spec, config):
+    """The sequence-length field a method's TRL config takes.
+
+    Preference methods read `max_length`. TRL's DistillationConfig has none
+    (only `max_completion_length`), so sending it was dropped with a warning
+    and `max_seq_length` silently did nothing.
+    """
+    if spec.get("needs_teacher"):
+        return {}
+    return {"max_length": config["max_seq_length"]}
+
+
 def method_trainer_kwargs(spec, config):
     """Trainer arguments a method needs besides model, data and args."""
     extra = {}
@@ -1877,7 +1889,11 @@ class TrainModel:
             # rejected; the shared TrainingArguments fields are.
             for only_sft in ("dataset_text_field", "packing", "dataset_num_proc"):
                 sft_params.pop(only_sft, None)
-            sft_params["max_length"] = self.config["max_seq_length"]
+            sft_params.update(method_length_params(spec, self.config))
+            if spec.get("needs_teacher"):
+                print("NOTE: distill: max_seq_length does not cap the sequence; TRL's "
+                      "DistillationConfig has no max_length. Set max_completion_length "
+                      "to bound the student's answers.")
             if self.config.get("max_prompt_length") is not None:
                 sft_params["max_prompt_length"] = int(self.config["max_prompt_length"])
             if self.config.get("beta") is not None:
