@@ -22,7 +22,7 @@ REMOTE_KEYS = (
     ("workdir", "--remote-workdir", "~/.praisonai-train",
      "Directory on the remote host to work in."),
     ("gpus", "--remote-gpus", 1,
-     "How many GPUs the run expects to find."),
+     "How many GPUs the run expects to find (default: num_gpus, else 1)."),
 )
 
 # Anything the user must never put in a config file, because the file is
@@ -48,6 +48,18 @@ def flag_for(key: str) -> str:
     raise KeyError(key)
 
 
+def _config_gpus(config: dict):
+    """GPUs the training config itself asks for: ``num_gpus: N`` (also the world
+    size of ``fsdp2: true`` with ``num_gpus``). ``fsdp2`` alone means every GPU
+    the remote has, which is not knowable here. None when unusable."""
+    n = config.get("num_gpus")
+    if isinstance(n, str) and n.strip().isdigit():
+        n = int(n)
+    if isinstance(n, bool) or not isinstance(n, int) or n < 1:
+        return None
+    return n
+
+
 def resolve(config: dict, overrides: dict) -> dict:
     """The remote block from the config, with flags on top.
 
@@ -69,6 +81,9 @@ def resolve(config: dict, overrides: dict) -> dict:
         block = raw
 
     merged = defaults()
+    wanted = _config_gpus(config)
+    if wanted is not None:  # below the block and the flag, above the default of 1
+        merged["gpus"] = wanted
     merged.update({k: v for k, v in block.items() if v is not None})
     merged.update({k: v for k, v in (overrides or {}).items() if v is not None})
 
