@@ -13,6 +13,7 @@
 - A mixture-of-experts model trains 16-bit LoRA when 4-bit was only the default (a NOTE says so). An explicit `load_in_4bit: true` is kept, with a warning.
 - Built-in GRPO rewards: `reward_funcs: [builtin:correctness, builtin:int_answer, builtin:strict_format, builtin:soft_format, builtin:xml_count]` (`<reasoning>`/`<answer>` format, `answer` column), usable beside `module:function` paths.
 - Inkling 2 Mini/Small: `reasoning_effort` is checked against what its chat template accepts (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or a number from 0.0 to 0.99) and the turn markers are known (`<|message_user|>` / `<|message_model|>`).
+- Tool-calling SFT: a `tools` column (a list or a JSON string), assistant `tool_calls` and `tool` turns reach the chat template (`apply_chat_template(..., tools=...)`) instead of being dropped by the ShareGPT standardiser.
 - Vision runs forward `float8_training` and `offload_layers` to unsloth like text runs do, and `float8_training` in `model_kwargs` turns the 4-bit default off.
 - `--remote-host` with `num_gpus: N` expects N GPUs on the remote host unless `--remote-gpus` (or `remote.gpus`) says otherwise; before, preflight expected 1 and a short box failed later.
 - LoRA base formats keep their value: `load_in_4bit: nvfp4 | mxfp4 | nf4`, `load_in_8bit: int8` (rotated int8 base), `load_in_fp8: block`. Before, each was read as false and 4-bit stayed on.
