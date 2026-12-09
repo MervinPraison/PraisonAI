@@ -41,6 +41,7 @@ from praisonai_train.train.llm.model_compat import (
     detect_end_of_turn,
     disable_router_logits,
     has_usable_template,
+    default_find_unused_parameters,
     is_moe_config,
     load_model_config_dict,
     redact_config,
@@ -1571,7 +1572,8 @@ class TrainModel:
         # are used every step.
         if getattr(self, "_distributed", False):
             sft_params["ddp_find_unused_parameters"] = self._flag(
-                self.config.get("ddp_find_unused_parameters"), default=True)
+                self.config.get("ddp_find_unused_parameters"),
+                default=default_find_unused_parameters(self._model_config_dict()))
         # Push checkpoints to the Hub during training (optional).
         if self._flag(self.config.get("push_to_hub"), default=False):
             sft_params["push_to_hub"] = True

@@ -56,6 +56,22 @@ def is_moe_config(model_config: dict | None) -> bool:
     return False
 
 
+def default_find_unused_parameters(model_config: dict | None) -> bool:
+    """DDP `find_unused_parameters` default for a model, judged from its config.json.
+
+    Multimodal and MoE models leave some parameters unused in a text-only step
+    and crash without it. A dense text model uses every LoRA parameter, and
+    with gradient checkpointing the option makes torch mark each one ready
+    twice ("Expected to mark a variable ready only once"), so it stays off.
+    An unreadable config keeps the old default, on.
+    """
+    if not model_config:
+        return True
+    if is_moe_config(model_config):
+        return True
+    return any(model_config.get(k) for k in ("vision_config", "audio_config", "speech_config"))
+
+
 def choose_loader(config: dict, model_config: dict | None = None) -> str:
     """Return ``"model"`` (unsloth FastModel) or ``"language"`` (FastLanguageModel).
 
