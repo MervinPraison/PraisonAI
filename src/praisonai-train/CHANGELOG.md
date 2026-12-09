@@ -3,10 +3,10 @@
 ## Unreleased
 
 ### Changes
-- `method: distill` no longer sends `max_length` (TRL's `DistillationConfig` has none, so it was dropped with a warning); a NOTE says `max_seq_length` does not cap the sequence and `max_completion_length` bounds the student's answers.
 - `praisonai-train llm` now refuses `push_to_hub: true`, because it uploads every training checkpoint (training_args.bin, local paths) without the personal-info check. Use `huggingface_save: true` with `hf_model_name` (pushed through the check), or set `allow_personal_info: true` / `--allow-personal-info` to push anyway.
 - Floors raised to `unsloth>=2026.12.5` and `unsloth_zoo>=2026.12.4` (main and Apple Silicon MLX lines); `preflight.FLOORS` follows.
 - When Unsloth fails to import and PyTorch cannot see a GPU, `llm` training, `infer`, and `export` can report a CUDA major-version mismatch between PyTorch and the NVIDIA driver (#7289).
+- When the installed TRL distillation config lacks `max_length`, training explains that `max_seq_length` does not cap the sequence and that `max_completion_length` bounds the student's answers.
 
 ### New
 - GRPO/RLOO variants are named, checked top-level keys: `loss_type`, `importance_sampling_level`, `epsilon`, `epsilon_high`, `delta`, `scale_rewards`, `reward_weights`, `mask_truncated_completions`, `temperature`, `top_p`. A bad value is refused at config load with the allowed list.

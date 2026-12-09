@@ -753,18 +753,6 @@ def tokenize_function(examples, hf_tokenizer, max_length):
     )
     return {key: value.tolist() for key, value in tokenized.items()}
 
-def method_length_params(spec, config):
-    """The sequence-length field a method's TRL config takes.
-
-    Preference methods read `max_length`. TRL's DistillationConfig has none
-    (only `max_completion_length`), so sending it was dropped with a warning
-    and `max_seq_length` silently did nothing.
-    """
-    if spec.get("needs_teacher"):
-        return {}
-    return {"max_length": config["max_seq_length"]}
-
-
 def method_trainer_kwargs(spec, config):
     """Trainer arguments a method needs besides model, data and args."""
     extra = {}
@@ -1889,11 +1877,7 @@ class TrainModel:
             # rejected; the shared TrainingArguments fields are.
             for only_sft in ("dataset_text_field", "packing", "dataset_num_proc"):
                 sft_params.pop(only_sft, None)
-            sft_params.update(method_length_params(spec, self.config))
-            if spec.get("needs_teacher"):
-                print("NOTE: distill: max_seq_length does not cap the sequence; TRL's "
-                      "DistillationConfig has no max_length. Set max_completion_length "
-                      "to bound the student's answers.")
+            sft_params["max_length"] = self.config["max_seq_length"]
             if self.config.get("max_prompt_length") is not None:
                 sft_params["max_prompt_length"] = int(self.config["max_prompt_length"])
             if self.config.get("beta") is not None:
@@ -1937,6 +1921,10 @@ class TrainModel:
         # version differences (save_safetensors, group_by_length...) warn
         # instead of crashing the run.
         valid = _accepted_config_fields(cfg_cls)
+        if method == "distill" and valid and "max_length" not in valid:
+            sft_params.pop("max_length", None)
+            print("NOTE: distill: max_seq_length does not cap the sequence with this TRL config. "
+                  "Set max_completion_length to bound the student's answers.")
         if valid and method not in ("sft", "cpt") and "max_prompt_length" in valid \
                 and "max_prompt_length" not in sft_params:
             # Older TRL preference configs still take it; TRL 1.15 removed it.

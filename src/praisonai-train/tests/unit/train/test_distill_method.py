@@ -34,13 +34,6 @@ def test_the_teacher_reaches_the_trainer():
     assert extras == {"teacher_model": "unsloth/Qwen3-1.7B"}
 
 
-def test_distill_sends_no_max_length_because_trl_has_none():
-    # Seen on TRL 1.14.2: "DistillationConfig does not accept ['max_length']; ignoring".
-    assert trainer_mod.method_length_params(DISTILL, {"max_seq_length": 512}) == {}
-    assert trainer_mod.method_length_params(
-        TRAINING_METHODS["dpo"], {"max_seq_length": 512}) == {"max_length": 512}
-
-
 def test_reference_model_methods_keep_the_frozen_base():
     assert trainer_mod.method_trainer_kwargs(TRAINING_METHODS["dpo"], {}) == {"ref_model": None}
     assert trainer_mod.method_trainer_kwargs(TRAINING_METHODS["sft"], {}) == {}
