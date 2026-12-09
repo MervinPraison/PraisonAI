@@ -39,6 +39,8 @@ elif command == ["api", "--paginate"]:
             raise SystemExit(3)
         print(os.environ.get("GH_COMMENT_HISTORY", ""))
     elif "/actions/workflows/claude.yml/runs?" in args[2]:
+        if os.environ.get("GH_DAILY_RUNS_FAILURE"):
+            raise SystemExit(3)
         ids = os.environ.get("GH_DAILY_RUN_IDS", "")
         if ids:
             print(ids)
@@ -309,6 +311,28 @@ class OwnerClaudeTest(unittest.TestCase):
         self.assertIn("skip=true", (self.root / "output").read_text())
         self.assertIn("Daily automatic Claude limit reached (20/20", (self.root / "summary").read_text())
         self.assertFalse(any(call[-1].endswith("/issues/17") for call in self.calls()))
+
+    def test_daily_limit_skips_when_github_cannot_verify_usage(self):
+        self.run_handler(
+            "fix-issue", "prepare",
+            GITHUB_EVENT_NAME="issues",
+            CLAUDE_MAX_DAILY_RUNS="20",
+            GH_DAILY_RUNS_FAILURE="1",
+        )
+        self.assertIn("skip=true", (self.root / "output").read_text())
+        summary = (self.root / "summary").read_text()
+        self.assertIn("Could not verify the daily automatic Claude limit", summary)
+        self.assertFalse(any(call[-1].endswith("/issues/17") for call in self.calls()))
+
+    def test_daily_limit_accepts_decimal_with_leading_zero(self):
+        self.run_handler(
+            "fix-issue", "prepare",
+            GITHUB_EVENT_NAME="issues",
+            CLAUDE_MAX_DAILY_RUNS="08",
+            GH_DAILY_RUN_IDS="\n".join(str(1000 + i) for i in range(8)),
+        )
+        self.assertIn("skip=true", (self.root / "output").read_text())
+        self.assertIn("8/8", (self.root / "summary").read_text())
 
     def test_daily_limit_allows_below_cap_and_workflow_dispatch_override(self):
         out_path = self.root / "output"
