@@ -345,10 +345,6 @@ def chat_main(
         # is a genuine restriction rather than a silently-dropped flag (#5140).
         tools=tools,
         toolset=toolset,
-        # Opt-in workspace facts; both default off, so a bare `chat` prompt is
-        # unchanged and only the user's flags/env turn them on.
-        workspace_instructions=workspace_instructions,
-        git_status=git_status,
     )
     
     tui = AsyncTUI(config=tui_config)
