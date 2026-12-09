@@ -40,7 +40,8 @@ def test_adapter_gets_a_real_model_card(tmp_path, monkeypatch):
     assert "| asr_cer | 0.0340 | 0.0195 |" in card and "| eval_loss | 5.5000 | 4.2500 |" in card
     assert "| learning_rate | 0.0002 |" in card and "| max_steps | 60 |" in card
     assert "AutoPeftModelForCausalLM.from_pretrained(" in card
-    assert str(tmp_path) not in card and 'from_pretrained("final")' in card
+    assert str(tmp_path) not in card and 'from_pretrained("./final")' in card
+    assert "# Fine-tuned unsloth/orpheus-3b-0.1-ft" in card
 
 
 def test_hub_repo_named_in_the_load_line_and_own_readme_kept(tmp_path, monkeypatch):
@@ -83,7 +84,8 @@ def test_every_task_gets_a_card_with_real_numbers_and_no_local_paths(tmp_path, m
     assert f"pipeline_tag: {TASKS[task]}" in card and "base_model: org/base-model" in card
     assert "| eval_loss | 2.5000 | 1.2500 |" in card and "| accuracy | 0.6100 | 0.8750 |" in card
     assert "| skipped | not measured | not measured |" in card
-    assert "`rows.jsonl`" in card and "secret-user" not in card and str(tmp_path) not in card
+    assert "A local dataset" in card and "rows.jsonl" not in card
+    assert "secret-user" not in card and str(tmp_path) not in card
     assert "datasets:" not in card  # a local file is no hub dataset
     assert "900 training rows" in card and "praisonai-train" in card
 
@@ -105,3 +107,18 @@ def test_model_card_key_off_or_a_users_own_card(tmp_path, off):
     mine.write_text("---\nlicense: mit\n---\nmy card")
     model_card.write(str(tmp_path), {"model_name": "m", "model_card": str(mine)}, {})
     assert (tmp_path / "README.md").read_text() == mine.read_text()
+
+
+def test_a_local_base_model_is_named_by_its_hub_id_or_not_at_all(tmp_path):
+    from praisonai_train.train import model_card
+    base, out = tmp_path / "alice" / "models" / "base", tmp_path / "final"
+    base.mkdir(parents=True)
+    out.mkdir()
+    model_card.write(str(out), {"task": "llm", "model_name": str(base), "dataset": "org/d"}, {})
+    card = (out / "README.md").read_text()
+    assert "a local model" in card and "base_model:" not in card and "alice" not in card
+    assert "# Fine-tuned model" in card
+    (base / "config.json").write_text(json.dumps({"_name_or_path": "Qwen/Qwen3-0.6B"}))
+    model_card.write(str(out), {"task": "llm", "model_name": str(base), "dataset": "org/d"}, {})
+    card = (out / "README.md").read_text()
+    assert "base_model: Qwen/Qwen3-0.6B" in card and "alice" not in card
