@@ -132,6 +132,22 @@ def test_lora_export_writes_the_adapter_not_a_merge(tmp_path, monkeypatch):
     assert tm.model.calls == [("save", str(tmp_path / "out"), "f16", "lora")]
 
 
+def test_lora_export_runs_with_virtual_env_set_for_uv(tmp_path, monkeypatch):
+    """unsloth's `uv pip install` needs VIRTUAL_ENV; it is set only during the export."""
+    import sys
+    monkeypatch.setattr(pre, "memory_info", lambda: pre.MemoryInfo("host"))
+    monkeypatch.delenv("VIRTUAL_ENV", raising=False)
+    monkeypatch.setattr(sys, "prefix", "/envs/train")
+    monkeypatch.setattr(sys, "base_prefix", "/usr")
+    seen = []
+    tm = _trainer(tmp_path)
+    orig = tm.model.save_pretrained_gguf
+    tm.model.save_pretrained_gguf = lambda *a, **k: (seen.append(os.environ.get("VIRTUAL_ENV")),
+                                                   orig(*a, **k))[1]
+    tm.save_model_gguf()
+    assert seen == ["/envs/train"] and "VIRTUAL_ENV" not in os.environ
+
+
 def test_lora_push_uses_unsloths_lora_route(tmp_path, monkeypatch):
     tm = _trainer(tmp_path, hf_model_name="me/adapter-gguf", quantization_method="q8_0")
     from praisonai_train import _hub
