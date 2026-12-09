@@ -33,6 +33,19 @@ def _safe_on_complete(
         logger.warning(f"on_complete callback error: {cb_error}")
 
 
+def _signal_stop(task: "BackgroundTask") -> None:
+    """Tell a still-running worker thread to stop at its next step boundary.
+
+    A thread cannot be cancelled, so cancel/timeout only end the awaiting
+    coroutine. Callables that accept ``cancel_token`` (``Agent.start``) get a
+    ``threading.Event`` from :meth:`BackgroundRunner.submit_agent`; setting it
+    stops the run instead of leaving it spending tokens and running tools.
+    """
+    stop = getattr(task, "_stop_signal", None)
+    if stop is not None:
+        stop.set()
+
+
 class BackgroundRunner:
     """
     Manages background task execution.
@@ -179,12 +192,14 @@ class BackgroundRunner:
                     return result
 
             except asyncio.TimeoutError:
+                _signal_stop(task)
                 task.fail(f"Task timed out after {timeout or self.config.default_timeout}s")
                 logger.warning(f"Background task timed out: {task.name}")
 
                 _safe_on_complete(on_complete, task)
 
             except asyncio.CancelledError:
+                _signal_stop(task)
                 task.cancel()
                 logger.info(f"Background task cancelled: {task.name}")
 
@@ -235,14 +250,23 @@ class BackgroundRunner:
             func = agent.run
         else:
             raise ValueError("Agent must have start(), chat(), or run() method")
-        
-        return await self.submit(
+
+        # Cancellation is cooperative: pass a stop token only to callables
+        # known to honour it, so cancel/timeout actually stop the agent.
+        from ..agent.agent import Agent
+        stop = threading.Event()
+        kwargs = {"cancel_token": stop} if isinstance(agent, Agent) else {}
+
+        task = await self.submit(
             func=func,
             args=(prompt,),
+            kwargs=kwargs,
             name=task_name,
             timeout=timeout,
             on_complete=on_complete
         )
+        task._stop_signal = stop
+        return task
     
     def get_task(self, task_id: str) -> Optional[BackgroundTask]:
         """Get a task by ID."""
@@ -268,15 +292,18 @@ class BackgroundRunner:
             return False
         
         task.cancel()
-        
+        _signal_stop(task)
+
         if task._future and not task._future.done():
             task._future.cancel()
-        
+
         return True
-    
+
     async def cancel_all(self):
-        """Cancel all running tasks."""
-        for task in self.running_tasks:
+        """Cancel all running and queued tasks."""
+        with self._tasks_lock:
+            live = [t for t in self._tasks.values() if not t.is_completed]
+        for task in live:
             await self.cancel_task(task.id)
     
     async def wait_all(self, timeout: Optional[float] = None) -> List[BackgroundTask]:
@@ -403,8 +430,9 @@ class BackgroundRunner:
         """Cancel a task from synchronous code (or an unrelated event loop).
 
         Schedules :meth:`cancel_task` on the shared background loop where the
-        task's future lives, so the underlying execution is actually stopped
-        (not merely marked cancelled). Safe to call from within a running
+        task's future lives. Agents submitted via ``submit_agent`` stop at
+        their next step boundary; a plain sync function that takes no
+        ``cancel_token`` cannot be interrupted and runs to completion. Safe to call from within a running
         event loop because it hops threads via ``run_coroutine_threadsafe``.
 
         Args:
