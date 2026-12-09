@@ -289,6 +289,8 @@ def run_stages(timeline, config: Mapping, report: dict, *, fit: Callable[[], Any
     if finalize is not None:
         finalize(report)
     write_report(out, report)
+    from praisonai_train.train import model_card
+    model_card.write(out, config, report, hub_repo(config) or out)
     print_report(report, metrics)
     timeline.run("report", lambda: report)
     return finish(timeline, config)
