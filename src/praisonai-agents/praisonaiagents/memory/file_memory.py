@@ -897,6 +897,10 @@ class FileMemory:
         results = []
         query_lower = query.lower()
         query_words = _match_terms(query_lower)
+        single_cjk = {
+            word for word in query_words
+            if len(word) == 1 and _CJK_RUN_RE.fullmatch(word)
+        }
         
         def score_match(text: str) -> float:
             """Simple relevance scoring."""
@@ -909,6 +913,9 @@ class FileMemory:
             # Word overlap
             text_words = _match_terms(text_lower)
             overlap = len(query_words & text_words)
+            if single_cjk:
+                # Stored runs have bigrams, so check singleton query terms directly.
+                overlap += sum(word in text_lower for word in single_cjk - text_words)
             if overlap > 0:
                 return overlap / len(query_words) * 0.8
             

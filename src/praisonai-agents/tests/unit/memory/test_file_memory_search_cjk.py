@@ -22,6 +22,8 @@ def memory(tmp_path):
         ("사용자는 매운 음식을 좋아한다", "어떤 음식 좋아해?"),
         ("ユーザーは東京に住んでいる", "東京の天気"),
         ("用户住在北京", "北京天气怎么样"),
+        ("차를 샀다", "차 보험 추천해줘"),
+        ("猫を飼っている", "猫 名前"),
     ],
 )
 def test_search_finds_cjk_memory_by_partial_word(memory, fact, query):
