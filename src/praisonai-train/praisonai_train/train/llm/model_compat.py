@@ -252,6 +252,24 @@ def default_load_in_4bit(config: dict, flag) -> bool:
                    for k in OTHER_PRECISIONS)
 
 
+def moe_four_bit(config: dict, load_kwargs: dict, is_moe: bool) -> None:
+    """MoE checkpoints train as 16-bit LoRA unless the user asked for 4-bit themselves.
+
+    unsloth swaps its own MoE bnb-4bit repos for the 16-bit ones (loader_utils.py:66,
+    "HF loads MoEs too slowly"), so the 4-bit that came from the default is dropped."""
+    if not is_moe or not load_kwargs.get("load_in_4bit"):
+        return
+    extra = config.get("model_kwargs") or {}
+    if config.get("load_in_4bit") is not None or (isinstance(extra, dict)
+                                                   and extra.get("load_in_4bit") is not None):
+        print("WARNING: load_in_4bit on a mixture-of-experts model is slow to load and "
+              "unsloth prefers 16-bit LoRA for it; keeping 4-bit because you set it.")
+        return
+    load_kwargs["load_in_4bit"] = False
+    print("NOTE: mixture-of-experts model: training 16-bit LoRA instead of the 4-bit "
+          "default. Set load_in_4bit: true to force 4-bit.")
+
+
 # Qwen4's chat encoder (encoding_qwen4.py, unsloth 2026.12.5) takes exactly these efforts.
 QWEN4_REASONING_EFFORTS = ("xhigh", "high", "low", "off")
 _QWEN4_RE = re.compile(r"(?<![a-z0-9])qwen-?4(?![0-9.])", re.IGNORECASE)

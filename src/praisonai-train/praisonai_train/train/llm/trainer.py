@@ -25,6 +25,7 @@ from praisonai_train.train.llm.model_compat import (
     FINETUNE_SELECTORS,
     align_eos,
     generate_kwargs,
+    moe_four_bit,
     is_sequence_classifier,
     chat_template_kwargs,
     derive_response_markers,
@@ -1212,6 +1213,7 @@ class TrainModel:
             load_kwargs["device_map"] = {"": local_rank}
             _debug(f"DEBUG: DDP rank {local_rank}/{world_size} -> device_map {{'':{local_rank}}}")
         loader_cls = self._resolve_loader()
+        moe_four_bit(self.config, load_kwargs, getattr(self, "_is_moe", False))
         # The base load only: a saved adapter records its GGUF and unsloth reloads from that.
         load_kwargs.update(gguf_load_kwargs(self.config, self._flag))
         load_kwargs.update(passthrough_kwargs(
