@@ -86,14 +86,18 @@ def _warnings_about(key, capsys):
             if "WARNING" in ln and key in ln]
 
 
-@pytest.mark.parametrize("overrides, expected", [
-    ({}, False),
-    ({"ddp_find_unused_parameters": True}, True),
-    ({"fsdp2": True}, True),
+@pytest.mark.parametrize("overrides, model_fields, expected", [
+    ({}, {}, False),
+    ({"ddp_find_unused_parameters": True}, {}, True),
+    ({"ddp_find_unused_parameters": False}, {"num_experts": 8}, False),
+    ({"fsdp2": True}, {}, True),
 ])
-def test_dense_ddp_default_reaches_the_trainer(monkeypatch, tmp_path, overrides, expected):
-    args = _run(monkeypatch, tmp_path, overrides, method="sft",
-                model_config={"architectures": ["Qwen3ForCausalLM"]})
+def test_ddp_default_and_overrides_reach_the_trainer(
+    monkeypatch, tmp_path, overrides, model_fields, expected,
+):
+    args = _run(monkeypatch, tmp_path, overrides, method="sft", model_config={
+        "architectures": ["Qwen3ForCausalLM"], **model_fields,
+    })
     assert args.ddp_find_unused_parameters is expected
 
 
