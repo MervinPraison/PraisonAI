@@ -221,7 +221,9 @@ class AuditLogHook:
             if hook._include_output:
                 raw = getattr(data, "tool_output", None)
                 if raw is not None:
-                    entry["tool_output"] = str(raw)[: hook._max_output_chars]
+                    safe = hook._redactor(raw) if hook._redactor else raw
+                    text = safe if isinstance(safe, str) else json.dumps(safe, default=str)
+                    entry["tool_output"] = text[: hook._max_output_chars]
             hook._write(entry)
             return None
 

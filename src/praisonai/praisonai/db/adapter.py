@@ -95,7 +95,13 @@ class PraisonAIDB:
         self._knowledge_backend = knowledge_backend
         # Pop adapter-level options before forwarding the rest to the backend
         # store factories, so they are never passed through as backend kwargs.
+        from ..security.audit import _default_redactor
+
         init_retry_cooldown = options.pop("init_retry_cooldown", 30.0)
+        self._tool_arg_redactor = options.pop("tool_arg_redactor", _default_redactor)
+        self._tool_result_redactor = options.pop("tool_result_redactor", _default_redactor)
+        max_chars = options.pop("max_tool_result_chars", 4096)
+        self._max_tool_result_chars = int(max_chars) if max_chars is not None else None
 
         # Per-store options keep backend-specific kwargs from colliding across
         # unrelated stores (mirrors persistence.config.PersistenceConfig).
@@ -187,8 +193,13 @@ class PraisonAIDB:
         self._init_failed = None
         self._init_failed_at = 0.0
         self._init_retry_cooldown = 30.0
+        from ..security.audit import _default_redactor
+
         self._bg_writes = weakref.WeakSet()
         self._bg_writes_lock = threading.Lock()
+        self._tool_arg_redactor = _default_redactor
+        self._tool_result_redactor = _default_redactor
+        self._max_tool_result_chars = 4096
         return self
 
     def _build_stores(self):
@@ -686,21 +697,28 @@ class PraisonAIDB:
             msg,
         )
 
-    @staticmethod
-    def _serialize_tool_call(tool_name: str, args: Any, result: Any) -> str:
-        """Serialise a tool call for persistence without dropping data.
+    def _serialize_tool_call(self, tool_name: str, args: Any, result: Any) -> str:
+        """Serialise a tool call for persistence with redaction and size cap.
 
-        A persistence layer's contract is preservation: the full tool result is
-        kept verbatim so an agent that resumes sees exactly what it did. Shared
-        by both the sync and async paths so they cannot drift. Non-JSON-native
+        Shared by both the sync and async paths so they cannot drift. Non-JSON-native
         args (datetime, Path, bytes, UUID, ...) fall back to ``str()`` so the
         persistence hook never crashes a tool call that succeeded.
         """
         import json
+
+        arg_redactor = getattr(self, "_tool_arg_redactor", None)
+        res_redactor = getattr(self, "_tool_result_redactor", None)
+        max_chars = getattr(self, "_max_tool_result_chars", 4096)
+
+        safe_args = arg_redactor(args) if arg_redactor else args
+        safe_result = res_redactor(result) if res_redactor else result
+        text = safe_result if isinstance(safe_result, str) else json.dumps(safe_result, default=str)
+        if max_chars is not None and len(text) > max_chars:
+            text = text[:max_chars] + "...[truncated]"
         return json.dumps({
             "tool": tool_name,
-            "args": args,
-            "result": str(result),
+            "args": safe_args,
+            "result": text,
         }, default=str)
 
     def on_tool_call(
