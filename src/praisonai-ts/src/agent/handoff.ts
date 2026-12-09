@@ -117,23 +117,38 @@ export interface HandoffErrorOptions {
  * called "Support Bot" produced `handoff_to_Support Bot`, which contains a
  * space and is rejected by the OpenAI tool-name rule `^[a-zA-Z0-9_-]{1,64}$`.
  *
- * Any character Python's transform leaves unsafe is folded to `_` as a final
- * guard; for every name Python handles correctly the two agree byte for byte.
- *
- * The whole result is finally capped at the provider's 64-character function
- * name limit (`^[a-zA-Z0-9_-]{1,64}$`). Python does not truncate, so an agent
- * name over 52 characters produces an over-length name there that the API
- * rejects outright; capping here keeps the common case byte-identical while
- * turning that pathological case from a hard API rejection into a usable name.
+ * Any other character outside `[a-z0-9_-]` is folded to `_`. A name with
+ * letters outside ASCII (e.g. Korean `고객 지원`) gets an 8-hex FNV-1a suffix of
+ * the original name, since folding alone would give every such agent the same
+ * tool name. The result is capped at the provider's 64-character limit.
+ * Python's `provider_safe_tool_name` applies the same rules, so the two agree
+ * byte for byte.
  *
  * @param agentName - The target agent's name.
  * @returns A provider-legal tool name (<=64 chars), e.g. `transfer_to_support_bot`.
  */
 export function defaultHandoffToolName(agentName: string): string {
-  const snake = String(agentName ?? '').toLowerCase().replace(/ /g, '_');
-  const safe = snake.replace(/[^a-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '');
-  const name = `transfer_to_${safe || 'agent'}`;
-  return name.length > 64 ? name.slice(0, 64).replace(/_+$/g, '') : name;
+  const raw = String(agentName ?? '');
+  const prefix = 'transfer_to_';
+  let safe = raw.toLowerCase().replace(/ /g, '_').replace(/[^a-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '');
+  // Letters outside ASCII (e.g. a Korean agent name) all fold to `_`, so two
+  // such agents would share one tool name; a hash of the original keeps them
+  // apart. Same FNV-1a as Python's `provider_safe_tool_name`.
+  const suffix = /[\p{L}\p{N}]/u.test(raw.replace(/[\x00-\x7f]/g, '')) ? fnv1aHex(raw) : '';
+  const room = 64 - prefix.length - (suffix ? suffix.length + 1 : 0);
+  safe = safe.slice(0, room).replace(/_+$/g, '');
+  if (suffix) return safe ? `${prefix}${safe}_${suffix}` : `${prefix}${suffix}`;
+  return `${prefix}${safe || 'agent'}`;
+}
+
+/** 32-bit FNV-1a of the UTF-8 bytes as 8 hex digits (Python `_fnv1a_hex`). */
+function fnv1aHex(text: string): string {
+  let h = 0x811c9dc5;
+  for (const byte of new TextEncoder().encode(text)) {
+    h ^= byte;
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h.toString(16).padStart(8, '0');
 }
 
 /**

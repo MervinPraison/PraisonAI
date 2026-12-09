@@ -286,6 +286,33 @@ class TestHandoff:
         
         assert h.tool_name == "transfer_to_billing_agent"
     
+    def test_tool_name_default_is_provider_legal(self):
+        """Default names must match the OpenAI/Anthropic function-name rule."""
+        import re
+
+        names = {}
+        for raw in ["고객 지원", "결제 지원", "Support Bot (Tier 2)", "Ops/Tier 2", "研究员", "A" * 80]:
+            mock_agent = Mock()
+            mock_agent.name = raw
+            names[raw] = Handoff(agent=mock_agent).tool_name
+            assert re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", names[raw]), (raw, names[raw])
+            assert names[raw].startswith("transfer_to_")
+
+        # Non-ASCII names must not collapse onto the same tool name.
+        assert names["고객 지원"] != names["결제 지원"]
+        assert names["Support Bot (Tier 2)"] == "transfer_to_support_bot__tier_2"
+
+    def test_as_tool_default_name_is_provider_legal(self):
+        """Agent.as_tool() names follow the same rule."""
+        import re
+        from praisonaiagents import Agent
+
+        first = Agent(name="번역가", instructions="translate").as_tool()
+        second = Agent(name="요약가", instructions="summarize").as_tool()
+        assert re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", first.tool_name)
+        assert first.tool_name != second.tool_name
+        assert Agent(name="Code-Writer", instructions="x").as_tool().tool_name == "invoke_code_writer"
+
     def test_tool_name_override(self):
         """Test tool name override."""
         mock_agent = Mock()

@@ -200,6 +200,18 @@ describe('default handoff tool name (Python: transfer_to_<snake_case agent>)', (
     }
   });
 
+  it('keeps non-ASCII agent names apart and matches Python', () => {
+    const support = defaultHandoffToolName('고객 지원');
+    const billing = defaultHandoffToolName('결제 지원');
+    expect(support).toMatch(/^[a-zA-Z0-9_-]{1,64}$/);
+    expect(billing).toMatch(/^[a-zA-Z0-9_-]{1,64}$/);
+    expect(support).not.toBe(billing);
+    // Same values praisonaiagents.agent.handoff.default_handoff_tool_name returns.
+    expect(support).toBe('transfer_to_35242c97');
+    expect(billing).toBe('transfer_to_19e55ddd');
+    expect(defaultHandoffToolName('Support Bot (Tier 2)')).toBe('transfer_to_support_bot__tier_2');
+  });
+
   it('caps a very long name at the provider 64-char limit', () => {
     // Python does not truncate, so a name over 52 chars yields a
     // `transfer_to_...` string the API rejects; we cap it and stay legal.

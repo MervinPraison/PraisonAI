@@ -15,6 +15,7 @@ import dataclasses
 from dataclasses import dataclass, field
 from enum import Enum
 import inspect
+import re
 from contextlib import contextmanager, asynccontextmanager
 from praisonaiagents._logging import get_logger
 import asyncio
@@ -157,6 +158,46 @@ class HandoffConfig:
         return cls(**{k: v for k, v in data_copy.items() if k in cls.__dataclass_fields__})
 
 # Import structured error hierarchy from central errors module
+_TOOL_NAME_MAX_LENGTH = 64
+_UNSAFE_TOOL_NAME_CHARS = re.compile(r"[^a-z0-9_-]+")
+
+
+def _fnv1a_hex(text: str) -> str:
+    """32-bit FNV-1a of the UTF-8 bytes, as 8 hex digits (mirrored in TS)."""
+    h = 0x811C9DC5
+    for byte in text.encode("utf-8"):
+        h ^= byte
+        h = (h * 0x01000193) & 0xFFFFFFFF
+    return f"{h:08x}"
+
+
+def provider_safe_tool_name(prefix: str, agent_name: Optional[str]) -> str:
+    """Return ``<prefix><snake_case agent name>`` as a provider-legal name.
+
+    The tool name is sent as a function name, which OpenAI and Anthropic
+    restrict to ``^[a-zA-Z0-9_-]{1,64}$``. Characters outside that set are
+    folded to ``_``. Letters outside ASCII (for example a Korean or Japanese
+    agent name) would all fold to ``_``, so a short hash of the original name
+    is appended to keep two such agents apart. The result is capped at 64
+    characters.
+    """
+    raw = str(agent_name or "")
+    safe = _UNSAFE_TOOL_NAME_CHARS.sub("_", raw.lower().replace(" ", "_")).strip("_")
+    suffix = ""
+    if any(ch.isalnum() and not ch.isascii() for ch in raw):
+        suffix = _fnv1a_hex(raw)
+    room = _TOOL_NAME_MAX_LENGTH - len(prefix) - (len(suffix) + 1 if suffix else 0)
+    safe = safe[:room].rstrip("_")
+    if suffix:
+        return f"{prefix}{safe}_{suffix}" if safe else f"{prefix}{suffix}"
+    return f"{prefix}{safe or 'agent'}"
+
+
+def default_handoff_tool_name(agent_name: Optional[str]) -> str:
+    """Default handoff tool name, ``transfer_to_<snake_case agent name>``."""
+    return provider_safe_tool_name("transfer_to_", agent_name)
+
+
 from ..errors import (
     HandoffError, 
     HandoffCycleError, 
@@ -483,9 +524,7 @@ class Handoff:
         
     def default_tool_name(self) -> str:
         """Generate default tool name based on agent name."""
-        # Convert agent name to snake_case for tool name
-        agent_name = self.agent.name.lower().replace(' ', '_')
-        return f"transfer_to_{agent_name}"
+        return default_handoff_tool_name(self.agent.name)
         
     def default_tool_description(self) -> str:
         """Generate default tool description based on agent role and goal."""
