@@ -308,17 +308,18 @@ class PineconeVectorStore:
             top_k=top_k,
             namespace=ns,
             filter=filter,
-            include_metadata=True
+            include_metadata=True,
+            include_values=True,
         )
-        
+
         records = []
         for match in results.get("matches", []):
-            metadata = match.get("metadata", {})
+            metadata = dict(match.get("metadata") or {})
             text = metadata.pop("text", "")
             records.append(VectorRecord(
                 id=match["id"],
                 text=text,
-                embedding=embedding,
+                embedding=list(match.get("values") or []),  # stored, not query
                 metadata=metadata,
                 score=match.get("score", 0.0)
             ))
