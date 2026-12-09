@@ -40,7 +40,7 @@ def test_push_card_uploads_the_readme_over_unsloths(monkeypatch, tmp_path):
     assert _hub.push_card(str(tmp_path), "me/model") is False  # no card, nothing sent
     (tmp_path / "README.md").write_text("card")
     assert _hub.push_card(str(tmp_path), "me/model") is True
-    assert sent == [{"path_or_fileobj": str(tmp_path / "README.md"), "path_in_repo": "README.md",
+    assert sent == [{"path_or_fileobj": b"card", "path_in_repo": "README.md",
                      "repo_id": "me/model"}]
 
 

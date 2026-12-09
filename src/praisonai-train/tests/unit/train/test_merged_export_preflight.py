@@ -99,11 +99,14 @@ def test_local_merge_runs_when_it_fits(tmp_path, host):
     assert tm.model.calls == [("merged", str(tmp_path / "merged"), "merged_16bit")]
 
 
-def test_hub_merge_short_on_ram_runs_inside_the_cgroup_budget(tmp_path, host, fake_hub):
+def test_hub_merge_short_on_ram_runs_inside_the_cgroup_budget(tmp_path, host, fake_hub, monkeypatch):
+    from praisonai_train.train import _st_common
     host(memory=SHORT, host_ram=1800 * GB)
-    tm = _trainer(tmp_path, hf_model_name="me/model")
-    tm.save_model_merged()
-    assert tm.model.calls == [("push", "me/model", "merged_16bit")]
+    pushed = []
+    monkeypatch.setattr(_st_common, "push_folder", lambda out, repo, cfg: pushed.append(repo))
+    tm = _trainer(tmp_path, hf_model_name="me/model", output_dir=str(tmp_path))
+    tm.save_model_merged()  # merged here first, then pushed through the privacy guard
+    assert [c[0::2] for c in tm.model.calls] == [("merged", "merged_16bit")] and pushed == ["me/model"]
     assert tm.model.kwargs["maximum_memory_usage"] * 1800 * GB <= 31 * GB
 
 

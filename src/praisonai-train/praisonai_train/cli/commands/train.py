@@ -53,6 +53,7 @@ _TRAIN_FLAGS = (
     ("lora_alpha", "--lora-alpha", "LoRA alpha."),
     ("output_dir", "--output-dir", "Where checkpoints go."),
     ("chat_template", "--chat-template", "Chat template name."),
+    ("allow_personal_info", "--allow-personal-info", "Push even when a file holds personal info (logged)."),
 )
 
 
@@ -84,6 +85,7 @@ def train_llm(
     lora_alpha: Optional[int] = typer.Option(None, "--lora-alpha"),
     output_dir: Optional[str] = typer.Option(None, "--output-dir"),
     chat_template: Optional[str] = typer.Option(None, "--chat-template"),
+    allow_personal_info: Optional[bool] = typer.Option(None, "--allow-personal-info", show_default=False),
     dry_run: bool = typer.Option(
         False, "--dry-run",
         help="Print the resolved config and exit, without training."),
@@ -126,6 +128,7 @@ def train_llm(
     lora_alpha = _v(lora_alpha)
     output_dir = _v(output_dir)
     chat_template = _v(chat_template)
+    allow_personal_info = _v(allow_personal_info)
     remote_host = _v(remote_host)
     remote_python = _v(remote_python)
     remote_workdir = _v(remote_workdir)

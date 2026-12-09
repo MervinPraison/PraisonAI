@@ -713,6 +713,7 @@ class TrainModel:
     # Known config keys — anything else is flagged so typos/unsupported keys are not
     # silently ignored (important for people and agents writing configs by hand).
     KNOWN_KEYS = frozenset({
+        "allow_personal_info", "model_card",
         "model", "model_name", "model_parameters", "max_seq_length", "load_in_4bit",
         "chat_template", "lora_r", "lora_alpha", "lora_dropout", "lora_bias",
         "lora_target_modules", "use_gradient_checkpointing", "use_rslora", "loftq_config",
@@ -2104,20 +2105,13 @@ class TrainModel:
         return target
 
     def save_model_merged(self):
-        from huggingface_hub.utils import HfHubHTTPError
-        repo = self.config["hf_model_name"]
-        budget = self._merge_preflight(self.config.get("save_method", "merged_16bit"))
+        """Merged weights to the Hub through the privacy guard (_hub.push_merged)."""
+        from praisonai_train import _hub
+        method = self.config.get("save_method", "merged_16bit")
+        budget = self._merge_preflight(method, self.config.get("output_dir") or ".")  # staged there
         self._clean_local_repo_dir()
-        try:
-            self.model.push_to_hub_merged(
-                repo,
-                self._saver(),
-                save_method=self.config.get("save_method", "merged_16bit"),
-                **budget,
-                **self.hub_push_kwargs()
-            )
-        except HfHubHTTPError as exc:
-            self._raise_hf_push_error(exc, repo)
+        _hub.push_merged(self.model, self._saver(), self.config["hf_model_name"], self.config,
+                         save_method=method, **budget)
 
     def _merge_preflight(self, method, target_dir=None):
         """Before a 16-bit merge: refuse when the target disk is short, and keep

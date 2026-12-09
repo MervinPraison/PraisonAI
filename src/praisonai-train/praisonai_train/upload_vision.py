@@ -8,7 +8,7 @@ It reads configuration from config.yaml and provides options to upload in differ
 import os
 
 from praisonai_train._hub import (
-    clean_local_repo_dir, hf_push_errors, hub_push_kwargs, push_card,
+    clean_local_repo_dir, hf_push_errors, hub_push_kwargs, push_merged, push_card,
 )
 import yaml
 import shutil
@@ -65,13 +65,8 @@ class UploadVisionModel:
         # directory name and not a Hub repo id. This copy did not, so a bare
         # `hf_model_name` deleted a local directory of the same name.
         clean_local_repo_dir(self.config["hf_model_name"])
-        with hf_push_errors(self.config["hf_model_name"]):
-            self.model.push_to_hub_merged(
-                self.config["hf_model_name"],
-                self.hf_tokenizer,
-                save_method=self.config.get("save_method", "merged_16bit"),
-                **hub_push_kwargs(self.config)
-            )
+        push_merged(self.model, self.hf_tokenizer, self.config["hf_model_name"], self.config,
+                    save_method=self.config.get("save_method", "merged_16bit"))
         print("DEBUG: Model saved to Hugging Face Hub successfully.")
 
     def push_model_gguf(self):

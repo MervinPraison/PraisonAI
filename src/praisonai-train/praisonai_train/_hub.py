@@ -119,8 +119,23 @@ def push_card(folder, repo):
     path = os.path.join(str(folder or ""), "README.md")
     if not repo or not os.path.isfile(path):
         return False
+    from praisonai_train import _privacy
+    with open(path, encoding="utf-8") as fh:
+        card = _privacy.scrub(fh.read()).encode()
     from huggingface_hub import HfApi
     with hf_push_errors(repo):
         HfApi(token=os.getenv("HF_TOKEN")).upload_file(
-            path_or_fileobj=path, path_in_repo="README.md", repo_id=repo)
+            path_or_fileobj=card, path_in_repo="README.md", repo_id=repo)
     return True
+
+
+def push_merged(model, saver, repo, config, **save_kw):
+    """unsloth's merged weights, saved to a temp folder beside the run, checked
+    and scrubbed (see _privacy), then uploaded by us instead of push_to_hub_merged."""
+    import tempfile
+    from praisonai_train.train._st_common import push_folder
+    base = config.get("output_dir") or "."
+    os.makedirs(base, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=base) as tmp, hf_push_errors(repo):
+        model.save_pretrained_merged(tmp, saver, **save_kw)
+        push_folder(tmp, repo, {**config, "hf_private": _is_private(config.get("hf_private"))})
