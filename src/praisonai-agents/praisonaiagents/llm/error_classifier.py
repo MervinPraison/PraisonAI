@@ -549,7 +549,9 @@ def classify_error(error: Exception) -> ErrorCategory:
     from ..errors import PraisonAIError
 
     message = getattr(error, "message", None) if isinstance(error, PraisonAIError) else None
-    if not isinstance(message, str):
+    if isinstance(message, str):
+        message = f"[{error.error_category}] {message}"
+    else:
         message = str(error)
     error_text = f"{type(error).__name__} {message}".lower()
     
