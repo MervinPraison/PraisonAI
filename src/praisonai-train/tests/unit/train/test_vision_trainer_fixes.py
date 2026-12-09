@@ -515,3 +515,11 @@ def test_first_image_keeps_inline_pil_image():
     with image_module.new("RGB", (1, 1)) as image:
         row = {"messages": [{"role": "user", "content": [{"type": "image", "image": image}]}]}
         assert first_image(row) is image
+
+
+class TestModelCard:
+    def test_vision_run_writes_a_card_beside_the_adapter(self, mod, tmp_path):
+        train(mod, {"final_model_dir": str(tmp_path)})
+        card = (tmp_path / "README.md").read_text()
+        assert "tags: [praisonai-train, vision]" in card and "base_model: v" in card
+        assert "`d`: 10 training rows, 0 held-out rows." in card

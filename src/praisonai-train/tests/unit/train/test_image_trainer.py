@@ -320,6 +320,8 @@ def _run(tmp_path, pipeline_dir, data, **extra):
     assert saved["base"]["denoise_loss"] > 0 and saved["tuned"]["denoise_loss"] > 0
     assert saved == json.loads(json.dumps(report, default=float))
     assert (out / "samples_base.png").exists() and (out / "samples_tuned.png").exists()
+    card = (out / "README.md").read_text()
+    assert "tags: [praisonai-train, image]" in card and "| denoise_loss |" in card
     return out, saved
 
 

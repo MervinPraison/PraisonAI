@@ -1992,6 +1992,10 @@ class TrainModel:
         gen = getattr(self.model, "generation_config", None)
         if gen is not None and getattr(self, "_eot", None):
             gen.save_pretrained(final_dir)
+        if os.path.isdir(final_dir):
+            from praisonai_train.train import model_card
+            model_card.write(final_dir, {"task": "llm", **self.config}, {},
+                             self.config.get("hf_model_name") or final_dir)
 
     def finalize_for_generation(self):
         """Make the trained model stop and generate correctly once saved.
@@ -2764,6 +2768,10 @@ class TrainModel:
         self.save_merged_locally()
         if self._flag(self.config.get("huggingface_save_gguf")) and self.config.get("hf_model_name"):
             self.push_model_gguf()
+        if self.config.get("hf_model_name") and (self._flag(self.config.get("huggingface_save"))
+                                                 or self._flag(self.config.get("huggingface_save_gguf"))):
+            from praisonai_train import _hub
+            _hub.push_card(self.config.get("final_model_dir", "lora_model"), self.config["hf_model_name"])
         if self._flag(self.config.get("ollama_save")) and self.config.get("ollama_model"):
             self.create_and_push_ollama_model()
 
