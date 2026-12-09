@@ -16,7 +16,7 @@ _COMMON = dict(output_dir="o", per_device_train_batch_size=1, gradient_accumulat
                warmup_steps=0.0, learning_rate=0.0, fp16=False, bf16=False, logging_steps=1,
                logging_first_step=True, optim="x", weight_decay=0.0, lr_scheduler_type="x",
                seed=0, report_to="none", max_steps=-1, num_train_epochs=1.0,
-               save_strategy="no", save_steps=1, max_length=0)
+               save_strategy="no", save_steps=1, max_length=0, ddp_find_unused_parameters=True)
 
 
 def _cfg_class(name, extra):
@@ -63,7 +63,7 @@ class _Tok:
         raise ValueError("no template")
 
 
-def _run(monkeypatch, tmp_path, config, method="dpo"):
+def _run(monkeypatch, tmp_path, config, method="dpo", model_config=None):
     monkeypatch.setattr(trainer_mod, "is_bfloat16_supported", lambda: False, raising=False)
     monkeypatch.setattr(trainer_mod, "SFTConfig", FakeSFTConfig, raising=False)
     monkeypatch.setattr(trainer_mod, "DPOConfig", FakeDPOConfig, raising=False)
@@ -73,6 +73,8 @@ def _run(monkeypatch, tmp_path, config, method="dpo"):
     tm.config = {"model_name": "m", "max_seq_length": 64, "method": method,
                  "final_model_dir": str(tmp_path / "out"), "output_dir": str(tmp_path),
                  "max_steps": 1, **config}
+    tm._distributed = model_config is not None
+    tm._model_cfg_cache = model_config
     tm.model, tm.hf_tokenizer, tm.processor = _Model(), _Tok(), None
     tm.load_datasets = lambda: _DS([{"prompt": "p", "chosen": "c", "rejected": "r"}])
     tm.train_model()
@@ -82,6 +84,17 @@ def _run(monkeypatch, tmp_path, config, method="dpo"):
 def _warnings_about(key, capsys):
     return [ln for ln in capsys.readouterr().out.splitlines()
             if "WARNING" in ln and key in ln]
+
+
+@pytest.mark.parametrize("overrides, expected", [
+    ({}, False),
+    ({"ddp_find_unused_parameters": True}, True),
+    ({"fsdp2": True}, True),
+])
+def test_dense_ddp_default_reaches_the_trainer(monkeypatch, tmp_path, overrides, expected):
+    args = _run(monkeypatch, tmp_path, overrides, method="sft",
+                model_config={"architectures": ["Qwen3ForCausalLM"]})
+    assert args.ddp_find_unused_parameters is expected
 
 
 def test_training_arguments_reach_a_non_sft_config(monkeypatch, tmp_path):

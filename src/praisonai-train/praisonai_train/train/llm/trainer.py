@@ -40,8 +40,8 @@ from praisonai_train.train.llm.model_compat import (
     passthrough_kwargs,
     detect_end_of_turn,
     disable_router_logits,
-    has_usable_template,
     default_find_unused_parameters,
+    has_usable_template,
     is_moe_config,
     load_model_config_dict,
     redact_config,
@@ -1565,15 +1565,13 @@ class TrainModel:
             sft_params["group_by_length"] = self._flag(self.config["group_by_length"])
         if self.config.get("lr_scheduler_kwargs") is not None:
             sft_params["lr_scheduler_kwargs"] = self.config["lr_scheduler_kwargs"]
-        # DDP unused-parameter detection. Default True so multimodal / MoE / elastic
-        # models (e.g. Gemma 4 E4B, whose vision/audio adapters don't fire in text-only
-        # training) don't crash with "Expected to have finished reduction...". Set
-        # false for a small speedup on pure dense-text models where all LoRA params
-        # are used every step.
         if getattr(self, "_distributed", False):
-            sft_params["ddp_find_unused_parameters"] = self._flag(
-                self.config.get("ddp_find_unused_parameters"),
-                default=default_find_unused_parameters(self._model_config_dict()))
+            find_unused = self.config.get("ddp_find_unused_parameters")
+            if find_unused is None:
+                # Reentrant checkpointing can mark dense LoRA parameters ready twice.
+                find_unused = (self._flag(self.config.get("fsdp2"))
+                               or default_find_unused_parameters(self._model_config_dict()))
+            sft_params["ddp_find_unused_parameters"] = self._flag(find_unused)
         # Push checkpoints to the Hub during training (optional).
         if self._flag(self.config.get("push_to_hub"), default=False):
             sft_params["push_to_hub"] = True

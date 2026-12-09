@@ -24,3 +24,10 @@ def test_multimodal_and_moe_models_turn_it_on():
 def test_unreadable_config_keeps_the_old_default():
     assert default_find_unused_parameters(None) is True
     assert default_find_unused_parameters({}) is True
+
+
+def test_ambiguous_architectures_keep_it_on():
+    assert default_find_unused_parameters({"model_type": "unknown"}) is True
+    assert default_find_unused_parameters({
+        "architectures": ["ImageTextForConditionalGeneration"],
+    }) is True
