@@ -102,6 +102,30 @@ class TestAuditLogHook:
         assert "status" in logged
         assert len(logged) == 55
 
+    @pytest.mark.parametrize("encoded", [False, True])
+    def test_audit_formats_custom_redactor_result(self, tmp_path, encoded):
+        from praisonai.security.audit import AuditLogHook
+        from praisonaiagents.hooks import AfterToolInput
+
+        def select_fields(value):
+            value.pop("internal", None)
+            return value
+
+        log_path = tmp_path / "audit.jsonl"
+        hook = AuditLogHook(str(log_path), include_output=True, redactor=select_fields)
+        output = {"internal": "omit-from-audit", "status": "ok"}
+        hook.create_after_tool_hook()(AfterToolInput(
+            session_id="s", cwd=str(tmp_path), event_name="after_tool", timestamp="0",
+            agent_name="a", tool_name="tool", tool_input={}, execution_time_ms=1.0,
+            tool_output=json.dumps(output) if encoded else output,
+        ))
+        hook.close()
+
+        logged = json.loads(log_path.read_text())["tool_output"]
+        assert "omit-from-audit" not in logged
+        assert "status" in logged
+        assert output == {"internal": "omit-from-audit", "status": "ok"}
+
     def test_log_entry_has_required_fields(self):
         from praisonaiagents.hooks import AfterToolInput
         hook, log_path = self._make()

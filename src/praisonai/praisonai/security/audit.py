@@ -12,6 +12,7 @@ import logging
 import os
 import threading
 from contextlib import contextmanager
+from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -204,8 +205,8 @@ class AuditLogHook:
                     pass
                 else:
                     safe = self._redactor(decoded)
-                    return redact_outbound(raw if decoded == safe else json.dumps(safe, default=str))
-            return redact_outbound(str(self._redactor(raw)))
+                    return redact_outbound(json.dumps(safe, ensure_ascii=False, default=str))
+            return redact_outbound(str(self._redactor(deepcopy(raw))))
         except Exception:
             logger.warning("Could not redact audit tool output")
             return _REDACTED
