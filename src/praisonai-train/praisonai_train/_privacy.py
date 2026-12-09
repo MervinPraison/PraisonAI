@@ -18,15 +18,17 @@ PATTERNS = (
     ("ssh", r"\b[\w.-]+@[\w-]+\b"),
     ("ip", r"\b(?:\d{1,3}\.){3}\d{1,3}\b"),
 )
-SCRUBBED_FILES = ("README.md", "eval.json", "adapter_config.json", "config.json")  # pushed scrubbed
-TEXT_EXT = (".md", ".json", ".yaml", ".yml", ".txt", ".py", ".jinja", ".cfg", ".toml")
+SCRUB_EXT = (".md", ".json", ".jinja", ".yaml", ".yml")  # cards and configs: pushed as scrubbed copies
+TEXT_EXT = SCRUB_EXT + (".txt", ".py", ".cfg", ".toml")  # the rest is scanned; a leak refuses the push
+NEVER_PUSHED = ("*training_args.bin",)  # pickled TrainingArguments: output_dir, run_name, hub_token
+COMMON = {"ubuntu", "admin", "root", "user", "runner", "localhost", "default", "server", "ec2-user"}
 SKIP = ("tokenizer.json", "vocab.json", "merges.txt", "vocab.txt")  # token lists, no run data
 PUBLIC_HOSTS = ("github.com", "gitlab.com", "huggingface.co", "hf.co", "bitbucket.org")
 SECRET_ENV = re.compile(r"KEY|TOKEN|SECRET|PASSWORD", re.I)
 
 
-class PersonalInfoError(ValueError):
-    pass
+class PersonalInfoError(ValueError):  # a file about to be pushed holds personal information
+    """See check_folder."""
 
 
 def _names() -> list[tuple[str, str]]:  # host names, SSH aliases, the user, secret env values
@@ -36,11 +38,10 @@ def _names() -> list[tuple[str, str]]:  # host names, SSH aliases, the user, sec
     if os.path.isfile(ssh):
         with open(ssh) as fh:
             out += [("host", a) for ln in fh if ln.strip().lower().startswith("host ")
-                    for a in ln.split()[1:] if not any(c in a for c in "*?!")
+                    for a in ln.split()[1:] if len(a) >= 5 and not any(c in a for c in "*?!")
                     and not a.endswith(PUBLIC_HOSTS)]
-    out.append(("user", getpass.getuser()))
-    out += [("token", v) for k, v in os.environ.items() if SECRET_ENV.search(k) and len(v) >= 8]
-    return [(k, w) for k, w in out if len(w) >= 3]
+    out += [("user", getpass.getuser())] + [("token", v) for k, v in os.environ.items() if SECRET_ENV.search(k) and len(v) >= 8]
+    return [(k, w) for k, w in out if len(w) >= 3 and w.lower() not in COMMON]
 
 
 def _rules():  # tokens first, then exact words, then the looser patterns
@@ -69,7 +70,7 @@ def allowed(config: Mapping) -> bool:
 
 
 def check_folder(folder: str, config: Mapping) -> dict[str, bytes]:
-    """Scrubbed copies of SCRUBBED_FILES to push; refuses on personal info anywhere else."""
+    """Scrubbed copies of the SCRUB_EXT files to push; refuses on personal info anywhere else."""
     staged, found = {}, []
     for root, _dirs, files in os.walk(folder):
         for name in files:
@@ -78,7 +79,7 @@ def check_folder(folder: str, config: Mapping) -> dict[str, bytes]:
                 continue
             with open(path, encoding="utf-8", errors="replace") as fh:
                 text = fh.read()
-            if rel in SCRUBBED_FILES:
+            if name.endswith(SCRUB_EXT):
                 staged[rel] = scrub(text).encode()
             else:
                 found += [f"{rel}:{n} ({kind})" for n, kind in leaks(text)]

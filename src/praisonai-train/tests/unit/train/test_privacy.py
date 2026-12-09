@@ -60,11 +60,14 @@ class _Api:
         pass
 
     def upload_folder(self, repo_id, folder_path, ignore_patterns=None):
+        import fnmatch
         import os
-        for name in os.listdir(folder_path):
-            if name not in (ignore_patterns or []):
-                with open(os.path.join(folder_path, name), "rb") as fh:
-                    self.sent[name] = fh.read()
+        for root, _d, files in os.walk(folder_path):  # filtered as huggingface_hub does
+            for name in files:
+                rel = os.path.relpath(os.path.join(root, name), folder_path)
+                if not any(fnmatch.fnmatch(rel, p) for p in ignore_patterns or []):
+                    with open(os.path.join(root, name), "rb") as fh:
+                        self.sent[rel] = fh.read()
 
     def upload_file(self, path_or_fileobj, path_in_repo, repo_id):
         self.sent[path_in_repo] = path_or_fileobj
@@ -130,3 +133,32 @@ def test_override_is_explicit_and_logged(tmp_path, hub, monkeypatch, caplog):
 
     tasks.cli(T, "x")(["train", "--allow-personal-info"])
     assert seen["env"] == "1"
+
+
+def test_a_normal_folder_from_a_local_base_is_pushed_scrubbed_not_refused(tmp_path, _machine, hub):
+    out = tmp_path / "final"
+    out.mkdir()
+    base = str(_machine / "models" / "base")
+    (out / "tokenizer_config.json").write_text(json.dumps({"name_or_path": base}))
+    (out / "generation_config.json").write_text(json.dumps({"_from_model_config": base}))
+    (out / "chat_template.jinja").write_text("{{ bos }}{% for m in messages %}{{ m }}{% endfor %}")
+    (out / "README.md").write_text("load revision model@main from the box on gpu")
+    (out / "training_args.bin").write_bytes(b"\x80pickle " + base.encode())
+    (out / "checkpoint-1").mkdir()
+    (out / "checkpoint-1" / "training_args.bin").write_bytes(b"\x80pickle")
+    common.push_folder(str(out), "me/m", {})
+    sent = hub.last.sent
+    assert not any(n.endswith("training_args.bin") for n in sent)  # pickled args never go up
+    tok = sent["tokenizer_config.json"]
+    assert b"alice" not in tok and b"/private" not in tok and b"name_or_path" in tok
+    assert "chat_template.jinja" in sent and "generation_config.json" in sent
+
+
+def test_short_or_common_aliases_and_users_do_not_refuse(tmp_path, _machine, hub, monkeypatch):
+    (_machine / ".ssh" / "config").write_text("Host gpu box mac\nHost dgxspark\n")
+    monkeypatch.setattr(_privacy.getpass, "getuser", lambda: "ubuntu")
+    out = tmp_path / "final"
+    out.mkdir()
+    (out / "notes.txt").write_text("trained on a gpu box, see the mac notes, ubuntu 24.04\n")
+    common.push_folder(str(out), "me/m", {})
+    assert "notes.txt" in hub.last.sent
