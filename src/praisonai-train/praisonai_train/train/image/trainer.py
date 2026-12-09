@@ -83,7 +83,7 @@ DEFAULTS = {
     "learning_rate": 1e-4, "max_grad_norm": 1.0, "seed": 3407,
     "lora_r": 16, "lora_alpha": 16, "lora_dropout": 0.0,
     "gradient_checkpointing": False, "mixed_precision": "no",
-    "eval_size": 0.1, "eval_num_prompts": 4, "eval_inference_steps": 25,
+    "eval_size": 0.1, "eval_num_prompts": 4,
     "output_dir": "outputs", "logging_steps": 10,
 }
 
@@ -430,7 +430,7 @@ class ImageTrainer:
         if not prompts:
             return []
         cfg = self.config
-        kw = {"num_inference_steps": int(cfg["eval_inference_steps"]),
+        kw = {"num_inference_steps": int(cfg.get("eval_inference_steps") or self.adapter.eval_steps),
               "height": int(cfg["resolution"]), "width": int(cfg["resolution"])}
         kw.update(self.adapter.sample_kwargs)
         if cfg.get("eval_guidance_scale") is not None:
