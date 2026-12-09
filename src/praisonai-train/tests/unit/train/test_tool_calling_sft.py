@@ -48,7 +48,7 @@ class Tok:
 
 
 def test_standard_turns_keeps_tool_fields_and_parses_string_arguments():
-    turns = trainer_mod.standard_turns(ROW["messages"])
+    turns = trainer_mod.standard_turns(ROW["messages"], for_training=True)
     assert turns[1]["content"] == ""
     assert turns[1]["tool_calls"][0]["function"]["arguments"] == {"city": "Paris"}
     assert turns[2] == {"role": "tool", "content": "20C", "name": "get_weather"}
@@ -61,10 +61,12 @@ def test_plain_turns_are_unchanged():
 
 
 def test_formatting_renders_tools_block_call_and_response():
-    convo = trainer_mod.standard_turns(ROW["messages"])
     out = trainer_mod.formatting_prompts_func(
-        {"conversations": [convo], "tools": [ROW["tools"]]}, Tok())["text"][0]
+        {"conversations": [ROW["messages"]], "tools": [ROW["tools"]]}, Tok(),
+        template_kwargs={"tools": [{"type": "function", "function": {"name": "default_tool"}}]},
+    )["text"][0]
     assert "<tools>" in out and '"name": "get_weather"' in out
+    assert "default_tool" not in out
     assert '<tool_call>\n{"name": "get_weather", "arguments": {"city": "Paris"}}' in out
     assert "<tool_response>\n20C\n</tool_response>" in out
     assert out.rstrip().endswith("It is 20C.<|im_end|>")
@@ -77,7 +79,45 @@ def test_rows_without_tools_format_as_before():
     assert "<tools>" not in out and "yo<|im_end|>" in out
 
 
-def test_is_tool_data_detects_a_tools_column_or_tool_turns():
-    assert trainer_mod.is_tool_data(["tools", "messages"], None)
-    assert trainer_mod.is_tool_data(["messages"], [ROW["messages"]])
-    assert not trainer_mod.is_tool_data(["messages"], [[{"role": "user", "content": "x"}]])
+@pytest.mark.parametrize("role_key, content_key", [("role", "content"), ("from", "value")])
+def test_process_dataset_preserves_tool_turns_past_the_first_batch(monkeypatch, role_key, content_key):
+    datasets = pytest.importorskip("datasets")
+    ordinary = {"messages": [{role_key: "input", content_key: "Hi"},
+                             {role_key: "output", content_key: "Hello"}]}
+    turn_fields = {"role": role_key, "content": content_key}
+    tool_row = {"messages": [
+        {turn_fields.get(key, key): value for key, value in turn.items()}
+        for turn in ROW["messages"]
+    ]}
+    dataset = datasets.Dataset.from_list([ordinary] * 1001 + [tool_row])
+    monkeypatch.setattr(trainer_mod, "load_dataset", lambda *a, **k: dataset, raising=False)
+
+    def reject_tool_columns(_):
+        pytest.fail("The text-only standardizer would discard tool metadata.")
+
+    monkeypatch.setattr(trainer_mod, "standardize_sharegpt", reject_tool_columns, raising=False)
+    model = trainer_mod.TrainModel.__new__(trainer_mod.TrainModel)
+    model.config = {"method": "sft"}
+    model.chat_tokenizer = Tok()
+    rows = model.process_dataset({"name": "hub/chat-dataset"})
+    assert len(rows) == 1002
+    assert "<|im_start|>user\nHi" in rows[0]["text"]
+    assert "Hello<|im_end|>" in rows[0]["text"]
+    assert '<tool_call>\n{"name": "get_weather", "arguments": {"city": "Paris"}}' in rows[-1]["text"]
+    assert "<tool_response>\n20C\n</tool_response>" in rows[-1]["text"]
+
+
+@pytest.mark.parametrize("arguments", ["broken-json", "[]", []])
+def test_invalid_tool_arguments_fail_with_a_dataset_error(arguments):
+    with pytest.raises(ValueError, match="arguments must be a JSON object"):
+        trainer_mod.standard_turns(
+            [{"role": "assistant", "tool_calls": [{"function": {"arguments": arguments}}]}],
+            for_training=True,
+        )
+
+
+def test_invalid_tools_column_fails_with_a_dataset_error():
+    with pytest.raises(ValueError, match="tools column"):
+        trainer_mod.formatting_prompts_func(
+            {"conversations": [ROW["messages"]], "tools": ['{"invalid": true}']}, Tok(),
+        )
