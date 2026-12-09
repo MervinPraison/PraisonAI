@@ -448,7 +448,7 @@ class TestWiredToolOptions:
         captured = {}
 
         def _fake_profiled(prompt, model=None, verbose=False,
-                           profile_deep=False, tools=None, toolset=None):
+                           profile_deep=False, tools=None, toolset=None, **kwargs):
             captured["tools"] = tools
             captured["toolset"] = toolset
 
