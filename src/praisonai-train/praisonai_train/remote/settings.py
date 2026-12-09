@@ -158,9 +158,12 @@ def fetch_hint(host: str, run_id: str, path: str = "lora_model",
     defaults, and quoted so the local shell keeps a `~` for the remote one.
     """
     import shlex
-    cmd = f"praisonai-train remote fetch {shlex.quote(host)} {shlex.quote(run_id)} {shlex.quote(path)}"
+
+    cmd = ["praisonai-train", "remote", "fetch"]
     if python != "python3":
-        cmd += f" --python {shlex.quote(python)}"
+        cmd.extend(["--python", python])
     if workdir != "~/.praisonai-train":
-        cmd += f" --workdir {shlex.quote(workdir)}"
-    return cmd
+        cmd.extend(["--workdir", workdir])
+    if path.startswith("-"):
+        cmd.append("--")
+    return shlex.join([*cmd, host, run_id, path])
