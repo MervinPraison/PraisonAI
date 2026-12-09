@@ -113,6 +113,20 @@ def unwrap_tokenizer(obj):
 OTHER_PRECISIONS = ("load_in_8bit", "load_in_16bit", "load_in_fp8", "full_finetuning")
 
 
+# unsloth from_pretrained **kwargs (not named parameters, so the signature
+# passthrough cannot see them): forwarded as written, never coerced to bool.
+# ``float8_training`` is True / a recipe name ("int8", "fp8_lora", ...) and
+# ``offload_layers`` an int or "auto".
+LOADER_KWARGS_ONLY = ("float8_training", "offload_layers")
+# Of those, the ones that need a 16-bit base: unsloth refuses them with 4-bit.
+NEEDS_16BIT_BASE = ("float8_training",)
+
+
+def _is_off(value) -> bool:
+    return value is None or value is False or (
+        isinstance(value, str) and value.strip().lower() in ("", "false", "0", "no", "off", "none"))
+
+
 def gguf_load_kwargs(config: dict, flag, backend=None) -> dict:
     """``gguf_file`` / ``gguf_packed`` for unsloth's from_pretrained, refusing
     the combinations unsloth refuses (check_gguf_packed_request,
@@ -214,6 +228,8 @@ def default_load_in_4bit(config: dict, flag) -> bool:
     """4-bit stays the default unless another precision was chosen."""
     if config.get("load_in_4bit") is not None:
         return flag(config["load_in_4bit"])
+    if any(not _is_off(config.get(k)) for k in NEEDS_16BIT_BASE):
+        return False
     return not any(flag(config.get(k), default=False) for k in OTHER_PRECISIONS)
 
 
