@@ -346,13 +346,14 @@ class ImageTrainer:
         import torch
         cfg, pipe, ad = self.config, self.pipe, self.adapter
         res = int(cfg["resolution"])
-        pixels = [to_pixels(img, res, bool(cfg["center_crop"]), rng) for img, _ in recs]
-        bs = max(1, int(cfg["train_batch_size"]))
+        crop, bs = bool(cfg["center_crop"]), max(1, int(cfg["train_batch_size"]))
         with torch.no_grad():
-            if cfg["cache_latents"]:
-                pixels = [lat for i in range(0, len(pixels), bs)
-                          for lat in ad.to_latents(pipe, torch.stack(pixels[i:i + bs])
-                                                   ).unsqueeze(1).cpu()]
+            if cfg["cache_latents"]:  # a batch at a time: never every full-size pixel tensor
+                pixels = [lat for i in range(0, len(recs), bs) for lat in ad.to_latents(
+                    pipe, torch.stack([to_pixels(img, res, crop, rng) for img, _ in recs[i:i + bs]])
+                ).unsqueeze(1).cpu()]
+            else:
+                pixels = [to_pixels(img, res, crop, rng) for img, _ in recs]
             caps = sorted({c for _, c in recs})
             conds: Dict[str, dict] = {}
             for i in range(0, len(caps), bs):
