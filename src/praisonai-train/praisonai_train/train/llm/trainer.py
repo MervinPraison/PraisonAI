@@ -31,6 +31,8 @@ from praisonai_train.train.llm.model_compat import (
     choose_loader,
     debug_enabled,
     OTHER_PRECISIONS,
+    LOADER_KWARGS_ONLY,
+    NEEDS_16BIT_BASE,
     default_load_in_4bit,
     gguf_load_kwargs,
     gguf_lora_problems,
@@ -196,7 +198,7 @@ def _accepted_config_fields(cfg_cls):
 PEFT_PASSTHROUGH = (
     "modules_to_save", "rank_pattern", "alpha_pattern", "use_dora",
     "finetune_last_n_layers", "layers_to_transform", "layers_pattern",
-    "target_parameters", "init_lora_weights",
+    "target_parameters", "init_lora_weights", "offload_layers",
 )
 
 
@@ -776,6 +778,7 @@ class TrainModel:
         "loader", *FINETUNE_SELECTORS,
         "chat_template_kwargs", "enable_thinking", "reasoning_effort", "response_markers",
         "model_kwargs", "peft_kwargs", "load_in_16bit", "load_in_fp8", *LOADER_OPTIONS,
+        *LOADER_KWARGS_ONLY,
     })
 
     @staticmethod
@@ -1142,7 +1145,8 @@ class TrainModel:
         view = dict(self.config)
         if isinstance(extra, dict):
             view.update({k: v for k, v in extra.items()
-                         if k == "load_in_4bit" or k in OTHER_PRECISIONS})
+                         if k == "load_in_4bit" or k in OTHER_PRECISIONS
+                         or k in NEEDS_16BIT_BASE})
         dtype_cfg = self.config.get("dtype")  # None | "float16" | "bfloat16"
         load_kwargs = dict(
             model_name=model_name,
@@ -1153,6 +1157,9 @@ class TrainModel:
         for key in OTHER_PRECISIONS:
             if view.get(key) is not None:
                 load_kwargs[key] = self._flag(view[key])
+        for key in LOADER_KWARGS_ONLY:
+            if view.get(key) is not None:
+                load_kwargs[key] = view[key]
         load_kwargs.update(model_access_kwargs(self.config, self._flag))
         if is_scorer(self.config):
             # One score per answer: TRL's RewardTrainer reads logits.squeeze(-1).
