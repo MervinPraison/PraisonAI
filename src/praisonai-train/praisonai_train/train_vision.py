@@ -22,7 +22,7 @@ import json
 
 from praisonai_train.train import _st_common as common, vision_data
 from praisonai_train.train.llm.model_compat import (
-    OTHER_PRECISIONS, accepted_params, chat_template_kwargs, default_load_in_4bit, precision_value,
+    LOADER_KWARGS_ONLY, NEEDS_16BIT_BASE, OTHER_PRECISIONS, accepted_params, chat_template_kwargs, default_load_in_4bit, precision_value,
     derive_response_markers, passthrough_kwargs,
 )
 
@@ -222,7 +222,8 @@ class TrainVisionModel:
                              "not inside model_kwargs.")
         view = dict(cfg)
         view.update({k: v for k, v in extra.items()
-                     if k == "load_in_4bit" or k in OTHER_PRECISIONS})
+                     if k == "load_in_4bit" or k in OTHER_PRECISIONS
+                     or k in NEEDS_16BIT_BASE})
         kwargs = dict(
             model_name=cfg["model_name"],
             load_in_4bit=default_load_in_4bit(view, self._flag),
@@ -231,6 +232,9 @@ class TrainVisionModel:
         for key in OTHER_PRECISIONS:
             if view.get(key) is not None:
                 kwargs[key] = precision_value(key, view[key], self._flag)
+        for key in LOADER_KWARGS_ONLY:   # **kwargs of from_pretrained: forwarded as written
+            if view.get(key) is not None:
+                kwargs[key] = view[key]
         dtype_cfg = cfg.get("dtype")
         if isinstance(dtype_cfg, str) and dtype_cfg.strip():
             kwargs["dtype"] = getattr(torch, dtype_cfg.strip())
