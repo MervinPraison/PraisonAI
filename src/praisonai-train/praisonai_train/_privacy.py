@@ -93,16 +93,13 @@ _GGUF_SIZES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12:
 
 
 def gguf_metadata(path: str) -> list[tuple[str, str]]:
-    """String metadata of a GGUF file, ``tokenizer.*`` keys (the vocab) left out.
-    Nested arrays are walked; a bad header, an unknown value type or a short
-    file raises ValueError (the caller refuses: it fails closed)."""
+    """String metadata of a GGUF (``tokenizer.*`` vocab left out); unreadable -> ValueError."""
     import struct
     out: list[tuple[str, str]] = []
     with open(path, "rb") as fh:
         def unpack(fmt):
-            size = struct.calcsize(fmt)
-            data = fh.read(size)
-            if len(data) != size:
+            data = fh.read(struct.calcsize(fmt))
+            if len(data) != struct.calcsize(fmt):
                 raise ValueError("GGUF file ends early")
             return struct.unpack(fmt, data)
 
@@ -115,11 +112,9 @@ def gguf_metadata(path: str) -> list[tuple[str, str]]:
                 out.extend([(key, v)] if keep else [])
             elif kind == 9:
                 item, n = unpack("<IQ")
-                if item in _GGUF_SIZES:
-                    fh.seek(_GGUF_SIZES[item] * n, 1)
-                else:
-                    for _ in range(n):
-                        value(item, key, keep)
+                fh.seek(_GGUF_SIZES.get(item, 0) * n, 1)  # fixed-size items: skipped
+                for _ in range(0 if item in _GGUF_SIZES else n):  # strings, nested arrays: walked
+                    value(item, key, keep)
             elif kind in _GGUF_SIZES:
                 fh.seek(_GGUF_SIZES[kind], 1)
             else:
@@ -135,12 +130,11 @@ def gguf_metadata(path: str) -> list[tuple[str, str]]:
 
 def check_gguf(path: str, config: Mapping) -> None:
     """Refuse a GGUF whose metadata (not its vocab) holds personal information."""
+    meta, found = [], []
     try:
         meta = gguf_metadata(path)
     except (ValueError, OSError) as exc:  # unreadable: refuse, never pass unchecked
-        meta, found = [], [f"{os.path.basename(path)} (could not read GGUF metadata: {exc})"]
-    else:
-        found = []
+        found = [f"{os.path.basename(path)} (could not read GGUF metadata: {exc})"]
     found += [f"{os.path.basename(path)} {key} ({kind})" for key, value in meta
               for _n, kind in leaks(value)]
     if found and not allowed(config):

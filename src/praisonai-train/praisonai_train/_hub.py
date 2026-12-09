@@ -144,9 +144,8 @@ def push_merged(model, saver, repo, config, **save_kw):
 def upload_ggufs(paths, repo, config):
     """Upload GGUF files (metadata checked) and a Modelfile (scrubbed) to ``repo``."""
     from praisonai_train import _privacy
-    for path in paths:
-        if path.endswith(".gguf"):
-            _privacy.check_gguf(path, config)
+    for path in [p for p in paths if p.endswith(".gguf")]:
+        _privacy.check_gguf(path, config)
     from huggingface_hub import HfApi  # Hub errors reach the caller as HfHubHTTPError
     api = HfApi(token=config.get("hf_token") or os.getenv("HF_TOKEN"))
     api.create_repo(repo, private=_is_private(config.get("hf_private")), exist_ok=True)
@@ -160,17 +159,15 @@ def upload_ggufs(paths, repo, config):
 
 
 def push_gguf(model, saver, repo, config, **save_kw):
-    """unsloth's GGUF export, saved under output_dir and pushed by upload_ggufs
-    instead of push_to_hub_gguf; the staging folders are removed after."""
-    import glob
+    """unsloth's GGUF export staged under output_dir, pushed by upload_ggufs (not push_to_hub_gguf)."""
     import tempfile
     base = config.get("output_dir") or "."
     os.makedirs(base, exist_ok=True)
     tmp = tempfile.mkdtemp(dir=base)
     try:
         model.save_pretrained_gguf(tmp, saver, **save_kw)
-        found = [p for d in (tmp, f"{tmp}_gguf") for p in sorted(glob.glob(os.path.join(d, "*")))
-                 if (p.endswith(".gguf") and "intermediate" not in p) or p.endswith("Modelfile")]
+        found = [os.path.join(d, f) for d in (tmp, f"{tmp}_gguf") if os.path.isdir(d) for f in sorted(
+            os.listdir(d)) if (f.endswith(".gguf") and "intermediate" not in f) or f == "Modelfile"]
         if not any(p.endswith(".gguf") for p in found):
             raise RuntimeError("GGUF export finished but no .gguf was found to push.")
         with hf_push_errors(repo):
