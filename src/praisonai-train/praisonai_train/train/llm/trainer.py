@@ -68,6 +68,8 @@ def _debug(*args, **kwargs):
 # provide, and whether the method needs a frozen reference model. Adding a method
 # is one entry plus its import.
 from praisonai_train.train.llm.methods import TRAINING_METHODS  # noqa: E402  (re-exported)
+from praisonai_train.train.llm.rl_options import RL_KEYS, rl_options  # noqa: E402
+from praisonai_train.train.llm.env_flags import apply_from_file, unsloth_env  # noqa: E402
 
 # Turn markers for masking the prompt out of the loss.
 #
@@ -454,7 +456,16 @@ def _lazy_import_training_deps():
         # unsloth first: it patches transformers/peft/trl at import, and warns
         # ("Unsloth should be imported before [transformers, peft]") when they
         # were imported before it, with some patches then not applied.
-        import unsloth  # noqa: F401
+        try:
+            import unsloth  # noqa: F401
+        except Exception as exc:
+            # unsloth refuses to import without a usable GPU. When the cause
+            # is a torch built for a newer CUDA than the driver, say so.
+            from praisonai_train.preflight import torch_driver_problem
+            problem = torch_driver_problem()
+            if problem:
+                raise RuntimeError(problem) from exc
+            raise
         import torch
         from transformers import TextStreamer, TrainingArguments
         from unsloth import FastLanguageModel, is_bfloat16_supported
@@ -691,6 +702,7 @@ class TrainModel:
         # and it still crashes in backward with "parameter marked as ready twice".
         if int(os.environ.get("WORLD_SIZE", 1)) > 1:
             os.environ.setdefault("UNSLOTH_USE_NEW_MODEL", "1")
+        apply_from_file(config_path)  # `env:` / vllm_standby, also before the import
         _lazy_import_training_deps()
         self.load_config(config_path)
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -757,7 +769,7 @@ class TrainModel:
         "train", "huggingface_save", "huggingface_save_gguf", "ollama_save",
         "ollama_push",
         "method", "beta", "max_prompt_length", "desirable_weight", "undesirable_weight",
-        "reward_funcs", "num_generations", "max_completion_length",
+        "reward_funcs", "num_generations", "max_completion_length", *RL_KEYS,
         "embedding_learning_rate", *UNSLOTH_OPTIMIZER_KEYS,
         "hf_private", "save_method", "commit_message", "tags",
         # Model access: a gated repo (Llama, Gemma) needs a token, a
@@ -811,6 +823,7 @@ class TrainModel:
         # as thinking off -- passed to every apply_chat_template call.
         "loader", *FINETUNE_SELECTORS,
         "chat_template_kwargs", "enable_thinking", "reasoning_effort", "response_markers",
+        "env", "vllm_standby",
         "model_kwargs", "peft_kwargs", "load_in_16bit", "load_in_fp8", *LOADER_OPTIONS,
         *LOADER_KWARGS_ONLY,
     })
@@ -863,6 +876,8 @@ class TrainModel:
     def validate_config(self):
         self.resolve_method(self.config)
         unsloth_optimizer_options(self.config)
+        rl_options(self.config)
+        unsloth_env(self.config)
 
         # A warning, not a refusal: unsloth loads plenty of models it does not
         # map (loader.py falls through to a generic path), so refusing would
@@ -1261,7 +1276,10 @@ class TrainModel:
         # produce empty training text, which corrupts the run rather than
         # reporting the real cause. A remote-code tokenizer that renders chats
         # itself (Qwen4's reference tokenizer) counts as having one.
-        if not has_usable_template(self.chat_tokenizer):
+        # Continued pretraining reads raw text and never renders a chat, so a
+        # base model without a template is exactly what it is for.
+        if self.config.get("method", "sft") != "cpt" \
+                and not has_usable_template(self.chat_tokenizer):
             raise ValueError(
                 "Tokenizer for model '{}' has no chat template and none was "
                 "provided via config 'chat_template'. Set 'chat_template' to one of "
@@ -1797,6 +1815,11 @@ class TrainModel:
             for key in ("num_generations", "max_completion_length"):
                 if self.config.get(key) is not None:
                     sft_params[key] = int(self.config[key])
+            for key, value in rl_options(self.config, n_rewards=len(reward_fns)).items():
+                if key in passthrough and passthrough[key] != value:
+                    raise ValueError(f"{key} is set both as a top-level key and in "
+                                     f"training_arguments; keep one.")
+                sft_params[key] = value
         if spec.get("needs_teacher") and self.config.get("max_completion_length") is not None:
             sft_params["max_completion_length"] = int(self.config["max_completion_length"])
 

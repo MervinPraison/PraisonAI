@@ -5,8 +5,11 @@
 ### Changes
 - `praisonai-train llm` now refuses `push_to_hub: true`, because it uploads every training checkpoint (training_args.bin, local paths) without the personal-info check. Use `huggingface_save: true` with `hf_model_name` (pushed through the check), or set `allow_personal_info: true` / `--allow-personal-info` to push anyway.
 - Floors raised to `unsloth>=2026.12.5` and `unsloth_zoo>=2026.12.4` (main and Apple Silicon MLX lines); `preflight.FLOORS` follows.
+- When Unsloth fails to import and PyTorch cannot see a GPU, `llm` training, `infer`, and `export` can report a CUDA major-version mismatch between PyTorch and the NVIDIA driver (#7289).
 
 ### New
+- GRPO/RLOO variants are named, checked top-level keys: `loss_type`, `importance_sampling_level`, `epsilon`, `epsilon_high`, `delta`, `scale_rewards`, `reward_weights`, `mask_truncated_completions`, `temperature`, `top_p`. A bad value is refused at config load with the allowed list.
+- `env:` maps UNSLOTH_* flags (other names are refused) and `vllm_standby: true` sets `UNSLOTH_VLLM_STANDBY=1`. They are applied before unsloth is imported, and reach torchrun ranks and `--remote-host` runs.
 - Vision runs forward `float8_training` and `offload_layers` to unsloth like text runs do, and `float8_training` in `model_kwargs` turns the 4-bit default off.
 - `--remote-host` with `num_gpus: N` expects N GPUs on the remote host unless `--remote-gpus` (or `remote.gpus`) says otherwise; before, preflight expected 1 and a short box failed later.
 - LoRA base formats keep their value: `load_in_4bit: nvfp4 | mxfp4 | nf4`, `load_in_8bit: int8` (rotated int8 base), `load_in_fp8: block`. Before, each was read as false and 4-bit stayed on.
