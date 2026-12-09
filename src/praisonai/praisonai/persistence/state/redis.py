@@ -8,6 +8,7 @@ Install: pip install redis
 import json
 import logging
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote
 
 from .base import StateStore
 from ...storage import RedisStorageAdapter
@@ -56,7 +57,7 @@ class RedisStateStore(StateStore):
         # Build URL from components if not provided
         if not url:
             if password:
-                url = f"redis://:{password}@{host}:{port}/{db}"
+                url = f"redis://:{quote(password, safe='')}@{host}:{port}/{db}"
             else:
                 url = f"redis://{host}:{port}/{db}"
         
@@ -78,7 +79,8 @@ class RedisStateStore(StateStore):
         # Mask password in log output
         log_url = url
         if password and "@" in url:
-            log_url = url.replace(f":{password}@", ":****@")
+            for secret in (password, quote(password, safe='')):
+                log_url = log_url.replace(f":{secret}@", ":****@")
         logger.info(f"Connected to Redis at {log_url}")
     
     def _key(self, key: str) -> str:
