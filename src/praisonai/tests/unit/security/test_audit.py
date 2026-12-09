@@ -81,6 +81,27 @@ class TestAuditLogHook:
         assert len(lines) == 3
         os.unlink(log_path)
 
+    @pytest.mark.parametrize("encoded", [False, True])
+    def test_tool_output_redacted_before_truncation(self, tmp_path, encoded):
+        from praisonai.security.audit import AuditLogHook
+        from praisonaiagents.hooks import AfterToolInput
+
+        log_path = tmp_path / "audit.jsonl"
+        hook = AuditLogHook(log_path=str(log_path), include_output=True, max_output_chars=55)
+        output = {"token": "fixture-private-value", "status": "ok", "data": "x" * 100}
+        hook.create_after_tool_hook()(AfterToolInput(
+            session_id="s", cwd=str(tmp_path), event_name="after_tool", timestamp="0",
+            agent_name="a", tool_name="tool", tool_input={}, execution_time_ms=1.0,
+            tool_output=json.dumps(output) if encoded else output,
+        ))
+        hook.close()
+
+        logged = json.loads(log_path.read_text())["tool_output"]
+        assert "***REDACTED***" in logged
+        assert "fixture-private-value" not in logged
+        assert "status" in logged
+        assert len(logged) == 55
+
     def test_log_entry_has_required_fields(self):
         from praisonaiagents.hooks import AfterToolInput
         hook, log_path = self._make()
