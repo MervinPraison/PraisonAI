@@ -544,7 +544,14 @@ def classify_error(error: Exception) -> ErrorCategory:
         return typed
 
     # 2. Fall back to message/regex matching for plain/unknown exceptions.
-    error_text = f"{type(error).__name__} {error}".lower()
+    # Structured SDK errors append run and agent IDs to their display string.
+    # Digits in those IDs are not provider status codes.
+    from ..errors import PraisonAIError
+
+    message = getattr(error, "message", None) if isinstance(error, PraisonAIError) else None
+    if not isinstance(message, str):
+        message = str(error)
+    error_text = f"{type(error).__name__} {message}".lower()
     
     # Check each category's patterns
     for category, patterns in _ERROR_PATTERNS.items():
