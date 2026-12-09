@@ -276,19 +276,73 @@ def _hub_cached(repo_id: str, *, revision=None, cache_dir=None):
         return None
 
 
-def cuda_driver_problem(torch_cuda, driver_cuda, torch_version=None) -> "str | None":
-    """Explain a CUDA major-version mismatch when PyTorch cannot use the GPU."""
+# PyTorch wheel index by GPU generation and driver; the first row that fits
+# wins: (min_compute_cap, min_driver_cuda, index). Mirrors TORCH_INDEX_TABLE in
+# setup/setup_conda_env.sh (a test keeps the two equal). Blackwell (sm_100+)
+# has kernels only in cu128 and newer.
+TORCH_INDEX_TABLE = (
+    ("10.0", "13.0", "cu130"),
+    ("10.0", "12.8", "cu128"),
+    ("0.0", "12.6", "cu126"),
+    ("0.0", "12.4", "cu124"),
+)
+
+
+def pick_torch_index(driver_cuda, compute_cap=None) -> "str | None":
+    """The PyTorch wheel index (e.g. ``cu126``) this driver and GPU run, else None."""
+    if not driver_cuda or not _parse(driver_cuda)[0]:
+        return None
+    cap = _parse(compute_cap or "0.0")
+    driver = _parse(driver_cuda)
+    for row_cap, row_driver, index in TORCH_INDEX_TABLE:
+        if cap >= _parse(row_cap) and driver >= _parse(row_driver):
+            return index
+    return None
+
+
+def cuda_driver_problem(torch_cuda, driver_cuda, torch_version=None,
+                        compute_cap=None) -> "str | None":
+    """Explain a CUDA major-version mismatch when PyTorch cannot use the GPU.
+
+    Names the exact reinstall command for the driver when a matching PyTorch
+    index exists: pip's default resolve takes PyPI's newest torch, which may
+    target a newer CUDA than the driver.
+    """
     torch_major = _parse(torch_cuda or "")[0]
     driver_major = _parse(driver_cuda or "")[0]
     # NVIDIA supports minor-version compatibility within the same major family.
     if not driver_major or torch_major <= driver_major:
         return None
+    index = pick_torch_index(driver_cuda, compute_cap)
+    if index:
+        fix = ("Reinstall PyTorch for this driver: pip install --force-reinstall torch "
+               f"torchvision --index-url https://download.pytorch.org/whl/{index} "
+               f"(or update the driver for CUDA {torch_major}).")
+    else:
+        fix = (f"Update the driver for CUDA {torch_major}, or select a PyTorch wheel that "
+               "supports both the GPU architecture and installed driver. "
+               "See https://pytorch.org/get-started/previous-versions/.")
     return (
         f"This PyTorch ({torch_version or 'installed'}) is built for CUDA {torch_cuda}, but the "
-        f"NVIDIA driver reports CUDA {driver_cuda}. Update the driver for CUDA {torch_major}, "
-        "or select a PyTorch wheel that supports both the GPU architecture and installed driver. "
-        "See https://pytorch.org/get-started/previous-versions/."
+        f"NVIDIA driver reports CUDA {driver_cuda}, so torch.cuda.is_available() is False. "
+        + fix
     )
+
+
+def _nvidia_compute_cap(smi, run) -> "str | None":
+    """The first GPU's compute capability (e.g. ``8.6``) from nvidia-smi, else None."""
+    import re
+    import subprocess
+
+    try:
+        out = run([smi, "--query-gpu=compute_cap", "--format=csv,noheader"],
+                  capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.debug("nvidia-smi compute_cap query failed: %s", exc)
+        return None
+    found = re.match(r"\s*([0-9]+\.[0-9]+)\s*$", (out.stdout or "").splitlines()[0]
+                     if out.returncode == 0 and out.stdout else "")
+    return found.group(1) if found else None
 
 
 def torch_driver_problem(which=None, run=None) -> "str | None":
@@ -325,7 +379,8 @@ def torch_driver_problem(which=None, run=None) -> "str | None":
     found = re.search(r"CUDA Version:\s*([0-9]+\.[0-9]+)", out.stdout or "")
     if out.returncode != 0 or not found:
         return None
-    return cuda_driver_problem(torch_cuda, found.group(1), getattr(torch, "__version__", None))
+    return cuda_driver_problem(torch_cuda, found.group(1), getattr(torch, "__version__", None),
+                               compute_cap=_nvidia_compute_cap(smi, run or subprocess.run))
 
 
 def cuda_arch_problem(capability, arch_list, torch_version=None) -> "str | None":

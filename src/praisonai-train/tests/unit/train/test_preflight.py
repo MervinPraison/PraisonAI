@@ -424,7 +424,52 @@ def test_training_accepts_a_torch_with_kernels_for_the_gpu(monkeypatch):
 def test_a_torch_newer_than_the_driver_is_reported(driver):
     msg = pf.cuda_driver_problem("13.0", driver, torch_version="2.14.1+cu130")
     assert msg and "2.14.1+cu130" in msg and f"CUDA {driver}" in msg
-    assert "GPU architecture" in msg
+    assert "--index-url https://download.pytorch.org/whl/cu12" in msg
+
+
+@pytest.mark.parametrize("driver,cap,index", [
+    ("12.6", None, "cu126"), ("12.9", "8.6", "cu126"), ("12.4", "8.0", "cu124"),
+    ("12.8", "12.0", "cu128"), ("13.0", "10.0", "cu130"), ("13.0", "9.0", "cu126"),
+])
+def test_the_reinstall_command_targets_the_driver_and_gpu(driver, cap, index):
+    """pip's default resolve takes PyPI's newest torch (cu130); the message names
+    the index this driver runs, Blackwell only on cu128 or newer."""
+    assert pf.pick_torch_index(driver, cap) == index
+    msg = pf.cuda_driver_problem("13.1" if driver == "13.0" else "13.0", driver, compute_cap=cap)
+    if driver.startswith("12"):
+        assert f"--index-url https://download.pytorch.org/whl/{index}" in msg
+        assert "--force-reinstall torch torchvision" in msg
+
+
+@pytest.mark.parametrize("driver", ["12.2", "11.8", None, "unknown"])
+def test_no_index_fits_an_older_or_unknown_driver(driver):
+    assert pf.pick_torch_index(driver) is None
+
+
+def test_a_driver_with_no_matching_wheel_keeps_the_generic_advice():
+    msg = pf.cuda_driver_problem("13.0", "12.2")
+    assert "GPU architecture" in msg and "--index-url" not in msg
+
+
+def test_the_python_table_matches_the_installer_table():
+    """setup_conda_env.sh and the runtime advice must pick the same wheel."""
+    block = re.search(r'TORCH_INDEX_TABLE="\n(.*?)\n"', SETUP_SH.read_text(), re.S).group(1)
+    rows = tuple(tuple(line.split()) for line in block.splitlines() if line.strip())
+    assert rows == pf.TORCH_INDEX_TABLE
+
+
+def test_the_probe_passes_the_gpu_compute_capability(monkeypatch):
+    import subprocess
+
+    _fake_torch(monkeypatch, "13.0", available=False)
+
+    def run(cmd, **kw):
+        out = ("12.0\n" if "--query-gpu=compute_cap" in cmd
+               else "| Driver Version: 570.00  CUDA Version: 12.8 |\n")
+        return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+    msg = pf.torch_driver_problem(which=lambda n: "/usr/bin/" + n, run=run)
+    assert msg and "whl/cu128" in msg
 
 
 @pytest.mark.parametrize("torch_cuda,driver", [
