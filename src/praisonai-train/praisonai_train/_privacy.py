@@ -87,3 +87,56 @@ def check_folder(folder: str, config: Mapping) -> dict[str, bytes]:
         raise PersonalInfoError("Not pushed: personal information in " + ", ".join(found[:10]) +
                                 ". Remove it, or set allow_personal_info: true to push anyway.")
     return staged
+
+
+_GGUF_SIZES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+
+
+def gguf_metadata(path: str) -> list[tuple[str, str]]:
+    """String metadata of a GGUF (``tokenizer.*`` vocab left out); unreadable -> ValueError."""
+    import struct
+    out: list[tuple[str, str]] = []
+    with open(path, "rb") as fh:
+        def unpack(fmt):
+            data = fh.read(struct.calcsize(fmt))
+            if len(data) != struct.calcsize(fmt):
+                raise ValueError("GGUF file ends early")
+            return struct.unpack(fmt, data)
+
+        def text():
+            return fh.read(unpack("<Q")[0]).decode("utf-8", "replace")
+
+        def value(kind, key, keep):
+            if kind == 8:
+                v = text()
+                out.extend([(key, v)] if keep else [])
+            elif kind == 9:
+                item, n = unpack("<IQ")
+                fh.seek(_GGUF_SIZES.get(item, 0) * n, 1)  # fixed-size items: skipped
+                for _ in range(0 if item in _GGUF_SIZES else n):  # strings, nested arrays: walked
+                    value(item, key, keep)
+            elif kind in _GGUF_SIZES:
+                fh.seek(_GGUF_SIZES[kind], 1)
+            else:
+                raise ValueError(f"unknown GGUF value type {kind} for {key}")
+
+        if fh.read(4) != b"GGUF":
+            raise ValueError("not a GGUF file")
+        for _ in range(unpack("<IQQ")[2]):
+            key = text()
+            value(unpack("<I")[0], key, not key.startswith("tokenizer."))
+    return out
+
+
+def check_gguf(path: str, config: Mapping) -> None:
+    """Refuse a GGUF whose metadata (not its vocab) holds personal information."""
+    meta, found = [], []
+    try:
+        meta = gguf_metadata(path)
+    except (ValueError, OSError) as exc:  # unreadable: refuse, never pass unchecked
+        found = [f"{os.path.basename(path)} (could not read GGUF metadata: {exc})"]
+    found += [f"{os.path.basename(path)} {key} ({kind})" for key, value in meta
+              for _n, kind in leaks(value)]
+    if found and not allowed(config):
+        raise PersonalInfoError("Not pushed: personal information in " + ", ".join(found[:10]) +
+                                ". Remove it, or set allow_personal_info: true to push anyway.")
