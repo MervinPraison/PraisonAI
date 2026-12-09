@@ -29,8 +29,8 @@ llm = [
     # praisonai-code nor the praisonai wrapper: Tier 2 packages depend only on
     # praisonaiagents.
     # Floors = unsloth 2026.12.5's own lower bounds (its requires_dist), the
-    # release the Qwen3.5 / Qwen4 FastModel path was proven on. preflight.FLOORS
-    # mirrors every floor here and a test keeps them equal. No upper bounds:
+    # release the Qwen3.5 / Qwen4 FastModel path was proven on. Tests keep these
+    # floors in sync with preflight.py and the conda installer. No upper bounds:
     # unsloth carries its own (trl<=1.15, transformers<=5.17, datasets<5, torch<2.15), and
     # copying them here would block a deliberate `--no-deps` install of
     # transformers>=5.26, which qwen4_moe needs.
@@ -45,6 +45,7 @@ llm = [
     "bitsandbytes>=0.45.5,!=0.46.0,!=0.48.0",
     "datasets>=3.4.1",
     "sentencepiece>=0.2.0",
+    "gguf>=0.10.0",             # unsloth refuses `gguf_file` without it
     "protobuf",
     # hf_transfer dropped: huggingface_hub 1.x ignores it (hf_xet replaced it),
     # and unsloth still installs it for older hubs.
