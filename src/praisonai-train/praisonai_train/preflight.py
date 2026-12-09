@@ -35,6 +35,7 @@ FLOORS = {
     "bitsandbytes": "0.45.5",
     "datasets": "3.4.1",
     "sentencepiece": "0.2.0",
+    "gguf": "0.10.0",
     "huggingface_hub": "0.34.0",
 }
 

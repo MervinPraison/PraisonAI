@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Changes
+- The `[llm]` extra now installs `gguf>=0.10.0`; unsloth refuses `gguf_file` without it, and `preflight.FLOORS` checks it.
 - `praisonai-train llm` now refuses `push_to_hub: true`, because it uploads every training checkpoint (training_args.bin, local paths) without the personal-info check. Use `huggingface_save: true` with `hf_model_name` (pushed through the check), or set `allow_personal_info: true` / `--allow-personal-info` to push anyway.
 - Floors raised to `unsloth>=2026.12.5` and `unsloth_zoo>=2026.12.4` (main and Apple Silicon MLX lines); `preflight.FLOORS` follows.
 - When Unsloth fails to import and PyTorch cannot see a GPU, `llm` training, `infer`, and `export` can report a CUDA major-version mismatch between PyTorch and the NVIDIA driver (#7289).

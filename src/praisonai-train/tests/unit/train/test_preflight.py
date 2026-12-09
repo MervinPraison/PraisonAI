@@ -61,6 +61,11 @@ def test_the_floors_match_pyproject():
     assert floors == _declared_floors()
 
 
+def test_gguf_is_in_the_llm_extra():
+    """`gguf_file` makes unsloth refuse to load without the `gguf` package."""
+    assert _declared_floors().get("gguf") == "0.10.0"
+
+
 # unsloth 2026.12.5's own lower bounds (pypi.org/pypi/unsloth/2026.12.5/json,
 # requires_dist). Our floor may be higher (torch), never lower: below it pip
 # would build an environment unsloth refuses at import.

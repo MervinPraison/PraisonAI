@@ -45,6 +45,7 @@ llm = [
     "bitsandbytes>=0.45.5,!=0.46.0,!=0.48.0",
     "datasets>=3.4.1",
     "sentencepiece>=0.2.0",
+    "gguf>=0.10.0",             # unsloth refuses `gguf_file` without it
     "protobuf",
     # hf_transfer dropped: huggingface_hub 1.x ignores it (hf_xet replaced it),
     # and unsloth still installs it for older hubs.
