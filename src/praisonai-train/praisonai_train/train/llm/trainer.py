@@ -753,6 +753,19 @@ def tokenize_function(examples, hf_tokenizer, max_length):
     )
     return {key: value.tolist() for key, value in tokenized.items()}
 
+def cpt_embedding_note(config):
+    """The NOTE for LoRA continued pretraining that leaves the embeddings frozen.
+
+    A full fine-tune trains every weight, embeddings included, so it gets none.
+    """
+    if str(config.get("full_finetuning")).strip().lower() in ("true", "1", "yes", "on"):
+        return None
+    if config.get("modules_to_save"):
+        return None
+    return ("NOTE: method: cpt without modules_to_save trains no embeddings. "
+            "Set modules_to_save: [embed_tokens, lm_head] to adapt the vocabulary.")
+
+
 def method_trainer_kwargs(spec, config):
     """Trainer arguments a method needs besides model, data and args."""
     extra = {}
@@ -1867,10 +1880,9 @@ class TrainModel:
             lr = float(sft_params.get("learning_rate", 2e-4))
             sft_params["embedding_learning_rate"] = float(
                 self.config.get("embedding_learning_rate", lr / 10))
-            if not self.config.get("modules_to_save"):
-                print("NOTE: method: cpt without modules_to_save trains no "
-                      "embeddings. Set modules_to_save: [embed_tokens, lm_head] "
-                      "to adapt the vocabulary.")
+            note = cpt_embedding_note(self.config)
+            if note:
+                print(note)
 
         if method not in ("sft", "cpt"):
             # SFT-only fields are not on a preference config and would be
