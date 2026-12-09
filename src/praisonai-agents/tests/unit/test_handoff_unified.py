@@ -286,6 +286,28 @@ class TestHandoff:
         
         assert h.tool_name == "transfer_to_billing_agent"
     
+    @pytest.mark.parametrize("as_tool", [False, True])
+    def test_default_tool_names_keep_valid_names_and_distinguish_lossy_names(self, as_tool):
+        import re
+        from praisonaiagents import Agent
+
+        def tool_name(name):
+            agent = Agent(name=name, instructions="help")
+            return (agent.as_tool() if as_tool else Handoff(agent=agent)).tool_name
+
+        prefix = "invoke_" if as_tool else "transfer_to_"
+        assert tool_name("_Support  Bot_") == f"{prefix}_support__bot_"
+        assert tool_name("Code-Writer") == f"{prefix}{'code_writer' if as_tool else 'code-writer'}"
+        for first, second in [
+            ("고객 지원", "결제 지원"),
+            ("Sales/EU", "Sales_EU"),
+            ("!", "?"),
+            ("a" * 70 + "1", "a" * 70 + "2"),
+        ]:
+            first_name, second_name = tool_name(first), tool_name(second)
+            assert first_name != second_name
+            assert all(re.fullmatch(r"[a-z0-9_-]{1,64}", name) for name in (first_name, second_name))
+
     def test_tool_name_override(self):
         """Test tool name override."""
         mock_agent = Mock()
