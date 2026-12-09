@@ -400,7 +400,8 @@ def _validate(monkeypatch, cap, arches):
     monkeypatch.setattr("praisonai_train.preflight.environment_problems", lambda *a, **k: [])
     obj = trainer_mod.TrainModel.__new__(trainer_mod.TrainModel)
     obj.config = {"model_name": "unsloth/Qwen3-0.6B", "max_seq_length": 512,
-                  "dataset": [{"name": "x"}], "huggingface_save": False}
+                  "dataset": [{"name": "x"}], "huggingface_save": False,
+                  "backend": "cuda"}  # pinned: auto resolves to mlx on an Apple Silicon host
     obj.validate_config()
 
 
