@@ -201,3 +201,37 @@ def test_durable_cli_refuses_project_with_active_run(env):
     result = runner.invoke(run_cmd.app, ["--resume", "last", "--no-save"])
     assert result.exit_code == 0, result.output
     assert env.captured["prompt"] == "in progress"
+
+
+@pytest.mark.parametrize("option", [["--continue"], ["--session", "prior"], ["--pick"], ["--fork"]])
+def test_durable_cli_rejects_session_continuation(env, option):
+    result = CliRunner().invoke(run_cmd.app, ["--durable", *option, "hi"])
+
+    assert result.exit_code == 1, result.output
+    assert "session continuation" in result.output
+    assert not env.captured
+
+
+def test_resume_does_not_cross_working_directories(env, monkeypatch, tmp_path):
+    monkeypatch.setattr("praisonai_code.cli.utils.project.get_project_id", lambda: "same-project")
+    _seed([("crashed-run", "recorded prompt", False)])
+    other = tmp_path / "subdir"
+    other.mkdir()
+    monkeypatch.chdir(other)
+
+    result = CliRunner().invoke(run_cmd.app, ["--resume", "last"])
+
+    assert result.exit_code == 1, result.output
+    assert "No interrupted durable run" in result.output
+    assert not env.captured
+
+
+def test_resume_preserves_structured_stdout(env, monkeypatch):
+    _seed([("crashed-run", "recorded prompt", False)])
+    monkeypatch.setattr(run_cmd, "_run_prompt", lambda *a, **kw: print('{"result":"ok"}'))
+
+    result = CliRunner().invoke(run_cmd.app, ["--resume", "last", "--output", "json"])
+
+    assert result.exit_code == 0, result.output
+    assert "Resuming interrupted run" not in result.output
+    assert result.output.strip().endswith('{"result":"ok"}')

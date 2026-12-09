@@ -1083,12 +1083,18 @@ def _auto_checkpoint(label: str, *, no_checkpoint: bool, workspace_dir: Optional
 
 
 def _durable_journal_path() -> str:
-    """Project-scoped run journal, so ``--resume`` never picks another project's run."""
+    """Scope replay to the original checkout and working directory."""
+    import hashlib
+    import os
+    from pathlib import Path
+
     from praisonaiagents.paths import get_runs_dir
 
     from ..utils.project import get_project_id
 
-    return str(get_runs_dir() / "projects" / get_project_id() / "journal.db")
+    cwd = os.path.normcase(str(Path.cwd().resolve()))
+    workspace = hashlib.sha256(os.fsencode(cwd)).hexdigest()[:24]
+    return str(get_runs_dir() / "projects" / get_project_id() / workspace / "journal.db")
 
 
 def _resolve_resume_run(ref: str) -> tuple:
@@ -1104,7 +1110,7 @@ def _resolve_resume_run(ref: str) -> tuple:
         journal.close()
     if meta is None or not meta.task:
         get_output_controller().print_error(
-            f"No interrupted durable run found for '{ref}' in this project. "
+            f"No interrupted durable run found for '{ref}' from this working directory. "
             "Only runs started with --durable can be resumed."
         )
         raise typer.Exit(1)
@@ -1517,7 +1523,7 @@ def run_main(
     revert: Optional[str] = typer.Option(None, "--revert", help="Revert files + conversation together to a prior turn ('last' or N), showing the diff first, and exit", flag_value="last", is_flag=False),
     # Durable run journal / crash-safe resume of an interrupted turn.
     durable: bool = typer.Option(False, "--durable", help="Journal each tool step so an interrupted run can be resumed with --resume"),
-    resume: Optional[str] = typer.Option(None, "--resume", help="Resume an interrupted --durable run in this project ('last' or a run id) from its last completed step. Re-pass the same --tools/--mcp flags."),
+    resume: Optional[str] = typer.Option(None, "--resume", help="Resume an interrupted --durable run from this working directory ('last' or a run id) from its last completed step. Re-pass the same --tools/--mcp flags."),
     # Warm-runtime live session: tag this run so other terminals can `attach`.
     attach: Optional[str] = typer.Option(None, "--attach", help="Run on the warm runtime under this session id so other terminals can observe it via `praisonai attach <id>`"),
     # Per-run git-worktree isolation: run on a fresh branch/worktree.
@@ -1595,6 +1601,9 @@ def run_main(
                 "(not with --agent, --command, --profile, --image, --attach, --worktree or a YAML file)"
             )
             raise typer.Exit(1)
+        if continue_session or session or pick or fork:
+            output.print_error("--durable/--resume cannot be combined with session continuation.")
+            raise typer.Exit(1)
         if resume is not None and target:
             output.print_error("--resume uses the recorded prompt. Remove the prompt argument.")
             raise typer.Exit(1)
@@ -1616,7 +1625,6 @@ def run_main(
         if resume is not None:
             resume_run_id, target = _resolve_resume_run(resume)
             durable = True
-            output.print_info(f"Resuming interrupted run: {resume_run_id}")
 
     # Resolve --append-system-prompt (literal text or @file) and export it so
     # every downstream agent-construction path appends it to the system prompt.
