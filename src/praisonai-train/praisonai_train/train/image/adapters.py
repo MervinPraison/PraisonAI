@@ -258,6 +258,20 @@ class QwenImageAdapter(FlowTransformerAdapter):
         return unpack_latents(out, h, w).unsqueeze(2)
 
 
+def require_pipeline_class(adapter) -> None:
+    """Refuse up front when the installed diffusers lacks the pipeline class an adapter
+    needs (``pipeline_class``, set only by families newer than the ``[image]`` extra's
+    diffusers floor), instead of failing inside ``from_pretrained``."""
+    name = getattr(adapter, "pipeline_class", None)
+    if not name:
+        return
+    import diffusers
+    if not hasattr(diffusers, name):
+        raise RuntimeError(f"{type(adapter).__name__} needs {name}, which is in diffusers>=0.43.0 "
+                           f"(installed {getattr(diffusers, '__version__', 'unknown')}). "
+                           "Upgrade: pip install -U diffusers")
+
+
 class QwenImage21Adapter(QwenImageAdapter):
     """Qwen-Image-2.1: a Qwen3-VL prompt encoder, a 16x VAE and a single-stream
     transformer that reads the latents unpatched, one token per latent pixel (so no
@@ -265,6 +279,7 @@ class QwenImage21Adapter(QwenImageAdapter):
     (none for text-to-image) followed by one slot per 2x2 group of latent tokens."""
 
     eval_steps = 40  # the pipeline's own default
+    pipeline_class = "QwenImage21Pipeline"
 
     def encode(self, pipe, prompts, size):
         import torch
@@ -308,6 +323,7 @@ class ZImageAdapter(FlowTransformerAdapter):
     distilled: the pipeline's own example samples 8 steps with guidance 0."""
 
     timestep_scale = 1.0
+    pipeline_class = "ZImagePipeline"
     eval_steps = 8
     sample_kwargs = {"guidance_scale": 0.0}
 
