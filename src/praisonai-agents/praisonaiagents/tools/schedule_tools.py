@@ -119,6 +119,7 @@ def schedule_add(
         schedule: When to run. Accepted formats:
             - "hourly", "daily"
             - "*/30m", "*/6h", "*/10s"  (interval)
+            - "every 5 minutes", "every 2 days"  (interval)
             - "cron:0 7 * * *"          (cron expression)
             - "at:2026-03-01T09:00:00"  (one-shot ISO timestamp)
             - "in 20 minutes"           (relative one-shot)

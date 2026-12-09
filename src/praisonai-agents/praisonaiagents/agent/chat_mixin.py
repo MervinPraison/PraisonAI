@@ -210,15 +210,17 @@ _run_stops = contextvars.ContextVar("praisonai_run_stops", default=())
 
 
 @contextlib.contextmanager
-def _stop_scope():
-    """Yield an Event that stops every turn started in this block; set on exit."""
-    stop = threading.Event()
+def _stop_scope(stop=None):
+    """Bind a stop event to this block. A caller-supplied event owns its lifetime."""
+    owned = stop is None
+    if owned:
+        stop = threading.Event()
     token = _run_stops.set(_run_stops.get() + (stop,))
     try:
         yield stop
     finally:
-        # Anything still running after the block has been abandoned by its caller.
-        stop.set()
+        if owned:
+            stop.set()
         _run_stops.reset(token)
 
 
