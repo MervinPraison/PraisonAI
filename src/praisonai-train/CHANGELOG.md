@@ -6,6 +6,7 @@
 - Floors raised to `unsloth>=2026.12.5` and `unsloth_zoo>=2026.12.4` (main and Apple Silicon MLX lines); `preflight.FLOORS` follows.
 
 ### New
+- LoRA base formats keep their value: `load_in_4bit: nvfp4 | mxfp4 | nf4`, `load_in_8bit: int8` (rotated int8 base), `load_in_fp8: block`. Before, each was read as false and 4-bit stayed on.
 - `float8_training` (`true`, `int8`, `fp8_lora`, ...) and `offload_layers` (`auto` or a number) reach unsloth's loader as written; `offload_layers` also reaches `get_peft_model`. `float8_training` turns the 4-bit default off.
 
 ## 0.2.15

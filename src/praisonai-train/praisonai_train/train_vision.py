@@ -22,7 +22,7 @@ import json
 
 from praisonai_train.train import _st_common as common, vision_data
 from praisonai_train.train.llm.model_compat import (
-    OTHER_PRECISIONS, accepted_params, chat_template_kwargs, default_load_in_4bit,
+    OTHER_PRECISIONS, accepted_params, chat_template_kwargs, default_load_in_4bit, precision_value,
     derive_response_markers, passthrough_kwargs,
 )
 
@@ -230,7 +230,7 @@ class TrainVisionModel:
         )
         for key in OTHER_PRECISIONS:
             if view.get(key) is not None:
-                kwargs[key] = self._flag(view[key])
+                kwargs[key] = precision_value(key, view[key], self._flag)
         dtype_cfg = cfg.get("dtype")
         if isinstance(dtype_cfg, str) and dtype_cfg.strip():
             kwargs["dtype"] = getattr(torch, dtype_cfg.strip())
