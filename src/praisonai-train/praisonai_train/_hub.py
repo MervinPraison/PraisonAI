@@ -136,9 +136,19 @@ def push_merged(model, saver, repo, config, **save_kw):
     from praisonai_train.train._st_common import push_folder
     base = config.get("output_dir") or "."
     os.makedirs(base, exist_ok=True)
+    import glob
+    import shutil
     with tempfile.TemporaryDirectory(dir=base) as tmp, hf_push_errors(repo):
-        model.save_pretrained_merged(tmp, saver, **save_kw)
-        push_folder(tmp, repo, {**config, "hf_private": _is_private(config.get("hf_private"))})
+        try:
+            model.save_pretrained_merged(tmp, saver, **save_kw)
+            # A compressed save_method (fp8, mxfp4, nvfp4, ...) keeps the 16-bit merge in
+            # tmp and writes the quantized copy beside it as "<tmp>-<suffix>": push that one.
+            siblings = [d for d in glob.glob(f"{glob.escape(tmp)}-*") if os.path.isdir(d)]
+            folder = siblings[0] if len(siblings) == 1 else tmp
+            push_folder(folder, repo, {**config, "hf_private": _is_private(config.get("hf_private"))})
+        finally:
+            for d in glob.glob(f"{glob.escape(tmp)}-*"):
+                shutil.rmtree(d, ignore_errors=True)
 
 
 def upload_ggufs(paths, repo, config):

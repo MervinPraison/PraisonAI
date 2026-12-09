@@ -20,6 +20,9 @@
 - `float8_training` (`true`, `int8`, `fp8_lora`, ...) and `offload_layers` (`auto` or a number) reach unsloth's loader as written; `offload_layers` also reaches `get_peft_model`. `float8_training` turns the 4-bit default off.
 - Opt in to a bounded preview of actual SFT labels during training with `--preview-tokens` or `preview_tokens: true`.
 
+### Fixes
+- A Hub push with a compressed `save_method` (`fp8`, `mxfp4`, `nvfp4`, `mxfp8`, ...) uploads the quantized copy unsloth writes beside the merge, not the 16-bit merge, and the copy is no longer left in `output_dir`.
+
 ## 0.2.15
 
 ### New

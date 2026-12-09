@@ -117,3 +117,25 @@ def test_llm_cli_takes_allow_personal_info(tmp_path):
     from .test_llm_cli_flags import _dry
     assert _dry(["data.jsonl", "--allow-personal-info"])["allow_personal_info"] is True
     assert "allow_personal_info" not in _dry(["data.jsonl"])
+
+
+class _Compressed(_Merged):
+    """unsloth's compressed save_method: the 16-bit merge at target, the quantized
+    copy in a sibling ``<target>-<suffix>`` (save.py: sibling = f"{save_directory}-{suffix}")."""
+
+    def save_pretrained_merged(self, target, saver, **kw):
+        super().save_pretrained_merged(target, saver, **kw)
+        sibling = f"{target}-mxfp4"
+        os.makedirs(sibling)
+        with open(os.path.join(sibling, "model.safetensors"), "wb") as fh:
+            fh.write(b"mxfp4 weights")
+        with open(os.path.join(sibling, "config.json"), "w") as fh:
+            json.dump({"_name_or_path": os.path.expanduser("~/models/base")}, fh)
+
+
+def test_push_merged_uploads_the_compressed_copy_and_removes_it(tmp_path, hub):
+    model, before = _Compressed(), set(os.listdir(tmp_path))
+    _hub.push_merged(model, None, "me/m", {"output_dir": str(tmp_path)}, save_method="mxfp4")
+    assert hub["model.safetensors"] == b"mxfp4 weights"  # what save_method asked for
+    assert b"/models/base" not in hub["config.json"]     # still through the guard
+    assert set(os.listdir(tmp_path)) == before           # no sibling left in output_dir
