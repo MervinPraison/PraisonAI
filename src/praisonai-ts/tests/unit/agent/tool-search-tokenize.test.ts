@@ -27,6 +27,21 @@ describe('searchCatalog with non-Latin descriptions', () => {
     expect(results[0].name).toBe(expected);
   });
 
+  it('normalizes partial matches in the substring fallback', () => {
+    const results = searchCatalog([tool('book_table', 'Réserver une table au café')], 'fe\u0301');
+    expect(results.map(({ name }) => name)).toEqual(['book_table']);
+  });
+
+  it('keeps distinctive terms ranked when descriptions share common bigrams', () => {
+    const tools = [
+      tool('exchange', '환율을 조회합니다'),
+      tool('weather', '날씨를 조회합니다'),
+      tool('news', '뉴스를 조회합니다'),
+    ];
+    const results = searchCatalog(tools, 'weather 조회합니다');
+    expect(results[0]?.name).toBe('weather');
+  });
+
   it('keeps ASCII matching', () => {
     const results = searchCatalog(
       [
