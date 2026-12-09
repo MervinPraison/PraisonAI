@@ -13,6 +13,13 @@
 - When the installed TRL distillation config lacks `max_length`, training explains that `max_seq_length` does not cap the sequence and that `max_completion_length` bounds the student's answers.
 
 ### New
+- Generate model cards by default for saved models across the training tasks. Cards include the base model, dataset, method, hyperparameters and available run facts, evaluation limits, samples and licensing information. Use `model_card: off` to disable generation or set a path to supply your own card (#7252, #7263, #7266, #7272).
+- Checked Hub uploads scrub cards and configuration files, exclude `training_args.bin`, and flag personal information in other text files and GGUF metadata. This covers task trainers, merged text and vision models, GGUF exports and model cards. `allow_personal_info: true` or `--allow-personal-info` permits uploads that would otherwise be blocked. The explicit `push_to_hub` checkpoint path can upload `training_args.bin` when this override is enabled (#7268, #7275, #7280).
+- Image LoRA for Z-Image (Turbo) and Qwen-Image-2.1 (`image_family: z-image | qwen-image-2.1`); both need `diffusers>=0.43.0` and are refused up front on an older one (#7264, #7279).
+- Qwen4: `reasoning_effort` is checked against the chat encoder's values (`xhigh`, `high`, `low`, `off`) before training; the Qwen4-35B-A3B MTP drafter is known and Qwen4 serves with 3 draft tokens on one GPU (#7253, #7256).
+- Image eval can add `subject_fidelity` (DINOv2) to eval.json (#7250).
+- TTS eval keeps the base and tuned clips with an index, and scores 30 ASR samples by default (#7251).
+- Continue training your own LoRA: `model_name` may be an earlier run's adapter folder; training continues that adapter with its own LoRA settings and says which config keys it ignored (#7314).
 - GRPO/RLOO variants are named, checked top-level keys: `loss_type`, `importance_sampling_level`, `epsilon`, `epsilon_high`, `delta`, `scale_rewards`, `reward_weights`, `mask_truncated_completions`, `temperature`, `top_p`. A bad value is refused at config load with the allowed list.
 - `env:` maps UNSLOTH_* flags (other names are refused) and `vllm_standby: true` sets `UNSLOTH_VLLM_STANDBY=1`. They are applied before unsloth is imported, and reach torchrun ranks and `--remote-host` runs.
 - A mixture-of-experts model trains 16-bit LoRA when 4-bit was only the default (a NOTE says so). An explicit `load_in_4bit: true` is kept, with a warning.
@@ -26,6 +33,12 @@
 - Opt in to a bounded preview of actual SFT labels during training with `--preview-tokens` or `preview_tokens: true`.
 
 ### Fixes
+- `method: cpt` runs on a base model that has no chat template (#7310).
+- `num_gpus: 2` on a dense text model no longer crashes in DDP: `ddp_find_unused_parameters` defaults to false there (#7318).
+- `--remote-python ~/venv/bin/python` works: a leading `~/` expands on the remote host (#7319).
+- `env:` flags are checked before local and remote setup, and GRPO/RLOO option values must be finite (#7315, #7317).
+- The image trainer caches latents a batch at a time instead of holding every full-size pixel tensor (a 5,000-image set no longer runs out of memory before training) (#7257).
+- Image trainer progress lines are flushed, so a `nohup` log updates live (#7249).
 - A Hub push with a compressed `save_method` (`fp8`, `mxfp4`, `nvfp4`, `mxfp8`, ...) uploads the quantized copy unsloth writes beside the merge, not the 16-bit merge, and the copy is no longer left in `output_dir`.
 - Full continued pretraining (`method: cpt`, `full_finetuning: true`) skips the LoRA-only note about frozen embeddings.
 
