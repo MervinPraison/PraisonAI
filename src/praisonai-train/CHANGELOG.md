@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Changes
+- GGUF export sets `VIRTUAL_ENV` to the running venv or conda env for the export call only, so unsloth's `uv pip install gguf ...` no longer stops with "No virtual environment found" in a `uv venv`. A system Python without pip and without the converter packages is refused up front with their names.
 - The `[llm]` extra and conda installer include `gguf>=0.10.0`. Loading a `gguf_file` checks that requirement before asking Unsloth to load the model.
 - The model card no longer prints "? training rows, ? held-out rows" when the run does not know the counts (text LLM runs); it names the dataset and stops.
 - A finished `llm --remote-host` run prints the `praisonai-train remote fetch ...` command that brings the saved folder back.

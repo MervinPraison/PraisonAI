@@ -174,7 +174,9 @@ def push_gguf(model, saver, repo, config, **save_kw):
     os.makedirs(base, exist_ok=True)
     tmp = tempfile.mkdtemp(dir=base)
     try:
-        model.save_pretrained_gguf(tmp, saver, **save_kw)
+        from praisonai_train._uv_env import gguf_export_environment
+        with gguf_export_environment():
+            model.save_pretrained_gguf(tmp, saver, **save_kw)
         found = [os.path.join(d, f) for d in (tmp, f"{tmp}_gguf") if os.path.isdir(d) for f in sorted(
             os.listdir(d)) if (f.endswith(".gguf") and "intermediate" not in f) or f == "Modelfile"]
         if not any(p.endswith(".gguf") for p in found):

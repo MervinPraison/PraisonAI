@@ -675,11 +675,13 @@ class TrainVisionModel:
                   quantization_method=self.config.get("quantization_method", "q4_k_m"))
 
     def save_model_gguf(self):
-        self.model.save_pretrained_gguf(
-            self.config["hf_model_name"],
-            self.hf_tokenizer,
-            quantization_method="q4_k_m"
-        )
+        from praisonai_train._uv_env import gguf_export_environment
+        with gguf_export_environment():
+            self.model.save_pretrained_gguf(
+                self.config["hf_model_name"],
+                self.hf_tokenizer,
+                quantization_method="q4_k_m"
+            )
 
     def prepare_modelfile_content(self):
         return build_vision_modelfile(

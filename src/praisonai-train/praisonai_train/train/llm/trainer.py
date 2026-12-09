@@ -2475,7 +2475,9 @@ class TrainModel:
             return self._save_gguf_direct(target)
         kwargs = self._gguf_save_kwargs(route)
         kwargs.pop("imatrix_file", None)  # save_model_gguf never passed it
-        out = self.model.save_pretrained_gguf(target, self._saver(), **kwargs)
+        from praisonai_train._uv_env import gguf_export_environment
+        with gguf_export_environment():
+            out = self.model.save_pretrained_gguf(target, self._saver(), **kwargs)
         return out if route == "lora" else None
 
     def _unsloth_modelfile(self, output_model):
