@@ -91,7 +91,7 @@ def train_llm(
         help="Print the resolved config and exit, without training."),
     preview_tokens: bool = typer.Option(
         False, "--preview-tokens",
-        help="Print one decoded training sample with masked (-100) spans marked."),
+        help="Print a decoded SFT sample with masked (-100) spans marked during training."),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Verbose output"),
 ):
     """
@@ -415,11 +415,6 @@ def _print_resolved_config(config_path, overrides, remote_overrides=None):
     if overrides:
         typer.echo(f"\n# {len(overrides)} value(s) came from flags: "
                    f"{', '.join(sorted(overrides))}")
-    local = _local_dataset_in(resolved)
-    if local and resolved.get("model_name"):
-        from praisonai_train.train.llm.token_preview import dry_run_preview
-        typer.echo("\n# token preview (first sample; [[-100: ...]] is masked):\n"
-                   + dry_run_preview(resolved, local))
 
 
 def _materialize_config(resolved):

@@ -1812,12 +1812,10 @@ class TrainModel:
                 trainer, instruction_part=instruction_part, response_part=response_part)
             _debug(f"DEBUG: masking prompt tokens via train_on_responses_only "
                   f"(instruction={instruction_part!r}, response={response_part!r})")
-        from praisonai_train.train.llm.token_preview import report_dataset
-        train_rows = getattr(trainer, "train_dataset", None)
-        if train_rows is not None and hasattr(train_rows, "select"):
-            report_dataset(train_rows.select(range(min(8, len(train_rows)))),
-                           self.hf_tokenizer.decode,
-                           show=self._flag(self.config.get("preview_tokens")))
+        if method == "sft" and self._flag(self.config.get("preview_tokens")):
+            from praisonai_train.train.llm.token_preview import report_dataset
+
+            report_dataset(trainer, self.hf_tokenizer)
         final_dir = self.config.get("final_model_dir", "lora_model")
         # One clear summary of what will run — so people and agents can confirm the
         # config resolved as intended without reading the DEBUG noise.

@@ -7,7 +7,7 @@
 - Floors raised to `unsloth>=2026.12.5` and `unsloth_zoo>=2026.12.4` (main and Apple Silicon MLX lines); `preflight.FLOORS` follows.
 
 ### New
-- `--preview-tokens` (config `preview_tokens: true`) prints one decoded training sample with masked (label -100) spans marked; `--dry-run` prints it too when the data is a local file. A run warns when every label is -100.
+- Opt in to a bounded preview of actual SFT labels during training with `--preview-tokens` or `preview_tokens: true`.
 - Vision runs forward `float8_training` and `offload_layers` to unsloth like text runs do, and `float8_training` in `model_kwargs` turns the 4-bit default off.
 - `--remote-host` with `num_gpus: N` expects N GPUs on the remote host unless `--remote-gpus` (or `remote.gpus`) says otherwise; before, preflight expected 1 and a short box failed later.
 - LoRA base formats keep their value: `load_in_4bit: nvfp4 | mxfp4 | nf4`, `load_in_8bit: int8` (rotated int8 base), `load_in_fp8: block`. Before, each was read as false and 4-bit stayed on.
