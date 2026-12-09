@@ -1872,7 +1872,8 @@ class TrainModel:
             lr = float(sft_params.get("learning_rate", 2e-4))
             sft_params["embedding_learning_rate"] = float(
                 self.config.get("embedding_learning_rate", lr / 10))
-            if not self.config.get("modules_to_save"):
+            if (not self._flag(self.config.get("full_finetuning"))
+                    and not self.config.get("modules_to_save")):
                 print("NOTE: method: cpt without modules_to_save trains no "
                       "embeddings. Set modules_to_save: [embed_tokens, lm_head] "
                       "to adapt the vocabulary.")

@@ -24,6 +24,7 @@
 
 ### Fixes
 - A Hub push with a compressed `save_method` (`fp8`, `mxfp4`, `nvfp4`, `mxfp8`, ...) uploads the quantized copy unsloth writes beside the merge, not the 16-bit merge, and the copy is no longer left in `output_dir`.
+- Full continued pretraining (`method: cpt`, `full_finetuning: true`) skips the LoRA-only note about frozen embeddings.
 
 ## 0.2.15
 
