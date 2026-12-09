@@ -420,22 +420,16 @@ def test_training_accepts_a_torch_with_kernels_for_the_gpu(monkeypatch):
 # pip takes PyPI's newest torch, which can be a cu130 wheel on a CUDA 12.x
 # driver: nvidia-smi sees the GPU, torch.cuda.is_available() is False, and
 # unsloth refuses to import, so infer / export fail with no hint why.
-@pytest.mark.parametrize("driver,index", [
-    ("12.6", "cu126"), ("12.4", "cu124"), ("12.9", "cu128"),
-])
-def test_a_torch_newer_than_the_driver_is_reported(driver, index):
+@pytest.mark.parametrize("driver", ["12.6", "12.4", "12.9"])
+def test_a_torch_newer_than_the_driver_is_reported(driver):
     msg = pf.cuda_driver_problem("13.0", driver, torch_version="2.14.1+cu130")
     assert msg and "2.14.1+cu130" in msg and f"CUDA {driver}" in msg
-    assert f"https://download.pytorch.org/whl/{index}" in msg
-
-
-def test_a_driver_too_old_for_any_build_asks_for_a_driver_upgrade():
-    msg = pf.cuda_driver_problem("12.4", "11.8")
-    assert msg and "upgrade the NVIDIA driver" in msg and "--index-url" not in msg
+    assert "GPU architecture" in msg
 
 
 @pytest.mark.parametrize("torch_cuda,driver", [
-    ("12.4", "12.6"), ("13.0", "13.0"), (None, "12.6"), ("13.0", None),
+    ("12.4", "12.6"), ("12.8", "12.6"), ("13.0", "13.0"), (None, "12.6"),
+    ("13.0", None), ("13.0", "unknown"),
 ])
 def test_a_driver_that_runs_the_build_or_unknown_versions_are_quiet(torch_cuda, driver):
     assert pf.cuda_driver_problem(torch_cuda, driver) is None
@@ -453,6 +447,8 @@ def _fake_torch(monkeypatch, cuda, available):
 
 
 def _smi(cuda="12.6", code=0):
+    import subprocess
+
     calls = []
 
     def run(cmd, **kw):
@@ -467,7 +463,7 @@ def test_the_probe_reads_the_driver_from_nvidia_smi(monkeypatch):
     _fake_torch(monkeypatch, "13.0", available=False)
     run, _ = _smi("12.6")
     msg = pf.torch_driver_problem(which=lambda n: "/usr/bin/" + n, run=run)
-    assert msg and "CUDA 13.0" in msg and "CUDA 12.6" in msg and "whl/cu126" in msg
+    assert msg and "CUDA 13.0" in msg and "CUDA 12.6" in msg
 
 
 @pytest.mark.parametrize("cuda,available,smi,code", [

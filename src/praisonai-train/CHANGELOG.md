@@ -5,7 +5,7 @@
 ### Changes
 - `praisonai-train llm` now refuses `push_to_hub: true`, because it uploads every training checkpoint (training_args.bin, local paths) without the personal-info check. Use `huggingface_save: true` with `hf_model_name` (pushed through the check), or set `allow_personal_info: true` / `--allow-personal-info` to push anyway.
 - Floors raised to `unsloth>=2026.12.5` and `unsloth_zoo>=2026.12.4` (main and Apple Silicon MLX lines); `preflight.FLOORS` follows.
-- When unsloth refuses to import because the installed PyTorch is built for a newer CUDA than the NVIDIA driver runs (for example a cu130 wheel from PyPI on a CUDA 12.6 driver), `llm` training, `infer` and `export` now say so and print the `pip install --force-reinstall torch torchvision --index-url .../cuXXX` command for the driver (#7289).
+- When Unsloth fails to import and PyTorch cannot see a GPU, `llm` training, `infer`, and `export` can report a CUDA major-version mismatch between PyTorch and the NVIDIA driver (#7289).
 
 ### New
 - Vision runs forward `float8_training` and `offload_layers` to unsloth like text runs do, and `float8_training` in `model_kwargs` turns the 4-bit default off.
