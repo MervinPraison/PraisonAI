@@ -286,6 +286,13 @@ class RemoteRunner:
         if not config_path.exists():
             raise RemoteError(f"config not found: {config_path}")
 
+        from praisonai_train.train.llm.env_flags import config_env
+
+        try:
+            env = {**config_env(config_path), **(env or {})}
+        except ValueError as exc:
+            raise RemoteError(str(exc)) from exc
+
         ready = self.preflight(expect_gpus=expect_gpus)
         if not ready.ok:
             raise RemoteError(f"{self.host.alias}: {ready.why_not()}")
@@ -308,8 +315,6 @@ class RemoteRunner:
             self._ship(dataset_path, f"{remote_dir}/{dataset_path.name}")
             dataset_arg = f" {shlex.quote(dataset_path.name)}"
 
-        from praisonai_train.train.llm.env_flags import remote_env
-        env = {**remote_env(config_path), **(env or {})}  # `env:` / vllm_standby
         launched = self.host.run(self._launch_script(run, dataset_arg, env))
         if not launched.ok:
             detail = (launched.stderr or launched.stdout or "").strip()

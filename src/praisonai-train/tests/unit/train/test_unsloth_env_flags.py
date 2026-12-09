@@ -6,7 +6,6 @@ rank and on the remote host.
 """
 
 import os
-import subprocess
 import sys
 
 import pytest
@@ -14,6 +13,7 @@ import pytest
 from praisonai_train.remote import runner as rr
 from praisonai_train.train.llm import env_flags, launch as launch_mod
 from praisonai_train.train.llm.trainer import TrainModel
+from praisonai_train.train.llm import trainer as trainer_mod
 
 
 def test_env_mapping_becomes_strings():
@@ -29,7 +29,8 @@ def test_vllm_standby_sets_the_flag():
 
 
 @pytest.mark.parametrize("bad", [{"HF_TOKEN": "x"}, {"PATH": "/x"}, {"unsloth_lower": 1},
-                                 ["UNSLOTH_A"], {"UNSLOTH_A": [1]}])
+                                 ["UNSLOTH_A"], {"UNSLOTH_A": [1]},
+                                 {"UNSLOTH_É": 1}, {"UNSLOTH_FLAG": "a\0b"}])
 def test_anything_but_unsloth_flags_is_refused(bad):
     with pytest.raises(ValueError, match="UNSLOTH_"):
         env_flags.unsloth_env({"env": bad})
@@ -60,13 +61,29 @@ def test_local_launch_and_torchrun_ranks_get_the_flags(monkeypatch):
     assert "torch.distributed.run" in seen[1][0] and seen[1][1]["UNSLOTH_VLLM_STANDBY"] == "1"
 
 
-def test_the_flags_are_set_in_this_process_before_the_unsloth_import(tmp_path, monkeypatch):
+def test_trainer_command_sets_flags_before_loading_model(tmp_path, monkeypatch):
     cfg = tmp_path / "c.yaml"
     cfg.write_text("vllm_standby: true\nenv:\n  UNSLOTH_A: 3\n")
+    monkeypatch.setattr(sys, "argv", ["trainer", "train", "--config", str(cfg)])
     monkeypatch.delenv("UNSLOTH_VLLM_STANDBY", raising=False)
     monkeypatch.delenv("UNSLOTH_A", raising=False)
-    env_flags.apply_from_file(cfg)
-    assert os.environ["UNSLOTH_VLLM_STANDBY"] == "1" and os.environ["UNSLOTH_A"] == "3"
+
+    def trainer(config_path):
+        assert config_path == str(cfg)
+        assert os.environ["UNSLOTH_VLLM_STANDBY"] == "1"
+        assert os.environ["UNSLOTH_A"] == "3"
+        return type("Trainer", (), {"run": lambda self: None})()
+
+    monkeypatch.setattr(trainer_mod, "TrainModel", trainer)
+    trainer_mod.main()
+
+
+def test_remote_config_is_checked_before_contacting_host(tmp_path):
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text("env: {UNSLOTH_INVALID: [1, 2]}\n")
+    runner = rr.RemoteRunner.__new__(rr.RemoteRunner)
+    with pytest.raises(rr.RemoteError, match="UNSLOTH_INVALID"):
+        runner.start(cfg)
 
 
 def test_the_remote_launch_exports_the_flags(tmp_path):
@@ -75,5 +92,5 @@ def test_the_remote_launch_exports_the_flags(tmp_path):
     runner = rr.RemoteRunner.__new__(rr.RemoteRunner)
     runner.host = rr.RemoteHost(alias="h", python="python3", workdir="~/w")
     run = rr.RemoteRun(host="h", run_id="r", remote_dir="/w/r", log_path="/w/r/train.log")
-    script = runner._launch_script(run, "", env_flags.remote_env(cfg))
+    script = runner._launch_script(run, "", env_flags.config_env(cfg))
     assert "export UNSLOTH_VLLM_STANDBY=1;" in script and "export UNSLOTH_A=3;" in script

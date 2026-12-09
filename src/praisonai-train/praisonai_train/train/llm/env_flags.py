@@ -5,9 +5,9 @@ that import: locally, in every torchrun rank (the launcher passes its environmen
 and on a remote host (exported ahead of the run command).
 """
 
-import os
+import re
 
-PREFIX = "UNSLOTH_"
+_ENV_NAME = re.compile(r"UNSLOTH_[A-Z0-9_]+")
 STANDBY = "UNSLOTH_VLLM_STANDBY"
 
 
@@ -19,15 +19,17 @@ def unsloth_env(config):
                          "env: {UNSLOTH_COMPILE_DISABLE: 1}.")
     out = {}
     for key, value in (raw or {}).items():
-        if not str(key).startswith(PREFIX) or not str(key).replace("_", "").isalnum() \
-                or str(key) != str(key).upper():
+        if not isinstance(key, str) or not _ENV_NAME.fullmatch(key):
             raise ValueError(f"env: {key!r} refused; only UNSLOTH_* names (upper case) are "
                              f"allowed, e.g. UNSLOTH_COMPILE_DISABLE.")
         if isinstance(value, bool):
             value = "1" if value else "0"
         elif not isinstance(value, (str, int, float)):
             raise ValueError(f"env: {key} must be a string, number or true/false.")
-        out[str(key)] = str(value)
+        value = str(value)
+        if "\0" in value:
+            raise ValueError(f"env: {key} must not contain NUL.")
+        out[key] = value
     if config.get("vllm_standby") is True:
         if out.get(STANDBY, "1") != "1":
             raise ValueError(f"vllm_standby: true contradicts env: {STANDBY}={out[STANDBY]}.")
@@ -35,22 +37,17 @@ def unsloth_env(config):
     return out
 
 
-def apply_from_file(path):
-    """Set the flags of the YAML config at `path` in this process (before unsloth loads)."""
+def config_env(path):
+    """Read the training environment from a YAML config before a process starts."""
     import yaml
+
     try:
-        with open(path) as fh:
-            config = yaml.safe_load(fh) or {}
-        flags = unsloth_env(config) if isinstance(config, dict) else {}
-    except (OSError, ValueError, yaml.YAMLError):
-        return {}  # load_config reports it with the full message
-    os.environ.update(flags)
-    return flags
-
-
-def remote_env(config_path):
-    """The flags in the YAML at `config_path`, for the remote run command."""
-    import yaml
-    with open(config_path) as fh:
-        config = yaml.safe_load(fh) or {}
-    return unsloth_env(config) if isinstance(config, dict) else {}
+        with open(path, encoding="utf-8") as fh:
+            config = yaml.safe_load(fh)
+    except (OSError, yaml.YAMLError) as exc:
+        raise ValueError(f"Cannot read training config {path}: {exc}") from exc
+    if config is None:
+        return {}
+    if not isinstance(config, dict):
+        raise ValueError("Training config must be a mapping.")
+    return unsloth_env(config)
