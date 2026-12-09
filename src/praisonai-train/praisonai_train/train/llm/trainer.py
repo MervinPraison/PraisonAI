@@ -424,7 +424,16 @@ def _lazy_import_training_deps():
         # unsloth first: it patches transformers/peft/trl at import, and warns
         # ("Unsloth should be imported before [transformers, peft]") when they
         # were imported before it, with some patches then not applied.
-        import unsloth  # noqa: F401
+        try:
+            import unsloth  # noqa: F401
+        except Exception as exc:
+            # unsloth refuses to import without a usable GPU. When the cause
+            # is a torch built for a newer CUDA than the driver, say so.
+            from praisonai_train.preflight import torch_driver_problem
+            problem = torch_driver_problem()
+            if problem:
+                raise RuntimeError(problem) from exc
+            raise
         import torch
         from transformers import TextStreamer, TrainingArguments
         from unsloth import FastLanguageModel, is_bfloat16_supported

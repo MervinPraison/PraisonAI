@@ -276,6 +276,58 @@ def _hub_cached(repo_id: str, *, revision=None, cache_dir=None):
         return None
 
 
+def cuda_driver_problem(torch_cuda, driver_cuda, torch_version=None) -> "str | None":
+    """Explain a CUDA major-version mismatch when PyTorch cannot use the GPU."""
+    torch_major = _parse(torch_cuda or "")[0]
+    driver_major = _parse(driver_cuda or "")[0]
+    # NVIDIA supports minor-version compatibility within the same major family.
+    if not driver_major or torch_major <= driver_major:
+        return None
+    return (
+        f"This PyTorch ({torch_version or 'installed'}) is built for CUDA {torch_cuda}, but the "
+        f"NVIDIA driver reports CUDA {driver_cuda}. Update the driver for CUDA {torch_major}, "
+        "or select a PyTorch wheel that supports both the GPU architecture and installed driver. "
+        "See https://pytorch.org/get-started/previous-versions/."
+    )
+
+
+def torch_driver_problem(which=None, run=None) -> "str | None":
+    """Probe the installed torch and nvidia-smi for :func:`cuda_driver_problem`.
+
+    Only asks nvidia-smi when torch is a CUDA build that sees no GPU. Any
+    failure to probe returns None.
+    """
+    import re
+    import shutil
+    import subprocess
+
+    try:
+        import torch
+    except Exception as exc:
+        logger.debug("Could not import PyTorch for CUDA diagnostics: %s", exc)
+        return None
+    torch_cuda = getattr(getattr(torch, "version", None), "cuda", None)
+    if not isinstance(torch_cuda, str):
+        return None  # CPU / ROCm build or a stub: not a driver mismatch
+    try:
+        if torch.cuda.is_available():
+            return None
+    except Exception as exc:
+        logger.debug("torch.cuda.is_available() failed: %s", exc)
+    smi = (which or shutil.which)("nvidia-smi")
+    if smi is None:
+        return None
+    try:
+        out = (run or subprocess.run)([smi], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.debug("nvidia-smi failed: %s", exc)
+        return None
+    found = re.search(r"CUDA Version:\s*([0-9]+\.[0-9]+)", out.stdout or "")
+    if out.returncode != 0 or not found:
+        return None
+    return cuda_driver_problem(torch_cuda, found.group(1), getattr(torch, "__version__", None))
+
+
 def cuda_arch_problem(capability, arch_list, torch_version=None) -> "str | None":
     """A message when this PyTorch has no kernels for the GPU, else None.
 

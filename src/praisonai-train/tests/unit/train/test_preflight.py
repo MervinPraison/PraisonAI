@@ -412,3 +412,111 @@ def test_training_refuses_a_torch_without_kernels_for_the_gpu(monkeypatch):
 
 def test_training_accepts_a_torch_with_kernels_for_the_gpu(monkeypatch):
     _validate(monkeypatch, (10, 3), CU130)
+
+
+# --------------------------------------------------------------------------- #
+# The installed PyTorch targets a CUDA the driver runs
+# --------------------------------------------------------------------------- #
+# pip takes PyPI's newest torch, which can be a cu130 wheel on a CUDA 12.x
+# driver: nvidia-smi sees the GPU, torch.cuda.is_available() is False, and
+# unsloth refuses to import, so infer / export fail with no hint why.
+@pytest.mark.parametrize("driver", ["12.6", "12.4", "12.9"])
+def test_a_torch_newer_than_the_driver_is_reported(driver):
+    msg = pf.cuda_driver_problem("13.0", driver, torch_version="2.14.1+cu130")
+    assert msg and "2.14.1+cu130" in msg and f"CUDA {driver}" in msg
+    assert "GPU architecture" in msg
+
+
+@pytest.mark.parametrize("torch_cuda,driver", [
+    ("12.4", "12.6"), ("12.8", "12.6"), ("13.0", "13.0"), (None, "12.6"),
+    ("13.0", None), ("13.0", "unknown"),
+])
+def test_a_driver_that_runs_the_build_or_unknown_versions_are_quiet(torch_cuda, driver):
+    assert pf.cuda_driver_problem(torch_cuda, driver) is None
+
+
+def _fake_torch(monkeypatch, cuda, available):
+    import sys
+    import types
+
+    torch = types.ModuleType("torch")
+    torch.__version__ = f"2.14.1+cu{(cuda or '').replace('.', '')}"
+    torch.version = types.SimpleNamespace(cuda=cuda)
+    torch.cuda = types.SimpleNamespace(is_available=lambda: available)
+    monkeypatch.setitem(sys.modules, "torch", torch)
+
+
+def _smi(cuda="12.6", code=0):
+    import subprocess
+
+    calls = []
+
+    def run(cmd, **kw):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(
+            cmd, code, stdout=f"| NVIDIA-SMI 560.35.03  Driver Version: 560.35.03  "
+                              f"CUDA Version: {cuda}     |\n", stderr="")
+    return run, calls
+
+
+def test_the_probe_reads_the_driver_from_nvidia_smi(monkeypatch):
+    _fake_torch(monkeypatch, "13.0", available=False)
+    run, _ = _smi("12.6")
+    msg = pf.torch_driver_problem(which=lambda n: "/usr/bin/" + n, run=run)
+    assert msg and "CUDA 13.0" in msg and "CUDA 12.6" in msg
+
+
+@pytest.mark.parametrize("cuda,available,smi,code", [
+    ("13.0", True, "/usr/bin/nvidia-smi", 0),   # GPU usable: nothing to report
+    (None, False, "/usr/bin/nvidia-smi", 0),     # CPU build: not a driver mismatch
+    ("13.0", False, None, 0),                    # no nvidia-smi: cannot tell
+    ("13.0", False, "/usr/bin/nvidia-smi", 9),   # nvidia-smi fails: no GPU / driver
+])
+def test_the_probe_stays_quiet_when_it_cannot_blame_the_driver(monkeypatch, cuda, available,
+                                                               smi, code):
+    _fake_torch(monkeypatch, cuda, available)
+    run, calls = _smi("12.6", code)
+    assert pf.torch_driver_problem(which=lambda n: smi, run=run) is None
+    if available or cuda is None:
+        assert calls == [], "nvidia-smi is only asked when torch sees no GPU"
+
+
+def test_the_lazy_import_names_the_driver_mismatch_when_unsloth_refuses(monkeypatch):
+    """unsloth raises NotImplementedError at import without a usable GPU; the
+    trainer turns that into the driver/torch message instead."""
+    import builtins
+
+    from praisonai_train.train.llm import trainer as trainer_mod
+
+    real_import = builtins.__import__
+
+    def refuse_unsloth(name, *a, **k):
+        if name == "unsloth":
+            raise NotImplementedError("Unsloth cannot find any torch accelerator? You need a GPU.")
+        return real_import(name, *a, **k)
+
+    monkeypatch.setattr(pf, "check", lambda *a, **k: [])
+    monkeypatch.setattr(pf, "torch_driver_problem", lambda: "built for CUDA 13.0 ... whl/cu126")
+    monkeypatch.setattr(builtins, "__import__", refuse_unsloth)
+    with pytest.raises(RuntimeError, match="whl/cu126") as info:
+        trainer_mod._lazy_import_training_deps()
+    assert isinstance(info.value.__cause__, NotImplementedError)
+
+
+def test_the_lazy_import_keeps_the_unsloth_error_when_the_driver_is_not_to_blame(monkeypatch):
+    import builtins
+
+    from praisonai_train.train.llm import trainer as trainer_mod
+
+    real_import = builtins.__import__
+
+    def refuse_unsloth(name, *a, **k):
+        if name == "unsloth":
+            raise NotImplementedError("no accelerator")
+        return real_import(name, *a, **k)
+
+    monkeypatch.setattr(pf, "check", lambda *a, **k: [])
+    monkeypatch.setattr(pf, "torch_driver_problem", lambda: None)
+    monkeypatch.setattr(builtins, "__import__", refuse_unsloth)
+    with pytest.raises(NotImplementedError, match="no accelerator"):
+        trainer_mod._lazy_import_training_deps()
