@@ -1082,6 +1082,41 @@ def _auto_checkpoint(label: str, *, no_checkpoint: bool, workspace_dir: Optional
             typer.echo(f"Auto-checkpoint skipped: {e}", err=True)
 
 
+def _durable_journal_path() -> str:
+    """Scope replay to the original checkout and working directory."""
+    import hashlib
+    import os
+    from pathlib import Path
+
+    from praisonaiagents.paths import get_runs_dir
+
+    from ..utils.project import get_project_id
+
+    cwd = os.path.normcase(str(Path.cwd().resolve()))
+    workspace = hashlib.sha256(os.fsencode(cwd)).hexdigest()[:24]
+    return str(get_runs_dir() / "projects" / get_project_id() / workspace / "journal.db")
+
+
+def _resolve_resume_run(ref: str) -> tuple:
+    """Return ``(run_id, task)`` of an interrupted durable run ('last' or an id)."""
+    from praisonaiagents.runtime.journal import RunJournal
+
+    journal = RunJournal(_durable_journal_path())
+    try:
+        candidates = journal.interrupted_runs()  # oldest first
+        run_id = candidates[-1] if candidates and ref in ("last", "latest") else ref
+        meta = journal.run_meta(run_id) if run_id in candidates else None
+    finally:
+        journal.close()
+    if meta is None or not meta.task:
+        get_output_controller().print_error(
+            f"No interrupted durable run found for '{ref}' from this working directory. "
+            "Only runs started with --durable can be resumed."
+        )
+        raise typer.Exit(1)
+    return run_id, meta.task
+
+
 def _restore_checkpoint(ref: str, workspace_dir: Optional[str] = None) -> None:
     """Restore the workspace to a checkpoint reference ('last' or an id)."""
     import asyncio
@@ -1486,6 +1521,9 @@ def run_main(
     no_checkpoint: bool = typer.Option(False, "--no-checkpoint", help="Disable automatic file checkpoint before the run"),
     restore: Optional[str] = typer.Option(None, "--restore", help="Restore the workspace files only to a checkpoint id (or 'last') and exit"),
     revert: Optional[str] = typer.Option(None, "--revert", help="Revert files + conversation together to a prior turn ('last' or N), showing the diff first, and exit", flag_value="last", is_flag=False),
+    # Durable run journal / crash-safe resume of an interrupted turn.
+    durable: bool = typer.Option(False, "--durable", help="Journal each tool step so an interrupted run can be resumed with --resume"),
+    resume: Optional[str] = typer.Option(None, "--resume", help="Resume an interrupted --durable run from this working directory ('last' or a run id) from its last completed step. Re-pass the same --tools/--mcp flags."),
     # Warm-runtime live session: tag this run so other terminals can `attach`.
     attach: Optional[str] = typer.Option(None, "--attach", help="Run on the warm runtime under this session id so other terminals can observe it via `praisonai attach <id>`"),
     # Per-run git-worktree isolation: run on a fresh branch/worktree.
@@ -1507,6 +1545,8 @@ def run_main(
         praisonai run "What is 2+2?" --profile
         praisonai run "Describe this screenshot" --image bug.png
         praisonai run "Compare these" --image a.png --image b.png
+        praisonai run --durable "Migrate the module"
+        praisonai run --resume last
     """
     output = get_output_controller()
     _ = get_current_context()  # Initialize context
@@ -1545,6 +1585,47 @@ def run_main(
         _revert_checkpoint(revert, session=session)
         return
 
+    # --durable / --resume reuse the core RunJournal + DurableRunContext. They are
+    # wired only on the in-process direct-prompt path, so reject every other
+    # surface instead of silently dropping the request.
+    resume_run_id = None
+    if durable or resume is not None:
+        if resume is not None and (not resume or resume.startswith("-")):
+            raise typer.BadParameter("Specify 'last' or a run ID.", param_hint="--resume")
+        if (
+            agent or command or profile or profile_deep or image
+            or attach or worktree or _is_yaml_file(target)
+        ):
+            output.print_error(
+                "--durable/--resume are only supported for direct prompt runs "
+                "(not with --agent, --command, --profile, --image, --attach, --worktree or a YAML file)"
+            )
+            raise typer.Exit(1)
+        if continue_session or session or pick or fork:
+            output.print_error("--durable/--resume cannot be combined with session continuation.")
+            raise typer.Exit(1)
+        if resume is not None and target:
+            output.print_error("--resume uses the recorded prompt. Remove the prompt argument.")
+            raise typer.Exit(1)
+
+        # Keep journal selection and execution under one project lock. A run
+        # still marked running may belong to an active CLI or to a crashed one.
+        from praisonaiagents.session.store import FileLock
+
+        lock = FileLock(_durable_journal_path() + ".active", timeout=0)
+        try:
+            acquired = lock.acquire()
+        except OSError as exc:
+            output.print_error(f"Cannot open the durable run journal: {exc}")
+            raise typer.Exit(1) from exc
+        if not acquired:
+            output.print_error("Another durable run is active or its journal is unavailable.")
+            raise typer.Exit(1)
+        ctx.call_on_close(lock.release)
+        if resume is not None:
+            resume_run_id, target = _resolve_resume_run(resume)
+            durable = True
+
     # Resolve --append-system-prompt (literal text or @file) and export it so
     # every downstream agent-construction path appends it to the system prompt.
     from ..utils.append_prompt import apply_append_system_prompt
@@ -1570,7 +1651,10 @@ def run_main(
             typer.echo("Error: --approval stream requires stream-json output.", err=True)
             raise typer.Exit(1)
         output_mode = "stream-json"
-    if not (agent or command) and not _is_yaml_file(target) and not stream_approval:
+    if (
+        not (agent or command) and not _is_yaml_file(target)
+        and not stream_approval and resume_run_id is None
+    ):
         from ..utils.stdin import resolve_cli_input
         target = resolve_cli_input(target)
 
@@ -2151,6 +2235,8 @@ def run_main(
             instructions=merged_instructions,
             append_system_prompt=resolved_append_prompt,
             image=image,
+            durable=durable,
+            resume_run_id=resume_run_id,
         )
 
 
@@ -2381,6 +2467,8 @@ def _run_prompt(
     instructions: Optional[List[str]] = None,
     append_system_prompt: Optional[str] = None,
     image: Optional[List[str]] = None,
+    durable: bool = False,
+    resume_run_id: Optional[str] = None,
 ):
     """Run a direct prompt."""
     output = get_output_controller()
@@ -2531,6 +2619,9 @@ def _run_prompt(
             and not isolated
             and not append_system_prompt
             and not image
+            # The run journal is opened by the in-process Agent; the warm
+            # runtime would silently run the turn without it.
+            and not durable
             and not any([
                 mcp, mcp_servers, tools, toolset, approval, approve_all_tools,
                 memory, permissions_config, fork, instructions,
@@ -2574,6 +2665,7 @@ def _run_prompt(
         )
         if (
             output_mode in _IN_PROCESS_OUTPUT_MODES
+            or durable
             or _text_run_renders_in_process(output_mode, image=image)
         ) and not image:
             from praisonaiagents import Agent
@@ -2619,6 +2711,14 @@ def _run_prompt(
                 instructions=instructions,
                 verbose=verbose,
             )
+            if durable:
+                from praisonaiagents.config.feature_configs import ExecutionConfig
+
+                agent_config["execution"] = ExecutionConfig(
+                    durable=True,
+                    journal_path=_durable_journal_path(),
+                    resume_run_id=resume_run_id,
+                )
             agent = Agent(**agent_config)
             # Reasoning effort applied via the property setter (not a
             # constructor kwarg) so defaults are unchanged when omitted.
