@@ -490,6 +490,8 @@ class ImageTrainer:
         report["tuned"] = tl.run("tuned_eval", evaluate("tuned"))
         tl.run("save", lambda: self.save_lora(out))
         common.write_report(out, report)
+        from praisonai_train.train import model_card
+        model_card.write(out, {"task": "image", **cfg}, report, common.hub_repo(cfg) or out)
         common.print_report(report, ("denoise_loss", "clip_score", "subject_fidelity"))
         tl.run("report", lambda: report)
         return common.finish(tl, cfg)

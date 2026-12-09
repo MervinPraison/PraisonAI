@@ -109,3 +109,18 @@ def hf_push_errors(repo):
         yield
     except HfHubHTTPError as exc:
         raise_hf_push_error(exc, repo)
+
+
+def push_card(folder, repo):
+    """Upload ``folder/README.md`` (the run's model card) to ``repo``.
+
+    unsloth's merged / GGUF pushes upload a README of their own; this puts
+    the run's card over it. False when there is no card to send."""
+    path = os.path.join(str(folder or ""), "README.md")
+    if not repo or not os.path.isfile(path):
+        return False
+    from huggingface_hub import HfApi
+    with hf_push_errors(repo):
+        HfApi(token=os.getenv("HF_TOKEN")).upload_file(
+            path_or_fileobj=path, path_in_repo="README.md", repo_id=repo)
+    return True

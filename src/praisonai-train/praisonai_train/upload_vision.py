@@ -8,7 +8,7 @@ It reads configuration from config.yaml and provides options to upload in differ
 import os
 
 from praisonai_train._hub import (
-    clean_local_repo_dir, hf_push_errors, hub_push_kwargs,
+    clean_local_repo_dir, hf_push_errors, hub_push_kwargs, push_card,
 )
 import yaml
 import shutil
@@ -123,6 +123,10 @@ class UploadVisionModel:
         
         if target in ["all", "huggingface_gguf"]:
             self.push_model_gguf()
+
+        if target in ["all", "huggingface", "huggingface_gguf"]:
+            push_card(self.config.get("final_model_dir") or self.config.get("output_dir")
+                      or "lora_vision_model", self.config["hf_model_name"])
             
         if target in ["all", "ollama"]:
             self.create_and_push_ollama_model()
