@@ -3,7 +3,6 @@
 ## Unreleased
 
 ### Changes
-- `method: cpt` with `full_finetuning: true` no longer prints the "trains no embeddings" NOTE; a full fine-tune trains them.
 - `praisonai-train llm` now refuses `push_to_hub: true`, because it uploads every training checkpoint (training_args.bin, local paths) without the personal-info check. Use `huggingface_save: true` with `hf_model_name` (pushed through the check), or set `allow_personal_info: true` / `--allow-personal-info` to push anyway.
 - Floors raised to `unsloth>=2026.12.5` and `unsloth_zoo>=2026.12.4` (main and Apple Silicon MLX lines); `preflight.FLOORS` follows.
 - When Unsloth fails to import and PyTorch cannot see a GPU, `llm` training, `infer`, and `export` can report a CUDA major-version mismatch between PyTorch and the NVIDIA driver (#7289).
@@ -23,6 +22,7 @@
 
 ### Fixes
 - A Hub push with a compressed `save_method` (`fp8`, `mxfp4`, `nvfp4`, `mxfp8`, ...) uploads the quantized copy unsloth writes beside the merge, not the 16-bit merge, and the copy is no longer left in `output_dir`.
+- Full continued pretraining (`method: cpt`, `full_finetuning: true`) skips the LoRA-only note about frozen embeddings.
 
 ## 0.2.15
 

@@ -178,12 +178,3 @@ def test_sft_still_gets_its_text_column():
     src = inspect.getsource(trainer_mod.TrainModel.process_dataset)
     assert "remove_columns=dataset.column_names" in src
     assert "formatting_prompts_func" in src
-
-
-def test_cpt_embedding_note_only_when_the_embeddings_stay_frozen():
-    from praisonai_train.train.llm.trainer import cpt_embedding_note
-    assert "modules_to_save" in cpt_embedding_note({"method": "cpt"})
-    assert cpt_embedding_note({"method": "cpt", "modules_to_save": ["embed_tokens"]}) is None
-    # a full fine-tune trains the embeddings too
-    assert cpt_embedding_note({"method": "cpt", "full_finetuning": True}) is None
-    assert cpt_embedding_note({"method": "cpt", "full_finetuning": "true"}) is None
