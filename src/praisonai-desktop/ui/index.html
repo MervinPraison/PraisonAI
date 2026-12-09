@@ -387,6 +387,8 @@ body.studio .inner.studio-wrap{max-width:52rem}
 .chrow .meta{font-size:.72rem;color:var(--soft)}
 .chrow .st{font-size:.68rem;padding:.15rem .45rem;border-radius:999px;border:1px solid var(--rule)}
 .chrow .st.run{color:var(--accent);border-color:var(--accent)}
+.chrow .st.warn{color:var(--bad);border-color:var(--bad)}
+.chguide{font-size:.78rem;color:var(--soft);margin:.6rem 0 0}
 .chlog{max-height:28vh;overflow:auto;font-size:.72rem;font-family:ui-monospace,Menlo,monospace;
   background:var(--code);border-radius:.4rem;padding:.5rem;margin-top:.6rem;white-space:pre-wrap}
 .studio-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.75rem .9rem}
@@ -788,6 +790,7 @@ body.studio .inner.studio-wrap{max-width:52rem}
               <input id="chAppToken" name="app_token_ref" placeholder="env:SLACK_APP_TOKEN"/>
             </div>
           </div>
+          <div class="chguide" id="chGuide" aria-live="polite"></div>
           <div class="trow">
             <button class="tbtn" type="submit">Add channel</button>
           </div>
@@ -3050,7 +3053,7 @@ function showView(name,{persist=true}={}){
   }
   if(persist) try{ localStorage.setItem('view',requested); }catch(e){}
   if(training) refreshTraining();
-  if(name==='channels') refreshChannels();
+  if(name==='channels'){ loadChCatalog(); refreshChannels(); }
   if(name==='gateway') refreshGateway();
   if(name==='knowledge') refreshKnowledge();
   if(name==='images') refreshImages();
@@ -3611,6 +3614,7 @@ const chList=document.getElementById('chList'),
       chError=document.getElementById('chError'),
       chPlatform=document.getElementById('chPlatform'),
       chAppTokenWrap=document.getElementById('chAppTokenWrap'),
+      chGuide=document.getElementById('chGuide'),
       gwState=document.getElementById('gwState'),
       gwMeta=document.getElementById('gwMeta'),
       gwStart=document.getElementById('gwStart'),
@@ -3639,8 +3643,49 @@ function syncChPlatform(){
     tok.value=ref;
     tok.dataset.auto='1';
   }
+  renderChGuide();
 }
 chPlatform.addEventListener('change',syncChPlatform);
+
+/* Guided setup cards from GET /bots/platforms (praisonai-bot wizard data). */
+let chCatalog={};
+function renderChGuide(){
+  const p=chCatalog[chPlatform.value];
+  chGuide.textContent='';
+  if(!p) return;
+  const ol=document.createElement('ol');
+  const step=(...nodes)=>{const li=document.createElement('li');li.append(...nodes);ol.appendChild(li);};
+  if(p.doc_url){
+    const a=document.createElement('a');
+    a.href=p.doc_url; a.textContent=p.doc_url;
+    step((p.token_help||'Create the bot:').replace(p.doc_url,'').trim()+' ',a);
+  }else if(p.token_help) step(p.token_help);
+  step('Add to ~/.praisonai/.env: '+p.env.map(e=>`${e.name} ${e.set?'✓':'(missing)'}`).join(', '));
+  if(p.user_id_help) step('Optional allowlist: '+p.user_id_help);
+  step('Click Add channel, then Start (or run all channels from Gateway).');
+  chGuide.appendChild(ol);
+}
+async function loadChCatalog(){
+  if(!PORT) return;
+  try{
+    const {platforms}=await (await fetch(`http://127.0.0.1:${PORT}/bots/platforms`)).json();
+    if(!platforms||!platforms.length) return;
+    const cur=chPlatform.value;
+    chCatalog={};
+    chPlatform.textContent='';
+    platforms.forEach(p=>{
+      chCatalog[p.platform]=p;
+      const o=document.createElement('option');
+      o.value=p.platform;
+      o.disabled=!p.desktop_supported;
+      o.textContent=p.desktop_supported?p.name:`${p.name} (CLI only: praisonai onboard)`;
+      chPlatform.appendChild(o);
+    });
+    if(chCatalog[cur]?.desktop_supported) chPlatform.value=cur;
+    syncChPlatform();
+  }catch{ /* older engine: keep the static three-platform list */ }
+}
+const CH_HEALTH={running:'Running',stopped:'Stopped',needs_token:'Needs token',error:'Error'};
 syncChPlatform();
 
 async function refreshChannels(){
@@ -3666,8 +3711,10 @@ async function refreshChannels(){
       const row=document.createElement('div');
       row.className='chrow';
       const st=document.createElement('span');
-      st.className='st'+(ch.state==='running'?' run':'');
-      st.textContent=ch.state;
+      const health=ch.health||ch.state;
+      st.className='st'+(health==='running'?' run':health==='stopped'?'':' warn');
+      st.textContent=CH_HEALTH[health]||health;
+      if(ch.error) st.title=ch.error;
       const nm=document.createElement('span');
       nm.className='nm';
       nm.textContent=`${ch.name} (${ch.platform})`;
