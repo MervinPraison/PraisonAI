@@ -54,4 +54,15 @@ describe('searchCatalog with non-Latin descriptions', () => {
     );
     expect(results[0].name).toBe('stock_tool');
   });
+
+  it('ranks a word in a tool name alongside description matches', () => {
+    const tools = [
+      tool('mcp_weather', 'Current conditions'),
+      tool('mcp_news', 'Weather-related news'),
+    ];
+    expect(searchCatalog(tools, 'weather').map(({ name }) => name).sort())
+      .toEqual(['mcp_news', 'mcp_weather']);
+    expect(searchCatalog(tools, 'mcp_weather', 1).map(({ name }) => name))
+      .toEqual(['mcp_weather']);
+  });
 });

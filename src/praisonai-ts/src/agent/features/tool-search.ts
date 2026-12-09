@@ -179,6 +179,7 @@ export class BM25ToolSearcher {
     let totalLength = 0;
     for (const item of catalog) {
       const tokens = tokenize(`${item.name} ${item.description}`);
+      if (item.name.includes('_')) tokens.push(...tokenize(item.name.replace(/_/g, ' ')));
       const tf = new Map<string, number>();
       for (const token of tokens) tf.set(token, (tf.get(token) ?? 0) + 1);
       this.termFrequencies.push(tf);
