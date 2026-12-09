@@ -101,6 +101,9 @@ RESPONSE_MARKERS = {
     "phi4": ("<|im_start|>user<|im_sep|>", "<|im_start|>assistant<|im_sep|>"),
     "gptoss": ("<|start|>user<|message|>", "<|start|>assistant<|channel|>final<|message|>"),
     "zephyr": ("<|user|>\n", "<|assistant|>\n"),
+    # Inkling 2 (chat_template.jinja): <|message_user|><|content_text|>..., and the model's
+    # reply opens <|message_model|> (then <|content_thinking|> or <|content_text|>).
+    "inkling": ("<|message_user|>", "<|message_model|>"),
 }
 
 # Which markers a chat_template name uses. Matched longest-first so "llama-3.1"
@@ -122,7 +125,7 @@ TEMPLATE_TO_MARKERS = {
     "gemma_chatml": "chatml", "gemma2_chatml": "chatml",
     "mistral": "mistral",
     "phi-3": "phi", "phi-35": "phi", "phi-3.5": "phi",
-    "zephyr": "zephyr",
+    "zephyr": "zephyr", "inkling": "inkling",
 }
 
 
