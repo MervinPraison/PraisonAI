@@ -359,11 +359,16 @@ def test_continuing_an_adapter_uses_the_adapters_own_lora_settings(monkeypatch):
     """model_name = an earlier run's adapter: unsloth raises unless get_peft_model gets
     the adapter's own settings, so those win over the config's lora_* keys."""
     tm, flm, _ = _trainer({"lora_r": 8, "lora_alpha": 8, "lora_target_modules": ["q_proj"],
-                           "use_rslora": False}, LLAMA_CFG, monkeypatch)
+                           "use_rslora": False,
+                           "peft_kwargs": {"layers_to_transform": [0], "layers_pattern": "blocks",
+                                           "init_lora_weights": False}},
+                          LLAMA_CFG, monkeypatch)
     adapter = types.SimpleNamespace(
         r=128, lora_alpha=64, lora_dropout=0.0, bias="none", use_rslora=True, use_dora=False,
         target_modules={"v_proj", "q_proj"},
-        modules_to_save=["embed_tokens", "model.embed_tokens"], modules_to_tie={"lm_head"})
+        modules_to_save=["embed_tokens", "model.embed_tokens", "model.final_norm"],
+        modules_to_tie={"lm_head"}, layers_to_transform=[2], layers_pattern=None,
+        init_lora_weights=True)
     flm.from_pretrained = lambda **kw: (
         types.SimpleNamespace(peft_config={"default": adapter}, generation_config=_GenCfg(0),
                               config=_Cfg()), flm.tokenizer)
@@ -372,7 +377,11 @@ def test_continuing_an_adapter_uses_the_adapters_own_lora_settings(monkeypatch):
     peft = _calls(flm, "get_peft_model")[0]
     assert (peft["r"], peft["lora_alpha"], peft["use_rslora"]) == (128, 64, True)
     assert peft["target_modules"] == ["q_proj", "v_proj"]
-    assert peft["modules_to_save"] == ["embed_tokens", "lm_head"]
+    assert peft["modules_to_save"] == ["embed_tokens", "model.final_norm", "lm_head"]
+    assert peft["layers_to_transform"] == [2]
+    assert "layers_pattern" not in peft
+    assert peft["init_lora_weights"] is True
+    assert peft["ensure_weight_tying"] is True
 
 
 def test_fresh_model_keeps_the_config_lora_settings(monkeypatch):

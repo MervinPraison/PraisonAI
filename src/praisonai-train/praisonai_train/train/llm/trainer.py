@@ -228,17 +228,21 @@ def adapter_lora_settings(model):
     if cfg is None:
         return {}
     found = {}
-    for key in ("r", "lora_alpha", "lora_dropout", "bias", "use_rslora", "use_dora"):
-        if getattr(cfg, key, None) is not None:
+    for key in ("r", "lora_alpha", "lora_dropout", "bias", "use_rslora", "use_dora",
+                "layers_to_transform", "layers_pattern", "init_lora_weights"):
+        if hasattr(cfg, key):
             found[key] = getattr(cfg, key)
     targets = getattr(cfg, "target_modules", None)
     if targets:
         found["target_modules"] = targets if isinstance(targets, str) else sorted(targets)
-    # PEFT files the tied counterpart (lm_head) under modules_to_tie and adds a
-    # "model.<name>" alias; unsloth compares against the names a user would write.
-    saved = [n for n in (getattr(cfg, "modules_to_save", None) or []) if not n.startswith("model.")]
-    saved += sorted(getattr(cfg, "modules_to_tie", None) or [])
-    found["modules_to_save"] = saved or None
+    tied = sorted(getattr(cfg, "modules_to_tie", None) or ())
+    # Fold PEFT's embedding aliases without changing other qualified module names.
+    aliases = {"model.embed_tokens": "embed_tokens", "model.lm_head": "lm_head"}
+    saved = dict.fromkeys(aliases.get(name, name)
+                          for name in [*(getattr(cfg, "modules_to_save", None) or ()), *tied])
+    found["modules_to_save"] = list(saved) or None
+    if hasattr(cfg, "ensure_weight_tying") or tied:
+        found["ensure_weight_tying"] = bool(tied)
     return found
 
 
@@ -1334,9 +1338,8 @@ class TrainModel:
         adapter = adapter_lora_settings(self.model)
         if adapter:
             # Keep training the adapter model_name points at, with its own settings.
-            differs = sorted(k for k, v in adapter.items()
-                             if k in peft_kwargs and peft_kwargs[k] != v and k != "modules_to_save"
-                             or (k == "modules_to_save" and (peft_kwargs.get(k) or None) != v))
+            differs = sorted(key for key, value in adapter.items()
+                             if key in peft_kwargs and peft_kwargs[key] != value)
             for key, value in adapter.items():
                 if value is None:
                     peft_kwargs.pop(key, None)
