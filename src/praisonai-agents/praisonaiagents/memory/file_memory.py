@@ -21,6 +21,7 @@ import json
 import time
 import sys
 import hashlib
+import re
 import logging
 from praisonaiagents._logging import get_logger
 from praisonaiagents.utils.safe_path import safe_child
@@ -29,7 +30,7 @@ import weakref
 from collections import Counter
 from pathlib import Path
 from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 from dataclasses import dataclass, asdict, field
 
 # fcntl is Unix-only; on Windows, skip file locking (acceptable for single-process usage)
@@ -54,6 +55,32 @@ def _shared_store_lock(path):
             lock = threading.RLock()
             _store_locks[key] = lock
         return lock
+
+
+# Han ideographs, Hiragana/Katakana and Hangul (syllables and jamo).
+_CJK_RUN_RE = re.compile(
+    "[\u1100-\u11ff\u3040-\u30ff\u3130-\u318f\u3400-\u4dbf"
+    "\u4e00-\u9fff\uac00-\ud7a3\uf900-\ufaff]+"
+)
+
+
+def _match_terms(text: str) -> Set[str]:
+    """Whitespace words, plus character bigrams of Han, kana and Hangul runs.
+
+    Korean attaches particles to words ("서울에") and Chinese and Japanese use
+    no spaces, so a query word is usually only part of a written word. The
+    bigrams let "서울" match "서울에" and "東京" match "東京に住んでいる".
+    Text without those scripts yields exactly ``set(text.split())``.
+    """
+    terms: Set[str] = set()
+    for word in text.split():
+        terms.add(word)
+        for run in _CJK_RUN_RE.findall(word):
+            if len(run) == 1:
+                terms.add(run)
+            else:
+                terms.update(run[i:i + 2] for i in range(len(run) - 1))
+    return terms
 
 
 @dataclass
@@ -869,7 +896,11 @@ class FileMemory:
         
         results = []
         query_lower = query.lower()
-        query_words = set(query_lower.split())
+        query_words = _match_terms(query_lower)
+        single_cjk = {
+            word for word in query_words
+            if len(word) == 1 and _CJK_RUN_RE.fullmatch(word)
+        }
         
         def score_match(text: str) -> float:
             """Simple relevance scoring."""
@@ -880,8 +911,11 @@ class FileMemory:
                 return 1.0
             
             # Word overlap
-            text_words = set(text_lower.split())
+            text_words = _match_terms(text_lower)
             overlap = len(query_words & text_words)
+            if single_cjk:
+                # Stored runs have bigrams, so check singleton query terms directly.
+                overlap += sum(word in text_lower for word in single_cjk - text_words)
             if overlap > 0:
                 return overlap / len(query_words) * 0.8
             
