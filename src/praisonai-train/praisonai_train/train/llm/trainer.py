@@ -1229,7 +1229,10 @@ class TrainModel:
         # produce empty training text, which corrupts the run rather than
         # reporting the real cause. A remote-code tokenizer that renders chats
         # itself (Qwen4's reference tokenizer) counts as having one.
-        if not has_usable_template(self.chat_tokenizer):
+        # Continued pretraining reads raw text and never renders a chat, so a
+        # base model without a template is exactly what it is for.
+        if self.config.get("method", "sft") != "cpt" \
+                and not has_usable_template(self.chat_tokenizer):
             raise ValueError(
                 "Tokenizer for model '{}' has no chat template and none was "
                 "provided via config 'chat_template'. Set 'chat_template' to one of "

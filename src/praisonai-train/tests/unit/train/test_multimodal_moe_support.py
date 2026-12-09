@@ -355,6 +355,13 @@ def test_no_template_at_all_still_fails_fast(monkeypatch):
         tm.prepare_model()
 
 
+def test_cpt_on_a_base_model_without_template_does_not_fail(monkeypatch):
+    """Continued pretraining reads raw text, so a BASE model (no chat template) is fine."""
+    tok = _ChatMLTok(chat_template=None)
+    tm, _, _ = _trainer({"method": "cpt"}, LLAMA_CFG, monkeypatch, tok=tok)
+    tm.prepare_model()          # must not raise "no chat template"
+
+
 def test_own_template_markers_for_new_families():
     chatml = trainer_mod.RESPONSE_MARKERS["chatml"]
     assert trainer_mod.resolve_response_markers(None, "Qwen/Qwen4-35B-A3B") == chatml
