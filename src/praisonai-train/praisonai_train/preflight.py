@@ -276,6 +276,68 @@ def _hub_cached(repo_id: str, *, revision=None, cache_dir=None):
         return None
 
 
+# Newest PyTorch CUDA wheel index each driver CUDA version runs (as in
+# setup_conda_env.sh). Checked top-down: the first floor the driver meets wins.
+_DRIVER_INDEX = (("13.0", "cu130"), ("12.8", "cu128"), ("12.6", "cu126"), ("12.4", "cu124"))
+
+
+def cuda_driver_problem(torch_cuda, driver_cuda, torch_version=None) -> "str | None":
+    """A message when this PyTorch is built for a newer CUDA than the driver runs.
+
+    ``torch_cuda`` is ``torch.version.cuda`` (e.g. "13.0"), ``driver_cuda`` the
+    "CUDA Version" nvidia-smi reports (e.g. "12.6"). pip takes the newest torch
+    from PyPI, whose wheel can target a CUDA the driver is too old for; then
+    ``torch.cuda.is_available()`` is False although nvidia-smi sees the GPU, and
+    unsloth refuses to import. Unknown versions, or a build the driver
+    supports, never produce a message (something else is wrong).
+    """
+    if not torch_cuda or not driver_cuda or _parse(torch_cuda) <= _parse(driver_cuda):
+        return None
+    index = next((tag for floor, tag in _DRIVER_INDEX if satisfies(driver_cuda, floor)), None)
+    fix = (f"install a matching build (pip install --force-reinstall torch torchvision "
+           f"--index-url https://download.pytorch.org/whl/{index}) or upgrade the NVIDIA driver"
+           if index else "upgrade the NVIDIA driver (PyTorch CUDA builds need CUDA 12.4 or newer)")
+    return (
+        f"This PyTorch ({torch_version or 'installed'}) is built for CUDA {torch_cuda}, but the "
+        f"NVIDIA driver supports CUDA {driver_cuda} (nvidia-smi), so torch.cuda.is_available() "
+        f"is False and no GPU can be used. Fix: {fix}.")
+
+
+def torch_driver_problem(which=None, run=None) -> "str | None":
+    """Probe the installed torch and nvidia-smi for :func:`cuda_driver_problem`.
+
+    Only asks nvidia-smi when torch is a CUDA build that sees no GPU. Any
+    failure to probe returns None.
+    """
+    import re
+    import shutil
+    import subprocess
+
+    try:
+        import torch
+    except ImportError:
+        return None
+    torch_cuda = getattr(getattr(torch, "version", None), "cuda", None)
+    if not isinstance(torch_cuda, str):
+        return None  # CPU / ROCm build or a stub: not a driver mismatch
+    try:
+        if torch.cuda.is_available():
+            return None
+    except Exception as exc:
+        logger.debug("torch.cuda.is_available() failed: %s", exc)
+    if (which or shutil.which)("nvidia-smi") is None:
+        return None
+    try:
+        out = (run or subprocess.run)(["nvidia-smi"], capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.debug("nvidia-smi failed: %s", exc)
+        return None
+    found = re.search(r"CUDA Version:\s*([0-9]+\.[0-9]+)", out.stdout or "")
+    if out.returncode != 0 or not found:
+        return None
+    return cuda_driver_problem(torch_cuda, found.group(1), getattr(torch, "__version__", None))
+
+
 def cuda_arch_problem(capability, arch_list, torch_version=None) -> "str | None":
     """A message when this PyTorch has no kernels for the GPU, else None.
 
