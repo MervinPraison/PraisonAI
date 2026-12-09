@@ -215,6 +215,11 @@ const SETTINGS = [
     description: "Saved for a future release. Servers listed here are stored only \u2014 the engine does not launch them yet, so the model cannot use them.",
     keywords: ["tools", "model context protocol", "stdio", "extensions"],
     control: { kind: "action", verb: "Manage" }, action: "mcp" },
+
+  { key: "connect_clients", section: "integrations", label: "Connect editors",
+    description: "Add PraisonAI to Cursor, VS Code, Claude Desktop and other MCP clients — the same as praisonai connect.",
+    keywords: ["connect", "cursor", "vs code", "claude desktop", "windsurf", "codex", "mcp", "editor"],
+    control: { kind: "action", verb: "Open" }, action: "connect" },
 ];
 
 // A duplicate key would silently shadow, so fail at load instead.

@@ -1224,6 +1224,11 @@ const SETTINGS = [
     description: "Saved for a future release. Servers listed here are stored only \u2014 the engine does not launch them yet, so the model cannot use them.",
     keywords: ["tools", "model context protocol", "stdio", "extensions"],
     control: { kind: "action", verb: "Manage" }, action: "mcp" },
+
+  { key: "connect_clients", section: "integrations", label: "Connect editors",
+    description: "Add PraisonAI to Cursor, VS Code, Claude Desktop and other MCP clients — the same as praisonai connect.",
+    keywords: ["connect", "cursor", "vs code", "claude desktop", "windsurf", "codex", "mcp", "editor"],
+    control: { kind: "action", verb: "Open" }, action: "connect" },
 ];
 
 // A duplicate key would silently shadow, so fail at load instead.
@@ -2730,6 +2735,78 @@ async function runActionInner(def){
       if(!r.ok){ await askConfirm(r.error,{danger:false,ok:'OK',cancel:'Dismiss'}); return; }
       runAction(def);
     };
+    overlay.classList.add('open');
+  } else if(def.action==='connect'){
+    // `praisonai connect` in the app. The engine calls praisonai-mcp's own
+    // helpers; a write happens only after the user confirms the file.
+    const base='http://127.0.0.1:'+PORT;
+    const post=(p,b)=>fetch(base+p,{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify(b)}).then(r=>r.json()).catch(()=>({ok:false,error:'The engine did not answer.'}));
+    const say=m=>askConfirm(m,{danger:false,ok:'OK',cancel:'Dismiss'});
+    let data;
+    try{ data=await (await fetch(base+'/connect/clients')).json(); }
+    catch{ data={ok:false,error:'The engine did not answer.'}; }
+    panel.innerHTML='<h2>Connect editors</h2>'
+      +'<div class="hint">Adds PraisonAI as an MCP server in your editor or assistant, the same as '
+      +'<code>praisonai connect</code>. Nothing is written until you confirm, and the old file is backed up. '
+      +'<a href="https://docs.praison.ai">Docs</a></div>'
+      +'<div class="fld"><input id="c-q" placeholder="Search clients" aria-label="Search clients"/></div>'
+      +'<div class="hint" id="c-verify"></div><div id="clist"></div>'
+      +'<div class="row"><button class="ghost" id="c-close">Close</button><button id="c-check">Verify</button></div>';
+    panel.querySelector('#c-close').onclick=closeOverlay;
+    const list=panel.querySelector('#clist'), vout=panel.querySelector('#c-verify');
+    if(!data.ok){
+      vout.textContent=data.error||'Connect is unavailable.';
+      panel.querySelector('#c-check').disabled=true;
+      overlay.classList.add('open');
+      return;
+    }
+    const render=()=>{
+      const q=panel.querySelector('#c-q').value.trim().toLowerCase();
+      list.innerHTML='';
+      data.clients.filter(c=>!q||(c.label+' '+c.id).toLowerCase().includes(q)).forEach(c=>{
+        const connected=c.status==='connected';
+        const d=document.createElement('div'); d.className='srow';
+        d.innerHTML='<div class="srow-top"><div class="srow-lbl"><b></b><span></span></div>'
+          +'<div class="srow-ctl"><button class="ghost c-copy" title="Copy the config to paste by hand">Copy config</button>'
+          +'<button class="c-act"></button></div></div>';
+        d.querySelector('b').textContent=c.label;
+        d.querySelector('span').textContent=c.status
+          +(c.plaintext_secrets&&c.plaintext_secrets.length
+            ?' — plain-text secret: '+c.plaintext_secrets.join(', '):'');
+        const act=d.querySelector('.c-act');
+        act.textContent=connected?'Remove':'Connect';
+        d.querySelector('.c-copy').onclick=async()=>{
+          const p=await post('/connect/install',{client:c.id});   // a preview: writes nothing
+          const g=p.guide||{};
+          if(!p.ok||!g.snippet){ await say(p.error||g.error||'No config for this client.'); return; }
+          await navigator.clipboard.writeText(g.command?g.command+'\n\n'+g.snippet:g.snippet);
+          await say('Copied. Paste it into '+p.path+(p.note?'. '+p.note:''));
+        };
+        act.onclick=async()=>{
+          const path=connected?'/connect/remove':'/connect/install';
+          const plan=await post(path,{client:c.id});
+          if(!plan.ok){ await say(plan.error); return; }
+          if(!plan.changed){ await say(c.label+(connected?' is not connected.':' is already up to date.')); return; }
+          if(!await askConfirm((connected?'Remove PraisonAI from ':'Add PraisonAI to ')+plan.path
+              +'? A backup of the current file is kept.',{danger:connected,ok:connected?'Remove':'Write'})) return;
+          const r=await post(path,{client:c.id,confirm:true});
+          if(!r.ok){ await say(r.error); return; }
+          if(r.note&&!connected) await say(r.note);
+          runAction(def);
+        };
+        list.appendChild(d);
+      });
+      if(!list.children.length) list.innerHTML='<div class="hint">No client matches.</div>';
+    };
+    panel.querySelector('#c-q').oninput=render;
+    panel.querySelector('#c-check').onclick=async()=>{
+      vout.textContent='Checking the MCP handshake…';
+      const v=await post('/connect/verify',{});
+      vout.textContent=v.ok?('✓ '+v.tools+' tools ready from '+(v.server||'praisonai')+'.')
+        :('✗ The server did not answer the MCP handshake: '+(v.error||'unknown error'));
+    };
+    render();
     overlay.classList.add('open');
   } else if(def.action==='logs'){
     closeOverlay(); document.getElementById('logsBtn').click();

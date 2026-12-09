@@ -730,6 +730,87 @@ def save_mcp(servers: list) -> None:
     _replace_with_retry(tmp, MCP_PATH)
 
 
+# --- Connect hub ------------------------------------------------------------
+# `praisonai connect` lives in praisonai-mcp. The hub calls the helpers that
+# command uses, imported on first use, so the two cannot drift and an install
+# without praisonai-mcp still starts. A client is named by catalog id only: the
+# file written is the catalog's fixed path under the home folder, never a path
+# taken from the request.
+CONNECT_DOCS = "https://docs.praison.ai"
+
+
+class ConnectUnavailable(RuntimeError):
+    """praisonai-mcp is not installed in the engine's environment."""
+
+
+def _connect_api():
+    try:
+        from praisonai_mcp.cli.commands import connect as cli
+        from praisonai_mcp.connect import catalog, config_io, probe
+    except ImportError as exc:
+        raise ConnectUnavailable(
+            "Connect needs praisonai-mcp: pip install praisonai-mcp") from exc
+    return cli, catalog, config_io, probe
+
+
+def _connect_home() -> pathlib.Path:
+    # The same home the CLI resolves, so both see the same client configs.
+    return pathlib.Path(os.environ.get("HOME") or pathlib.Path.home())
+
+
+def connect_clients() -> dict:
+    """One row per client, exactly as `praisonai connect --json` lists them."""
+    cli, _, _, _ = _connect_api()
+    return {"clients": cli.status_rows(_connect_home()), "docs": CONNECT_DOCS}
+
+
+def connect_change(client_id: str, remove: bool = False,
+                   confirm: bool = False) -> dict:
+    """Add (or remove) the praisonai entry in one client's config.
+
+    Without `confirm` nothing is written: the reply says what would change so
+    the UI can ask first. The diff is never returned -- its context lines are
+    the user's own file and can hold other servers' keys. The guide is built
+    from our entry alone, which references env var names, never values.
+    """
+    _, catalog, config_io, _ = _connect_api()
+    client = catalog.get_client(str(client_id or ""))      # KeyError: unknown
+    home = _connect_home()
+    if catalog.config_path(client, home) is None:
+        raise ValueError(f"{client.label} has no config file; copy the snippet instead.")
+    spec = catalog.local_spec()
+    try:
+        plan = (config_io.plan_remove(client, home, spec.name) if remove
+                else config_io.plan_write(client, spec, home))
+    except config_io.ConfigError as exc:
+        # A file we cannot change without losing the user's comments or
+        # formatting; the CLI reports it the same way and writes nothing.
+        raise ValueError(str(exc)) from exc
+    out = {"ok": True, "client": client.id, "label": client.label,
+           "path": str(catalog.config_path(client, home)),
+           "changed": bool(plan and plan.changed), "applied": False,
+           "note": client.note, "docs": client.docs or CONNECT_DOCS}
+    if not remove:
+        try:
+            out["guide"] = {"deeplink": catalog.deeplink(client, spec),
+                            "command": catalog.command(client, spec),
+                            "snippet": catalog.snippet(client, spec)}
+        except ValueError as exc:       # as `connect --print` reports it
+            out["guide"] = {"error": str(exc)}
+    if confirm and out["changed"]:
+        backup = config_io.apply(plan)
+        out.update(applied=True, backup=str(backup) if backup else None)
+    return out
+
+
+def connect_verify() -> dict:
+    """The MCP handshake `praisonai connect --verify` performs."""
+    _, catalog, _, probe = _connect_api()
+    result = probe.verify(catalog.local_spec())
+    return {"ok": result.ok, "tools": result.tools,
+            "server": result.server, "error": result.error}
+
+
 PROJECTS_PATH = DATA_DIR / "projects.json"
 
 
@@ -1926,6 +2007,23 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _connect_post(self, route: str) -> None:
+        """POST /connect/{install,remove,verify}; the body is always drained."""
+        payload = self._body()
+        try:
+            if route == "/connect/verify":
+                self._json(connect_verify())
+                return
+            self._json(connect_change(payload.get("client"),
+                                      remove=route == "/connect/remove",
+                                      confirm=payload.get("confirm") is True))
+        except ConnectUnavailable as exc:
+            self._json({"ok": False, "error": str(exc), "docs": CONNECT_DOCS}, 503)
+        except KeyError as exc:
+            self._json({"ok": False, "error": str(exc.args[0] if exc.args else exc)}, 404)
+        except (ValueError, OSError) as exc:
+            self._json({"ok": False, "error": str(exc)}, 400)
+
     # --- training -------------------------------------------------------
     def _training(self):
         """The one Trainer, built on first use so importing costs nothing."""
@@ -2232,6 +2330,13 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/mcp":
             self._json({"servers": load_mcp()})
             return
+        if route == "/connect/clients":
+            try:
+                self._json({"ok": True, **connect_clients()})
+            except ConnectUnavailable as exc:
+                self._json({"ok": False, "error": str(exc),
+                            "docs": CONNECT_DOCS}, 503)
+            return
         if self.path == "/update":
             self._json(check_for_update())
             return
@@ -2343,6 +2448,10 @@ class Handler(BaseHTTPRequestHandler):
 
         if route.startswith("/studio"):
             self._studio_dispatch("POST", route)
+            return
+
+        if route in ("/connect/install", "/connect/remove", "/connect/verify"):
+            self._connect_post(route)
             return
 
         if route == "/knowledge/configure":
