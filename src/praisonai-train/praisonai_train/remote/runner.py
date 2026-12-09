@@ -20,6 +20,7 @@ import pathlib
 import re
 import shlex
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -297,20 +298,30 @@ class RemoteRunner:
         if not config_path.exists():
             raise RemoteError(f"config not found: {config_path}")
 
-        ready = self.preflight(expect_gpus=expect_gpus)
-        if not ready.ok:
-            raise RemoteError(f"{self.host.alias}: {ready.why_not()}")
+        from praisonai_train.train.llm.env_flags import config_env
 
-        rid = validate_run_id(run_id) if run_id else _new_run_id()
-        base = self.host.resolve_workdir()
-        remote_dir = f"{base}/{rid}"
-        run = RemoteRun(
-            host=self.host.alias, run_id=rid, remote_dir=remote_dir,
-            log_path=f"{remote_dir}/train.log",
-        )
+        with tempfile.TemporaryDirectory(prefix="praisonai-train-config-") as staging:
+            snapshot = Path(staging) / config_path.name
+            try:
+                snapshot.write_bytes(config_path.read_bytes())
+                env = {**config_env(snapshot), **(env or {})}
+            except (OSError, ValueError) as exc:
+                raise RemoteError(f"Invalid training config {config_path}: {exc}") from exc
 
-        self.host.check(f"mkdir -p {shlex.quote(remote_dir)}")
-        self._ship(config_path, f"{remote_dir}/config.yaml")
+            ready = self.preflight(expect_gpus=expect_gpus)
+            if not ready.ok:
+                raise RemoteError(f"{self.host.alias}: {ready.why_not()}")
+
+            rid = validate_run_id(run_id) if run_id else _new_run_id()
+            base = self.host.resolve_workdir()
+            remote_dir = f"{base}/{rid}"
+            run = RemoteRun(
+                host=self.host.alias, run_id=rid, remote_dir=remote_dir,
+                log_path=f"{remote_dir}/train.log",
+            )
+
+            self.host.check(f"mkdir -p {shlex.quote(remote_dir)}")
+            self._ship(snapshot, f"{remote_dir}/config.yaml")
         dataset_arg = ""
         if dataset_path is not None:
             dataset_path = Path(dataset_path)
@@ -319,8 +330,6 @@ class RemoteRunner:
             self._ship(dataset_path, f"{remote_dir}/{dataset_path.name}")
             dataset_arg = f" {shlex.quote(dataset_path.name)}"
 
-        from praisonai_train.train.llm.env_flags import remote_env
-        env = {**remote_env(config_path), **(env or {})}  # `env:` / vllm_standby
         launched = self.host.run(self._launch_script(run, dataset_arg, env))
         if not launched.ok:
             detail = (launched.stderr or launched.stdout or "").strip()

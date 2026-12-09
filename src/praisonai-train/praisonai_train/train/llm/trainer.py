@@ -72,7 +72,7 @@ def _debug(*args, **kwargs):
 # is one entry plus its import.
 from praisonai_train.train.llm.methods import TRAINING_METHODS  # noqa: E402  (re-exported)
 from praisonai_train.train.llm.rl_options import RL_KEYS, rl_options  # noqa: E402
-from praisonai_train.train.llm.env_flags import apply_from_file, unsloth_env  # noqa: E402
+from praisonai_train.train.llm.env_flags import config_env, unsloth_env  # noqa: E402
 
 # Turn markers for masking the prompt out of the loss.
 #
@@ -779,7 +779,7 @@ class TrainModel:
         # and it still crashes in backward with "parameter marked as ready twice".
         if int(os.environ.get("WORLD_SIZE", 1)) > 1:
             os.environ.setdefault("UNSLOTH_USE_NEW_MODEL", "1")
-        apply_from_file(config_path)  # `env:` / vllm_standby, also before the import
+        os.environ.update(config_env(config_path))
         _lazy_import_training_deps()
         self.load_config(config_path)
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
