@@ -34,6 +34,7 @@ from praisonai_train.train.llm.model_compat import (
     LOADER_KWARGS_ONLY,
     NEEDS_16BIT_BASE,
     default_load_in_4bit,
+    precision_value,
     gguf_load_kwargs,
     gguf_lora_problems,
     passthrough_kwargs,
@@ -1156,7 +1157,7 @@ class TrainModel:
         )
         for key in OTHER_PRECISIONS:
             if view.get(key) is not None:
-                load_kwargs[key] = self._flag(view[key])
+                load_kwargs[key] = precision_value(key, view[key], self._flag)
         for key in LOADER_KWARGS_ONLY:
             if view.get(key) is not None:
                 load_kwargs[key] = view[key]

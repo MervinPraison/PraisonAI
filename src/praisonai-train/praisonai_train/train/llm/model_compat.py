@@ -127,6 +127,24 @@ def _is_off(value) -> bool:
         isinstance(value, str) and value.strip().lower() in ("", "false", "0", "no", "off", "none"))
 
 
+# unsloth 2026.12.5 picks the LoRA base format by the VALUE of these switches
+# (there is no load_in_nvfp4 / load_in_mxfp4 key outside the MLX loader).
+PRECISION_FORMATS = {
+    "load_in_4bit": ("nvfp4", "mxfp4", "nf4"),
+    "load_in_8bit": ("int8", "bnb", "bitsandbytes", "llm.int8"),
+    "load_in_fp8": ("block",),
+}
+
+
+def precision_value(key: str, value, flag):
+    """A precision switch's value: a format name stays a string, the rest is a bool."""
+    if isinstance(value, str):
+        name = value.strip().lower()
+        if name in PRECISION_FORMATS.get(key, ()):
+            return name
+    return flag(value)
+
+
 def gguf_load_kwargs(config: dict, flag, backend=None) -> dict:
     """``gguf_file`` / ``gguf_packed`` for unsloth's from_pretrained, refusing
     the combinations unsloth refuses (check_gguf_packed_request,
@@ -227,10 +245,11 @@ def passthrough_kwargs(config: dict, func, mapping_key: str, already: dict) -> d
 def default_load_in_4bit(config: dict, flag) -> bool:
     """4-bit stays the default unless another precision was chosen."""
     if config.get("load_in_4bit") is not None:
-        return flag(config["load_in_4bit"])
+        return precision_value("load_in_4bit", config["load_in_4bit"], flag)
     if any(not _is_off(config.get(k)) for k in NEEDS_16BIT_BASE):
         return False
-    return not any(flag(config.get(k), default=False) for k in OTHER_PRECISIONS)
+    return not any(precision_value(k, config.get(k), lambda v: flag(v, default=False))
+                   for k in OTHER_PRECISIONS)
 
 
 # Qwen4's chat encoder (encoding_qwen4.py, unsloth 2026.12.5) takes exactly these efforts.
