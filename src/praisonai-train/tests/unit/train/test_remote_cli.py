@@ -360,3 +360,47 @@ def test_the_runner_needs_no_dependency_beyond_the_standard_library():
     stdlib = set(getattr(sys, "stdlib_module_names", ()) or sys.builtin_module_names)
     third_party = imported - stdlib - {"praisonai_train"}
     assert not third_party, f"the runner pulls in {sorted(third_party)}"
+
+
+def test_tilde_python_reaches_preflight_and_detached_launch(tmp_path):
+    """Run the actual shell commands with a fake interpreter in the remote home."""
+    import shlex
+    import subprocess
+    import time
+
+    from praisonai_train.remote.runner import RemoteRun, RemoteRunner, _Completed
+
+    home = tmp_path / "remote home"
+    py = home / "venv" / "bin" / "python"
+    py.parent.mkdir(parents=True)
+    py.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\"\n")
+    py.chmod(0o755)
+
+    runner = RemoteRunner("local", python="~/venv/bin/python", workdir="~/x")
+
+    def run(command, timeout=None):
+        proc = subprocess.run(
+            ["sh", "-c", command], capture_output=True, text=True, cwd=str(home),
+            env={"HOME": str(home), "PATH": "/usr/bin:/bin"}, timeout=timeout or 5,
+        )
+        return _Completed(proc.returncode, proc.stdout, proc.stderr)
+
+    runner.host.run = run
+    verdict = runner.preflight()
+    assert not any("not usable" in reason for reason in verdict.reasons), verdict.reasons
+
+    run_dir = home / "run"
+    run_dir.mkdir()
+    log = run_dir / "train.log"
+    status = run_dir / "status"
+    target = RemoteRun("local", "run", str(run_dir), str(log))
+    dataset = "mixed examples.jsonl"
+    command = runner._launch_script(target, f" {shlex.quote(dataset)}", None)
+    assert run(command).ok
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and (not status.exists() or not status.read_text()):
+        time.sleep(0.02)
+    assert status.read_text().strip() == "0"
+    assert log.read_text().splitlines() == [
+        "-m", "praisonai_train", "llm", dataset, "--config", "config.yaml",
+    ]
