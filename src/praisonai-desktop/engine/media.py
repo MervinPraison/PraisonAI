@@ -295,7 +295,7 @@ class MediaSupervisor:
         job = _yir_call(urllib.request.Request(
             f"{YIR_API_BASE}/{kind}/generations", data=json.dumps(body).encode(), method="POST",
             headers={**headers, "Content-Type": "application/json", "Idempotency-Key": uuid.uuid4().hex},
-        ))
+        ), uncertain=". Yir may still have accepted the job and may charge for it; check your Yir jobs before retrying.")
         job_id = job.get("id")
         if not isinstance(job_id, str) or not job_id:
             raise RuntimeError("Yir returned no job id")
@@ -474,20 +474,29 @@ class MediaSupervisor:
 
 
 def _env_key(name: str) -> str:
-    """Read a key from the environment, then from ~/.praisonai/.env (not loaded at startup)."""
+    """Read one key from the environment, else from ~/.praisonai/.env (not loaded at startup).
+
+    Only that key is filled in, so keys already set in the environment are never replaced.
+    """
     import os
 
-    if not str(os.environ.get(name) or "").strip():
-        try:  # Same fallback as the MiniMax key, via the bots loader.
-            import bots
+    key = str(os.environ.get(name) or "").strip()
+    if not key:
+        try:
+            lines = (pathlib.Path.home() / ".praisonai" / ".env").read_text(encoding="utf-8").splitlines()
+        except (OSError, ValueError, RuntimeError):  # RuntimeError: no home directory
+            lines = []
+        for line in lines:
+            k, sep, value = line.strip().partition("=")
+            if sep and k.strip() == name:
+                key = value.strip().strip('"').strip("'")
+        if key:
+            os.environ[name] = key
+    return key
 
-            bots.load_dotenv_file(pathlib.Path.home() / ".praisonai" / ".env")
-        except Exception:  # noqa: BLE001 - key stays empty, handled by caller
-            pass
-    return str(os.environ.get(name) or "").strip()
 
-
-def _yir_call(req: urllib.request.Request) -> dict:
+def _yir_call(req: urllib.request.Request, uncertain: str = "") -> dict:
+    """Send one Yir request. `uncertain` is appended when the server may have acted on it."""
     try:
         with urllib.request.urlopen(req, timeout=60) as resp:
             job = json.loads(resp.read().decode())
@@ -497,9 +506,10 @@ def _yir_call(req: urllib.request.Request) -> dict:
             detail = json.loads(detail)["error"]["message"]
         except (ValueError, KeyError, TypeError):
             pass
-        raise RuntimeError(f"Yir: {str(detail)[:400] or exc}") from exc
-    except (urllib.error.URLError, TimeoutError) as exc:
-        raise RuntimeError(f"Yir request failed: {exc}") from exc
+        suffix = uncertain if exc.code >= 500 else ""
+        raise RuntimeError(f"Yir: {str(detail)[:400] or exc}{suffix}") from exc
+    except (OSError, ValueError) as exc:  # network, timeout, truncated or non-JSON body
+        raise RuntimeError(f"Yir request failed: {exc}{uncertain}") from exc
     if not isinstance(job, dict):
-        raise RuntimeError("Malformed Yir job response")
+        raise RuntimeError(f"Malformed Yir job response{uncertain}")
     return job

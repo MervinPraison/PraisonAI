@@ -400,10 +400,31 @@ class YirMediaTests(unittest.TestCase):
     def test_video_model_is_configured_from_praison_env(self):
         env_dir = Path(self.tmp.name) / ".praisonai"
         env_dir.mkdir()
-        (env_dir / ".env").write_text("YIR_API_KEY=from-dotenv\n", encoding="utf-8")
-        with patch.dict(os.environ, {}, clear=True):
+        (env_dir / ".env").write_text("OPENAI_API_KEY=\nYIR_API_KEY=from-dotenv\n", encoding="utf-8")
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "live-key"}, clear=True):
             by_id = {m["id"]: m for m in self.sup.list_video_models()}
             self.assertTrue(by_id["yir/bytedance/seedance-2.0-mini"]["configured"])
+            # Only the missing key is filled in; keys already in the environment stay.
+            self.assertEqual(os.environ["OPENAI_API_KEY"], "live-key")
+            self.assertEqual(os.environ["YIR_API_KEY"], "from-dotenv")
+
+    def test_uncertain_submit_failure_warns_about_charge(self):
+        for error in (media.urllib.error.URLError(TimeoutError("timed out")),
+                      media.urllib.error.HTTPError("https://gateway.yir.ai", 502, "Bad Gateway", {}, io.BytesIO(b""))):
+            with self.subTest(error=error), patch("media.urllib.request.urlopen", side_effect=error), \
+                    self.assertRaisesRegex(RuntimeError, "may still have accepted the job"):
+                self.sup.generate_image("a lighthouse", settings={}, model="yir/openai/gpt-image-2")
+
+    def test_truncated_poll_response_keeps_job_id(self):
+        with patch("media.urllib.request.urlopen", side_effect=[
+            _json_response({"id": "job_9", "status": "queued"}), io.BytesIO(b'{"id": "job_9", "sta'),
+        ]), self.assertRaisesRegex(RuntimeError, "job job_9 may still complete and be charged"):
+            self.sup.generate_image("a lighthouse", settings={}, model="yir/openai/gpt-image-2")
+
+    def test_app_csp_lets_the_video_tab_play_data_urls(self):
+        conf_path = Path(media.__file__).parent.parent / "src-tauri" / "tauri.conf.json"
+        csp = json.loads(conf_path.read_text(encoding="utf-8"))["app"]["security"]["csp"]
+        self.assertIn("media-src 'self' data:", csp)
 
     def test_poll_failure_keeps_job_id_and_charge_warning(self):
         error = media.urllib.error.URLError(TimeoutError("timed out"))
