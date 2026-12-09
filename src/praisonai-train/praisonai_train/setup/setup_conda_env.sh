@@ -186,7 +186,7 @@ if [ -n "$TORCH_INDEX" ]; then
     TORCH_INDEX_URL="https://download.pytorch.org/whl/$TORCH_INDEX"
 fi
 # Opt-in: a newer transformers than unsloth allows (new architectures such as
-# qwen4_moe need >=5.26 while unsloth 2026.12.4 caps it at 5.17). "latest" or a
+# qwen4_moe need >=5.26 while unsloth 2026.12.5 caps it at 5.17). "latest" or a
 # version; installed with --no-deps after everything else.
 TRANSFORMERS_OVERRIDE="${PRAISONAI_TRANSFORMERS:-}"
 

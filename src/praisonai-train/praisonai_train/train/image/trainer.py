@@ -26,14 +26,15 @@ Config keys (defaults in DEFAULTS):
   model_name            diffusers pipeline id or folder (``model`` also works)
   dataset               hub id, data file or image folder; ``max_samples`` caps rows
   image_column, caption_column, instance_prompt   see Data above
-  image_family          sd | sd1 | sd2 | sdxl | sd3 | flux | qwen-image | pixart
-                        (= pixart-sigma) | pixart-alpha (or a pipeline class name)
+  image_family          sd | sd1 | sd2 | sdxl | sd3 | flux | qwen-image |
+                        qwen-image-2.1 | z-image | pixart (= pixart-sigma) |
+                        pixart-alpha (or a pipeline class name)
   max_sequence_length   text tokens for Flux / Qwen-Image / PixArt prompts
                         (default: the pipeline's own)
   train_guidance_scale  Flux guidance-distilled checkpoints (dev): the guidance
                         embedding value while training (default 3.5)
   resolution            square training size in pixels (Flux / Qwen-Image: a
-                        multiple of 16, their latents are packed 2x2)
+                        multiple of 16, their latents are packed 2x2; Qwen-Image-2.1: 32)
   center_crop           centre crop after resizing (False: random crop)
   random_flip           horizontal flip half of the time (on the cached latent
                         when cache_latents is on)
