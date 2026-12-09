@@ -139,3 +139,23 @@ def test_push_merged_uploads_the_compressed_copy_and_removes_it(tmp_path, hub):
     assert hub["model.safetensors"] == b"mxfp4 weights"  # what save_method asked for
     assert b"/models/base" not in hub["config.json"]     # still through the guard
     assert set(os.listdir(tmp_path)) == before           # no sibling left in output_dir
+
+
+@pytest.mark.parametrize("failure", ["save", "multiple"])
+def test_push_merged_cleans_partial_exports_without_uploading(tmp_path, hub, monkeypatch, failure):
+    model = _Compressed()
+    save = model.save_pretrained_merged
+    before = set(tmp_path.iterdir())
+
+    def partial_save(target, saver, **kwargs):
+        save(target, saver, **kwargs)
+        if failure == "save":
+            raise RuntimeError("quantization failed")
+        os.mkdir(f"{target}-fp8")
+
+    monkeypatch.setattr(model, "save_pretrained_merged", partial_save)
+    match = "quantization failed" if failure == "save" else "multiple merged export candidates"
+    with pytest.raises(RuntimeError, match=match):
+        _hub.push_merged(model, None, "me/m", {"output_dir": str(tmp_path)}, save_method="mxfp4")
+    assert hub == {}
+    assert set(tmp_path.iterdir()) == before
