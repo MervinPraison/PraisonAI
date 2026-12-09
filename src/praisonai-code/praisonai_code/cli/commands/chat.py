@@ -142,6 +142,8 @@ def chat_main(
     theme: str = typer.Option("default", "--theme", help="UI theme: default, dark, light, minimal"),
     compact: bool = typer.Option(False, "--compact", help="Compact output mode"),
     no_rules: bool = typer.Option(False, "--no-rules", help="Disable auto-injection of project instruction files"),
+    workspace_instructions: bool = typer.Option(False, "--workspace-instructions", help="Opt-in: add workspace facts (date, working directory, platform) to the system prompt. Env fallback: PRAISON_WORKSPACE_INSTRUCTIONS"),
+    git_status: bool = typer.Option(False, "--git-status", help="Opt-in: include Git branch/dirty state in workspace instructions; implies --workspace-instructions. Env fallback: PRAISON_GIT_STATUS"),
     pure: bool = typer.Option(False, "--pure", "--no-plugins", help="Skip discovery/loading of external plugins for this run only (equivalent to PRAISONAI_NO_PLUGINS=1); persisted enable/disable state is unchanged"),
 ):
     """
@@ -193,6 +195,13 @@ def chat_main(
     if workspace:
         os.environ["PRAISONAI_WORKSPACE"] = workspace
 
+    # Workspace instructions are opt-in (CLI flag or env). Resolve once so the
+    # profiled single-prompt path and the resident TUI use the same booleans.
+    from ..integration.context_files import resolve_workspace_instruction_flags
+    workspace_instructions, git_status = resolve_workspace_instruction_flags(
+        workspace_instructions, git_status
+    )
+
     # First-run credential gate (issue #4024): route a keyless newcomer to the
     # `setup` wizard (or a detected keyless local endpoint) instead of dead-
     # ending on a raw provider error at LLM call time. Shared with `run`/`code`
@@ -237,6 +246,9 @@ def chat_main(
             # (#5140). Resolved through the same ToolResolver path as the TUI.
             tools=tools,
             toolset=toolset,
+            workspace=workspace,
+            workspace_instructions=workspace_instructions,
+            git_status=git_status,
         )
         return
     
@@ -333,6 +345,10 @@ def chat_main(
         # is a genuine restriction rather than a silently-dropped flag (#5140).
         tools=tools,
         toolset=toolset,
+        # Opt-in workspace facts; both default off, so a bare `chat` prompt is
+        # unchanged and only the user's flags/env turn them on.
+        workspace_instructions=workspace_instructions,
+        git_status=git_status,
     )
     
     tui = AsyncTUI(config=tui_config)
@@ -358,6 +374,9 @@ def _run_profiled_chat(
     profile_deep: bool = False,
     tools: Optional[str] = None,
     toolset: Optional[str] = None,
+    workspace: Optional[str] = None,
+    workspace_instructions: bool = False,
+    git_status: bool = False,
 ):
     """Run chat with profiling enabled."""
     from praisonai_code.cli.features.cli_profiler import (
@@ -406,6 +425,16 @@ def _run_profiled_chat(
         )
         if restricted is not None:
             agent_config["tools"] = restricted
+
+    if workspace_instructions or git_status:
+        from ...integration.context_files import wire_workspace_instructions
+
+        wire_workspace_instructions(
+            agent_config,
+            workspace=workspace,
+            enabled=workspace_instructions or git_status,
+            include_git=git_status,
+        )
 
     agent = Agent(**agent_config)
     profiler.mark_init_end()

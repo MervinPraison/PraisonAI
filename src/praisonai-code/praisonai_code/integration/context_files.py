@@ -16,7 +16,11 @@ from __future__ import annotations
 import glob as _glob
 import logging
 import os
+import platform
 import stat as _stat
+import subprocess
+from datetime import datetime
+from html import escape
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
@@ -655,3 +659,286 @@ def build_subtree_context_hook(
 def file_tool_matcher() -> str:
     """Regex matching file-touching tool names for the subtree-context hook."""
     return _FILE_TOOL_MATCHER
+
+
+# ============================================================================
+# Opt-in workspace instructions
+# ============================================================================
+
+# The two switches are independent opt-ins: the first adds the workspace facts
+# (date, working directory, platform), the second adds Git branch/dirty state.
+# Both are read from an explicit CLI flag or the environment, and both default
+# off so a plain ``run``/``chat``/``code`` prompt is byte-identical to today.
+WORKSPACE_INSTRUCTIONS_ENV = "PRAISON_WORKSPACE_INSTRUCTIONS"
+GIT_STATUS_ENV = "PRAISON_GIT_STATUS"
+
+# A Git lookup must never make a turn wait: a repository on a slow mount, or a
+# PATH without git, answers "no repository" after this bound.
+GIT_TIMEOUT_SECONDS = 1.0
+
+# ``git -C`` still reads these from the environment, and they point git at a
+# different repository than the one being reported. Dropped from the child env
+# so the block describes the directory it names.
+_GIT_LOCATION_VARIABLES = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+)
+
+_WORKSPACE_START = "<workspace>"
+_WORKSPACE_END = "</workspace>"
+_TRUTHY = ("1", "true", "yes", "on")
+
+
+def _env_opt_in(name: str) -> bool:
+    """Whether the environment opted into ``name`` with a truthy value."""
+    return os.environ.get(name, "").strip().lower() in _TRUTHY
+
+
+def resolve_workspace_instruction_flags(
+    workspace_instructions: bool = False, git_status: bool = False
+) -> Tuple[bool, bool]:
+    """Resolve the two opt-in switches from CLI flags and the environment.
+
+    Returns ``(enabled, include_git)``. Asking for Git status implies the
+    workspace block it annotates, so ``--git-status`` alone is still useful;
+    neither switch is ever turned on implicitly.
+    """
+    enabled = bool(workspace_instructions) or _env_opt_in(WORKSPACE_INSTRUCTIONS_ENV)
+    include_git = bool(git_status) or _env_opt_in(GIT_STATUS_ENV)
+    return enabled or include_git, include_git
+
+
+def _git_env() -> Dict[str, str]:
+    """The process environment without the variables that relocate the repo."""
+    return {
+        name: value
+        for name, value in os.environ.items()
+        if name not in _GIT_LOCATION_VARIABLES
+    }
+
+
+def _git_output(cwd: str, args: List[str]) -> Optional[str]:
+    """stdout of one ``git -C cwd`` call, or None when git is absent or says no."""
+    try:
+        completed = subprocess.run(
+            [
+                "git",
+                "--no-optional-locks",
+                "-c",
+                "core.fsmonitor=false",
+                "-C",
+                cwd,
+                *args,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=GIT_TIMEOUT_SECONDS,
+            check=False,
+            env=_git_env(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    return completed.stdout
+
+
+def _git_summary(cwd: str) -> Optional[str]:
+    """``repo (branch main, 3 modified, 1 untracked)``, or None outside a repo."""
+    status = _git_output(
+        cwd, ["status", "--porcelain=v2", "--branch", "--untracked-files=all"]
+    )
+    if status is None:
+        return None
+    lines = status.splitlines()
+    prefix = "# branch.head "
+    branch_line = next((line for line in lines if line.startswith(prefix)), None)
+    if branch_line is None:
+        # The status succeeded but did not report a branch. That is missing
+        # information, not the detached-HEAD case.
+        parts = ["branch unknown"]
+    else:
+        branch = branch_line[len(prefix) :].strip()
+        # A successful empty branch (or Git's explicit marker) is detached;
+        # only a failed lookup is unknown.
+        if branch in ("", "(detached)"):
+            parts = ["detached HEAD"]
+        else:
+            parts = [f"branch {escape(branch)}"]
+    modified = sum(line.startswith(("1 ", "2 ", "u ")) for line in lines)
+    untracked = sum(line.startswith("? ") for line in lines)
+    if modified:
+        parts.append(f"{modified} modified")
+    if untracked:
+        parts.append(f"{untracked} untracked")
+    return "repo (" + ", ".join(parts) + ")"
+
+
+def build_workspace_instructions_block(
+    *,
+    cwd: Optional[str] = None,
+    now: Optional[datetime] = None,
+    system: Optional[str] = None,
+    machine: Optional[str] = None,
+    include_git: bool = False,
+) -> str:
+    """Return the ``<workspace>`` block for the current run.
+
+    Args:
+        cwd: Working directory to report (defaults to the process cwd).
+        now: Clock to read the date from (defaults to ``datetime.now()``).
+        system: OS name to report (defaults to ``platform.system()``).
+        machine: Architecture to report (defaults to ``platform.machine()``).
+        include_git: When True, collect Git branch/dirty state. Off by default
+            so a workspace block alone never runs a subprocess.
+
+    The date is local, without a time zone: the block states the calendar day
+    the user is working in, which is what "today" means to them.
+    """
+    workdir = cwd or os.getcwd()
+    displayed_path = escape(workdir.replace("\r", r"\r").replace("\n", r"\n"))
+    lines = [
+        _WORKSPACE_START,
+        f"Date: {(now or datetime.now()).strftime('%Y-%m-%d')}",
+        f"Working directory: {displayed_path}",
+    ]
+
+    if include_git:
+        git = _git_summary(workdir)
+        if git:
+            lines.append(f"Git: {git}")
+
+    os_name = system or platform.system() or "unknown"
+    arch = machine or platform.machine()
+    lines.append(f"Platform: {os_name} ({arch})" if arch else f"Platform: {os_name}")
+    lines.append(_WORKSPACE_END)
+    return "\n".join(lines)
+
+
+def _workspace_text_field(agent_config: Dict[str, Any]) -> str:
+    """The existing prompt field to extend: backstory, else instructions."""
+    if "backstory" in agent_config:
+        return "backstory"
+    if "instructions" in agent_config:
+        return "instructions"
+    return "backstory"
+
+
+def wire_workspace_instructions(
+    agent_config: Dict[str, Any],
+    *,
+    workspace: Optional[str] = None,
+    enabled: bool = False,
+    include_git: bool = False,
+    now: Optional[datetime] = None,
+    system: Optional[str] = None,
+    machine: Optional[str] = None,
+) -> str:
+    """Attach opt-in workspace facts to an Agent config's prompt text.
+
+    The block is appended to the same ``backstory``/``instructions`` field the
+    caller already populates, so no core Agent keyword is added and the SDK's
+    default prompt is untouched. A refresh hook is registered on the existing
+    ``AFTER_TOOL`` channel only when a block is actually emitted.
+
+    Returns the block that was attached (``""`` when both switches are off).
+    """
+    if not enabled and not include_git:
+        return ""
+    block = build_workspace_instructions_block(
+        cwd=workspace,
+        now=now,
+        system=system,
+        machine=machine,
+        include_git=include_git,
+    )
+    field = _workspace_text_field(agent_config)
+    existing = agent_config.get(field) or ""
+    agent_config[field] = (
+        f"{existing}\n\n{block}" if existing else block
+    )
+
+    hook = build_workspace_instructions_hook(
+        block,
+        cwd=workspace,
+        include_git=include_git,
+        now=now,
+        system=system,
+        machine=machine,
+    )
+    _register_workspace_instructions_hook(agent_config, hook)
+    return block
+
+
+def build_workspace_instructions_hook(
+    initial_block: str,
+    *,
+    cwd: Optional[str] = None,
+    include_git: bool = False,
+    now: Optional[datetime] = None,
+    system: Optional[str] = None,
+    machine: Optional[str] = None,
+) -> Callable[[Any], Any]:
+    """Build an ``AFTER_TOOL`` hook that re-attaches changed workspace facts.
+
+    The initial block is already in the prompt. This hook reuses the existing
+    ``AFTER_TOOL`` additional-context channel only when the facts changed (a
+    file made the tree dirty, a checkout switched branch, the date rolled
+    over), so it never repeats the same block on every tool result.
+    """
+    state = {"last": initial_block}
+
+    def _hook(_hook_input: Any):
+        try:
+            block = build_workspace_instructions_block(
+                cwd=cwd,
+                now=now,
+                system=system,
+                machine=machine,
+                include_git=include_git,
+            )
+        except Exception:  # pragma: no cover - defensive: a hook never fails a turn
+            return None
+        if block == state["last"]:
+            return None
+        state["last"] = block
+        try:
+            from praisonaiagents.hooks import HookResult
+        except ImportError:
+            return None
+        return HookResult(decision="allow", additional_context=block)
+
+    _hook.__name__ = "workspace_instructions_refresh"
+    return _hook
+
+
+def _register_workspace_instructions_hook(
+    agent_config: Dict[str, Any], hook: Callable[[Any], Any]
+) -> None:
+    """Register ``hook`` on the config's registry, preserving existing hooks."""
+    try:
+        from praisonaiagents.hooks import HookEvent, HookRegistry
+
+        registry = agent_config.get("hooks")
+        if isinstance(registry, HookRegistry):
+            registry.register_function(
+                event=HookEvent.AFTER_TOOL,
+                func=hook,
+                name="workspace_instructions_refresh",
+            )
+        elif registry is None:
+            registry = HookRegistry()
+            registry.register_function(
+                event=HookEvent.AFTER_TOOL,
+                func=hook,
+                name="workspace_instructions_refresh",
+            )
+            agent_config["hooks"] = registry
+    except Exception:
+        # The initial block still succeeded; the refresh is best-effort.
+        pass

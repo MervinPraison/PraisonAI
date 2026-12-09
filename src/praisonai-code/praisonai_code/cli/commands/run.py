@@ -4,6 +4,7 @@ Run command group for PraisonAI CLI.
 Provides agent execution commands.
 """
 
+import os
 from contextlib import contextmanager
 from typing import Any, Dict, Optional, List
 
@@ -472,6 +473,8 @@ def _wire_run_agent_config(
     no_rules: bool,
     instructions: Optional[List[str]],
     verbose: Any,
+    workspace_instructions: bool = False,
+    git_status: bool = False,
 ) -> None:
     """Wire the shared agent surface (tools/MCP/session/instructions/approval).
 
@@ -541,6 +544,16 @@ def _wire_run_agent_config(
     _wire_subtree_context_hook(
         agent_config, no_rules=no_rules, instructions=instructions
     )
+
+    if workspace_instructions or git_status:
+        from ...integration.context_files import wire_workspace_instructions
+
+        wire_workspace_instructions(
+            agent_config,
+            workspace=os.environ.get("PRAISONAI_WORKSPACE") or os.getcwd(),
+            enabled=workspace_instructions or git_status,
+            include_git=git_status,
+        )
 
 
 def _parse_permissions(allow: Optional[List[str]], deny: Optional[List[str]], permissions_file: Optional[str], default: Optional[str]) -> Optional[dict]:
@@ -1497,6 +1510,8 @@ def run_main(
     approve_all_tools: bool = typer.Option(False, "--approve-all-tools", help="Require approval for ALL tool calls, not just dangerous tools"),
     approval_timeout: Optional[str] = typer.Option(None, "--approval-timeout", help="Seconds to wait for approval. Use 'none' for indefinite wait"),
     no_rules: bool = typer.Option(False, "--no-rules", help="Disable auto-injection of project instruction files"),
+    workspace_instructions: bool = typer.Option(False, "--workspace-instructions", help="Opt-in: add workspace facts (date, working directory, platform) to the system prompt. Env fallback: PRAISON_WORKSPACE_INSTRUCTIONS"),
+    git_status: bool = typer.Option(False, "--git-status", help="Opt-in: include Git branch/dirty state in workspace instructions; implies --workspace-instructions. Env fallback: PRAISON_GIT_STATUS"),
     pure: bool = typer.Option(False, "--pure", "--no-plugins", help="Skip discovery/loading of external plugins for this run only (equivalent to PRAISONAI_NO_PLUGINS=1); persisted enable/disable state is unchanged"),
     instructions: Optional[List[str]] = typer.Option(None, "--instructions", help="Extra instruction/context source (file path, glob, or http(s):// URL) to load alongside AGENTS.md/CLAUDE.md. Repeatable; merges on top of config-declared 'instructions'."),
     # Permission flags for CI-safe declarative policies
@@ -1635,6 +1650,13 @@ def run_main(
     # repeatable ``--instructions`` flags so both the prompt and profiled run
     # paths load the same extra guidance alongside AGENTS.md/CLAUDE.md.
     merged_instructions = _merge_instructions(instructions)
+
+    # Workspace instructions are opt-in (CLI flag or env). Resolve once so every
+    # direct-agent path below shares the same two booleans.
+    from ..integration.context_files import resolve_workspace_instruction_flags
+    workspace_instructions, git_status = resolve_workspace_instruction_flags(
+        workspace_instructions, git_status
+    )
 
     # Ingest piped stdin so `run` composes in Unix pipelines and CI, e.g.
     #   cat error.log | praisonai run "Diagnose the root cause"
@@ -1968,6 +1990,8 @@ def run_main(
             subagents=subagents,
             no_rules=no_rules,
             instructions=merged_instructions,
+            workspace_instructions=workspace_instructions,
+            git_status=git_status,
         )
         return
     
@@ -2018,6 +2042,8 @@ def run_main(
             instructions=merged_instructions,
             append_system_prompt=resolved_append_prompt,
             image=image,
+            workspace_instructions=workspace_instructions,
+            git_status=git_status,
         )
         return
     
@@ -2157,6 +2183,8 @@ def run_main(
                 approve_all_tools=approve_all_tools,
                 approval_timeout=approval_timeout,
                 max_tokens=max_tokens,
+                workspace_instructions=workspace_instructions,
+                git_status=git_status,
             )
         return
     
@@ -2237,6 +2265,8 @@ def run_main(
             image=image,
             durable=durable,
             resume_run_id=resume_run_id,
+            workspace_instructions=workspace_instructions,
+            git_status=git_status,
         )
 
 
@@ -2469,6 +2499,8 @@ def _run_prompt(
     image: Optional[List[str]] = None,
     durable: bool = False,
     resume_run_id: Optional[str] = None,
+    workspace_instructions: bool = False,
+    git_status: bool = False,
 ):
     """Run a direct prompt."""
     output = get_output_controller()
@@ -2622,6 +2654,8 @@ def _run_prompt(
             # The run journal is opened by the in-process Agent; the warm
             # runtime would silently run the turn without it.
             and not durable
+            and not workspace_instructions
+            and not git_status
             and not any([
                 mcp, mcp_servers, tools, toolset, approval, approve_all_tools,
                 memory, permissions_config, fork, instructions,
@@ -2667,6 +2701,8 @@ def _run_prompt(
             output_mode in _IN_PROCESS_OUTPUT_MODES
             or durable
             or _text_run_renders_in_process(output_mode, image=image)
+            or workspace_instructions
+            or git_status
         ) and not image:
             from praisonaiagents import Agent
             from ..state.project_sessions import apply_cli_session_continuity
@@ -2710,6 +2746,8 @@ def _run_prompt(
                 no_rules=no_rules,
                 instructions=instructions,
                 verbose=verbose,
+                workspace_instructions=workspace_instructions,
+                git_status=git_status,
             )
             if durable:
                 from praisonaiagents.config.feature_configs import ExecutionConfig
@@ -3401,6 +3439,8 @@ def _run_custom_agent(
     subagents: Optional[str] = None,
     no_rules: bool = False,
     instructions: Optional[List[str]] = None,
+    workspace_instructions: bool = False,
+    git_status: bool = False,
 ):
     """Run a custom agent definition."""
     output = get_output_controller()
@@ -3544,6 +3584,15 @@ def _run_custom_agent(
         _wire_subtree_context_hook(
             agent_config, no_rules=no_rules, instructions=instructions
         )
+        if workspace_instructions or git_status:
+            from ...integration.context_files import wire_workspace_instructions
+
+            wire_workspace_instructions(
+                agent_config,
+                workspace=os.environ.get("PRAISONAI_WORKSPACE") or os.getcwd(),
+                enabled=workspace_instructions or git_status,
+                include_git=git_status,
+            )
         agent = Agent(**agent_config)
         # Reasoning effort applied via the property setter (not a constructor
         # kwarg) so defaults are unchanged when --thinking is omitted.
@@ -3618,6 +3667,8 @@ def _run_prompt_profiled(
     approve_all_tools: bool = False,
     approval_timeout: Optional[str] = None,
     max_tokens: Optional[int] = None,
+    workspace_instructions: bool = False,
+    git_status: bool = False,
 ):
     """Run a direct prompt with profiling enabled."""
     from praisonai_code.cli.features.cli_profiler import (
@@ -3706,6 +3757,17 @@ def _run_prompt_profiled(
     _wire_subtree_context_hook(
         agent_config, no_rules=no_rules, instructions=instructions
     )
+    if workspace_instructions or git_status:
+        import os
+
+        from ...integration.context_files import wire_workspace_instructions
+
+        wire_workspace_instructions(
+            agent_config,
+            workspace=os.environ.get("PRAISONAI_WORKSPACE") or os.getcwd(),
+            enabled=workspace_instructions or git_status,
+            include_git=git_status,
+        )
     agent = Agent(**agent_config)
     if session_id or auto_save_name:
         apply_cli_session_continuity(agent, session_id or auto_save_name, auto_save=auto_save_name)
