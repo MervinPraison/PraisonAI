@@ -274,6 +274,9 @@ def _dispatch_remote(resolved, remote_overrides, config_path, dataset):
     # run that did not complete.
     if state.startswith("failed"):
         raise typer.Exit(1)
+    typer.echo("fetch: " + remote_settings.fetch_hint(
+        block["host"], run.run_id, str(resolved.get("final_model_dir") or "lora_model"),
+        block["python"], block["workdir"]))
     return True
 
 

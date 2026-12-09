@@ -404,3 +404,11 @@ def test_tilde_python_reaches_preflight_and_detached_launch(tmp_path):
     assert log.read_text().splitlines() == [
         "-m", "praisonai_train", "llm", dataset, "--config", "config.yaml",
     ]
+
+
+def test_fetch_hint_names_the_run_and_keeps_a_tilde_for_the_remote_shell():
+    from praisonai_train.remote.settings import fetch_hint
+    assert fetch_hint("gpubox", "run-1") == "praisonai-train remote fetch gpubox run-1 lora_model"
+    hint = fetch_hint("gpubox", "run-1", "out/final", "~/venv/bin/python", "~/work")
+    assert hint == ("praisonai-train remote fetch gpubox run-1 out/final "
+                    "--python '~/venv/bin/python' --workdir '~/work'")
