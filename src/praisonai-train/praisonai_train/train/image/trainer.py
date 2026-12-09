@@ -296,6 +296,7 @@ class ImageTrainer:
         self.adapter = adapters.adapter_for(
             "" if cfg.get("image_family") else adapters.pipeline_class_name(cfg["model_name"]),
             cfg.get("image_family"), cfg)
+        adapters.require_pipeline_class(self.adapter)
         dtype = {"fp16": torch.float16, "bf16": torch.bfloat16}.get(
             cfg["mixed_precision"], torch.float32)
         pipe = DiffusionPipeline.from_pretrained(cfg["model_name"], torch_dtype=dtype,

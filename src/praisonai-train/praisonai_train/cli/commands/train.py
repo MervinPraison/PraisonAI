@@ -669,7 +669,8 @@ def train_export(
         None, "--base-model", help="Base model id (for chat-template selection)"),
     mtp_draft: bool = typer.Option(
         False, "--mtp-draft/--no-mtp-draft",
-        help="Also download the stock MTP drafter (Gemma-4 only) for fast inference"),
+        help="Also download the stock MTP drafter when one is published (Gemma-4, Qwen4-35B-A3B, "
+             "or any unsloth/<model>-GGUF repo with an MTP file) for fast inference"),
     push: Optional[bool] = typer.Option(
         None, "--push/--no-push",
         help="ollama: push to ollama.com after `ollama create` (--no-push keeps it local)"),

@@ -777,3 +777,24 @@ def test_tiny_qwen_image_21_lora_trains_and_reloads_and_matches_the_pipeline_ste
                           ad.encode(pipe, ["a y square"], 32))
     want = expected[:, -tokens.shape[1]:]  # the pipeline keeps the target image's tokens
     assert torch.allclose(pred.reshape(1, tokens.shape[2], 4).transpose(1, 2), want, atol=1e-5)
+
+
+# ---- a diffusers too old for the pipeline class is refused up front ------------------
+@pytest.mark.parametrize("family, cls", [("z-image", "ZImagePipeline"),
+                                         ("qwen-image-2.1", "QwenImage21Pipeline")])
+def test_old_diffusers_without_the_pipeline_class_is_refused_with_versions(
+        monkeypatch, family, cls):
+    import sys
+    import types
+    fake = types.ModuleType("diffusers")
+    fake.__version__ = "0.41.2"
+    monkeypatch.setitem(sys.modules, "diffusers", fake)
+    ad = adapters.adapter_for("", family)
+    with pytest.raises(RuntimeError, match=rf"{cls}.*diffusers>=0\.43\.0.*installed 0\.41\.2"):
+        adapters.require_pipeline_class(ad)
+    setattr(fake, cls, object)  # a diffusers that has it passes
+    adapters.require_pipeline_class(ad)
+
+
+def test_families_with_older_pipelines_need_no_class_check():
+    assert adapters.require_pipeline_class(adapters.adapter_for("", "flux")) is None
