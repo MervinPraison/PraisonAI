@@ -20,6 +20,7 @@ import pathlib
 import re
 import shlex
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -288,25 +289,28 @@ class RemoteRunner:
 
         from praisonai_train.train.llm.env_flags import config_env
 
-        try:
-            env = {**config_env(config_path), **(env or {})}
-        except ValueError as exc:
-            raise RemoteError(str(exc)) from exc
+        with tempfile.TemporaryDirectory(prefix="praisonai-train-config-") as staging:
+            snapshot = Path(staging) / config_path.name
+            try:
+                snapshot.write_bytes(config_path.read_bytes())
+                env = {**config_env(snapshot), **(env or {})}
+            except (OSError, ValueError) as exc:
+                raise RemoteError(f"Invalid training config {config_path}: {exc}") from exc
 
-        ready = self.preflight(expect_gpus=expect_gpus)
-        if not ready.ok:
-            raise RemoteError(f"{self.host.alias}: {ready.why_not()}")
+            ready = self.preflight(expect_gpus=expect_gpus)
+            if not ready.ok:
+                raise RemoteError(f"{self.host.alias}: {ready.why_not()}")
 
-        rid = validate_run_id(run_id) if run_id else _new_run_id()
-        base = self.host.resolve_workdir()
-        remote_dir = f"{base}/{rid}"
-        run = RemoteRun(
-            host=self.host.alias, run_id=rid, remote_dir=remote_dir,
-            log_path=f"{remote_dir}/train.log",
-        )
+            rid = validate_run_id(run_id) if run_id else _new_run_id()
+            base = self.host.resolve_workdir()
+            remote_dir = f"{base}/{rid}"
+            run = RemoteRun(
+                host=self.host.alias, run_id=rid, remote_dir=remote_dir,
+                log_path=f"{remote_dir}/train.log",
+            )
 
-        self.host.check(f"mkdir -p {shlex.quote(remote_dir)}")
-        self._ship(config_path, f"{remote_dir}/config.yaml")
+            self.host.check(f"mkdir -p {shlex.quote(remote_dir)}")
+            self._ship(snapshot, f"{remote_dir}/config.yaml")
         dataset_arg = ""
         if dataset_path is not None:
             dataset_path = Path(dataset_path)

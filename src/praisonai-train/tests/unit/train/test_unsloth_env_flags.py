@@ -6,6 +6,7 @@ rank and on the remote host.
 """
 
 import os
+from types import SimpleNamespace
 
 import pytest
 
@@ -82,6 +83,37 @@ def test_remote_config_is_checked_before_contacting_host(tmp_path):
     runner = rr.RemoteRunner.__new__(rr.RemoteRunner)
     with pytest.raises(rr.RemoteError, match="UNSLOTH_INVALID"):
         runner.start(cfg)
+
+
+def test_remote_launch_ships_the_config_it_validated(tmp_path, monkeypatch):
+    cfg = tmp_path / "c.yaml"
+    contents = "env: {UNSLOTH_A: 3, UNSLOTH_B: 4}\n"
+    cfg.write_text(contents)
+    runner = rr.RemoteRunner("worker")
+    scripts = []
+    shipped = []
+    runner.host = SimpleNamespace(
+        alias="worker", python="python3", resolve_workdir=lambda: "/runs",
+        check=lambda _command: None,
+        run=lambda command: scripts.append(command) or rr._Completed(0, "", ""),
+    )
+
+    def change_original(expect_gpus):
+        cfg.write_text("model_name: updated\n")
+        return rr.RemotePreflight(ok=True)
+
+    def ship_config(source, target):
+        shipped.append((source, target, source.read_text()))
+
+    monkeypatch.setattr(runner, "preflight", change_original)
+    monkeypatch.setattr(runner, "_ship", ship_config)
+    runner.start(cfg, run_id="sample", env={"UNSLOTH_B": "7"})
+    source, destination, actual = shipped[0]
+    assert destination == "/runs/sample/config.yaml"
+    assert actual == contents
+    assert not source.exists()
+    assert "export UNSLOTH_A=3;" in scripts[0]
+    assert "export UNSLOTH_B=7;" in scripts[0]
 
 
 def test_the_remote_launch_exports_the_flags(tmp_path):
