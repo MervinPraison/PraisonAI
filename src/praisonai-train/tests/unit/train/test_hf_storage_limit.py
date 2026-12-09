@@ -5,6 +5,7 @@ refused at commit with HTTP 400 "Private storage limit reached for user ...".
 The Hub has no API for the private storage limit, so the push names the size
 first and, when refused, says what happened and where the file still is.
 """
+import struct
 import sys
 import types
 
@@ -55,7 +56,8 @@ def _trainer():
 
 def _gguf(tmp_path, size=3 * GB):
     path = tmp_path / "model.Q4_K_M.gguf"
-    with open(path, "wb") as f:
+    with open(path, "wb") as f:  # a real (empty-metadata) header: the privacy guard reads it
+        f.write(b"GGUF" + struct.pack("<IQQ", 3, 0, 0))
         f.truncate(size)
     return path
 

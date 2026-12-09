@@ -26,6 +26,9 @@ def write_gguf(path, meta):
             body += s(key) + struct.pack("<II", 4, value)
         elif value and isinstance(value[0], str):
             body += s(key) + struct.pack("<IIQ", 9, 8, len(value)) + b"".join(s(v) for v in value)
+        elif value and isinstance(value[0], list):  # an array of string arrays
+            body += s(key) + struct.pack("<IIQ", 9, 9, len(value)) + b"".join(
+                struct.pack("<IQ", 8, len(v)) + b"".join(s(x) for x in v) for v in value)
         else:
             body += s(key) + struct.pack("<IIQ", 9, 6, len(value)) + struct.pack(f"<{len(value)}f", *value)
     with open(path, "wb") as fh:
@@ -135,3 +138,22 @@ def test_vision_gguf_pushes_go_through_the_guard(monkeypatch, module):
     monkeypatch.setattr(mod, "push_gguf", lambda *a, **k: calls.append((a[1:3], k)))
     inst.push_model_gguf()
     assert calls == [(("tok", "me/vlm"), {"quantization_method": "q4_k_m"})]
+
+
+def test_nested_arrays_are_walked_not_skipped(tmp_path):
+    write_gguf(tmp_path / "m.gguf", {"general.tags": [["ok", "/home/alice/data"]],
+                                     "general.name": "built on dgxspark"})
+    meta = _privacy.gguf_metadata(str(tmp_path / "m.gguf"))
+    assert ("general.tags", "/home/alice/data") in meta and ("general.name", "built on dgxspark") in meta
+    with pytest.raises(_privacy.PersonalInfoError, match="general.tags"):
+        _privacy.check_gguf(str(tmp_path / "m.gguf"), {})
+
+
+@pytest.mark.parametrize("body", [b"not a gguf at all", b"GGUF\x03\0\0\0",  # bad header, truncated
+                                  b"GGUF" + struct.pack("<IQQ", 3, 0, 1) + struct.pack("<Q", 1) + b"k"
+                                  + struct.pack("<I", 77)])  # unknown value type
+def test_unreadable_metadata_refuses_unless_allowed(tmp_path, body, caplog):
+    (tmp_path / "m.gguf").write_bytes(body)
+    with pytest.raises(_privacy.PersonalInfoError, match=r"m\.gguf.*could not read GGUF metadata"):
+        _privacy.check_gguf(str(tmp_path / "m.gguf"), {})
+    _privacy.check_gguf(str(tmp_path / "m.gguf"), {"allow_personal_info": True})

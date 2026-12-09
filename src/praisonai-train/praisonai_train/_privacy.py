@@ -93,39 +93,56 @@ _GGUF_SIZES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12:
 
 
 def gguf_metadata(path: str) -> list[tuple[str, str]]:
-    """String metadata of a GGUF file, ``tokenizer.*`` keys (the vocab) left out."""
+    """String metadata of a GGUF file, ``tokenizer.*`` keys (the vocab) left out.
+    Nested arrays are walked; a bad header, an unknown value type or a short
+    file raises ValueError (the caller refuses: it fails closed)."""
     import struct
-    out = []
+    out: list[tuple[str, str]] = []
     with open(path, "rb") as fh:
+        def unpack(fmt):
+            size = struct.calcsize(fmt)
+            data = fh.read(size)
+            if len(data) != size:
+                raise ValueError("GGUF file ends early")
+            return struct.unpack(fmt, data)
+
         def text():
-            return fh.read(struct.unpack("<Q", fh.read(8))[0]).decode("utf-8", "replace")
-        if fh.read(4) != b"GGUF":
-            return out
-        _version, _tensors, count = struct.unpack("<IQQ", fh.read(20))
-        for _ in range(count):
-            key, (kind,) = text(), struct.unpack("<I", fh.read(4))
-            keep = not key.startswith("tokenizer.")
+            return fh.read(unpack("<Q")[0]).decode("utf-8", "replace")
+
+        def value(kind, key, keep):
             if kind == 8:
-                value = text()
-                out += [(key, value)] if keep else []
+                v = text()
+                out.extend([(key, v)] if keep else [])
             elif kind == 9:
-                item, n = struct.unpack("<IQ", fh.read(12))
-                if item == 8:
-                    values = [text() for _ in range(n)]
-                    out += [(key, v) for v in values] if keep else []
-                elif item in _GGUF_SIZES:
+                item, n = unpack("<IQ")
+                if item in _GGUF_SIZES:
                     fh.seek(_GGUF_SIZES[item] * n, 1)
-                else:  # nested arrays: no metadata we write; stop reading
-                    break
-            else:
+                else:
+                    for _ in range(n):
+                        value(item, key, keep)
+            elif kind in _GGUF_SIZES:
                 fh.seek(_GGUF_SIZES[kind], 1)
+            else:
+                raise ValueError(f"unknown GGUF value type {kind} for {key}")
+
+        if fh.read(4) != b"GGUF":
+            raise ValueError("not a GGUF file")
+        for _ in range(unpack("<IQQ")[2]):
+            key = text()
+            value(unpack("<I")[0], key, not key.startswith("tokenizer."))
     return out
 
 
 def check_gguf(path: str, config: Mapping) -> None:
     """Refuse a GGUF whose metadata (not its vocab) holds personal information."""
-    found = [f"{os.path.basename(path)} {key} ({kind})" for key, value in gguf_metadata(path)
-             for _n, kind in leaks(value)]
+    try:
+        meta = gguf_metadata(path)
+    except (ValueError, OSError) as exc:  # unreadable: refuse, never pass unchecked
+        meta, found = [], [f"{os.path.basename(path)} (could not read GGUF metadata: {exc})"]
+    else:
+        found = []
+    found += [f"{os.path.basename(path)} {key} ({kind})" for key, value in meta
+              for _n, kind in leaks(value)]
     if found and not allowed(config):
         raise PersonalInfoError("Not pushed: personal information in " + ", ".join(found[:10]) +
                                 ". Remove it, or set allow_personal_info: true to push anyway.")
