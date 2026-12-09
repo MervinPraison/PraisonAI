@@ -923,6 +923,12 @@ class TrainModel:
                 "Run `hf auth login` or `export HF_TOKEN=hf_...`. To train "
                 "without publishing, set huggingface_save: false."
             )
+        from praisonai_train import _privacy
+        if self._flag(self.config.get("push_to_hub")) and not _privacy.allowed(self.config):
+            raise ValueError(
+                "push_to_hub uploads every checkpoint during training (training_args.bin, local "
+                "paths) without the personal-info check. Set huggingface_save: true with "
+                "hf_model_name for a checked push of the final model, or allow_personal_info: true.")
 
         # Disk: model downloads + checkpoints + merged export need headroom. A 10GB
         # floor catches the common "no space left on device" mid-run failure early.

@@ -201,16 +201,6 @@ def print_report(report: Mapping, metrics: Sequence[str]) -> None:
             print(f"{key}: {base.get(key, float('nan')):.4f} -> {tuned[key]:.4f}")
 
 
-def push_if_asked(model, config: Mapping) -> None:
-    if config.get("hf_model_name") or config.get("push_to_hub"):
-        repo = config.get("hf_model_name") or config.get("hub_model_id")
-        if repo:
-            model.push_to_hub(repo, private=bool(config.get("hf_private", True)),
-                              token=config.get("hf_token") or None)
-        else:
-            logger.warning("push_to_hub is set but no hf_model_name/hub_model_id; not pushed.")
-
-
 # -- the run timeline (see timeline.py) ------------------------------------
 def open_timeline(config: Mapping):
     """The run's :class:`~praisonai_train.train.timeline.Timeline` in ``output_dir``."""
