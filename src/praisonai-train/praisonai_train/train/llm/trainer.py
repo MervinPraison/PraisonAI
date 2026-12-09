@@ -217,6 +217,38 @@ LOADER_OPTIONS = (
 )
 
 
+def adapter_lora_settings(model):
+    """The LoRA settings of an adapter that was loaded with the model, else {}.
+
+    `model_name` may be the folder of an earlier run's adapter (round 2, or
+    SFT then DPO). unsloth then keeps training that adapter, but only when
+    get_peft_model is called with the adapter's own settings; any other value
+    raises "Your model already has LoRA adapters. Your new parameters are
+    different." after the model has loaded.
+    """
+    peft_config = getattr(model, "peft_config", None)
+    cfg = peft_config.get("default") if isinstance(peft_config, dict) else None
+    if cfg is None:
+        return {}
+    found = {}
+    for key in ("r", "lora_alpha", "lora_dropout", "bias", "use_rslora", "use_dora",
+                "layers_to_transform", "layers_pattern", "init_lora_weights"):
+        if hasattr(cfg, key):
+            found[key] = getattr(cfg, key)
+    targets = getattr(cfg, "target_modules", None)
+    if targets:
+        found["target_modules"] = targets if isinstance(targets, str) else sorted(targets)
+    tied = sorted(getattr(cfg, "modules_to_tie", None) or ())
+    # Fold PEFT's embedding aliases without changing other qualified module names.
+    aliases = {"model.embed_tokens": "embed_tokens", "model.lm_head": "lm_head"}
+    saved = dict.fromkeys(aliases.get(name, name)
+                          for name in [*(getattr(cfg, "modules_to_save", None) or ()), *tied])
+    found["modules_to_save"] = list(saved) or None
+    if hasattr(cfg, "ensure_weight_tying") or tied:
+        found["ensure_weight_tying"] = bool(tied)
+    return found
+
+
 def model_access_kwargs(config, flag):
     """Everything that decides WHICH weights load, and how they are reached.
 
@@ -1323,6 +1355,19 @@ class TrainModel:
         # only on FastModel, so they also force it.
         peft_cls = fast_model if (on_fast_model or (selectors and fast_model is not None)) \
             else FastLanguageModel
+        adapter = adapter_lora_settings(self.model)
+        if adapter:
+            # Keep training the adapter model_name points at, with its own settings.
+            differs = sorted(key for key, value in adapter.items()
+                             if key in peft_kwargs and peft_kwargs[key] != value)
+            for key, value in adapter.items():
+                if value is None:
+                    peft_kwargs.pop(key, None)
+                else:
+                    peft_kwargs[key] = value
+            print("NOTE: model_name is an earlier run's LoRA adapter: training continues "
+                  "that adapter with its own settings"
+                  + (f" ({', '.join(differs)} from the config are ignored)." if differs else "."))
         self.model = peft_cls.get_peft_model(self.model, **peft_kwargs)
         _debug("DEBUG: LoRA adapters added.")
 
