@@ -591,7 +591,12 @@ class Trainer:
 # per-method hint instead, and the trainer still enforces them.
 METHOD_REQUIREMENTS = {
     "grpo": ("reward_funcs",),
+    "rloo": ("reward_funcs",),      # GRPO's inputs, a different advantage estimate
+    "distill": ("teacher_model",),  # the model whose outputs the student learns from
 }
+
+# Requirements the form has a field for; the rest can only come from the CLI.
+FORM_FIELDS = frozenset({"teacher_model"})
 
 # The columns each method expects, for the error message rather than a check.
 METHOD_COLUMNS = {
@@ -601,6 +606,9 @@ METHOD_COLUMNS = {
     "cpo": ("prompt", "chosen", "rejected"),
     "kto": ("prompt", "completion", "label"),
     "reward": ("chosen", "rejected"),
+    "grpo": ("prompt",),
+    "rloo": ("prompt",),
+    "distill": ("prompt",),
 }
 
 
@@ -610,9 +618,10 @@ def check_method_requirements(config):
     missing = [key for key in METHOD_REQUIREMENTS.get(method, ())
                if not config.get(key)]
     if missing:
-        raise ValueError(
-            f"{method} needs {', '.join(missing)}, which this form does not "
-            f"collect -- run it from the command line instead")
+        cli_only = [key for key in missing if key not in FORM_FIELDS]
+        hint = (", which this form does not collect -- run it from the command "
+                "line instead") if cli_only else ""
+        raise ValueError(f"{method} needs {', '.join(missing)}{hint}")
     return method
 
 

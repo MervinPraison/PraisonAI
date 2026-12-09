@@ -451,6 +451,6 @@ test('an emptied remote python falls back to the default', async () => {
 test('every method the engine accepts is offered', async () => {
   const { doc } = await boot();
   const offered = [...doc.getElementById('tMethod').options].map((o) => o.value).sort();
-  assert.deepEqual(offered, ['cpo', 'cpt', 'dpo', 'grpo', 'kto', 'orpo', 'reward', 'sft'],
+  assert.deepEqual(offered, ['cpo', 'cpt', 'distill', 'dpo', 'grpo', 'kto', 'orpo', 'reward', 'rloo', 'sft'],
                    'the picker and the trainer registry disagree');
 });

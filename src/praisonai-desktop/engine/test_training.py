@@ -1046,6 +1046,20 @@ class TrainForm(unittest.TestCase):
         self.assertFalse(disabled, "reward is not selectable")
         self.assertNotIn("not available", label)
 
+    def test_rloo_and_distill_can_be_chosen(self):
+        options = {v: (label, disabled) for v, label, disabled in _method_options()}
+        for name in ("rloo", "distill"):
+            self.assertIn(name, options)
+            self.assertFalse(options[name][1], f"{name} is not selectable")
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_teacher_model_reaches_the_config_only_when_filled(self):
+        config = _train_config(dict(self.BASE, method="distill", teacher_model="org/teacher"))
+        self.assertEqual(config["teacher_model"], "org/teacher")
+        self.assertNotIn("teacher_model", _train_config(self.BASE))
+        # a value left in the hidden field does not leak into another method
+        self.assertNotIn("teacher_model", _train_config(dict(self.BASE, teacher_model="x")))
+
     @unittest.skipUnless(shutil.which("node"), "node is not installed")
     def test_fp8_toggle_reaches_the_config_as_the_only_precision(self):
         config = _train_config(dict(self.BASE, load_in_fp8="true"))
