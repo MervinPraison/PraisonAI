@@ -206,6 +206,14 @@ def should_defer_tools(
     else:
         return False
 
+_WORD_RE = re.compile(r"\w+")
+# Han ideographs, Hiragana/Katakana and Hangul (syllables and jamo).
+_CJK_RUN_RE = re.compile(
+    "[\u1100-\u11ff\u3040-\u30ff\u3130-\u318f\u3400-\u4dbf"
+    "\u4e00-\u9fff\uac00-\ud7a3\uf900-\ufaff]+"
+)
+
+
 class BM25ToolSearcher:
     """
     Simple BM25 implementation for tool search.
@@ -228,10 +236,28 @@ class BM25ToolSearcher:
         self._build_index()
     
     def _tokenize(self, text: str) -> List[str]:
-        """Simple tokenization - lowercase, alphanumeric + underscores."""
+        """Lowercase word tokens; Han, kana and Hangul runs become bigrams.
+
+        Chinese and Japanese are written without spaces, and Korean attaches
+        particles to words ("날씨를"), so whole runs would almost never
+        match a query term. Overlapping character bigrams let "날씨" match
+        "날씨를" and "翻訳" match "翻訳します".
+        """
         if not text:
             return []
-        return re.findall(r'\b[a-zA-Z0-9_]+\b', text.lower())
+        tokens: List[str] = []
+        for word in _WORD_RE.findall(text.lower()):
+            runs = _CJK_RUN_RE.findall(word)
+            if not runs:
+                tokens.append(word)
+                continue
+            tokens.extend(part for part in _CJK_RUN_RE.split(word) if part)
+            for run in runs:
+                if len(run) == 1:
+                    tokens.append(run)
+                else:
+                    tokens.extend(run[i:i + 2] for i in range(len(run) - 1))
+        return tokens
     
     def _build_index(self):
         """Build BM25 index from catalog."""
