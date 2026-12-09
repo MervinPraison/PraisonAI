@@ -52,8 +52,7 @@ def _task(config: Mapping, report: Mapping) -> str:
     return spec.name if spec else task
 
 
-HUB_ID = re.compile(r"^[A-Za-z0-9][\w.-]*(/[A-Za-z0-9][\w.-]*)?$")
-LOCAL_FILES = (".json", ".jsonl", ".csv", ".parquet", ".txt", ".tsv")
+HUB_ID, LOCAL_FILES = re.compile(r"^[A-Za-z0-9][\w.-]*(/[A-Za-z0-9][\w.-]*)?$"), (".json", ".jsonl", ".csv", ".parquet", ".txt")
 
 
 def hub_id(name) -> str:
@@ -82,7 +81,6 @@ def render(out: str, config: Mapping, report: Mapping, where: str) -> str:
     adapter_path = os.path.join(out, "adapter_config.json")
     adapter = json.loads(_read(adapter_path)) if os.path.isfile(adapter_path) else None
     base = _base_id(raw_base, adapter)
-    base_text = f"`{base}`" if base else "a local model"
     if adapter and task != "image":
         cls = "AutoPeftModel" + PEFT_CLASSES.get(str(adapter.get("task_type")), "")
         lib, load = "peft", [f"from peft import {cls}", f'model = {cls}.from_pretrained("{{w}}")']
@@ -97,7 +95,7 @@ def render(out: str, config: Mapping, report: Mapping, where: str) -> str:
         [f"datasets: [{data}]"] if data else []) + [
         f"tags: [praisonai-train, {task}]", "---", ""]
     lines = front + [f"# {repo.split('/')[-1] if repo else f'Fine-tuned {base or "model"}'}", "",
-                     f"Fine-tuned from {base_text} with PraisonAI Train: task `{task}`, method {method}.",
+                     f"Fine-tuned from {f'`{base}`' if base else 'a local model'} with PraisonAI Train: task `{task}`, method {method}.",
                      "", "## Data", "", (f"`{data}`" if data else "A local dataset") +
                      (f" (split `{split}`)" if split else "") +
                      f": {report.get('train_rows', '?')} training rows, "
