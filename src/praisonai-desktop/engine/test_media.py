@@ -343,7 +343,7 @@ class YirMediaTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.sup = media.MediaSupervisor(Path(self.tmp.name))
         for patcher in (
-            patch.dict(os.environ, {"YIR_API_KEY": "yir-key"}, clear=True),
+            patch.dict(os.environ, {"YIR_API_KEY": "yir-key", "PRAISONAI_DESKTOP_VERSION": "1.2.3"}, clear=True),
             patch("pathlib.Path.home", return_value=Path(self.tmp.name)),
             patch("media.time.sleep"),
         ):
@@ -366,7 +366,7 @@ class YirMediaTests(unittest.TestCase):
         submit, poll = request.call_args_list[0].args[0], request.call_args_list[1].args[0]
         self.assertEqual(submit.full_url, "https://gateway.yir.ai/v1/images/generations")
         self.assertEqual(submit.get_header("Authorization"), "Bearer yir-key")
-        self.assertEqual(submit.get_header("User-agent"), media.YIR_USER_AGENT)
+        self.assertEqual(submit.get_header("User-agent"), "praisonai-desktop/1.2.3")
         self.assertTrue(submit.get_header("Idempotency-key"))
         self.assertEqual(json.loads(submit.data), {
             "model": "google/nano-banana-2",
@@ -375,7 +375,7 @@ class YirMediaTests(unittest.TestCase):
         })
         self.assertEqual(poll.full_url, "https://gateway.yir.ai/v1/jobs/job_1")
         self.assertEqual(poll.get_method(), "GET")
-        self.assertEqual(poll.get_header("User-agent"), media.YIR_USER_AGENT)
+        self.assertEqual(poll.get_header("User-agent"), "praisonai-desktop/1.2.3")
         self.assertEqual(request.call_args_list[3].args[0], "https://files.example/a.png")
         self.assertEqual(Path(result["path"]).read_bytes(), image)
         self.assertEqual(result["data_url"], "data:image/png;base64," + base64.b64encode(image).decode())
@@ -393,8 +393,24 @@ class YirMediaTests(unittest.TestCase):
         submit = request.call_args_list[0].args[0]
         self.assertEqual(submit.full_url, "https://gateway.yir.ai/v1/videos/generations")
         self.assertEqual(json.loads(submit.data)["model"], "bytedance/seedance-2.0-mini")
+        self.assertEqual(request.call_args_list[1].args[0], "https://files.example/v.mp4")
         self.assertEqual(Path(result["path"]).read_bytes(), b"mp4-bytes")
-        self.assertEqual(result["url"], "https://files.example/v.mp4")
+        self.assertEqual(result["data_url"], "data:video/mp4;base64," + base64.b64encode(b"mp4-bytes").decode())
+
+    def test_video_model_is_configured_from_praison_env(self):
+        env_dir = Path(self.tmp.name) / ".praisonai"
+        env_dir.mkdir()
+        (env_dir / ".env").write_text("YIR_API_KEY=from-dotenv\n", encoding="utf-8")
+        with patch.dict(os.environ, {}, clear=True):
+            by_id = {m["id"]: m for m in self.sup.list_video_models()}
+            self.assertTrue(by_id["yir/bytedance/seedance-2.0-mini"]["configured"])
+
+    def test_poll_failure_keeps_job_id_and_charge_warning(self):
+        error = media.urllib.error.URLError(TimeoutError("timed out"))
+        with patch("media.urllib.request.urlopen", side_effect=[
+            _json_response({"id": "job_9", "status": "queued"}), error,
+        ]), self.assertRaisesRegex(RuntimeError, "job job_9 may still complete and be charged"):
+            self.sup.generate_video("a drone shot", settings={}, model="yir/bytedance/seedance-2.0-mini")
 
     def test_failed_and_empty_jobs_raise_without_saving(self):
         for job, message in [

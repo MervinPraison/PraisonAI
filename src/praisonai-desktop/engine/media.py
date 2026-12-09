@@ -27,8 +27,6 @@ YIR_API_BASE = "https://gateway.yir.ai/v1"
 YIR_IMAGE_MODELS = ("yir/google/nano-banana-2", "yir/openai/gpt-image-2")
 # Yir image models take an aspect ratio rather than exact pixels.
 YIR_ASPECT_RATIOS = {"1024x1024": "1:1", "1792x1024": "16:9", "1024x1792": "9:16"}
-# Lets Yir identify which integration a request comes from; carries no user data.
-YIR_USER_AGENT = "praisonai-desktop/0.1.0"
 
 # Video model catalog. Each entry declares the env key that unlocks it, so the
 # desktop can show a model picker instead of the old hardcoded Replicate path.
@@ -89,7 +87,7 @@ class MediaSupervisor:
                     "id": m["id"],
                     "display_name": m["display_name"],
                     "provider": m["provider"],
-                    "configured": any(os.environ.get(k) for k in m["env"]),
+                    "configured": any(_env_key(k) for k in m["env"]),
                 }
             )
         return models
@@ -286,17 +284,13 @@ class MediaSupervisor:
         """Submit a Yir job, poll it to a terminal state and return the first result URL."""
         import os
 
-        if not os.environ.get("YIR_API_KEY"):
-            try:  # Same ~/.praisonai/.env fallback as the MiniMax key above.
-                import bots
-
-                bots.load_dotenv_file(pathlib.Path.home() / ".praisonai" / ".env")
-            except Exception:  # noqa: BLE001 - key stays empty, handled below
-                pass
-        api_key = str(os.environ.get("YIR_API_KEY") or "").strip()
+        api_key = _env_key("YIR_API_KEY")
         if not api_key:
             raise ValueError("Yir API key required (YIR_API_KEY)")
-        headers = {"Authorization": f"Bearer {api_key}", "User-Agent": YIR_USER_AGENT}
+        # Lets Yir identify which integration a request comes from; carries no user data.
+        version = os.environ.get("PRAISONAI_DESKTOP_VERSION")
+        headers = {"Authorization": f"Bearer {api_key}",
+                   "User-Agent": f"praisonai-desktop/{version}" if version else "praisonai-desktop"}
         body = {"model": model.split("/", 1)[1], "input": {"type": "text", "prompt": prompt}, "parameters": parameters}
         job = _yir_call(urllib.request.Request(
             f"{YIR_API_BASE}/{kind}/generations", data=json.dumps(body).encode(), method="POST",
@@ -313,7 +307,10 @@ class MediaSupervisor:
                     "It may still complete and be charged."
                 )
             time.sleep(3)
-            job = _yir_call(urllib.request.Request(f"{YIR_API_BASE}/jobs/{job_id}", headers=headers))
+            try:
+                job = _yir_call(urllib.request.Request(f"{YIR_API_BASE}/jobs/{job_id}", headers=headers))
+            except RuntimeError as exc:
+                raise RuntimeError(f"{exc} (job {job_id} may still complete and be charged)") from exc
         if job["status"] != "succeeded":
             error = job.get("error") if isinstance(job.get("error"), dict) else {}
             raise RuntimeError(f"Yir job {job['status']}: {error.get('message') or 'no detail provided'}")
@@ -403,11 +400,14 @@ class MediaSupervisor:
         local_path = self.out / "videos" / f"{file_id}.mp4"
         # Result URLs are pre-signed, so the download carries no Yir credentials.
         with urllib.request.urlopen(url, timeout=300) as vid:
-            local_path.write_bytes(vid.read())
-        if not local_path.stat().st_size:
-            local_path.unlink()
+            raw = vid.read()
+        if not raw:
             raise RuntimeError("video download was empty")
-        return {"id": file_id, "path": str(local_path), "url": url, "model": model, "prompt": prompt}
+        local_path.write_bytes(raw)
+        # Like the SDK path: the app CSP blocks remote media, so preview from a data URL.
+        data_url = "data:video/mp4;base64," + base64.b64encode(raw).decode()
+        return {"id": file_id, "path": str(local_path), "url": None, "data_url": data_url,
+                "model": model, "prompt": prompt}
 
     def _generate_video_replicate(self, prompt: str) -> dict:
         import os
@@ -471,6 +471,20 @@ class MediaSupervisor:
                 }
             )
         return out
+
+
+def _env_key(name: str) -> str:
+    """Read a key from the environment, then from ~/.praisonai/.env (not loaded at startup)."""
+    import os
+
+    if not str(os.environ.get(name) or "").strip():
+        try:  # Same fallback as the MiniMax key, via the bots loader.
+            import bots
+
+            bots.load_dotenv_file(pathlib.Path.home() / ".praisonai" / ".env")
+        except Exception:  # noqa: BLE001 - key stays empty, handled by caller
+            pass
+    return str(os.environ.get(name) or "").strip()
 
 
 def _yir_call(req: urllib.request.Request) -> dict:

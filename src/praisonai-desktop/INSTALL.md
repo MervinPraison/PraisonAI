@@ -130,7 +130,7 @@ the data folder above:
 | `REPLICATE_API_TOKEN` | MiniMax video-01 |
 | `OPENAI_API_KEY` | Sora 2 |
 | `GEMINI_API_KEY` / `GOOGLE_API_KEY` | Veo 3.1 |
-| `YIR_API_KEY` | Seedance 2.0 Mini (through Yir) |
+| `YIR_API_KEY` | Seedance 2.0 Mini through Yir (also read from `~/.praisonai/.env`) |
 
 Models without a configured key appear disabled in the dropdown.
 
