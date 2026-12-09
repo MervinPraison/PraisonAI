@@ -6,7 +6,7 @@
 
 Unsloth inside. Text LLMs, vision, embeddings, rerankers, classifiers, speech, text-to-speech, image LoRAs and text-diffusion models. Plus agent training for [PraisonAI](https://github.com/MervinPraison/PraisonAI) agents.
 
-[![PyPI](https://img.shields.io/pypi/v/praisonai-train?label=PyPI)](https://pypi.org/project/praisonai-train/)
+[![PyPI](https://img.shields.io/pypi/v/aitrain?label=PyPI)](https://pypi.org/project/aitrain/)
 [![Python](https://img.shields.io/pypi/pyversions/praisonai-train)](https://pypi.org/project/praisonai-train/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/MervinPraison/PraisonAI/blob/main/LICENSE)
 [![Video](https://img.shields.io/badge/Watch-Fine--tune%20Qwen%204%20on%20a%20B300-red?logo=youtube)](https://youtu.be/VC47BpF_GM4)
@@ -122,14 +122,16 @@ pip install --no-deps "transformers>=5.26"
 
 ```bash
 # Agent training and dataset tools only (lightweight, no GPU)
-pip install praisonai-train
+pip install aitrain
 
 # + LLM fine-tuning (torch, unsloth, trl, peft, ...)
-pip install "praisonai-train[llm]"
+pip install "aitrain[llm]"
 
 # Or as part of the full PraisonAI stack (same commands as `praisonai train ...`)
 pip install "praisonai[train]"
 ```
+
+The `aitrain` command uses the `praisonai-train` engine. Existing `praisonai-train` installations and commands keep working.
 
 Each kind of model has its own extra, so you install only what you train:
 
@@ -156,7 +158,7 @@ setup-conda-env   # or: bash praisonai_train/setup/setup_conda_env.sh
 PRAISONAI_SETUP_DRY_RUN=1 bash praisonai_train/setup/setup_conda_env.sh
 ```
 
-The `[llm]` floors are unsloth 2026.12.4's own minimums, and `praisonai-train llm` checks them at start-up, so an
+The `[llm]` floors are unsloth 2026.12.4's own minimums, and `aitrain llm` checks them at start-up, so an
 environment built with `--no-deps` or by hand fails with a message naming what to upgrade. There are no upper bounds:
 a newer transformers installed on purpose (Qwen 4 needs `>=5.26`) is not refused.
 
@@ -168,7 +170,7 @@ The numbers match the diagram at the top.
 `instruction` / `input` / `output`. A Hugging Face dataset id works too. Check it first:
 
 ```bash
-praisonai-train validate data/train.jsonl --out data/clean.jsonl
+aitrain validate data/train.jsonl --out data/clean.jsonl
 ```
 
 **02 Config.** One YAML file holds the model, the LoRA settings and the task. Start from the template in
@@ -176,23 +178,23 @@ praisonai-train validate data/train.jsonl --out data/clean.jsonl
 without training:
 
 ```bash
-praisonai-train llm -c config.yaml --dry-run
+aitrain llm -c config.yaml --dry-run
 ```
 
 Flags override the file: `--model`, `--method`, `--epochs`, `--max-steps`, `--learning-rate`, `--batch-size`,
 `--grad-accum`, `--lora-r`, `--lora-alpha`, `--max-seq-length`, `--output-dir`, `--chat-template`.
-`praisonai-train models qwen` lists the models the installed unsloth can load. A real run writes the resolved settings
+`aitrain models qwen` lists the models the installed unsloth can load. A real run writes the resolved settings
 to `./config.yaml` in the folder you run it from (an older, different file there is kept as `config.yaml.bak`).
 
 **03 Train.** Here, or on a GPU box over SSH:
 
 ```bash
-praisonai-train llm -c config.yaml
-praisonai-train llm data/clean.jsonl --model unsloth/Qwen3-8B-unsloth-bnb-4bit --epochs 1
+aitrain llm -c config.yaml
+aitrain llm data/clean.jsonl --model unsloth/Qwen3-8B-unsloth-bnb-4bit --epochs 1
 
 # On a remote GPU host from your ~/.ssh/config
-praisonai-train remote preflight gpu-box
-praisonai-train remote start gpu-box -c config.yaml -d data/clean.jsonl
+aitrain remote preflight gpu-box
+aitrain remote start gpu-box -c config.yaml -d data/clean.jsonl
 ```
 
 Methods for text LLMs (`--method` or `method:`): `sft` (default), `cpt`, `dpo`, `orpo`, `grpo`, `rloo`, `cpo`, `kto`.
@@ -200,16 +202,16 @@ Methods for text LLMs (`--method` or `method:`): `sft` (default), `cpt`, `dpo`, 
 **04 Test.** Score the tuned model on rows it did not train on, next to the base model:
 
 ```bash
-praisonai-train eval -c config.yaml --base --data data/test.jsonl -n 300 --out eval.json
-praisonai-train infer "My order hasn't arrived after two weeks." -c config.yaml -d lora_model
+aitrain eval -c config.yaml --base --data data/test.jsonl -n 300 --out eval.json
+aitrain infer "My order hasn't arrived after two weeks." -c config.yaml -d lora_model
 ```
 
 **05 Share.** Publishing is off until you turn it on. Export an already-trained model without training again:
 
 ```bash
-praisonai-train export hf     --model-dir lora_model --hf your-hf-username/my-model
-praisonai-train export gguf   --model-dir lora_model --quant q4_k_m
-praisonai-train export ollama --model-dir lora_model --ollama my-model --quant q4_k_m --no-push
+aitrain export hf     --model-dir lora_model --hf your-hf-username/my-model
+aitrain export gguf   --model-dir lora_model --quant q4_k_m
+aitrain export ollama --model-dir lora_model --ollama my-model --quant q4_k_m --no-push
 ```
 
 Or set `huggingface_save`, `ollama_save` and `ollama_push` in the config (with `hf_model_name` / `ollama_model` set
