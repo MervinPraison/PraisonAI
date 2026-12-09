@@ -360,3 +360,27 @@ def test_the_runner_needs_no_dependency_beyond_the_standard_library():
     stdlib = set(getattr(sys, "stdlib_module_names", ()) or sys.builtin_module_names)
     third_party = imported - stdlib - {"praisonai_train"}
     assert not third_party, f"the runner pulls in {sorted(third_party)}"
+
+
+def test_a_tilde_python_is_expanded_on_the_remote_host(tmp_path):
+    """`--remote-python ~/venv/bin/python` must reach the shell unquoted at the `~`."""
+    import subprocess as _sp
+
+    from praisonai_train.remote.runner import RemoteRunner, _Completed
+
+    home = tmp_path / "home"
+    (home / "venv" / "bin").mkdir(parents=True)
+    py = home / "venv" / "bin" / "python"
+    py.write_text("#!/bin/sh\necho Python 3.12.0\n")
+    py.chmod(0o755)
+
+    runner = RemoteRunner("local", python="~/venv/bin/python", workdir="~/x")
+
+    def run(command, timeout=None):
+        proc = _sp.run(["sh", "-c", command], capture_output=True, text=True, cwd=str(home),
+                       env={"HOME": str(home), "PATH": "/usr/bin:/bin"})
+        return _Completed(proc.returncode, proc.stdout or "", proc.stderr or "")
+
+    runner.host.run = run
+    verdict = runner.preflight()
+    assert not any("not usable" in r for r in verdict.reasons), verdict.reasons

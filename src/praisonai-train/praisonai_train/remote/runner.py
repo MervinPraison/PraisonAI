@@ -214,6 +214,17 @@ def _new_run_id() -> str:
 # --------------------------------------------------------------------------- #
 # The runner
 # --------------------------------------------------------------------------- #
+def _remote_path(path: str) -> str:
+    """Quote `path` for the remote shell but let a leading `~/` expand there.
+
+    `--remote-python ~/venv/bin/python` is the natural spelling; plain
+    shlex.quote made the shell look for a directory literally named `~`.
+    """
+    if path.startswith("~/"):
+        return "~/" + shlex.quote(path[2:])
+    return shlex.quote(path)
+
+
 class RemoteRunner:
     """Drive a training run on a remote GPU host over SSH.
 
@@ -246,7 +257,7 @@ class RemoteRunner:
             # Nothing else is meaningful if we can't even connect.
             return RemotePreflight(ok=False, reasons=reasons)
 
-        py = self.host.run(f"{shlex.quote(self.host.python)} --version")
+        py = self.host.run(f"{_remote_path(self.host.python)} --version")
         if not py.ok:
             reasons.append(
                 f"{self.host.python} not usable on {self.host.alias}"
@@ -325,7 +336,7 @@ class RemoteRunner:
             )
         cd = f"cd {shlex.quote(run.remote_dir)}"
         train = (
-            f"{shlex.quote(self.host.python)} -m praisonai_train "
+            f"{_remote_path(self.host.python)} -m praisonai_train "
             f"llm{dataset_arg} --config config.yaml"
         )
         # Record status so `status` can tell how it ended; write the pid so
