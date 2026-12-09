@@ -8,6 +8,7 @@ Extra debug logging is added to help trace the root cause of errors.
 """
 
 import os
+import json
 import logging
 import re
 import sys
@@ -544,18 +545,59 @@ def alpaca_conversation(instruction, input_text, output):
             {"role": "assistant", "content": output or ""}]
 
 
+def _parsed_calls(calls):
+    """Assistant tool_calls with JSON-string arguments turned into dicts (what templates expect)."""
+    out = []
+    for call in calls:
+        call = dict(call)
+        fn = call.get("function")
+        if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
+            try:
+                call["function"] = {**fn, "arguments": json.loads(fn["arguments"])}
+            except ValueError:
+                pass
+        out.append(call)
+    return out
+
+
 def standard_turns(convo):
-    """ShareGPT ``{from, value}`` turns as ``{role, content}`` (others unchanged)."""
+    """ShareGPT ``{from, value}`` turns as ``{role, content}`` (others unchanged).
+
+    Tool turns keep ``tool_calls`` (arguments as dicts), ``tool_call_id`` and ``name``.
+    """
     turns = []
     for turn in convo or []:
         if not isinstance(turn, dict):
             continue
         if "role" in turn:
-            turns.append({"role": turn["role"], "content": turn.get("content")})
+            out = {"role": turn["role"], "content": turn.get("content")}
+            for key in ("tool_calls", "tool_call_id", "name"):
+                if turn.get(key):
+                    out[key] = _parsed_calls(turn[key]) if key == "tool_calls" else turn[key]
+            if out.get("tool_calls") and out["content"] is None:
+                out["content"] = ""
+            turns.append(out)
         elif "from" in turn:
             role = _SHAREGPT_ROLES.get(str(turn["from"]).lower(), turn["from"])
             turns.append({"role": role, "content": turn.get("value")})
     return turns
+
+
+def is_tool_data(columns, convos):
+    """True for a `tools` column or any tool turn / assistant tool_calls in `convos`."""
+    return "tools" in (columns or ()) or any(
+        isinstance(t, dict) and (t.get("role") == "tool" or t.get("tool_calls"))
+        for convo in convos or [] for t in convo or [])
+
+
+def _tools_list(value):
+    """A row's `tools` schema (a list, or a JSON string of one), else None."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return None
+    return value or None
 
 
 def row_conversation(row):
@@ -616,12 +658,20 @@ def formatting_prompts_func(examples, tokenizer, template_kwargs=None):
 
     # Check if the example has a "conversations" field.
     if "conversations" in examples:
-        for convo in examples["conversations"]:
+        convos = examples["conversations"]
+        tool_mode = is_tool_data(examples.keys(), convos)
+        for i, convo in enumerate(convos):
+            tool_kwargs = {}
+            if tool_mode:  # keep tool_calls / tool turns; pass the row's tools schema
+                convo = standard_turns(convo)
+                tools = _tools_list(examples["tools"][i]) if "tools" in examples else None
+                tool_kwargs = {"tools": tools} if tools else {}
             try:
                 formatted = tokenizer.apply_chat_template(
                     convo,
                     tokenize=False,  # Return a plain string
                     add_generation_prompt=False,
+                    **tool_kwargs,
                     **(template_kwargs or {}),
                 )
             except Exception as e:
@@ -1451,7 +1501,14 @@ class TrainModel:
         # praisonaiagents.eval.export_sft) are the ShareGPT shape under another name.
         if "messages" in dataset.column_names and "conversations" not in dataset.column_names:
             dataset = dataset.rename_column("messages", "conversations")
-        if "conversations" in dataset.column_names:
+        if "conversations" in dataset.column_names and is_tool_data(
+                dataset.column_names,
+                dataset.select(range(min(200, len(dataset))))["conversations"]
+                if hasattr(dataset, "select") else []):
+            # standardize_sharegpt drops tool_calls and refuses non-text turns;
+            # formatting_prompts_func normalises these rows itself.
+            _debug("DEBUG: Tool-calling dataset; keeping tools and tool turns.")
+        elif "conversations" in dataset.column_names:
             _debug("DEBUG: Standardizing dataset (ShareGPT style)...")
             dataset = standardize_sharegpt(dataset)
         else:
