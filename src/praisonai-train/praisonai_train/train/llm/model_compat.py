@@ -293,6 +293,27 @@ def _check_qwen4_thinking(config: dict, out: dict) -> None:
                          f"reasoning_effort={effort!r}. Use reasoning_effort: off, or drop enable_thinking.")
 
 
+# Inkling 2's chat_template.jinja: effort_map keys, or a number in [0.0, 0.99]; unset is 0.9.
+INKLING_REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+_INKLING_RE = re.compile(r"(?<![a-z0-9])inkling-?2(?![0-9.])", re.IGNORECASE)
+
+
+def _check_inkling_effort(config: dict, out: dict) -> None:
+    """Refuse the reasoning_effort values Inkling 2's template raises on, before training."""
+    if not _INKLING_RE.search(str(config.get("model_name") or config.get("model") or "")):
+        return
+    effort = out.get("reasoning_effort")
+    if effort is None:
+        return
+    number = isinstance(effort, (int, float)) and not isinstance(effort, bool)
+    if (isinstance(effort, str) and effort.strip() in INKLING_REASONING_EFFORTS) or (
+            number and 0.0 <= effort <= 0.99):
+        return
+    raise ValueError(f"Unsupported reasoning_effort {effort!r} for Inkling 2. Allowed: "
+                     f"{', '.join(INKLING_REASONING_EFFORTS)}, or a number from 0.0 to 0.99. "
+                     "Unset means 0.9 (high).")
+
+
 def chat_template_kwargs(config: dict) -> dict:
     """Extra keyword arguments for every ``apply_chat_template`` call.
 
@@ -313,6 +334,7 @@ def chat_template_kwargs(config: dict) -> dict:
     if config.get("reasoning_effort") is not None:
         out["reasoning_effort"] = config["reasoning_effort"]
     _check_qwen4_thinking(config, out)
+    _check_inkling_effort(config, out)
     return out
 
 
