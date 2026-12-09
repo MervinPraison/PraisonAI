@@ -430,7 +430,7 @@ Hub uploads use checks for the export format. In task-trainer folders and merged
 eligible `.md`, `.json`, `.jinja`, `.yaml`, and `.yml` files up to 20 MiB are uploaded as scrubbed copies.
 Matches in scanned `.txt`, `.py`, `.cfg`, or `.toml` files up to 20 MiB block the upload and identify the file
 and line. Folder uploads exclude `training_args.bin`. GGUF uploads check string metadata, excluding keys
-under `tokenizer.*`. Unreadable GGUF metadata blocks the upload by default.
+under `tokenizer.*`. A metadata read error blocks the upload by default.
 
 `allow_personal_info: true`, `--allow-personal-info`, and `PRAISONAI_TRAIN_ALLOW_PERSONAL_INFO=1` allow an
 otherwise blocked upload and emit a warning ([`_privacy.py`](praisonai_train/_privacy.py)). For text LLMs,
