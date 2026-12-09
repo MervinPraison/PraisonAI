@@ -1,7 +1,5 @@
 """``README.md`` model card for a saved model folder, built only from what the
-run already has: base model, task and method, dataset and rows, base vs tuned
-eval, training settings and how to load it.
-
+run already has (base model, method, data, eval, settings, how to load it).
 ``model_card:`` in the config: ``auto`` (default) writes it, replacing a card a
 library wrote (PEFT's template, sentence-transformers' one); ``off`` writes
 none; a file path copies that card instead. A README without front matter
@@ -94,7 +92,8 @@ def render(out: str, config: Mapping, report: Mapping, where: str) -> str:
         f"library_name: {lib}", f"pipeline_tag: {tag}"] + (
         [f"datasets: [{data}]"] if data else []) + [
         f"tags: [praisonai-train, {task}]", "---", ""]
-    lines = front + [f"# {repo.split('/')[-1] if repo else f'Fine-tuned {base or "model"}'}", "",
+    title = repo.split("/")[-1] if repo else "Fine-tuned " + (base or "model")
+    lines = front + [f"# {title}", "",
                      f"Fine-tuned from {f'`{base}`' if base else 'a local model'} with PraisonAI Train: task `{task}`, method {method}.",
                      "", "## Data", "", (f"`{data}`" if data else "A local dataset") +
                      (f" (split `{split}`)" if split else "") +
