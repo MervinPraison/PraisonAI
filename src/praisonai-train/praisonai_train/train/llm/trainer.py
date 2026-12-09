@@ -1926,6 +1926,10 @@ class TrainModel:
         # version differences (save_safetensors, group_by_length...) warn
         # instead of crashing the run.
         valid = _accepted_config_fields(cfg_cls)
+        if method == "distill" and valid and "max_length" not in valid:
+            sft_params.pop("max_length", None)
+            print("NOTE: distill: max_seq_length does not cap the sequence with this TRL config. "
+                  "Set max_completion_length to bound the student's answers.")
         if valid and method not in ("sft", "cpt") and "max_prompt_length" in valid \
                 and "max_prompt_length" not in sft_params:
             # Older TRL preference configs still take it; TRL 1.15 removed it.
