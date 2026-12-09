@@ -426,16 +426,16 @@ A saved model folder gets a `README.md` built from what the run knows (base mode
 how to load it), with no local paths. `auto` replaces a card a library wrote, and keeps one you wrote by hand; `off`
 writes none; a path copies your file instead ([`train/model_card.py`](praisonai_train/train/model_card.py)).
 
-Hub uploads use checks for the export format. Task-trainer folders and merged LLM or vision exports scan
-supported text files up to 20 MiB for personal information. Cards and configuration files are uploaded as
-scrubbed copies. A match in another scanned text file blocks the upload and identifies the file and line.
-Folder uploads exclude `training_args.bin`. GGUF uploads check string metadata, excluding tokenizer
-vocabulary. Unreadable GGUF metadata blocks the upload by default.
+Hub uploads use checks for the export format. In task-trainer folders and merged LLM or vision exports,
+eligible `.md`, `.json`, `.jinja`, `.yaml`, and `.yml` files up to 20 MiB are uploaded as scrubbed copies.
+Matches in scanned `.txt`, `.py`, `.cfg`, or `.toml` files up to 20 MiB block the upload and identify the file
+and line. Folder uploads exclude `training_args.bin`. GGUF uploads check string metadata, excluding keys
+under `tokenizer.*`. Unreadable GGUF metadata blocks the upload by default.
 
 `allow_personal_info: true`, `--allow-personal-info`, and `PRAISONAI_TRAIN_ALLOW_PERSONAL_INFO=1` allow an
 otherwise blocked upload and emit a warning ([`_privacy.py`](praisonai_train/_privacy.py)). For text LLMs,
 use `huggingface_save: true` with `hf_model_name` to upload the export. Training-time uploads via
-`push_to_hub: true` are disabled.
+`push_to_hub: true` require the personal-information override.
 
 ## Train an agent (no GPU)
 
