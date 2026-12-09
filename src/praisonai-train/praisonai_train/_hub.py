@@ -139,3 +139,42 @@ def push_merged(model, saver, repo, config, **save_kw):
     with tempfile.TemporaryDirectory(dir=base) as tmp, hf_push_errors(repo):
         model.save_pretrained_merged(tmp, saver, **save_kw)
         push_folder(tmp, repo, {**config, "hf_private": _is_private(config.get("hf_private"))})
+
+
+def upload_ggufs(paths, repo, config):
+    """Upload GGUF files (metadata checked) and a Modelfile (scrubbed) to ``repo``."""
+    from praisonai_train import _privacy
+    for path in paths:
+        if path.endswith(".gguf"):
+            _privacy.check_gguf(path, config)
+    from huggingface_hub import HfApi  # Hub errors reach the caller as HfHubHTTPError
+    api = HfApi(token=config.get("hf_token") or os.getenv("HF_TOKEN"))
+    api.create_repo(repo, private=_is_private(config.get("hf_private")), exist_ok=True)
+    for path in paths:
+        body = path
+        if not path.endswith(".gguf"):
+            with open(path, encoding="utf-8") as fh:
+                body = _privacy.scrub(fh.read()).encode()
+        api.upload_file(path_or_fileobj=body, path_in_repo=os.path.basename(path), repo_id=repo,
+                        commit_message=config.get("commit_message") or "Upload GGUF")
+
+
+def push_gguf(model, saver, repo, config, **save_kw):
+    """unsloth's GGUF export, saved under output_dir and pushed by upload_ggufs
+    instead of push_to_hub_gguf; the staging folders are removed after."""
+    import glob
+    import tempfile
+    base = config.get("output_dir") or "."
+    os.makedirs(base, exist_ok=True)
+    tmp = tempfile.mkdtemp(dir=base)
+    try:
+        model.save_pretrained_gguf(tmp, saver, **save_kw)
+        found = [p for d in (tmp, f"{tmp}_gguf") for p in sorted(glob.glob(os.path.join(d, "*")))
+                 if (p.endswith(".gguf") and "intermediate" not in p) or p.endswith("Modelfile")]
+        if not any(p.endswith(".gguf") for p in found):
+            raise RuntimeError("GGUF export finished but no .gguf was found to push.")
+        with hf_push_errors(repo):
+            upload_ggufs(found, repo, config)
+    finally:
+        for d in (tmp, f"{tmp}_gguf"):
+            shutil.rmtree(d, ignore_errors=True)

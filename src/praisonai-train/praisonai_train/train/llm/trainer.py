@@ -2245,8 +2245,6 @@ class TrainModel:
         if not os.path.isfile(gguf_path):
             raise RuntimeError(f"GGUF artifact does not exist: {gguf_path}")
 
-        from huggingface_hub import HfApi
-
         paths = [gguf_path]
         modelfile = os.path.join(os.path.dirname(gguf_path), "Modelfile")
         if os.path.isfile(modelfile):
@@ -2258,12 +2256,8 @@ class TrainModel:
             print(f"NOTE: uploading {size:.1f} GB to the private repo {repo}. The Hub checks "
                   "private storage only at commit, after the upload: check the account's "
                   "free private storage first.")
-        api = HfApi(token=kw.get("token"))
-        api.create_repo(repo, private=kw.get("private", True), exist_ok=True)
-        for path in paths:
-            api.upload_file(path_or_fileobj=path, path_in_repo=os.path.basename(path),
-                            repo_id=repo,
-                            commit_message=kw.get("commit_message") or "Upload GGUF")
+        from praisonai_train import _hub  # GGUF metadata checked, Modelfile scrubbed
+        _hub.upload_ggufs(paths, repo, self.config)
 
     def push_model_gguf(self, *, saved_gguf=None):
         """Push a new export or the direct artifact just saved by this caller."""
@@ -2283,15 +2277,8 @@ class TrainModel:
                      "(llama.cpp --lora)." if adapter else
                      f" Run it with: ollama run hf.co/{repo}"))
             return
-        try:
-            self.model.push_to_hub_gguf(
-                repo,
-                self._saver(),
-                **self._gguf_save_kwargs(route),
-                **self.hub_push_kwargs()
-            )
-        except HfHubHTTPError as exc:
-            self._raise_hf_push_error(exc, repo)
+        from praisonai_train import _hub  # saved here, checked (_privacy), uploaded by us
+        _hub.push_gguf(self.model, self._saver(), repo, self.config, **self._gguf_save_kwargs(route))
         print(f"Pushed GGUF {'LoRA adapter ' if route == 'lora' else ''}to {repo}."
               + ("" if route == "lora" else f" Run it with: ollama run hf.co/{repo}"))
 

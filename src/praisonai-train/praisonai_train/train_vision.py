@@ -11,7 +11,7 @@ import os
 import random
 
 from praisonai_train._hub import (
-    clean_local_repo_dir, hf_push_errors, hub_push_kwargs, push_merged,
+    clean_local_repo_dir, hf_push_errors, hub_push_kwargs, push_gguf, push_merged,
 )
 import sys
 import yaml
@@ -671,13 +671,8 @@ class TrainVisionModel:
                     save_method=self.config.get("save_method", "merged_16bit"))
 
     def push_model_gguf(self):
-        with hf_push_errors(self.config["hf_model_name"]):
-            self.model.push_to_hub_gguf(
-                self.config["hf_model_name"],
-                self.hf_tokenizer,
-                quantization_method=self.config.get("quantization_method", "q4_k_m"),
-                **hub_push_kwargs(self.config)
-            )
+        push_gguf(self.model, self.hf_tokenizer, self.config["hf_model_name"], self.config,
+                  quantization_method=self.config.get("quantization_method", "q4_k_m"))
 
     def save_model_gguf(self):
         self.model.save_pretrained_gguf(

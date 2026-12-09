@@ -8,7 +8,7 @@ It reads configuration from config.yaml and provides options to upload in differ
 import os
 
 from praisonai_train._hub import (
-    clean_local_repo_dir, hf_push_errors, hub_push_kwargs, push_merged, push_card,
+    clean_local_repo_dir, hf_push_errors, hub_push_kwargs, push_gguf, push_merged, push_card,
 )
 import yaml
 import shutil
@@ -72,13 +72,8 @@ class UploadVisionModel:
     def push_model_gguf(self):
         """Push model in GGUF format to Hugging Face Hub."""
         print(f"DEBUG: Pushing GGUF model to Hugging Face Hub: {self.config['hf_model_name']}")
-        with hf_push_errors(self.config["hf_model_name"]):
-            self.model.push_to_hub_gguf(
-                self.config["hf_model_name"],
-                self.hf_tokenizer,
-                quantization_method=self.config.get("quantization_method", "q4_k_m"),
-                **hub_push_kwargs(self.config)
-            )
+        push_gguf(self.model, self.hf_tokenizer, self.config["hf_model_name"], self.config,
+                  quantization_method=self.config.get("quantization_method", "q4_k_m"))
         print("DEBUG: GGUF model pushed to Hugging Face Hub successfully.")
 
     def prepare_modelfile_content(self):

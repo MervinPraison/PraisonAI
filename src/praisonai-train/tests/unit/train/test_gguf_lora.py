@@ -126,9 +126,12 @@ def test_lora_export_writes_the_adapter_not_a_merge(tmp_path, monkeypatch):
 
 def test_lora_push_uses_unsloths_lora_route(tmp_path, monkeypatch):
     tm = _trainer(tmp_path, hf_model_name="me/adapter-gguf", quantization_method="q8_0")
-    monkeypatch.setattr(tm, "hub_push_kwargs", lambda: {}, raising=False)
+    from praisonai_train import _hub
+    pushed = []  # unsloth's LoRA route, saved here and pushed through the privacy guard
+    monkeypatch.setattr(_hub, "push_gguf", lambda model, saver, repo, cfg, **kw: pushed.append(
+        (repo, kw["quantization_method"], kw["save_method"])))
     tm.push_model_gguf()
-    assert tm.model.calls == [("push", "me/adapter-gguf", "q8_0", "lora")]
+    assert pushed == [("me/adapter-gguf", "q8_0", "lora")]
 
 
 @pytest.mark.parametrize("quant", ["q4_k_m", "iq2_xxs"])
