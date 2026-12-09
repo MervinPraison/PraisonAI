@@ -134,9 +134,30 @@ function catalogOf(deferrable: readonly ToolDef[]): CatalogEntry[] {
   return catalog;
 }
 
+// Han ideographs, Hiragana/Katakana and Hangul (syllables and jamo).
+const CJK_RUN = /[\u1100-\u11ff\u3040-\u30ff\u3130-\u318f\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7a3\uf900-\ufaff]+/gu;
+
+/**
+ * Normalize Unicode words and split Han, kana and Hangul into overlapping
+ * bigrams so that unspaced text and Korean words with particles match.
+ */
 function tokenize(text: string): string[] {
   if (!text) return [];
-  return text.toLowerCase().match(/\b[a-z0-9_]+\b/g) ?? [];
+  const tokens: string[] = [];
+  for (const word of text.toLowerCase().normalize('NFC').match(/[\p{L}\p{N}_]+/gu) ?? []) {
+    const runs = word.match(CJK_RUN);
+    if (!runs) {
+      tokens.push(word);
+      continue;
+    }
+    for (const part of word.split(CJK_RUN)) if (part) tokens.push(part);
+    for (const run of runs) {
+      const chars = Array.from(run);
+      if (chars.length === 1) tokens.push(run);
+      else for (let i = 0; i < chars.length - 1; i++) tokens.push(chars[i] + chars[i + 1]);
+    }
+  }
+  return tokens;
 }
 
 /**
