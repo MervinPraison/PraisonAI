@@ -88,7 +88,9 @@ def render(out: str, config: Mapping, report: Mapping, where: str) -> str:
     name, split = dataset_source(config)
     data = hub_id(name)
     repo = where if "/" in where and hub_id(where) else ""
-    front = ["---"] + ([f"base_model: {base}"] if base else []) + [
+    from praisonai_train.train import card_facts as facts
+    lic = facts.base_license(str(raw_base)) or (facts.base_license(base) if base else None)
+    front = ["---"] + ([f"base_model: {base}"] if base else []) + ([f"license: {lic}"] if lic else []) + [
         f"library_name: {lib}", f"pipeline_tag: {tag}"] + (
         [f"datasets: [{data}]"] if data else []) + [
         f"tags: [praisonai-train, {task}]", "---", ""]
@@ -109,6 +111,9 @@ def render(out: str, config: Mapping, report: Mapping, where: str) -> str:
         lines += ["Not measured: evaluation was off for this run."]
     lines += ["", "## Training settings", "", "| setting | value |", "|---|---|"]
     lines += [f"| {k} | {config[k]} |" for k in SETTINGS if config.get(k) is not None]
+    for head, body in (("Limits", facts.limits(report)), ("Samples", facts.samples(out)),
+                        ("Run", facts.run_facts(config, report))):
+        lines += ["", f"## {head}", "", *body] if body else []
     target = repo or "./" + os.path.basename(os.path.normpath(out))
     load = [ln.format(w=target, b=base or "<base model>") for ln in load]
     return "\n".join(lines + ["", "## Load it", "", "```python", *load, "```", ""])
@@ -131,4 +136,5 @@ def write(out: str, config: Mapping, report: Mapping, where: str = "") -> None:
         if not (old.startswith("---") or TEMPLATE_MARK in old):
             return  # written by hand
     with open(path, "w") as fh:
-        fh.write(render(out, config, report, str(where or "")))
+        from praisonai_train import _privacy  # every card goes through the one sanitiser
+        fh.write(_privacy.scrub(render(out, config, report, str(where or ""))))
