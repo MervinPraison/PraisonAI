@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import pathlib
 import time
@@ -501,14 +502,17 @@ def _yir_call(req: urllib.request.Request, uncertain: str = "") -> dict:
         with urllib.request.urlopen(req, timeout=60) as resp:
             job = json.loads(resp.read().decode())
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode(errors="replace")
+        try:
+            detail = exc.read().decode(errors="replace")
+        except (OSError, http.client.HTTPException):  # error body cut short
+            detail = ""
         try:
             detail = json.loads(detail)["error"]["message"]
         except (ValueError, KeyError, TypeError):
             pass
         suffix = uncertain if exc.code >= 500 else ""
         raise RuntimeError(f"Yir: {str(detail)[:400] or exc}{suffix}") from exc
-    except (OSError, ValueError) as exc:  # network, timeout, truncated or non-JSON body
+    except (OSError, ValueError, http.client.HTTPException) as exc:  # network, timeout, cut-short or non-JSON body
         raise RuntimeError(f"Yir request failed: {exc}{uncertain}") from exc
     if not isinstance(job, dict):
         raise RuntimeError(f"Malformed Yir job response{uncertain}")

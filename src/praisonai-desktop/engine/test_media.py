@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import http.client
 import io
 import json
 import os
@@ -419,6 +420,20 @@ class YirMediaTests(unittest.TestCase):
         with patch("media.urllib.request.urlopen", side_effect=[
             _json_response({"id": "job_9", "status": "queued"}), io.BytesIO(b'{"id": "job_9", "sta'),
         ]), self.assertRaisesRegex(RuntimeError, "job job_9 may still complete and be charged"):
+            self.sup.generate_image("a lighthouse", settings={}, model="yir/openai/gpt-image-2")
+
+    def test_cut_short_bodies_keep_job_id_and_charge_warning(self):
+        class _CutShort(io.BytesIO):
+            def read(self, *args):
+                raise http.client.IncompleteRead(b'{"id"', 100)
+
+        with patch("media.urllib.request.urlopen", side_effect=[
+            _json_response({"id": "job_9", "status": "queued"}), _CutShort(),
+        ]), self.assertRaisesRegex(RuntimeError, "job job_9 may still complete and be charged"):
+            self.sup.generate_image("a lighthouse", settings={}, model="yir/openai/gpt-image-2")
+        error = media.urllib.error.HTTPError("https://gateway.yir.ai", 502, "Bad Gateway", {}, _CutShort())
+        with patch("media.urllib.request.urlopen", side_effect=error), \
+                self.assertRaisesRegex(RuntimeError, "may still have accepted the job"):
             self.sup.generate_image("a lighthouse", settings={}, model="yir/openai/gpt-image-2")
 
     def test_app_csp_lets_the_video_tab_play_data_urls(self):
