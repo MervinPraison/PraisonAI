@@ -6,6 +6,11 @@ the drafter, even for a fine-tuned target. This module maps a (fine-tuned or
 base) model name to that drafter on the Hugging Face Hub, from a data table or by
 unsloth's own drafter rules, and downloads it on demand.
 
+Qwen4 GGUFs downloaded before 7 Dec 2026 carry the old MTP head (it drafts worse at 3 tokens).
+Update one in place with unsloth's ``MTP/graft_mtp.py`` from ``unsloth/Qwen4-35B-A3B-GGUF``
+(``hf download unsloth/Qwen4-35B-A3B-GGUF MTP/graft_mtp.py --local-dir .`` then
+``python MTP/graft_mtp.py path/to/model-00001-of-0000N.gguf``); it writes only after a sha256 check.
+
 Heavy deps (``huggingface_hub``) are imported lazily inside the functions so that
 importing this module never requires the Hub client to be installed.
 """
@@ -29,12 +34,28 @@ _PRECISIONS = {
 # Drafters known without a Hub call: (pattern on the lowercased model name,
 # GGUF repo, drafter file with {prec}). Data, not code: a family is one row.
 # Gemma-4 sizes with a stock MTP drafter published (verified on the Hub).
+# Qwen4-35B-A3B: unsloth/Qwen4-35B-A3B-GGUF ships MTP/mtp-Qwen4-35B-A3B-{Q8_0,Q6_K,Q5_K,Q4_K,BF16}.gguf
+# (no F16), so that row's optional 4th field lists the precisions it has. No other Qwen4 size has one.
 # Any other family is found by discover_drafter, which applies unsloth's rules.
 KNOWN_DRAFTERS = tuple(
     (rf"gemma-?4.*(?<![a-z0-9]){size.lower()}(?![a-z0-9])",
      f"unsloth/gemma-4-{size}-it-GGUF", f"MTP/mtp-gemma-4-{size}-it-{{prec}}.gguf")
     for size in ("E2B", "E4B", "12b")
+) + (
+    (r"(?<![a-z0-9])qwen-?4-35b-a3b(?![a-z0-9])",
+     "unsloth/Qwen4-35B-A3B-GGUF", "MTP/mtp-Qwen4-35B-A3B-{prec}.gguf",
+     frozenset({"q8_0", "bf16"})),
 )
+
+# Draft tokens per step. Qwen4's 7 Dec 2026 MTP head accepts 3 on one discrete CUDA/ROCm GPU
+# (unsloth: 1.63x at 3 on a B200); unsloth uses 2 on CPU / Apple Silicon / the old head and 1 when
+# split over GPUs, so pass ``--spec-draft-n-max`` there. Everything else stays at 2.
+_DEEP_DRAFT_FAMILIES = r"(?<![a-z0-9])qwen-?4(?![0-9.])"
+
+
+def default_draft_n_max(model_name: Optional[str]) -> int:
+    """Default ``--spec-draft-n-max``: 3 for Qwen4 on a single GPU, else 2."""
+    return 3 if model_name and re.search(_DEEP_DRAFT_FAMILIES, model_name.lower()) else 2
 
 
 def _known(model_name: str):
@@ -130,7 +151,7 @@ def resolve_drafter(model_name: str, precision: str = "q8_0") -> Optional[Tuple[
     Args:
         model_name: Target model name/id (base or fine-tuned). May include an org
             prefix and a fine-tune suffix — only the family + size matter.
-        precision: One of ``q8_0`` (default), ``bf16``, ``f16``.
+        precision: One of ``q8_0`` (default), ``bf16``, ``f16`` (not Qwen4: no F16 file).
 
     Returns:
         ``(repo_id, filename)`` where ``filename`` is the path within the repo
@@ -145,6 +166,10 @@ def resolve_drafter(model_name: str, precision: str = "q8_0") -> Optional[Tuple[
         valid = ", ".join(sorted(_PRECISIONS))
         raise ValueError(
             f"Unknown MTP drafter precision {precision!r}. Choose one of: {valid}."
+        )
+    if len(row) > 3 and precision.lower() not in row[3]:
+        raise ValueError(
+            f"No {precision.lower()} MTP drafter for {row[1]}. Choose one of: {', '.join(sorted(row[3]))}."
         )
     return row[1], row[2].format(prec=prec)
 
