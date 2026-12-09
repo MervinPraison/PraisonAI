@@ -350,9 +350,9 @@ class RemoteRunner:
         # holding the connection open for the run's duration. The inner program
         # is quoted as one argument so a run dir with whitespace or shell
         # metacharacters can't break the command apart.
+        train_script = f"{train} > train.log 2>&1; echo $? > status"
         inner = (
-            f"nohup sh -c '{train} > train.log 2>&1; "
-            f"echo $? > status' </dev/null >/dev/null 2>&1 & "
+            f"nohup sh -c {shlex.quote(train_script)} </dev/null >/dev/null 2>&1 & "
             f"echo $! > {shlex.quote(run.pid_path)}"
         )
         body = (

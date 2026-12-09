@@ -362,25 +362,45 @@ def test_the_runner_needs_no_dependency_beyond_the_standard_library():
     assert not third_party, f"the runner pulls in {sorted(third_party)}"
 
 
-def test_a_tilde_python_is_expanded_on_the_remote_host(tmp_path):
-    """`--remote-python ~/venv/bin/python` must reach the shell unquoted at the `~`."""
-    import subprocess as _sp
+def test_tilde_python_reaches_preflight_and_detached_launch(tmp_path):
+    """Run the actual shell commands with a fake interpreter in the remote home."""
+    import shlex
+    import subprocess
+    import time
 
-    from praisonai_train.remote.runner import RemoteRunner, _Completed
+    from praisonai_train.remote.runner import RemoteRun, RemoteRunner, _Completed
 
-    home = tmp_path / "home"
-    (home / "venv" / "bin").mkdir(parents=True)
+    home = tmp_path / "remote home"
     py = home / "venv" / "bin" / "python"
-    py.write_text("#!/bin/sh\necho Python 3.12.0\n")
+    py.parent.mkdir(parents=True)
+    py.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\"\n")
     py.chmod(0o755)
 
     runner = RemoteRunner("local", python="~/venv/bin/python", workdir="~/x")
 
     def run(command, timeout=None):
-        proc = _sp.run(["sh", "-c", command], capture_output=True, text=True, cwd=str(home),
-                       env={"HOME": str(home), "PATH": "/usr/bin:/bin"})
-        return _Completed(proc.returncode, proc.stdout or "", proc.stderr or "")
+        proc = subprocess.run(
+            ["sh", "-c", command], capture_output=True, text=True, cwd=str(home),
+            env={"HOME": str(home), "PATH": "/usr/bin:/bin"}, timeout=timeout or 5,
+        )
+        return _Completed(proc.returncode, proc.stdout, proc.stderr)
 
     runner.host.run = run
     verdict = runner.preflight()
-    assert not any("not usable" in r for r in verdict.reasons), verdict.reasons
+    assert not any("not usable" in reason for reason in verdict.reasons), verdict.reasons
+
+    run_dir = home / "run"
+    run_dir.mkdir()
+    log = run_dir / "train.log"
+    status = run_dir / "status"
+    target = RemoteRun("local", "run", str(run_dir), str(log))
+    dataset = "mixed examples.jsonl"
+    command = runner._launch_script(target, f" {shlex.quote(dataset)}", None)
+    assert run(command).ok
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and (not status.exists() or not status.read_text()):
+        time.sleep(0.02)
+    assert status.read_text().strip() == "0"
+    assert log.read_text().splitlines() == [
+        "-m", "praisonai_train", "llm", dataset, "--config", "config.yaml",
+    ]
