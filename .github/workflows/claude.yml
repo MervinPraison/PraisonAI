@@ -1,5 +1,5 @@
 name: Claude Assistant
-run-name: "Claude ${{ inputs.mode || ((github.event_name == 'issues' && github.actor == 'MervinPraison' && github.actor_id == '454862' && github.triggering_actor == 'MervinPraison' && (github.event.action == 'opened' || (github.event.action == 'labeled' && github.event.label.name == 'claude'))) && 'fix-issue' || 'triage-issue') }} #${{ inputs.number || github.event.issue.number }}"
+run-name: "Claude ${{ inputs.mode || ((github.event_name == 'issues' && ((github.event.action == 'opened' && github.event.issue.user.type == 'User' && (github.event.issue.author_association == 'OWNER' || github.event.issue.author_association == 'MEMBER' || github.event.issue.author_association == 'COLLABORATOR' || github.event.issue.author_association == 'CONTRIBUTOR') && (github.triggering_actor == github.actor || github.triggering_actor == 'MervinPraison')) || (github.event.action == 'labeled' && github.event.label.name == 'claude' && github.actor == 'MervinPraison' && github.actor_id == '454862' && github.triggering_actor == 'MervinPraison'))) && 'fix-issue' || 'triage-issue') }} #${{ inputs.number || github.event.issue.number }}"
 
 on:
   issues:
@@ -25,19 +25,20 @@ on:
 permissions: {}
 
 concurrency:
-  group: claude-${{ inputs.mode || ((github.event_name == 'issues' && github.actor == 'MervinPraison' && github.actor_id == '454862' && github.triggering_actor == 'MervinPraison' && (github.event.action == 'opened' || (github.event.action == 'labeled' && github.event.label.name == 'claude'))) && 'fix-issue' || 'triage-issue') }}-${{ inputs.number || github.event.issue.number }}
+  group: claude-${{ inputs.mode || ((github.event_name == 'issues' && ((github.event.action == 'opened' && github.event.issue.user.type == 'User' && (github.event.issue.author_association == 'OWNER' || github.event.issue.author_association == 'MEMBER' || github.event.issue.author_association == 'COLLABORATOR' || github.event.issue.author_association == 'CONTRIBUTOR') && (github.triggering_actor == github.actor || github.triggering_actor == 'MervinPraison')) || (github.event.action == 'labeled' && github.event.label.name == 'claude' && github.actor == 'MervinPraison' && github.actor_id == '454862' && github.triggering_actor == 'MervinPraison'))) && 'fix-issue' || 'triage-issue') }}-${{ inputs.number || github.event.issue.number }}
   cancel-in-progress: false
 
 env:
-  CLAUDE_MODE: ${{ inputs.mode || ((github.event_name == 'issues' && github.actor == 'MervinPraison' && github.actor_id == '454862' && github.triggering_actor == 'MervinPraison' && (github.event.action == 'opened' || (github.event.action == 'labeled' && github.event.label.name == 'claude'))) && 'fix-issue' || 'triage-issue') }}
+  CLAUDE_MODE: ${{ inputs.mode || ((github.event_name == 'issues' && ((github.event.action == 'opened' && github.event.issue.user.type == 'User' && (github.event.issue.author_association == 'OWNER' || github.event.issue.author_association == 'MEMBER' || github.event.issue.author_association == 'COLLABORATOR' || github.event.issue.author_association == 'CONTRIBUTOR') && (github.triggering_actor == github.actor || github.triggering_actor == 'MervinPraison')) || (github.event.action == 'labeled' && github.event.label.name == 'claude' && github.actor == 'MervinPraison' && github.actor_id == '454862' && github.triggering_actor == 'MervinPraison'))) && 'fix-issue' || 'triage-issue') }}
   TARGET_NUMBER: ${{ inputs.number || github.event.issue.number }}
 
 jobs:
   prepare:
     # Check both identities because a re-run retains the original actor.
-    # Outsider opened issues stay strictly read-only (triage-issue); owner opened
-    # issues (unless already labeled `claude`, handled by the labeled event) and
-    # owner `claude`-labeled open issues run fix-issue into a draft PR.
+    # First-time/external human issues (NONE) stay strictly read-only (triage-issue);
+    # issues opened by established contributors (OWNER/MEMBER/COLLABORATOR/CONTRIBUTOR)
+    # or `claude`-labeled by the owner run fix-issue into a ready PR (capped daily via
+    # CLAUDE_MAX_DAILY_RUNS, default 20); workflow_dispatch remains owner-only.
     if: >-
       github.repository == 'MervinPraison/PraisonAI' &&
       github.ref == 'refs/heads/main' &&
@@ -46,15 +47,18 @@ jobs:
          github.event.action == 'opened' && github.event.issue.user.type == 'User' &&
          !(github.actor == 'MervinPraison' && github.actor_id == '454862' &&
            contains(github.event.issue.labels.*.name, 'claude'))) ||
-        (github.actor == 'MervinPraison' && github.actor_id == '454862' &&
-         github.triggering_actor == 'MervinPraison' &&
-         (github.event_name == 'workflow_dispatch' ||
-          (github.event_name == 'issues' && github.event.action == 'labeled' &&
-           github.event.label.name == 'claude' && github.event.issue.state == 'open')))
+        (github.event_name == 'workflow_dispatch' &&
+         github.actor == 'MervinPraison' && github.actor_id == '454862' &&
+         github.triggering_actor == 'MervinPraison') ||
+        (github.event_name == 'issues' && github.event.action == 'labeled' &&
+         github.event.label.name == 'claude' && github.event.issue.state == 'open' &&
+         github.actor == 'MervinPraison' && github.actor_id == '454862' &&
+         github.triggering_actor == 'MervinPraison')
       )
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ (inputs.mode == 'fix-issue' || inputs.mode == 'review-pr' || (github.event_name == 'issues' && github.actor == 'MervinPraison' && github.actor_id == '454862' && github.triggering_actor == 'MervinPraison' && (github.event.action == 'opened' || (github.event.action == 'labeled' && github.event.label.name == 'claude')))) && 35 || 10 }}
+    timeout-minutes: ${{ (inputs.mode == 'fix-issue' || inputs.mode == 'review-pr' || (github.event_name == 'issues' && ((github.event.action == 'opened' && github.event.issue.user.type == 'User' && (github.event.issue.author_association == 'OWNER' || github.event.issue.author_association == 'MEMBER' || github.event.issue.author_association == 'COLLABORATOR' || github.event.issue.author_association == 'CONTRIBUTOR') && (github.triggering_actor == github.actor || github.triggering_actor == 'MervinPraison')) || (github.event.action == 'labeled' && github.event.label.name == 'claude' && github.actor == 'MervinPraison' && github.actor_id == '454862' && github.triggering_actor == 'MervinPraison')))) && 35 || 10 }}
     permissions:
+      actions: read
       contents: read
       issues: read
       pull-requests: read
@@ -75,6 +79,8 @@ jobs:
         id: context
         env:
           GH_TOKEN: ${{ github.token }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          CLAUDE_MAX_DAILY_RUNS: ${{ vars.CLAUDE_MAX_DAILY_RUNS || '20' }}
           OWNER_INSTRUCTIONS: ${{ inputs.instructions }}
         run: |
           bash .github/scripts/claude-owner.sh prepare
@@ -134,15 +140,21 @@ jobs:
   verify-fix:
     needs: prepare
     if: >-
-      github.actor == 'MervinPraison' &&
-      github.actor_id == '454862' &&
-      github.triggering_actor == 'MervinPraison' &&
       needs.prepare.outputs.publish == 'true' &&
       (
-        (github.event_name == 'workflow_dispatch' && inputs.mode == 'fix-issue') ||
+        (github.event_name == 'workflow_dispatch' && inputs.mode == 'fix-issue' &&
+         github.actor == 'MervinPraison' && github.actor_id == '454862' &&
+         github.triggering_actor == 'MervinPraison') ||
         (github.event_name == 'issues' &&
-         (github.event.action == 'opened' ||
-          (github.event.action == 'labeled' && github.event.label.name == 'claude')))
+         ((github.event.action == 'opened' && github.event.issue.user.type == 'User' &&
+           (github.event.issue.author_association == 'OWNER' ||
+            github.event.issue.author_association == 'MEMBER' ||
+            github.event.issue.author_association == 'COLLABORATOR' ||
+            github.event.issue.author_association == 'CONTRIBUTOR') &&
+           (github.triggering_actor == github.actor || github.triggering_actor == 'MervinPraison')) ||
+          (github.event.action == 'labeled' && github.event.label.name == 'claude' &&
+           github.actor == 'MervinPraison' && github.actor_id == '454862' &&
+           github.triggering_actor == 'MervinPraison')))
       )
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -161,7 +173,7 @@ jobs:
 
       - name: Check the patch and run maintainer-provided validation
         env:
-          VALIDATION_COMMAND: ${{ inputs.validation || '' }}
+          VALIDATION_COMMAND: ${{ github.event_name == 'workflow_dispatch' && inputs.validation || '' }}
         run: bash .github/scripts/claude-owner.sh verify-fix
 
   publish-review:
@@ -195,15 +207,21 @@ jobs:
   publish-fix:
     needs: [prepare, verify-fix]
     if: >-
-      github.actor == 'MervinPraison' &&
-      github.actor_id == '454862' &&
-      github.triggering_actor == 'MervinPraison' &&
       needs.prepare.outputs.publish == 'true' &&
       (
-        (github.event_name == 'workflow_dispatch' && inputs.mode == 'fix-issue') ||
+        (github.event_name == 'workflow_dispatch' && inputs.mode == 'fix-issue' &&
+         github.actor == 'MervinPraison' && github.actor_id == '454862' &&
+         github.triggering_actor == 'MervinPraison') ||
         (github.event_name == 'issues' &&
-         (github.event.action == 'opened' ||
-          (github.event.action == 'labeled' && github.event.label.name == 'claude')))
+         ((github.event.action == 'opened' && github.event.issue.user.type == 'User' &&
+           (github.event.issue.author_association == 'OWNER' ||
+            github.event.issue.author_association == 'MEMBER' ||
+            github.event.issue.author_association == 'COLLABORATOR' ||
+            github.event.issue.author_association == 'CONTRIBUTOR') &&
+           (github.triggering_actor == github.actor || github.triggering_actor == 'MervinPraison')) ||
+          (github.event.action == 'labeled' && github.event.label.name == 'claude' &&
+           github.actor == 'MervinPraison' && github.actor_id == '454862' &&
+           github.triggering_actor == 'MervinPraison')))
       )
     runs-on: ubuntu-latest
     timeout-minutes: 10
