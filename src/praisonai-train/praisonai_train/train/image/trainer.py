@@ -200,6 +200,13 @@ def cat_padded(tensors):
     return torch.cat(tensors)
 
 
+def log_step(step: int, loss: float, logging_steps: int) -> None:
+    """``step N: loss X`` on step 1 and every ``logging_steps``, flushed at once:
+    under nohup stdout is a block-buffered file and a stall watchdog reads it."""
+    if step == 1 or step % max(1, int(logging_steps)) == 0:
+        print(f"step {step}: loss {loss:.4f}", flush=True)
+
+
 def make_grid(images):
     from PIL import Image
     cols = min(4, len(images))
@@ -479,8 +486,7 @@ class ImageTrainer:
             fp16_scaler.step(opt)
             fp16_scaler.update()
             opt.zero_grad(set_to_none=True)
-            if step % int(cfg["logging_steps"]) == 0 or step == 1:
-                print(f"step {step}: loss {loss.item() * accum:.4f}")
+            log_step(step, loss.item() * accum, int(cfg["logging_steps"]))
             if step % every == 0 or step == last:
                 self._checkpoint(tl, step, {
                     "params": {n: p.detach().cpu() for n, p in params.items()},
