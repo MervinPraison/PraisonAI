@@ -187,11 +187,10 @@ class ExecutionMixin:
             
             result = writer.chat("Write an article about async Python")
         """
-        from .handoff import Handoff, HandoffConfig, ContextPolicy
+        from .handoff import Handoff, HandoffConfig, ContextPolicy, _default_tool_name
         
         # Generate default tool name
-        agent_name_snake = self.name.lower().replace(' ', '_').replace('-', '_')
-        default_tool_name = f"invoke_{agent_name_snake}"
+        default_tool_name = _default_tool_name("invoke_", self.name.replace("-", "_"))
         
         return Handoff(
             agent=self,
