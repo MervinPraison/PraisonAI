@@ -6,7 +6,6 @@ rank and on the remote host.
 """
 
 import os
-import sys
 
 import pytest
 
@@ -61,21 +60,20 @@ def test_local_launch_and_torchrun_ranks_get_the_flags(monkeypatch):
     assert "torch.distributed.run" in seen[1][0] and seen[1][1]["UNSLOTH_VLLM_STANDBY"] == "1"
 
 
-def test_trainer_command_sets_flags_before_loading_model(tmp_path, monkeypatch):
+def test_python_trainer_sets_flags_before_importing_unsloth(tmp_path, monkeypatch):
     cfg = tmp_path / "c.yaml"
     cfg.write_text("vllm_standby: true\nenv:\n  UNSLOTH_A: 3\n")
-    monkeypatch.setattr(sys, "argv", ["trainer", "train", "--config", str(cfg)])
     monkeypatch.delenv("UNSLOTH_VLLM_STANDBY", raising=False)
     monkeypatch.delenv("UNSLOTH_A", raising=False)
 
-    def trainer(config_path):
-        assert config_path == str(cfg)
+    def training_deps():
         assert os.environ["UNSLOTH_VLLM_STANDBY"] == "1"
         assert os.environ["UNSLOTH_A"] == "3"
-        return type("Trainer", (), {"run": lambda self: None})()
+        raise RuntimeError("stop before loading the training stack")
 
-    monkeypatch.setattr(trainer_mod, "TrainModel", trainer)
-    trainer_mod.main()
+    monkeypatch.setattr(trainer_mod, "_lazy_import_training_deps", training_deps)
+    with pytest.raises(RuntimeError, match="stop before loading the training stack"):
+        TrainModel(config_path=cfg)
 
 
 def test_remote_config_is_checked_before_contacting_host(tmp_path):

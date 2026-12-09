@@ -661,6 +661,7 @@ class TrainModel:
         # and it still crashes in backward with "parameter marked as ready twice".
         if int(os.environ.get("WORLD_SIZE", 1)) > 1:
             os.environ.setdefault("UNSLOTH_USE_NEW_MODEL", "1")
+        os.environ.update(config_env(config_path))
         _lazy_import_training_deps()
         self.load_config(config_path)
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -2789,7 +2790,6 @@ def main():
         # RuntimeError are the "expected, actionable" failures we raise deliberately;
         # anything else (a real bug) re-raises with its full traceback.
         try:
-            os.environ.update(config_env(args.config))
             trainer_obj = TrainModel(config_path=args.config)
             trainer_obj.run()
         except (ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
