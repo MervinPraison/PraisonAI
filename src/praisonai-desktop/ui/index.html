@@ -602,10 +602,16 @@ body.studio .inner.studio-wrap{max-width:52rem}
                 <option value="orpo">ORPO — odds-ratio preference</option>
                 <option value="kto">KTO — binary preference</option>
                 <option value="grpo">GRPO — reward-model-free RL</option>
+                <option value="rloo">RLOO — REINFORCE leave-one-out RL</option>
+                <option value="distill">Distill — learn from a teacher model</option>
                 <option value="reward">Reward — train a reward model (scores answers)</option>
                 <option value="cpo">CPO — contrastive preference</option>
               </select>
               <span class="hint" id="tMethodHint">Trains on completions.</span>
+            </div>
+            <div class="tf distill-only is-hidden">
+              <label for="tTeacher">Teacher model</label>
+              <input id="tTeacher" name="teacher_model" placeholder="org/teacher-model"/>
             </div>
             <div class="tf remote-only is-hidden">
               <label for="tRemoteHost">SSH host</label>
@@ -3001,6 +3007,8 @@ const METHOD_HINTS={
   orpo:'Needs prompt, chosen and rejected columns; no reference model.',
   kto:'Needs prompt, completion and label columns.',
   grpo:'Needs reward functions, which this form cannot supply — use the CLI.',
+  rloo:'Needs reward functions, which this form cannot supply — use the CLI.',
+  distill:'Needs a prompt column and a teacher model; the student learns from the teacher.',
   reward:'Needs chosen and rejected columns. Trains a scorer: no chat, no GGUF or Ollama export.',
   cpo:'Needs prompt, chosen and rejected columns; no reference model.'};
 
@@ -3365,6 +3373,7 @@ function trainConfig(){
     config.load_in_4bit=false;
   }
   if(get('offload_layers')) config.offload_layers=get('offload_layers');
+  if(get('method')==='distill' && get('teacher_model')) config.teacher_model=get('teacher_model');
   const steps=num('max_steps',0);
   if(steps>0) config.max_steps=steps;   // omitted, not zero: 0 means "no cap"
 
@@ -3573,6 +3582,7 @@ async function refreshTraining(){
 
 document.getElementById('tMethod').addEventListener('change',e=>{
   document.getElementById('tMethodHint').textContent=METHOD_HINTS[e.target.value]||'';
+  document.querySelectorAll('.distill-only').forEach(el=>el.classList.toggle('is-hidden',e.target.value!=='distill'));
 });
 
 document.getElementById('tRunOn').addEventListener('change',e=>{
