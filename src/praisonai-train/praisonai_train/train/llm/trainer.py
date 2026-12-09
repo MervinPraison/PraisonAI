@@ -1327,6 +1327,11 @@ class TrainModel:
         load_kwargs.update(passthrough_kwargs(
             self.config, loader_cls.from_pretrained, "model_kwargs", load_kwargs))
         self._check_one_precision(load_kwargs)
+        if load_kwargs.get("gguf_file"):
+            from praisonai_train.preflight import GGUF_MIN_VERSION, check, describe
+            problems = check({"gguf": GGUF_MIN_VERSION})
+            if problems:
+                raise ImportError("Loading gguf_file requires gguf.\n" + describe(problems))
         self.model, original_tokenizer = loader_cls.from_pretrained(**load_kwargs)
         _debug("DEBUG: Model and original tokenizer loaded.")
         # FastModel returns a processor for multimodal checkpoints. Padding,

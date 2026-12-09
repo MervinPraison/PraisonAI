@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from praisonai_train import preflight
 from praisonai_train.train import _export_preflight as pre
 from praisonai_train.train.llm import model_compat
 from praisonai_train.train.llm.trainer import TrainModel
@@ -58,7 +59,8 @@ def test_gguf_on_mlx_is_refused():
         model_compat.gguf_load_kwargs({"gguf_file": "m.gguf"}, _flag, backend="mlx")
 
 
-def test_prepare_model_hands_the_gguf_file_to_from_pretrained(monkeypatch):
+@pytest.mark.parametrize("installed", [None, "0.9.0", "0.10.0"])
+def test_prepare_model_checks_gguf_and_passes_the_file_to_the_loader(monkeypatch, installed):
     seen = {}
 
     class Stop(Exception):
@@ -74,6 +76,12 @@ def test_prepare_model_hands_the_gguf_file_to_from_pretrained(monkeypatch):
     tm.config = {"model_name": "unsloth/Qwen3-0.6B-GGUF", "max_seq_length": 512,
                  "gguf_file": "Qwen3-0.6B-Q8_0.gguf", "gguf_packed": True}
     monkeypatch.setattr(tm, "_resolve_loader", lambda: Loader, raising=False)
+    monkeypatch.setattr(preflight, "installed_version", lambda package: installed)
+    if installed != "0.10.0":
+        with pytest.raises(ImportError, match=r"gguf>=0\.10\.0"):
+            tm.prepare_model()
+        assert seen == {}
+        return
     with pytest.raises(Stop):
         tm.prepare_model()
     assert seen["gguf_file"] == "Qwen3-0.6B-Q8_0.gguf"
