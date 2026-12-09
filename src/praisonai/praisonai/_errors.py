@@ -7,6 +7,7 @@ classes keep their stdlib parents (``ValueError``, ``RuntimeError``,
 unaffected.
 """
 
+import importlib.abc
 import sys
 import threading
 
@@ -64,6 +65,33 @@ def _join_sdk_hierarchy() -> None:
     _SDK_BASE_JOINED = True
 
 
+class _SdkErrorsFinder(importlib.abc.MetaPathFinder):
+    """One-shot import hook that joins _WrapperError when praisonaiagents.errors loads."""
+
+    def find_spec(self, fullname, path, target=None):
+        if fullname != "praisonaiagents.errors":
+            return None
+        try:
+            idx = sys.meta_path.index(self)
+            sys.meta_path.pop(idx)
+        except ValueError:
+            idx = 0
+        for finder in sys.meta_path[idx:]:
+            spec = finder.find_spec(fullname, path, target)
+            if spec is not None and spec.loader is not None:
+                orig_exec = spec.loader.exec_module
+
+                def _exec_and_join(module, _orig=orig_exec):
+                    _orig(module)
+                    _join_sdk_hierarchy()
+
+                spec.loader.exec_module = _exec_and_join
+                return spec
+        return None
+
+
 # if ``praisonaiagents.errors``` was already imported before `praisonai._errors`
 # join immediately without the extra import cost
 _join_sdk_hierarchy()
+if not _SDK_BASE_JOINED:
+    sys.meta_path.insert(0, _SdkErrorsFinder())
