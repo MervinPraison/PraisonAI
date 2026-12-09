@@ -129,7 +129,7 @@ def test_plain_run_is_not_durable(env, monkeypatch):
 def test_resume_last_replays_recorded_prompt(env):
     _seed([("done-run", "old task", True), ("crashed-run", "fix the build", False)])
 
-    result = CliRunner().invoke(run_cmd.app, ["--resume", "--no-save"])
+    result = CliRunner().invoke(run_cmd.app, ["--resume", "last", "--no-save"])
 
     assert result.exit_code == 0, result.output
     assert env.captured["prompt"] == "fix the build"
@@ -148,7 +148,7 @@ def test_resume_by_run_id(env):
     assert env.captured["config"]["execution"].resume_run_id == "a"
 
 
-@pytest.mark.parametrize("args", [["--resume"], ["--resume", "done-run"], ["--resume", "missing"]])
+@pytest.mark.parametrize("args", [["--resume", "last"], ["--resume", "done-run"], ["--resume", "missing"]])
 def test_resume_without_interrupted_run_fails(env, args):
     _seed([("done-run", "old task", True)])
 
@@ -165,7 +165,8 @@ def test_resume_without_interrupted_run_fails(env, args):
         ["--durable", "--agent", "reviewer", "hi"],
         ["--durable", "--profile", "hi"],
         ["--durable", "--attach", "s1", "hi"],
-        ["--resume", "--worktree"],
+        ["--resume", "last", "--worktree"],
+        ["--durable", "--worktree", "hi"],
     ],
 )
 def test_unsupported_surfaces_are_rejected(env, args):
@@ -174,3 +175,29 @@ def test_unsupported_surfaces_are_rejected(env, args):
     assert result.exit_code == 1, result.output
     assert env.output.errors
     assert "config" not in env.captured
+
+
+def test_resume_requires_explicit_selector(env):
+    _seed([("crashed-run", "recorded prompt", False)])
+    result = CliRunner().invoke(run_cmd.app, ["--resume", "--no-save"])
+
+    assert result.exit_code == 2
+    assert "Specify" in result.output and "run ID" in result.output
+    assert not env.captured
+
+
+def test_durable_cli_refuses_project_with_active_run(env):
+    from praisonaiagents.session.store import FileLock
+
+    _seed([("active-run", "in progress", False)])
+    runner = CliRunner()
+    with FileLock(run_cmd._durable_journal_path() + ".active"):
+        for args in (["--resume", "last"], ["--durable", "new run"]):
+            result = runner.invoke(run_cmd.app, ["--no-save", *args])
+            assert result.exit_code == 1, result.output
+            assert "Another durable run is active" in result.output
+            assert not env.captured
+
+    result = runner.invoke(run_cmd.app, ["--resume", "last", "--no-save"])
+    assert result.exit_code == 0, result.output
+    assert env.captured["prompt"] == "in progress"

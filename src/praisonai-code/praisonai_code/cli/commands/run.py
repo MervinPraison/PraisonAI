@@ -1517,7 +1517,7 @@ def run_main(
     revert: Optional[str] = typer.Option(None, "--revert", help="Revert files + conversation together to a prior turn ('last' or N), showing the diff first, and exit", flag_value="last", is_flag=False),
     # Durable run journal / crash-safe resume of an interrupted turn.
     durable: bool = typer.Option(False, "--durable", help="Journal each tool step so an interrupted run can be resumed with --resume"),
-    resume: Optional[str] = typer.Option(None, "--resume", help="Resume an interrupted --durable run in this project ('last' or a run id) from its last completed step. Re-pass the same --tools/--mcp flags.", flag_value="last", is_flag=False),
+    resume: Optional[str] = typer.Option(None, "--resume", help="Resume an interrupted --durable run in this project ('last' or a run id) from its last completed step. Re-pass the same --tools/--mcp flags."),
     # Warm-runtime live session: tag this run so other terminals can `attach`.
     attach: Optional[str] = typer.Option(None, "--attach", help="Run on the warm runtime under this session id so other terminals can observe it via `praisonai attach <id>`"),
     # Per-run git-worktree isolation: run on a fresh branch/worktree.
@@ -1539,8 +1539,8 @@ def run_main(
         praisonai run "What is 2+2?" --profile
         praisonai run "Describe this screenshot" --image bug.png
         praisonai run "Compare these" --image a.png --image b.png
-        praisonai run "Migrate the module" --durable
-        praisonai run --resume
+        praisonai run --durable "Migrate the module"
+        praisonai run --resume last
     """
     output = get_output_controller()
     _ = get_current_context()  # Initialize context
@@ -1584,19 +1584,36 @@ def run_main(
     # surface instead of silently dropping the request.
     resume_run_id = None
     if durable or resume is not None:
-        if agent or command or profile or profile_deep or image or attach or _is_yaml_file(target):
+        if resume is not None and (not resume or resume.startswith("-")):
+            raise typer.BadParameter("Specify 'last' or a run ID.", param_hint="--resume")
+        if (
+            agent or command or profile or profile_deep or image
+            or attach or worktree or _is_yaml_file(target)
+        ):
             output.print_error(
                 "--durable/--resume are only supported for direct prompt runs "
-                "(not with --agent, --command, --profile, --image, --attach or a YAML file)"
+                "(not with --agent, --command, --profile, --image, --attach, --worktree or a YAML file)"
             )
             raise typer.Exit(1)
+        if resume is not None and target:
+            output.print_error("--resume uses the recorded prompt. Remove the prompt argument.")
+            raise typer.Exit(1)
+
+        # Keep journal selection and execution under one project lock. A run
+        # still marked running may belong to an active CLI or to a crashed one.
+        from praisonaiagents.session.store import FileLock
+
+        lock = FileLock(_durable_journal_path() + ".active", timeout=0)
+        try:
+            acquired = lock.acquire()
+        except OSError as exc:
+            output.print_error(f"Cannot open the durable run journal: {exc}")
+            raise typer.Exit(1) from exc
+        if not acquired:
+            output.print_error("Another durable run is active or its journal is unavailable.")
+            raise typer.Exit(1)
+        ctx.call_on_close(lock.release)
         if resume is not None:
-            if target or worktree:
-                output.print_error(
-                    "--resume replays the recorded prompt in place; do not pass "
-                    "a prompt or --worktree"
-                )
-                raise typer.Exit(1)
             resume_run_id, target = _resolve_resume_run(resume)
             durable = True
             output.print_info(f"Resuming interrupted run: {resume_run_id}")
