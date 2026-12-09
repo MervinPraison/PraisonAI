@@ -426,13 +426,16 @@ A saved model folder gets a `README.md` built from what the run knows (base mode
 how to load it), with no local paths. `auto` replaces a card a library wrote, and keeps one you wrote by hand; `off`
 writes none; a path copies your file instead ([`train/model_card.py`](praisonai_train/train/model_card.py)).
 
-Before any trainer uploads to the Hub (the task trainers, and the text LLM and vision trainers' merged and GGUF
-pushes), it scans the files for home and temp paths, host and SSH names, your user name, emails, IP addresses and tokens. Cards and
-config files go up as scrubbed copies, and a leak in any other text file refuses the push with the file and line.
-`allow_personal_info: true`, `--allow-personal-info`, or the environment variable `PRAISONAI_TRAIN_ALLOW_PERSONAL_INFO=1`
-turns the refusal off, with a log warning ([`_privacy.py`](praisonai_train/_privacy.py)). `training_args.bin` is
-never uploaded, a GGUF's metadata is checked (a file it cannot read is refused), and the text LLM trainer refuses
-`push_to_hub: true` (it would upload every checkpoint unchecked): use `huggingface_save: true` with `hf_model_name`.
+Hub uploads use checks for the export format. In task-trainer folders and merged LLM or vision exports,
+eligible `.md`, `.json`, `.jinja`, `.yaml`, and `.yml` files up to 20 MiB are uploaded as scrubbed copies.
+Matches in scanned `.txt`, `.py`, `.cfg`, or `.toml` files up to 20 MiB block the upload and identify the file
+and line. Folder uploads exclude `training_args.bin`. GGUF uploads check string metadata, excluding keys
+under `tokenizer.*`. A metadata read error blocks the upload by default.
+
+`allow_personal_info: true`, `--allow-personal-info`, and `PRAISONAI_TRAIN_ALLOW_PERSONAL_INFO=1` allow an
+otherwise blocked upload and emit a warning ([`_privacy.py`](praisonai_train/_privacy.py)). For text LLMs,
+use `huggingface_save: true` with `hf_model_name` to upload the export. Training-time uploads via
+`push_to_hub: true` require the personal-information override.
 
 ## Train an agent (no GPU)
 

@@ -93,7 +93,7 @@ _GGUF_SIZES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12:
 
 
 def gguf_metadata(path: str) -> list[tuple[str, str]]:
-    """String metadata of a GGUF (``tokenizer.*`` vocab left out); unreadable -> ValueError."""
+    """GGUF string metadata outside ``tokenizer.*``. Unreadable files raise ValueError."""
     import struct
     out: list[tuple[str, str]] = []
     with open(path, "rb") as fh:
@@ -129,7 +129,7 @@ def gguf_metadata(path: str) -> list[tuple[str, str]]:
 
 
 def check_gguf(path: str, config: Mapping) -> None:
-    """Refuse a GGUF whose metadata (not its vocab) holds personal information."""
+    """Check GGUF string metadata outside ``tokenizer.*`` for personal information."""
     meta, found = [], []
     try:
         meta = gguf_metadata(path)
