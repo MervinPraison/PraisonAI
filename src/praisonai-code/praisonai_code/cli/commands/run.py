@@ -1653,7 +1653,7 @@ def run_main(
 
     # Workspace instructions are opt-in (CLI flag or env). Resolve once so every
     # direct-agent path below shares the same two booleans.
-    from ..integration.context_files import resolve_workspace_instruction_flags
+    from ...integration.context_files import resolve_workspace_instruction_flags
     workspace_instructions, git_status = resolve_workspace_instruction_flags(
         workspace_instructions, git_status
     )

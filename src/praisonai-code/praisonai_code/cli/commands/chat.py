@@ -197,7 +197,7 @@ def chat_main(
 
     # Workspace instructions are opt-in (CLI flag or env). Resolve once so the
     # profiled single-prompt path and the resident TUI use the same booleans.
-    from ..integration.context_files import resolve_workspace_instruction_flags
+    from ...integration.context_files import resolve_workspace_instruction_flags
     workspace_instructions, git_status = resolve_workspace_instruction_flags(
         workspace_instructions, git_status
     )
