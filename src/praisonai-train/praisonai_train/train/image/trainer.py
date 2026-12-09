@@ -17,7 +17,10 @@ Every run scores the base and the tuned model the same way and writes both to
 ``eval.json`` beside the LoRA: the held-out denoising loss (same latents,
 noise and timesteps for both), sample grids (``samples_base.png`` and
 ``samples_tuned.png``, same prompts and seed) and, when ``eval_clip_model`` is
-set, the CLIP score of those samples against their prompts.
+set, the CLIP score of those samples against their prompts. With
+``eval_subject_model`` (a DINOv2 id) it adds ``subject_fidelity``: the mean
+DINOv2 cosine of the samples to the instance photos (rows captioned
+``instance_prompt``), off when there are none; CLIP can fall while it rises.
 
 Config keys (defaults in DEFAULTS):
   model_name            diffusers pipeline id or folder (``model`` also works)
@@ -48,6 +51,7 @@ Config keys (defaults in DEFAULTS):
                         captions, else instance_prompt)
   eval_num_prompts, eval_inference_steps, eval_guidance_scale
   eval_clip_model       CLIP id for the CLIP score (off when unset)
+  eval_subject_model    DINOv2 id for subject_fidelity (off when unset)
   output_dir, final_model_dir, logging_steps, model_kwargs
   hf_model_name         upload the LoRA folder to this hub repo (hf_private, hf_token)
 
@@ -224,6 +228,43 @@ def clip_score(model_name: str, images, prompts: Sequence[str]) -> float:
     img = torch.nn.functional.normalize(out.image_embeds, dim=-1)
     txt = torch.nn.functional.normalize(out.text_embeds, dim=-1)
     return float((img * txt).sum(-1).clamp(min=0).mean() * 100)
+
+
+def instance_images(recs, config: Mapping) -> list:
+    """The subject photos: images whose caption is ``instance_prompt``."""
+    prompt = config.get("instance_prompt")
+    return [im for im, cap in recs if prompt and cap == prompt]
+
+
+def dino_embed(model_name: str, images):
+    """DINOv2 image embeddings (the CLS token), one row per image."""
+    import torch
+    from transformers import AutoImageProcessor, AutoModel
+    model = AutoModel.from_pretrained(model_name).eval()
+    proc = AutoImageProcessor.from_pretrained(model_name)
+    with torch.no_grad():
+        out = model(**proc(images=list(images), return_tensors="pt"))
+    return out.last_hidden_state[:, 0]
+
+
+def subject_fidelity(model_name: str, images, references) -> float:
+    """Mean DINOv2 cosine of every sample to every instance photo (DreamBooth's DINO score)."""
+    import torch
+    emb = torch.nn.functional.normalize(
+        dino_embed(model_name, list(images) + list(references)).float(), dim=-1)
+    gen, ref = emb[: len(images)], emb[len(images):]
+    return float((gen @ ref.T).mean())
+
+
+def sample_scores(config: Mapping, images, prompts: Sequence[str], references) -> dict:
+    """CLIP score and subject fidelity of the samples, each only when configured."""
+    res = {}
+    if config.get("eval_clip_model") and prompts:
+        res["clip_score"] = clip_score(config["eval_clip_model"], images, prompts)
+    if config.get("eval_subject_model") and references and images:
+        res["subject_fidelity"] = subject_fidelity(config["eval_subject_model"],
+                                                   images, references)
+    return res
 
 
 class ImageTrainer:
@@ -415,6 +456,7 @@ class ImageTrainer:
         rng = random.Random(int(cfg["seed"]))
         train_items, held_items = self._encode(train_recs, rng), self._encode(held_recs, rng)
         prompts = eval_prompts(cfg, [c for _, c in held_recs])
+        subject = instance_images(train_recs + held_recs, cfg)
         out = common.output_dir(cfg)
         os.makedirs(out, exist_ok=True)
         report = {"model": cfg["model_name"], "adapter": type(self.adapter).__name__,
@@ -426,8 +468,7 @@ class ImageTrainer:
                 den.eval()
                 res = {"denoise_loss": self.heldout_loss(held_items)}
                 images = self.samples(prompts, tag, out)
-                if cfg.get("eval_clip_model") and prompts:
-                    res["clip_score"] = clip_score(cfg["eval_clip_model"], images, prompts)
+                res.update(sample_scores(cfg, images, prompts, subject))
                 return {k: v for k, v in res.items() if v is not None}
             return run
 
@@ -441,7 +482,7 @@ class ImageTrainer:
         report["tuned"] = tl.run("tuned_eval", evaluate("tuned"))
         tl.run("save", lambda: self.save_lora(out))
         common.write_report(out, report)
-        common.print_report(report, ("denoise_loss", "clip_score"))
+        common.print_report(report, ("denoise_loss", "clip_score", "subject_fidelity"))
         tl.run("report", lambda: report)
         return common.finish(tl, cfg)
 
