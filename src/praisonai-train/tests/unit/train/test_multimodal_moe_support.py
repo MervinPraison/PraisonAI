@@ -576,3 +576,35 @@ def test_redaction_masks_credentials_not_special_tokens():
     assert out["nested"]["token"] == "***"
     assert out["eos_token"] == "<|im_end|>" and out["pad_token"] == "<pad>"
     assert out["max_new_tokens"] == 5
+
+
+# ---- Qwen4 reasoning_effort: exactly what encoding_qwen4.py accepts (unsloth 2026.12.5) ----
+QWEN4 = {"model_name": "unsloth/Qwen4-35B-A3B"}
+
+
+@pytest.mark.parametrize("effort", ["xhigh", "high", "low", "off"])
+def test_qwen4_accepts_its_reasoning_efforts(effort):
+    assert mc.chat_template_kwargs({**QWEN4, "reasoning_effort": effort}) == {"reasoning_effort": effort}
+
+
+@pytest.mark.parametrize("effort", ["medium", "max", "minimal", "none", "HIGH", 3])
+def test_qwen4_rejects_other_reasoning_efforts_naming_allowed_values(effort):
+    with pytest.raises(ValueError, match=r"xhigh, high, low, off"):
+        mc.chat_template_kwargs({**QWEN4, "reasoning_effort": effort})
+    with pytest.raises(ValueError, match=r"xhigh, high, low, off"):
+        mc.chat_template_kwargs({**QWEN4, "chat_template_kwargs": {"reasoning_effort": effort}})
+
+
+def test_qwen4_rejects_thinking_settings_the_template_calls_a_conflict():
+    with pytest.raises(ValueError, match="enable_thinking"):
+        mc.chat_template_kwargs({**QWEN4, "enable_thinking": False, "reasoning_effort": "high"})
+    with pytest.raises(ValueError, match="enable_thinking"):
+        mc.chat_template_kwargs({**QWEN4, "enable_thinking": True, "reasoning_effort": "off"})
+    assert mc.chat_template_kwargs({**QWEN4, "enable_thinking": False, "reasoning_effort": "off"})
+
+
+def test_qwen4_unset_and_other_families_are_untouched():
+    assert mc.chat_template_kwargs(QWEN4) == {}
+    assert mc.chat_template_kwargs({"model_name": "openai/gpt-oss-20b",
+                                    "reasoning_effort": "medium"}) == {"reasoning_effort": "medium"}
+    assert mc.chat_template_kwargs({"model_name": "Qwen40-x", "reasoning_effort": "medium"})

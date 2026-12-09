@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 
 logger = logging.getLogger(__name__)
 
@@ -216,6 +217,29 @@ def default_load_in_4bit(config: dict, flag) -> bool:
     return not any(flag(config.get(k), default=False) for k in OTHER_PRECISIONS)
 
 
+# Qwen4's chat encoder (encoding_qwen4.py, unsloth 2026.12.5) takes exactly these efforts.
+QWEN4_REASONING_EFFORTS = ("xhigh", "high", "low", "off")
+_QWEN4_RE = re.compile(r"(?<![a-z0-9])qwen-?4(?![0-9.])", re.IGNORECASE)
+
+
+def _check_qwen4_thinking(config: dict, out: dict) -> None:
+    """Refuse what Qwen4's encoder refuses, before training starts. Unset effort means ``high``
+    and past thinking is kept (preserve_thinking defaults on); ``enable_thinking: false`` alone means ``off``."""
+    if not _QWEN4_RE.search(str(config.get("model_name") or config.get("model") or "")):
+        return
+    effort = out.get("reasoning_effort")
+    if effort is None:
+        return
+    if effort not in QWEN4_REASONING_EFFORTS:
+        raise ValueError(f"Unsupported reasoning_effort {effort!r} for Qwen4. "
+                         f"Allowed: {', '.join(QWEN4_REASONING_EFFORTS)}. "
+                         "Unset means high, with thinking kept.")
+    thinking = out.get("enable_thinking")
+    if (thinking is False and effort != "off") or (thinking is True and effort == "off"):
+        raise ValueError(f"Conflicting settings for Qwen4: enable_thinking={thinking} with "
+                         f"reasoning_effort={effort!r}. Use reasoning_effort: off, or drop enable_thinking.")
+
+
 def chat_template_kwargs(config: dict) -> dict:
     """Extra keyword arguments for every ``apply_chat_template`` call.
 
@@ -235,6 +259,7 @@ def chat_template_kwargs(config: dict) -> dict:
         out["enable_thinking"] = bool(val)
     if config.get("reasoning_effort") is not None:
         out["reasoning_effort"] = config["reasoning_effort"]
+    _check_qwen4_thinking(config, out)
     return out
 
 
