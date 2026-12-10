@@ -2447,6 +2447,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/bots/gateway":
             self._json(self._bots().gateway_status())
             return
+        if self.path == "/bots/platforms":
+            from bots import platform_catalog
+            self._json({"platforms": platform_catalog()})
+            return
         if self.path.startswith("/bots/logs?"):
             target = (parse_qs(urlparse(self.path).query).get("target") or [""])[0]
             try:
