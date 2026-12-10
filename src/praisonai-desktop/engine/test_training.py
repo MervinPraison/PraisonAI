@@ -1158,10 +1158,11 @@ class Preflight(unittest.TestCase):
             out = training.preflight({"dataset": "org/data"})
         self.assertEqual(out["problems"], ["Update the CUDA driver"])
 
-    def test_mlx_host_skips_nvidia_diagnostics(self):
-        with mock.patch("training._driver_probe") as probe, mock.patch("sys.platform", "darwin"):
-            self.assertEqual(training.preflight({})["problems"], [])
-        probe.assert_not_called()
+    def test_mlx_host_checks_the_package_without_probing_nvidia(self):
+        with mock.patch("training._driver_probe", return_value="Install praisonai-train") as probe, \
+                mock.patch("sys.platform", "darwin"):
+            self.assertEqual(training.preflight({})["problems"], ["Install praisonai-train"])
+        probe.assert_called_once_with(check_cuda=False)
 
     def test_the_probe_runs_in_a_child_so_the_engine_never_imports_torch(self):
         before = set(sys.modules)
@@ -1183,7 +1184,7 @@ class Preflight(unittest.TestCase):
     def test_the_real_probe_script_runs(self):
         # The script itself, in this interpreter: exit 0 (installed) or 3 (not).
         out = subprocess.run([sys.executable, "-c", training._PROBE.replace(
-            "praisonai_train.preflight", "praisonai_train_absent_xyz")],
+            "praisonai_train.preflight", "praisonai_train_absent_xyz"), "package"],
             capture_output=True, text=True, timeout=60)
         self.assertEqual(out.returncode, 3, out.stderr)
 

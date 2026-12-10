@@ -165,6 +165,7 @@ test('preflight problems are shown before Start and block it once', async () => 
   submit();                     // the same config again: the user chose to run anyway
   await settle();
   assert.equal(posted(calls, '/train/start').length, 1);
+  assert.equal(doc.getElementById('tError').textContent, 'Check the trainer runtime settings');
 });
 
 test('max steps of zero is omitted rather than sent as a zero cap', async () => {

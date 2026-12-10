@@ -3401,7 +3401,7 @@ function resetTrainDisplay(){
   tElapsed.textContent='—'; drawLoss();
 }
 
-let trainPreflightSeen='';     // the config whose preflight problems were shown
+let trainPreflightSeen=null;   // the config whose preflight problems were shown
 trainForm.addEventListener('submit',async e=>{
   e.preventDefault();
   if(tStart.disabled) return;
@@ -3416,23 +3416,25 @@ trainForm.addEventListener('submit',async e=>{
   tStart.disabled=true;
   try{
     const config=trainConfig(), key=JSON.stringify(config);
-    if(trainPreflightSeen!==key){
+    if(trainPreflightSeen?.key===key){
+      tError.textContent=trainPreflightSeen.warnings.join('\n');
+    }else{
       let pre=null;
       try{
         const r=await fetch(`http://127.0.0.1:${PORT}/train/preflight`,{
           method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({config})});
         if(r.ok) pre=await r.json();
       }catch(_){ /* an older engine without the route: start as before */ }
-      const problems=(pre&&pre.problems)||[], notes=problems.concat((pre&&pre.warnings)||[]);
-      tError.textContent=notes.join('\n');
+      const problems=(pre&&pre.problems)||[], warnings=(pre&&pre.warnings)||[];
+      tError.textContent=problems.concat(warnings).join('\n');
       if(problems.length){
-        trainPreflightSeen=key;
+        trainPreflightSeen={key,warnings};
         tError.textContent+='\nFix the above, or press Start again to run anyway.';
         tStart.disabled=false;
         return;
       }
     }
-    trainPreflightSeen='';
+    trainPreflightSeen=null;
     const res=await fetch(`http://127.0.0.1:${PORT}/train/start`,{
       method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({config})});

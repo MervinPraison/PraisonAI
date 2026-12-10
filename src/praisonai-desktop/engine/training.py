@@ -650,26 +650,36 @@ def preflight(config):
 
     if os.environ.get("PRAISONAI_TRAIN_CMD", "").strip():
         warnings.append("GPU checks skipped: the trainer runs in another environment.")
-    # An Apple Silicon trainer can use MLX without an NVIDIA GPU.
-    elif sys.platform != "darwin" and config.get("train") is not False:
-        problem = _driver_probe()
+    else:
+        # Check that Train is installed on every host. Apple Silicon can use
+        # MLX, so it does not need an NVIDIA driver probe.
+        problem = _driver_probe(check_cuda=sys.platform != "darwin" and config.get("train") is not False)
         if problem:
             problems.append(problem)
     return {"problems": problems, "warnings": warnings}
 
 
 # Run in a child so the engine stays stdlib-only: the probe imports torch.
-_PROBE = ("import sys\n"
-          "try:\n import praisonai_train.preflight as p\n"
-          "except ImportError:\n sys.exit(3)\n"
-          "probe = getattr(p, 'torch_driver_problem', None)\n"
-          "print((probe() if probe else None) or '')")
+_PROBE = """\
+import sys
+from contextlib import redirect_stdout
 
-
-def _driver_probe(python=None, run=subprocess.run):
-    """The CUDA driver mismatch the trainer's environment would hit, or None."""
+with redirect_stdout(sys.stderr):
     try:
-        out = run([python or sys.executable, "-c", _PROBE], capture_output=True,
+        import praisonai_train.preflight as preflight
+    except ImportError:
+        sys.exit(3)
+    probe = getattr(preflight, "torch_driver_problem", None)
+    problem = probe() if sys.argv[1] == "cuda" and probe else None
+print(problem or "")
+"""
+
+
+def _driver_probe(python=None, run=subprocess.run, *, check_cuda=True):
+    """Report a missing Train installation or a confirmed CUDA mismatch."""
+    mode = "cuda" if check_cuda else "package"
+    try:
+        out = run([python or sys.executable, "-c", _PROBE, mode], capture_output=True,
                   text=True, encoding="utf-8", errors="replace", timeout=60,
                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.SubprocessError):
