@@ -2287,6 +2287,39 @@ class TrainModel:
         _hub.push_merged(self.model, self._saver(), self.config["hf_model_name"], self.config,
                          save_method=method, **budget)
 
+    # save_method values unsloth exports through llm-compressor (unsloth/save.py).
+    _COMPRESSED_SAVE_METHODS = frozenset({"fp8", "mxfp4", "nvfp4", "mxfp8"})
+
+    def _compressed_save_preflight(self, importer=None):
+        """Before training: a compressed merge (fp8 / mxfp4 / nvfp4 / mxfp8) needs
+        llm-compressor. Unsloth installs it only after training, and its releases pin
+        transformers and torch tightly (0.12.0: transformers<=5.10.1, torch<=2.12), so a
+        newer stack gets an old build that fails on import -- after the whole run."""
+        method = str(self.config.get("save_method") or "").lower()
+        if method not in self._COMPRESSED_SAVE_METHODS:
+            return
+        hub = self._flag(self.config.get("huggingface_save")) and self.config.get("hf_model_name")
+        if not (self.config.get("merged_save_dir") or hub):
+            return
+        if importer is None:
+            import importlib
+            importer = importlib.import_module
+        fix = ("Install it before training, keeping your torch and transformers: "
+               "uv pip install 'llmcompressor>=0.6.0,<=0.12.0' (llmcompressor 0.12.0 needs "
+               "transformers>=5.9,<=5.10.1 and torch>=2.10,<=2.12), or choose save_method: "
+               "merged_16bit.")
+        try:
+            importer("llmcompressor")
+        except ModuleNotFoundError:
+            raise RuntimeError(
+                f"save_method: {method} exports through llmcompressor, which is not installed. "
+                f"Checked before training so the run is not lost. {fix}") from None
+        except Exception as exc:  # a build that installs but cannot import
+            raise RuntimeError(
+                f"save_method: {method} exports through llmcompressor, which is installed but "
+                f"fails to import ({type(exc).__name__}: {exc}). Checked before training so the "
+                f"run is not lost. {fix}") from None
+
     def _merge_preflight(self, method, target_dir=None):
         """Before a 16-bit merge: refuse when the target disk is short, and keep
         unsloth's RAM budget inside the container. Returns extra save kwargs.
@@ -2904,6 +2937,7 @@ class TrainModel:
         self.print_system_info()
         self.check_gpu()
         self.check_ram()
+        self._compressed_save_preflight()
         if self._flag(self.config.get("train"), default=True):
             self.prepare_model()
             self.train_model()
