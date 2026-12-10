@@ -313,7 +313,7 @@ def register_extended_capability_tools() -> None:
     @register_tool("praisonai.fine_tuning.create")
     def fine_tuning_create(
         training_file: str,
-        model: str = "gpt-6-luna",
+        model: str = "gpt-4o-mini-2024-07-18",
         suffix: Optional[str] = None,
     ) -> str:
         """Create a fine-tuning job."""

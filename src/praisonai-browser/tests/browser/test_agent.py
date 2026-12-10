@@ -346,3 +346,46 @@ class TestConsentDialogHandling:
         # Should contain the error prominently
         assert "Element not found" in prompt or "FAILED" in prompt
 
+
+class TestGpt6LunaVisionSupport:
+    """Regression tests ensuring default gpt-6-luna retains vision support."""
+
+    def test_diagnostics_recognizes_gpt6_luna_vision(self):
+        from praisonai_browser.diagnostics import check_vision_capability, DiagnosticStatus
+
+        res = check_vision_capability("gpt-6-luna")
+        assert res.status == DiagnosticStatus.PASS
+        assert res.details["vision_capable"] is True
+
+    def test_browser_agent_sends_screenshot_with_gpt6_luna_and_max_completion_tokens(self):
+        import sys
+        import types
+
+        agent = BrowserAgent()  # default: gpt-6-luna
+        captured = {}
+
+        def _fake_completion(**kwargs):
+            captured.update(kwargs)
+            msg = types.SimpleNamespace(content='{"thought": "done", "action": "done", "done": true}')
+            return types.SimpleNamespace(
+                choices=[types.SimpleNamespace(message=msg)],
+                usage=types.SimpleNamespace(total_tokens=10),
+            )
+
+        fake_litellm = types.SimpleNamespace(completion=_fake_completion)
+        with patch.dict(sys.modules, {"litellm": fake_litellm}):
+            action = agent.process_observation({
+                "task": "Verify vision",
+                "url": "https://example.com",
+                "title": "Example",
+                "step_number": 1,
+                "elements": [],
+                "screenshot": "AAAA",
+            })
+
+        assert action["done"] is True
+        assert captured["model"] == "gpt-6-luna"
+        assert captured.get("max_completion_tokens") == 500
+        assert "max_tokens" not in captured
+
+

@@ -899,7 +899,8 @@ class CDPBrowserAgent:
             return {"success": True, "confidence": 0.5, "reason": "No screenshots for verification"}
         
         # Skip verification if LLM doesn't support vision
-        if "gpt" not in self.model.lower() or "o" not in self.model.lower():
+        model_lower = self.model.lower()
+        if not any(m in model_lower for m in ("gpt-4", "gpt-5", "gpt-6", "gemini", "claude", "vision")):
             return {"success": True, "confidence": 0.5, "reason": "Vision not supported by model"}
         
         try:
@@ -923,6 +924,8 @@ Analyze both images and determine:
 Respond in this exact JSON format:
 {{"success": true/false, "confidence": 0.0-1.0, "reason": "brief explanation"}}"""
 
+            from praisonaiagents.llm.model_capabilities import is_reasoning_model
+            _token_key = "max_completion_tokens" if is_reasoning_model(self.model) else "max_tokens"
             response = completion(
                 model=self.model,
                 messages=[
@@ -941,7 +944,7 @@ Respond in this exact JSON format:
                         ],
                     }
                 ],
-                max_tokens=200,
+                **{_token_key: 200},
             )
             
             import json
