@@ -12,7 +12,6 @@ dependencies = [
     "rich>=13.7",
     "markdown>=3.5",
     "pyparsing>=3.0.0",
-    "protobuf>=6.33.5",
     "praisonaiagents>=1.8.13",
     "praisonai-code>=0.2.11",
     "praisonai-bot>=0.2.11",

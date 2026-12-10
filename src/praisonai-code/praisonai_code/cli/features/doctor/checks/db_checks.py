@@ -422,9 +422,17 @@ def check_db_chromadb(config: DoctorConfig) -> CheckResult:
             remediation="Install with: pip install chromadb",
         )
     except Exception as e:  # noqa: BLE001
+        error_type = type(e)
+        protobuf_mismatch = (
+            error_type.__module__ == "google.protobuf.runtime_version"
+            and error_type.__name__ == "VersionError"
+        )
         return _driver_import_warning(
             "db_chromadb",
             "ChromaDB (Vector Store)",
             "chromadb",
             e,
+            remediation="Align the Protobuf runtime with the generated code: "
+                        "python -m pip install --upgrade chromadb protobuf"
+                        if protobuf_mismatch else None,
         )

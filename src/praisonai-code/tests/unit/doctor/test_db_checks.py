@@ -135,3 +135,16 @@ def test_chromadb_broken_import_returns_warn(monkeypatch):
     assert result.status == CheckStatus.WARN
     assert "RuntimeError" in result.message
     assert result.remediation and "chromadb" in result.remediation
+
+
+def test_chromadb_protobuf_mismatch_names_the_dependency(monkeypatch):
+    version_error = type("VersionError", (RuntimeError,), {
+        "__module__": "google.protobuf.runtime_version",
+    })
+    _patch_import(monkeypatch, "chromadb", version_error("gencode/runtime mismatch"))
+
+    result = db_checks.check_db_chromadb(DoctorConfig())
+
+    assert result.status == CheckStatus.WARN
+    assert "gencode/runtime mismatch" in result.details
+    assert "python -m pip install --upgrade chromadb protobuf" in result.remediation
