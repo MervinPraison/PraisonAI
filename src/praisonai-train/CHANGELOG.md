@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### New
+- Vision RL: `praisonai-train llm` on a vision model accepts `method: grpo` (GRPO with Unsloth's `FastVisionModel` and TRL's `GRPOTrainer`). The prompt is the image plus the question, and `reward_funcs` (`builtin:` or `module:function`) read the `answer` column. GSPO is `importance_sampling_level: sequence`; `loss_type`, `epsilon`, `temperature` and the other named RL keys work as they do for text. Bad combinations are refused at config load: other methods (`dpo`, `rloo`, ...), RL keys on an `sft` run, missing rewards, eval keys that only apply to SFT, `fast_inference` with `finetune_vision_layers: true`, and a batch not divisible by `num_generations`.
+
+### Changes
+- QAT: `qat_scheme` (`int4`, `int8`, `int8-int4`, `phone-deployment`, `cactus`, `fp8-int4`, `fp8-fp8`, `nvfp4`, `mxfp8`) is checked when the config loads, and with LoRA it now goes to `get_peft_model` (Unsloth refuses it on `from_pretrained` unless `full_finetuning` is on). `torchao_save_dir: DIR` writes the torchao checkpoint after training (`DIR-torchao` for LoRA models); `praisonai-train export torchao --model-dir D --qat-scheme S` does it for an already-trained adapter.
+- `praisonai-train export lmstudio --gguf FILE [--publisher praisonai] [--name N] [--models-dir D] [--force]` places a GGUF at `~/.lmstudio/models/<publisher>/<name>/<file>.gguf` (uses `lms import --copy` when `lms` is installed). It will not overwrite without `--force`.
+
+### Changes
+- A compressed `save_method` (`fp8`, `mxfp4`, `nvfp4`, `mxfp8`) checks that `llmcompressor` imports before training starts. Before, unsloth installed it after training, and on transformers > 5.10.1 or torch > 2.12 it picked an old build that failed on import, so the merge failed after the whole run.
+
+## 0.2.16 (10 Dec 2026)
+
 ### Changes
 - GGUF export sets `VIRTUAL_ENV` to the running venv or conda env for the export call only, so unsloth's `uv pip install gguf ...` no longer stops with "No virtual environment found" in a `uv venv`. A system Python without pip and without the converter packages is refused up front with their names.
 - The `[llm]` extra and conda installer include `gguf>=0.10.0`. Loading a `gguf_file` checks that requirement before asking Unsloth to load the model.
