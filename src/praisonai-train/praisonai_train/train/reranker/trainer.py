@@ -316,6 +316,7 @@ class RerankerTrainer:
         try:
             from sentence_transformers.cross_encoder import (CrossEncoderTrainer,
                                                              CrossEncoderTrainingArguments)
+            from transformers.training_args import ParallelMode
         except (ImportError, AttributeError, RuntimeError) as exc:
             raise common.missing_dependency("sentence_transformers", INSTALL_HINT, exc) from exc
         cfg = self.config
@@ -339,6 +340,12 @@ class RerankerTrainer:
             logging_steps=int(cfg.get("logging_steps") or 10),
             **{**common.checkpoint_args(tl, cfg), **dict(cfg.get("training_kwargs") or {})},
         )
+        if args.parallel_mode == ParallelMode.NOT_DISTRIBUTED and args.device.type == "cuda":
+            # DataParallel hides CrossEncoder.device, which the losses need. Transformers
+            # also sets _n_gpu on individual arguments to bypass implicit DataParallel.
+            args._n_gpu = 1
+            logger.warning("Reranker training will use one CUDA device because its losses "
+                           "require access to the unwrapped cross-encoder.")
         trainer = CrossEncoderTrainer(model=model, args=args, train_dataset=train_ds,
                                       loss=self.build_loss(model))
         return common.run_stages(
