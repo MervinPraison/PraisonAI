@@ -5,6 +5,7 @@ Contains all methods for run/start/launch lifecycle, planning,
 and server endpoints. Extracted from agent.py for maintainability.
 """
 
+import functools
 import time
 import json
 import logging
@@ -419,10 +420,19 @@ class ExecutionMixin:
         # Visible to the caller before the next await, so a cancel in this gap
         # still treats the write as in progress.
         started.append(True)
-        pending = asyncio.create_task(asyncio.to_thread(persist))
-        # Cancelling to_thread only cancels the await. Drain the worker here,
-        # inside the lock, so shutdown can cancel this task without releasing
-        # the turn while the thread is still writing. The thread itself is not
+        # An executor Future is not a Task, so all_tasks() does not include it.
+        # asyncio.to_thread wraps this same call in a Task. Shutting the loop
+        # down cancels every task (asyncio.run does this); pending.result()
+        # then raises CancelledError and this lock drops while the thread is
+        # still in persist(). run_in_executor does not copy context vars;
+        # to_thread does, so copy them here too.
+        loop = asyncio.get_running_loop()
+        pending = loop.run_in_executor(
+            None, functools.partial(contextvars.copy_context().run, persist),
+        )
+        # Cancelling this owner only cancels the await. Drain the worker here,
+        # inside the lock, so that cancellation does not release the turn
+        # while the thread is still writing. The thread itself is not
         # interrupted.
         cancelled = False
         while not pending.done():
