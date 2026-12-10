@@ -200,7 +200,7 @@ describe('RealtimeAgent (Python Parity)', () => {
     });
 
     it('should have DEFAULT_MODEL constant', () => {
-      expect(RealtimeAgent.DEFAULT_MODEL).toBe('gpt-4o-realtime-preview');
+      expect(RealtimeAgent.DEFAULT_MODEL).toBe('gpt-realtime-2.1');
     });
 
     it('should accept full config', () => {

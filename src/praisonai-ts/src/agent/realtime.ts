@@ -179,8 +179,12 @@ export type KnownRealtimeEventType =
   | 'response.done'
   | 'response.audio.delta'
   | 'response.audio.done'
+  | 'response.output_audio.delta'
+  | 'response.output_audio.done'
   | 'response.text.delta'
   | 'response.text.done'
+  | 'response.output_text.delta'
+  | 'response.output_text.done'
   | 'error';
 
 /**
@@ -247,6 +251,16 @@ const DEFAULT_REALTIME_CONFIG: Required<RealtimeConfig> = {
 
 const DEFAULT_ENDPOINT = 'wss://api.openai.com/v1/realtime';
 const DEFAULT_CONNECT_TIMEOUT_MS = 30000;
+
+const GA_AUDIO_FORMATS: Record<string, Record<string, any>> = {
+  pcm16: { type: 'audio/pcm', rate: 24000 },
+  g711_ulaw: { type: 'audio/pcmu' },
+  g711_alaw: { type: 'audio/pcma' },
+};
+
+function gaAudioFormat(format: string): Record<string, any> {
+  return { ...(GA_AUDIO_FORMATS[format] ?? { type: format }) };
+}
 
 // ============================================================================
 // Helpers
@@ -352,7 +366,7 @@ function describeFailure(event: any): string {
  * ```
  */
 export class RealtimeAgent {
-  static readonly DEFAULT_MODEL = 'gpt-4o-realtime-preview';
+  static readonly DEFAULT_MODEL = 'gpt-realtime-2.1';
 
   readonly name: string;
   readonly llm: string;
@@ -409,15 +423,39 @@ export class RealtimeAgent {
     return `${DEFAULT_ENDPOINT}?model=${encodeURIComponent(this.llm)}`;
   }
 
+  /** True when the configured model uses the legacy Realtime beta protocol. */
+  private isBetaProtocol(): boolean {
+    return /preview/i.test(this.llm);
+  }
+
   /** The `session.update` payload derived from the local config. */
   private sessionPayload(): Record<string, any> {
+    const turnDetection = this.realtimeConfig.vadEnabled
+      ? { type: 'server_vad', threshold: this.realtimeConfig.vadThreshold }
+      : null;
+    if (this.isBetaProtocol()) {
+      const payload: Record<string, any> = {
+        voice: this.realtimeConfig.voice,
+        input_audio_format: this.realtimeConfig.inputFormat,
+        output_audio_format: this.realtimeConfig.outputFormat,
+        turn_detection: turnDetection,
+      };
+      if (this.instructions) payload.instructions = this.instructions;
+      return payload;
+    }
     const payload: Record<string, any> = {
-      voice: this.realtimeConfig.voice,
-      input_audio_format: this.realtimeConfig.inputFormat,
-      output_audio_format: this.realtimeConfig.outputFormat,
-      turn_detection: this.realtimeConfig.vadEnabled
-        ? { type: 'server_vad', threshold: this.realtimeConfig.vadThreshold }
-        : null,
+      type: 'realtime',
+      output_modalities: ['audio'],
+      audio: {
+        input: {
+          format: gaAudioFormat(this.realtimeConfig.inputFormat),
+          turn_detection: turnDetection,
+        },
+        output: {
+          format: gaAudioFormat(this.realtimeConfig.outputFormat),
+          voice: this.realtimeConfig.voice,
+        },
+      },
     };
     if (this.instructions) payload.instructions = this.instructions;
     return payload;
@@ -480,7 +518,9 @@ export class RealtimeAgent {
         const headers: Record<string, string> = { ...this.extraHeaders };
         if (this.apiKey) {
           headers['Authorization'] = `Bearer ${this.apiKey}`;
-          headers['OpenAI-Beta'] = 'realtime=v1';
+          if (this.isBetaProtocol()) {
+            headers['OpenAI-Beta'] = 'realtime=v1';
+          }
         }
         socket = new impl.ctor(url, { headers });
       } else {
@@ -489,7 +529,9 @@ export class RealtimeAgent {
         // the API key in the page; use an ephemeral key.
         const protocols = ['realtime'];
         if (this.apiKey) protocols.push(`openai-insecure-api-key.${this.apiKey}`);
-        protocols.push('openai-beta.realtime-v1');
+        if (this.isBetaProtocol()) {
+          protocols.push('openai-beta.realtime-v1');
+        }
         Object.keys(this.extraHeaders).length > 0 &&
           this.log(
             `Note: ${impl.source} cannot send custom headers; ` +
@@ -779,11 +821,11 @@ export class RealtimeAgent {
 
     const type: string = parsed.type;
 
-    // Python-parity convenience callbacks.
-    if (type === 'response.text.delta') {
+    // Python-parity convenience callbacks (supports both GA and beta event names).
+    if (type === 'response.output_text.delta' || type === 'response.text.delta') {
       const delta = typeof parsed.delta === 'string' ? parsed.delta : '';
       this.invokeCallbacks(this.messageCallbacks, delta);
-    } else if (type === 'response.audio.delta') {
+    } else if (type === 'response.output_audio.delta' || type === 'response.audio.delta') {
       const delta = typeof parsed.delta === 'string' ? parsed.delta : '';
       if (delta) {
         let bytes: Uint8Array | null = null;
