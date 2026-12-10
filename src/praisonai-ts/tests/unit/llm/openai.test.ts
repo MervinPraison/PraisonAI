@@ -81,6 +81,20 @@ describe('OpenAIService', () => {
       expect(create.mock.calls[0][0]).not.toHaveProperty('temperature');
     });
 
+    it('omits custom temperature on non-Luna reasoning models (o3-mini, gpt-5)', async () => {
+      for (const model of ['o3-mini', 'gpt-5']) {
+        const { create, client } = fakeClient();
+        const svc = new OpenAIService(model);
+        jest.spyOn(svc as any, 'getClient').mockResolvedValue(client);
+
+        await svc.generateText('hi', '', 0.2);
+
+        expect(create.mock.calls[0][0].model).toBe(model);
+        expect(create.mock.calls[0][0]).not.toHaveProperty('temperature');
+        expect(create.mock.calls[0][0]).not.toHaveProperty('reasoning_effort');
+      }
+    });
+
     it('matches provider-prefixed openai/gpt-6-luna models', async () => {
       const { create, client } = fakeClient();
       const prefixed = new OpenAIService('openai/gpt-6-luna');

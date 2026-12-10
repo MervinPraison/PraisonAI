@@ -668,19 +668,60 @@ export class BaseLLM implements LLM {
   }
 
   /**
+   * Apply model-specific compatibility params (`max_tokens` vs
+   * `max_completion_tokens`, and Luna `reasoning_effort: 'none'`) for `model`.
+   * Re-evaluated per-attempt in {@link completion} so failover to another
+   * model never leaks Luna-only or reasoning-only fields onto the fallback.
+   */
+  private applyModelCompatParams(body: Record<string, unknown>, model: string): Record<string, unknown> {
+    const out: Record<string, unknown> = { ...body, model };
+    const tokenLimit =
+      (out.max_completion_tokens as number | undefined) ??
+      (out.max_tokens as number | undefined) ??
+      this.config.maxTokens;
+    delete out.max_tokens;
+    delete out.max_completion_tokens;
+    Object.assign(out, openaiTokenLimitParam(model, tokenLimit));
+
+    delete out.reasoning_effort;
+    const hasTools = Array.isArray(out.tools) && out.tools.length > 0;
+    const hasExplicitSampling =
+      out.temperature !== undefined ||
+      out.top_p !== undefined ||
+      out.presence_penalty !== undefined ||
+      out.frequency_penalty !== undefined ||
+      out.logprobs !== undefined ||
+      out.top_logprobs !== undefined;
+    const lunaSampling = openaiSamplingParams(
+      model,
+      typeof out.temperature === 'number' ? out.temperature : 0.7,
+      hasTools,
+      hasExplicitSampling
+    );
+    if (lunaSampling.reasoning_effort) {
+      out.reasoning_effort = lunaSampling.reasoning_effort;
+    }
+    return out;
+  }
+
+  /**
    * The Chat Completions request body for `messages`, carrying every
    * request-shaped config field under its wire name. Only fields that were
    * set are included so provider defaults stay in force. `tools` are the
    * function tools to offer; Anthropic server tools (`web_fetch`, `memory`)
    * are appended when configured, as Python does.
    */
-  buildRequestParams(messages: ChatCompletionMessageParam[], tools?: unknown[]): Record<string, unknown> {
+  buildRequestParams(
+    messages: ChatCompletionMessageParam[],
+    tools?: unknown[],
+    modelOverride?: string
+  ): Record<string, unknown> {
     const c = this.config;
+    const model = modelOverride ?? c.model;
     // Snapshot the messages: the tool loop keeps mutating its history array, and a
     // request body that aliases it would change after the request was sent.
-    const body: Record<string, unknown> = { model: c.model, messages: this.applyPromptCaching(messages).slice() };
+    const body: Record<string, unknown> = { model, messages: this.applyPromptCaching(messages).slice() };
     if (c.temperature !== undefined) body.temperature = c.temperature;
-    Object.assign(body, openaiTokenLimitParam(c.model, c.maxTokens));
     if (c.topP !== undefined) body.top_p = c.topP;
     if (c.n !== undefined) body.n = c.n;
     if (c.presencePenalty !== undefined) body.presence_penalty = c.presencePenalty;
@@ -707,23 +748,7 @@ export class BaseLLM implements LLM {
     const memory = this.claudeMemoryToolDefinition();
     if (memory) allTools.push(memory);
     if (allTools.length > 0) body.tools = allTools;
-    const hasExplicitSampling =
-      c.temperature !== undefined ||
-      c.topP !== undefined ||
-      c.presencePenalty !== undefined ||
-      c.frequencyPenalty !== undefined ||
-      c.logprobs !== undefined ||
-      c.topLogprobs !== undefined;
-    const lunaSampling = openaiSamplingParams(
-      c.model,
-      c.temperature ?? 0.7,
-      allTools.length > 0,
-      hasExplicitSampling
-    );
-    if (lunaSampling.reasoning_effort) {
-      body.reasoning_effort = lunaSampling.reasoning_effort;
-    }
-    return body;
+    return this.applyModelCompatParams(body, model);
   }
 
   private buildMessages(prompt: string, options?: LLMGenerateOptions): ChatCompletionMessageParam[] {
@@ -810,7 +835,8 @@ export class BaseLLM implements LLM {
     const maxRetries = DEFAULT_MAX_RETRIES;
 
     for (let attempt = 0; ; attempt++) {
-      const request = active?.model ? { ...body, model: active.model } : body;
+      const activeModel = active?.model ?? String(body.model ?? this.config.model);
+      const request = this.applyModelCompatParams(body, activeModel);
       const started = Date.now();
       this.emit({ type: 'llm_start', request, model: String(request.model) });
       try {

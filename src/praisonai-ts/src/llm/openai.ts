@@ -180,14 +180,19 @@ export function openaiSamplingParams(
     const customTemperature = temperature !== 0.7;
     // Chat Completions only supports tools and custom sampling on Luna
     // at reasoning effort "none". The installed SDK predates that value.
-    if (LUNA_MODEL_RE.test(bare) && (hasTools || customTemperature || hasCustomSampling)) {
-        return {
-            reasoning_effort: 'none' as ChatCompletionReasoningEffort,
-            ...(customTemperature ? { temperature } : {}),
-        };
+    if (LUNA_MODEL_RE.test(bare)) {
+        if (hasTools || customTemperature || hasCustomSampling) {
+            return {
+                reasoning_effort: 'none' as ChatCompletionReasoningEffort,
+                ...(customTemperature ? { temperature } : {}),
+            };
+        }
+        return {};
     }
-    const reasoningFamily = REASONING_FAMILY_RE.test(bare);
-    return reasoningFamily && !customTemperature ? {} : { temperature };
+    if (REASONING_FAMILY_RE.test(bare)) {
+        return {};
+    }
+    return { temperature };
 }
 
 export function openaiTokenLimitParam(

@@ -66,7 +66,11 @@ describe('openaiSamplingParams & openaiTokenLimitParam', () => {
       reasoning_effort: 'none',
     });
     expect(openaiSamplingParams('o3-mini', 0.7)).toEqual({});
+    expect(openaiSamplingParams('o3-mini', 0.2)).toEqual({});
+    expect(openaiSamplingParams('gpt-5', 0.2)).toEqual({});
+    expect(openaiSamplingParams('gpt-6', 0.2)).toEqual({});
     expect(openaiSamplingParams('gpt-4o-mini', 0.7)).toEqual({ temperature: 0.7 });
+    expect(openaiSamplingParams('gpt-4o-mini', 0.2)).toEqual({ temperature: 0.2 });
 
     expect(openaiTokenLimitParam('gpt-6-luna', undefined)).toEqual({});
     expect(openaiTokenLimitParam('gpt-6-luna', 256)).toEqual({ max_completion_tokens: 256 });
@@ -129,6 +133,7 @@ describe('OpenAIProvider Luna & reasoning compatibility', () => {
     await provider.generateText({
       messages: [{ role: 'user', content: 'reason' }],
       maxTokens: 200,
+      temperature: 0.2,
       topP: 0.9,
       frequencyPenalty: 0.5,
       presencePenalty: 0.5,
@@ -294,5 +299,75 @@ describe('BaseLLM.buildRequestParams Luna & reasoning compatibility', () => {
       { role: 'user', content: 'hi' },
     ]);
     expect(withDefaultTemp).toMatchObject({ temperature: 0.7, reasoning_effort: 'none' });
+  });
+
+  it('scopes reasoning_effort and max_completion_tokens per failover attempt', async () => {
+    const sentBodies: any[] = [];
+    const profiles = [
+      { name: 'primary', model: 'gpt-6-luna', apiKey: 'key-1' },
+      { name: 'fallback', model: 'gpt-4o-mini', apiKey: 'key-2' },
+    ];
+    let idx = 0;
+    const failoverManager = {
+      getNextProfile: () => profiles[idx++ % profiles.length],
+      markFailure: jest.fn(),
+      markSuccess: jest.fn(),
+    };
+
+    const llm = new BaseLLM({
+      model: 'gpt-6-luna',
+      maxTokens: 256,
+      failoverManager,
+    });
+
+    const createPrimary = jest.fn(async (body: any) => {
+      sentBodies.push(body);
+      const err: any = new Error('rate limit exceeded');
+      err.status = 429;
+      throw err;
+    });
+    const createFallback = jest.fn(async (body: any) => {
+      sentBodies.push(body);
+      return {
+        id: 'chatcmpl-fallback',
+        model: 'gpt-4o-mini',
+        choices: [{ message: { role: 'assistant', content: 'recovered' }, finish_reason: 'stop' }],
+      };
+    });
+
+    jest.spyOn(llm as any, 'getClientFor').mockImplementation(async (profile: any) => ({
+      chat: {
+        completions: {
+          create: profile?.model === 'gpt-4o-mini' ? createFallback : createPrimary,
+        },
+      },
+    }));
+
+    const result = await llm.generate('Use a tool', {
+      tools: [
+        {
+          name: 'ping',
+          description: 'ping tool',
+          parameters: { type: 'object', properties: {} },
+          execute: async () => 'pong',
+        },
+      ],
+    });
+
+    expect(result.text).toBe('recovered');
+    expect(sentBodies).toHaveLength(2);
+    expect(sentBodies[0]).toMatchObject({
+      model: 'gpt-6-luna',
+      max_completion_tokens: 256,
+      reasoning_effort: 'none',
+    });
+    expect(sentBodies[0]).not.toHaveProperty('max_tokens');
+
+    expect(sentBodies[1]).toMatchObject({
+      model: 'gpt-4o-mini',
+      max_tokens: 256,
+    });
+    expect(sentBodies[1]).not.toHaveProperty('reasoning_effort');
+    expect(sentBodies[1]).not.toHaveProperty('max_completion_tokens');
   });
 });
