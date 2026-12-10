@@ -691,13 +691,15 @@ class PraisonAIDB:
 
         from praisonaiagents.secrets import redact_outbound
 
-        from ..security.audit import _default_redactor
+        from ..security.audit import _REDACTED, _default_redactor
 
         if not isinstance(value, str):
             return _default_redactor(value, redact_text=redact_outbound)
         if value.lstrip().startswith(("{", "[")):
             try:
                 decoded = json.loads(value)
+            except RecursionError:
+                return _REDACTED
             except ValueError:
                 # The streaming path can pass str(dict) instead of JSON.
                 from ast import literal_eval
@@ -706,7 +708,9 @@ class PraisonAIDB:
                     return redact_outbound(value)
                 try:
                     decoded = literal_eval(value.strip())
-                except (SyntaxError, ValueError, RecursionError):
+                except RecursionError:
+                    return _REDACTED
+                except (SyntaxError, ValueError):
                     return redact_outbound(value)
                 render = str
             else:

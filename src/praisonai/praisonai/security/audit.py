@@ -55,23 +55,35 @@ def _default_redactor(
     _active: Optional[set] = None,
     redact_text: Optional[Callable[[str], str]] = None,
 ) -> Any:
-    """Redact sensitive keys, replacing recursive references with a marker."""
+    """Redact tool data and bound traversal of nested containers."""
     if redact_text is not None and isinstance(obj, str):
         return redact_text(obj)
     if not isinstance(obj, (dict, list, tuple)):
         return obj
     active = set() if _active is None else _active
     identity = id(obj)
-    if identity in active:
+    if identity in active or len(active) >= 100:
         return _REDACTED
     active.add(identity)
     try:
         if isinstance(obj, dict):
-            return {
-                k: (_REDACTED if isinstance(k, str) and k.lower() in sensitive
-                    else _default_redactor(v, sensitive, active, redact_text))
-                for k, v in obj.items()
-            }
+            redacted = {}
+            for key, value in obj.items():
+                cleaned_key = key
+                if redact_text is not None and isinstance(key, str):
+                    cleaned_key = redact_text(key)
+                    if cleaned_key != key:
+                        suffix = 2
+                        candidate = cleaned_key
+                        while candidate in obj or candidate in redacted:
+                            candidate = f"{cleaned_key}_{suffix}"
+                            suffix += 1
+                        cleaned_key = candidate
+                redacted[cleaned_key] = (
+                    _REDACTED if isinstance(key, str) and key.lower() in sensitive
+                    else _default_redactor(value, sensitive, active, redact_text)
+                )
+            return redacted
         values = [_default_redactor(v, sensitive, active, redact_text) for v in obj]
         if isinstance(obj, tuple):
             return type(obj)._make(values) if hasattr(obj, "_fields") else tuple(values)

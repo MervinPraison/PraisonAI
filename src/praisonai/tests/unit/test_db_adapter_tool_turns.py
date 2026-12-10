@@ -191,5 +191,45 @@ def test_structured_tool_arguments_preserve_json_types(tmp_path, monkeypatch):
     assert json.loads(tool.content) == expected
 
 
+def test_stored_tool_keys_are_redacted_without_losing_entries(tmp_path, monkeypatch):
+    import json
+
+    from praisonai.db.adapter import SQLiteDB
+    from praisonaiagents import secrets
+
+    monkeypatch.setattr(secrets, "_redaction_values", {"local-value-one", "local-value-two"})
+    masked = secrets.redact_outbound("local-value-one")
+    assert secrets.redact_outbound("local-value-two") == masked
+    content = json.dumps({masked: "preserved", "local-value-one": 1, "local-value-two": 2})
+    path = str(tmp_path / "tool-key-history.db")
+    with SQLiteDB(path=path) as db:
+        db.on_agent_start("agent", "structured")
+        db.on_tool_message("structured", content, "call_1")
+
+    with SQLiteDB(path=path) as db:
+        (turn,) = db.on_agent_start("agent", "structured")
+    assert turn.tool_call_id == "call_1"
+    assert json.loads(turn.content) == {masked: "preserved", f"{masked}_2": 1, f"{masked}_3": 2}
+
+
+def test_stored_tool_turn_survives_a_payload_beyond_the_json_nesting_limit(tmp_path):
+    import sys
+
+    from praisonai.db.adapter import SQLiteDB
+    from praisonai.security.audit import _REDACTED
+
+    depth = sys.getrecursionlimit() + 2
+    content = "[" * depth + "0" + "]" * depth
+    path = str(tmp_path / "tool-depth-history.db")
+    with SQLiteDB(path=path) as db:
+        db.on_agent_start("agent", "structured")
+        db.on_tool_message("structured", content, "call_1")
+
+    with SQLiteDB(path=path) as db:
+        (turn,) = db.on_agent_start("agent", "structured")
+    assert turn.tool_call_id == "call_1"
+    assert _REDACTED in turn.content
+
+
 if __name__ == "__main__":
     unittest.main()
