@@ -1,7 +1,6 @@
 import asyncio
 import json
 import shlex
-import subprocess
 import sys
 
 import pytest
@@ -25,13 +24,21 @@ def isolated_agent_config(monkeypatch, tmp_path):
 @pytest.mark.parametrize("kind", ["proactive", "in_run"])
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("strict", [False, True])
-def test_after_compaction_command_and_function_hooks_receive_result(tmp_path, kind, asynchronous, strict):
-    target = tmp_path / "payload.json"
-    script = tmp_path / "record.py"
+def test_after_compaction_command_and_function_hooks_receive_result(
+    tmp_path, monkeypatch, kind, asynchronous, strict,
+):
+    workdir = tmp_path / "hooks&payloads"
+    workdir.mkdir()
+    monkeypatch.chdir(workdir)
+    target = workdir / "payload.json"
+    script = workdir / "record.py"
     script.write_text("import pathlib,sys\npathlib.Path(sys.argv[1]).write_text(sys.stdin.read())\n")
     registry = HookRegistry()
-    argv = [sys.executable, str(script), str(target)]
-    command = subprocess.list2cmdline(argv) if sys.platform == "win32" else shlex.join(argv)
+    # Keep the working directory out of the shell command. It may contain
+    # characters such as ampersands that cmd.exe treats as separators.
+    argv = [sys.executable, script.name, target.name]
+    command = (f'"{argv[0]}" {argv[1]} {argv[2]}' if sys.platform == "win32"
+               else shlex.join(argv))
     registry.register_command(HookEvent.AFTER_COMPACTION, command)
     seen = []
     def observe(data):
