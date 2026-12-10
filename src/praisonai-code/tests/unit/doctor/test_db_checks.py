@@ -149,3 +149,20 @@ def test_chromadb_protobuf_mismatch_names_the_dependency(monkeypatch):
     assert "gencode/runtime mismatch" in result.details
     assert "upgrade chromadb and protobuf together" in result.remediation
     assert db_checks.sys.executable in result.remediation
+    assert "protobuf>=" not in result.remediation
+
+
+def test_chromadb_protobuf_mismatch_names_the_gencode_floor(monkeypatch):
+    version_error = type("VersionError", (RuntimeError,), {
+        "__module__": "google.protobuf.runtime_version",
+    })
+    _patch_import(monkeypatch, "chromadb", version_error(
+        "Detected incompatible Protobuf Gencode/Runtime versions when loading "
+        "google/rpc/error_details.proto: gencode 6.33.5 runtime 5.29.6."
+    ))
+
+    result = db_checks.check_db_chromadb(DoctorConfig())
+
+    assert result.status == CheckStatus.WARN
+    assert '"protobuf>=6.33.5"' in result.remediation
+    assert db_checks.sys.executable in result.remediation

@@ -5,6 +5,7 @@ Validates database connectivity and configuration.
 """
 
 import os
+import re
 import sys
 
 from ..models import (
@@ -428,14 +429,22 @@ def check_db_chromadb(config: DoctorConfig) -> CheckResult:
             error_type.__module__ == "google.protobuf.runtime_version"
             and error_type.__name__ == "VersionError"
         )
+        remediation = None
+        if protobuf_mismatch:
+            remediation = (
+                "Use the installer for this Python environment "
+                f"({sys.executable}) to upgrade chromadb and protobuf together."
+            )
+            gencode = re.search(r"gencode (\d+(?:\.\d+)+)", str(e))
+            if gencode:
+                remediation += (
+                    f' The protobuf runtime must be at least {gencode.group(1)}: '
+                    f'"{sys.executable}" -m pip install "protobuf>={gencode.group(1)}"'
+                )
         return _driver_import_warning(
             "db_chromadb",
             "ChromaDB (Vector Store)",
             "chromadb",
             e,
-            remediation=(
-                "Use the installer for this Python environment "
-                f"({sys.executable}) to upgrade chromadb and protobuf together."
-                if protobuf_mismatch else None
-            ),
+            remediation=remediation,
         )
