@@ -421,7 +421,7 @@ test('Connect lists clients and copies a snippet without writing config', async 
     }
     assert.match(b.doc.querySelector('#clist .srow').textContent, /Cursor/);
     assert.equal(b.doc.querySelector('#c-docs')?.getAttribute('href'),
-      'https://docs.praison.ai/docs/cli/connect');
+      'https://praison.ai/docs/features/praisonai-connect/');
     let copied;
     b.window.navigator.clipboard.writeText = async (text) => { copied = text; };
     click(b.doc.querySelector('#clist button'));
