@@ -13,6 +13,7 @@ import types
 from dataclasses import dataclass
 from typing import Optional
 
+import httpx
 import pytest
 
 from praisonai_train.train import backend, tasks
@@ -237,6 +238,47 @@ def test_no_usable_row_is_an_error():
 
 
 # -- the whole run, on the stand-ins -----------------------------------------
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_gated_model_reports_hub_access_instructions(
+    wrapped, tmp_path, fake_unsloth, monkeypatch, capsys,
+):
+    errors = pytest.importorskip("huggingface_hub.errors")
+    model = "google/diffusiongemma-26B-A4B-it"
+    config = tmp_path / "config.yaml"
+    config.write_text(json.dumps({
+        "model_name": model, "dataset": "unused.jsonl",
+        "output_dir": str(tmp_path / "out"),
+    }))
+
+    def load(**kwargs):
+        request = httpx.Request("GET", f"https://huggingface.co/{model}/resolve/main/config.json")
+        error = errors.GatedRepoError("access denied", response=httpx.Response(401, request=request))
+        if wrapped:
+            raise OSError("You are trying to access a gated repo.") from error
+        raise error
+
+    monkeypatch.setattr(FastDiffusionModel, "from_pretrained", staticmethod(load))
+    with pytest.raises(SystemExit) as exc:
+        td.main(["train", "--config", str(config)])
+    assert exc.value.code == 1
+    message = capsys.readouterr().err
+    assert f"https://huggingface.co/{model}" in message
+    assert "hf auth login" in message and "HF_TOKEN" in message
+
+
+def test_other_model_load_errors_are_preserved(fake_unsloth, monkeypatch):
+    error = OSError("disk full")
+
+    def load(**kwargs):
+        raise error
+
+    monkeypatch.setattr(FastDiffusionModel, "from_pretrained", staticmethod(load))
+    trainer = td.TextDiffusionTrainer(config={"model_name": "model", "dataset": "rows.jsonl"})
+    with pytest.raises(OSError) as exc:
+        trainer.load_model()
+    assert exc.value is error
+
+
 def test_train_wires_unsloth_and_reports_base_and_tuned(tmp_path, fake_unsloth,
                                                        fake_datasets, monkeypatch):
     data = tmp_path / "chat.jsonl"
