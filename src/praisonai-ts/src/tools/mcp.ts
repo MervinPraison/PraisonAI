@@ -2,6 +2,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 import { MCPTool, MCPToolInfo, MCP as SSEMCP } from './mcpSse';
 import { HTTPStreamingTransport, MCPHttpStreaming } from './mcpHttpStreaming';
+import { listAllTools } from '../utils/mcp-pagination';
 
 export type TransportType = 'auto' | 'sse' | 'http-streaming';
 
@@ -52,7 +53,8 @@ export class MCP implements Iterable<MCPTool> {
       }
       
       await this.client.connect(transport);
-      const { tools } = await this.client.listTools();
+      const client = this.client;
+      const tools = await listAllTools<any>(params => client.listTools(params));
       this.tools = tools.map((t: any) => new MCPTool({
         name: t.name,
         description: t.description,

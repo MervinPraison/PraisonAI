@@ -31,6 +31,7 @@
 
 import { randomUUID } from '../utils/uuid';
 import type { Request } from '@modelcontextprotocol/sdk/types.js';
+import { listAllTools } from '../utils/mcp-pagination';
 
 /**
  * MCP Transport types
@@ -403,8 +404,7 @@ export class MCPClient {
     }
 
     private async discoverTools(): Promise<void> {
-        const result = await this.rpc('tools/list', {});
-        this.session.tools = result.tools ?? [];
+        this.session.tools = await listAllTools<MCPTool>(params => this.rpc('tools/list', params ?? {}));
     }
 
     /**

@@ -4,6 +4,8 @@
  * Provides MCP client utilities for connecting to MCP servers and using their tools.
  */
 
+import { listAllTools } from '../utils/mcp-pagination';
+
 export interface MCPConfig {
   /** Transport configuration */
   transport: MCPTransportConfig;
@@ -174,9 +176,9 @@ async function createNativeMCPClient(config: MCPConfig): Promise<MCPClient> {
 
   return {
     tools: async () => {
-      const { tools: list } = await client.listTools();
+      const list = await listAllTools<any>(params => client.listTools(params));
       const out: Record<string, MCPTool> = {};
-      for (const tool of list ?? []) {
+      for (const tool of list) {
         out[tool.name] = wrapTool(tool);
       }
       return out;
