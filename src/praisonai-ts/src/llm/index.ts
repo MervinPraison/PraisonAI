@@ -21,7 +21,7 @@
 
 import OpenAI from 'openai';
 import type { ChatCompletionMessageParam } from 'openai/resources/chat/completions';
-import { buildOpenAIClientOptions, resolveOpenAIApiKey, getEnv } from './openaiClientOptions';
+import { buildOpenAIClientOptions, resolveOpenAIApiKey } from './openaiClientOptions';
 import { FunctionTool, type ToolConfig, type ToolContext } from '../tools/decorator';
 
 // ============================================================================
@@ -506,29 +506,24 @@ export class BaseLLM implements LLM {
    * given, a failover profile's overrides.
    */
   buildClientOptions(profile?: LLMFailoverProfile | null): Record<string, unknown> {
+    const apiKey = profile?.apiKey ?? this.resolvedAuth?.apiKey ?? this.config.apiKey;
+    const baseURL = profile?.baseURL || this.resolvedAuth?.baseURL || this.config.baseURL;
     const options: Record<string, unknown> = {
-      apiKey: this.config.apiKey ?? getEnv('OPENAI_API_KEY'),
+      apiKey: resolveOpenAIApiKey(apiKey, baseURL || undefined),
     };
-    if (this.config.baseURL) options.baseURL = this.config.baseURL;
+    if (baseURL) options.baseURL = baseURL;
     if (this.config.timeout !== undefined) options.timeout = this.config.timeout * 1000;
     if (this.config.apiVersion !== undefined) {
       options.defaultQuery = { 'api-version': this.config.apiVersion };
     }
     const headers: Record<string, string> = {};
     if (this.resolvedAuth) {
-      if (this.resolvedAuth.apiKey !== undefined) options.apiKey = this.resolvedAuth.apiKey;
-      if (this.resolvedAuth.baseURL) options.baseURL = this.resolvedAuth.baseURL;
       Object.assign(headers, this.resolvedAuth.headers ?? {});
     }
     if (profile) {
-      if (profile.apiKey !== undefined) options.apiKey = profile.apiKey;
-      if (profile.baseURL) options.baseURL = profile.baseURL;
       Object.assign(headers, profile.headers ?? {});
     }
     if (Object.keys(headers).length > 0) options.defaultHeaders = headers;
-    if (!options.apiKey) {
-      options.apiKey = resolveOpenAIApiKey(undefined, options.baseURL as string | undefined);
-    }
     return buildOpenAIClientOptions(options);
   }
 

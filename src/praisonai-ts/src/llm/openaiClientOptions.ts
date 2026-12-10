@@ -35,22 +35,29 @@ export function getEnv(name: string): string | undefined {
 }
 
 /** Key sent to a custom base URL when none is configured (same as Python). */
-export const LOCAL_SERVER_API_KEY_PLACEHOLDER = 'not-needed';
+const LOCAL_SERVER_API_KEY_PLACEHOLDER = 'not-needed';
 
 /**
- * Pick the API key for an OpenAI-compatible client. A custom base URL (Ollama,
- * LM Studio, ...) does not require one, so a placeholder satisfies the SDK.
- *
- * @param apiKey - Explicitly configured key, if any.
- * @param baseURL - Explicit base URL; falls back to `OPENAI_BASE_URL`.
- * @returns The key to use, or `undefined` when there is no key and no base URL.
- * @example
- * const apiKey = resolveOpenAIApiKey(config.apiKey, config.baseURL);
+ * Preserve configured credentials. For a custom HTTP endpoint with no key,
+ * use a placeholder to satisfy the OpenAI SDK constructor.
+ * Pass the same base URL given to the SDK, where `undefined` selects the environment.
  */
 export function resolveOpenAIApiKey(apiKey?: string, baseURL?: string): string | undefined {
-  const key = apiKey || getEnv('OPENAI_API_KEY');
+  if (apiKey != null) return apiKey;
+  const key = getEnv('OPENAI_API_KEY');
   if (key) return key;
-  return baseURL || getEnv('OPENAI_BASE_URL') ? LOCAL_SERVER_API_KEY_PLACEHOLDER : undefined;
+
+  const endpoint = baseURL ?? getEnv('OPENAI_BASE_URL');
+  if (!endpoint) return undefined;
+  try {
+    const { protocol, hostname } = new URL(endpoint);
+    if ((protocol === 'http:' || protocol === 'https:') && hostname.replace(/\.$/, '') !== 'api.openai.com') {
+      return LOCAL_SERVER_API_KEY_PLACEHOLDER;
+    }
+  } catch {
+    // Let the SDK handle invalid endpoint configuration.
+  }
+  return undefined;
 }
 
 /**

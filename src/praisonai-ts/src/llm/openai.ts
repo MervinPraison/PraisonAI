@@ -177,16 +177,14 @@ export class OpenAIService {
             // When explicit credentials/transport are supplied, build a
             // dedicated client so they are honoured instead of the shared
             // env-only singleton.
-            if (this.options.apiKey || this.options.baseURL || this.options.fetch) {
+            const { apiKey, baseURL, fetch, dangerouslyAllowBrowser } = this.options;
+            if (apiKey != null || baseURL || fetch) {
                 this.client = new OpenAI(buildOpenAIClientOptions(
                     {
-                        apiKey: resolveOpenAIApiKey(this.options.apiKey, this.options.baseURL),
-                        ...(this.options.baseURL ? { baseURL: this.options.baseURL } : {}),
+                        apiKey: resolveOpenAIApiKey(apiKey, baseURL || undefined),
+                        ...(baseURL ? { baseURL } : {}),
                     },
-                    {
-                        fetch: this.options.fetch,
-                        dangerouslyAllowBrowser: this.options.dangerouslyAllowBrowser,
-                    }
+                    { fetch, dangerouslyAllowBrowser }
                 ));
             } else {
                 this.client = await getOpenAIClient();
