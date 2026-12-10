@@ -187,6 +187,7 @@ def fake_unsloth(monkeypatch, log, cap):
 
 
 def test_run_trains_calibrates_on_heldout_saves(tmp_path, monkeypatch):
+    pytest.importorskip("datasets")
     log, cap = [], {}
     fake_unsloth(monkeypatch, log, cap)
     data = tmp_path / "d.jsonl"
@@ -208,6 +209,7 @@ def test_run_trains_calibrates_on_heldout_saves(tmp_path, monkeypatch):
 
 
 def test_bad_row_stops_before_the_model_loads(tmp_path, monkeypatch):
+    pytest.importorskip("datasets")
     log, cap = [], {}
     fake_unsloth(monkeypatch, log, cap)
     data = tmp_path / "d.jsonl"
@@ -220,6 +222,7 @@ def test_bad_row_stops_before_the_model_loads(tmp_path, monkeypatch):
 
 
 def test_merged_save(tmp_path, monkeypatch):
+    pytest.importorskip("datasets")
     log, cap = [], {}
     fake_unsloth(monkeypatch, log, cap)
     data = tmp_path / "d.jsonl"
