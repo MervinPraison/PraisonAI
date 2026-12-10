@@ -1,0 +1,135 @@
+"""Recovered / replayed inbound turns keep the authority frozen at admission.
+
+Issue #7159: a journaled message redelivered after a failed or crashed turn,
+or replayed from the inbound DLQ, must run under the toolset scope it was
+first admitted with, not whatever a hot-reloaded config resolves later.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import sqlite3
+
+import pytest
+
+from praisonai_bot.bots._dlq import InboundDLQ
+from praisonai_bot.bots._ingress import InboundJournal
+from praisonai_bot.bots._session import BotSessionManager
+from praisonaiagents.gateway.protocols import AdmittedTurn, RouteBinding
+
+
+def _named(name):
+    def _tool():  # pragma: no cover - never invoked
+        return None
+    _tool.__name__ = name
+    return _tool
+
+
+class FlakyAgent:
+    """Fails its first turn, then records the toolset offered to the model."""
+
+    name = "support"
+
+    def __init__(self, tools):
+        self.chat_history = []
+        self.tools = tools
+        self.calls = 0
+        self.seen = None
+
+    def chat(self, prompt):
+        self.calls += 1
+        if self.calls == 1:
+            raise RuntimeError("provider 503")
+        self.seen = [t.__name__ for t in self.tools]
+        return "ok"
+
+
+UNTRUSTED = RouteBinding(agent="support", trust="untrusted").tool_policy()
+
+
+@pytest.mark.asyncio
+async def test_redelivery_keeps_admitted_scope_after_config_change(tmp_path, caplog):
+    agent = FlakyAgent([_named("run_shell"), _named("web_search")])
+    journal = InboundJournal(path=tmp_path / "ingress.sqlite")
+    mgr = BotSessionManager(platform="telegram", ingress_journal=journal)
+
+    # Admitted on an untrusted route; the turn fails and stays pending.
+    with pytest.raises(RuntimeError):
+        await mgr.chat(agent, "u1", "hi", message_id="m1", tool_policy=UNTRUSTED)
+
+    # Operator hot-reloads the route to trusted (no policy); platform redelivers.
+    with caplog.at_level(logging.WARNING, logger="praisonai_bot.bots._session"):
+        await mgr.chat(agent, "u1", "hi", message_id="m1", tool_policy=None)
+
+    assert agent.seen == ["web_search"]  # frozen untrusted scope, not full tools
+    assert "frozen at admission" in caplog.text
+    assert [t.__name__ for t in agent.tools] == ["run_shell", "web_search"]
+
+
+@pytest.mark.asyncio
+async def test_legacy_journal_entry_uses_live_policy(tmp_path):
+    agent = FlakyAgent([_named("run_shell"), _named("web_search")])
+    journal = InboundJournal(path=tmp_path / "ingress.sqlite")
+    # Pre-#7159 entry: payload carries no authority.
+    journal.receive("telegram", "default", "u1", "m1", {"user_id": "u1", "prompt": "hi"})
+    agent.calls = 1  # skip the failing first call
+    mgr = BotSessionManager(platform="telegram", ingress_journal=journal)
+
+    await mgr.chat(agent, "u1", "hi", message_id="m1", tool_policy=UNTRUSTED)
+
+    assert agent.seen == ["web_search"]
+
+
+@pytest.mark.asyncio
+async def test_failed_turn_parks_frozen_authority_in_dlq(tmp_path):
+    agent = FlakyAgent([_named("run_shell"), _named("web_search")])
+    dlq = InboundDLQ(path=tmp_path / "dlq.sqlite")
+    mgr = BotSessionManager(platform="telegram", dlq=dlq)
+
+    with pytest.raises(RuntimeError):
+        await mgr.chat(agent, "u1", "hi", tool_policy=UNTRUSTED)
+
+    (entry,) = dlq.list()
+    grant = AdmittedTurn.from_dict(json.loads(entry.authority))
+    assert grant == AdmittedTurn(agent="support", tool_policy=UNTRUSTED)
+
+    # Replaying under the frozen grant applies the admitted scope.
+    await mgr.chat(agent, entry.user_id, entry.prompt, tool_policy=grant.tool_policy)
+    assert agent.seen == ["web_search"]
+
+
+def test_dlq_migrates_pre_authority_schema(tmp_path):
+    path = tmp_path / "dlq.sqlite"
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "CREATE TABLE entries (id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL,"
+            " platform TEXT NOT NULL, user_id TEXT NOT NULL, prompt TEXT NOT NULL,"
+            " chat_id TEXT DEFAULT '', thread_id TEXT DEFAULT '', user_name TEXT DEFAULT '',"
+            " error TEXT DEFAULT '', attempts INTEGER DEFAULT 0)"
+        )
+        conn.execute(
+            "INSERT INTO entries(ts, platform, user_id, prompt) VALUES (1e12, 't', 'u', 'p')"
+        )
+
+    dlq = InboundDLQ(path=path)
+
+    (entry,) = dlq.list()
+    assert entry.authority == ""
+
+
+def test_dlq_without_authority_kwarg_still_receives_entry(tmp_path):
+    from praisonai_bot.bots._dlq import enqueue_inbound
+
+    class LegacyDLQ:
+        def __init__(self):
+            self.calls = []
+
+        def enqueue(self, **kw):
+            if "authority" in kw:
+                raise TypeError("unexpected keyword 'authority'")
+            self.calls.append(kw)
+
+    legacy = LegacyDLQ()
+    enqueue_inbound(legacy, authority="{}", platform="t", user_id="u", prompt="p", error="e")
+    assert legacy.calls == [{"platform": "t", "user_id": "u", "prompt": "p", "error": "e"}]
