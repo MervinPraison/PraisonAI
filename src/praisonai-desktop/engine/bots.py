@@ -89,20 +89,16 @@ def load_dotenv_file(path: pathlib.Path) -> None:
             os.environ[key] = value
 
 
+_TOKEN_REF_FIELDS = ("token_ref", "app_token_ref")
+_MASKED_TOKEN_REF = "***"
+
+
 def resolve_token_ref(ref: str) -> str:
     """Resolve env:VAR references used in channel configs."""
     ref = (ref or "").strip()
     if ref.startswith("env:"):
         return os.environ.get(ref[4:].strip(), "")
     return ref
-
-
-REDACTED = "***"
-
-
-def _redact_ref(ref: str) -> str:
-    """Keep ``env:VAR`` refs visible; never echo a literal token back."""
-    return ref if not ref or ref.startswith("env:") else REDACTED
 
 
 def channel_health(status: dict) -> str:
@@ -322,9 +318,10 @@ class BotSupervisor:
         if ch.get("platform") == "slack":
             app_ref = ch.get("app_token_ref") or "env:SLACK_APP_TOKEN"
             out["app_token_set"] = bool(resolve_token_ref(app_ref))
-        for key in ("token_ref", "app_token_ref"):
-            if key in out:
-                out[key] = _redact_ref(str(out[key] or ""))
+        for key in _TOKEN_REF_FIELDS:
+            ref = str(out.get(key) or "").strip()
+            if ref and not ref.startswith("env:"):
+                out[key] = _MASKED_TOKEN_REF
         out["health"] = channel_health(out)
         return out
 
@@ -363,10 +360,12 @@ class BotSupervisor:
             handle = self._bots.get(channel_id)
             if handle and handle.alive():
                 raise RuntimeError("stop the channel before editing")
-            for key in ("name", "token_ref", "app_token_ref", "unknown_user_policy"):
-                # A redacted placeholder echoed back must not overwrite the secret.
-                if key in updates and updates[key] is not None and updates[key] != REDACTED:
-                    ch[key] = str(updates[key]).strip()
+            for key in ("name", *_TOKEN_REF_FIELDS, "unknown_user_policy"):
+                if updates.get(key) is None:
+                    continue
+                value = str(updates[key]).strip()
+                if key not in _TOKEN_REF_FIELDS or value != _MASKED_TOKEN_REF:
+                    ch[key] = value
             self._save_channels()
             return self._channel_status(ch)
 

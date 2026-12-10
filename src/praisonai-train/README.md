@@ -139,12 +139,19 @@ Each kind of model has its own extra, so you install only what you train:
 | `[llm]` | torch, unsloth, trl, peft, bitsandbytes, datasets | text LLMs (default), `text-diffusion` |
 | `[vision]` | same as `[llm]` | image → text models |
 | `[embedding]` | sentence-transformers, peft | `embedding` |
-| `[reranker]` | same as `[embedding]` | `reranker` |
-| `[classification]` | transformers, peft | `classification` |
+| `[reranker]` | sentence-transformers 6.3+, datasets, peft 0.19.1+ | `reranker` |
+| `[classification]` | transformers with SentencePiece support, peft | `classification` |
 | `[audio]` | transformers, peft, torchcodec (needs FFmpeg) | `speech` |
 | `[tts]` | transformers, peft, snac, soundfile | `tts` |
 | `[image]` | diffusers, peft, pillow | `image` |
 | `[all]` | everything above | all of them |
+
+Keep `[embedding]`, `[reranker]` and `[classification]` in their own virtual environment when the LLM environment pins
+an older torch (such as `2.6.0+cu124` for a CUDA 12.4 driver): their newer transformers and sentence-transformers need
+a newer torch. `praisonai-train llm -c config.yaml --dry-run` warns when a task's libraries are installed but fail to
+import.
+
+The reranker extra requires Transformers 5 and Hugging Face Hub 1.3 or later. Use a separate environment if another task pins older versions.
 
 GPU machines often do better with the conda installer. It reads the CPU (`x86_64` or `aarch64`, e.g. DGX Spark) and
 the GPU's compute capability and driver, picks the matching PyTorch CUDA wheels (cu128/cu130 for Blackwell, cu126/cu124
@@ -157,9 +164,29 @@ setup-conda-env   # or: bash praisonai_train/setup/setup_conda_env.sh
 PRAISONAI_SETUP_DRY_RUN=1 bash praisonai_train/setup/setup_conda_env.sh
 ```
 
+With plain pip, `pip install "praisonai-train[llm]"` takes PyPI's newest torch, which may target a newer CUDA than
+the driver (e.g. a cu130 wheel on a CUDA 12.x driver): `nvidia-smi` sees the GPU but `torch.cuda.is_available()` is
+False. When `llm`, `infer` or `export` detects that mismatch, it names a wheel index when the GPU and driver match
+a supported build. Use compatible PyTorch versions in the training environment, or run `setup-conda-env` to resolve
+the stack. The installer warns before selecting CPU wheels when the driver is too old for the detected Blackwell GPU.
+
 The `[llm]` floors are unsloth 2026.12.5's own minimums, and `praisonai-train llm` checks them at start-up, so an
 environment built with `--no-deps` or by hand fails with a message naming what to upgrade. There are no upper bounds:
 a newer transformers installed on purpose (Qwen 4 needs `>=5.26`) is not refused.
+
+**Upgrading on a CUDA 12.x driver.** Inside the existing training environment, save the installed
+PyTorch package versions as pip constraints. This keeps the local CUDA version suffix (such as
+`+cu124`) even if the wheel was installed from a direct URL:
+
+```bash
+python -m pip list --format=freeze | grep -Ei '^(torch|torchvision|torchaudio)==' > torch-pin.txt
+grep -qi '^torch==' torch-pin.txt && python -m pip install -U "praisonai-train[llm]" -c torch-pin.txt
+python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
+```
+
+Pip selects a training release compatible with these constraints, or reports a conflict when
+the requested release needs another PyTorch build. To move to a newer CUDA build, update the
+NVIDIA driver and rebuild the training environment with `setup-conda-env`.
 
 ## Fine-tune a model in five steps
 
@@ -239,6 +266,7 @@ model and the tuned one on held-out rows and saves both in `eval.json` next to t
 | `text-diffusion` | Text-diffusion LMs (DiffusionGemma, LLaDA, Dream, SDAR) via Unsloth | exact match, CER, token F1, JSON fields | GPU-tested\* |
 | `reranker` | Cross-encoder rerankers on (query, passage) pairs | NDCG@10, MRR@10, MAP | New: unit-tested, not yet GPU-tested |
 | `classification` | Text / text-pair classifiers, single- or multi-label (BERT, ModernBERT, LLMs) | accuracy, macro/micro F1 | New: unit-tested, not yet GPU-tested |
+| `decision` | Unsloth decision models: score named choice / yes-no / score questions about a text, with calibrated confidence | accuracy, calibration error | New: unit-tested |
 | `speech` | Speech-to-text: Whisper, any `AutoModelForSpeechSeq2Seq` | WER, CER | New: unit-tested, not yet GPU-tested |
 | `tts` | Text-to-speech: Orpheus (SNAC), Sesame CSM, Llasa\*, Spark-TTS\*, OuteTTS\* | eval loss, optional ASR WER/CER | New: unit-tested, not yet GPU-tested |
 | `image` | LoRA for text-to-image diffusion: SD 1.x/2.x, SDXL, SD3, Flux\*, Qwen-Image\*, Qwen-Image-2.1, Z-Image, PixArt\* | denoising loss, sample grids, optional CLIP score | New: unit-tested, not yet GPU-tested |

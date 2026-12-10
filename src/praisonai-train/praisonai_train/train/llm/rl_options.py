@@ -7,6 +7,8 @@ delta, importance_sampling_level or scale_rewards. The same fields still work th
 `training_arguments`, unchecked.
 """
 
+from math import isfinite
+
 LOSS_TYPES = ("grpo", "dr_grpo", "dapo", "bnpo", "cispo", "sapo", "luspo", "vespo")
 SAMPLING_LEVELS = ("token", "sequence")
 SCALE_REWARDS = ("group", "batch", "none")
@@ -17,10 +19,14 @@ RL_KEYS = (*_GRPO_ONLY, *_SHARED)
 
 
 def _number(key, value, low=None, high=None, low_open=False):
+    if isinstance(value, bool):
+        raise ValueError(f"{key}: expected a number, got {value!r}.")
     try:
         num = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ValueError(f"{key}: {value!r} is not a number.") from None
+    if not isfinite(num):
+        raise ValueError(f"{key}: expected a finite number, got {value!r}.")
     if (low is not None and (num <= low if low_open else num < low)) or \
             (high is not None and num > high):
         bound = f"{'>' if low_open else '>='} {low}" if low is not None else ""
@@ -58,8 +64,9 @@ def rl_options(config, n_rewards=None):
             SAMPLING_LEVELS)
     if "scale_rewards" in found:
         raw = found["scale_rewards"]
-        raw = {True: "group", False: "none"}.get(raw, str(raw).lower())
-        out["scale_rewards"] = _choice("scale_rewards", raw, SCALE_REWARDS)
+        if isinstance(raw, bool):
+            raw = "group" if raw else "none"
+        out["scale_rewards"] = _choice("scale_rewards", str(raw).lower(), SCALE_REWARDS)
     if out.get("loss_type") == "luspo" and out.get("importance_sampling_level") != "sequence":
         raise ValueError("loss_type: luspo needs importance_sampling_level: sequence.")
     for key in ("epsilon", "epsilon_high", "delta"):

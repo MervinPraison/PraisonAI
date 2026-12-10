@@ -1,6 +1,7 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { MCPTool, MCPToolInfo } from './mcpSse';
+import { createToolDiscoveryClient } from '../utils/mcp-pagination';
 
 interface ToolDefinition {
   name: string;
@@ -101,7 +102,7 @@ export class MCPHttpStreaming implements Iterable<MCPTool> {
     }
     
     try {
-      this.client = new Client({ name: 'praisonai-ts-mcp', version: '1.0.0' });
+      this.client = createToolDiscoveryClient(Client, { name: 'praisonai-ts-mcp', version: '1.0.0' });
       const transport = new HTTPStreamingTransport(new URL(this.url));
       await this.client.connect(transport);
       const { tools } = await this.client.listTools();

@@ -20,7 +20,7 @@ import subprocess
 import gc  # For garbage collection
 import json
 
-from praisonai_train.train import _st_common as common, vision_data
+from praisonai_train.train import _st_common as common, vision_data, vision_rl
 from praisonai_train.train.llm.model_compat import (
     LOADER_KWARGS_ONLY, NEEDS_16BIT_BASE, OTHER_PRECISIONS, accepted_params, chat_template_kwargs, default_load_in_4bit, precision_value,
     derive_response_markers, passthrough_kwargs,
@@ -71,6 +71,10 @@ def _lazy_import_vision_deps():
         import torch
         from datasets import load_dataset, concatenate_datasets, Dataset
         from trl import SFTConfig, SFTTrainer
+        try:  # only method: grpo needs them
+            from trl import GRPOConfig, GRPOTrainer
+        except ImportError:
+            GRPOConfig = GRPOTrainer = None
         from tqdm import tqdm
         # Make available in global scope for the rest of the module
         globals().update({
@@ -83,6 +87,8 @@ def _lazy_import_vision_deps():
             'UnslothVisionDataCollator': UnslothVisionDataCollator,
             'SFTConfig': SFTConfig,
             'SFTTrainer': SFTTrainer,
+            'GRPOConfig': GRPOConfig,
+            'GRPOTrainer': GRPOTrainer,
             'tqdm': tqdm,
         })
     except ImportError as e:
@@ -161,6 +167,8 @@ class TrainVisionModel:
         with open(path, "r", encoding="utf-8") as file:
             self.config = yaml.safe_load(file)
         print("DEBUG: Loaded config:", self.config)
+        # Unsupported method / key combinations stop here, before any model load.
+        vision_rl.check(self.config)
 
     def print_system_info(self):
         print("DEBUG: PyTorch version:", torch.__version__)
@@ -578,8 +586,88 @@ class TrainVisionModel:
         print(f"Eval written to {path}")
         return path
 
+    def grpo_params(self, n_rewards=None):
+        """GRPOConfig keyword arguments for ``method: grpo`` (GSPO and loss
+        variants arrive as the named, checked RL keys)."""
+        from praisonai_train.train.llm.rl_options import rl_options
+        cfg = self.config
+        params = dict(
+            per_device_train_batch_size=cfg.get("per_device_train_batch_size", 1),
+            gradient_accumulation_steps=cfg.get("gradient_accumulation_steps", 4),
+            warmup_steps=cfg.get("warmup_steps", 5),
+            learning_rate=cfg.get("learning_rate", 5e-6),
+            fp16=cfg.get("fp16", not is_bf16_supported()),
+            bf16=cfg.get("bf16", is_bf16_supported()),
+            logging_steps=cfg.get("logging_steps", 1),
+            optim=cfg.get("optim", "adamw_8bit"),
+            weight_decay=cfg.get("weight_decay", 0.1),
+            lr_scheduler_type=cfg.get("lr_scheduler_type", "cosine"),
+            seed=cfg.get("seed", 3407),
+            output_dir=cfg.get("output_dir", "outputs"),
+            report_to="none" if not os.getenv("PRAISON_WANDB") else "wandb",
+            remove_unused_columns=False,
+            max_grad_norm=cfg.get("max_grad_norm", 0.1),
+            num_generations=vision_rl.num_generations(cfg),
+            max_completion_length=int(cfg.get("max_completion_length", 256)),
+        )
+        if cfg.get("max_prompt_length") is not None:
+            params["max_prompt_length"] = int(cfg["max_prompt_length"])
+        if cfg.get("num_train_epochs") and not cfg.get("max_steps"):
+            params["num_train_epochs"] = cfg["num_train_epochs"]
+        else:
+            params["max_steps"] = cfg.get("max_steps", 30)
+        for key in ("save_strategy", "save_steps", "save_total_limit"):
+            if cfg.get(key) is not None:
+                params[key] = cfg[key]
+        params.update(rl_options(cfg, n_rewards=n_rewards))
+        return params
+
+    def grpo_rows(self, rows):
+        """Dataset rows for GRPOTrainer: image placeholder prompt + ``images`` + ``answer``."""
+        out = []
+        for row in rows:
+            rl = vision_data.to_rl_row(row)
+            rl["images"] = _load_images(row["messages"]) or []
+            out.append(rl)
+        return Dataset.from_list(out)
+
+    def train_grpo(self, rows):
+        from praisonai_train.rewards import resolve_all
+        if GRPOTrainer is None or GRPOConfig is None:
+            raise ImportError("method: grpo needs a TRL with GRPOTrainer. pip install -U trl")
+        reward_fns = resolve_all(self.config.get("reward_funcs"))
+        params = self.grpo_params(len(reward_fns))
+        valid = set(getattr(GRPOConfig, "__dataclass_fields__", None) or ())
+        if valid:
+            dropped = sorted(k for k in params if k not in valid)
+            if dropped:
+                print(f"WARNING: GRPOConfig does not accept {dropped}; ignoring.")
+                params = {k: v for k, v in params.items() if k in valid}
+        FastVisionModel.for_training(self.model)
+        trainer = GRPOTrainer(
+            model=self.model,
+            processing_class=self.hf_tokenizer,
+            reward_funcs=reward_fns,
+            args=GRPOConfig(**params),
+            train_dataset=self.grpo_rows(rows),
+        )
+        print(f"DEBUG: Beginning vision GRPO trainer.train() ({len(rows)} prompts, "
+              f"{params['num_generations']} generations each) ...")
+        trainer.train(resume_from_checkpoint=self.resume_target(params["output_dir"]))
+        final_dir = self.config.get("final_model_dir") or DEFAULT_FINAL_MODEL_DIR
+        self.model.save_pretrained(final_dir)
+        self.hf_tokenizer.save_pretrained(final_dir)
+        print(f"DEBUG: Saved vision GRPO model and tokenizer to '{final_dir}'.")
+        if os.path.isdir(final_dir):
+            from praisonai_train.train import model_card
+            model_card.write(final_dir, {"task": "vision", **self.config},
+                             {"train_rows": len(rows)},
+                             self.config.get("hf_model_name") or final_dir)
+
     def train_model(self):
         print("DEBUG: Starting vision training...")
+        if vision_rl.method_of(self.config) == "grpo":
+            return self.train_grpo(self.load_datasets())
         train_rows, holdout_rows = self.holdout(self.load_datasets())
         train_rows, eval_rows = self.split_eval(train_rows)
 
@@ -675,11 +763,13 @@ class TrainVisionModel:
                   quantization_method=self.config.get("quantization_method", "q4_k_m"))
 
     def save_model_gguf(self):
-        self.model.save_pretrained_gguf(
-            self.config["hf_model_name"],
-            self.hf_tokenizer,
-            quantization_method="q4_k_m"
-        )
+        from praisonai_train._uv_env import gguf_export_environment
+        with gguf_export_environment():
+            self.model.save_pretrained_gguf(
+                self.config["hf_model_name"],
+                self.hf_tokenizer,
+                quantization_method="q4_k_m"
+            )
 
     def prepare_modelfile_content(self):
         return build_vision_modelfile(
