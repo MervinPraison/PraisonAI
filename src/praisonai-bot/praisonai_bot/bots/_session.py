@@ -1830,15 +1830,22 @@ class BotSessionManager:
         thread_id: str = "",
         user_name: str = "",
         received_at: Optional[datetime] = None,
+        sender_is_bot: bool = False,
     ) -> Dict[str, Any]:
         """Run agent.chat() with run control for better UX during long operations.
-        
+
         This method integrates with SessionRunControl to provide:
         - Busy acknowledgment for mid-run messages
         - Pending message slot for follow-ups
         - Interrupt support via /stop command
         - Optional steering for real-time guidance
-        
+
+        When ``sender_is_bot`` is true, gateway-authored notices (busy-ack,
+        cancel notice) come back as an empty ``response`` with
+        ``metadata["notice_suppressed"] = True``. A notice sent to a bot peer
+        would start a turn there and could start a loop that
+        ``BotLoopGuard`` never sees. The agent's real reply is unaffected.
+
         Returns:
             Dict with 'response' (str) and 'metadata' (dict) keys.
             Metadata includes run control information.
@@ -1862,33 +1869,36 @@ class BotSessionManager:
             )
             return {"response": response, "metadata": {"run_control": False, "error": "run_control_unavailable"}}
         
+        from praisonaiagents.bots.silence import deliver_machinery_notice_to
+
+        def _notice(text: str, metadata: Dict[str, Any]) -> Dict[str, Any]:
+            # Gateway-authored notices never go to a bot peer (#7062).
+            if not deliver_machinery_notice_to(sender_is_bot):
+                metadata["notice_suppressed"] = True
+                return {"response": "", "metadata": metadata}
+            return {"response": text, "metadata": metadata}
+
         # Submit message to run control
         decision = await self._run_control.submit(user_id, prompt)
-        
+
         if decision == RunDecision.STEERED:
             # Message was injected into the live run via steering; the running
             # turn folds in the new guidance without a separate response here.
             ack_msg = await self._run_control.get_busy_ack_message(user_id, decision)
-            return {
-                "response": ack_msg,
-                "metadata": {
-                    "run_control": True,
-                    "decision": decision.value,
-                    "steered": True,
-                }
-            }
+            return _notice(ack_msg, {
+                "run_control": True,
+                "decision": decision.value,
+                "steered": True,
+            })
 
         if decision in (RunDecision.QUEUED, RunDecision.MERGED):
             # Message was queued or merged, return acknowledgment
             ack_msg = await self._run_control.get_busy_ack_message(user_id, decision)
-            return {
-                "response": ack_msg,
-                "metadata": {
-                    "run_control": True,
-                    "decision": decision.value,
-                    "queued": True
-                }
-            }
+            return _notice(ack_msg, {
+                "run_control": True,
+                "decision": decision.value,
+                "queued": True,
+            })
 
         # We're running now (RUN_NOW or INTERRUPTED)
         current_prompt = prompt
@@ -1934,16 +1944,13 @@ class BotSessionManager:
             except Exception as e:
                 if interrupt_controller and interrupt_controller.is_set():
                     reason = interrupt_controller.reason or "unknown"
-                    return {
-                        "response": f"⚠️ Task cancelled: {reason}",
-                        "metadata": {
-                            "run_control": True,
-                            "decision": last_decision.value,
-                            "interrupted": True,
-                            "reason": reason,
-                            "run_generation": run_generation,
-                        },
-                    }
+                    return _notice(f"⚠️ Task cancelled: {reason}", {
+                        "run_control": True,
+                        "decision": last_decision.value,
+                        "interrupted": True,
+                        "reason": reason,
+                        "run_generation": run_generation,
+                    })
                 raise
 
             finally:
