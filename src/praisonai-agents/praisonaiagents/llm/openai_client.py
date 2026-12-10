@@ -176,8 +176,9 @@ def _get_display_tool_call():
 # Sampling params reasoning models reject (same set as ``llm.py``).
 _REASONING_UNSUPPORTED_PARAMS = (
     "temperature", "top_p", "presence_penalty", "frequency_penalty", "logit_bias",
+    "logprobs", "top_logprobs",
 )
-_LUNA_NONE_EFFORT_ALLOWED_PARAMS = frozenset({"temperature", "top_p", "logprobs"})
+_LUNA_NONE_EFFORT_ALLOWED_PARAMS = frozenset({"temperature", "top_p", "logprobs", "top_logprobs"})
 
 def _normalize_chat_params(params: Dict[str, Any]) -> Dict[str, Any]:
     """Make Chat Completions params acceptable to reasoning models (#5909).
@@ -194,15 +195,24 @@ def _normalize_chat_params(params: Dict[str, Any]) -> Dict[str, Any]:
     has_reasoning_params = any(
         key in params for key in ("max_tokens",) + _REASONING_UNSUPPORTED_PARAMS
     )
-    if has_reasoning_params or bool(params.get("tools")) or bool(params.get("logprobs")):
+    if has_reasoning_params or bool(params.get("tools")) or "reasoning_effort" in params:
         from .model_capabilities import is_gpt6_luna_model, is_reasoning_model
         if is_gpt6_luna_model(model):
+            effort = params.get("reasoning_effort")
+            if isinstance(effort, str):
+                effort_lower = effort.strip().lower()
+                if effort_lower == "off":
+                    params["reasoning_effort"] = "none"
+                    effort = "none"
+                elif effort_lower == "minimal":
+                    params["reasoning_effort"] = "low"
+                    effort = "low"
             has_non_default_sampling = (
                 ("temperature" in params and params["temperature"] != 1.0)
                 or ("top_p" in params and params["top_p"] is not None and params["top_p"] != 1.0)
                 or bool(params.get("logprobs"))
+                or params.get("top_logprobs") is not None
             )
-            effort = params.get("reasoning_effort")
             if (bool(params.get("tools")) or has_non_default_sampling) and (
                 effort is None or effort == "none"
             ):
@@ -1044,6 +1054,14 @@ class OpenAIClient:
         # the same level as ``reasoning: {"effort": ...}``.
         reasoning_effort = kwargs.get("reasoning_effort")
         if reasoning_effort:
+            if isinstance(reasoning_effort, str):
+                from .model_capabilities import is_gpt6_luna_model
+                if is_gpt6_luna_model(model):
+                    effort_lower = reasoning_effort.strip().lower()
+                    if effort_lower == "off":
+                        reasoning_effort = "none"
+                    elif effort_lower == "minimal":
+                        reasoning_effort = "low"
             params["reasoning"] = {"effort": reasoning_effort}
 
         # Chat Completions takes ``response_format``; the Responses API takes it

@@ -133,6 +133,74 @@ class TestResponsesApiSupport:
         )
         assert "max_output_tokens" not in p4
 
+    def test_build_responses_input_normalizes_off_and_minimal_for_luna(self):
+        client = OpenAIClient.__new__(OpenAIClient)
+        msgs = [{"role": "user", "content": "hello"}]
+
+        p_off = client._build_responses_input(msgs, "gpt-6-luna", reasoning_effort="off")
+        assert p_off["reasoning"] == {"effort": "none"}
+
+        p_min = client._build_responses_input(msgs, "openai/gpt-6-luna", reasoning_effort="minimal")
+        assert p_min["reasoning"] == {"effort": "low"}
+
+        # Non-Luna reasoning models pass through untouched
+        p_other = client._build_responses_input(msgs, "gpt-5", reasoning_effort="minimal")
+        assert p_other["reasoning"] == {"effort": "minimal"}
+
+    def test_llm_build_responses_params_response_format_api_version_and_max_tokens(self):
+        pytest.importorskip("litellm")
+        from praisonaiagents.llm.llm import LLM
+
+        msgs = [{"role": "user", "content": "hi"}]
+
+        # 1. response_format json_object + azure api_version + per-call max_tokens
+        llm_json = LLM(
+            model="azure/gpt-6-luna",
+            api_version="2025-04-01-preview",
+            response_format={"type": "json_object"},
+        )
+        p_json = llm_json._build_responses_params(msgs, max_tokens=256)
+        assert p_json["api_version"] == "2025-04-01-preview"
+        assert p_json["text"] == {"format": {"type": "json_object"}}
+        assert "response_format" not in p_json
+        assert p_json["max_output_tokens"] == 256
+        assert "max_tokens" not in p_json
+
+        # 2. response_format json_schema + per-call max_completion_tokens
+        schema = {"type": "object", "properties": {"a": {"type": "string"}}}
+        llm_schema = LLM(
+            model="azure/gpt-5",
+            api_version="2025-03-01-preview",
+            response_format={
+                "type": "json_schema",
+                "json_schema": {"name": "my_schema", "schema": schema, "strict": True},
+            },
+            max_tokens=100,
+        )
+        p_schema = llm_schema._build_responses_params(
+            msgs, max_completion_tokens=512, max_tokens=256
+        )
+        assert p_schema["api_version"] == "2025-03-01-preview"
+        assert p_schema["text"] == {
+            "format": {
+                "type": "json_schema",
+                "name": "my_schema",
+                "schema": schema,
+                "strict": True,
+            }
+        }
+        assert p_schema["max_output_tokens"] == 512
+        assert "max_tokens" not in p_schema
+        assert "max_completion_tokens" not in p_schema
+
+        # 3. explicit max_output_tokens takes precedence over max_completion_tokens/max_tokens
+        p_explicit = llm_schema._build_responses_params(
+            msgs, max_output_tokens=1024, max_completion_tokens=512, max_tokens=256
+        )
+        assert p_explicit["max_output_tokens"] == 1024
+        assert "max_tokens" not in p_explicit
+        assert "max_completion_tokens" not in p_explicit
+
 
 class TestNormalizeChatParamsGpt6Luna:
     """_normalize_chat_params rules for gpt-6-luna on Chat Completions."""
@@ -189,10 +257,47 @@ class TestNormalizeChatParamsGpt6Luna:
                 "temperature": 0.4,
                 "tools": [SAMPLE_TOOL],
                 "reasoning_effort": "high",
+                "logprobs": True,
+                "top_logprobs": 5,
             }
         )
         assert params["reasoning_effort"] == "high"
         assert "temperature" not in params
+        assert "logprobs" not in params
+        assert "top_logprobs" not in params
+
+    def test_logprobs_and_top_logprobs_stripped_on_non_luna_reasoning_model(self):
+        params = _normalize_chat_params(
+            {
+                "model": "gpt-5",
+                "messages": [{"role": "user", "content": "hi"}],
+                "logprobs": True,
+                "top_logprobs": 3,
+            }
+        )
+        assert "logprobs" not in params
+        assert "top_logprobs" not in params
+
+    def test_normalize_chat_params_maps_off_to_none_and_minimal_to_low_for_luna(self):
+        p_off = _normalize_chat_params(
+            {
+                "model": "gpt-6-luna",
+                "messages": [{"role": "user", "content": "hi"}],
+                "reasoning_effort": "off",
+            }
+        )
+        assert p_off["reasoning_effort"] == "none"
+
+        p_min = _normalize_chat_params(
+            {
+                "model": "gpt-6-luna",
+                "messages": [{"role": "user", "content": "hi"}],
+                "reasoning_effort": "minimal",
+                "temperature": 0.2,
+            }
+        )
+        assert p_min["reasoning_effort"] == "low"
+        assert "temperature" not in p_min
 
 
 class TestStructuredOutputParse:
@@ -253,6 +358,19 @@ class TestLLMChatCompletionsGpt6Luna:
             tools=[SAMPLE_TOOL],
         )
         assert params["reasoning_effort"] == "none"
+        assert "reasoning_effort" in params["allowed_openai_params"]
+
+    def test_gpt6_luna_with_explicit_sampling_sets_reasoning_effort_none(self):
+        pytest.importorskip("litellm")
+        from praisonaiagents.llm.llm import LLM
+
+        llm = LLM(model="openai/gpt-6-luna", temperature=0.4, top_p=0.9)
+        params = llm._build_completion_params(
+            messages=[{"role": "user", "content": "hi"}],
+        )
+        assert params["reasoning_effort"] == "none"
+        assert params["temperature"] == 0.4
+        assert params["top_p"] == 0.9
         assert "reasoning_effort" in params["allowed_openai_params"]
 
     def test_gpt6_luna_with_explicit_high_effort_preserves_effort_and_allows_param(self):
