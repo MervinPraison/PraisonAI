@@ -78,9 +78,9 @@ def _build_provider_defaults() -> tuple:
     except Exception:
         return (
             ("OPENAI_API_KEY", "gpt-4o-mini"),
-            ("ANTHROPIC_API_KEY", "anthropic/claude-3-5-sonnet-latest"),
-            ("GEMINI_API_KEY", "gemini/gemini-1.5-flash"),
-            ("GOOGLE_API_KEY", "google/gemini-1.5-flash"),
+            ("ANTHROPIC_API_KEY", "anthropic/claude-sonnet-5-5"),
+            ("GEMINI_API_KEY", "gemini/gemini-3.8-flash"),
+            ("GOOGLE_API_KEY", "google/gemini-3.8-flash"),
             ("GROQ_API_KEY", "groq/llama-3.3-70b-versatile"),
             ("COHERE_API_KEY", "cohere/command-r"),
             ("OPENROUTER_API_KEY", "openrouter/openai/gpt-4o-mini"),

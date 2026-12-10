@@ -290,8 +290,8 @@ class SetupHandler(CommandHandler):
 
         return {
             "openai": ("OpenAI", "OPENAI_API_KEY", DEFAULT_FALLBACK_MODEL),
-            "anthropic": ("Anthropic", "ANTHROPIC_API_KEY", "claude-sonnet-4-20250514"),
-            "google": ("Google", "GEMINI_API_KEY", "gemini-2.5-flash"),
+            "anthropic": ("Anthropic", "ANTHROPIC_API_KEY", "claude-sonnet-5-5"),
+            "google": ("Google", "GEMINI_API_KEY", "gemini-3.8-flash"),
             "ollama": ("Ollama", None, "llama3.2"),
             "custom": ("Custom", None, None),
         }
