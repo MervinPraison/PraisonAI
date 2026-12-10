@@ -48,6 +48,12 @@ class TestRows:
         out = dec.check_rows([row(gold={"team": "billing", "refund": "true", "urgency": 1})])
         assert out[0]["gold"]["refund"] is True
 
+    @pytest.mark.parametrize("criteria", [["yes", "no"], {"yes": "Affirmative"}])
+    def test_noul_criteria_rejected_before_loading_model(self, criteria):
+        with pytest.raises(ValueError, match=r"row 1.*refund.*criteria"):
+            dec.check_rows([row(questions={"refund": {"type": "noul", "criteria": criteria}},
+                                gold={"refund": True})])
+
     def test_choice_gold_must_be_a_criteria_key(self):
         with pytest.raises(ValueError, match=r"row 1.*team.*sales"):
             dec.check_rows([row(gold={"team": "sales", "refund": True, "urgency": 1})])
@@ -121,6 +127,16 @@ class TestConfig:
         with pytest.raises(ValueError, match="criteria"):
             dec.DecisionTaskTrainer(config=self._cfg(
                 questions={"x": {"type": "choice"}}, output_dir=str(tmp_path)))
+
+    def test_hub_sample_limit_applied_before_converting_remaining_rows(self, monkeypatch):
+        def load_dataset(name, *, split):
+            assert (name, split) == ("org/decisions", "train")
+            yield row()
+            pytest.fail("read beyond max_samples")
+
+        monkeypatch.setitem(sys.modules, "datasets", types.SimpleNamespace(load_dataset=load_dataset))
+        trainer = dec.DecisionTaskTrainer(config=self._cfg(dataset="org/decisions", max_samples=1))
+        assert trainer.load_dataset() == [row()]
 
     def test_local_rows_keep_their_individual_questions_and_options(self, tmp_path):
         path = tmp_path / "decisions.jsonl"

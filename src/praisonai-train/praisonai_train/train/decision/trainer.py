@@ -92,6 +92,9 @@ def _check_question(name: str, q: Any) -> None:
             raise ValueError(f"question {name!r}: a score question needs criteria: "
                              "an ordered list of levels.")
 
+    elif crit is not None and (not isinstance(crit, Mapping) or set(crit) - {"true", "false"}):
+        raise ValueError(f"question {name!r}: yes/no criteria may only have 'true' and 'false' keys.")
+
 
 def _check_gold(name: str, q: Mapping, gold: Any) -> Any:
     kind, crit = q["type"], q.get("criteria")
@@ -176,9 +179,8 @@ class DecisionTaskTrainer:
 
         name, split = common.dataset_source(config)
         # Reading JSON directly preserves row-specific question and option keys.
-        rows = read_rows(name, split=split or "train")
-        if config.get("max_samples"):
-            rows = rows[:max(0, int(config["max_samples"]))]
+        cap = config.get("max_samples")
+        rows = read_rows(name, split=split or "train", limit=max(0, int(cap)) if cap else None)
         return check_rows(rows, self.config["questions"])
 
     def load_dataset(self) -> List[dict]:
