@@ -1451,8 +1451,8 @@ Respond with ONLY a valid JSON tool call in this format:
 
         # The process is shutting down (e.g. Ctrl-C mid-call): every retry
         # fails the same way and only delays exit.
-        from .error_classifier import is_shutdown_error
-        shutting_down = is_shutdown_error(error)
+        from .error_classifier import is_shutdown_error, is_unverified_stream_error
+        shutting_down = is_shutdown_error(error) or is_unverified_stream_error(error)
 
         # Non-retryable errors (includes billing errors)
         if shutting_down or error_kind in ["auth_permanent", "model_not_found", "format_error", "billing"]:
@@ -2273,6 +2273,12 @@ Respond with ONLY a valid JSON tool call in this format:
                     response = self._call_with_retry(complete, **completion_params)
                     break
                 except Exception as e:
+                    from .error_classifier import _unverified_stream_fallback_params
+                    fb = _unverified_stream_fallback_params(e, logger, completion_params.get("model", self.model), self, completion_params) if completion_params.get("stream") else None
+                    if fb is not None:
+                        from .openai_client import _completion_to_stream_chunk
+                        response = iter([_completion_to_stream_chunk(self._call_with_retry(litellm.completion, **fb))])
+                        break
                     if not self._shrink_on_context_overflow(e, completion_params, step):
                         raise
         except BaseException as exc:
@@ -2349,6 +2355,12 @@ Respond with ONLY a valid JSON tool call in this format:
                     )
                     break
                 except Exception as e:
+                    from .error_classifier import _unverified_stream_fallback_params
+                    fb = _unverified_stream_fallback_params(e, logger, completion_params.get("model", self.model), self, completion_params) if completion_params.get("stream") else None
+                    if fb is not None:
+                        from .openai_client import _async_single_chunk
+                        response = _async_single_chunk(await self._call_with_retry_async(litellm.acompletion, **fb))
+                        break
                     if not self._shrink_on_context_overflow(e, completion_params, step):
                         raise
         except BaseException as exc:
@@ -8428,7 +8440,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         _replay_llm_end(span)
         return response
 
-    async def _call_responses_api_async_impl(self, **params) -> Any:
+    async def _call_responses_api_async_impl(self, *, _track_usage: bool = True, **params) -> Any:
         """
         Call ``litellm.aresponses()`` asynchronously with retry support.
         Returns a ``ResponsesAPIResponse`` object.
@@ -8454,7 +8466,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             return response
 
         response = await self._call_with_retry_async(call_responses, **params)
-        self._track_token_usage(response, self._response_model_for_tracking(response))
+        if _track_usage:
+            self._track_token_usage(response, self._response_model_for_tracking(response))
         return response
 
     def _raise_responses_failure(self, error) -> None:
@@ -8619,6 +8632,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             _replay_stream_result(span, result)
         return result
 
+    def _emit_responses_fallback(self, resp, stream_callback, _emit):
+        text, tool_calls, reasoning = self._extract_from_responses_output(resp)
+        if _emit:
+            from ..streaming.events import StreamEvent, StreamEventType
+            if reasoning:
+                stream_callback(StreamEvent(type=StreamEventType.DELTA_TEXT, timestamp=time.perf_counter(), content=reasoning, is_reasoning=True))
+            if text:
+                stream_callback(StreamEvent(type=StreamEventType.DELTA_TEXT, timestamp=time.perf_counter(), content=text, is_reasoning=False))
+        return text, tool_calls, resp
+
     def _responses_stream_events(
         self,
         params: Dict[str, Any],
@@ -8657,11 +8680,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             return litellm.responses(**provider_params)
 
         request = self._prepare_responses_continuation(params)
-        response_stream = (
-            request.stream(submit, self._close_responses_stream)
-            if request is not None else submit(**params)
-        )
+        response_stream = None
         try:
+            response_stream = request.stream(submit, self._close_responses_stream) if request is not None else submit(**params)
             for event in response_stream:
                 # Access event type — handle both object and dict
                 if isinstance(event, dict):
@@ -8768,8 +8789,20 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 "arguments": fn_args,
                             }
 
+        except Exception as exc:
+            from .error_classifier import _unverified_stream_fallback_params
+            fb = None if response_text else _unverified_stream_fallback_params(exc, logger, params.get("model", self.model), self, params)
+            if fb is None:
+                raise
+            text, calls, resp = self._emit_responses_fallback(self._call_responses_api_impl(**fb), stream_callback, _emit)
+            if text:
+                if on_text_delta is not None:
+                    on_text_delta()
+                yield text
+            return text, calls, resp
         finally:
-            self._close_responses_stream(response_stream)
+            if response_stream is not None:
+                self._close_responses_stream(response_stream)
 
         # ── Build tool_calls list in output_index order ─────────────
         tool_calls: List[Dict[str, Any]] = []
@@ -8831,11 +8864,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             return await litellm.aresponses(**provider_params)
 
         request = self._prepare_responses_continuation(params)
-        if request is not None:
-            response_stream = request.astream(submit, self._aclose_responses_stream)
-        else:
-            response_stream = await submit(**params)
+        response_stream = None
         try:
+            response_stream = request.astream(submit, self._aclose_responses_stream) if request is not None else await submit(**params)
             async for event in response_stream:
                 if isinstance(event, dict):
                     evt_type = event.get("type", "")
@@ -8923,8 +8954,19 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         else:
                             _pending_tools[idx] = {"id": call_id, "name": fn_name, "arguments": fn_args}
 
+        except Exception as exc:
+            from .error_classifier import _unverified_stream_fallback_params
+            fb = None if response_text else _unverified_stream_fallback_params(exc, logger, params.get("model", self.model), self, params)
+            if fb is None:
+                raise
+            return self._emit_responses_fallback(
+                await self._call_responses_api_async_impl(_track_usage=False, **fb),
+                stream_callback,
+                _emit,
+            )
         finally:
-            await self._aclose_responses_stream(response_stream)
+            if response_stream is not None:
+                await self._aclose_responses_stream(response_stream)
 
         tool_calls: List[Dict[str, Any]] = []
         for idx in sorted(_pending_tools.keys()):
