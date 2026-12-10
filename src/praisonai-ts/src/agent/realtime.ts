@@ -355,9 +355,9 @@ function describeFailure(event: any): string {
  *   realtime: { voice: 'nova' }
  * });
  *
- * // Listen for what the server actually sends
- * agent.on('response.audio.delta', (event) => {
- *   playAudio(event.data);
+ * // Listen for audio chunks from the server (`response.output_audio.delta`)
+ * agent.onAudio((audio) => {
+ *   playAudio(audio);
  * });
  *
  * await agent.connect();   // rejects if the handshake fails
