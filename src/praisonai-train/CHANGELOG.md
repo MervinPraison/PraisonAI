@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### New
+- `task: decision` trains Unsloth decision models (`FastDecisionModel` + `DecisionTrainer`, CUDA and Apple Silicon): rows of `state`, `questions` (`choice`, `noul` yes/no, `score`) and `gold`. Gold answers are checked against their questions before the model loads, with the row number. Held-out rows score the base and tuned models and calibrate the confidences; `eval.json` has both.
+
 ## 0.2.16 (10 Dec 2026)
 
 ### Changes
