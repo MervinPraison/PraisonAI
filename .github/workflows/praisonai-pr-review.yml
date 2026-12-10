@@ -1,8 +1,6 @@
 name: PraisonAI PR Reviewer
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
   issue_comment:
     types: [created]
   workflow_dispatch:
@@ -17,7 +15,6 @@ jobs:
     runs-on: ubuntu-latest
     if: >
       (
-        (github.event_name == 'pull_request' && github.event.pull_request.draft == false) ||
         github.event_name == 'workflow_dispatch' ||
         (github.event_name == 'issue_comment' &&
          github.event.issue.pull_request &&
@@ -50,29 +47,12 @@ jobs:
             echo "ready=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Determine checkout ref
-        if: steps.config.outputs.ready == 'true'
-        id: dest
-        env:
-          ISSUE_NUMBER: ${{ github.event.issue.number }}
-          PR_NUMBER_INPUT: ${{ inputs.pr_number }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          if [ "${{ github.event_name }}" = "issue_comment" ]; then
-            echo "ref=refs/pull/$ISSUE_NUMBER/head" >> "$GITHUB_OUTPUT"
-          elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "ref=refs/pull/$PR_NUMBER_INPUT/head" >> "$GITHUB_OUTPUT"
-          else
-            echo "ref=$PR_HEAD_SHA" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Checkout Repository
+      - name: Checkout trusted main
         if: steps.config.outputs.ready == 'true'
         uses: actions/checkout@v4
         with:
+          ref: main
           persist-credentials: false
-          ref: ${{ steps.dest.outputs.ref }}
-          fetch-depth: 0
           
       - name: Generate GitHub App Token
         if: steps.config.outputs.ready == 'true'
@@ -95,7 +75,13 @@ jobs:
       - name: Run PraisonAI PR Review
         if: steps.config.outputs.ready == 'true'
         env:
+          GH_TOKEN: ${{ steps.generate_token.outputs.token }}
           GITHUB_TOKEN: ${{ steps.generate_token.outputs.token }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          PR_NUMBER: ${{ github.event_name == 'workflow_dispatch' && inputs.pr_number || github.event.issue.number }}
         run: |
+          [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid PR_NUMBER: $PR_NUMBER" >&2; exit 1; }
+          PR_DATA="$(gh pr view "$PR_NUMBER" --json title,body,additions,deletions,changedFiles,baseRefName,headRefName)"
+          CHANGED_FILES="$(gh pr diff "$PR_NUMBER" --name-only)"
+          export PR_DATA CHANGED_FILES
           praisonai workflow run .github/praisonai-reviewer.yaml
