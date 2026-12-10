@@ -2311,16 +2311,23 @@ class Memory(MemoryCoreMixin):
                     _endpoint_kwargs["api_base"] = _configured_base_url
                     _endpoint_kwargs["api_key"] = _configured_api_key
 
-                response = litellm.completion(
-                    model=model_name,
-                    messages=[{
+                from ..llm.model_capabilities import is_gpt6_luna_model, is_reasoning_model
+                _call_kwargs = {
+                    "model": model_name,
+                    "messages": [{
                         "role": "user", 
                         "content": custom_prompt or default_prompt
                     }],
-                    response_format={"type": "json_object"},
-                    temperature=0.3,
-                    **_endpoint_kwargs
-                )
+                    "response_format": {"type": "json_object"},
+                    **_endpoint_kwargs,
+                }
+                if is_gpt6_luna_model(model_name):
+                    _call_kwargs["temperature"] = 0.3
+                    _call_kwargs["reasoning_effort"] = "none"
+                    _call_kwargs["allowed_openai_params"] = ["reasoning_effort"]
+                elif not is_reasoning_model(model_name):
+                    _call_kwargs["temperature"] = 0.3
+                response = litellm.completion(**_call_kwargs)
             elif openai_available:
                 # Fallback to OpenAI client
                 from openai import OpenAI
@@ -2337,15 +2344,21 @@ class Memory(MemoryCoreMixin):
                     _client_kwargs["api_key"] = _configured_api_key
                 client = OpenAI(**_client_kwargs)
                 
-                response = client.chat.completions.create(
-                    model=default_auxiliary_model(llm),
-                    messages=[{
-                        "role": "user", 
-                        "content": custom_prompt or default_prompt
-                    }],
-                    response_format={"type": "json_object"},
-                    temperature=0.3
+                from ..llm.openai_client import _normalize_chat_params
+                _aux_model = default_auxiliary_model(llm)
+                _req_kwargs = _normalize_chat_params(
+                    _aux_model,
+                    {
+                        "model": _aux_model,
+                        "messages": [{
+                            "role": "user", 
+                            "content": custom_prompt or default_prompt
+                        }],
+                        "response_format": {"type": "json_object"},
+                        "temperature": 0.3,
+                    },
                 )
+                response = client.chat.completions.create(**_req_kwargs)
             else:
                 logger.error("Neither litellm nor openai available for quality calculation")
                 return {
