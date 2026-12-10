@@ -187,6 +187,33 @@ def test_config_aliases():
     assert LocalAgentConfig is LocalManagedConfig
 
 
+def test_managed_agent_resolves_registered_plugin_backend_like_hosted_agent():
+    """ManagedAgent (the legacy alias) must resolve a registered plugin backend
+    exactly as HostedAgent does instead of raising 'Unknown provider'."""
+    from praisonai.integrations import HostedAgent
+    from praisonai.integrations.backend_registry import ManagedBackendRegistry
+    from praisonai.integrations.managed_agents import ManagedAgent
+
+    class _PluginBackend:
+        def __init__(self, provider=None, config=None, **kwargs):
+            self.provider = provider
+            self.kwargs = kwargs
+
+    registry = ManagedBackendRegistry()
+    registry.register("my_plugin_backend", _PluginBackend)
+
+    with patch(
+        "praisonai.integrations.backend_registry.get_backend_registry",
+        return_value=registry,
+    ):
+        hosted = HostedAgent(provider="my_plugin_backend")
+        legacy = ManagedAgent(provider="my_plugin_backend", timeout=5)
+
+    assert type(legacy) is type(hosted) is _PluginBackend
+    assert legacy.provider == "my_plugin_backend"
+    assert legacy.kwargs == {"timeout": 5}
+
+
 def test_unknown_provider_error():
     """Test that unknown providers raise helpful error messages."""
     from praisonai.integrations.managed_agents import ManagedAgent
