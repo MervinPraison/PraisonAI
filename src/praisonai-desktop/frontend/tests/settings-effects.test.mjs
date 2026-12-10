@@ -405,9 +405,10 @@ test('collapse_reasoning=true starts it collapsed', async () => {
 });
 
 
-test('Connect shows the returned clients without starting a probe or writing config', async () => {
+test('Connect lists clients and copies a snippet without writing config', async () => {
   const b = await boot({}, { connectClients: { ok: true, clients: [
-    { id: 'cursor', label: 'Cursor', status: 'installed' },
+    { id: 'cursor', label: 'Cursor', status: 'installed', snippet: '{"mcpServers":{}}',
+      config_path: '/editors/.cursor/mcp.json' },
   ] } });
   try {
     await openSettings(b, 'Integrations');
@@ -419,6 +420,10 @@ test('Connect shows the returned clients without starting a probe or writing con
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
     assert.match(b.doc.querySelector('#clist .srow').textContent, /Cursor/);
+    let copied;
+    b.window.navigator.clipboard.writeText = async (text) => { copied = text; };
+    click(b.doc.querySelector('#clist button'));
+    assert.equal(copied, '{"mcpServers":{}}');
     assert.deepEqual(b.calls.filter((call) => call.includes('/connect/')), ['GET /connect/clients']);
   } finally {
     b.window.close();

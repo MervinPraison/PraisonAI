@@ -217,7 +217,7 @@ const SETTINGS = [
     control: { kind: "action", verb: "Manage" }, action: "mcp" },
 
   { key: "connect_clients", section: "integrations", label: "Connect editors",
-    description: "Add PraisonAI to Cursor, VS Code, Claude Desktop and other MCP clients — the same as praisonai connect.",
+    description: "Find setup snippets and check the local MCP server.",
     keywords: ["connect", "cursor", "vs code", "claude desktop", "windsurf", "codex", "mcp", "editor"],
     control: { kind: "action", verb: "Open" }, action: "connect" },
 ];
