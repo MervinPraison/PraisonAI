@@ -18,7 +18,7 @@ def register_agent_tools() -> None:
     @register_tool("praisonai.agent.chat")
     def agent_chat(
         message: str,
-        model: str = "gpt-4o-mini",
+        model: str = "gpt-6-luna",
     ) -> str:
         """Chat with a PraisonAI assistant.
 
@@ -43,7 +43,7 @@ def register_agent_tools() -> None:
     @register_tool("praisonai.agent.run")
     def agent_run(
         task: str,
-        model: str = "gpt-4o-mini",
+        model: str = "gpt-6-luna",
     ) -> str:
         """Run a task with a PraisonAI assistant (server-owned persona)."""
         try:

@@ -46,7 +46,7 @@ def resolve_model_by_provider() -> str:
     (``praisonai_code.llm.env.default_model_for_available_provider``) through
     the lazy cross-tier bridge so the gateway path leads with the provider the
     operator already has (Anthropic/Gemini/Ollama/…) instead of assuming
-    OpenAI. Falls back to ``gpt-4o-mini`` only when no provider is detected or
+    OpenAI. Falls back to ``gpt-6-luna`` only when no provider is detected or
     the helper is unavailable.
     """
     try:
@@ -55,7 +55,7 @@ def resolve_model_by_provider() -> str:
         env = import_code_module("praisonai_code.llm.env")
         return env.default_model_for_available_provider()
     except Exception:  # pragma: no cover - detection is best-effort
-        return "gpt-4o-mini"
+        return "gpt-6-luna"
 
 
 def _register_redaction(value: str) -> None:
@@ -103,7 +103,7 @@ class AgentConfigSchema(BaseModel):
 
         An explicit, non-``"auto"`` ``model`` (or ``llm`` alias) always wins.
         When the model is unset or ``"auto"``, resolve it to the detected
-        provider's default (Issue #5609), with ``gpt-4o-mini`` as the
+        provider's default (Issue #5609), with ``gpt-6-luna`` as the
         last-resort fallback handled inside ``resolve_model_by_provider``.
         """
         model = self.model

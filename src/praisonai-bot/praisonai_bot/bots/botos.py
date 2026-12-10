@@ -1725,7 +1725,7 @@ class BotOS:
             agent:
               name: assistant
               instructions: Be helpful
-              llm: gpt-4o-mini
+              llm: gpt-6-luna
             platforms:
               telegram:
                 token: ${TELEGRAM_BOT_TOKEN}
