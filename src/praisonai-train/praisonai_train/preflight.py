@@ -290,13 +290,15 @@ TORCH_INDEX_TABLE = (
 
 
 def pick_torch_index(driver_cuda, compute_cap=None) -> "str | None":
-    """The PyTorch wheel index (e.g. ``cu126``) this driver and GPU run, else None."""
-    if not driver_cuda or not _parse(driver_cuda)[0]:
+    """The PyTorch wheel index when the driver and GPU are known and compatible."""
+    driver = _parse(driver_cuda or "")
+    cap = _parse(compute_cap or "")
+    if not driver[0] or not cap[0]:
         return None
-    cap = _parse(compute_cap or "0.0")
-    driver = _parse(driver_cuda)
+    # The older-card rows are never a fallback for Blackwell.
+    blackwell = cap[0] >= 10
     for row_cap, row_driver, index in TORCH_INDEX_TABLE:
-        if cap >= _parse(row_cap) and driver >= _parse(row_driver):
+        if blackwell == (_parse(row_cap)[0] >= 10) and driver >= _parse(row_driver):
             return index
     return None
 
@@ -316,7 +318,7 @@ def cuda_driver_problem(torch_cuda, driver_cuda, torch_version=None,
         return None
     index = pick_torch_index(driver_cuda, compute_cap)
     if index:
-        fix = ("Reinstall PyTorch for this driver: pip install --force-reinstall torch "
+        fix = ("Reinstall PyTorch for this driver: python -m pip install --force-reinstall torch "
                f"torchvision --index-url https://download.pytorch.org/whl/{index} "
                f"(or update the driver for CUDA {torch_major}).")
     else:
@@ -331,7 +333,7 @@ def cuda_driver_problem(torch_cuda, driver_cuda, torch_version=None,
 
 
 def _nvidia_compute_cap(smi, run) -> "str | None":
-    """The first GPU's compute capability (e.g. ``8.6``) from nvidia-smi, else None."""
+    """One GPU capability for a known, single-generation wheel selection."""
     import re
     import subprocess
 
@@ -341,9 +343,11 @@ def _nvidia_compute_cap(smi, run) -> "str | None":
     except (OSError, subprocess.SubprocessError) as exc:
         logger.debug("nvidia-smi compute_cap query failed: %s", exc)
         return None
-    found = re.match(r"\s*([0-9]+\.[0-9]+)\s*$", (out.stdout or "").splitlines()[0]
-                     if out.returncode == 0 and out.stdout else "")
-    return found.group(1) if found else None
+    caps = (out.stdout or "").splitlines()
+    if out.returncode or not caps or not all(re.fullmatch(r"\s*\d+\.\d+\s*", cap) for cap in caps):
+        return None
+    families = {_parse(cap.strip())[0] >= 10 for cap in caps}
+    return caps[0].strip() if len(families) == 1 else None
 
 
 def torch_driver_problem(which=None, run=None) -> "str | None":
@@ -380,8 +384,13 @@ def torch_driver_problem(which=None, run=None) -> "str | None":
     found = re.search(r"CUDA Version:\s*([0-9]+\.[0-9]+)", out.stdout or "")
     if out.returncode != 0 or not found:
         return None
-    return cuda_driver_problem(torch_cuda, found.group(1), getattr(torch, "__version__", None),
-                               compute_cap=_nvidia_compute_cap(smi, run or subprocess.run))
+    driver_cuda = found.group(1)
+    if _parse(torch_cuda)[0] <= _parse(driver_cuda)[0]:
+        return None
+    return cuda_driver_problem(
+        torch_cuda, driver_cuda, getattr(torch, "__version__", None),
+        compute_cap=_nvidia_compute_cap(smi, run or subprocess.run),
+    )
 
 
 def cuda_arch_problem(capability, arch_list, torch_version=None) -> "str | None":

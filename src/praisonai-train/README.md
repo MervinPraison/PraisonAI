@@ -159,11 +159,8 @@ PRAISONAI_SETUP_DRY_RUN=1 bash praisonai_train/setup/setup_conda_env.sh
 
 With plain pip, `pip install "praisonai-train[llm]"` takes PyPI's newest torch, which may target a newer CUDA than
 the driver (e.g. a cu130 wheel on a CUDA 12.x driver): `nvidia-smi` sees the GPU but `torch.cuda.is_available()` is
-False. `llm`, `infer` and `export` then stop and print the reinstall command for this driver, for example:
-
-```bash
-pip install --force-reinstall torch torchvision --index-url https://download.pytorch.org/whl/cu126
-```
+False. When `llm`, `infer` or `export` detects that mismatch, it prints a reinstall command if it can identify
+a compatible GPU and wheel index. The command targets your current virtual environment.
 
 The `[llm]` floors are unsloth 2026.12.5's own minimums, and `praisonai-train llm` checks them at start-up, so an
 environment built with `--no-deps` or by hand fails with a message naming what to upgrade. There are no upper bounds:
