@@ -6,6 +6,7 @@ import threading
 import pytest
 
 from praisonaiagents import Agent
+from praisonaiagents.agent.execution_mixin import _TURN_PERSIST_OWNER
 from praisonaiagents.config import MemoryConfig, OutputConfig
 from praisonaiagents.session import DefaultSessionStore
 
@@ -123,6 +124,10 @@ async def test_next_turn_waits_for_async_persistence(monkeypatch, tmp_path, save
         await asyncio.wait_for(first_write.wait(), timeout=5)
         if cancel_first:
             first.cancel()
+            # The caller must be done while the writer is still paused.
+            done, _ = await asyncio.wait({first}, timeout=0.5)
+            assert first in done, "cancellation stayed pending until the write finished"
+            assert first.cancelled()
         tasks.append(asyncio.create_task(start_second()))
         await asyncio.wait_for(second_started.wait(), timeout=5)
         assert prompts == ["first"]
@@ -142,3 +147,162 @@ async def test_next_turn_waits_for_async_persistence(monkeypatch, tmp_path, save
         ]
     else:
         assert (tmp_path / "out.txt").read_text() == "reply to second"
+
+
+@pytest.mark.asyncio
+async def test_cancel_before_persistence_does_not_save(monkeypatch):
+    agent, saves = _agent(monkeypatch)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def blocked(prompt, **kwargs):
+        entered.set()
+        await release.wait()
+        return "reply"
+
+    monkeypatch.setattr(agent, "achat", blocked)
+    task = asyncio.create_task(agent.arun("hi"))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        task.cancel()
+        done, _ = await asyncio.wait({task}, timeout=0.5)
+        assert task in done, "cancellation stayed pending before the write"
+        assert task.cancelled()
+        release.set()
+        owners = [
+            item for item in asyncio.all_tasks()
+            if item.get_name() == _TURN_PERSIST_OWNER
+        ]
+        if owners:
+            await asyncio.wait(owners, timeout=0.5)
+        assert saves == []
+    finally:
+        release.set()
+
+    async def ok(prompt, **kwargs):
+        return "next"
+
+    monkeypatch.setattr(agent, "achat", ok)
+    assert await asyncio.wait_for(agent.arun("next"), timeout=2) == "next"
+    assert saves == [1]
+
+
+@pytest.mark.asyncio
+async def test_enclosing_timeout_during_persistence_returns_before_the_write(
+    monkeypatch, tmp_path,
+):
+    memory = MemoryConfig(history=True, auto_save="test-session")
+    agent = Agent(instructions="test", memory=memory, output="silent")
+    prompts = []
+    first_write = asyncio.Event()
+    release_write = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    async def complete_turn(prompt, **kwargs):
+        prompts.append(prompt)
+        result = f"reply to {prompt}"
+        agent._append_to_chat_history({"role": "user", "content": prompt})
+        agent._append_to_chat_history({"role": "assistant", "content": result})
+        return result
+
+    def wait_before_first_write(*args):
+        if not first_write.is_set():
+            loop.call_soon_threadsafe(first_write.set)
+            assert release_write.wait(timeout=5)
+        return writer(*args)
+
+    monkeypatch.setattr(agent, "_achat_impl", complete_turn)
+    agent._session_store = DefaultSessionStore(session_dir=str(tmp_path / "sessions"))
+    writer = agent._auto_save_session
+    monkeypatch.setattr(agent, "_auto_save_session", wait_before_first_write)
+
+    async def run():
+        async with asyncio.timeout(0.2):
+            await agent.arun("first")
+
+    task = asyncio.create_task(run())
+    second = None
+    try:
+        await asyncio.wait_for(first_write.wait(), timeout=5)
+        done, _ = await asyncio.wait({task}, timeout=1)
+        assert task in done, "enclosing timeout stayed pending until the write finished"
+        with pytest.raises(TimeoutError):
+            task.result()
+        second = asyncio.create_task(agent.arun("second"))
+        await asyncio.sleep(0.05)
+        assert prompts == ["first"]
+    finally:
+        release_write.set()
+        if second is not None:
+            await asyncio.wait_for(second, timeout=5)
+        elif not task.done():
+            task.cancel()
+            await asyncio.wait({task})
+
+    history = agent._session_store.get_chat_history("test-session")
+    assert [message["content"] for message in history] == [
+        "first", "reply to first", "second", "reply to second",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_shutdown_cancel_keeps_the_turn_lock_until_the_write_returns(
+    monkeypatch, tmp_path,
+):
+    memory = MemoryConfig(history=True, auto_save="test-session")
+    agent = Agent(instructions="test", memory=memory, output="silent")
+    prompts = []
+    first_write = asyncio.Event()
+    release_write = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    async def complete_turn(prompt, **kwargs):
+        prompts.append(prompt)
+        result = f"reply to {prompt}"
+        agent._append_to_chat_history({"role": "user", "content": prompt})
+        agent._append_to_chat_history({"role": "assistant", "content": result})
+        return result
+
+    def wait_before_first_write(*args):
+        if not first_write.is_set():
+            loop.call_soon_threadsafe(first_write.set)
+            assert release_write.wait(timeout=5)
+        return writer(*args)
+
+    monkeypatch.setattr(agent, "_achat_impl", complete_turn)
+    agent._session_store = DefaultSessionStore(session_dir=str(tmp_path / "sessions"))
+    writer = agent._auto_save_session
+    monkeypatch.setattr(agent, "_auto_save_session", wait_before_first_write)
+
+    first = asyncio.create_task(agent.arun("first"))
+    second = None
+    try:
+        await asyncio.wait_for(first_write.wait(), timeout=5)
+        first.cancel()
+        done, _ = await asyncio.wait({first}, timeout=0.5)
+        assert first in done, "cancellation stayed pending until the write finished"
+        assert first.cancelled()
+        owners = [
+            item for item in asyncio.all_tasks()
+            if item.get_name() == _TURN_PERSIST_OWNER
+        ]
+        assert owners, "same-loop persist owner was not running"
+        for owner in owners:
+            owner.cancel()
+        second = asyncio.create_task(agent.arun("second"))
+        await asyncio.sleep(0.05)
+        assert prompts == ["first"]
+        assert not second.done()
+    finally:
+        release_write.set()
+        pending = [first]
+        if second is not None:
+            pending.append(second)
+        await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=5)
+
+    assert second is not None
+    assert second.result() == "reply to second"
+    history = agent._session_store.get_chat_history("test-session")
+    assert [message["content"] for message in history] == [
+        "first", "reply to first", "second", "reply to second",
+    ]

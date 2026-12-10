@@ -24,6 +24,8 @@ from .turn_lock import serial_aturn
 
 logger = logging.getLogger(__name__)
 _PLANNING_FAILED = "planning_failed"
+# Same-loop task that holds the turn lock across a persistence write.
+_TURN_PERSIST_OWNER = "praisonai-agent-turn-persist"
 _planned_turn_block = contextvars.ContextVar("praisonai_planned_turn_block", default=None)
 
 
@@ -128,6 +130,29 @@ if TYPE_CHECKING:
     from pydantic import BaseModel  # return annotations only
 
 _OutputT = TypeVar("_OutputT", bound="BaseModel")
+
+
+def _retain_turn_owner(agent, task):
+    """Keep a strong reference until the persist owner finishes.
+
+    The event loop only holds tasks weakly. After the caller is cancelled the
+    owner must stay alive, still holding the turn lock, until the worker returns.
+    """
+    owners = agent.__dict__.get("_turn_persist_owners")
+    if owners is None:
+        owners = set()
+        object.__setattr__(agent, "_turn_persist_owners", owners)
+    owners.add(task)
+
+    def _finished(done):
+        owners.discard(done)
+        if done.cancelled():
+            return
+        error = done.exception()
+        if error is not None:
+            logger.debug("async turn persistence failed: %s", error)
+
+    task.add_done_callback(_finished)
 
 
 class ExecutionMixin:
@@ -347,8 +372,30 @@ class ExecutionMixin:
             return await self._aexecute_run_with_saves(prompt, save_session, save_output, **kwargs)
         return await self._aexecute_chat_or_plan(prompt, **kwargs)
 
-    @serial_aturn
     async def _aexecute_run_with_saves(self, prompt, save_session, save_output, /, **kwargs):
+        # The caller is not the lock owner. Shielding the owner lets a direct
+        # cancel or an enclosing timeout return while a write that has already
+        # started keeps the turn lock on this loop until the worker returns.
+        started = []
+
+        async def _owner():
+            return await self._aexecute_run_with_saves_locked(
+                prompt, save_session, save_output, started, **kwargs
+            )
+
+        owner = asyncio.create_task(_owner(), name=_TURN_PERSIST_OWNER)
+        _retain_turn_owner(self, owner)
+        try:
+            return await asyncio.shield(owner)
+        except asyncio.CancelledError:
+            if not started:
+                owner.cancel()
+            raise
+
+    @serial_aturn
+    async def _aexecute_run_with_saves_locked(
+        self, prompt, save_session, save_output, started, /, **kwargs
+    ):
         result = await self._aexecute_chat_or_plan(prompt, **kwargs)
         output = str(result) if save_output and result else None
         if not save_session and output is None:
@@ -360,19 +407,28 @@ class ExecutionMixin:
             if output is not None:
                 self._save_output_to_file(output)
 
-        # Keep the turn locked until the worker finishes reading history and writing.
-        # Cancelling to_thread only cancels the await, so drain the worker on cancellation.
+        # Visible to the caller before the next await, so a cancel in this gap
+        # still treats the write as in progress.
+        started.append(True)
         pending = asyncio.create_task(asyncio.to_thread(persist))
-        try:
-            await asyncio.shield(pending)
-        except asyncio.CancelledError:
-            while not pending.done():
-                try:
-                    await asyncio.shield(pending)
-                except asyncio.CancelledError:
-                    continue
-            pending.result()
-            raise
+        # Cancelling to_thread only cancels the await. Drain the worker here,
+        # inside the lock, so shutdown can cancel this task without releasing
+        # the turn while the thread is still writing. The thread itself is not
+        # interrupted.
+        cancelled = False
+        while not pending.done():
+            try:
+                await asyncio.shield(pending)
+            except asyncio.CancelledError:
+                cancelled = True
+                current = asyncio.current_task()
+                if current is not None:
+                    while current.cancelling():
+                        current.uncancel()
+                continue
+        pending.result()
+        if cancelled:
+            raise asyncio.CancelledError()
         return result
 
     async def _aexecute_chat_or_plan(self, prompt, **kwargs):
