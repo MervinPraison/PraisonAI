@@ -10,6 +10,7 @@ authors = [
 ]
 dependencies = [
     "praisonaiagents>=1.6.126",
+    "httpx>=0.27.0",
     # Required at runtime for agent training (LLM-as-judge grading via
     # praisonaiagents BaseLLMGrader -> litellm.completion()).
     "litellm>=1.0",

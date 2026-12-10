@@ -26,8 +26,6 @@ import shlex
 import shutil
 import subprocess
 import sys
-import urllib.error
-import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -228,31 +226,37 @@ _PATHS = {
 }
 
 
+def _fetch_server(url: str, path: str, *, timeout: float, method: str = "GET", **kwargs):
+    """Fetch a path on the operator's serving endpoint without following redirects."""
+    import httpx
+
+    target = url.rstrip("/") + path
+    try:
+        with httpx.Client(timeout=timeout, follow_redirects=False) as client:
+            return client.request(method, target, **kwargs)
+    except (httpx.InvalidURL, httpx.RequestError) as exc:
+        raise RuntimeError(f"Cannot reach the server at {url}: {exc}. Is it running?") from exc
+
+
 def _post(url: str, engine: str, path: str, body: dict, timeout: float = 120) -> str:
-    headers = {"Content-Type": "application/json"}
+    headers = {}
     key = os.environ.get(ADMIN_KEY_ENV)
     if engine == "sglang" and key:
         headers["Authorization"] = f"Bearer {key}"
-    target = url.rstrip("/") + path
-    req = urllib.request.Request(target, data=json.dumps(body).encode(), headers=headers, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.read().decode("utf-8", "replace").strip()
-    except urllib.error.HTTPError as exc:
-        try:
-            detail = exc.read().decode("utf-8", "replace").strip()[:300]
-        except Exception:  # body is only a hint
-            detail = ""
-        if engine == "vllm" and exc.code == 404:
-            hint = ("The server has no runtime LoRA endpoint: start it with "
-                    "`serve --allow-hot-swap` (VLLM_ALLOW_RUNTIME_LORA_UPDATING=True).")
-        elif engine == "sglang" and exc.code in (401, 403):
-            hint = f"SGLang needs the admin key: export {ADMIN_KEY_ENV} on both sides."
-        else:
-            hint = ""
-        raise RuntimeError(f"{target} answered HTTP {exc.code}. {detail} {hint}".strip()) from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"Cannot reach the server at {url}: {exc.reason}. Is it running?") from exc
+    response = _fetch_server(url, path, method="POST", json=body, headers=headers, timeout=timeout)
+    detail = response.content.decode("utf-8", "replace").strip()
+    if response.is_success:
+        return detail
+
+    status = response.status_code
+    if engine == "vllm" and status == 404:
+        hint = ("The server has no runtime LoRA endpoint: start it with "
+                "`serve --allow-hot-swap` (VLLM_ALLOW_RUNTIME_LORA_UPDATING=True).")
+    elif engine == "sglang" and status in (401, 403):
+        hint = f"SGLang needs the admin key: export {ADMIN_KEY_ENV} on both sides."
+    else:
+        hint = ""
+    raise RuntimeError(f"{response.request.url} answered HTTP {status}. {detail[:300]} {hint}".strip())
 
 
 def lora_load(url: str, engine: str, name: str, path: str) -> str:
@@ -265,9 +269,9 @@ def lora_unload(url: str, engine: str, name: str) -> str:
 
 def list_models(url: str, timeout: float = 30) -> List[str]:
     """Model ids a running server lists at /v1/models (base model plus adapters on vLLM)."""
-    try:
-        with urllib.request.urlopen(urllib.request.Request(url.rstrip("/") + "/v1/models"), timeout=timeout) as resp:
-            data = json.loads(resp.read())
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"Cannot reach the server at {url}: {exc.reason}. Is it running?") from exc
-    return [m["id"] for m in data.get("data", [])]
+    response = _fetch_server(url, "/v1/models", timeout=timeout)
+    if not response.is_success:
+        raise RuntimeError(
+            f"Cannot reach the server at {url}: HTTP {response.status_code} {response.reason_phrase}. Is it running?"
+        )
+    return [m["id"] for m in response.json().get("data", [])]

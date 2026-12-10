@@ -142,10 +142,8 @@ OPERATOR = frozenset({
     "praisonai-deploy/praisonai_deploy/api.py::check_api_health::urlopen",
     # `praisonai-train data from-docs`: --endpoint / OPENAI_BASE_URL, default local Ollama.
     "praisonai-train/praisonai_train/data/from_docs.py::make_chat.chat::urlopen",
-    # `praisonai-train serve lora-load / lora-unload / models --url`: the operator's own
-    # vLLM or SGLang server (default http://localhost:8000).
-    "praisonai-train/praisonai_train/train/_serve_engines.py::_post::urlopen",
-    "praisonai-train/praisonai_train/train/_serve_engines.py::list_models::urlopen",
+    # Train server management uses the operator-provided URL (`serve lora --url`).
+    "praisonai-train/praisonai_train/train/_serve_engines.py::_fetch_server::httpx.Client",
     # `praisonai connect --url`: the operator probes a server URL they typed.
     "praisonai-mcp/praisonai_mcp/connect/probe.py::_verify_url.post::urlopen",
     "praisonai-mcp/praisonai_mcp/mcp_server/auth/oauth.py::OAuthManager._token_request::httpx.AsyncClient",
