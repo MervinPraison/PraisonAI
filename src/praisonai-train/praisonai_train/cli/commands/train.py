@@ -708,11 +708,25 @@ def train_agents(
 
 @app.command("export")
 def train_export(
-    target: str = typer.Argument(..., help="Export target: ollama | gguf | hf"),
-    model_dir: str = typer.Option(
-        ..., "--model-dir", "-d", help="Directory of the already-trained model"),
+    target: str = typer.Argument(..., help="Export target: ollama | gguf | hf | torchao | lmstudio"),
+    model_dir: Optional[str] = typer.Option(
+        None, "--model-dir", "-d", help="Directory of the already-trained model"),
     config: Optional[str] = typer.Option(
         None, "--config", "-c", help="Optional config.yaml (for extra export knobs)"),
+    qat_scheme: Optional[str] = typer.Option(
+        None, "--qat-scheme", help="torchao: the scheme the model was trained with, e.g. int4"),
+    torchao_out: Optional[str] = typer.Option(
+        None, "--out", help="torchao: output folder (default <model-dir>/torchao)"),
+    gguf_file: Optional[str] = typer.Option(
+        None, "--gguf", help="lmstudio: the .gguf file (default: newest .gguf under --model-dir)"),
+    publisher: str = typer.Option(
+        "praisonai", "--publisher", help="lmstudio: publisher folder name"),
+    name: Optional[str] = typer.Option(
+        None, "--name", help="lmstudio: model folder name (default: the file name)"),
+    models_dir: Optional[str] = typer.Option(
+        None, "--models-dir", help="lmstudio: models folder (default ~/.lmstudio/models)"),
+    force: bool = typer.Option(
+        False, "--force", help="lmstudio: replace a file that is already there"),
     ollama: Optional[str] = typer.Option(
         None, "--ollama", help="Ollama model name, e.g. myuser/mymodel"),
     hf: Optional[str] = typer.Option(
@@ -738,20 +752,36 @@ def train_export(
         praisonai-train export gguf   --model-dir lora_model --hf   me/my-model        # local + push
         praisonai-train export ollama --model-dir lora_model --ollama me/my-model --quant q4_k_m
         praisonai-train export ollama --model-dir lora_model --ollama my-model --no-push  # local only
+        praisonai-train export torchao --model-dir lora_model --qat-scheme int4        # QAT-trained model
+        praisonai-train export lmstudio --gguf lora_model/gguf/model-Q4_K_M.gguf      # ~/.lmstudio/models
     """
     from ..output.console import get_output_controller
 
     output = get_output_controller()
 
     target = target.lower()
-    if target not in ("ollama", "gguf", "hf"):
+    if target not in ("ollama", "gguf", "hf", "torchao", "lmstudio"):
         output.print_error(
             f"Unknown export target: {target}",
-            remediation="Use one of: ollama, gguf, hf",
+            remediation="Use one of: ollama, gguf, hf, torchao, lmstudio",
         )
         raise typer.Exit(1)
 
-    if not Path(model_dir).is_dir():
+    if target == "lmstudio":
+        _export_lmstudio(output, model_dir, gguf_file, publisher, name, models_dir, force)
+        return
+
+    if target == "torchao":
+        from praisonai_train.train.llm.qat import validate_qat_scheme
+        try:
+            if not qat_scheme:
+                raise ValueError("--qat-scheme is required (the scheme the model was trained with).")
+            validate_qat_scheme(qat_scheme)
+        except ValueError as exc:
+            output.print_error(str(exc))
+            raise typer.Exit(1)
+
+    if not model_dir or not Path(model_dir).is_dir():
         output.print_error(
             f"Model directory not found: {model_dir}",
             remediation="Pass --model-dir pointing at your trained model (e.g. lora_model).",
@@ -771,6 +801,10 @@ def train_export(
             raise typer.Exit(1)
     cfg["final_model_dir"] = model_dir
     cfg.setdefault("model_parameters", "latest")
+    if target == "torchao":
+        cfg["qat_scheme"] = qat_scheme
+        cfg.setdefault("load_in_4bit", False)  # QAT fake-quantizes 16-bit weights
+        cfg["torchao_save_dir"] = torchao_out or str(Path(model_dir) / "torchao")
     if quant:
         cfg["quantization_method"] = quant
     if hf:
@@ -833,6 +867,11 @@ def train_export(
         trainer.attach_loaded(*trainer.load_model())
         if target == "hf":
             trainer.save_model_merged()
+        elif target == "torchao":
+            from praisonai_train.train.llm.qat import save_torchao
+            trainer.apply_qat_to_loaded()
+            out = save_torchao(trainer.model, trainer._saver(), cfg["torchao_save_dir"])
+            output.print_success(f"torchao model written to {out}")
         elif target == "gguf":
             # Always produce a LOCAL .gguf so it can be served (and paired with an
             # MTP drafter). Push to the Hub additionally only when --hf is set.
@@ -844,7 +883,7 @@ def train_export(
                     trainer.push_model_gguf()
         else:
             trainer.create_and_push_ollama_model()
-    except (ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
+    except (ValueError, RuntimeError, FileExistsError, subprocess.CalledProcessError) as exc:
         output.print_error(str(exc))
         raise typer.Exit(1)
 
@@ -858,6 +897,29 @@ def train_export(
             output.print_warning(f"Skipped MTP drafter: {exc}")
 
     output.print_success(f"Exported model to {target}.")
+
+
+def _export_lmstudio(output, model_dir, gguf_file, publisher, name, models_dir, force):
+    """`export lmstudio`: copy a GGUF into LM Studio's models folder."""
+    from praisonai_train.train._lmstudio import export_to_lmstudio
+
+    path = gguf_file
+    if not path and model_dir:
+        found = sorted(Path(model_dir).rglob("*.gguf"), key=lambda p: p.stat().st_mtime)
+        found = [p for p in found if "intermediate" not in p.name.lower()]
+        path = str(found[-1]) if found else None
+    if not path:
+        output.print_error("No GGUF file given or found",
+                           remediation="Pass --gguf FILE, or --model-dir with a .gguf under it "
+                                       "(run `praisonai-train export gguf` first).")
+        raise typer.Exit(1)
+    try:
+        dest = export_to_lmstudio(path, publisher=publisher, name=name,
+                                  models_dir=models_dir, force=force)
+    except (ValueError, FileNotFoundError, FileExistsError, OSError) as exc:
+        output.print_error(str(exc))
+        raise typer.Exit(1)
+    output.print_success(f"LM Studio model ready: {dest}")
 
 
 @app.command("list")
