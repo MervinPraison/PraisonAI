@@ -650,19 +650,35 @@ def preflight(config):
 
     if os.environ.get("PRAISONAI_TRAIN_CMD", "").strip():
         warnings.append("GPU checks skipped: the trainer runs in another environment.")
-    else:
-        try:
-            from praisonai_train import preflight as checks
-        except ImportError:
-            problems.append("Install praisonai-train in the Desktop engine's Python environment.")
-        else:
-            # An Apple Silicon trainer can use MLX without an NVIDIA GPU.
-            if sys.platform != "darwin" and config.get("train") is not False:
-                probe = getattr(checks, "torch_driver_problem", None)
-                mismatch = probe() if probe else None
-                if mismatch:
-                    problems.append(mismatch)
+    # An Apple Silicon trainer can use MLX without an NVIDIA GPU.
+    elif sys.platform != "darwin" and config.get("train") is not False:
+        problem = _driver_probe()
+        if problem:
+            problems.append(problem)
     return {"problems": problems, "warnings": warnings}
+
+
+# Run in a child so the engine stays stdlib-only: the probe imports torch.
+_PROBE = ("import sys\n"
+          "try:\n import praisonai_train.preflight as p\n"
+          "except ImportError:\n sys.exit(3)\n"
+          "probe = getattr(p, 'torch_driver_problem', None)\n"
+          "print((probe() if probe else None) or '')")
+
+
+def _driver_probe(python=None, run=subprocess.run):
+    """The CUDA driver mismatch the trainer's environment would hit, or None."""
+    try:
+        out = run([python or sys.executable, "-c", _PROBE], capture_output=True,
+                  text=True, encoding="utf-8", errors="replace", timeout=60,
+                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode == 3:
+        return "Install praisonai-train in the Desktop engine's Python environment."
+    if out.returncode != 0:
+        return None
+    return (out.stdout or "").strip() or None
 
 
 def _new_process_group():

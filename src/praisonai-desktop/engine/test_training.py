@@ -1153,27 +1153,39 @@ class Preflight(unittest.TestCase):
         self.assertIn("remote", out["warnings"][0])
 
     def test_confirmed_cuda_mismatch_is_reported(self):
-        helpers = types.SimpleNamespace(torch_driver_problem=lambda: "Update the CUDA driver")
-        pkg = types.ModuleType("praisonai_train")
-        pkg.preflight = helpers
-        with mock.patch.dict(sys.modules, {"praisonai_train": pkg}), mock.patch("sys.platform", "linux"):
+        with mock.patch("training._driver_probe", return_value="Update the CUDA driver"), \
+                mock.patch("sys.platform", "linux"):
             out = training.preflight({"dataset": "org/data"})
         self.assertEqual(out["problems"], ["Update the CUDA driver"])
 
     def test_mlx_host_skips_nvidia_diagnostics(self):
-        probe = mock.Mock()
-        pkg = types.ModuleType("praisonai_train")
-        pkg.preflight = types.SimpleNamespace(torch_driver_problem=probe)
-        with mock.patch.dict(sys.modules, {"praisonai_train": pkg}), mock.patch("sys.platform", "darwin"):
+        with mock.patch("training._driver_probe") as probe, mock.patch("sys.platform", "darwin"):
             self.assertEqual(training.preflight({})["problems"], [])
         probe.assert_not_called()
 
-    def test_older_training_package_skips_unavailable_driver_diagnostic(self):
-        pkg = types.ModuleType("praisonai_train")
-        pkg.preflight = types.SimpleNamespace()
-        with mock.patch.dict(sys.modules, {"praisonai_train": pkg}), mock.patch("sys.platform", "linux"):
-            self.assertEqual(training.preflight({})["problems"], [])
+    def test_the_probe_runs_in_a_child_so_the_engine_never_imports_torch(self):
+        before = set(sys.modules)
+        run = mock.Mock(return_value=types.SimpleNamespace(returncode=0, stdout="mismatch\n"))
+        self.assertEqual(training._driver_probe("py", run=run), "mismatch")
+        self.assertEqual(run.call_args.args[0][:2], ["py", "-c"])
+        self.assertFalse({m for m in set(sys.modules) - before
+                          if m.split(".")[0] in ("torch", "praisonai_train")})
 
+    def test_probe_outcomes(self):
+        def child(code, out=""):
+            return mock.Mock(return_value=types.SimpleNamespace(returncode=code, stdout=out))
+        self.assertIsNone(training._driver_probe("py", run=child(0)))          # no mismatch
+        self.assertIsNone(training._driver_probe("py", run=child(1, "x")))     # probe crashed
+        self.assertIn("Install praisonai-train", training._driver_probe("py", run=child(3)))
+        boom = mock.Mock(side_effect=subprocess.TimeoutExpired("py", 60))
+        self.assertIsNone(training._driver_probe("py", run=boom))
+
+    def test_the_real_probe_script_runs(self):
+        # The script itself, in this interpreter: exit 0 (installed) or 3 (not).
+        out = subprocess.run([sys.executable, "-c", training._PROBE.replace(
+            "praisonai_train.preflight", "praisonai_train_absent_xyz")],
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 3, out.stderr)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
