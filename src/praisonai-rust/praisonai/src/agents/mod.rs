@@ -792,7 +792,7 @@ impl Default for CodeAgent {
     fn default() -> Self {
         Self {
             name: "CodeAgent".to_string(),
-            model: "gpt-4o-mini".to_string(),
+            model: "gpt-6-luna".to_string(),
             config: CodeConfig::default(),
             instructions: None,
             verbose: true,
@@ -884,7 +884,7 @@ impl CodeAgentBuilder {
     pub fn build(self) -> Result<CodeAgent> {
         Ok(CodeAgent {
             name: self.name.unwrap_or_else(|| "CodeAgent".to_string()),
-            model: self.model.unwrap_or_else(|| "gpt-4o-mini".to_string()),
+            model: self.model.unwrap_or_else(|| "gpt-6-luna".to_string()),
             config: self.config,
             instructions: self.instructions,
             verbose: self.verbose,
@@ -947,7 +947,7 @@ impl VisionConfig {
 pub struct VisionAgent {
     /// Agent name
     pub name: String,
-    /// LLM model (e.g., "gpt-4o", "claude-3-5-sonnet")
+    /// LLM model (e.g., "gpt-6-luna", "claude-3-5-sonnet")
     pub model: String,
     /// Vision configuration
     pub config: VisionConfig,
@@ -959,7 +959,7 @@ impl Default for VisionAgent {
     fn default() -> Self {
         Self {
             name: "VisionAgent".to_string(),
-            model: "gpt-4o".to_string(),
+            model: "gpt-6-luna".to_string(),
             config: VisionConfig::default(),
             verbose: true,
         }
@@ -1025,7 +1025,7 @@ impl VisionAgentBuilder {
     pub fn build(self) -> Result<VisionAgent> {
         Ok(VisionAgent {
             name: self.name.unwrap_or_else(|| "VisionAgent".to_string()),
-            model: self.model.unwrap_or_else(|| "gpt-4o".to_string()),
+            model: self.model.unwrap_or_else(|| "gpt-6-luna".to_string()),
             config: self.config,
             verbose: self.verbose,
         })
@@ -1498,6 +1498,13 @@ mod tests {
     }
 
     #[test]
+    fn test_code_agent_default_model() {
+        assert_eq!(CodeAgent::default().model, "gpt-6-luna");
+        let built = CodeAgent::new().build().unwrap();
+        assert_eq!(built.model, "gpt-6-luna");
+    }
+
+    #[test]
     fn test_code_config_defaults() {
         let config = CodeConfig::default();
         assert!(config.sandbox);
@@ -1515,6 +1522,13 @@ mod tests {
 
         assert_eq!(agent.name(), "TestVision");
         assert_eq!(agent.model, "gpt-4o");
+    }
+
+    #[test]
+    fn test_vision_agent_default_model() {
+        assert_eq!(VisionAgent::default().model, "gpt-6-luna");
+        let built = VisionAgent::new().build().unwrap();
+        assert_eq!(built.model, "gpt-6-luna");
     }
 
     #[test]
