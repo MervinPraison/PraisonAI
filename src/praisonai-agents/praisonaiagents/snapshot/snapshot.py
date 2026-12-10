@@ -192,9 +192,9 @@ class FileSnapshot:
     def _build_ignore_patterns(self) -> set:
         """Build the set of ignore patterns (.gitignore + built-in defaults).
 
-        Shared by :meth:`_sync_files` and :meth:`restore` so both apply the
-        exact same exclusion rules — a file the sync never tracks (e.g. an
-        ignored ``.env``) must also never be pruned on restore.
+        Used by :meth:`_sync_files`. :meth:`restore` prunes only paths in the
+        shadow git index, so files excluded here or by git's own ignore rules
+        are never deleted on restore.
         """
         gitignore_path = os.path.join(self.project_path, ".gitignore")
         ignore_patterns = set()
@@ -274,6 +274,11 @@ class FileSnapshot:
         
         return files_to_track
     
+    def _git_paths(self, *args) -> set:
+        """Run a NUL-separated git listing command and return its paths."""
+        out = self._run_git(*args).stdout
+        return {p for p in out.split("\0") if p}
+
     def _should_ignore(self, name: str, patterns: set) -> bool:
         """Check if a file/directory should be ignored."""
         for pattern in patterns:
@@ -451,39 +456,28 @@ class FileSnapshot:
                 # Restore all files: only those actually part of the target
                 # commit's tree, and remove project files that aren't, so undo
                 # cannot resurrect or leak files from a later snapshot.
-                ls = self._run_git(
-                    "ls-tree", "-r", "--name-only", commit_hash, check=False
+                #
+                # Let git decide what is tracked (same rules track() commits
+                # with) instead of re-matching ignore patterns: only files the
+                # shadow index holds are pruning candidates. Ignored files
+                # (.gitignore dirs, globs, anchored paths, .env, venv, ...)
+                # are never in the index, so they are never deleted. ``-z``
+                # keeps non-ASCII paths unquoted.
+                self._sync_files()
+                self._run_git("add", "-A")
+                current = self._git_paths("ls-files", "-z")
+                committed = self._git_paths(
+                    "ls-tree", "-r", "-z", "--name-only", commit_hash
                 )
-                committed = (
-                    set(ls.stdout.strip().split("\n"))
-                    if ls.stdout.strip()
-                    else set()
-                )
+                # Fails (and returns False) before anything is deleted if the
+                # commit is unknown.
                 self._run_git("checkout", commit_hash, "--", ".")
-                
-                # Remove project files not present in the target commit, but
-                # ONLY files the snapshot would have tracked. Ignored/excluded
-                # files (e.g. .env, venv, node_modules) are never part of any
-                # commit, so pruning them here would silently destroy user data
-                # the snapshot never managed. Mirror _sync_files()'s exclusions.
-                ignore_patterns = self._build_ignore_patterns()
-                for root, dirs, files_list in os.walk(self.project_path):
-                    if ".git" in root.split(os.sep):
-                        continue
-                    dirs[:] = [
-                        d for d in dirs
-                        if not self._should_ignore(d, ignore_patterns)
-                    ]
-                    rel_root = os.path.relpath(root, self.project_path)
-                    for file in files_list:
-                        if self._should_ignore(file, ignore_patterns):
-                            continue
-                        rel_path = file if rel_root == "." else os.path.join(rel_root, file)
-                        if rel_path not in committed:
-                            try:
-                                os.remove(os.path.join(root, file))
-                            except OSError:
-                                pass
+
+                for rel_path in current - committed:
+                    try:
+                        os.remove(os.path.join(self.project_path, rel_path))
+                    except OSError:
+                        pass
                 
                 # Copy the committed files back to the project.
                 for rel_path in committed:

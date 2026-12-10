@@ -218,6 +218,44 @@ class TestFileSnapshot:
         # The later-added tracked file is correctly pruned.
         assert not os.path.exists(os.path.join(self.project_dir, "extra.py"))
 
+    def test_restore_keeps_gitignored_and_non_ascii_files(self):
+        """Restore-all must use git's ignore rules and unquoted paths."""
+        def write(rel, text):
+            path = os.path.join(self.project_dir, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+
+        write(".gitignore", "build/\nlogs/*.log\n/secrets.json\n")
+        write("build/artifact.bin", "x")
+        write("logs/run.log", "x")
+        write("secrets.json", "{}")
+        write(os.path.join("docs", "café.md"), "notes v1\n")
+
+        snapshot = FileSnapshot(self.project_dir, snapshot_dir=self.snapshot_dir)
+        info = snapshot.track(message="before edit")
+
+        write("README.md", "edited\n")
+        write("created_later.py", "x = 1\n")
+        write(os.path.join("docs", "café.md"), "notes v2\n")
+
+        assert snapshot.restore(info.commit_hash) is True
+
+        for rel in ("build/artifact.bin", "logs/run.log", "secrets.json"):
+            assert os.path.exists(os.path.join(self.project_dir, rel)), rel
+        with open(os.path.join(self.project_dir, "docs", "café.md"), encoding="utf-8") as f:
+            assert f.read() == "notes v1\n"
+        with open(os.path.join(self.project_dir, "README.md")) as f:
+            assert f.read() == "# Test Project\n"
+        assert not os.path.exists(os.path.join(self.project_dir, "created_later.py"))
+
+    def test_restore_unknown_commit_deletes_nothing(self):
+        snapshot = FileSnapshot(self.project_dir, snapshot_dir=self.snapshot_dir)
+        snapshot.track(message="Initial")
+        assert snapshot.restore("0" * 40) is False
+        assert os.path.exists(os.path.join(self.project_dir, "README.md"))
+        assert os.path.exists(os.path.join(self.project_dir, "src", "main.py"))
+
     def test_restore_specific_files(self):
         """Test restoring specific files."""
         snapshot = FileSnapshot(
