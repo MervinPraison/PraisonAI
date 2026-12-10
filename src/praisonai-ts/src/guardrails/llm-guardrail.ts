@@ -4,6 +4,7 @@
 
 import { type LLMProvider } from '../llm/providers';
 import { resolveBackend } from '../llm/backend-resolver';
+import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
 
 export interface LLMGuardrailConfig {
   name: string;
@@ -35,7 +36,7 @@ export class LLMGuardrail {
   constructor(config: LLMGuardrailConfig) {
     this.name = config.name;
     this.criteria = config.criteria;
-    this.llmModel = config.llm || 'openai/gpt-4o-mini';
+    this.llmModel = config.llm || `openai/${FALLBACK_DEFAULT_MODEL}`;
     this.threshold = config.threshold ?? 0.7;
     this.verbose = config.verbose ?? false;
   }

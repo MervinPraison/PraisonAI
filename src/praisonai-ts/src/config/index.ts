@@ -10,6 +10,8 @@
  * - Parse utilities (detect_url_scheme, is_path_like, etc.)
  */
 
+import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
+
 // ============================================================================
 // Enums (Python parity)
 // ============================================================================
@@ -1115,7 +1117,7 @@ export function get_config_path(): string {
  */
 export function get_default(key: string): any {
   const defaults: Record<string, any> = {
-    llm: 'gpt-4o-mini',
+    llm: FALLBACK_DEFAULT_MODEL,
     temperature: 0.7,
     maxTokens: 4096,
     verbose: false,

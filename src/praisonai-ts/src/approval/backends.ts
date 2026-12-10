@@ -24,6 +24,7 @@
 import { randomUUID } from 'crypto';
 import * as fs from 'fs';
 import { ApprovalManager, getApprovalManager, type ApprovalHandler, type ToolApprovalRequest } from '../ai/tool-approval';
+import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
 import { Logger } from '../utils/logger';
 
 // ============================================================================
@@ -630,7 +631,7 @@ export interface ApproverAgentLike {
 /**
  * Delegates approval decisions to another AI agent.
  *
- * Python parity: `AgentApproval(approver_agent=None, llm="gpt-4o-mini")`. The
+ * Python parity: `AgentApproval(approver_agent=None, llm="gpt-6-luna")`. The
  * approver receives a structured prompt and answers APPROVE or DENY. Without
  * an approver a default reviewer `Agent` is created lazily.
  *
@@ -642,7 +643,7 @@ export class AgentApproval implements ApprovalBackend {
   private approverAgent: ApproverAgentLike | null;
   private readonly llm: string;
 
-  constructor(approverAgent: ApproverAgentLike | null = null, llm: string = 'gpt-4o-mini') {
+  constructor(approverAgent: ApproverAgentLike | null = null, llm: string = FALLBACK_DEFAULT_MODEL) {
     this.approverAgent = approverAgent;
     this.llm = llm;
   }

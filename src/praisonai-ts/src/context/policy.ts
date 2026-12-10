@@ -21,6 +21,7 @@
 
 import { CompactionRoute, CompactionStrategy } from './compaction-types';
 import type { CompactionRouteType, CompactionStrategyType } from './compaction-types';
+import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
 export { CompactionRoute, CompactionStrategy } from './compaction-types';
 export type { CompactionRouteType, CompactionStrategyType } from './compaction-types';
 
@@ -441,7 +442,7 @@ export interface ContextCompactionPolicyProtocol {
 
   /**
    * Compute context budget and determine route before LLM call.
-   * Python parity with `compute_context_budget(messages, model="gpt-4o-mini", tools=None, system_prompt=None)`.
+   * Python parity with `compute_context_budget(messages, model="gpt-6-luna", tools=None, system_prompt=None)`.
    */
   computeContextBudget(
     messages: ContextMessage[],
@@ -564,14 +565,14 @@ export class ContextCompactionPolicy implements ContextCompactionPolicyProtocol 
    * analysis.
    *
    * @param messages - Current conversation history
-   * @param model - Model name for context window lookup (Python default: "gpt-4o-mini")
+   * @param model - Model name for context window lookup (Python default: "gpt-6-luna")
    * @param tools - Tool schemas (if any) (Python default: None)
    * @param systemPrompt - System prompt content (Python default: None)
    * @returns ContextBudgetResult with routing decision
    */
   computeContextBudget(
     messages: ContextMessage[],
-    model: string = 'gpt-4o-mini',
+    model: string = FALLBACK_DEFAULT_MODEL,
     tools: ToolSchema[] | null = null,
     systemPrompt: string | null = null,
   ): ContextBudgetResult {
