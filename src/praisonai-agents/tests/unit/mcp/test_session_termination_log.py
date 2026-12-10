@@ -1,59 +1,77 @@
-"""A benign DELETE-at-close status must not print a WARNING; real failures still do (#7133)."""
+"""Streamable HTTP teardown warnings are scoped to the SDK context we close."""
 
+import asyncio
 import logging
 
 import pytest
 
-from praisonaiagents.mcp import mcp_http_stream as mod
+from praisonaiagents.mcp.mcp_http_stream import HTTPStreamMCPClient, logger as teardown_logger
+
+SDK_LOGGER = "mcp.client.streamable_http"
+TERMINATION_WARNING = "Session termination failed: 404"
 
 
-class _Capture(logging.Handler):
-    def __init__(self):
-        super().__init__(logging.DEBUG)
-        self.messages = []
+@pytest.mark.parametrize("status, warns", [(404, False), (405, False), (410, False), (401, True), (500, True)])
+@pytest.mark.asyncio
+async def test_actual_sdk_session_delete_warning(caplog, status, warns):
+    httpx = pytest.importorskip("httpx")
+    sdk = pytest.importorskip(SDK_LOGGER)
+    transport = sdk.StreamableHTTPTransport("https://mcp.example.invalid/")
+    transport.session_id = "test-session"
+    requests = []
 
-    def emit(self, record):
-        self.messages.append(record.getMessage())
+    async def respond(request):
+        requests.append((request.method, request.headers["Mcp-Session-Id"]))
+        return httpx.Response(status)
 
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        class Streams:
+            async def __aexit__(self, *exc):
+                await transport.terminate_session(client)
 
-@pytest.fixture
-def sdk_logger():
-    sdk = logging.getLogger("mcp.client.streamable_http")
-    saved_filters, saved_level = list(sdk.filters), sdk.level
-    handler = _Capture()
-    sdk.addHandler(handler)
-    sdk.setLevel(logging.DEBUG)
-    try:
-        mod._install_session_termination_filter()
-        yield sdk, handler
-    finally:
-        sdk.removeHandler(handler)
-        sdk.filters[:] = saved_filters
-        sdk.setLevel(saved_level)
+        caplog.set_level(logging.WARNING, logger=SDK_LOGGER)
+        caplog.set_level(logging.DEBUG, logger=teardown_logger.name)
+        await HTTPStreamMCPClient._exit_contexts(None, Streams())
 
-
-@pytest.mark.parametrize("status", [404, 405, 410])
-def test_benign_teardown_status_is_not_a_warning(sdk_logger, status):
-    sdk, handler = sdk_logger
-    # Same call shape as mcp.client.streamable_http.terminate_session.
-    sdk.warning(f"Session termination failed: {status}")
-    assert handler.messages == []
+    assert requests == [("DELETE", "test-session")]
+    warnings = [r.getMessage() for r in caplog.records if r.name == SDK_LOGGER]
+    assert warnings == ([f"Session termination failed: {status}"] if warns else [])
+    debug = [r.getMessage() for r in caplog.records
+             if r.name == teardown_logger.name and r.levelno == logging.DEBUG]
+    assert debug == ([f"MCP session teardown skipped (Session termination failed: {status})"]
+                     if status in (404, 410) else [])
 
 
-@pytest.mark.parametrize("message", [
-    "Session termination failed: 401",
-    "Session termination failed: 500",
-    "Session termination failed: cannot schedule new futures after shutdown",
-    "Some other transport warning",
-])
-def test_other_warnings_still_surface(sdk_logger, message):
-    sdk, handler = sdk_logger
-    sdk.warning(message)
-    assert handler.messages == [message]
+@pytest.mark.asyncio
+async def test_filter_ignores_other_tasks_and_restores_context(caplog):
+    sdk_logger = logging.getLogger(SDK_LOGGER)
+    filters_before = list(sdk_logger.filters)
+    entered = asyncio.Event()
+    proceed = asyncio.Event()
 
+    class Streams:
+        async def __aexit__(self, *exc):
+            entered.set()
+            await proceed.wait()
+            sdk_logger.warning(TERMINATION_WARNING)
+            sdk_logger.warning("Session termination failed: cannot schedule new futures after shutdown")
+            raise asyncio.CancelledError
 
-def test_install_is_idempotent(sdk_logger):
-    sdk, _ = sdk_logger
-    mod._install_session_termination_filter()
-    mod._install_session_termination_filter()
-    assert sum(isinstance(f, mod._BenignSessionTerminationFilter) for f in sdk.filters) == 1
+    with caplog.at_level(logging.WARNING, logger=SDK_LOGGER):
+        teardown = asyncio.create_task(HTTPStreamMCPClient._exit_contexts(None, Streams()))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=3)
+            sdk_logger.warning(TERMINATION_WARNING)
+        finally:
+            proceed.set()
+            with pytest.raises(asyncio.CancelledError):
+                await teardown
+
+        sdk_logger.warning(TERMINATION_WARNING)
+
+    assert sdk_logger.filters == filters_before
+    assert [r.getMessage() for r in caplog.records if r.name == SDK_LOGGER] == [
+        TERMINATION_WARNING,
+        "Session termination failed: cannot schedule new futures after shutdown",
+        TERMINATION_WARNING,
+    ]

@@ -70,26 +70,24 @@ def _cleanup_all_clients():
             pass
 
 class _BenignSessionTerminationFilter(logging.Filter):
-    """Demote the SDK's DELETE-at-close warning when the server has no session to end.
+    """Demote benign DELETE warnings only in this transport's closing task."""
 
-    404/405/410 on the Streamable HTTP session DELETE mean the session is already
-    gone or teardown is unsupported; every other record passes through unchanged.
-    """
+    _BENIGN = frozenset(f"Session termination failed: {code}" for code in (404, 405, 410))
 
-    _BENIGN = {f"Session termination failed: {code}" for code in (404, 405, 410)}
+    def __init__(self):
+        super().__init__()
+        self._owner = asyncio.current_task()
 
-    def filter(self, record):
-        if record.levelno == logging.WARNING and record.getMessage() in self._BENIGN:
-            logger.debug("MCP session teardown skipped (%s)", record.getMessage())
-            return False
-        return True
-
-
-def _install_session_termination_filter():
-    """Attach the benign-teardown filter to the SDK transport logger once."""
-    sdk_logger = logging.getLogger("mcp.client.streamable_http")
-    if not any(isinstance(f, _BenignSessionTerminationFilter) for f in sdk_logger.filters):
-        sdk_logger.addFilter(_BenignSessionTerminationFilter())
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.levelno != logging.WARNING or record.exc_info is not None:
+            return True
+        if get_running_loop_or_none() is None or asyncio.current_task() is not self._owner:
+            return True
+        message = record.getMessage()
+        if message not in self._BENIGN:
+            return True
+        logger.debug("MCP session teardown skipped (%s)", message)
+        return False
 
 
 def _register_cleanup():
@@ -655,7 +653,6 @@ class HTTPStreamMCPClient:
         # Register this client for cleanup and setup exit handler
         _active_clients.add(self)
         _register_cleanup()
-        _install_session_termination_filter()
 
         self._initialize()
         
@@ -803,7 +800,14 @@ class HTTPStreamMCPClient:
         try:
             await exit_context("session", session_context)
         finally:
-            await exit_context("streams", streams_context)
+            if streams_context is not None:
+                sdk_logger = logging.getLogger("mcp.client.streamable_http")
+                teardown_filter = _BenignSessionTerminationFilter()
+                sdk_logger.addFilter(teardown_filter)
+                try:
+                    await exit_context("streams", streams_context)
+                finally:
+                    sdk_logger.removeFilter(teardown_filter)
 
     async def aclose(self):
         """Async cleanup method to close all resources."""
