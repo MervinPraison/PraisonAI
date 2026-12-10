@@ -694,7 +694,7 @@ class PraisonAIDB:
         from ..security.audit import _default_redactor
 
         if not isinstance(value, str):
-            return _default_redactor(value)
+            return _default_redactor(value, redact_text=redact_outbound)
         if value.lstrip().startswith(("{", "[")):
             try:
                 decoded = json.loads(value)
@@ -711,9 +711,8 @@ class PraisonAIDB:
                 render = str
             else:
                 render = json.dumps
-            redacted = _default_redactor(decoded)
-            if redacted != decoded:
-                return redact_outbound(render(redacted))
+            redacted = _default_redactor(decoded, redact_text=redact_outbound)
+            return render(redacted) if redacted != decoded else value
         return redact_outbound(value)
 
     @classmethod
@@ -734,12 +733,13 @@ class PraisonAIDB:
         """Preserve the legacy payload format while redacting stored tool data."""
         import json
 
-        from praisonaiagents.secrets import redact_outbound
-
+        result = cls._redact_tool_value(result)
+        if not isinstance(result, str):
+            result = cls._redact_tool_value(str(result))
         return json.dumps({
             "tool": tool_name,
             "args": cls._redact_tool_value(args),
-            "result": redact_outbound(str(cls._redact_tool_value(result))),
+            "result": result,
         }, default=str)
 
     def on_tool_call(

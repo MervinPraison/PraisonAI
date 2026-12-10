@@ -50,9 +50,14 @@ _REDACTED = "***REDACTED***"
 
 
 def _default_redactor(
-    obj: Any, sensitive: frozenset = _DEFAULT_SENSITIVE_KEYS, _active: Optional[set] = None,
+    obj: Any,
+    sensitive: frozenset = _DEFAULT_SENSITIVE_KEYS,
+    _active: Optional[set] = None,
+    redact_text: Optional[Callable[[str], str]] = None,
 ) -> Any:
     """Redact sensitive keys, replacing recursive references with a marker."""
+    if redact_text is not None and isinstance(obj, str):
+        return redact_text(obj)
     if not isinstance(obj, (dict, list, tuple)):
         return obj
     active = set() if _active is None else _active
@@ -64,10 +69,10 @@ def _default_redactor(
         if isinstance(obj, dict):
             return {
                 k: (_REDACTED if isinstance(k, str) and k.lower() in sensitive
-                    else _default_redactor(v, sensitive, active))
+                    else _default_redactor(v, sensitive, active, redact_text))
                 for k, v in obj.items()
             }
-        values = [_default_redactor(v, sensitive, active) for v in obj]
+        values = [_default_redactor(v, sensitive, active, redact_text) for v in obj]
         if isinstance(obj, tuple):
             return type(obj)._make(values) if hasattr(obj, "_fields") else tuple(values)
         return values

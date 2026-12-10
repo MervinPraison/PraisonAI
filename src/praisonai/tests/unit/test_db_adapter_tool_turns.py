@@ -165,5 +165,31 @@ def test_tool_result_restores_sanitized_text_and_call_id(tmp_path, is_streamed):
         assert json.loads(turn.content) == result
 
 
+def test_structured_tool_arguments_preserve_json_types(tmp_path, monkeypatch):
+    import json
+
+    from praisonai.db.adapter import SQLiteDB
+    from praisonaiagents import secrets
+
+    monkeypatch.setattr(secrets, "_redaction_values", {"246810"})
+    path = str(tmp_path / "reference-turn.db")
+    arguments = json.dumps({"page": 246810, "note": "reference 246810"})
+    calls = [{
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "lookup", "arguments": arguments},
+    }]
+    with SQLiteDB(path=path) as db:
+        db.on_agent_start("agent", "structured")
+        db.on_assistant_message("structured", "", tool_calls=calls)
+        db.on_tool_message("structured", arguments, "call_1")
+
+    with SQLiteDB(path=path) as db:
+        assistant, tool = db.on_agent_start("agent", "structured")
+    expected = {"page": 246810, "note": secrets.redact_outbound("reference 246810")}
+    assert json.loads(assistant.tool_calls[0]["function"]["arguments"]) == expected
+    assert json.loads(tool.content) == expected
+
+
 if __name__ == "__main__":
     unittest.main()
