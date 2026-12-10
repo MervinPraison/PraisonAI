@@ -101,6 +101,51 @@ def resolve_token_ref(ref: str) -> str:
     return ref
 
 
+def channel_health(status: dict) -> str:
+    """One status chip for a channel: running, error, needs_token or stopped."""
+    if status.get("state") == RUNNING:
+        return RUNNING
+    if status.get("state") == ERROR or status.get("error"):
+        return ERROR
+    if not status.get("token_set") or status.get("app_token_set") is False:
+        return "needs_token"
+    return STOPPED
+
+
+def platform_catalog() -> list[dict]:
+    """Guided setup cards, read lazily from praisonai-bot's onboarding wizard.
+
+    Reports only whether each credential env var is set, never its value.
+    Platforms the wizard knows but Desktop cannot run are listed with
+    ``desktop_supported: False`` so the UI can point at ``praisonai onboard``.
+    """
+    load_dotenv_file(_praison_env_path())
+    try:
+        from praisonai_bot.cli.features.onboard import PLATFORMS as wizard
+    except Exception:  # noqa: BLE001 - praisonai-bot absent from this interpreter
+        wizard = {}
+    cards = []
+    for plat in sorted(set(wizard) | SUPPORTED_PLATFORMS):
+        info = wizard.get(plat) or {}
+        names = [info.get("token_env") or f"{plat.upper()}_BOT_TOKEN", *(info.get("extra_env") or {})]
+        if plat == "slack" and "SLACK_APP_TOKEN" not in names:
+            names.append("SLACK_APP_TOKEN")
+        help_text = str(info.get("token_help") or "")
+        url = re.search(r"https?://\S+", help_text)
+        env = [{"name": n, "set": bool(os.environ.get(n, "").strip())} for n in names]
+        cards.append({
+            "platform": plat,
+            "name": info.get("name") or plat.title(),
+            "desktop_supported": plat in SUPPORTED_PLATFORMS,
+            "token_help": help_text,
+            "doc_url": url.group(0) if url else None,
+            "user_id_help": info.get("user_id_help") or "",
+            "env": env,
+            "ready": all(e["set"] for e in env),
+        })
+    return cards
+
+
 def _yaml_token(key: str, token_ref: str) -> str:
     """YAML token line: write the resolved secret when available."""
     resolved = resolve_token_ref(token_ref)
@@ -277,6 +322,7 @@ class BotSupervisor:
             ref = str(out.get(key) or "").strip()
             if ref and not ref.startswith("env:"):
                 out[key] = _MASKED_TOKEN_REF
+        out["health"] = channel_health(out)
         return out
 
     def list_channels(self) -> list[dict]:

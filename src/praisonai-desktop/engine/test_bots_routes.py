@@ -115,6 +115,27 @@ class BotsRouteTests(unittest.TestCase):
         ch = body.get("channel") or body
         self.assertEqual(ch.get("platform"), "discord")
 
+    def test_platforms_catalog(self):
+        code, body = self.engine.request("/bots/platforms")
+        self.assertEqual(code, 200)
+        cards = {c["platform"]: c for c in body["platforms"]}
+        for plat in ("telegram", "slack", "discord"):
+            self.assertTrue(cards[plat]["desktop_supported"])
+            for env in cards[plat]["env"]:
+                self.assertEqual(set(env), {"name", "set"})
+
+    def test_channels_never_return_literal_token(self):
+        secret = "9876543210:" + "Q" * 30
+        code, body = self.engine.request(
+            "/bots/channels", {"platform": "telegram", "token_ref": secret}
+        )
+        self.assertEqual(code, 201)
+        self.assertEqual(body["channel"]["token_ref"], "***")
+        self.assertIn(body["channel"]["health"], ("stopped", "needs_token"))
+        code, listing = self.engine.request("/bots/channels")
+        self.assertEqual(code, 200)
+        self.assertNotIn(secret, json.dumps(listing))
+
 
 if __name__ == "__main__":
     unittest.main()
