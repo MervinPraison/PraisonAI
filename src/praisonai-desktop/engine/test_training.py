@@ -714,11 +714,17 @@ class SurvivingARestart(unittest.TestCase):
         # write. Were the write non-atomic, an interrupted _reload would skip
         # the record, the live run would vanish, and stop() and the single-GPU
         # guard would both lose it.
-        run = self._start_a_live_run()
+        self._start_a_live_run()
         state = pathlib.Path(self.home, "runs", "run-live", "run.json")
         self.assertTrue(state.exists(), "the live run was never persisted")
         import json
-        json.loads(state.read_text())          # complete JSON, not a fragment
+
+        # RUNNING is visible in memory before the supervisor replaces run.json.
+        # Read complete snapshots until that write has finished.
+        self.assertTrue(
+            _wait(lambda: json.loads(state.read_text(encoding="utf-8"))["state"] == training.RUNNING),
+            "the running state was not persisted",
+        )
         siblings = list(state.parent.glob("run.json.*.tmp"))
         self.assertEqual(siblings, [], f"a temp file was left behind: {siblings}")
 
