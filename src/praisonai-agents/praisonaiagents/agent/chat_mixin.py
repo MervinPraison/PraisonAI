@@ -22,6 +22,7 @@ from ..errors import BudgetExceededError, ToolExecutionError
 from ..llm._helpers import (
     _RequestLimitCancelled, _StreamToolCalls, _capture_tool_turns, _tool_turns_for_response,
 )
+from ..llm.model_providers import DEFAULT_MODEL
 from .tool_execution import _active_turn_cancel
 from .interrupt import protect_turn
 from .turn_lock import serial_aturn, serial_stream_turn, serial_turn
@@ -1925,7 +1926,7 @@ Your Role: {self.role}"""
             return None, None
         
         # Get model name for context window lookup
-        model_name = self.llm if isinstance(self.llm, str) else "gpt-4o-mini"
+        model_name = self.llm if isinstance(self.llm, str) else DEFAULT_MODEL
         
         # Compute budget using the policy
         budget_result = policy.compute_context_budget(
@@ -4039,7 +4040,7 @@ Your Role: {self.role}"""
                 from ..context.budgeter import get_model_limit
                 from ..context.tokens import estimate_messages_tokens
                 
-                model_name = self.llm if isinstance(self.llm, str) else "gpt-4o-mini"
+                model_name = self.llm if isinstance(self.llm, str) else DEFAULT_MODEL
                 model_limit = get_model_limit(model_name)
                 # Count the whole request (history + system prompt + tool schemas),
                 # otherwise a large prompt/tool block can push the call over the
@@ -4074,7 +4075,7 @@ Your Role: {self.role}"""
                 from ..context.budgeter import get_model_limit
                 from ..context.tokens import estimate_messages_tokens
 
-                model_name = self.llm if isinstance(self.llm, str) else "gpt-4o-mini"
+                model_name = self.llm if isinstance(self.llm, str) else DEFAULT_MODEL
                 model_limit = get_model_limit(model_name)
                 # Include the system prompt and tool schemas in the budget: the
                 # request can exceed the window on those alone even when the
@@ -7372,7 +7373,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             return _explicit
         try:
             from ..context.budgeter import get_model_limit, get_output_reserve
-            model_name = self.llm if isinstance(self.llm, str) else "gpt-4o-mini"
+            model_name = self.llm if isinstance(self.llm, str) else DEFAULT_MODEL
             limit = get_model_limit(model_name)
             reserve = get_output_reserve(model_name)
             return max(1, int(limit * 0.8) - reserve)

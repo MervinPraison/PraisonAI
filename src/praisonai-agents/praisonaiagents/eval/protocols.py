@@ -190,7 +190,7 @@ class JudgeProtocol(Protocol):
     Example:
         ```python
         class MyJudge:
-            model = "gpt-4o-mini"
+            model = "gpt-6-luna"
             temperature = 0.1
             
             def run(self, output, expected=None, criteria=None):

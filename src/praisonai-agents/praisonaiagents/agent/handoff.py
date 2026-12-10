@@ -18,6 +18,7 @@ import inspect
 import re
 from contextlib import contextmanager, asynccontextmanager
 from praisonaiagents._logging import get_logger
+from ..llm.model_providers import DEFAULT_MODEL
 import asyncio
 import contextvars
 import threading
@@ -572,7 +573,7 @@ class Handoff:
                 value = getattr(llm, attr, None)
                 if isinstance(value, str) and value:
                     return value
-        return 'gpt-4o-mini'
+        return DEFAULT_MODEL
 
     def _apply_seed(self, prior_messages: Optional[List[Any]]):
         """Prepend ``prior_messages`` to the target's ``chat_history``.

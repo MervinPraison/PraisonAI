@@ -9,6 +9,7 @@ import logging
 import sys
 from typing import Dict, Any, Optional
 from .models import BudgetAllocation
+from ..llm.model_providers import DEFAULT_MODEL
 
 logger = logging.getLogger(__name__)
 
@@ -349,7 +350,7 @@ class ContextBudgeter:
     
     def __init__(
         self,
-        model: str = "gpt-4o-mini",
+        model: str = DEFAULT_MODEL,
         model_limit: Optional[int] = None,
         output_reserve: Optional[int] = None,
         # Segment budget overrides (absolute tokens)

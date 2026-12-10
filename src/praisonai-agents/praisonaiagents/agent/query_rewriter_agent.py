@@ -44,6 +44,7 @@ import json
 from typing import List, Optional, Any, Dict
 from dataclasses import dataclass, field
 from enum import Enum
+from ..llm.model_providers import DEFAULT_MODEL
 
 class RewriteStrategy(Enum):
     """Enumeration of available query rewriting strategies."""
@@ -220,7 +221,7 @@ Improved version:"""
     def __init__(
         self,
         name: str = "QueryRewriterAgent",
-        model: str = "gpt-4o-mini",
+        model: str = DEFAULT_MODEL,
         instructions: Optional[str] = None,
         verbose: bool = False,
         max_queries: int = 5,
@@ -234,7 +235,7 @@ Improved version:"""
         
         Args:
             name: Name of the agent
-            model: LLM model to use (default: gpt-4o-mini)
+            model: LLM model to use (default: gpt-6-luna)
             instructions: Custom instructions for the agent
             verbose: Whether to print detailed logs
             max_queries: Maximum queries for multi-query strategy

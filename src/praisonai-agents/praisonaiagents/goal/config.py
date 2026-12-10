@@ -8,6 +8,7 @@ Config=custom``.
 import os
 from dataclasses import dataclass
 from typing import Optional
+from ..llm.model_providers import DEFAULT_MODEL
 
 
 @dataclass
@@ -31,4 +32,4 @@ class GoalConfig:
 
     def __post_init__(self):
         if self.model is None:
-            self.model = os.getenv("OPENAI_MODEL_NAME", "gpt-4o-mini")
+            self.model = os.getenv("OPENAI_MODEL_NAME", DEFAULT_MODEL)

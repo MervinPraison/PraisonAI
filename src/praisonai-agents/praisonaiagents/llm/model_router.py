@@ -10,6 +10,7 @@ from praisonaiagents._logging import get_logger
 from typing import Dict, List, Optional, Tuple
 from dataclasses import dataclass
 from enum import IntEnum
+from .model_providers import DEFAULT_MODEL
 
 logger = get_logger(__name__)
 
@@ -47,6 +48,15 @@ class ModelRouter:
     # Default model profiles - can be customized via configuration
     DEFAULT_MODELS = [
         # Lightweight/cheap models for simple tasks
+        ModelProfile(
+            name="gpt-6-luna",
+            provider="openai",
+            complexity_range=(TaskComplexity.SIMPLE, TaskComplexity.MODERATE),
+            cost_per_1k_tokens=0.0003,  # Average of $0.0001 input, $0.0005 output ($0.10/$0.50 per 1M)
+            strengths=["speed", "cost-effective", "multimodal", "basic-reasoning"],
+            capabilities=["text", "vision", "function-calling"],
+            context_window=1000000
+        ),
         ModelProfile(
             name="gpt-4o-mini",
             provider="openai",
@@ -142,7 +152,7 @@ class ModelRouter:
             preferred_providers: List of preferred providers in order
         """
         self.models = models or self.DEFAULT_MODELS
-        self.default_model = default_model or os.getenv('OPENAI_MODEL_NAME', 'gpt-4o-mini')
+        self.default_model = default_model or os.getenv('OPENAI_MODEL_NAME', DEFAULT_MODEL)
         self.cost_threshold = cost_threshold
         self.preferred_providers = preferred_providers or []
         

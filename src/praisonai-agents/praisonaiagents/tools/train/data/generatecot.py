@@ -4,6 +4,7 @@ from datetime import datetime
 import os
 import logging
 from praisonaiagents._logging import get_logger
+from praisonaiagents.llm.model_providers import DEFAULT_MODEL
 
 # Setup logging based on environment variable
 log_level = os.getenv('LOGLEVEL', 'INFO').upper()
@@ -28,7 +29,7 @@ class GenerateCOT:
     def __init__(
         self,
         qa_pairs: Optional[Dict[str, str]] = None,
-        model: str = "gpt-4o-mini",
+        model: str = DEFAULT_MODEL,
         api_key: Optional[str] = None,
         max_attempts: int = 3,
         verbose: bool = True,
