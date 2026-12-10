@@ -277,6 +277,43 @@ def _hub_cached(repo_id: str, *, revision=None, cache_dir=None):
         return None
 
 
+def gated_repo_message(model_name) -> str:
+    """What to do when ``model_name`` is a gated Hub repo this machine cannot read."""
+    return (
+        f"Model {model_name} is a gated Hugging Face repo and this machine has no access "
+        f"to it. Accept the license at https://huggingface.co/{model_name}, then run "
+        "`hf auth login` or `export HF_TOKEN=hf_...` (or set hf_token in the config). "
+        "Or set model_name to a public model."
+    )
+
+
+def gated_repo_problem(model_name, *, token=None, check=None) -> "str | None":
+    """The :func:`gated_repo_message` when the Hub says ``model_name`` is gated
+    for these credentials; None when readable, local, offline or not checkable.
+
+    ``token=None`` lets the Hub client use HF_TOKEN or a cached `hf auth login`.
+    Any other failure (network, missing repo) is left to the real load.
+    """
+    import os
+
+    if not model_name or os.path.isdir(os.path.expanduser(str(model_name))):
+        return None
+    if str(os.environ.get("HF_HUB_OFFLINE", "")).lower() in _TRUE:
+        return None
+    try:
+        from huggingface_hub import auth_check
+        from huggingface_hub.errors import GatedRepoError
+    except ImportError:
+        return None
+    try:
+        (check or auth_check)(str(model_name), token=token or None)
+    except GatedRepoError:
+        return gated_repo_message(model_name)
+    except Exception as exc:  # offline, missing or private repo: the load reports it
+        logger.debug("access check for %s failed: %s", model_name, exc)
+    return None
+
+
 def cuda_driver_problem(torch_cuda, driver_cuda, torch_version=None) -> "str | None":
     """Explain a CUDA major-version mismatch when PyTorch cannot use the GPU."""
     torch_major = _parse(torch_cuda or "")[0]

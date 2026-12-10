@@ -211,7 +211,18 @@ class TextDiffusionTrainer:
     def load_model(self):
         cfg = self.config
         fast, _, _ = _unsloth()
-        model, tokenizer = fast.from_pretrained(**load_kwargs(cfg, fast.from_pretrained))
+        from praisonai_train.preflight import gated_repo_message, gated_repo_problem
+        # A gated repo (Gemma, Llama) without access fails on config.json with a
+        # raw 401 OSError; say what to do before the download starts.
+        problem = gated_repo_problem(cfg["model_name"], token=cfg.get("hf_token"))
+        if problem:
+            raise RuntimeError(problem)
+        try:
+            model, tokenizer = fast.from_pretrained(**load_kwargs(cfg, fast.from_pretrained))
+        except OSError as exc:
+            if "gated repo" not in str(exc).lower():
+                raise
+            raise RuntimeError(gated_repo_message(cfg["model_name"])) from exc
         if cfg.get("lora_r") and not common.full_finetuning(cfg):
             model = fast.get_peft_model(model, **peft_kwargs(cfg))
         self.model, self.tokenizer = model, tokenizer

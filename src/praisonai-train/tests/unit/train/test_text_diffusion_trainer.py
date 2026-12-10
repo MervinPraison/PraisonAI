@@ -129,6 +129,9 @@ def fake_unsloth(monkeypatch):
     mod.DiffusionTrainer = DiffusionTrainer
     mod.DiffusionConfig = DiffusionConfig
     monkeypatch.setitem(sys.modules, "unsloth", mod)
+    # No Hub call in unit tests: the gated-repo preflight is covered on its own.
+    from praisonai_train import preflight
+    monkeypatch.setattr(preflight, "gated_repo_problem", lambda *a, **k: None)
     return mod
 
 
