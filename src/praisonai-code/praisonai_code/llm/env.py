@@ -39,7 +39,12 @@ _BASE_URL_VARS = ("OPENAI_BASE_URL", "OPENAI_API_BASE", "OLLAMA_API_BASE")
 # explicit model, recency, env override, or provider credential is available.
 # CLI entry points must route through resolve_default_model() rather than
 # re-declaring this literal.
-DEFAULT_FALLBACK_MODEL = "gpt-4o-mini"
+try:
+    from praisonaiagents.llm.model_providers import (
+        DEFAULT_MODEL as DEFAULT_FALLBACK_MODEL,
+    )
+except ImportError:
+    DEFAULT_FALLBACK_MODEL = "gpt-6-luna"
 _DEFAULT_MODEL = DEFAULT_FALLBACK_MODEL
 _DEFAULT_BASE = "https://api.openai.com/v1"
 _DEFAULT_KEY_VAR = "OPENAI_API_KEY"
@@ -77,13 +82,13 @@ def _build_provider_defaults() -> tuple:
         return tuple(rows)
     except Exception:
         return (
-            ("OPENAI_API_KEY", "gpt-4o-mini"),
+            ("OPENAI_API_KEY", DEFAULT_FALLBACK_MODEL),
             ("ANTHROPIC_API_KEY", "anthropic/claude-sonnet-5-5"),
             ("GEMINI_API_KEY", "gemini/gemini-3.8-flash"),
             ("GOOGLE_API_KEY", "google/gemini-3.8-flash"),
             ("GROQ_API_KEY", "groq/llama-3.3-70b-versatile"),
             ("COHERE_API_KEY", "cohere/command-r"),
-            ("OPENROUTER_API_KEY", "openrouter/openai/gpt-4o-mini"),
+            ("OPENROUTER_API_KEY", f"openrouter/openai/{DEFAULT_FALLBACK_MODEL}"),
             ("OLLAMA_HOST", "ollama/llama3.2"),
         )
 
