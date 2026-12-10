@@ -8198,25 +8198,27 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             status or "404/405", url,
         )
 
-    def _stale_responses_conversation(self, error: BaseException) -> bool:
-        """404 because a stored response id expired, not because /responses is absent.
-
-        The continuation replays that turn on the Responses API. Treating it as
-        a missing route would pin the endpoint to Chat Completions.
-        """
+    @staticmethod
+    def _exception_chain(error: BaseException):
+        """The error and up to seven linked causes, without looping."""
         seen = set()
         current: Optional[BaseException] = error
         while current is not None and id(current) not in seen and len(seen) < 8:
             seen.add(id(current))
-            if "previous_response_not_found" in str(current).lower():
-                return True
+            yield current
+            current = current.__cause__ or current.__context__
+
+    def _stale_responses_conversation(self, error: BaseException) -> bool:
+        """Expired ``previous_response_id``: stay on /responses, do not pin chat."""
+        for current in self._exception_chain(error):
             if getattr(current, "code", None) == "previous_response_not_found":
+                return True
+            if "previous_response_not_found" in str(current).lower():
                 return True
             body = getattr(current, "body", None)
             detail = body.get("error", body) if isinstance(body, dict) else None
             if isinstance(detail, dict) and detail.get("code") == "previous_response_not_found":
                 return True
-            current = current.__cause__ or current.__context__
         return False
 
     def _custom_responses_missing(self, error: BaseException, params: Optional[Dict[str, Any]] = None) -> bool:
@@ -8225,23 +8227,17 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             return False
         if isinstance(error, _ResponsesEndpointMissing):
             return True
-        url = self._responses_target_url(params)
-        if not self._is_custom_openai_base(url):
+        if not self._is_custom_openai_base(self._responses_target_url(params)):
             return False
         from .error_classifier import _extract_status_code
-        seen = set()
-        current: Optional[BaseException] = error
-        while current is not None and id(current) not in seen and len(seen) < 8:
-            seen.add(id(current))
-            status = _extract_status_code(current)
-            if status in (404, 405):
+        for current in self._exception_chain(error):
+            if _extract_status_code(current) in (404, 405):
                 return True
             if type(current).__name__ == "NotFoundError":
                 return True
             text = str(current).lower()
             if "method not allowed" in text and "405" in text:
                 return True
-            current = current.__cause__ or current.__context__
         return False
 
     def _note_missing_responses(self, error: BaseException, params: Optional[Dict[str, Any]] = None) -> bool:
@@ -8337,21 +8333,47 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 converted.append(tool)
         return converted
 
+    @staticmethod
+    def _chat_response_format(fmt: Any) -> Optional[Dict[str, Any]]:
+        """Inverse of ``OpenAIClient._responses_text_format``."""
+        if not isinstance(fmt, dict):
+            return None
+        kind = fmt.get("type")
+        if kind == "json_schema":
+            spec = {"name": fmt.get("name") or "response", "schema": fmt.get("schema") or {}}
+            if "strict" in fmt:
+                spec["strict"] = fmt["strict"]
+            if fmt.get("description"):
+                spec["description"] = fmt["description"]
+            return {"type": "json_schema", "json_schema": spec}
+        if kind == "json_object":
+            return {"type": "json_object"}
+        return None
+
     def _chat_params_from_responses(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Chat Completions kwargs for one turn whose /responses call cannot run."""
         chat: Dict[str, Any] = {
             "model": params.get("model") or self.model,
             "messages": self._chat_messages_from_responses(params),
         }
+        # Responses-shaped fields are translated below. ``stream`` stays off:
+        # this completion is not streamed, and the caller yields its text once.
+        skip = {
+            "model", "input", "instructions", "tools", "tool_choice",
+            "text", "reasoning", "max_output_tokens", "stream",
+            "previous_response_id", "conversation", "truncation", "include",
+            "background", "store", "base_url", "api_base",
+        }
+        for key, value in params.items():
+            if key in skip or value is None:
+                continue
+            chat[key] = value
         url = self._responses_target_url(params)
         if url:
             # completion() routes on base_url; responses() routes on api_base.
             # Send both so the retry reaches the same server either way.
             chat["base_url"] = url
             chat["api_base"] = url
-        for key in ("api_key", "api_version", "timeout", "extra_headers", "temperature", "top_p"):
-            if params.get(key) is not None:
-                chat[key] = params[key]
         if params.get("max_output_tokens") is not None:
             chat["max_tokens"] = params["max_output_tokens"]
         tools = self._chat_tools_from_responses(params.get("tools"))
@@ -8359,84 +8381,66 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             chat["tools"] = tools
             if params.get("tool_choice") is not None:
                 chat["tool_choice"] = params["tool_choice"]
+        text = params.get("text")
+        fmt = text.get("format") if isinstance(text, dict) else None
+        response_format = self._chat_response_format(fmt)
+        if response_format:
+            chat["response_format"] = response_format
+        reasoning = params.get("reasoning")
+        effort = reasoning.get("effort") if isinstance(reasoning, dict) else None
+        if effort is not None:
+            chat["reasoning_effort"] = effort
         return chat
 
     def _usage_counts(self, usage: Any) -> Dict[str, int]:
-        def value(*names: str) -> int:
-            if usage is None:
-                return 0
-            for name in names:
-                got = usage.get(name) if isinstance(usage, dict) else getattr(usage, name, None)
-                if got is not None:
-                    return int(got or 0)
-            return 0
-
-        prompt = value("prompt_tokens", "input_tokens")
-        completion = value("completion_tokens", "output_tokens")
-        total = value("total_tokens") or (prompt + completion)
+        usage = usage or {}
+        prompt = usage_value(usage, "prompt_tokens", "input_tokens")
+        completion = usage_value(usage, "completion_tokens", "output_tokens")
         return {
             "prompt_tokens": prompt,
             "completion_tokens": completion,
-            "total_tokens": total,
+            "total_tokens": usage_value(usage, "total_tokens") or (prompt + completion),
             "input_tokens": prompt,
             "output_tokens": completion,
         }
 
     def _as_responses_response(self, response: Any) -> Dict[str, Any]:
         """Wrap a Chat Completions result so the Responses callers can read it."""
-        if isinstance(response, dict):
-            choices = response.get("choices") or []
-            message = (choices[0].get("message") if choices else None) or {}
-            content = message.get("content")
-            tool_calls = message.get("tool_calls") or []
-            model = response.get("model")
-            resp_id = response.get("id")
-            usage = response.get("usage")
-        else:
-            choices = getattr(response, "choices", None) or []
-            message = getattr(choices[0], "message", None) if choices else None
-            content = getattr(message, "content", None) if message is not None else None
-            tool_calls = (getattr(message, "tool_calls", None) if message is not None else None) or []
-            model = getattr(response, "model", None)
-            resp_id = getattr(response, "id", None)
-            usage = getattr(response, "usage", None)
-        output: List[Dict[str, Any]] = []
+        def field(obj: Any, name: str, default: Any = None) -> Any:
+            if obj is None:
+                return default
+            if isinstance(obj, dict):
+                return obj.get(name, default)
+            return getattr(obj, name, default)
+
+        choices = field(response, "choices") or []
+        message = field(choices[0], "message") if choices else None
+        content = field(message, "content")
         text = content
         if isinstance(content, list):
-            text = "".join(
-                (part.get("text") if isinstance(part, dict) else getattr(part, "text", "")) or ""
-                for part in content
-            )
+            text = "".join((field(part, "text") or "") for part in content)
+        output: List[Dict[str, Any]] = []
         if isinstance(text, str) and text:
             output.append({
-                "type": "message",
-                "role": "assistant",
+                "type": "message", "role": "assistant",
                 "content": [{"type": "output_text", "text": text, "annotations": []}],
             })
-        for call in tool_calls:
-            if isinstance(call, dict):
-                function = call.get("function") or {}
-                name = function.get("name") if isinstance(function, dict) else getattr(function, "name", "")
-                arguments = function.get("arguments") if isinstance(function, dict) else getattr(function, "arguments", "{}")
-                call_id = call.get("id")
-            else:
-                function = getattr(call, "function", None)
-                name = getattr(function, "name", "") if function is not None else ""
-                arguments = getattr(function, "arguments", "{}") if function is not None else "{}"
-                call_id = getattr(call, "id", None)
+        for call in field(message, "tool_calls") or []:
+            function = field(call, "function")
+            arguments = field(function, "arguments", "{}")
             output.append({
                 "type": "function_call",
-                "call_id": call_id or "",
-                "name": name or "",
+                "call_id": field(call, "id") or "",
+                "name": field(function, "name") or "",
                 "arguments": arguments if isinstance(arguments, str) else json.dumps(arguments or {}),
             })
         return {
-            "id": resp_id or "resp_fallback",
+            "id": field(response, "id") or "resp_fallback",
             "object": "response",
             "status": "completed",
-            "model": model or self.model,
+            "model": field(response, "model") or self.model,
             "output": output,
-            "usage": self._usage_counts(usage),
+            "usage": self._usage_counts(field(response, "usage")),
         }
 
     def _chat_fallback_as_responses(self, params: Dict[str, Any]) -> Dict[str, Any]:

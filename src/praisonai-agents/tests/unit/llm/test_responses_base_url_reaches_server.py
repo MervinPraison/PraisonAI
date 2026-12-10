@@ -34,6 +34,14 @@ _CHAT = {
 }
 
 
+class _Hits(list):
+    """Request paths, plus the parsed JSON body of each POST."""
+
+    def __init__(self):
+        super().__init__()
+        self.bodies = []
+
+
 def _serve(monkeypatch, responses_status):
     for var in ("OPENAI_BASE_URL", "OPENAI_API_BASE"):
         monkeypatch.delenv(var, raising=False)
@@ -43,7 +51,7 @@ def _serve(monkeypatch, responses_status):
         litellm.suppress_debug_info = True
     except ImportError:
         pass
-    hits = []
+    hits = _Hits()
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -51,6 +59,10 @@ def _serve(monkeypatch, responses_status):
         def do_POST(self):
             raw = self.rfile.read(int(self.headers.get("content-length", 0) or 0))
             hits.append(self.path)
+            try:
+                hits.bodies.append(json.loads(raw.decode() or "{}"))
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                hits.bodies.append({})
             compact = raw.replace(b" ", b"")
             streaming = b'"stream":true' in compact
             missing = self.path.endswith("/responses") and responses_status != 200
@@ -103,6 +115,11 @@ def stub(monkeypatch):
 @pytest.fixture(params=[404, 405])
 def missing(request, monkeypatch):
     yield from _serve(monkeypatch, request.param)
+
+
+@pytest.fixture
+def missing_404(monkeypatch):
+    yield from _serve(monkeypatch, 404)
 
 
 def test_responses_params_carry_api_base():
@@ -210,3 +227,54 @@ def test_tool_limit_falls_back_to_chat_completions(missing):
     assert answer == "hello"
     # The sync call already marked this endpoint.
     assert hits == ["/v1/chat/completions"]
+
+
+def test_chat_fallback_keeps_schema_passthrough_and_reasoning():
+    """json_object, copied kwargs, and reasoning survive the chat translation."""
+    llm = LLM(model="gpt-5", base_url="http://gw.local/v1")
+    params = llm._build_responses_params(
+        [{"role": "user", "content": "hi"}],
+        response_format={"type": "json_object"},
+        stop=["END"],
+        seed=3,
+        extra_body={"keep": True},
+        reasoning_effort="low",
+    )
+    params["stream"] = True
+    chat = llm._chat_params_from_responses(params)
+    assert chat["response_format"] == {"type": "json_object"}
+    assert chat["stop"] == ["END"]
+    assert chat["seed"] == 3
+    assert chat["extra_body"] == {"keep": True}
+    assert chat["reasoning_effort"] == "low"
+    assert "stream" not in chat
+    assert "text" not in chat
+    assert "reasoning" not in chat
+    assert "input" not in chat
+
+
+def test_fallback_chat_request_carries_response_format(missing_404):
+    """A 404 with output_pydantic must send response_format to /chat/completions."""
+    from pydantic import BaseModel
+
+    class City(BaseModel):
+        name: str
+
+    base, hits = missing_404
+    llm = LLM(model="gpt-4o-mini", base_url=base, api_key="x")
+    result = llm.get_response(
+        prompt="hi", output_pydantic=City, verbose=False, stream=False,
+        stop=["END"], seed=3,
+    )
+    assert result == "hello"
+    responses = [body for path, body in zip(hits, hits.bodies) if path.endswith("/responses")]
+    chats = [body for path, body in zip(hits, hits.bodies) if path.endswith("/chat/completions")]
+    assert responses and responses[0]["text"]["format"]["type"] == "json_schema"
+    assert chats, hits
+    fmt = chats[0]["response_format"]
+    assert fmt["type"] == "json_schema"
+    assert fmt["json_schema"]["name"] == "City"
+    assert fmt["json_schema"]["strict"] is True
+    assert "name" in fmt["json_schema"]["schema"]["properties"]
+    assert chats[0]["stop"] == ["END"]
+    assert chats[0]["seed"] == 3
