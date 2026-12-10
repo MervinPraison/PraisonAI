@@ -2347,7 +2347,6 @@ class Memory(MemoryCoreMixin):
                 from ..llm.openai_client import _normalize_chat_params
                 _aux_model = default_auxiliary_model(llm)
                 _req_kwargs = _normalize_chat_params(
-                    _aux_model,
                     {
                         "model": _aux_model,
                         "messages": [{
@@ -2356,7 +2355,7 @@ class Memory(MemoryCoreMixin):
                         }],
                         "response_format": {"type": "json_object"},
                         "temperature": 0.3,
-                    },
+                    }
                 )
                 response = client.chat.completions.create(**_req_kwargs)
             else:

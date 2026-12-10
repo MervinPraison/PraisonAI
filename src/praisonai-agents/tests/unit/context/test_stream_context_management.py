@@ -72,7 +72,9 @@ def _make_streaming_agent(capture):
         return f"Result for {query}"
 
     # Tools present -> context management auto-enabled (auto_compact, SMART).
-    agent = Agent(instructions="You are helpful", tools=[sample_tool])
+    # Pin a 128k-window model so the 1,000-message synthetic transcript below
+    # reliably exceeds the compaction budget (gpt-6-luna has a 922k window).
+    agent = Agent(instructions="You are helpful", llm="gpt-4o-mini", tools=[sample_tool])
     agent._using_custom_llm = False
     # ``_openai_client`` is a read-only lazy property backed by the
     # name-mangled ``__openai_client`` attribute; seed it directly.
