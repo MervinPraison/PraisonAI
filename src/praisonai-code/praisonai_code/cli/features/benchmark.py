@@ -314,7 +314,7 @@ class BenchmarkHandler(FlagHandler):
     
     DEFAULT_PROMPT = "Hi"
     DEFAULT_ITERATIONS = 3
-    DEFAULT_MODEL = "gpt-4o-mini"
+    DEFAULT_MODEL = "gpt-6-luna"
     
     # Benchmark paths
     PATHS = [

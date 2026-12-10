@@ -96,7 +96,7 @@ class MigrationFlow:
         source_path: str,
         output_path: Optional[str] = None,
         max_retries: int = 3,
-        llm: str = "gpt-4o-mini",
+        llm: str = "gpt-6-luna",
         dry_run: bool = True,
     ):
         self.source_path = source_path

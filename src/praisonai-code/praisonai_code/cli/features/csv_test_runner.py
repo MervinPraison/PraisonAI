@@ -38,7 +38,7 @@ CSV_SCHEMA = {
     "expected_response": {"required": False, "type": str, "default": ""},
     "judge_rubric": {"required": False, "type": str, "default": ""},
     "judge_threshold": {"required": False, "type": float, "default": 7.0},
-    "judge_model": {"required": False, "type": str, "default": "gpt-4o-mini"},
+    "judge_model": {"required": False, "type": str, "default": "gpt-6-luna"},
     "timeout": {"required": False, "type": int, "default": 60},
     "retries": {"required": False, "type": int, "default": 0},
     "skip_if": {"required": False, "type": str, "default": ""},
@@ -62,7 +62,7 @@ class TestCase:
     expected_response: str = ""
     judge_rubric: str = ""
     judge_threshold: float = 7.0
-    judge_model: str = "gpt-4o-mini"
+    judge_model: str = "gpt-6-luna"
     timeout: int = 60
     retries: int = 0
     skip_if: str = ""
@@ -281,7 +281,7 @@ def parse_csv(csv_path: Path) -> List[TestCase]:
                     expected_response=row.get("expected_response", ""),
                     judge_rubric=row.get("judge_rubric", ""),
                     judge_threshold=judge_threshold,
-                    judge_model=row.get("judge_model", "gpt-4o-mini"),
+                    judge_model=row.get("judge_model", "gpt-6-luna"),
                     timeout=timeout,
                     retries=retries,
                     skip_if=row.get("skip_if", ""),
@@ -311,8 +311,8 @@ class CSVTestRunner:
     def __init__(
         self,
         csv_path: Path,
-        model: str = "gpt-4o-mini",
-        judge_model: str = "gpt-4o-mini",
+        model: str = "gpt-6-luna",
+        judge_model: str = "gpt-6-luna",
         workspace: Optional[Path] = None,
         artifacts_dir: Optional[Path] = None,
         fail_fast: bool = False,
@@ -670,7 +670,7 @@ def generate_csv_template(output_path: Path = None) -> str:
             "expected_response": "4",
             "judge_rubric": "Response contains the number 4",
             "judge_threshold": "7.0",
-            "judge_model": "gpt-4o-mini",
+            "judge_model": "gpt-6-luna",
             "timeout": "60",
             "retries": "0",
             "skip_if": "",
@@ -690,7 +690,7 @@ def generate_csv_template(output_path: Path = None) -> str:
             "expected_response": "",
             "judge_rubric": "File was created successfully",
             "judge_threshold": "7.0",
-            "judge_model": "gpt-4o-mini",
+            "judge_model": "gpt-6-luna",
             "timeout": "60",
             "retries": "0",
             "skip_if": "no_openai_key",
@@ -710,7 +710,7 @@ def generate_csv_template(output_path: Path = None) -> str:
             "expected_response": "",
             "judge_rubric": "",
             "judge_threshold": "7.0",
-            "judge_model": "gpt-4o-mini",
+            "judge_model": "gpt-6-luna",
             "timeout": "120",
             "retries": "0",
             "skip_if": "no_openai_key",

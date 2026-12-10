@@ -54,10 +54,10 @@ class RecipeCreator:
         Initialize the recipe creator.
         
         Args:
-            model: LLM model for generation (default: gpt-4o-mini)
+            model: LLM model for generation (default: gpt-6-luna)
             temperature: LLM temperature for creativity
         """
-        self.model = model or os.getenv("OPENAI_MODEL_NAME", "gpt-4o-mini")
+        self.model = model or os.getenv("OPENAI_MODEL_NAME", "gpt-6-luna")
         self.temperature = temperature
     
     def _get_litellm(self):
@@ -279,7 +279,7 @@ Keywords: "generate image", "create image", "dall-e", "illustration", "draw"
 
 ### Image Analysis (Vision) - Analyzing/Understanding Images
 Keywords: "analyze image", "describe image", "understand image", "what's in the image", "image analysis"
-- Use a regular agent with `llm: gpt-4o-mini` (vision-capable model)
+- Use a regular agent with `llm: gpt-6-luna` (vision-capable model)
 - MUST define `variables:` section with `image_path:` for the input image
 - The image is passed via the `attachments` parameter automatically
 - Action: "Analyze the image at {{image_path}} and describe..."
@@ -294,7 +294,7 @@ agents:
     goal: Analyze the provided image
     backstory: Expert at interpreting visual content
     tools: []
-    llm: gpt-4o-mini
+    llm: gpt-6-luna
 
 steps:
   - agent: analyst
@@ -330,7 +330,7 @@ agents:
     backstory: Expert at extracting and parsing web content
     tools:
       - web_crawl
-    llm: gpt-4o-mini
+    llm: gpt-6-luna
 
 steps:
   - agent: crawler
@@ -395,7 +395,7 @@ BAD: "Use search_web to find {{{{topic}}}}" (variables don't work in actions!)
 - **ALL agents should have `tools: []` by default** - LLMs have knowledge and don't need external tools
 - Only add tools if user EXPLICITLY asks to "save to file", "search the web", or "execute code"
 - **CRITICAL: If an agent has tools assigned, ALWAYS add `tool_choice: required`** to force tool usage
-- llm should be: gpt-4o-mini (default)
+- llm should be: gpt-6-luna (default)
 - Agents should have DISTINCT roles - don't duplicate responsibilities
 
 ## RULE 5: STEPS FORMAT (CRITICAL)
@@ -451,21 +451,21 @@ agents:
     tools:
       - search_web
     tool_choice: required
-    llm: gpt-4o-mini
+    llm: gpt-6-luna
 
   analyst:
     role: Data Analyst
     goal: Analyze and synthesize research findings
     backstory: Expert at identifying patterns, trends, and key insights from raw data.
     tools: []
-    llm: gpt-4o-mini
+    llm: gpt-6-luna
 
   writer:
     role: Technical Writer
     goal: Create clear, well-structured reports
     backstory: Expert at transforming complex information into readable, actionable content.
     tools: []
-    llm: gpt-4o-mini
+    llm: gpt-6-luna
 
 steps:
   - agent: researcher
@@ -540,7 +540,7 @@ metadata:
       - MISTRAL_API_KEY
 
 process: hierarchical
-manager_llm: gpt-4o-mini
+manager_llm: gpt-6-luna
 
 agents:
   extractor:
@@ -556,7 +556,7 @@ agents:
     goal: Analyze extracted document content
     backstory: Expert at analyzing and summarizing document content.
     tools: []
-    llm: gpt-4o-mini
+    llm: gpt-6-luna
 
 steps:
   - agent: extractor
@@ -574,7 +574,7 @@ NOW GENERATE THE RECIPE FOR: "{goal}"
 ⚠️ FINAL CHECKLIST:
 1. **HIERARCHICAL PROCESS (MANDATORY)**: For multi-agent workflows, ALWAYS include at root level:
    - `process: hierarchical`
-   - `manager_llm: gpt-4o-mini`
+   - `manager_llm: gpt-6-luna`
 2. Does the goal involve searching/finding current information? YES → researcher gets search_web
 3. Does the goal mention "save to file"? NO → Do NOT add write_file, approve field, or TAVILY_API_KEY
 4. Do NOT include version, description, author, license fields
@@ -662,7 +662,7 @@ NOW GENERATE THE RECIPE FOR: "{goal}"
                 agent_def['type'] = agent_types[agent_name]
             
             # Add LLM default
-            agent_def['llm'] = 'gpt-4o-mini'
+            agent_def['llm'] = 'gpt-6-luna'
             
             yaml_data['agents'][agent_name] = agent_def
             
@@ -813,7 +813,7 @@ NOW GENERATE THE RECIPE FOR: "{goal}"
 topic: "{goal}"
 
 process: hierarchical
-manager_llm: gpt-4o-mini
+manager_llm: gpt-6-luna
 
 agents:
   assistant:

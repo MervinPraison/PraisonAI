@@ -81,16 +81,16 @@ class OnboardingWizard:
             self.config["api_key"] = api_key
         
         model_defaults = {
-            "openai": "gpt-4o-mini",
+            "openai": "gpt-6-luna",
             "anthropic": "claude-sonnet-5-5",
             "google": "gemini-3.8-flash",
             "ollama": "llama3.2",
-            "litellm": "gpt-4o-mini",
+            "litellm": "gpt-6-luna",
         }
         
         model = Prompt.ask(
             "Model",
-            default=model_defaults.get(self.config["provider"], "gpt-4o-mini"),
+            default=model_defaults.get(self.config["provider"], "gpt-6-luna"),
         )
         self.config["model"] = model
         

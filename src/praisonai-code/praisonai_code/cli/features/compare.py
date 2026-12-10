@@ -346,7 +346,7 @@ class CompareHandler:
         cost = None
         tools_used = []
         error = None
-        model_used = model or "gpt-4o-mini"
+        model_used = model or "gpt-6-luna"
         
         try:
             from praisonaiagents import Agent

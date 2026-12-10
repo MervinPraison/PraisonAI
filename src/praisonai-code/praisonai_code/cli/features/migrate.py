@@ -609,7 +609,7 @@ class CodeConverter:
         agno_replacements = [
             # Convert model parameter to llm
             (r'model\s*=\s*Gemini\s*\([^)]*\)', 'llm="gemini/gemini-3.8-flash"'),
-            (r'model\s*=\s*OpenAI\s*\([^)]*\)', 'llm="gpt-4o-mini"'),
+            (r'model\s*=\s*OpenAI\s*\([^)]*\)', 'llm="gpt-6-luna"'),
             # Convert members to agents
             (r'\bmembers\s*=', 'agents='),
             # Convert Step to Task-like
@@ -918,7 +918,7 @@ class ConfigMigrator:
         }
         
         llm_config = config.get("llm_config", {})
-        model = "gpt-4o-mini"
+        model = "gpt-6-luna"
         if "config_list" in llm_config:
             config_list = llm_config["config_list"]
             if config_list:
@@ -989,7 +989,7 @@ def handle_migrate_command(args) -> None:
     target_format = getattr(args, "to_format", "praisonai")
     use_ai = not getattr(args, "no_ai", False)  # AI is default
     max_retries = getattr(args, "max_retries", 3)
-    llm = getattr(args, "llm", "gpt-4o-mini")
+    llm = getattr(args, "llm", "gpt-6-luna")
     
     if not source:
         console.print("[red]Error: Source file or directory required[/red]")
@@ -1315,8 +1315,8 @@ def add_migrate_parser(subparsers) -> None:
     )
     migrate_parser.add_argument(
         "--llm",
-        default="gpt-4o-mini",
-        help="LLM model for AI migration (default: gpt-4o-mini)",
+        default="gpt-6-luna",
+        help="LLM model for AI migration (default: gpt-6-luna)",
     )
     migrate_parser.set_defaults(func=_migrate_command_wrapper)
 

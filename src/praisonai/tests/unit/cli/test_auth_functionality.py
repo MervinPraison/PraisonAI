@@ -206,13 +206,13 @@ def test_config_schema():
     
     # Test default config
     config = ConfigSchema()
-    assert config.llm.model == "gpt-4o-mini", "Should have default LLM model"
+    assert config.llm.model == "gpt-6-luna", "Should have default LLM model"
     assert config.llm.provider is None, "Should have no default provider"
     
     # Test serialization
     config_dict = config.to_dict()
     assert "llm" in config_dict, "Should serialize LLM section"
-    assert config_dict["llm"]["model"] == "gpt-4o-mini", "Should serialize LLM model"
+    assert config_dict["llm"]["model"] == "gpt-6-luna", "Should serialize LLM model"
     
     # Test deserialization
     test_data = {

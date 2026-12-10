@@ -704,6 +704,6 @@ class SetupHandler(CommandHandler):
             output.print_warning("agents.yaml already exists, skipping creation")
             return
         
-        agents_file.write_text(AGENTS_TEMPLATE.replace("gpt-4o-mini", model))
+        agents_file.write_text(AGENTS_TEMPLATE.replace("gpt-6-luna", model))
         output.print_success(f"Starter agents.yaml created at {agents_file}")
         output.console.print("Run [cyan]praisonai workflow run --file agents.yaml[/cyan] to test it")

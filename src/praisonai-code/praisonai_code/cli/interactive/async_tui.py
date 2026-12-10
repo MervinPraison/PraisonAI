@@ -148,7 +148,7 @@ class ReviewDiffError(RuntimeError):
 @dataclass
 class AsyncTUIConfig:
     """Configuration for the Async TUI application."""
-    model: str = "gpt-4o-mini"
+    model: str = "gpt-6-luna"
     show_logo: bool = True
     show_status_bar: bool = True
     session_id: Optional[str] = None
@@ -2056,7 +2056,7 @@ Example: /handoff code "refactor the auth module" """
         except Exception:  # noqa: BLE001
             return None
         # Same default ``_get_context_manager`` builds the budgeter with.
-        return resolved_model_limit(self.config.model or "gpt-4o-mini")
+        return resolved_model_limit(self.config.model or "gpt-6-luna")
 
     def _refresh_usage_status(self) -> None:
         """Recompute the context-window / cost readout shown in the status bar.
@@ -2140,7 +2140,7 @@ Example: /handoff code "refactor the auth module" """
             from praisonai_code.cli.features.context_manager import ContextManagerHandler
 
             mgr = ContextManagerHandler(
-                model=current_model or "gpt-4o-mini",
+                model=current_model or "gpt-6-luna",
                 session_id=self.session_id or "",
                 agent_name="praisonai-code",
             )
@@ -3200,7 +3200,7 @@ Example: /handoff code "refactor the auth module" """
 
 
 def start_async_tui(
-    model: str = "gpt-4o-mini",
+    model: str = "gpt-6-luna",
     show_logo: bool = True,
     **kwargs
 ) -> None:

@@ -19,10 +19,10 @@ from praisonai_code.ship.review import EFFORTS, normalize_effort
 
 _MODEL_SAFE_RE = re.compile(r"^[A-Za-z0-9._:/@-]{1,128}$")
 _PROVIDER_DEFAULTS: Tuple[Tuple[str, str], ...] = (
-    ("OPENAI_API_KEY", "gpt-4o-mini"),
+    ("OPENAI_API_KEY", "gpt-6-luna"),
     ("ANTHROPIC_API_KEY", "claude-sonnet-5-5"),
     ("GEMINI_API_KEY", "gemini/gemini-3.8-flash"),
-    ("OPENROUTER_API_KEY", "openrouter/openai/gpt-4o-mini"),
+    ("OPENROUTER_API_KEY", "openrouter/openai/gpt-6-luna"),
 )
 _API_KEY_VARS: Tuple[str, ...] = tuple(k for k, _ in _PROVIDER_DEFAULTS)
 _PROVIDER_MODEL_MAP: Dict[str, str] = dict(_PROVIDER_DEFAULTS)
@@ -332,7 +332,7 @@ class InitResult:
     created: List[str] = field(default_factory=list)
     would_create: List[str] = field(default_factory=list)
     kept: List[str] = field(default_factory=list)
-    model: str = "gpt-4o-mini"
+    model: str = "gpt-6-luna"
     readiness: ReadinessReport = field(default_factory=ReadinessReport)
     github_secrets: List[str] = field(default_factory=list)
     github_vars: Dict[str, str] = field(default_factory=dict)
@@ -344,7 +344,7 @@ def default_model_for_env(env: Mapping[str, str]) -> str:
     for var, model in _PROVIDER_DEFAULTS:
         if (env.get(var) or "").strip():
             return model
-    return "gpt-4o-mini"
+    return "gpt-6-luna"
 
 
 def _secret_var_for_model(model: str, env: Mapping[str, str]) -> Tuple[Optional[str], Optional[str]]:
