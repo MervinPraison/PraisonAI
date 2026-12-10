@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### New
+- `praisonai-train from-docs FILES... --out data.jsonl --format qa|sft [--model M]` turns PDF, text, Markdown and HTML files into Q&A training rows with any OpenAI-compatible model (local Ollama by default). Answers not found in the document are dropped. `qa` writes Alpaca rows and `sft` writes chat rows; both load directly in `praisonai-train llm`. A `.meta.json` file records the run. PDFs need `pip install 'praisonai-train[docs]'`.
+
 ## 0.2.16 (10 Dec 2026)
 
 ### Changes
