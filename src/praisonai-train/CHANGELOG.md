@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Fixes
+- `praisonai-train llm --dry-run` checks `reward_funcs` in GRPO and RLOO configs. It reports missing rewards, unknown built-ins and malformed paths. Custom modules load only when training starts (#7341).
+
 ### New
 - `task: decision` trains Unsloth decision models (`FastDecisionModel` + `DecisionTrainer`, CUDA and Apple Silicon): rows of `state`, `questions` (`choice`, `noul` yes/no, `score`) and `gold`. Gold answers are checked against their questions before the model loads, with the row number. Held-out rows score the base and tuned models and calibrate the confidences; `eval.json` has both.
 
