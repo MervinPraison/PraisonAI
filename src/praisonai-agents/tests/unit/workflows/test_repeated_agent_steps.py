@@ -4,7 +4,9 @@ from praisonaiagents.agent.agent import Agent
 from praisonaiagents.workflows import Workflow
 
 
-def test_workflow_reuses_agent_after_another_step(monkeypatch):
+def test_workflow_reuses_agent_after_another_step(monkeypatch, tmp_path):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
     calls = []
 
     def chat(self, prompt, *args, **kwargs):
@@ -17,4 +19,3 @@ def test_workflow_reuses_agent_after_another_step(monkeypatch):
     result = Workflow(steps=[writer, editor, writer]).start("bees")
     assert result["status"] == "completed"
     assert calls == ["writer", "editor", "writer"]
-
