@@ -57,7 +57,7 @@ class RecipeCreator:
             model: LLM model for generation (default: gpt-6-luna)
             temperature: LLM temperature for creativity
         """
-        self.model = model or os.getenv("OPENAI_MODEL_NAME", "gpt-6-luna")
+        self.model = model or os.getenv("OPENAI_MODEL_NAME") or "gpt-6-luna"
         self.temperature = temperature
     
     def _get_litellm(self):
@@ -587,12 +587,27 @@ NOW GENERATE THE RECIPE FOR: "{goal}"
 """
         
         try:
-            response = litellm.completion(
-                model=self.model,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=self.temperature,
-                max_tokens=2000,
+            from praisonaiagents.llm.model_capabilities import (
+                is_gpt6_luna_model,
+                is_reasoning_model,
             )
+
+            completion_kwargs: Dict[str, Any] = {
+                "model": self.model,
+                "messages": [{"role": "user", "content": prompt}],
+            }
+            if is_gpt6_luna_model(self.model):
+                completion_kwargs["temperature"] = self.temperature
+                completion_kwargs["reasoning_effort"] = "none"
+                completion_kwargs["allowed_openai_params"] = ["reasoning_effort"]
+                completion_kwargs["max_completion_tokens"] = 2000
+            elif is_reasoning_model(self.model):
+                completion_kwargs["max_completion_tokens"] = 2000
+            else:
+                completion_kwargs["temperature"] = self.temperature
+                completion_kwargs["max_tokens"] = 2000
+
+            response = litellm.completion(**completion_kwargs)
             
             yaml_content = response.choices[0].message.content or ""
             

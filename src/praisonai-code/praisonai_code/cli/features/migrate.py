@@ -605,11 +605,33 @@ class CodeConverter:
                 converted = re.sub(pattern, replacement, converted)
                 imports_to_add.add("from praisonaiagents import AgentTeam")
         
+        def _agno_model_replacer(default_model: str, prefix: str = ""):
+            def _replace(match):
+                args = match.group(1) or ""
+                id_match = re.search(r'\b(?:id|model)\s*=\s*([\'"])([^\'"]+)\1', args)
+                if not id_match:
+                    id_match = re.match(r'^\s*([\'"])([^\'"]+)\1', args)
+                if id_match:
+                    model_id = id_match.group(2).strip()
+                    if model_id:
+                        if prefix and "/" not in model_id:
+                            model_id = f"{prefix}{model_id}"
+                        escaped = model_id.replace('"', '\\"')
+                        return f'llm="{escaped}"'
+                return f'llm="{default_model}"'
+            return _replace
+
         # Convert Agno-specific patterns
         agno_replacements = [
-            # Convert model parameter to llm
-            (r'model\s*=\s*Gemini\s*\([^)]*\)', 'llm="gemini/gemini-3.8-flash"'),
-            (r'model\s*=\s*OpenAI\s*\([^)]*\)', 'llm="gpt-6-luna"'),
+            # Convert model parameter to llm, preserving explicit model IDs when configured
+            (
+                r'model\s*=\s*Gemini\s*\(([^()]*(?:\([^()]*\)[^()]*)*)\)',
+                _agno_model_replacer("gemini/gemini-3.8-flash", prefix="gemini/"),
+            ),
+            (
+                r'model\s*=\s*OpenAI(?:Chat)?\s*\(([^()]*(?:\([^()]*\)[^()]*)*)\)',
+                _agno_model_replacer("gpt-6-luna"),
+            ),
             # Convert members to agents
             (r'\bmembers\s*=', 'agents='),
             # Convert Step to Task-like
@@ -917,12 +939,15 @@ class ConfigMigrator:
             "steps": [],
         }
         
-        llm_config = config.get("llm_config", {})
+        llm_config = config.get("llm_config") or {}
         model = "gpt-6-luna"
-        if "config_list" in llm_config:
-            config_list = llm_config["config_list"]
-            if config_list:
-                model = config_list[0].get("model", model)
+        config_list = (
+            llm_config.get("config_list")
+            if isinstance(llm_config, dict) and llm_config.get("config_list")
+            else config.get("config_list")
+        )
+        if config_list and isinstance(config_list[0], dict):
+            model = config_list[0].get("model") or model
         
         for agent in config.get("agents", []):
             result["agents"].append({
