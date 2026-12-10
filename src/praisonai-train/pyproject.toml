@@ -85,9 +85,12 @@ audio = [
     "soundfile>=0.12.1",
     "scipy>=1.10",
 ]
-# `task: reranker`: CrossEncoder + CrossEncoderTrainer from sentence-transformers.
+# `task: reranker`: 6.3 fixes one-result evaluations and counts missed positives.
 reranker = [
-    "praisonai-train[embedding]",
+    "sentence-transformers>=6.3.0",
+    "datasets>=3.4.1",
+    # Transformers 5.17 (Unsloth's supported version) requires this for adapters.
+    "peft>=0.19.1",
 ]
 # `task: image`: LoRA for text-to-image diffusion models (diffusers + peft;
 # unsloth has no image generation, so this extra does not pull [llm]).
