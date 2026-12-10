@@ -12,6 +12,7 @@ Tests core tool search components including:
 import pytest
 from praisonaiagents.tools.tool_search import (
     ToolSearchConfig, classify_tools, search_catalog, bridge_tool_schemas,
+    BM25ToolSearcher,
     assemble_tool_defs, dispatch_tool_search, dispatch_tool_describe,
     resolve_underlying_call, PRAISONAI_CORE_TOOLS,
     estimate_tool_schema_tokens, should_defer_tools
@@ -166,6 +167,70 @@ class TestBM25Search:
         results = search_catalog(deferrable_tools, "stock", limit=10)
         assert len(results) >= 1
         assert any("stock_tool" in r["name"] for r in results)
+
+    def test_search_non_latin_descriptions(self):
+        """Queries in Korean, Japanese, Chinese or accented Latin find their tools."""
+        deferrable_tools = [
+            {"type": "function", "function": {
+                "name": "get_weather",
+                "description": "도시의 현재 날씨와 기온을 조회합니다",
+            }},
+            {"type": "function", "function": {
+                "name": "get_exchange_rate",
+                "description": "두 통화 사이의 환율을 조회합니다",
+            }},
+            {"type": "function", "function": {
+                "name": "translate_text",
+                "description": "文章を別の言語に翻訳します",
+            }},
+            {"type": "function", "function": {
+                "name": "summarize_document",
+                "description": "生成文档的简短摘要",
+            }},
+            {"type": "function", "function": {
+                "name": "book_table",
+                "description": "Réserver une table au café",
+            }},
+        ]
+
+        cases = {
+            "서울 날씨 알려줘": "get_weather",
+            "원화 달러 환율": "get_exchange_rate",
+            "英語に翻訳したい": "translate_text",
+            "总结这个文档": "summarize_document",
+            "réserver café": "book_table",
+            "re\u0301server cafe\u0301": "book_table",
+        }
+        for query, expected in cases.items():
+            results = search_catalog(deferrable_tools, query, limit=5)
+            assert results, query
+            assert results[0]["name"] == expected, (query, results)
+
+    def test_substring_fallback_normalizes_accents(self):
+        tools = [{"function": {"name": "book_table", "description": "Réserver au café"}}]
+        assert [item["name"] for item in search_catalog(tools, "fe\u0301")] == ["book_table"]
+
+    def test_common_bigrams_do_not_mask_distinctive_terms(self):
+        tools = [
+            {"function": {"name": name, "description": f"{noun} 조회합니다"}}
+            for name, noun in [("exchange", "환율을"), ("weather", "날씨를"), ("news", "뉴스를")]
+        ]
+        assert search_catalog(tools, "weather 조회합니다")[0]["name"] == "weather"
+
+    def test_ranks_words_in_tool_names_alongside_description_matches(self):
+        tools = [
+            {"function": {"name": "mcp_weather", "description": "Current conditions"}},
+            {"function": {"name": "mcp_news", "description": "Weather-related news"}},
+        ]
+        assert {item["name"] for item in search_catalog(tools, "weather")} == {"mcp_weather", "mcp_news"}
+        assert [item["name"] for item in search_catalog(tools, "mcp_weather", 1)] == ["mcp_weather"]
+
+    def test_tokenize_keeps_ascii_behaviour(self):
+        """ASCII text still splits on non-word characters, lowercased."""
+        searcher = BM25ToolSearcher([])
+        assert searcher._tokenize("Get-Weather data_v2, NOW!") == [
+            "get", "weather", "data_v2", "now",
+        ]
 
 class TestBridgeTools:
     """Test bridge tool schemas and assembly."""

@@ -1797,7 +1797,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:4194",
+        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:4196",
         "resolved_class": "ChatMixin"
       },
       "ts_only": [
@@ -1876,7 +1876,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1009",
+        "location": "src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1008",
         "resolved_class": "ExecutionMixin"
       },
       "ts_only": [
@@ -3786,7 +3786,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/handoff.py:401",
+        "location": "src/praisonai-agents/praisonaiagents/agent/handoff.py:422",
         "resolved_class": "Handoff"
       },
       "ts_only": [
@@ -3923,8 +3923,8 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "ctor_location": "src/praisonai-ts/src/agent/handoff.ts:759",
-        "location": "src/praisonai-ts/src/agent/handoff.ts:505",
+        "ctor_location": "src/praisonai-ts/src/agent/handoff.ts:764",
+        "location": "src/praisonai-ts/src/agent/handoff.ts:510",
         "options_parameters": [
           "config"
         ]

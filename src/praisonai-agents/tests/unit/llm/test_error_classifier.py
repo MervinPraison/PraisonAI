@@ -5,10 +5,19 @@ Tests error categorization, retry logic, and delay calculation.
 """
 
 import pytest
+
+from praisonaiagents.errors import LLMError
 from praisonaiagents.llm.error_classifier import (
-    ErrorCategory, classify_error, should_retry, get_retry_delay,
+    ErrorCategory, classify_error, classify_llm_error, should_retry, get_retry_delay,
     extract_retry_after, get_error_context
 )
+
+
+def test_structured_rate_limit_category_still_drives_retry():
+    error = LLMError("Model failure", error_category="rate_limit", run_id="fixed")
+    classification = classify_llm_error(error, provider="openai", model="gpt-4o-mini")
+    assert classification.error_category == "rate_limit"
+    assert classification.is_retryable is True
 
 
 class TestErrorClassification:

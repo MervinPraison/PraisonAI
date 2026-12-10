@@ -26,14 +26,15 @@ Config keys (defaults in DEFAULTS):
   model_name            diffusers pipeline id or folder (``model`` also works)
   dataset               hub id, data file or image folder; ``max_samples`` caps rows
   image_column, caption_column, instance_prompt   see Data above
-  image_family          sd | sd1 | sd2 | sdxl | sd3 | flux | qwen-image | pixart
-                        (= pixart-sigma) | pixart-alpha (or a pipeline class name)
+  image_family          sd | sd1 | sd2 | sdxl | sd3 | flux | qwen-image |
+                        qwen-image-2.1 | z-image | pixart (= pixart-sigma) |
+                        pixart-alpha (or a pipeline class name)
   max_sequence_length   text tokens for Flux / Qwen-Image / PixArt prompts
                         (default: the pipeline's own)
   train_guidance_scale  Flux guidance-distilled checkpoints (dev): the guidance
                         embedding value while training (default 3.5)
   resolution            square training size in pixels (Flux / Qwen-Image: a
-                        multiple of 16, their latents are packed 2x2)
+                        multiple of 16, their latents are packed 2x2; Qwen-Image-2.1: 32)
   center_crop           centre crop after resizing (False: random crop)
   random_flip           horizontal flip half of the time (on the cached latent
                         when cache_latents is on)
@@ -83,7 +84,7 @@ DEFAULTS = {
     "learning_rate": 1e-4, "max_grad_norm": 1.0, "seed": 3407,
     "lora_r": 16, "lora_alpha": 16, "lora_dropout": 0.0,
     "gradient_checkpointing": False, "mixed_precision": "no",
-    "eval_size": 0.1, "eval_num_prompts": 4, "eval_inference_steps": 25,
+    "eval_size": 0.1, "eval_num_prompts": 4,
     "output_dir": "outputs", "logging_steps": 10,
 }
 
@@ -296,6 +297,7 @@ class ImageTrainer:
         self.adapter = adapters.adapter_for(
             "" if cfg.get("image_family") else adapters.pipeline_class_name(cfg["model_name"]),
             cfg.get("image_family"), cfg)
+        adapters.require_pipeline_class(self.adapter)
         dtype = {"fp16": torch.float16, "bf16": torch.bfloat16}.get(
             cfg["mixed_precision"], torch.float32)
         pipe = DiffusionPipeline.from_pretrained(cfg["model_name"], torch_dtype=dtype,
@@ -346,13 +348,14 @@ class ImageTrainer:
         import torch
         cfg, pipe, ad = self.config, self.pipe, self.adapter
         res = int(cfg["resolution"])
-        pixels = [to_pixels(img, res, bool(cfg["center_crop"]), rng) for img, _ in recs]
-        bs = max(1, int(cfg["train_batch_size"]))
+        crop, bs = bool(cfg["center_crop"]), max(1, int(cfg["train_batch_size"]))
         with torch.no_grad():
-            if cfg["cache_latents"]:
-                pixels = [lat for i in range(0, len(pixels), bs)
-                          for lat in ad.to_latents(pipe, torch.stack(pixels[i:i + bs])
-                                                   ).unsqueeze(1).cpu()]
+            if cfg["cache_latents"]:  # a batch at a time: never every full-size pixel tensor
+                pixels = [lat for i in range(0, len(recs), bs) for lat in ad.to_latents(
+                    pipe, torch.stack([to_pixels(img, res, crop, rng) for img, _ in recs[i:i + bs]])
+                ).unsqueeze(1).cpu()]
+            else:
+                pixels = [to_pixels(img, res, crop, rng) for img, _ in recs]
             caps = sorted({c for _, c in recs})
             conds: Dict[str, dict] = {}
             for i in range(0, len(caps), bs):
@@ -429,7 +432,7 @@ class ImageTrainer:
         if not prompts:
             return []
         cfg = self.config
-        kw = {"num_inference_steps": int(cfg["eval_inference_steps"]),
+        kw = {"num_inference_steps": int(cfg.get("eval_inference_steps") or self.adapter.eval_steps),
               "height": int(cfg["resolution"]), "width": int(cfg["resolution"])}
         kw.update(self.adapter.sample_kwargs)
         if cfg.get("eval_guidance_scale") is not None:
@@ -489,6 +492,8 @@ class ImageTrainer:
         report["tuned"] = tl.run("tuned_eval", evaluate("tuned"))
         tl.run("save", lambda: self.save_lora(out))
         common.write_report(out, report)
+        from praisonai_train.train import model_card
+        model_card.write(out, {"task": "image", **cfg}, report, common.hub_repo(cfg) or out)
         common.print_report(report, ("denoise_loss", "clip_score", "subject_fidelity"))
         tl.run("report", lambda: report)
         return common.finish(tl, cfg)

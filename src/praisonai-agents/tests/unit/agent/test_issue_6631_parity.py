@@ -137,6 +137,46 @@ def test_custom_llm_cancellation_during_rate_limit_wait(scripted, monkeypatch, t
     assert not calls
 
 
+@pytest.mark.parametrize("autonomy", [False, {"mode": "iterative", "max_iterations": 3}])
+def test_background_cancel_reaches_agent_start(scripted, monkeypatch, tmp_path, autonomy):
+    from praisonaiagents.background.runner import BackgroundRunner
+    from praisonaiagents.background.task import TaskStatus
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    calls = scripted([_resp("cancelled runs should not send a request")])
+    entered = Event()
+    release = Event()
+
+    def acquire():
+        entered.set()
+        assert release.wait(5)
+
+    async def acquire_async():
+        await asyncio.to_thread(acquire)
+
+    agent = Agent(
+        instructions="Answer", model=LLM, output="silent", rules=False, autonomy=autonomy,
+        execution=ExecutionConfig(
+            rate_limiter=Mock(acquire=acquire, acquire_async=acquire_async),
+            context_compaction=False,
+        ),
+    )
+
+    async def scenario():
+        runner = BackgroundRunner()
+        task = await runner.submit_agent(agent, "go")
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            assert await runner.cancel_task(task.id)
+            assert task.status == TaskStatus.CANCELLED
+        finally:
+            release.set()
+
+    asyncio.run(scenario())
+    assert not calls
+
+
 @pytest.mark.parametrize("cancel_fallback", [False, True])
 def test_custom_llm_streaming_fallback_respects_cancellation(
     scripted, monkeypatch, tmp_path, cancel_fallback,

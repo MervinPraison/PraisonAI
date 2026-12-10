@@ -201,16 +201,6 @@ def print_report(report: Mapping, metrics: Sequence[str]) -> None:
             print(f"{key}: {base.get(key, float('nan')):.4f} -> {tuned[key]:.4f}")
 
 
-def push_if_asked(model, config: Mapping) -> None:
-    if config.get("hf_model_name") or config.get("push_to_hub"):
-        repo = config.get("hf_model_name") or config.get("hub_model_id")
-        if repo:
-            model.push_to_hub(repo, private=bool(config.get("hf_private", True)),
-                              token=config.get("hf_token") or None)
-        else:
-            logger.warning("push_to_hub is set but no hf_model_name/hub_model_id; not pushed.")
-
-
 # -- the run timeline (see timeline.py) ------------------------------------
 def open_timeline(config: Mapping):
     """The run's :class:`~praisonai_train.train.timeline.Timeline` in ``output_dir``."""
@@ -251,11 +241,15 @@ def hub_repo(config: Mapping) -> Optional[str]:
 
 
 def push_folder(out: str, repo: str, config: Mapping) -> dict:
-    """Upload the saved model folder ``out`` (weights, tokenizer, eval.json) to ``repo``."""
+    """Upload ``out`` to ``repo``; refused on personal info, card/configs sent scrubbed (_privacy)."""
+    from praisonai_train import _privacy
+    staged = _privacy.check_folder(out, config)
     from huggingface_hub import HfApi
     api = HfApi(token=config.get("hf_token") or None)
     api.create_repo(repo, private=bool(config.get("hf_private", True)), exist_ok=True)
-    api.upload_folder(repo_id=repo, folder_path=out)
+    api.upload_folder(repo_id=repo, folder_path=out, ignore_patterns=[*staged, *_privacy.NEVER_PUSHED])
+    for name, data in staged.items():
+        api.upload_file(path_or_fileobj=data, path_in_repo=name, repo_id=repo)
     return {"repo": repo}
 
 

@@ -59,8 +59,10 @@ def train_serve(
     mtp_draft: bool = typer.Option(
         True, "--mtp-draft/--no-mtp-draft",
         help="Use the stock MTP drafter (auto: on if the family supports it)"),
-    spec_draft_n_max: int = typer.Option(
-        2, "--spec-draft-n-max", help="Max tokens the MTP drafter proposes per step"),
+    spec_draft_n_max: Optional[int] = typer.Option(
+        None, "--spec-draft-n-max",
+        help="Max tokens the MTP drafter proposes per step (default: 3 for Qwen4 on one "
+             "GPU, else 2; use 2 on CPU/Apple Silicon, 1 across several GPUs)"),
     port: int = typer.Option(8080, "--port", help="Port for llama-server"),
     ngl: int = typer.Option(99, "--ngl", help="Number of layers to offload to GPU"),
     benchmark: bool = typer.Option(
@@ -115,6 +117,9 @@ def train_serve(
         import yaml
         cfg = yaml.safe_load(Path(config).read_text()) or {}
     model_name = _recover_model_name(cfg, base_model, model_dir_path)
+
+    if spec_draft_n_max is None:
+        spec_draft_n_max = _mtp.default_draft_n_max(model_name)
 
     # ---- Decide on the MTP drafter -------------------------------------- #
     draft_path: Optional[Path] = None

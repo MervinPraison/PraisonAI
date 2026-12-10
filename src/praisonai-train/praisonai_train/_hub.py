@@ -109,3 +109,80 @@ def hf_push_errors(repo):
         yield
     except HfHubHTTPError as exc:
         raise_hf_push_error(exc, repo)
+
+
+def push_card(folder, repo):
+    """Upload ``folder/README.md`` (the run's model card) to ``repo``.
+
+    unsloth's merged / GGUF pushes upload a README of their own; this puts
+    the run's card over it. False when there is no card to send."""
+    path = os.path.join(str(folder or ""), "README.md")
+    if not repo or not os.path.isfile(path):
+        return False
+    from praisonai_train import _privacy
+    with open(path, encoding="utf-8") as fh:
+        card = _privacy.scrub(fh.read()).encode()
+    from huggingface_hub import HfApi
+    with hf_push_errors(repo):
+        HfApi(token=os.getenv("HF_TOKEN")).upload_file(
+            path_or_fileobj=card, path_in_repo="README.md", repo_id=repo)
+    return True
+
+
+def push_merged(model, saver, repo, config, **save_kw):
+    """unsloth's merged weights, saved to a temp folder beside the run, checked
+    and scrubbed (see _privacy), then uploaded by us instead of push_to_hub_merged."""
+    import tempfile
+    from pathlib import Path
+    from praisonai_train.train._st_common import push_folder
+    base = config.get("output_dir") or "."
+    os.makedirs(base, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=os.path.abspath(base)) as tmp, hf_push_errors(repo):
+        # Keep both Unsloth's merge and its optional quantized sibling inside staging.
+        target = Path(tmp) / "model"
+        target.mkdir()
+        model.save_pretrained_merged(str(target), saver, **save_kw)
+        siblings = sorted(path for path in target.parent.glob("model-*") if path.is_dir())
+        if len(siblings) > 1:
+            names = ", ".join(path.name for path in siblings)
+            raise RuntimeError(f"Unsloth produced multiple merged export candidates: {names}")
+        folder = siblings[0] if siblings else target
+        push_folder(str(folder), repo, {**config, "hf_private": _is_private(config.get("hf_private"))})
+
+
+def upload_ggufs(paths, repo, config):
+    """Upload GGUF files (metadata checked) and a Modelfile (scrubbed) to ``repo``."""
+    from praisonai_train import _privacy
+    for path in [p for p in paths if p.endswith(".gguf")]:
+        _privacy.check_gguf(path, config)
+    from huggingface_hub import HfApi  # Hub errors reach the caller as HfHubHTTPError
+    api = HfApi(token=config.get("hf_token") or os.getenv("HF_TOKEN"))
+    api.create_repo(repo, private=_is_private(config.get("hf_private")), exist_ok=True)
+    for path in paths:
+        body = path
+        if not path.endswith(".gguf"):
+            with open(path, encoding="utf-8") as fh:
+                body = _privacy.scrub(fh.read()).encode()
+        api.upload_file(path_or_fileobj=body, path_in_repo=os.path.basename(path), repo_id=repo,
+                        commit_message=config.get("commit_message") or "Upload GGUF")
+
+
+def push_gguf(model, saver, repo, config, **save_kw):
+    """unsloth's GGUF export staged under output_dir, pushed by upload_ggufs (not push_to_hub_gguf)."""
+    import tempfile
+    base = config.get("output_dir") or "."
+    os.makedirs(base, exist_ok=True)
+    tmp = tempfile.mkdtemp(dir=base)
+    try:
+        from praisonai_train._uv_env import gguf_export_environment
+        with gguf_export_environment():
+            model.save_pretrained_gguf(tmp, saver, **save_kw)
+        found = [os.path.join(d, f) for d in (tmp, f"{tmp}_gguf") if os.path.isdir(d) for f in sorted(
+            os.listdir(d)) if (f.endswith(".gguf") and "intermediate" not in f) or f == "Modelfile"]
+        if not any(p.endswith(".gguf") for p in found):
+            raise RuntimeError("GGUF export finished but no .gguf was found to push.")
+        with hf_push_errors(repo):
+            upload_ggufs(found, repo, config)
+    finally:
+        for d in (tmp, f"{tmp}_gguf"):
+            shutil.rmtree(d, ignore_errors=True)

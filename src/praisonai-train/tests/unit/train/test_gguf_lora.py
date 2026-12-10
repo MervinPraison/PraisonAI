@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from praisonai_train import preflight
 from praisonai_train.train import _export_preflight as pre
 from praisonai_train.train.llm import model_compat
 from praisonai_train.train.llm.trainer import TrainModel
@@ -58,7 +59,8 @@ def test_gguf_on_mlx_is_refused():
         model_compat.gguf_load_kwargs({"gguf_file": "m.gguf"}, _flag, backend="mlx")
 
 
-def test_prepare_model_hands_the_gguf_file_to_from_pretrained(monkeypatch):
+@pytest.mark.parametrize("installed", [None, "0.9.0", "0.10.0"])
+def test_prepare_model_checks_gguf_and_passes_the_file_to_the_loader(monkeypatch, installed):
     seen = {}
 
     class Stop(Exception):
@@ -74,6 +76,12 @@ def test_prepare_model_hands_the_gguf_file_to_from_pretrained(monkeypatch):
     tm.config = {"model_name": "unsloth/Qwen3-0.6B-GGUF", "max_seq_length": 512,
                  "gguf_file": "Qwen3-0.6B-Q8_0.gguf", "gguf_packed": True}
     monkeypatch.setattr(tm, "_resolve_loader", lambda: Loader, raising=False)
+    monkeypatch.setattr(preflight, "installed_version", lambda package: installed)
+    if installed != "0.10.0":
+        with pytest.raises(ImportError, match=r"gguf>=0\.10\.0"):
+            tm.prepare_model()
+        assert seen == {}
+        return
     with pytest.raises(Stop):
         tm.prepare_model()
     assert seen["gguf_file"] == "Qwen3-0.6B-Q8_0.gguf"
@@ -124,11 +132,30 @@ def test_lora_export_writes_the_adapter_not_a_merge(tmp_path, monkeypatch):
     assert tm.model.calls == [("save", str(tmp_path / "out"), "f16", "lora")]
 
 
+def test_lora_export_runs_with_virtual_env_set_for_uv(tmp_path, monkeypatch):
+    """unsloth's `uv pip install` needs VIRTUAL_ENV; it is set only during the export."""
+    import sys
+    monkeypatch.setattr(pre, "memory_info", lambda: pre.MemoryInfo("host"))
+    monkeypatch.delenv("VIRTUAL_ENV", raising=False)
+    monkeypatch.setattr(sys, "prefix", "/envs/train")
+    monkeypatch.setattr(sys, "base_prefix", "/usr")
+    seen = []
+    tm = _trainer(tmp_path)
+    orig = tm.model.save_pretrained_gguf
+    tm.model.save_pretrained_gguf = lambda *a, **k: (seen.append(os.environ.get("VIRTUAL_ENV")),
+                                                   orig(*a, **k))[1]
+    tm.save_model_gguf()
+    assert seen == ["/envs/train"] and "VIRTUAL_ENV" not in os.environ
+
+
 def test_lora_push_uses_unsloths_lora_route(tmp_path, monkeypatch):
     tm = _trainer(tmp_path, hf_model_name="me/adapter-gguf", quantization_method="q8_0")
-    monkeypatch.setattr(tm, "hub_push_kwargs", lambda: {}, raising=False)
+    from praisonai_train import _hub
+    pushed = []  # unsloth's LoRA route, saved here and pushed through the privacy guard
+    monkeypatch.setattr(_hub, "push_gguf", lambda model, saver, repo, cfg, **kw: pushed.append(
+        (repo, kw["quantization_method"], kw["save_method"])))
     tm.push_model_gguf()
-    assert tm.model.calls == [("push", "me/adapter-gguf", "q8_0", "lora")]
+    assert pushed == [("me/adapter-gguf", "q8_0", "lora")]
 
 
 @pytest.mark.parametrize("quant", ["q4_k_m", "iq2_xxs"])

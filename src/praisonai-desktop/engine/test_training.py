@@ -1046,6 +1046,20 @@ class TrainForm(unittest.TestCase):
         self.assertFalse(disabled, "reward is not selectable")
         self.assertNotIn("not available", label)
 
+    def test_rloo_and_distill_can_be_chosen(self):
+        options = {v: (label, disabled) for v, label, disabled in _method_options()}
+        for name in ("rloo", "distill"):
+            self.assertIn(name, options)
+            self.assertFalse(options[name][1], f"{name} is not selectable")
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_teacher_model_reaches_the_config_only_when_filled(self):
+        config = _train_config(dict(self.BASE, method="distill", teacher_model="org/teacher"))
+        self.assertEqual(config["teacher_model"], "org/teacher")
+        self.assertNotIn("teacher_model", _train_config(self.BASE))
+        # a value left in the hidden field does not leak into another method
+        self.assertNotIn("teacher_model", _train_config(dict(self.BASE, teacher_model="x")))
+
     @unittest.skipUnless(shutil.which("node"), "node is not installed")
     def test_fp8_toggle_reaches_the_config_as_the_only_precision(self):
         config = _train_config(dict(self.BASE, load_in_fp8="true"))
@@ -1057,6 +1071,58 @@ class TrainForm(unittest.TestCase):
         config = _train_config(dict(self.BASE, load_in_fp8="false"))
         self.assertNotIn("load_in_fp8", config)
         self.assertIs(config["load_in_4bit"], True)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_fp4_formats_stay_strings_and_are_the_only_precision(self):
+        for fmt in ("nvfp4", "mxfp4"):
+            config = _train_config(dict(self.BASE, load_in_4bit=fmt))
+            self.assertEqual(config["load_in_4bit"], fmt)
+            self.assertNotIn("load_in_fp8", config)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_fp8_block_keeps_its_name_and_turns_4bit_off(self):
+        config = _train_config(dict(self.BASE, load_in_fp8="block"))
+        self.assertEqual(config["load_in_fp8"], "block")
+        self.assertIs(config["load_in_4bit"], False)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_float8_training_turns_4bit_off_and_keeps_the_recipe(self):
+        config = _train_config(dict(self.BASE, float8_training="true"))
+        self.assertIs(config["float8_training"], True)
+        self.assertIs(config["load_in_4bit"], False)
+        config = _train_config(dict(self.BASE, float8_training="int8_lora"))
+        self.assertEqual(config["float8_training"], "int8_lora")
+        self.assertIs(config["load_in_4bit"], False)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_float8_and_offload_are_omitted_when_empty(self):
+        config = _train_config(dict(self.BASE, float8_training="", offload_layers=""))
+        self.assertNotIn("float8_training", config)
+        self.assertNotIn("offload_layers", config)
+        self.assertIs(config["load_in_4bit"], True)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_offload_auto_reaches_the_config(self):
+        config = _train_config(dict(self.BASE, offload_layers="auto"))
+        self.assertEqual(config["offload_layers"], "auto")
+        self.assertIs(config["load_in_4bit"], True)
+
+    def test_every_unsloth_optimiser_is_offered(self):
+        src = UI.read_text(encoding="utf-8")
+        block = src[src.index('id="tOptim"'):]
+        block = block[:block.index("</select>")]
+        for name in ("muon", "muon_8bit", "adamw_4bit_unsloth"):
+            self.assertIn(f'value="{name}"', block)
+
+    def test_precision_selects_offer_the_new_formats(self):
+        src = UI.read_text(encoding="utf-8")
+        for select, values in (("tQuant", ("nvfp4", "mxfp4")), ("tFp8", ("block",)),
+                               ("tFloat8", ("true", "int8_lora")), ("tOffload", ("auto",))):
+            self.assertIn(f'id="{select}"', src)
+            block = src[src.index(f'id="{select}"'):]
+            block = block[:block.index("</select>")]
+            for v in values:
+                self.assertIn(f'value="{v}"', block)
 
 
 if __name__ == "__main__":

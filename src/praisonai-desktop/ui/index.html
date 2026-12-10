@@ -602,10 +602,16 @@ body.studio .inner.studio-wrap{max-width:52rem}
                 <option value="orpo">ORPO — odds-ratio preference</option>
                 <option value="kto">KTO — binary preference</option>
                 <option value="grpo">GRPO — reward-model-free RL</option>
+                <option value="rloo">RLOO — REINFORCE leave-one-out RL</option>
+                <option value="distill">Distill — learn from a teacher model</option>
                 <option value="reward">Reward — train a reward model (scores answers)</option>
                 <option value="cpo">CPO — contrastive preference</option>
               </select>
               <span class="hint" id="tMethodHint">Trains on completions.</span>
+            </div>
+            <div class="tf distill-only is-hidden">
+              <label for="tTeacher">Teacher model</label>
+              <input id="tTeacher" name="teacher_model" placeholder="org/teacher-model"/>
             </div>
             <div class="tf remote-only is-hidden">
               <label for="tRemoteHost">SSH host</label>
@@ -673,6 +679,8 @@ body.studio .inner.studio-wrap{max-width:52rem}
                 <label for="tQuant">Load in 4-bit</label>
                 <select id="tQuant" name="load_in_4bit">
                   <option value="true" selected>Yes — fits a consumer GPU</option>
+                  <option value="nvfp4">NVFP4 — 4-bit, Blackwell GPUs</option>
+                  <option value="mxfp4">MXFP4 — 4-bit, replaces NF4</option>
                   <option value="false">No — full precision</option>
                 </select>
               </div>
@@ -681,6 +689,22 @@ body.studio .inner.studio-wrap{max-width:52rem}
                 <select id="tFp8" name="load_in_fp8">
                   <option value="false" selected>No</option>
                   <option value="true">Yes — FP8 weights, replaces 4-bit</option>
+                  <option value="block">Block FP8 weights, replaces 4-bit</option>
+                </select>
+              </div>
+              <div class="tf">
+                <label for="tFloat8">Low-precision LoRA base</label>
+                <select id="tFloat8" name="float8_training">
+                  <option value="" selected>Off</option>
+                  <option value="true">FP8 base (GPU 8.9+), replaces 4-bit</option>
+                  <option value="int8_lora">INT8 base, replaces 4-bit</option>
+                </select>
+              </div>
+              <div class="tf">
+                <label for="tOffload">Offload layers to RAM</label>
+                <select id="tOffload" name="offload_layers">
+                  <option value="" selected>Off</option>
+                  <option value="auto">Auto — when the model does not fit</option>
                 </select>
               </div>
               <div class="tf">
@@ -698,6 +722,9 @@ body.studio .inner.studio-wrap{max-width:52rem}
                   <option value="adamw_torch">adamw_torch</option>
                   <option value="paged_adamw_8bit">paged_adamw_8bit</option>
                   <option value="adafactor">adafactor</option>
+                  <option value="muon">muon</option>
+                  <option value="muon_8bit">muon_8bit (8-bit momentum)</option>
+                  <option value="adamw_4bit_unsloth">adamw_4bit_unsloth</option>
                 </select>
               </div>
               <div class="tf">
@@ -2980,6 +3007,8 @@ const METHOD_HINTS={
   orpo:'Needs prompt, chosen and rejected columns; no reference model.',
   kto:'Needs prompt, completion and label columns.',
   grpo:'Needs reward functions, which this form cannot supply — use the CLI.',
+  rloo:'Needs reward functions, which this form cannot supply — use the CLI.',
+  distill:'Needs a prompt column and a teacher model; the student learns from the teacher.',
   reward:'Needs chosen and rejected columns. Trains a scorer: no chat, no GGUF or Ollama export.',
   cpo:'Needs prompt, chosen and rejected columns; no reference model.'};
 
@@ -3320,7 +3349,8 @@ function trainConfig(){
     method:get('method'),
     model_name:get('model_name'),
     max_seq_length:num('max_seq_length',2048),
-    load_in_4bit:get('load_in_4bit')==='true',
+    // nvfp4 / mxfp4 stay names: unsloth picks the 4-bit format by the value.
+    load_in_4bit:['nvfp4','mxfp4'].includes(get('load_in_4bit'))?get('load_in_4bit'):get('load_in_4bit')==='true',
     lora_r:num('lora_r',16),
     lora_alpha:num('lora_alpha',16),
     num_train_epochs:num('num_train_epochs',1),
@@ -3335,9 +3365,15 @@ function trainConfig(){
   const dtype=get('dtype');
   if(dtype) config.dtype=dtype;            // omitted = let unsloth choose
   config.optim=get('optim')||'adamw_8bit';
-  if(get('load_in_fp8')==='true'){         // the trainer takes one precision only
-    config.load_in_fp8=true; config.load_in_4bit=false;
+  if(get('load_in_fp8')==='true' || get('load_in_fp8')==='block'){  // the trainer takes one precision only
+    config.load_in_fp8=get('load_in_fp8')==='true'?true:get('load_in_fp8'); config.load_in_4bit=false;
   }
+  if(get('float8_training')){              // a 16-bit base: unsloth refuses it beside 4-bit
+    config.float8_training=get('float8_training')==='true'?true:get('float8_training');
+    config.load_in_4bit=false;
+  }
+  if(get('offload_layers')) config.offload_layers=get('offload_layers');
+  if(get('method')==='distill' && get('teacher_model')) config.teacher_model=get('teacher_model');
   const steps=num('max_steps',0);
   if(steps>0) config.max_steps=steps;   // omitted, not zero: 0 means "no cap"
 
@@ -3546,6 +3582,7 @@ async function refreshTraining(){
 
 document.getElementById('tMethod').addEventListener('change',e=>{
   document.getElementById('tMethodHint').textContent=METHOD_HINTS[e.target.value]||'';
+  document.querySelectorAll('.distill-only').forEach(el=>el.classList.toggle('is-hidden',e.target.value!=='distill'));
 });
 
 document.getElementById('tRunOn').addEventListener('change',e=>{

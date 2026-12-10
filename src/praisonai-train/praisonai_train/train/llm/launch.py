@@ -18,6 +18,7 @@ from typing import Callable, Dict, List, Mapping, Optional, Tuple
 
 from praisonai_train.train import backend
 from praisonai_train.train.llm.methods import TRAINING_METHODS
+from praisonai_train.train.llm.env_flags import unsloth_env
 from praisonai_train.train.tasks import normalise, require
 
 logger = logging.getLogger(__name__)
@@ -321,7 +322,7 @@ def launch(config: Mapping, config_path=None) -> None:
     invocation = trainer_invocation(config)
     if config_path is not None:
         invocation = [*invocation, "--config", str(config_path)]
-    env = {**os.environ, "PYTHONUNBUFFERED": "1"}
+    env = {**os.environ, "PYTHONUNBUFFERED": "1", **unsloth_env(config)}
     plan = distributed_plan(config)
     if plan:  # torchrun's launcher, as a module: no torchrun script on PATH needed
         nproc, extra = plan

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +54,17 @@ def is_moe_config(model_config: dict | None) -> bool:
         if "moe" in str(cfg.get("model_type", "")).lower():
             return True
     return False
+
+
+def default_find_unused_parameters(model_config: dict | None) -> bool:
+    """Keep DDP unused-parameter detection enabled unless the model is dense causal text."""
+    if not model_config or is_moe_config(model_config):
+        return True
+    if any(model_config.get(key) for key in ("vision_config", "audio_config", "speech_config")):
+        return True
+    architectures = model_config.get("architectures") or ()
+    return not architectures or not all(str(name).endswith("ForCausalLM")
+                                       for name in architectures)
 
 
 def choose_loader(config: dict, model_config: dict | None = None) -> str:
@@ -110,6 +122,38 @@ def unwrap_tokenizer(obj):
 
 # Precision switches that replace 4-bit loading when one of them is on.
 OTHER_PRECISIONS = ("load_in_8bit", "load_in_16bit", "load_in_fp8", "full_finetuning")
+
+
+# unsloth from_pretrained **kwargs (not named parameters, so the signature
+# passthrough cannot see them): forwarded as written, never coerced to bool.
+# ``float8_training`` is True / a recipe name ("int8", "fp8_lora", ...) and
+# ``offload_layers`` an int or "auto".
+LOADER_KWARGS_ONLY = ("float8_training", "offload_layers")
+# Of those, the ones that need a 16-bit base: unsloth refuses them with 4-bit.
+NEEDS_16BIT_BASE = ("float8_training",)
+
+
+def _is_off(value) -> bool:
+    return value is None or value is False or (
+        isinstance(value, str) and value.strip().lower() in ("", "false", "0", "no", "off", "none"))
+
+
+# unsloth 2026.12.5 picks the LoRA base format by the VALUE of these switches
+# (there is no load_in_nvfp4 / load_in_mxfp4 key outside the MLX loader).
+PRECISION_FORMATS = {
+    "load_in_4bit": ("nvfp4", "mxfp4", "nf4"),
+    "load_in_8bit": ("int8", "bnb", "bitsandbytes", "llm.int8"),
+    "load_in_fp8": ("block",),
+}
+
+
+def precision_value(key: str, value, flag):
+    """A precision switch's value: a format name stays a string, the rest is a bool."""
+    if isinstance(value, str):
+        name = value.strip().lower()
+        if name in PRECISION_FORMATS.get(key, ()):
+            return name
+    return flag(value)
 
 
 def gguf_load_kwargs(config: dict, flag, backend=None) -> dict:
@@ -212,8 +256,73 @@ def passthrough_kwargs(config: dict, func, mapping_key: str, already: dict) -> d
 def default_load_in_4bit(config: dict, flag) -> bool:
     """4-bit stays the default unless another precision was chosen."""
     if config.get("load_in_4bit") is not None:
-        return flag(config["load_in_4bit"])
-    return not any(flag(config.get(k), default=False) for k in OTHER_PRECISIONS)
+        return precision_value("load_in_4bit", config["load_in_4bit"], flag)
+    if any(not _is_off(config.get(k)) for k in NEEDS_16BIT_BASE):
+        return False
+    return not any(precision_value(k, config.get(k), lambda v: flag(v, default=False))
+                   for k in OTHER_PRECISIONS)
+
+
+def moe_four_bit(config: dict, load_kwargs: dict, is_moe: bool) -> None:
+    """MoE checkpoints train as 16-bit LoRA unless the user asked for 4-bit themselves.
+
+    unsloth swaps its own MoE bnb-4bit repos for the 16-bit ones (loader_utils.py:66,
+    "HF loads MoEs too slowly"), so the 4-bit that came from the default is dropped."""
+    if not is_moe or not load_kwargs.get("load_in_4bit"):
+        return
+    extra = config.get("model_kwargs") or {}
+    if config.get("load_in_4bit") is not None or (isinstance(extra, dict)
+                                                   and extra.get("load_in_4bit") is not None):
+        print("WARNING: load_in_4bit on a mixture-of-experts model is slow to load and "
+              "unsloth prefers 16-bit LoRA for it; keeping 4-bit because you set it.")
+        return
+    load_kwargs["load_in_4bit"] = False
+    print("NOTE: mixture-of-experts model: training 16-bit LoRA instead of the 4-bit "
+          "default. Set load_in_4bit: true to force 4-bit.")
+
+
+# Qwen4's chat encoder (encoding_qwen4.py, unsloth 2026.12.5) takes exactly these efforts.
+QWEN4_REASONING_EFFORTS = ("xhigh", "high", "low", "off")
+_QWEN4_RE = re.compile(r"(?<![a-z0-9])qwen-?4(?![0-9.])", re.IGNORECASE)
+
+
+def _check_qwen4_thinking(config: dict, out: dict) -> None:
+    """Refuse what Qwen4's encoder refuses, before training starts. Unset effort means ``high``
+    and past thinking is kept (preserve_thinking defaults on); ``enable_thinking: false`` alone means ``off``."""
+    if not _QWEN4_RE.search(str(config.get("model_name") or config.get("model") or "")):
+        return
+    effort = out.get("reasoning_effort")
+    if effort is None:
+        return
+    if effort not in QWEN4_REASONING_EFFORTS:
+        raise ValueError(f"Unsupported reasoning_effort {effort!r} for Qwen4. "
+                         f"Allowed: {', '.join(QWEN4_REASONING_EFFORTS)}. "
+                         "Unset means high, with thinking kept.")
+    thinking = out.get("enable_thinking")
+    if (thinking is False and effort != "off") or (thinking is True and effort == "off"):
+        raise ValueError(f"Conflicting settings for Qwen4: enable_thinking={thinking} with "
+                         f"reasoning_effort={effort!r}. Use reasoning_effort: off, or drop enable_thinking.")
+
+
+# Inkling 2's chat_template.jinja: effort_map keys, or a number in [0.0, 0.99]; unset is 0.9.
+INKLING_REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+_INKLING_RE = re.compile(r"(?<![a-z0-9])inkling-?2(?![0-9.])", re.IGNORECASE)
+
+
+def _check_inkling_effort(config: dict, out: dict) -> None:
+    """Refuse the reasoning_effort values Inkling 2's template raises on, before training."""
+    if not _INKLING_RE.search(str(config.get("model_name") or config.get("model") or "")):
+        return
+    effort = out.get("reasoning_effort")
+    if effort is None:
+        return
+    number = isinstance(effort, (int, float)) and not isinstance(effort, bool)
+    if (isinstance(effort, str) and effort.strip() in INKLING_REASONING_EFFORTS) or (
+            number and 0.0 <= effort <= 0.99):
+        return
+    raise ValueError(f"Unsupported reasoning_effort {effort!r} for Inkling 2. Allowed: "
+                     f"{', '.join(INKLING_REASONING_EFFORTS)}, or a number from 0.0 to 0.99. "
+                     "Unset means 0.9 (high).")
 
 
 def chat_template_kwargs(config: dict) -> dict:
@@ -235,6 +344,8 @@ def chat_template_kwargs(config: dict) -> dict:
         out["enable_thinking"] = bool(val)
     if config.get("reasoning_effort") is not None:
         out["reasoning_effort"] = config["reasoning_effort"]
+    _check_qwen4_thinking(config, out)
+    _check_inkling_effort(config, out)
     return out
 
 
