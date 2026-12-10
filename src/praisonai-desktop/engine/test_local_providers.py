@@ -74,7 +74,7 @@ class ProviderPrefix(unittest.TestCase):
         self.assertEqual(server.model_provider("hosted_vllm/m"), "hosted_vllm")
 
     def test_a_bare_name_has_no_provider(self):
-        self.assertEqual(server.model_provider("gpt-4o-mini"), "")
+        self.assertEqual(server.model_provider("gpt-6-luna"), "")
 
     def test_a_bare_name_maps_to_the_openai_vars(self):
         self.assertEqual(server.provider_env_names(""),
@@ -113,7 +113,7 @@ class BaseUrlReachesTheProvider(_RestoresProviderEnv):
         self.assertEqual(os.environ.get("HOSTED_VLLM_API_BASE"), BASE)
 
     def test_openai_still_works_for_a_bare_name(self):
-        self._apply("gpt-4o-mini")
+        self._apply("gpt-6-luna")
         self.assertEqual(os.environ.get("OPENAI_API_BASE"), BASE)
         self.assertEqual(os.environ.get("OPENAI_API_KEY"), KEY)
 

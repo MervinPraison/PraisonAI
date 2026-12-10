@@ -45,7 +45,7 @@ async function boot(cfg = {}, { confirmAnswer = true, sse = [], prefersReducedMo
   const calls = [];
   const bodies = [];
   const settings = {
-    model: 'gpt-4o-mini', theme: 'system', temperature: 0.7,
+    model: 'gpt-6-luna', theme: 'system', temperature: 0.7,
     approval_mode: 'ask', approval_timeout: 300, ...cfg,
   };
   const fetchStub = async (url, opts = {}) => {
