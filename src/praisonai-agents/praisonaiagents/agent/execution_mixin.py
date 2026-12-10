@@ -333,7 +333,11 @@ class ExecutionMixin:
                 stream_requested = sys.stdout.isatty()
         
         kwargs['stream'] = stream_requested
-        return await self._aexecute_run_prompt(prompt, **kwargs)
+        result = await self._aexecute_run_prompt(prompt, **kwargs)
+        # Same as start(): write output_file if configured, off the event loop
+        if result and self._output_file:
+            await asyncio.to_thread(self._save_output_to_file, str(result))
+        return result
 
     async def _aexecute_run_prompt(self, prompt, **kwargs):
         # Initial async parity covers planning with the Agent's native model.
@@ -346,8 +350,12 @@ class ExecutionMixin:
             and not self.planning_tools
             and getattr(self._planning_config, "llm", None) in (None, "", self.llm)
         ):
-            return await self._astart_with_planning(prompt, **kwargs)
-        return await self.achat(prompt, **kwargs)
+            result = await self._astart_with_planning(prompt, **kwargs)
+        else:
+            result = await self.achat(prompt, **kwargs)
+        # Same as run()/start(): auto-save, off the event loop
+        await asyncio.to_thread(self._auto_save_session)
+        return result
 
     @staticmethod
     def _caller_mode_timeout_result(start_time, started_at):
