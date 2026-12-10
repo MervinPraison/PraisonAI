@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import MutableMapping
 
 SUPPORTED_PLATFORMS = frozenset({"telegram", "slack", "discord"})
 MAX_LOG_LINES = 400
@@ -59,8 +60,10 @@ def _is_credential_env_key(key: str) -> bool:
     return key.endswith(("_TOKEN", "_API_KEY", "_KEY"))
 
 
-def load_dotenv_file(path: pathlib.Path) -> None:
-    """Load KEY=VALUE lines into os.environ.
+def load_dotenv_file(
+    path: pathlib.Path, *, environ: MutableMapping[str, str] | None = None,
+) -> None:
+    """Load KEY=VALUE lines into the given mapping or os.environ.
 
     Fills missing keys and replaces empty inherited placeholders (common when
     the desktop shell exports ``TELEGRAM_BOT_TOKEN=`` without a value).
@@ -74,6 +77,7 @@ def load_dotenv_file(path: pathlib.Path) -> None:
         text = path.read_text(encoding="utf-8")
     except OSError:
         return
+    environ = os.environ if environ is None else environ
     force_credentials = path.resolve() == _praison_env_path().resolve()
     for raw in text.splitlines():
         line = raw.strip()
@@ -84,9 +88,9 @@ def load_dotenv_file(path: pathlib.Path) -> None:
         if not key:
             continue
         if force_credentials and _is_credential_env_key(key):
-            os.environ[key] = value
-        elif key not in os.environ or not str(os.environ.get(key) or "").strip():
-            os.environ[key] = value
+            environ[key] = value
+        elif not environ.get(key, "").strip():
+            environ[key] = value
 
 
 _TOKEN_REF_FIELDS = ("token_ref", "app_token_ref")
@@ -119,7 +123,8 @@ def platform_catalog() -> list[dict]:
     Platforms the wizard knows but Desktop cannot run are listed with
     ``desktop_supported: False`` so the UI can point at ``praisonai onboard``.
     """
-    load_dotenv_file(_praison_env_path())
+    configured = dict(os.environ)
+    load_dotenv_file(_praison_env_path(), environ=configured)
     try:
         from praisonai_bot.cli.features.onboard import PLATFORMS as wizard
     except Exception:  # noqa: BLE001 - praisonai-bot absent from this interpreter
@@ -132,7 +137,7 @@ def platform_catalog() -> list[dict]:
             names.append("SLACK_APP_TOKEN")
         help_text = str(info.get("token_help") or "")
         url = re.search(r"https?://\S+", help_text)
-        env = [{"name": n, "set": bool(os.environ.get(n, "").strip())} for n in names]
+        env = [{"name": n, "set": bool(configured.get(n, "").strip())} for n in names]
         cards.append({
             "platform": plat,
             "name": info.get("name") or plat.title(),
@@ -306,13 +311,17 @@ class BotSupervisor:
 
     def _channel_status(self, ch: dict) -> dict:
         handle = self._bots.get(ch["id"])
-        running = handle.alive() if handle else False
-        state = RUNNING if running else ch.get("state", STOPPED)
+        proc = handle.proc if handle else None
+        exit_code = proc.poll() if proc is not None else None
         out = dict(ch)
-        out["state"] = state
-        out["pid"] = handle.proc.pid if running and handle and handle.proc else None
-        if handle and handle.error and not running:
-            out["error"] = handle.error
+        out.setdefault("state", STOPPED)
+        out["pid"] = None
+        if proc is not None and exit_code is None:
+            out.update(state=RUNNING, pid=proc.pid)
+        elif exit_code:
+            out.update(state=ERROR, error=f"Bot exited with code {exit_code}")
+        elif out["state"] == RUNNING:
+            out["state"] = STOPPED
         token_ref = ch.get("token_ref") or ""
         out["token_set"] = bool(resolve_token_ref(token_ref))
         if ch.get("platform") == "slack":
@@ -432,9 +441,10 @@ class BotSupervisor:
             handle = self._bot_handle(channel_id)
             if handle.alive():
                 return self._channel_status(ch)
+            env = self._build_env()
             yaml_path = self._write_bot_yaml(ch)
             argv = [self.python, "-m", "praisonai", "bot", "start", "--config", str(yaml_path)]
-            handle.start(argv, self._build_env(), self.config_dir)
+            handle.start(argv, env, self.config_dir)
             if not handle.alive():
                 ch["state"] = ERROR
                 ch["error"] = handle.error or "bot failed to start"
