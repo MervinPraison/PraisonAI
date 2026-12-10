@@ -57,8 +57,13 @@ def test_the_floors_match_pyproject():
     a floor declared in pyproject but not checked at runtime is the
     `--no-deps` hole this module exists to close.
     """
-    floors = {k.lower(): v for k, v in pf.FLOORS.items()}
+    floors = {**pf.FLOORS, "gguf": pf.GGUF_MIN_VERSION}
     assert floors == _declared_floors()
+
+
+def test_gguf_is_in_the_llm_extra():
+    """`gguf_file` makes unsloth refuse to load without the `gguf` package."""
+    assert _declared_floors().get("gguf") == "0.10.0"
 
 
 # unsloth 2026.12.5's own lower bounds (pypi.org/pypi/unsloth/2026.12.5/json,
@@ -143,6 +148,11 @@ def test_the_report_names_a_command_that_installs_everything(monkeypatch):
 
 def test_a_healthy_environment_reports_nothing(monkeypatch):
     monkeypatch.setattr(pf, "installed_version", lambda p: "9999.0.0")
+    assert pf.check() == []
+
+
+def test_base_training_preflight_does_not_require_gguf(monkeypatch):
+    monkeypatch.setattr(pf, "installed_version", lambda p: None if p == "gguf" else "9999.0.0")
     assert pf.check() == []
 
 

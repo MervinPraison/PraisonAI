@@ -19,9 +19,9 @@ import shlex
 
 logger = logging.getLogger(__name__)
 
-# Every floor of pyproject.toml's [project.optional-dependencies] llm extra,
-# nothing more and nothing less: a test asserts the two are equal, so they
-# cannot drift. The values are unsloth 2026.12.5's own lower bounds (torch is
+# The shared training stack floors in the llm extra. GGUF is checked when
+# loading a GGUF model. A test keeps both in sync with pyproject.toml.
+# The shared values are unsloth 2026.12.5's own lower bounds (torch is
 # ours and higher). Only floors: upper bounds stay unsloth's, so a deliberate
 # `pip install --no-deps transformers>=5.26` (qwen4_moe) is not refused here.
 FLOORS = {
@@ -37,6 +37,7 @@ FLOORS = {
     "sentencepiece": "0.2.0",
     "huggingface_hub": "0.34.0",
 }
+GGUF_MIN_VERSION = "0.10.0"
 
 
 def _parse(version: str) -> tuple:
