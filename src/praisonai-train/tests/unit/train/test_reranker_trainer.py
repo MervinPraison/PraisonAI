@@ -212,6 +212,42 @@ def test_reranker_launch_does_not_need_unsloth(monkeypatch):
                       "praisonai_train.train.reranker.trainer", "train"]]
 
 
+class _Args:
+    """TrainingArguments' n_gpu contract: a property over ``_n_gpu``."""
+    def __init__(self, n):
+        self._n_gpu = n
+
+    @property
+    def n_gpu(self):
+        return self._n_gpu
+
+
+def test_multi_gpu_host_trains_on_one_device_not_dataparallel(caplog):
+    """Cross-encoder losses read model.device; DataParallel (n_gpu > 1) has none."""
+    with caplog.at_level("WARNING", logger=rr.__name__):
+        assert rr.single_device(_Args(2)).n_gpu == 1
+    assert "2 GPUs visible" in caplog.text
+
+
+@pytest.mark.parametrize("n", [0, 1])
+def test_single_gpu_and_cpu_are_unchanged(n, caplog):
+    with caplog.at_level("WARNING", logger=rr.__name__):
+        assert rr.single_device(_Args(n)).n_gpu == n
+    assert not caplog.text
+
+
+def test_single_device_matches_real_training_arguments(tmp_path):
+    """transformers' Trainer wraps in DataParallel when args.n_gpu > 1."""
+    transformers = pytest.importorskip("transformers")
+    args = transformers.TrainingArguments(output_dir=str(tmp_path), report_to="none",
+                                          per_device_train_batch_size=4)
+    _ = args.n_gpu  # devices set up, as the Trainer does
+    args._n_gpu = 2  # what a 2-GPU host reports
+    assert args.train_batch_size == 8
+    rr.single_device(args)
+    assert args.n_gpu == 1 and args.train_batch_size == 4
+
+
 def _tiny_bert(tmp_path):
     transformers = pytest.importorskip("transformers")
     from tokenizers import Tokenizer, models, pre_tokenizers

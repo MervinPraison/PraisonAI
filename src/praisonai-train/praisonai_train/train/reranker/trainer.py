@@ -191,6 +191,23 @@ def retrieved_samples(cfg: Mapping) -> List[Dict]:
             for q, found in zip(qids, hits)]
 
 
+def single_device(args):
+    """Keep the Trainer off DataParallel: train on one GPU.
+
+    With several visible GPUs (no torchrun/DDP) transformers wraps the model in
+    DataParallel, and the cross-encoder losses read ``model.device`` and
+    ``model.tokenizer``, which the wrapper does not have (AttributeError on the
+    first step). DDP launches already have one GPU per process.
+    """
+    n_gpu = int(getattr(args, "n_gpu", 1) or 1)
+    if n_gpu > 1 and hasattr(args, "_n_gpu"):
+        logger.warning("%d GPUs visible: the reranker trains on one (cross-encoder "
+                       "losses do not support DataParallel). Launch with torchrun "
+                       "for multi-GPU training.", n_gpu)
+        args._n_gpu = 1
+    return args
+
+
 class RerankerTrainer:
     """Reads the same config.yaml as the LLM trainer, with ``task: reranker``."""
 
@@ -339,6 +356,7 @@ class RerankerTrainer:
             logging_steps=int(cfg.get("logging_steps") or 10),
             **{**common.checkpoint_args(tl, cfg), **dict(cfg.get("training_kwargs") or {})},
         )
+        single_device(args)
         trainer = CrossEncoderTrainer(model=model, args=args, train_dataset=train_ds,
                                       loss=self.build_loss(model))
         return common.run_stages(
