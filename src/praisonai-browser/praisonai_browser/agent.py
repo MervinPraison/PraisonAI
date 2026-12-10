@@ -510,7 +510,7 @@ class BrowserAgent:
                 
                 llm_start = time.time()
                 try:
-                    from praisonaiagents.llm.model_capabilities import is_reasoning_model
+                    from ._model_utils import is_reasoning_model
                     _token_key = "max_completion_tokens" if is_reasoning_model(self.model) else "max_tokens"
                     _completion_kwargs = {
                         "model": self.model,

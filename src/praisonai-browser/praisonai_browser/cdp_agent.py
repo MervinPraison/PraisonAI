@@ -924,7 +924,7 @@ Analyze both images and determine:
 Respond in this exact JSON format:
 {{"success": true/false, "confidence": 0.0-1.0, "reason": "brief explanation"}}"""
 
-            from praisonaiagents.llm.model_capabilities import is_reasoning_model
+            from ._model_utils import is_reasoning_model
             _token_key = "max_completion_tokens" if is_reasoning_model(self.model) else "max_tokens"
             response = completion(
                 model=self.model,

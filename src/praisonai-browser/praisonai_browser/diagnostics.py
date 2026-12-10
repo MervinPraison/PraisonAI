@@ -109,7 +109,7 @@ def check_api_key_valid(model: str = "gpt-6-luna") -> DiagnosticResult:
     try:
         import litellm
         
-        from praisonaiagents.llm.model_capabilities import is_gpt6_luna_model, is_reasoning_model
+        from ._model_utils import is_gpt6_luna_model, is_reasoning_model
         # Minimal test call
         _kwargs = {
             "model": model,
