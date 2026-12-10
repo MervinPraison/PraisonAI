@@ -68,6 +68,12 @@ export type ModelOverrides = Record<string, Record<string, any>>;
  * fallback in {@link getModelLimit}, exactly as it does in Python.
  */
 export const MODEL_LIMITS: Readonly<Record<string, number>> = {
+  // OpenAI -- gpt-6 family
+  'gpt-6-luna': 922000,
+  'gpt-6.1-terra': 922000,
+  'gpt-6.2-sol': 922000,
+  'gpt-6.2-astra': 922000,
+  'gpt-6': 922000,
   // OpenAI -- gpt-5 family (1M context window)
   'gpt-5': 1047576,
   'gpt-5-mini': 1047576,
@@ -88,12 +94,17 @@ export const MODEL_LIMITS: Readonly<Record<string, number>> = {
   'o3': 200000,
   'o4-mini': 200000,
   // Anthropic
+  'claude-sonnet-5-5': 1000000,
+  'claude-opus-5-5': 1000000,
+  'claude-haiku-4-5': 200000,
   'claude-3-5-sonnet': 200000,
   'claude-3-5-haiku': 200000,
   'claude-3-opus': 200000,
   'claude-3-sonnet': 200000,
   'claude-3-haiku': 200000,
   // Google
+  'gemini-3.8-flash': 1048576,
+  'gemini-3.5-flash-lite': 1048576,
   'gemini-2.0-flash': 1048576,
   'gemini-1.5-pro': 2097152,
   'gemini-1.5-flash': 1048576,
@@ -107,6 +118,7 @@ export const MODEL_LIMITS: Readonly<Record<string, number>> = {
  * substring match in {@link getOutputReserve}).
  */
 export const OUTPUT_RESERVES: Readonly<Record<string, number>> = {
+  'gpt-6': 32768,
   'gpt-5': 32768,
   'gpt-4.1': 32768,
   'gpt-4o': 16384,
@@ -116,6 +128,9 @@ export const OUTPUT_RESERVES: Readonly<Record<string, number>> = {
   'gpt-3.5-turbo': 4096,
   'o3': 100000,
   'o4-mini': 100000,
+  'claude-sonnet-5': 32768,
+  'claude-opus-5': 32768,
+  'claude-haiku-4-5': 16384,
   'claude-3': 8192,
   'gemini': 8192,
   'default': 8000,
