@@ -76,6 +76,7 @@ function inferProviderFromModel(model: string): string | null {
   if (lowerModel.startsWith('gpt-') || 
       lowerModel.startsWith('o1') || 
       lowerModel.startsWith('o3') ||
+      lowerModel.startsWith('o4') ||
       lowerModel.startsWith('text-') ||
       lowerModel.startsWith('davinci') ||
       lowerModel.startsWith('curie') ||

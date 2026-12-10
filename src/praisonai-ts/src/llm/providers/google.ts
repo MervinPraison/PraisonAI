@@ -20,7 +20,7 @@ import { getEnv } from '../openaiClientOptions';
 
 interface GeminiContent {
   role: 'user' | 'model';
-  parts: Array<{ text?: string; functionCall?: any; functionResponse?: any; thoughtSignature?: string }>;
+  parts: Array<{ text?: string; thought?: boolean; functionCall?: any; functionResponse?: any; thoughtSignature?: string }>;
 }
 
 interface GeminiUsageMetadata {
@@ -37,7 +37,7 @@ export class GoogleProvider extends BaseProvider {
 
   constructor(modelId: string, config: ProviderConfig = {}) {
     super(modelId, config);
-    this.apiKey = config.apiKey || getEnv('GOOGLE_API_KEY') || '';
+    this.apiKey = config.apiKey || getEnv('GOOGLE_API_KEY') || getEnv('GEMINI_API_KEY') || '';
     this.baseUrl = config.baseUrl || 'https://generativelanguage.googleapis.com/v1beta';
     
     if (!this.apiKey) {
@@ -83,7 +83,7 @@ export class GoogleProvider extends BaseProvider {
       const toolCalls: ToolCall[] = [];
       
       for (const part of candidate?.content?.parts || []) {
-        if (part.text) {
+        if (part.text && !part.thought) {
           text += part.text;
         } else if (part.functionCall) {
           toolCalls.push({
@@ -168,7 +168,7 @@ export class GoogleProvider extends BaseProvider {
               }
               
               for (const part of candidate?.content?.parts || []) {
-                if (part.text) {
+                if (part.text && !part.thought) {
                   if (options.onToken) options.onToken(part.text);
                   yield { text: part.text };
                 } else if (part.functionCall) {
@@ -237,7 +237,7 @@ export class GoogleProvider extends BaseProvider {
       let text = '';
       
       for (const part of candidate?.content?.parts || []) {
-        if (part.text) text += part.text;
+        if (part.text && !part.thought) text += part.text;
       }
 
       let parsed: T;
