@@ -435,10 +435,38 @@ def _print_resolved_config(config_path, overrides, remote_overrides=None):
         get_output_controller().print_error("Bad reward_funcs", remediation=str(exc))
         raise typer.Exit(1) from exc
 
+    if not block:
+        for problem in _task_import_problems(resolved.get("task")):
+            typer.echo(f"Warning: {problem}", err=True)
+
     typer.echo(yaml.safe_dump(resolved, sort_keys=True, default_flow_style=False).rstrip())
     if overrides:
         typer.echo(f"\n# {len(overrides)} value(s) came from flags: "
                    f"{', '.join(sorted(overrides))}")
+
+
+def _task_import_problems(task):
+    """Check the trainer's imports without loading models or running training."""
+    import importlib
+    import sys
+    from contextlib import redirect_stdout
+
+    from praisonai_train.train import tasks
+    from praisonai_train.train._st_common import missing_dependency
+
+    spec = tasks.spec_for(task)
+    problems = []
+    for target in spec.imports if spec else ():
+        module, _, symbol = target.rpartition(".")
+        try:
+            # ML libraries can print while importing. Keep stdout parseable.
+            with redirect_stdout(sys.stderr):
+                getattr(importlib.import_module(module), symbol)
+        except Exception as exc:
+            # Third-party import failures are advisory in a config preview.
+            hint = f"pip install 'praisonai-train[{spec.extra}]'"
+            problems.append(str(missing_dependency(module.split(".", 1)[0], hint, exc)))
+    return problems
 
 
 def _check_reward_funcs(resolved):

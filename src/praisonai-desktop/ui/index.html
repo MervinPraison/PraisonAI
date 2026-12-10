@@ -831,7 +831,7 @@ body.studio .inner.studio-wrap{max-width:52rem}
           <p>Create images with DALL·E (OpenAI API key in Settings or ~/.praisonai/.env).</p>
         </div>
         <div class="tcard">
-          <p class="meta">For MiniMax, set MINIMAX_API_KEY in the engine environment.</p>
+          <p class="meta">For MiniMax, set MINIMAX_API_KEY in the engine environment. For Yir, set YIR_API_KEY.</p>
           <div class="tf">
             <label for="imgPrompt">Prompt</label>
             <textarea id="imgPrompt" rows="3" placeholder="A watercolor lighthouse at sunset"></textarea>
@@ -843,7 +843,9 @@ body.studio .inner.studio-wrap{max-width:52rem}
                 <option value="dall-e-2">dall-e-2</option>
                 <option value="minimax/image-01">MiniMax image-01</option>
                 <option value="minimax/MiniMax-H3-Image">MiniMax H3 Image</option>
-                <option value="minimax/MiniMax-H3-Image-Highspeed">MiniMax H3 Image Highspeed</option></select>
+                <option value="minimax/MiniMax-H3-Image-Highspeed">MiniMax H3 Image Highspeed</option>
+                <option value="yir/google/nano-banana-2">Nano Banana 2 (Yir)</option>
+                <option value="yir/openai/gpt-image-2">GPT Image 2 (Yir)</option></select>
             </div>
             <div class="tf">
               <label for="imgSize">Size</label>

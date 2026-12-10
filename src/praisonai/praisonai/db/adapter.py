@@ -620,9 +620,8 @@ class PraisonAIDB:
     ) -> None:
         """Persist an assistant turn that requested tools (Issue #5075).
 
-        Stores the structured ``tool_calls`` verbatim on the
-        ``ConversationMessage`` so a resumed session replays the same
-        assistant turn the model produced. Falls back to a plain assistant
+        Keeps the structured ``tool_calls`` and their IDs for session replay.
+        Credential values are redacted in the stored arguments. Falls back to a plain assistant
         message when no tool calls are present.
         """
         self._init_stores()
@@ -637,8 +636,8 @@ class PraisonAIDB:
             session_id=session_id,
             role="assistant",
             content=content,
-            tool_calls=tool_calls,
-            metadata=metadata or {},
+            tool_calls=self._redact_tool_calls(tool_calls),
+            metadata=self._redact_tool_value(metadata or {}),
             created_at=time.time(),
         )
         self._call_store(
@@ -673,9 +672,9 @@ class PraisonAIDB:
             id=f"tool-{uuid.uuid4().hex[:12]}",
             session_id=session_id,
             role="tool",
-            content=content,
+            content=self._redact_tool_value(content),
             tool_call_id=tool_call_id,
-            metadata=metadata or {},
+            metadata=self._redact_tool_value(metadata or {}),
             created_at=time.time(),
         )
         self._call_store(
@@ -687,20 +686,64 @@ class PraisonAIDB:
         )
 
     @staticmethod
-    def _serialize_tool_call(tool_name: str, args: Any, result: Any) -> str:
-        """Serialise a tool call for persistence without dropping data.
-
-        A persistence layer's contract is preservation: the full tool result is
-        kept verbatim so an agent that resumes sees exactly what it did. Shared
-        by both the sync and async paths so they cannot drift. Non-JSON-native
-        args (datetime, Path, bytes, UUID, ...) fall back to ``str()`` so the
-        persistence hook never crashes a tool call that succeeded.
-        """
+    def _redact_tool_value(value: Any) -> Any:
         import json
+
+        from praisonaiagents.secrets import redact_outbound
+
+        from ..security.audit import _REDACTED, _default_redactor
+
+        if not isinstance(value, str):
+            return _default_redactor(value, redact_text=redact_outbound)
+        if value.lstrip().startswith(("{", "[")):
+            try:
+                decoded = json.loads(value)
+            except RecursionError:
+                return _REDACTED
+            except ValueError:
+                # The streaming path can pass str(dict) instead of JSON.
+                from ast import literal_eval
+
+                if len(value) > 65536:
+                    return redact_outbound(value)
+                try:
+                    decoded = literal_eval(value.strip())
+                except RecursionError:
+                    return _REDACTED
+                except (SyntaxError, ValueError):
+                    return redact_outbound(value)
+                render = str
+            else:
+                render = json.dumps
+            redacted = _default_redactor(decoded, redact_text=redact_outbound)
+            return render(redacted) if redacted != decoded else value
+        return redact_outbound(value)
+
+    @classmethod
+    def _redact_tool_calls(cls, tool_calls: Optional[List[Any]]) -> Optional[List[Any]]:
+        if not tool_calls:
+            return tool_calls
+        calls = []
+        for call in tool_calls:
+            function = call.get("function") if isinstance(call, dict) else None
+            if isinstance(function, dict) and "arguments" in function:
+                function = {**function, "arguments": cls._redact_tool_value(function["arguments"])}
+                call = {**call, "function": function}
+            calls.append(call)
+        return calls
+
+    @classmethod
+    def _serialize_tool_call(cls, tool_name: str, args: Any, result: Any) -> str:
+        """Preserve the legacy payload format while redacting stored tool data."""
+        import json
+
+        result = cls._redact_tool_value(result)
+        if not isinstance(result, str):
+            result = cls._redact_tool_value(str(result))
         return json.dumps({
             "tool": tool_name,
-            "args": args,
-            "result": str(result),
+            "args": cls._redact_tool_value(args),
+            "result": result,
         }, default=str)
 
     def on_tool_call(
@@ -726,7 +769,7 @@ class PraisonAIDB:
             session_id=session_id,
             role="tool",
             content=tool_content,
-            metadata={"tool_name": tool_name, **(metadata or {})},
+            metadata={"tool_name": tool_name, **self._redact_tool_value(metadata or {})},
             created_at=time.time()
         )
         self._call_store(
@@ -1399,9 +1442,9 @@ class PraisonAIDB:
                     "async_add_tool_call",
                     session_id,
                     tool_name,
-                    arguments,
-                    result,
-                    metadata,
+                    self._redact_tool_value(arguments),
+                    self._redact_tool_value(result),
+                    self._redact_tool_value(metadata),
                 )
             else:
                 # Fall back to persisting the tool call as a message so the
@@ -1415,7 +1458,7 @@ class PraisonAIDB:
                     session_id=session_id,
                     role="tool",
                     content=tool_content,
-                    metadata={"tool_name": tool_name, **(metadata or {})},
+                    metadata={"tool_name": tool_name, **self._redact_tool_value(metadata or {})},
                     created_at=time.time(),
                 )
                 await self._dispatch_async(

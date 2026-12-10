@@ -71,7 +71,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Sandbox | 5 | 7 | 3719 |
 | ✅ Security | 1 | 3 | 3794 |
 | ✅ Sessions | 4 | 20 | 8630 |
-| ✅ Skills | 6 | 15 | 5881 |
+| ✅ Skills | 6 | 15 | 5994 |
 | ✅ Tasks | 2 | 10 | 3595 |
 | ✅ Telemetry | 1 | 2 | 681 |
 | ✅ Templates | 1 | 8 | 1803 |

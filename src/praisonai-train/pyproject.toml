@@ -64,6 +64,9 @@ mlx = [
     "sentencepiece>=0.2.0",
     "huggingface_hub>=0.34.0",
 ]
+# `praisonai-train serve --engine vllm|sglang` (Linux + CUDA GPU).
+vllm = ["vllm"]
+sglang = ["sglang[all]"]
 # `task: embedding`: sentence-transformers trains it; unsloth (from [llm]) is
 # used when present for FastSentenceTransformer, otherwise plain PyTorch.
 embedding = [
@@ -101,7 +104,7 @@ image = [
 # unsloth (from [llm]) is used when present for FastModel, otherwise plain PyTorch.
 classification = [
     "torch>=2.6.0",
-    "transformers>=4.52.4",
+    "transformers[sentencepiece]>=4.52.4",
     "datasets>=3.4.1",
     "peft>=0.18.0",
     "accelerate>=0.34.1",
@@ -118,8 +121,12 @@ tts = [
     "soundfile>=0.12.1",
     "scipy>=1.10",
 ]
+# `from-docs`: reading PDFs (text, Markdown and HTML need nothing extra).
+docs = [
+    "pypdf>=4.0",
+]
 all = [
-    "praisonai-train[llm,vision,embedding,reranker,classification,image,audio,tts]",
+    "praisonai-train[llm,vision,embedding,reranker,classification,image,audio,tts,docs]",
 ]
 
 [project.urls]

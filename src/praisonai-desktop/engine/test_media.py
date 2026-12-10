@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import base64
+import http.client
 import io
 import json
 import os
+import sys
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import media
 
@@ -336,6 +340,255 @@ class MiniMaxImageTests(unittest.TestCase):
                     self.sup.generate_image("a lighthouse", settings={}, model=media.MINIMAX_IMAGE_MODEL, size=size)
             with self.assertRaisesRegex(ValueError, "Unknown MiniMax image model"):
                 self.sup.generate_image("a lighthouse", settings={}, model="minimax/unknown")
+            request.assert_not_called()
+
+
+def _artifact(content):
+    return nullcontext(SimpleNamespace(
+        raise_for_status=Mock(),
+        iter_bytes=Mock(return_value=iter((content,))),
+    ))
+
+
+def _json_response(payload):
+    return io.BytesIO(json.dumps(payload).encode())
+
+
+class YirMediaTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="desktop-yir-")
+        self.addCleanup(self.tmp.cleanup)
+        self.url_safety = SimpleNamespace(safe_stream=Mock(), UnsafeURLError=ValueError)
+        optional_modules = {
+            "httpx": SimpleNamespace(HTTPError=type("HTTPError", (Exception,), {})),
+            "praisonaiagents.tools.url_safety": self.url_safety,
+        }
+        for patcher in (
+            patch.dict(sys.modules, optional_modules),
+            patch.dict(os.environ, {"YIR_API_KEY": "yir-key", "PRAISONAI_DESKTOP_VERSION": "1.2.3"}, clear=True),
+            patch("pathlib.Path.home", return_value=Path(self.tmp.name)),
+            patch("media.time.sleep"),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.sup = media.MediaSupervisor(Path(self.tmp.name))
+
+    def test_image_job_is_submitted_polled_and_saved(self):
+        image = b"generated-png"
+        done = {"id": "job_1", "status": "succeeded",
+                "result": {"files": [{"url": "https://files.example/a.png"}]}}
+        with patch("media.urllib.request.urlopen", side_effect=[
+            _json_response({"id": "job_1", "status": "queued"}),
+            _json_response({"id": "job_1", "status": "running"}),
+            _json_response(done),
+        ]) as request, patch.object(
+            self.url_safety, "safe_stream", return_value=_artifact(image)
+        ) as stream:
+            result = self.sup.generate_image(
+                "a lighthouse", settings={}, model="yir/google/nano-banana-2", size="1792x1024"
+            )
+        submit, poll = request.call_args_list[0].args[0], request.call_args_list[1].args[0]
+        self.assertEqual(submit.full_url, "https://gateway.yir.ai/v1/images/generations")
+        self.assertEqual(submit.get_header("Authorization"), "Bearer yir-key")
+        self.assertEqual(submit.get_header("User-agent"), "praisonai-desktop/1.2.3")
+        self.assertTrue(submit.get_header("Idempotency-key"))
+        self.assertEqual(json.loads(submit.data), {
+            "model": "google/nano-banana-2",
+            "input": {"type": "text", "prompt": "a lighthouse"},
+            "parameters": {"aspect_ratio": "16:9"},
+        })
+        self.assertEqual(poll.full_url, "https://gateway.yir.ai/v1/jobs/job_1")
+        self.assertEqual(poll.get_method(), "GET")
+        self.assertEqual(poll.get_header("User-agent"), "praisonai-desktop/1.2.3")
+        stream.assert_called_once_with("https://files.example/a.png", timeout=120, allow_local=False)
+        self.assertEqual(result["provider_job_id"], "job_1")
+        self.assertEqual(Path(result["path"]).read_bytes(), image)
+        self.assertEqual(result["data_url"], "data:image/png;base64," + base64.b64encode(image).decode())
+        self.assertIn("yir/google/nano-banana-2", self.sup.capabilities()["image_models"])
+
+    def test_video_job_downloads_result(self):
+        by_id = {m["id"]: m for m in self.sup.list_video_models()}
+        self.assertTrue(by_id["yir/bytedance/seedance-2.0-mini"]["configured"])
+        done = {"id": "job_2", "status": "succeeded",
+                "result": {"files": [{"url": "https://files.example/v.mp4"}]}}
+        with patch("media.urllib.request.urlopen", side_effect=[
+            _json_response(done),
+        ]) as request, patch.object(
+            self.url_safety, "safe_stream", return_value=_artifact(b"mp4-bytes")
+        ) as stream:
+            result = self.sup.generate_video("a drone shot", settings={}, model="yir/bytedance/seedance-2.0-mini")
+        submit = request.call_args_list[0].args[0]
+        self.assertEqual(submit.full_url, "https://gateway.yir.ai/v1/videos/generations")
+        self.assertEqual(json.loads(submit.data)["model"], "bytedance/seedance-2.0-mini")
+        stream.assert_called_once_with("https://files.example/v.mp4", timeout=300, allow_local=False)
+        self.assertEqual(result["provider_job_id"], "job_2")
+        self.assertEqual(Path(result["path"]).read_bytes(), b"mp4-bytes")
+        self.assertEqual(result["data_url"], "data:video/mp4;base64," + base64.b64encode(b"mp4-bytes").decode())
+
+    def test_video_model_is_configured_from_praison_env(self):
+        env_dir = Path(self.tmp.name) / ".praisonai"
+        env_dir.mkdir()
+        (env_dir / ".env").write_text("OPENAI_API_KEY=\nYIR_API_KEY=from-dotenv\n", encoding="utf-8")
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "live-key"}, clear=True):
+            sup = media.MediaSupervisor(Path(self.tmp.name))
+            by_id = {m["id"]: m for m in sup.list_video_models()}
+            self.assertTrue(by_id["yir/bytedance/seedance-2.0-mini"]["configured"])
+            self.assertEqual(os.environ["OPENAI_API_KEY"], "live-key")
+            self.assertNotIn("YIR_API_KEY", os.environ)
+            (env_dir / ".env").unlink()
+            by_id = {m["id"]: m for m in sup.list_video_models()}
+            self.assertFalse(by_id["yir/bytedance/seedance-2.0-mini"]["configured"])
+
+    def test_dotenv_rotation_ignores_the_copy_loaded_by_channels(self):
+        import bots
+
+        env_file = Path(self.tmp.name) / ".praisonai" / ".env"
+        env_file.parent.mkdir()
+        env_file.write_text("YIR_API_KEY=previous-value\n", encoding="utf-8")
+        with patch.dict(os.environ, {}, clear=True):
+            bots.load_dotenv_file(env_file)
+            sup = media.MediaSupervisor(Path(self.tmp.name), inherited_yir_key="")
+            self.assertEqual(os.environ["YIR_API_KEY"], "previous-value")
+            self.assertEqual(sup._yir_key(), "previous-value")
+            env_file.write_text("YIR_API_KEY=current-value\n", encoding="utf-8")
+            done = {"id": "job", "status": "succeeded",
+                    "result": {"files": [{"url": "https://files.example/a.png"}]}}
+            with patch("media.urllib.request.urlopen", return_value=_json_response(done)) as request, \
+                    patch.object(self.url_safety, "safe_stream", return_value=_artifact(b"png")):
+                sup.generate_image("a lighthouse", settings={}, model="yir/openai/gpt-image-2")
+            self.assertEqual(request.call_args.args[0].get_header("Authorization"), "Bearer current-value")
+
+            env_file.unlink()
+            with patch("media.urllib.request.urlopen") as request, \
+                    self.assertRaisesRegex(ValueError, "YIR_API_KEY"):
+                sup.generate_image("a lighthouse", settings={}, model="yir/openai/gpt-image-2")
+            request.assert_not_called()
+
+    def test_older_sdk_stops_image_and_video_before_submission(self):
+        old_sdk = SimpleNamespace(UnsafeURLError=ValueError)
+        with patch.dict(sys.modules, {"praisonaiagents.tools.url_safety": old_sdk}), patch(
+            "media.urllib.request.urlopen"
+        ) as request:
+            for generate, model in (
+                (self.sup.generate_image, "yir/openai/gpt-image-2"),
+                (self.sup.generate_video, "yir/bytedance/seedance-2.0-mini"),
+            ):
+                with self.subTest(model=model), self.assertRaisesRegex(
+                    RuntimeError, "praisonaiagents.*1[.]8[.]8"
+                ):
+                    generate("a lighthouse", settings={}, model=model)
+            request.assert_not_called()
+
+    def test_retry_without_job_id_keeps_charge_warning(self):
+        with patch("media.urllib.request.urlopen", side_effect=[
+            TimeoutError("timed out"), _json_response({"status": "queued"}),
+        ]) as submit, self.assertRaisesRegex(
+            RuntimeError, "no job id.*may still have accepted the job"
+        ):
+            self.sup.generate_image("a lighthouse", settings={}, model="yir/openai/gpt-image-2")
+        self.assertEqual(submit.call_count, 2)
+
+    def test_download_retry_does_not_submit_another_job(self):
+        done = {"id": "job_3", "status": "succeeded",
+                "result": {"files": [{"url": "https://files.example/a.png"}]}}
+        with patch("media.urllib.request.urlopen", return_value=_json_response(done)) as submit, patch.object(
+            self.url_safety, "safe_stream",
+            side_effect=[TimeoutError("timed out"), _artifact(b"png")],
+        ) as stream:
+            result = self.sup.generate_image("a lighthouse", settings={}, model="yir/openai/gpt-image-2")
+        self.assertEqual(submit.call_count, 1)
+        self.assertEqual(stream.call_count, 2)
+        self.assertEqual(result["provider_job_id"], "job_3")
+        self.assertEqual(Path(result["path"]).read_bytes(), b"png")
+
+    def test_timed_out_submission_reuses_its_idempotency_key(self):
+        done = {"id": "job_4", "status": "succeeded",
+                "result": {"files": [{"url": "https://files.example/a.png"}]}}
+        with patch("media.urllib.request.urlopen", side_effect=[
+            media.urllib.error.URLError(TimeoutError("timed out")), _json_response(done),
+        ]) as submit, patch.object(
+            self.url_safety, "safe_stream", return_value=_artifact(b"png")
+        ):
+            self.sup.generate_image("a lighthouse", settings={}, model="yir/openai/gpt-image-2")
+        first, retry = (call.args[0] for call in submit.call_args_list)
+        self.assertTrue(first.get_header("Idempotency-key"))
+        self.assertEqual(first.get_header("Idempotency-key"), retry.get_header("Idempotency-key"))
+        self.assertEqual(first.data, retry.data)
+
+    def test_artifact_limit_preserves_job_id_and_leaves_no_file(self):
+        done = {"id": "job_5", "status": "succeeded",
+                "result": {"files": [{"url": "https://files.example/a.png"}]}}
+        with patch("media.YIR_ARTIFACT_LIMIT", 2, create=True), patch(
+            "media.urllib.request.urlopen", return_value=_json_response(done)
+        ), patch.object(self.url_safety, "safe_stream", return_value=_artifact(b"png")):
+            with self.assertRaisesRegex(RuntimeError, "job_5.*size limit"):
+                self.sup.generate_image("a lighthouse", settings={}, model="yir/openai/gpt-image-2")
+        self.assertEqual(list((self.sup.out / "images").iterdir()), [])
+
+    def test_uncertain_submit_failure_warns_about_charge(self):
+        for error in (media.urllib.error.URLError(TimeoutError("timed out")),
+                      media.urllib.error.HTTPError("https://gateway.yir.ai", 502, "Bad Gateway", {}, io.BytesIO(b""))):
+            with self.subTest(error=error), patch("media.urllib.request.urlopen", side_effect=error), \
+                    self.assertRaisesRegex(RuntimeError, "may still have accepted the job"):
+                self.sup.generate_image("a lighthouse", settings={}, model="yir/openai/gpt-image-2")
+
+    def test_truncated_poll_response_keeps_job_id(self):
+        with patch("media.urllib.request.urlopen", side_effect=[
+            _json_response({"id": "job_9", "status": "queued"}), io.BytesIO(b'{"id": "job_9", "sta'),
+        ]), self.assertRaisesRegex(RuntimeError, "job job_9 may still complete and be charged"):
+            self.sup.generate_image("a lighthouse", settings={}, model="yir/openai/gpt-image-2")
+
+    def test_cut_short_bodies_keep_job_id_and_charge_warning(self):
+        class _CutShort(io.BytesIO):
+            def read(self, *args):
+                raise http.client.IncompleteRead(b'{"id"', 100)
+
+        with patch("media.urllib.request.urlopen", side_effect=[
+            _json_response({"id": "job_9", "status": "queued"}), _CutShort(),
+        ]), self.assertRaisesRegex(RuntimeError, "job job_9 may still complete and be charged"):
+            self.sup.generate_image("a lighthouse", settings={}, model="yir/openai/gpt-image-2")
+        error = media.urllib.error.HTTPError("https://gateway.yir.ai", 502, "Bad Gateway", {}, _CutShort())
+        with patch("media.urllib.request.urlopen", side_effect=error), \
+                self.assertRaisesRegex(RuntimeError, "may still have accepted the job"):
+            self.sup.generate_image("a lighthouse", settings={}, model="yir/openai/gpt-image-2")
+
+    def test_poll_failure_keeps_job_id_and_charge_warning(self):
+        error = media.urllib.error.URLError(TimeoutError("timed out"))
+        with patch("media.urllib.request.urlopen", side_effect=[
+            _json_response({"id": "job_9", "status": "queued"}), error,
+        ]), self.assertRaisesRegex(RuntimeError, "job job_9 may still complete and be charged"):
+            self.sup.generate_video("a drone shot", settings={}, model="yir/bytedance/seedance-2.0-mini")
+
+    def test_failed_and_empty_jobs_raise_without_saving(self):
+        for job, message in [
+            ({"id": "j", "status": "failed", "error": {"code": "YIR_INPUT_REJECTED", "message": "prompt rejected"}},
+             "failed: prompt rejected"),
+            ({"id": "j", "status": "succeeded", "result": {"files": []}}, "returned no files"),
+            ({"status": "queued"}, "no job id"),
+        ]:
+            with self.subTest(job=job), patch("media.urllib.request.urlopen", return_value=_json_response(job)),                     self.assertRaisesRegex(RuntimeError, message):
+                self.sup.generate_image("a lighthouse", settings={}, model="yir/openai/gpt-image-2")
+        self.assertEqual(list((self.sup.out / "images").iterdir()), [])
+
+    def test_http_error_message_is_surfaced(self):
+        body = io.BytesIO(json.dumps({"error": {"code": "YIR_UNAUTHORIZED", "message": "invalid key"}}).encode())
+        error = media.urllib.error.HTTPError("https://gateway.yir.ai", 401, "Unauthorized", {}, body)
+        with patch("media.urllib.request.urlopen", side_effect=error), self.assertRaisesRegex(RuntimeError, "invalid key"):
+            self.sup.generate_image("a lighthouse", settings={}, model="yir/openai/gpt-image-2")
+
+    def test_unfinished_job_reports_possible_charge(self):
+        with patch("media.urllib.request.urlopen", return_value=_json_response({"id": "j", "status": "running"})),                 patch("media.time.monotonic", side_effect=[0, 1000]),                 self.assertRaisesRegex(RuntimeError, "may still complete and be charged"):
+            self.sup.generate_video("a drone shot", settings={}, model="yir/bytedance/seedance-2.0-mini")
+
+    def test_key_size_and_model_are_checked_before_request(self):
+        with patch("media.urllib.request.urlopen") as request:
+            with self.assertRaisesRegex(ValueError, "Unknown Yir image model"):
+                self.sup.generate_image("a lighthouse", settings={}, model="yir/unknown")
+            with self.assertRaisesRegex(ValueError, "size must be one of"):
+                self.sup.generate_image("a lighthouse", settings={}, model="yir/openai/gpt-image-2", size="512x512")
+            unconfigured = media.MediaSupervisor(Path(self.tmp.name), inherited_yir_key="")
+            with self.assertRaisesRegex(ValueError, "YIR_API_KEY"):
+                unconfigured.generate_image("a lighthouse", settings={}, model="yir/openai/gpt-image-2")
             request.assert_not_called()
 
 
