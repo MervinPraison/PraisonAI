@@ -44,6 +44,12 @@ def resolve(spec):
     """
     if callable(spec):
         return spec
+    if isinstance(spec, str) and spec.startswith("builtin:"):
+        from praisonai_train.rewards.builtin import BUILTIN
+        name = spec.partition(":")[2]
+        if name not in BUILTIN:
+            raise RewardError(f"no built-in reward '{name}'. Built-ins: {', '.join(BUILTIN)}")
+        return BUILTIN[name]
     if not isinstance(spec, str) or ":" not in spec:
         raise RewardError(
             f"reward function {spec!r} is not a 'module:function' path. "

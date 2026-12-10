@@ -173,6 +173,7 @@ PIP_PACKAGES=(
     "bitsandbytes>=0.45.5,!=0.46.0,!=0.48.0"
     "datasets>=3.4.1"
     "sentencepiece>=0.2.0"
+    "gguf>=0.10.0"
     "protobuf"
     "huggingface_hub>=0.34.0"
     "wandb"

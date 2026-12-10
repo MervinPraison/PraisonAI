@@ -72,6 +72,17 @@ def _num(v) -> str:
     return f"{v:.4f}" if ok else "not measured"
 
 
+def _row_counts(report: Mapping) -> str:
+    """": N training rows, M held-out rows." with what the run knows; "." when it knows neither.
+
+    The text LLM trainer passes an empty report, which printed "? training rows".
+    """
+    parts = [f"{report[k]} {label}" for k, label in (("train_rows", "training rows"),
+                                                     ("eval_rows", "held-out rows"))
+             if isinstance(report.get(k), int) and not isinstance(report.get(k), bool)]
+    return (": " + ", ".join(parts) + ".") if parts else "."
+
+
 def render(out: str, config: Mapping, report: Mapping, where: str) -> str:
     from praisonai_train.train._st_common import dataset_source
     task, raw_base = _task(config, report), config.get("model_name") or report.get("model", "")
@@ -98,9 +109,7 @@ def render(out: str, config: Mapping, report: Mapping, where: str) -> str:
     lines = front + [f"# {title}", "",
                      f"Fine-tuned from {f'`{base}`' if base else 'a local model'} with PraisonAI Train: task `{task}`, method {method}.",
                      "", "## Data", "", (f"`{data}`" if data else "A local dataset") +
-                     (f" (split `{split}`)" if split else "") +
-                     f": {report.get('train_rows', '?')} training rows, "
-                     f"{report.get('eval_rows', '?')} held-out rows."]
+                     (f" (split `{split}`)" if split else "") + _row_counts(report)]
     base_m, tuned = report.get("base") or {}, report.get("tuned") or {}
     keys = [k for k in sorted(tuned) if isinstance(tuned[k], (int, float)) and not isinstance(tuned[k], bool)]
     lines += ["", "## Evaluation (held-out rows)", ""]

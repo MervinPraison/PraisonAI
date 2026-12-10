@@ -2,15 +2,47 @@
 
 ## Unreleased
 
+## 0.2.16 (10 Dec 2026)
+
 ### Changes
+- GGUF export sets `VIRTUAL_ENV` to the running venv or conda env for the export call only, so unsloth's `uv pip install gguf ...` no longer stops with "No virtual environment found" in a `uv venv`. A system Python without pip and without the converter packages is refused up front with their names.
+- The `[llm]` extra and conda installer include `gguf>=0.10.0`. Loading a `gguf_file` checks that requirement before asking Unsloth to load the model.
+- The model card no longer prints "? training rows, ? held-out rows" when the run does not know the counts (text LLM runs); it names the dataset and stops.
+- A completed `llm --remote-host` run prints a `praisonai-train remote fetch ...` command when it finds the saved model inside the run directory.
 - `praisonai-train llm` now refuses `push_to_hub: true`, because it uploads every training checkpoint (training_args.bin, local paths) without the personal-info check. Use `huggingface_save: true` with `hf_model_name` (pushed through the check), or set `allow_personal_info: true` / `--allow-personal-info` to push anyway.
 - Floors raised to `unsloth>=2026.12.5` and `unsloth_zoo>=2026.12.4` (main and Apple Silicon MLX lines); `preflight.FLOORS` follows.
+- When Unsloth fails to import and PyTorch cannot see a GPU, `llm` training, `infer`, and `export` can report a CUDA major-version mismatch between PyTorch and the NVIDIA driver (#7289).
+- When the installed TRL distillation config lacks `max_length`, training explains that `max_seq_length` does not cap the sequence and that `max_completion_length` bounds the student's answers.
 
 ### New
+- Generate model cards by default for saved models across the training tasks. Cards include the base model, dataset, method, hyperparameters and available run facts, evaluation limits, samples and licensing information. Use `model_card: off` to disable generation or set a path to supply your own card (#7252, #7263, #7266, #7272).
+- Checked Hub uploads scrub cards and configuration files, exclude `training_args.bin`, and flag personal information in other text files and GGUF metadata. This covers task trainers, merged text and vision models, GGUF exports and model cards. `allow_personal_info: true` or `--allow-personal-info` permits uploads that would otherwise be blocked. The explicit `push_to_hub` checkpoint path can upload `training_args.bin` when this override is enabled (#7268, #7275, #7280).
+- Image LoRA for Z-Image (Turbo) and Qwen-Image-2.1 (`image_family: z-image | qwen-image-2.1`); both need `diffusers>=0.43.0` and are refused up front on an older one (#7264, #7279).
+- Qwen4: `reasoning_effort` is checked against the chat encoder's values (`xhigh`, `high`, `low`, `off`) before training; the Qwen4-35B-A3B MTP drafter is known and Qwen4 serves with 3 draft tokens on one GPU (#7253, #7256).
+- Image eval can add `subject_fidelity` (DINOv2) to eval.json (#7250).
+- TTS eval keeps the base and tuned clips with an index, and scores 30 ASR samples by default (#7251).
+- Continue training your own LoRA: `model_name` may be an earlier run's adapter folder; training continues that adapter with its own LoRA settings and says which config keys it ignored (#7314).
+- GRPO/RLOO variants are named, checked top-level keys: `loss_type`, `importance_sampling_level`, `epsilon`, `epsilon_high`, `delta`, `scale_rewards`, `reward_weights`, `mask_truncated_completions`, `temperature`, `top_p`. A bad value is refused at config load with the allowed list.
+- `env:` maps UNSLOTH_* flags (other names are refused) and `vllm_standby: true` sets `UNSLOTH_VLLM_STANDBY=1`. They are applied before unsloth is imported, and reach torchrun ranks and `--remote-host` runs.
+- A mixture-of-experts model trains 16-bit LoRA when 4-bit was only the default (a NOTE says so). An explicit `load_in_4bit: true` is kept, with a warning.
+- Built-in GRPO rewards: `reward_funcs: [builtin:correctness, builtin:int_answer, builtin:strict_format, builtin:soft_format, builtin:xml_count]` (`<reasoning>`/`<answer>` format, `answer` column), usable beside `module:function` paths.
+- Inkling 2 Mini/Small: `reasoning_effort` is checked against what its chat template accepts (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or a number from 0.0 to 0.99) and the turn markers are known (`<|message_user|>` / `<|message_model|>`).
+- Tool-calling SFT: a `tools` column (a list or a JSON string), assistant `tool_calls` and `tool` turns reach the chat template (`apply_chat_template(..., tools=...)`) instead of being dropped by the ShareGPT standardiser.
 - Vision runs forward `float8_training` and `offload_layers` to unsloth like text runs do, and `float8_training` in `model_kwargs` turns the 4-bit default off.
 - `--remote-host` with `num_gpus: N` expects N GPUs on the remote host unless `--remote-gpus` (or `remote.gpus`) says otherwise; before, preflight expected 1 and a short box failed later.
 - LoRA base formats keep their value: `load_in_4bit: nvfp4 | mxfp4 | nf4`, `load_in_8bit: int8` (rotated int8 base), `load_in_fp8: block`. Before, each was read as false and 4-bit stayed on.
 - `float8_training` (`true`, `int8`, `fp8_lora`, ...) and `offload_layers` (`auto` or a number) reach unsloth's loader as written; `offload_layers` also reaches `get_peft_model`. `float8_training` turns the 4-bit default off.
+- Opt in to a bounded preview of actual SFT labels during training with `--preview-tokens` or `preview_tokens: true`.
+
+### Fixes
+- `method: cpt` runs on a base model that has no chat template (#7310).
+- `num_gpus: 2` on a dense text model no longer crashes in DDP: `ddp_find_unused_parameters` defaults to false there (#7318).
+- `--remote-python ~/venv/bin/python` works: a leading `~/` expands on the remote host (#7319).
+- `env:` flags are checked before local and remote setup, and GRPO/RLOO option values must be finite (#7315, #7317).
+- The image trainer caches latents a batch at a time instead of holding every full-size pixel tensor (a 5,000-image set no longer runs out of memory before training) (#7257).
+- Image trainer progress lines are flushed, so a `nohup` log updates live (#7249).
+- A Hub push with a compressed `save_method` (`fp8`, `mxfp4`, `nvfp4`, `mxfp8`, ...) uploads the quantized copy unsloth writes beside the merge, not the 16-bit merge, and the copy is no longer left in `output_dir`.
+- Full continued pretraining (`method: cpt`, `full_finetuning: true`) skips the LoRA-only note about frozen embeddings.
 
 ## 0.2.15
 

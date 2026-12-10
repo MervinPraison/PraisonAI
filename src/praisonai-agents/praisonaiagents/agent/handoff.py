@@ -15,6 +15,7 @@ import dataclasses
 from dataclasses import dataclass, field
 from enum import Enum
 import inspect
+import re
 from contextlib import contextmanager, asynccontextmanager
 from praisonaiagents._logging import get_logger
 import asyncio
@@ -164,6 +165,26 @@ from ..errors import (
     HandoffTimeoutError,
     HandoffValidationError
 )
+
+_UNSAFE_TOOL_NAME = re.compile(r"[^a-z0-9_-]+")
+_MAX_TOOL_NAME_LENGTH = 64
+
+
+def _default_tool_name(prefix: str, agent_name: str) -> str:
+    """Preserve valid defaults and suffix names that would lose information."""
+    normalized = agent_name.lower().replace(" ", "_")
+    room = _MAX_TOOL_NAME_LENGTH - len(prefix)
+    if len(normalized) <= room and not _UNSAFE_TOOL_NAME.search(normalized):
+        return f"{prefix}{normalized}"
+
+    # FNV-1a over UTF-8. The TypeScript SDK uses the same digest.
+    digest = 0x811C9DC5
+    for byte in normalized.encode("utf-8"):
+        digest = ((digest ^ byte) * 0x01000193) & 0xFFFFFFFF
+    stem = _UNSAFE_TOOL_NAME.sub("_", normalized)[:room - 10].strip("_")
+    # Uppercase H distinguishes a generated suffix from a valid lowercased name.
+    return f"{prefix}{stem + '_' if stem else ''}H{digest:08x}"
+
 
 # Per-task/per-thread storage for tracking handoff chains.
 #
@@ -483,9 +504,7 @@ class Handoff:
         
     def default_tool_name(self) -> str:
         """Generate default tool name based on agent name."""
-        # Convert agent name to snake_case for tool name
-        agent_name = self.agent.name.lower().replace(' ', '_')
-        return f"transfer_to_{agent_name}"
+        return _default_tool_name("transfer_to_", self.agent.name)
         
     def default_tool_description(self) -> str:
         """Generate default tool description based on agent role and goal."""

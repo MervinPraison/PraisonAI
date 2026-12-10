@@ -12,6 +12,7 @@ import logging
 import os
 import threading
 from contextlib import contextmanager
+from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -91,9 +92,9 @@ class AuditLogHook:
                             Default False to keep log compact.
             max_output_chars: Maximum characters of tool output to log
                               (only used when include_output=True).
-            redactor: Callable applied to tool_input before writing, to strip
-                      secrets (api keys, tokens, passwords). Defaults to a
-                      built-in key-name denylist redactor. Pass None to disable.
+            redactor: Callable applied to tool input and included output.
+                      Defaults to the built-in key-name redactor.
+                      Pass None to disable redaction.
             sensitive_keys: Override the denylist of key names to redact.
         """
         self._log_path = os.path.expanduser(log_path or _DEFAULT_LOG_PATH)
@@ -190,6 +191,26 @@ class AuditLogHook:
                 finally:
                     self._fh = None
 
+    def _format_tool_output(self, raw: Any) -> str:
+        if self._redactor is None:
+            return str(raw)
+
+        from praisonaiagents.secrets import redact_outbound
+
+        try:
+            if isinstance(raw, str) and raw.lstrip().startswith(("{", "[")):
+                try:
+                    decoded = json.loads(raw)
+                except ValueError:
+                    pass
+                else:
+                    safe = self._redactor(decoded)
+                    return redact_outbound(json.dumps(safe, ensure_ascii=False, default=str))
+            return redact_outbound(str(self._redactor(deepcopy(raw))))
+        except Exception:
+            logger.warning("Could not redact audit tool output")
+            return _REDACTED
+
     def create_after_tool_hook(self) -> Callable:
         """
         Create an AFTER_TOOL hook function.
@@ -221,9 +242,7 @@ class AuditLogHook:
             if hook._include_output:
                 raw = getattr(data, "tool_output", None)
                 if raw is not None:
-                    safe = hook._redactor(raw) if hook._redactor else raw
-                    text = safe if isinstance(safe, str) else json.dumps(safe, default=str)
-                    entry["tool_output"] = text[: hook._max_output_chars]
+                    entry["tool_output"] = hook._format_tool_output(raw)[: hook._max_output_chars]
             hook._write(entry)
             return None
 

@@ -66,3 +66,46 @@ class TestPraisonAIDBToolTurnRoundTrip(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_stored_tool_turns_keep_their_shape_after_redaction(tmp_path):
+    import asyncio
+    import json
+
+    from praisonai.db.adapter import SQLiteDB
+    from praisonai.security.audit import _REDACTED
+
+    path = str(tmp_path / "tool-turns.db")
+    arguments = '{ "path": "a.txt", "api_key": "fixture-secret" }'
+    calls = [{
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "read_file", "arguments": arguments},
+    }]
+    with SQLiteDB(path=path) as db:
+        db.on_agent_start("agent", "structured")
+        db.on_assistant_message("structured", "", tool_calls=calls)
+        db.on_tool_message("structured", '{"content":"sample","token":"fixture-result"}', "call_1")
+        db.on_agent_start("agent", "legacy")
+        db.on_tool_call("legacy", "lookup", {"api_key": "fixture-sync"}, {"ok": True})
+        asyncio.run(db.aon_tool_call(
+            "legacy", "lookup", {"q": "a"}, {"token": "fixture-async", "ok": True}
+        ))
+
+    assert calls[0]["function"]["arguments"] == arguments
+    with SQLiteDB(path=path) as reopened:
+        assistant, tool = reopened.on_agent_start("agent", "structured")
+        call = assistant.tool_calls[0]
+        assert (call["id"], call["type"], call["function"]["name"]) == (
+            "call_1", "function", "read_file"
+        )
+        assert json.loads(call["function"]["arguments"]) == {"path": "a.txt", "api_key": _REDACTED}
+        assert tool.tool_call_id == "call_1"
+        assert json.loads(tool.content) == {"content": "sample", "token": _REDACTED}
+        sync_turn, async_turn = reopened.on_agent_start("agent", "legacy")
+    assert json.loads(sync_turn.content) == {
+        "tool": "lookup", "args": {"api_key": _REDACTED}, "result": str({"ok": True})
+    }
+    assert json.loads(async_turn.content) == {
+        "tool": "lookup", "args": {"q": "a"}, "result": str({"token": _REDACTED, "ok": True})
+    }

@@ -8,6 +8,7 @@ Extra debug logging is added to help trace the root cause of errors.
 """
 
 import os
+import json
 import logging
 import re
 import sys
@@ -25,6 +26,7 @@ from praisonai_train.train.llm.model_compat import (
     FINETUNE_SELECTORS,
     align_eos,
     generate_kwargs,
+    moe_four_bit,
     is_sequence_classifier,
     chat_template_kwargs,
     derive_response_markers,
@@ -40,6 +42,7 @@ from praisonai_train.train.llm.model_compat import (
     passthrough_kwargs,
     detect_end_of_turn,
     disable_router_logits,
+    default_find_unused_parameters,
     has_usable_template,
     is_moe_config,
     load_model_config_dict,
@@ -68,6 +71,8 @@ def _debug(*args, **kwargs):
 # provide, and whether the method needs a frozen reference model. Adding a method
 # is one entry plus its import.
 from praisonai_train.train.llm.methods import TRAINING_METHODS  # noqa: E402  (re-exported)
+from praisonai_train.train.llm.rl_options import RL_KEYS, rl_options  # noqa: E402
+from praisonai_train.train.llm.env_flags import config_env, unsloth_env  # noqa: E402
 
 # Turn markers for masking the prompt out of the loss.
 #
@@ -97,6 +102,9 @@ RESPONSE_MARKERS = {
     "phi4": ("<|im_start|>user<|im_sep|>", "<|im_start|>assistant<|im_sep|>"),
     "gptoss": ("<|start|>user<|message|>", "<|start|>assistant<|channel|>final<|message|>"),
     "zephyr": ("<|user|>\n", "<|assistant|>\n"),
+    # Inkling 2 (chat_template.jinja): <|message_user|><|content_text|>..., and the model's
+    # reply opens <|message_model|> (then <|content_thinking|> or <|content_text|>).
+    "inkling": ("<|message_user|>", "<|message_model|>"),
 }
 
 # Which markers a chat_template name uses. Matched longest-first so "llama-3.1"
@@ -118,7 +126,7 @@ TEMPLATE_TO_MARKERS = {
     "gemma_chatml": "chatml", "gemma2_chatml": "chatml",
     "mistral": "mistral",
     "phi-3": "phi", "phi-35": "phi", "phi-3.5": "phi",
-    "zephyr": "zephyr",
+    "zephyr": "zephyr", "inkling": "inkling",
 }
 
 
@@ -212,6 +220,38 @@ LOADER_OPTIONS = (
     "float8_kv_cache", "use_exact_model_name", "rope_scaling",
     "float32_mixed_precision", "resize_model_vocab", "fix_tokenizer",
 )
+
+
+def adapter_lora_settings(model):
+    """The LoRA settings of an adapter that was loaded with the model, else {}.
+
+    `model_name` may be the folder of an earlier run's adapter (round 2, or
+    SFT then DPO). unsloth then keeps training that adapter, but only when
+    get_peft_model is called with the adapter's own settings; any other value
+    raises "Your model already has LoRA adapters. Your new parameters are
+    different." after the model has loaded.
+    """
+    peft_config = getattr(model, "peft_config", None)
+    cfg = peft_config.get("default") if isinstance(peft_config, dict) else None
+    if cfg is None:
+        return {}
+    found = {}
+    for key in ("r", "lora_alpha", "lora_dropout", "bias", "use_rslora", "use_dora",
+                "layers_to_transform", "layers_pattern", "init_lora_weights"):
+        if hasattr(cfg, key):
+            found[key] = getattr(cfg, key)
+    targets = getattr(cfg, "target_modules", None)
+    if targets:
+        found["target_modules"] = targets if isinstance(targets, str) else sorted(targets)
+    tied = sorted(getattr(cfg, "modules_to_tie", None) or ())
+    # Fold PEFT's embedding aliases without changing other qualified module names.
+    aliases = {"model.embed_tokens": "embed_tokens", "model.lm_head": "lm_head"}
+    saved = dict.fromkeys(aliases.get(name, name)
+                          for name in [*(getattr(cfg, "modules_to_save", None) or ()), *tied])
+    found["modules_to_save"] = list(saved) or None
+    if hasattr(cfg, "ensure_weight_tying") or tied:
+        found["ensure_weight_tying"] = bool(tied)
+    return found
 
 
 def model_access_kwargs(config, flag):
@@ -422,7 +462,16 @@ def _lazy_import_training_deps():
         # unsloth first: it patches transformers/peft/trl at import, and warns
         # ("Unsloth should be imported before [transformers, peft]") when they
         # were imported before it, with some patches then not applied.
-        import unsloth  # noqa: F401
+        try:
+            import unsloth  # noqa: F401
+        except Exception as exc:
+            # unsloth refuses to import without a usable GPU. When the cause
+            # is a torch built for a newer CUDA than the driver, say so.
+            from praisonai_train.preflight import torch_driver_problem
+            problem = torch_driver_problem()
+            if problem:
+                raise RuntimeError(problem) from exc
+            raise
         import torch
         from transformers import TextStreamer, TrainingArguments
         from unsloth import FastLanguageModel, is_bfloat16_supported
@@ -485,7 +534,8 @@ def _lazy_import_training_deps():
 # ShareGPT speaker names, as unsloth's standardize_sharegpt maps them.
 _SHAREGPT_ROLES = {"system": "system", "human": "user", "user": "user",
                    "gpt": "assistant", "assistant": "assistant", "model": "assistant",
-                   "bot": "assistant", "tool": "tool"}
+                   "bot": "assistant", "tool": "tool", "input": "user",
+                   "output": "assistant"}
 
 
 def alpaca_conversation(instruction, input_text, output):
@@ -496,18 +546,79 @@ def alpaca_conversation(instruction, input_text, output):
             {"role": "assistant", "content": output or ""}]
 
 
-def standard_turns(convo):
-    """ShareGPT ``{from, value}`` turns as ``{role, content}`` (others unchanged)."""
+def _parsed_calls(calls):
+    """Assistant tool_calls with JSON-string arguments turned into dicts (what templates expect)."""
+    if not isinstance(calls, list):
+        raise ValueError("Assistant tool_calls must contain an array of tool calls.")
+    out = []
+    for call in calls:
+        fn = call.get("function", call) if isinstance(call, dict) else None
+        if not isinstance(fn, dict):
+            raise ValueError("Each assistant tool call must contain a function object.")
+        arguments = fn.get("arguments")
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments)
+            except ValueError as exc:
+                raise ValueError("Assistant tool call arguments must be a JSON object.") from exc
+        if not isinstance(arguments, dict):
+            raise ValueError("Assistant tool call arguments must be a JSON object.")
+        parsed = {**fn, "arguments": arguments}
+        out.append({**call, "function": parsed} if "function" in call else parsed)
+    return out
+
+
+def standard_turns(convo, *, for_training=False):
+    """Standardize role and content, preserving tool fields for SFT."""
     turns = []
     for turn in convo or []:
         if not isinstance(turn, dict):
             continue
-        if "role" in turn:
-            turns.append({"role": turn["role"], "content": turn.get("content")})
-        elif "from" in turn:
-            role = _SHAREGPT_ROLES.get(str(turn["from"]).lower(), turn["from"])
-            turns.append({"role": role, "content": turn.get("value")})
+        if turn.get("role") is not None:
+            role, content = turn["role"], turn.get("content")
+        elif turn.get("from") is not None:
+            role, content = turn["from"], turn.get("value")
+            if not for_training:
+                role = _SHAREGPT_ROLES.get(str(role).lower(), role)
+        else:
+            continue
+        if for_training:
+            role = _SHAREGPT_ROLES.get(str(role).strip().lower(), role)
+        out = {"role": role, "content": content}
+        if for_training:
+            for key in ("tool_calls", "tool_call_id", "name"):
+                if turn.get(key):
+                    out[key] = _parsed_calls(turn[key]) if key == "tool_calls" else turn[key]
+            if out.get("tool_calls") and out["content"] is None:
+                out["content"] = ""
+        turns.append(out)
     return turns
+
+
+def _native_chat_schema(dataset):
+    """Recognize standard chat fields using the schema for every row."""
+    features = getattr(dataset, "features", None) or {}
+    conversation = features.get("conversations")
+    fields = getattr(conversation, "feature", conversation)
+    if isinstance(fields, list) and len(fields) == 1:
+        fields = fields[0]
+    return isinstance(fields, dict) and (
+        {"role", "content"} <= fields.keys() or {"from", "value"} <= fields.keys()
+    )
+
+
+def _tools_list(value):
+    """A row's `tools` schema (a list, or a JSON string of one), else None."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError as exc:
+            raise ValueError("The tools column must contain a JSON array of tool objects.") from exc
+    if value is not None and (
+        not isinstance(value, list) or any(not isinstance(tool, dict) for tool in value)
+    ):
+        raise ValueError("The tools column must contain an array of tool objects.")
+    return value or None
 
 
 def row_conversation(row):
@@ -539,7 +650,7 @@ def row_conversation(row):
 #####################################
 # Step 1: Formatting Raw Conversations
 #####################################
-def formatting_prompts_func(examples, tokenizer, template_kwargs=None):
+def formatting_prompts_func(examples, tokenizer, template_kwargs=None, *, normalize_chat=False):
     """
     Converts each example's conversation into a single plain-text prompt.
     If the example has a "conversations" field, process it as ShareGPT-style.
@@ -568,13 +679,22 @@ def formatting_prompts_func(examples, tokenizer, template_kwargs=None):
 
     # Check if the example has a "conversations" field.
     if "conversations" in examples:
-        for convo in examples["conversations"]:
+        convos = examples["conversations"]
+        tools_column = examples.get("tools")
+        for i, convo in enumerate(convos):
+            kwargs = template_kwargs or {}
+            if normalize_chat or tools_column is not None:
+                convo = standard_turns(convo, for_training=True)
+            if tools_column is not None:
+                tools = _tools_list(tools_column[i])
+                if tools:
+                    kwargs = {**kwargs, "tools": tools}
             try:
                 formatted = tokenizer.apply_chat_template(
                     convo,
                     tokenize=False,  # Return a plain string
                     add_generation_prompt=False,
-                    **(template_kwargs or {}),
+                    **kwargs,
                 )
             except Exception as e:
                 print(f"ERROR in apply_chat_template (conversations): {e}")
@@ -659,6 +779,7 @@ class TrainModel:
         # and it still crashes in backward with "parameter marked as ready twice".
         if int(os.environ.get("WORLD_SIZE", 1)) > 1:
             os.environ.setdefault("UNSLOTH_USE_NEW_MODEL", "1")
+        os.environ.update(config_env(config_path))
         _lazy_import_training_deps()
         self.load_config(config_path)
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -713,7 +834,7 @@ class TrainModel:
     # Known config keys — anything else is flagged so typos/unsupported keys are not
     # silently ignored (important for people and agents writing configs by hand).
     KNOWN_KEYS = frozenset({
-        "allow_personal_info", "model_card",
+        "allow_personal_info", "model_card", "preview_tokens",
         "model", "model_name", "model_parameters", "max_seq_length", "load_in_4bit",
         "chat_template", "lora_r", "lora_alpha", "lora_dropout", "lora_bias",
         "lora_target_modules", "use_gradient_checkpointing", "use_rslora", "loftq_config",
@@ -725,7 +846,7 @@ class TrainModel:
         "train", "huggingface_save", "huggingface_save_gguf", "ollama_save",
         "ollama_push",
         "method", "beta", "max_prompt_length", "desirable_weight", "undesirable_weight",
-        "reward_funcs", "num_generations", "max_completion_length",
+        "reward_funcs", "num_generations", "max_completion_length", *RL_KEYS,
         "embedding_learning_rate", *UNSLOTH_OPTIMIZER_KEYS,
         "hf_private", "save_method", "commit_message", "tags",
         # Model access: a gated repo (Llama, Gemma) needs a token, a
@@ -779,6 +900,7 @@ class TrainModel:
         # as thinking off -- passed to every apply_chat_template call.
         "loader", *FINETUNE_SELECTORS,
         "chat_template_kwargs", "enable_thinking", "reasoning_effort", "response_markers",
+        "env", "vllm_standby",
         "model_kwargs", "peft_kwargs", "load_in_16bit", "load_in_fp8", *LOADER_OPTIONS,
         *LOADER_KWARGS_ONLY,
     })
@@ -831,6 +953,8 @@ class TrainModel:
     def validate_config(self):
         self.resolve_method(self.config)
         unsloth_optimizer_options(self.config)
+        rl_options(self.config)
+        unsloth_env(self.config)
 
         # A warning, not a refusal: unsloth loads plenty of models it does not
         # map (loader.py falls through to a generic path), so refusing would
@@ -1197,11 +1321,17 @@ class TrainModel:
             load_kwargs["device_map"] = {"": local_rank}
             _debug(f"DEBUG: DDP rank {local_rank}/{world_size} -> device_map {{'':{local_rank}}}")
         loader_cls = self._resolve_loader()
+        moe_four_bit(self.config, load_kwargs, getattr(self, "_is_moe", False))
         # The base load only: a saved adapter records its GGUF and unsloth reloads from that.
         load_kwargs.update(gguf_load_kwargs(self.config, self._flag))
         load_kwargs.update(passthrough_kwargs(
             self.config, loader_cls.from_pretrained, "model_kwargs", load_kwargs))
         self._check_one_precision(load_kwargs)
+        if load_kwargs.get("gguf_file"):
+            from praisonai_train.preflight import GGUF_MIN_VERSION, check, describe
+            problems = check({"gguf": GGUF_MIN_VERSION})
+            if problems:
+                raise ImportError("Loading gguf_file requires gguf.\n" + describe(problems))
         self.model, original_tokenizer = loader_cls.from_pretrained(**load_kwargs)
         _debug("DEBUG: Model and original tokenizer loaded.")
         # FastModel returns a processor for multimodal checkpoints. Padding,
@@ -1229,7 +1359,10 @@ class TrainModel:
         # produce empty training text, which corrupts the run rather than
         # reporting the real cause. A remote-code tokenizer that renders chats
         # itself (Qwen4's reference tokenizer) counts as having one.
-        if not has_usable_template(self.chat_tokenizer):
+        # Continued pretraining reads raw text and never renders a chat, so a
+        # base model without a template is exactly what it is for.
+        if self.config.get("method", "sft") != "cpt" \
+                and not has_usable_template(self.chat_tokenizer):
             raise ValueError(
                 "Tokenizer for model '{}' has no chat template and none was "
                 "provided via config 'chat_template'. Set 'chat_template' to one of "
@@ -1303,6 +1436,19 @@ class TrainModel:
         # only on FastModel, so they also force it.
         peft_cls = fast_model if (on_fast_model or (selectors and fast_model is not None)) \
             else FastLanguageModel
+        adapter = adapter_lora_settings(self.model)
+        if adapter:
+            # Keep training the adapter model_name points at, with its own settings.
+            differs = sorted(key for key, value in adapter.items()
+                             if key in peft_kwargs and peft_kwargs[key] != value)
+            for key, value in adapter.items():
+                if value is None:
+                    peft_kwargs.pop(key, None)
+                else:
+                    peft_kwargs[key] = value
+            print("NOTE: model_name is an earlier run's LoRA adapter: training continues "
+                  "that adapter with its own settings"
+                  + (f" ({', '.join(differs)} from the config are ignored)." if differs else "."))
         self.model = peft_cls.get_peft_model(self.model, **peft_kwargs)
         _debug("DEBUG: LoRA adapters added.")
 
@@ -1382,7 +1528,14 @@ class TrainModel:
         # praisonaiagents.eval.export_sft) are the ShareGPT shape under another name.
         if "messages" in dataset.column_names and "conversations" not in dataset.column_names:
             dataset = dataset.rename_column("messages", "conversations")
-        if "conversations" in dataset.column_names:
+        normalize_chat = False
+        if "conversations" in dataset.column_names and (
+            "tools" in dataset.column_names or _native_chat_schema(dataset)
+        ):
+            # Standardize recognized schemas during formatting so tool fields
+            # are kept even when only late rows use them.
+            normalize_chat = True
+        elif "conversations" in dataset.column_names:
             _debug("DEBUG: Standardizing dataset (ShareGPT style)...")
             dataset = standardize_sharegpt(dataset)
         else:
@@ -1391,6 +1544,8 @@ class TrainModel:
         _debug("DEBUG: Applying formatting function to dataset...")
         format_func = partial(formatting_prompts_func, tokenizer=self.chat_tokenizer,
                               template_kwargs=chat_template_kwargs(self.config))
+        if normalize_chat:
+            format_func = partial(format_func, normalize_chat=True)
         dataset = dataset.map(format_func, batched=True, remove_columns=dataset.column_names)
         # Drop rows that formatted to empty text (chat-template failure / empty convo)
         # instead of silently training on blank examples.
@@ -1558,14 +1713,13 @@ class TrainModel:
             sft_params["group_by_length"] = self._flag(self.config["group_by_length"])
         if self.config.get("lr_scheduler_kwargs") is not None:
             sft_params["lr_scheduler_kwargs"] = self.config["lr_scheduler_kwargs"]
-        # DDP unused-parameter detection. Default True so multimodal / MoE / elastic
-        # models (e.g. Gemma 4 E4B, whose vision/audio adapters don't fire in text-only
-        # training) don't crash with "Expected to have finished reduction...". Set
-        # false for a small speedup on pure dense-text models where all LoRA params
-        # are used every step.
         if getattr(self, "_distributed", False):
-            sft_params["ddp_find_unused_parameters"] = self._flag(
-                self.config.get("ddp_find_unused_parameters"), default=True)
+            find_unused = self.config.get("ddp_find_unused_parameters")
+            if find_unused is None:
+                # Reentrant checkpointing can mark dense LoRA parameters ready twice.
+                find_unused = (self._flag(self.config.get("fsdp2"))
+                               or default_find_unused_parameters(self._model_config_dict()))
+            sft_params["ddp_find_unused_parameters"] = self._flag(find_unused)
         # Push checkpoints to the Hub during training (optional).
         if self._flag(self.config.get("push_to_hub"), default=False):
             sft_params["push_to_hub"] = True
@@ -1718,7 +1872,8 @@ class TrainModel:
             lr = float(sft_params.get("learning_rate", 2e-4))
             sft_params["embedding_learning_rate"] = float(
                 self.config.get("embedding_learning_rate", lr / 10))
-            if not self.config.get("modules_to_save"):
+            if (not self._flag(self.config.get("full_finetuning"))
+                    and not self.config.get("modules_to_save")):
                 print("NOTE: method: cpt without modules_to_save trains no "
                       "embeddings. Set modules_to_save: [embed_tokens, lm_head] "
                       "to adapt the vocabulary.")
@@ -1752,6 +1907,11 @@ class TrainModel:
             for key in ("num_generations", "max_completion_length"):
                 if self.config.get(key) is not None:
                     sft_params[key] = int(self.config[key])
+            for key, value in rl_options(self.config, n_rewards=len(reward_fns)).items():
+                if key in passthrough and passthrough[key] != value:
+                    raise ValueError(f"{key} is set both as a top-level key and in "
+                                     f"training_arguments; keep one.")
+                sft_params[key] = value
         if spec.get("needs_teacher") and self.config.get("max_completion_length") is not None:
             sft_params["max_completion_length"] = int(self.config["max_completion_length"])
 
@@ -1767,6 +1927,10 @@ class TrainModel:
         # version differences (save_safetensors, group_by_length...) warn
         # instead of crashing the run.
         valid = _accepted_config_fields(cfg_cls)
+        if method == "distill" and valid and "max_length" not in valid:
+            sft_params.pop("max_length", None)
+            print("NOTE: distill: max_seq_length does not cap the sequence with this TRL config. "
+                  "Set max_completion_length to bound the student's answers.")
         if valid and method not in ("sft", "cpt") and "max_prompt_length" in valid \
                 and "max_prompt_length" not in sft_params:
             # Older TRL preference configs still take it; TRL 1.15 removed it.
@@ -1812,6 +1976,10 @@ class TrainModel:
                 trainer, instruction_part=instruction_part, response_part=response_part)
             _debug(f"DEBUG: masking prompt tokens via train_on_responses_only "
                   f"(instruction={instruction_part!r}, response={response_part!r})")
+        if method == "sft" and self._flag(self.config.get("preview_tokens")):
+            from praisonai_train.train.llm.token_preview import report_dataset
+
+            report_dataset(trainer, self.hf_tokenizer)
         final_dir = self.config.get("final_model_dir", "lora_model")
         # One clear summary of what will run — so people and agents can confirm the
         # config resolved as intended without reading the DEBUG noise.
@@ -2307,7 +2475,9 @@ class TrainModel:
             return self._save_gguf_direct(target)
         kwargs = self._gguf_save_kwargs(route)
         kwargs.pop("imatrix_file", None)  # save_model_gguf never passed it
-        out = self.model.save_pretrained_gguf(target, self._saver(), **kwargs)
+        from praisonai_train._uv_env import gguf_export_environment
+        with gguf_export_environment():
+            out = self.model.save_pretrained_gguf(target, self._saver(), **kwargs)
         return out if route == "lora" else None
 
     def _unsloth_modelfile(self, output_model):
