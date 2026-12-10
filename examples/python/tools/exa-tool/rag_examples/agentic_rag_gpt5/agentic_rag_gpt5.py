@@ -187,7 +187,7 @@ with st.expander("📖 How This Works"):
     
     **Key Components:**
     - `Agent`: PraisonAI Agents framework for creating intelligent agents
-    - `llm`: OpenAI GPT-5-nano for generating responses
+    - `llm`: OpenAI gpt-6-luna for generating responses
     
     **Why PraisonAI Agents?**
     - Easy-to-use agent framework
