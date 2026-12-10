@@ -2212,6 +2212,56 @@ class InMemoryIdempotencyStore:
         self._inflight.discard(key)
 
 
+@runtime_checkable
+class RunControlStoreProtocol(Protocol):
+    """Shared per-user run claim and pending slot for gateway run control.
+
+    ``SessionRunControl`` (``praisonai-bot``) consults this store, when given
+    one, so a user's runs are serialised across every worker sharing it and the
+    merged pending follow-up survives a restart. Durable backends live in
+    ``praisonai-bot``; core ships only this contract and the in-memory default.
+    """
+
+    def mark_running(self, user_id: str, run_id: str) -> bool:
+        """Claim the user's run slot; ``False`` if another run holds it."""
+        ...
+
+    def append_pending(self, user_id: str, text: str) -> bool:
+        """Atomically add ``text`` to the pending slot; ``True`` if merged."""
+        ...
+
+    def take_pending(self, user_id: str) -> Optional[str]:
+        """Pop and return the pending slot, or ``None`` when empty."""
+        ...
+
+    def clear(self, user_id: str, run_id: str) -> None:
+        """Release the run claim if ``run_id`` still holds it."""
+        ...
+
+
+class InMemoryRunControlStore:
+    """Zero-dependency, per-process :class:`RunControlStoreProtocol`."""
+
+    def __init__(self) -> None:
+        self._claims: Dict[str, str] = {}
+        self._pending: Dict[str, str] = {}
+
+    def mark_running(self, user_id: str, run_id: str) -> bool:
+        return self._claims.setdefault(user_id, run_id) == run_id
+
+    def append_pending(self, user_id: str, text: str) -> bool:
+        existing = self._pending.get(user_id)
+        self._pending[user_id] = text if existing is None else f"{existing}\n{text}"
+        return existing is not None
+
+    def take_pending(self, user_id: str) -> Optional[str]:
+        return self._pending.pop(user_id, None)
+
+    def clear(self, user_id: str, run_id: str) -> None:
+        if self._claims.get(user_id) == run_id:
+            del self._claims[user_id]
+
+
 # ---------------------------------------------------------------------------
 # Per-route, trust-tiered toolset scoping (Issue #2298)
 # ---------------------------------------------------------------------------
