@@ -66,7 +66,7 @@ class DurableAdapterMixin:
         max_size: int = 50_000,
         ttl_seconds: int = 7 * 86400,
         ordering: Literal["strict", "best_effort"] = "best_effort",
-        mark_recovered: bool = False,
+        mark_recovered: bool = True,
     ) -> None:
         """Set up durable outbound delivery.
         
@@ -82,11 +82,11 @@ class DurableAdapterMixin:
                 FIFO so a later same-conversation message can never overtake an
                 earlier undelivered one. The ``reliability="production"`` preset
                 resolves to ``"strict"`` via ``resolve_reliability``.
-            mark_recovered: When True, a crash-recovered message re-sent without
-                positive reconciliation is prefixed with a visible
-                "possible duplicate after restart" marker instead of being
-                re-delivered silently. Defaults to False for backward
-                compatibility.
+            mark_recovered: When True (default), a recovered message re-sent
+                without positive reconciliation is prefixed with a visible
+                "possible duplicate" marker naming the cause (restart,
+                reconnect or rate limit) instead of being re-delivered
+                silently. Pass False for the historic silent re-send.
         """
         self.outbox: Optional[OutboundQueue] = None
         self.durable_delivery: Optional[DurableDelivery] = None
@@ -119,7 +119,7 @@ class DurableAdapterMixin:
                 self.outbox = None
                 self.durable_delivery = None
     
-    async def drain_outbox(self) -> tuple[int, int]:
+    async def drain_outbox(self, *, reconnect: bool = False) -> tuple[int, int]:
         """Drain pending messages from the outbox.
 
         Called on adapter startup and, per Issue #4043, whenever the channel
@@ -128,11 +128,15 @@ class DurableAdapterMixin:
         instead of waiting for the next inbound ``chat()`` turn or a restart.
         Idempotent and bounded by the outbox's own attempt-and-age policy.
 
+        Args:
+            reconnect: True when triggered by a channel reconnect, so a
+                possible-duplicate re-send is labelled with that cause.
+
         Returns:
             Tuple of (succeeded, failed) counts
         """
         if hasattr(self, 'durable_delivery') and self.durable_delivery:
-            return await self.durable_delivery.drain_pending()
+            return await self.durable_delivery.drain_pending(reconnect=reconnect)
         return 0, 0
     
     async def send_durable(
