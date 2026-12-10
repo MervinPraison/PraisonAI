@@ -333,9 +333,9 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
     # provider yields a matching default instead of a failing OpenAI default.
     _PROVIDER_DEFAULT_MODELS = (
         ("OPENAI_API_KEY", "gpt-4o-mini"),
-        ("ANTHROPIC_API_KEY", "anthropic/claude-3-5-sonnet-latest"),
-        ("GEMINI_API_KEY", "gemini/gemini-1.5-flash"),
-        ("GOOGLE_API_KEY", "google/gemini-1.5-flash"),
+        ("ANTHROPIC_API_KEY", "anthropic/claude-sonnet-5-5"),
+        ("GEMINI_API_KEY", "gemini/gemini-3.8-flash"),
+        ("GOOGLE_API_KEY", "google/gemini-3.8-flash"),
         ("GROQ_API_KEY", "groq/llama-3.3-70b-versatile"),
         ("COHERE_API_KEY", "cohere/command-r"),
         ("OLLAMA_HOST", "ollama/llama3.2"),
@@ -346,7 +346,7 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
     # so the plain OpenAI default would ship the OAuth token to the wrong
     # endpoint. Overridable by passing model=/llm=.
     _AUTH_DEFAULT_MODELS = {
-        "claude-code": "anthropic/claude-sonnet-4-5",
+        "claude-code": "anthropic/claude-sonnet-5-5",
         "qwen-cli": "openai/qwen3-coder-plus",
     }
 

@@ -70,3 +70,17 @@ def test_default_helper_model_is_not_a_retiring_snapshot(method):
     getattr(agent, method)("quantum computing")
 
     assert mock_client.responses.create.call_args.kwargs["model"] == "gpt-6-luna"
+
+
+@pytest.mark.parametrize("method", ["clarify", "rewrite_query"])
+def test_gemini_default_helper_model_is_active(method):
+    agent = DeepResearchAgent(model="deep-research-pro-preview-12-2025", api_key="test-key")
+    mock_client = MagicMock()
+    mock_output = MagicMock(text="ok")
+    mock_client.interactions.create.return_value = MagicMock(outputs=[mock_output])
+    agent._gemini_client = mock_client
+
+    result = getattr(agent, method)("quantum computing")
+
+    assert result == "ok"
+    assert mock_client.interactions.create.call_args.kwargs["model"] == "gemini-3.8-flash"

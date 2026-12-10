@@ -57,7 +57,7 @@ class ModelRouter:
             context_window=128000
         ),
         ModelProfile(
-            name="gemini/gemini-1.5-flash",
+            name="gemini/gemini-3.5-flash-lite",
             provider="google",
             complexity_range=(TaskComplexity.SIMPLE, TaskComplexity.MODERATE),
             cost_per_1k_tokens=0.000125,  # Very cost-effective
@@ -66,7 +66,7 @@ class ModelRouter:
             context_window=1048576
         ),
         ModelProfile(
-            name="claude-3-haiku-20240307",
+            name="claude-haiku-4-5-20251001",
             provider="anthropic",
             complexity_range=(TaskComplexity.SIMPLE, TaskComplexity.MODERATE),
             cost_per_1k_tokens=0.0008,  # Average of $0.00025 input, $0.00125 output
@@ -86,7 +86,7 @@ class ModelRouter:
             context_window=128000
         ),
         ModelProfile(
-            name="claude-3-5-sonnet-20241022",
+            name="claude-sonnet-5-5",
             provider="anthropic",
             complexity_range=(TaskComplexity.MODERATE, TaskComplexity.VERY_COMPLEX),
             cost_per_1k_tokens=0.009,  # Average of $0.003 input, $0.015 output
@@ -97,7 +97,7 @@ class ModelRouter:
         
         # High-end models for complex tasks
         ModelProfile(
-            name="gemini/gemini-1.5-pro",
+            name="gemini/gemini-3.8-flash",
             provider="google",
             complexity_range=(TaskComplexity.COMPLEX, TaskComplexity.VERY_COMPLEX),
             cost_per_1k_tokens=0.00625,  # Average of $0.00125 input, $0.005 output
@@ -106,7 +106,7 @@ class ModelRouter:
             context_window=2097152  # 2M context
         ),
         ModelProfile(
-            name="claude-3-opus-20240229",
+            name="claude-opus-5-5",
             provider="anthropic",
             complexity_range=(TaskComplexity.COMPLEX, TaskComplexity.VERY_COMPLEX),
             cost_per_1k_tokens=0.045,  # Average of $0.015 input, $0.075 output
