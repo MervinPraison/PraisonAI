@@ -1,10 +1,8 @@
 """End-to-end tests for the training routes, against a real engine process.
 
-The engine is spawned exactly as the Tauri shell spawns it, the port is read
-from the line it announces on stdout, and every assertion goes over loopback
-HTTP. Nothing here is mocked: an earlier lifecycle suite in this repo silently
-skipped all eleven of its tests for months because it probed for the engine in
-a way that could not work, so these fail loudly rather than skip.
+The engine runs in a subprocess with a temporary data directory and its file
+credential store. Tests read the announced port and exercise real HTTP routes
+over loopback.
 """
 
 import atexit
@@ -23,7 +21,16 @@ import unittest
 import urllib.error
 import urllib.request
 
-ENGINE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "server.py")
+ENGINE_DIR = pathlib.Path(__file__).resolve().parent
+ENGINE_START = """
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import server
+
+server._SECRETS = server.FileSecretStore(server.DATA_DIR)
+server.main()
+"""
 PORT_MARKER = "PRAISONAI_PORT="
 
 
@@ -36,9 +43,13 @@ class EngineProcess:
                    PRAISONAI_DESKTOP_HOME=self.home,
                    PRAISONAI_TRAIN_CMD=train_cmd)
         self.proc = subprocess.Popen(
-            [sys.executable, "-u", ENGINE], env=env,
+            [sys.executable, "-u", "-c", ENGINE_START, str(ENGINE_DIR)], env=env,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        self.port = self._await_port()
+        try:
+            self.port = self._await_port()
+        except BaseException:
+            self.close()
+            raise
 
     def _await_port(self, timeout=60):
         deadline = time.time() + timeout
@@ -89,7 +100,10 @@ class EngineProcess:
             self.proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
             self.proc.kill()
-        shutil.rmtree(self.home, ignore_errors=True)
+            self.proc.wait()
+        finally:
+            self.proc.stdout.close()
+            shutil.rmtree(self.home, ignore_errors=True)
 
 
 _SCRIPTS = tempfile.mkdtemp(prefix="praison-train-scripts-")
