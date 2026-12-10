@@ -171,9 +171,9 @@ grep -qi '^torch==' torch-pin.txt && python -m pip install -U "praisonai-train[l
 python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
 ```
 
-If the new release needs a newer PyTorch build, pip reports a dependency conflict. Keep a
-compatible training release, or update the NVIDIA driver and rebuild the training environment
-with `setup-conda-env`.
+Pip selects a training release compatible with these constraints, or reports a conflict when
+the requested release needs another PyTorch build. To move to a newer CUDA build, update the
+NVIDIA driver and rebuild the training environment with `setup-conda-env`.
 
 ## Fine-tune a model in five steps
 
