@@ -281,7 +281,7 @@ def _hub_cached(repo_id: str, *, revision=None, cache_dir=None):
 # wins: (min_compute_cap, min_driver_cuda, index). Mirrors TORCH_INDEX_TABLE in
 # setup/setup_conda_env.sh (a test keeps the two equal). Blackwell (sm_100+)
 # has kernels only in cu128 and newer.
-TORCH_INDEX_TABLE = (
+_TORCH_INDEX_TABLE = (
     ("10.0", "13.0", "cu130"),
     ("10.0", "12.8", "cu128"),
     ("0.0", "12.6", "cu126"),
@@ -289,7 +289,7 @@ TORCH_INDEX_TABLE = (
 )
 
 
-def pick_torch_index(driver_cuda, compute_cap=None) -> "str | None":
+def _pick_torch_index(driver_cuda, compute_cap=None) -> "str | None":
     """The PyTorch wheel index when the driver and GPU are known and compatible."""
     driver = _parse(driver_cuda or "")
     cap = _parse(compute_cap or "")
@@ -297,8 +297,9 @@ def pick_torch_index(driver_cuda, compute_cap=None) -> "str | None":
         return None
     # The older-card rows are never a fallback for Blackwell.
     blackwell = cap[0] >= 10
-    for row_cap, row_driver, index in TORCH_INDEX_TABLE:
-        if blackwell == (_parse(row_cap)[0] >= 10) and driver >= _parse(row_driver):
+    for row_cap, row_driver, index in _TORCH_INDEX_TABLE:
+        minimum_cap = _parse(row_cap)
+        if blackwell == (minimum_cap[0] >= 10) and cap >= minimum_cap and driver >= _parse(row_driver):
             return index
     return None
 
@@ -307,7 +308,7 @@ def cuda_driver_problem(torch_cuda, driver_cuda, torch_version=None,
                         compute_cap=None) -> "str | None":
     """Explain a CUDA major-version mismatch when PyTorch cannot use the GPU.
 
-    Names the exact reinstall command for the driver when a matching PyTorch
+    Names a compatible wheel index for the driver when a matching PyTorch
     index exists: pip's default resolve takes PyPI's newest torch, which may
     target a newer CUDA than the driver.
     """
@@ -316,11 +317,11 @@ def cuda_driver_problem(torch_cuda, driver_cuda, torch_version=None,
     # NVIDIA supports minor-version compatibility within the same major family.
     if not driver_major or torch_major <= driver_major:
         return None
-    index = pick_torch_index(driver_cuda, compute_cap)
+    index = _pick_torch_index(driver_cuda, compute_cap)
     if index:
-        fix = ("Reinstall PyTorch for this driver: python -m pip install --force-reinstall torch "
-               f"torchvision --index-url https://download.pytorch.org/whl/{index} "
-               f"(or update the driver for CUDA {torch_major}).")
+        fix = (f"Use compatible PyTorch wheels from https://download.pytorch.org/whl/{index} "
+               "in this training environment, or run setup-conda-env to resolve the training stack. "
+               f"Updating the driver for CUDA {torch_major} can also resolve the mismatch.")
     else:
         fix = (f"Update the driver for CUDA {torch_major}, or select a PyTorch wheel that "
                "supports both the GPU architecture and installed driver. "
