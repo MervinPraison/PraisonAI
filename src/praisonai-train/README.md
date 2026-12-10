@@ -139,7 +139,7 @@ Each kind of model has its own extra, so you install only what you train:
 | `[llm]` | torch, unsloth, trl, peft, bitsandbytes, datasets | text LLMs (default), `text-diffusion` |
 | `[vision]` | same as `[llm]` | image → text models |
 | `[embedding]` | sentence-transformers, peft | `embedding` |
-| `[reranker]` | same as `[embedding]` | `reranker` |
+| `[reranker]` | sentence-transformers 6.3+, datasets, peft 0.19.1+ | `reranker` |
 | `[classification]` | transformers with SentencePiece support, peft | `classification` |
 | `[audio]` | transformers, peft, torchcodec (needs FFmpeg) | `speech` |
 | `[tts]` | transformers, peft, snac, soundfile | `tts` |
@@ -150,6 +150,8 @@ Keep `[embedding]`, `[reranker]` and `[classification]` in their own virtual env
 an older torch (such as `2.6.0+cu124` for a CUDA 12.4 driver): their newer transformers and sentence-transformers need
 a newer torch. `praisonai-train llm -c config.yaml --dry-run` warns when a task's libraries are installed but fail to
 import.
+
+The reranker extra requires Transformers 5 and Hugging Face Hub 1.3 or later. Use a separate environment if another task pins older versions.
 
 GPU machines often do better with the conda installer. It reads the CPU (`x86_64` or `aarch64`, e.g. DGX Spark) and
 the GPU's compute capability and driver, picks the matching PyTorch CUDA wheels (cu128/cu130 for Blackwell, cu126/cu124
