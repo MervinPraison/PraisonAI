@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Changes
+- A compressed `save_method` (`fp8`, `mxfp4`, `nvfp4`, `mxfp8`) checks that `llmcompressor` imports before training starts. Before, unsloth installed it after training, and on transformers > 5.10.1 or torch > 2.12 it picked an old build that failed on import, so the merge failed after the whole run.
+
 ## 0.2.16 (10 Dec 2026)
 
 ### Changes
