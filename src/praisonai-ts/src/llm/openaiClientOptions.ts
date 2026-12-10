@@ -41,6 +41,9 @@ const LOCAL_SERVER_API_KEY_PLACEHOLDER = 'not-needed';
  * Preserve configured credentials. For a custom HTTP endpoint with no key,
  * use a placeholder to satisfy the OpenAI SDK constructor.
  * Pass the same base URL given to the SDK, where `undefined` selects the environment.
+ * @example
+ * const baseURL = 'http://127.0.0.1:11434/v1';
+ * const client = new OpenAI({ baseURL, apiKey: resolveOpenAIApiKey(undefined, baseURL) });
  */
 export function resolveOpenAIApiKey(apiKey?: string, baseURL?: string): string | undefined {
   if (apiKey != null) return apiKey;
