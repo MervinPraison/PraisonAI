@@ -441,9 +441,10 @@ class BotSupervisor:
             handle = self._bot_handle(channel_id)
             if handle.alive():
                 return self._channel_status(ch)
+            env = self._build_env()
             yaml_path = self._write_bot_yaml(ch)
             argv = [self.python, "-m", "praisonai", "bot", "start", "--config", str(yaml_path)]
-            handle.start(argv, self._build_env(), self.config_dir)
+            handle.start(argv, env, self.config_dir)
             if not handle.alive():
                 ch["state"] = ERROR
                 ch["error"] = handle.error or "bot failed to start"

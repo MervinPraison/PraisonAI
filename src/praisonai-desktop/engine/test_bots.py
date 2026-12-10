@@ -161,6 +161,29 @@ class BotSupervisorTests(unittest.TestCase):
             ch = self.sup.add_channel({"platform": "telegram", "token_ref": "env:MY_TG_TOKEN"})
             self.assertEqual(ch["health"], "needs_token")
 
+    def test_channel_start_uses_credentials_added_after_engine_start(self):
+        import pathlib
+        from unittest.mock import Mock, patch
+
+        home = pathlib.Path(self.home)
+        dotenv = home / ".praisonai" / ".env"
+        dotenv.parent.mkdir()
+        child = Mock(pid=42, stdout=None, poll=Mock(return_value=None))
+        with patch.object(pathlib.Path, "home", return_value=home), \
+                patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": ""}), \
+                patch.object(bots.subprocess, "Popen", return_value=child) as popen:
+            channel = self.sup.add_channel({"platform": "telegram"})
+            self.assertFalse(channel["token_set"])
+            dotenv.write_text("TELEGRAM_BOT_TOKEN=fixture-token\n", encoding="utf-8")
+            telegram = next(c for c in bots.platform_catalog() if c["platform"] == "telegram")
+            self.assertTrue(telegram["ready"])
+            self.assertEqual(os.environ["TELEGRAM_BOT_TOKEN"], "")
+
+            started = self.sup.start_channel(channel["id"])
+            self.assertEqual(started["state"], "running")
+            self.assertEqual(popen.call_args.kwargs["env"]["TELEGRAM_BOT_TOKEN"], "fixture-token")
+            self.assertNotIn("fixture-token", json.dumps(started))
+
     def test_started_channel_reports_process_exit_and_can_restart(self):
         from unittest.mock import Mock, patch
 
