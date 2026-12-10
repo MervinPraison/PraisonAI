@@ -75,3 +75,19 @@ def test_deepcopy_keeps_accounting_independent():
     clone._record_llm_usage(3, 4, 0.25)
     assert clone.cost_summary["cost"] == 0.25
     assert agent.cost_summary["cost"] == 0
+
+
+def test_trial_attempts_keep_separate_budgets(monkeypatch):
+    from praisonaiagents.eval import EvalCase, EvalPackage, run_trials
+
+    def chat(self, prompt, **kwargs):
+        self._record_llm_usage(1, 1, 0.6)
+        return "ok"
+
+    monkeypatch.setattr(Agent, "chat", chat)
+    agent = Agent(name="worker", instructions="work", output="silent",
+                  execution=ExecutionConfig(max_budget=1.0))
+    package = EvalPackage(name="p", cases=[EvalCase(name="c", input="i", verify=lambda o, e: True)])
+    report = run_trials(agent, package, k=2, concurrency=1)
+    assert [a.stop_reason for a in report.attempts["c"]] == ["completed", "completed"]
+    assert agent.total_cost == 0
