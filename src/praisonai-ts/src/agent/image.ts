@@ -4,6 +4,7 @@
 
 import { type LLMProvider, type Message } from '../llm/providers';
 import { resolveBackend } from '../llm/backend-resolver';
+import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
 
 export interface ImageGenerationConfig {
   prompt: string;
@@ -58,7 +59,7 @@ export class ImageAgent {
 
   constructor(config: ImageAgentConfig = {}) {
     this.name = config.name || `ImageAgent_${Math.random().toString(36).substr(2, 9)}`;
-    this.llmModel = config.llm || 'openai/gpt-4o-mini';
+    this.llmModel = config.llm || `openai/${FALLBACK_DEFAULT_MODEL}`;
     this.imageModel = config.imageModel || 'gpt-image-2.5-flare';
     this.verbose = config.verbose ?? false;
   }

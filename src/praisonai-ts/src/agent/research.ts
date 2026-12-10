@@ -4,6 +4,7 @@
 
 import { type LLMProvider, type Message } from '../llm/providers';
 import { resolveBackend } from '../llm/backend-resolver';
+import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
 
 export interface Citation {
   title: string;
@@ -135,7 +136,7 @@ export class DeepResearchAgent {
 
   constructor(config: DeepResearchConfig = {}) {
     this.name = config.name || `ResearchAgent_${Math.random().toString(36).substr(2, 9)}`;
-    this.llmModel = config.llm || 'openai/gpt-4o-mini';
+    this.llmModel = config.llm || `openai/${FALLBACK_DEFAULT_MODEL}`;
     this.maxIterations = config.maxIterations ?? 5;
     this.searchTool = config.searchTool;
     this.verbose = config.verbose ?? false;

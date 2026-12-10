@@ -6,6 +6,7 @@
 
 import { Agent, SimpleAgentConfig } from './simple';
 import { buildChildEnv } from '../utils/child-env';
+import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
 
 // ============================================================================
 // Configuration Types
@@ -96,7 +97,7 @@ export interface CodeExecutionResult {
 export interface CodeAgentConfig {
   /** Agent name */
   name?: string;
-  /** LLM model (default: gpt-4o-mini) */
+  /** LLM model (default: gpt-6-luna) */
   llm?: string;
   /** Code configuration (bool, object, or CodeConfig) */
   code?: boolean | CodeConfig;
@@ -163,7 +164,7 @@ export class CodeAgent {
 
   constructor(config: CodeAgentConfig) {
     this.name = config.name || 'CodeAgent';
-    this.llm = config.llm || process.env.OPENAI_MODEL_NAME || 'gpt-4o-mini';
+    this.llm = config.llm || process.env.OPENAI_MODEL_NAME || FALLBACK_DEFAULT_MODEL;
     this.instructions = config.instructions;
     this.verbose = config.verbose ?? true;
 
