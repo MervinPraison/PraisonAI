@@ -17,6 +17,20 @@ import type {
 } from './types';
 import { getEnv } from '../openaiClientOptions';
 
+const CLAUDE_NO_SAMPLING_RE = /^claude-(?:(?:sonnet|opus)-)?5(?:$|[.-])/i;
+
+function bareAnthropicModel(model: string): string {
+  return model.split('/').pop() ?? model;
+}
+
+/**
+ * Claude 5 models (e.g. `claude-sonnet-5-5`, `claude-opus-5-5`) reject
+ * sampling parameters (`temperature`, `top_p`, `top_k`).
+ */
+export function anthropicRejectsSamplingParams(model: string): boolean {
+  return CLAUDE_NO_SAMPLING_RE.test(bareAnthropicModel(model));
+}
+
 interface AnthropicMessage {
   role: 'user' | 'assistant';
   content: string | Array<{ type: string; text?: string; tool_use_id?: string; content?: string }>;
@@ -59,10 +73,9 @@ export class AnthropicProvider extends BaseProvider {
           max_tokens: options.maxTokens || 4096,
           system: systemPrompt,
           messages: this.formatMessages(messages),
-          temperature: options.temperature ?? 0.7,
+          ...this.samplingParams(options),
           tools: options.tools ? this.formatTools(options.tools) : undefined,
           stop_sequences: options.stop,
-          top_p: options.topP,
         }),
         signal: options.signal,
       });
@@ -126,7 +139,7 @@ export class AnthropicProvider extends BaseProvider {
             max_tokens: options.maxTokens || 4096,
             system: systemPrompt,
             messages: self.formatMessages(messages),
-            temperature: options.temperature ?? 0.7,
+            ...self.samplingParams(options),
             tools: options.tools ? self.formatTools(options.tools) : undefined,
             stream: true,
           }),
@@ -238,7 +251,7 @@ export class AnthropicProvider extends BaseProvider {
           max_tokens: options.maxTokens || 4096,
           system: jsonSystemPrompt,
           messages: this.formatMessages(messages),
-          temperature: options.temperature ?? 0.7,
+          ...this.samplingParams(options),
         }),
         signal: options.signal,
       });
@@ -280,6 +293,21 @@ export class AnthropicProvider extends BaseProvider {
         raw: data,
       };
     });
+  }
+
+  private samplingParams(options: {
+    temperature?: number;
+    topP?: number;
+    topK?: number;
+  }): { temperature?: number; top_p?: number; top_k?: number } {
+    if (anthropicRejectsSamplingParams(this.modelId)) {
+      return {};
+    }
+    return {
+      temperature: options.temperature ?? 0.7,
+      ...(options.topP !== undefined ? { top_p: options.topP } : {}),
+      ...(options.topK !== undefined ? { top_k: options.topK } : {}),
+    };
   }
 
   private extractSystemPrompt(messages: Message[]): { systemPrompt: string; messages: Message[] } {
