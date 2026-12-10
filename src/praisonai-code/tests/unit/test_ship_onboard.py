@@ -93,13 +93,13 @@ def test_init_repo_matches_default_model_to_configured_provider_key(tmp_path: Pa
         which=lambda name: f"/usr/bin/{name}" if name == "gh" else None,
         find_spec=lambda _: None,
     )
-    assert res.model == "claude-sonnet-4-6"
+    assert res.model == "claude-sonnet-5-5"
     wf_raw = (tmp_path / ".github" / "workflows" / "openship.yml").read_text(encoding="utf-8")
-    assert "vars.OPENSHIP_MODEL || 'claude-sonnet-4-6'" in wf_raw
+    assert "vars.OPENSHIP_MODEL || 'claude-sonnet-5-5'" in wf_raw
     out = onboard.format_init_result(res)
     assert "sk-ant-test" not in out
     assert "ANTHROPIC_API_KEY" in out
-    assert "gh variable set OPENSHIP_MODEL --body claude-sonnet-4-6" in out
+    assert "gh variable set OPENSHIP_MODEL --body claude-sonnet-5-5" in out
 
 
 def test_init_repo_dry_run_writes_nothing(tmp_path: Path) -> None:
@@ -403,7 +403,7 @@ def test_init_repo_github_syncs_secret_via_stdin_and_vars_without_leaking(tmp_pa
         find_spec=lambda _: None,
     )
     assert res.github_secrets == ["ANTHROPIC_API_KEY"]
-    assert res.github_vars == {"OPENSHIP_MODEL": "claude-sonnet-4-6", "OPENSHIP_EFFORT": "medium"}
+    assert res.github_vars == {"OPENSHIP_MODEL": "claude-sonnet-5-5", "OPENSHIP_EFFORT": "medium"}
     secret_calls = [(c, inp) for c, inp in calls if c[:3] == ["gh", "secret", "set"]]
     assert secret_calls == [(["gh", "secret", "set", "ANTHROPIC_API_KEY"], "sk-ant-super-secret")]
     # Secret must NEVER appear in command args or formatted output

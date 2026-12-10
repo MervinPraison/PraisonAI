@@ -82,8 +82,8 @@ class OnboardingWizard:
         
         model_defaults = {
             "openai": "gpt-4o-mini",
-            "anthropic": "claude-3-sonnet-20240229",
-            "google": "gemini-1.5-flash",
+            "anthropic": "claude-sonnet-5-5",
+            "google": "gemini-3.8-flash",
             "ollama": "llama3.2",
             "litellm": "gpt-4o-mini",
         }
