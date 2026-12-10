@@ -117,7 +117,7 @@ describe('default model follows the available credential (Python: _resolve_defau
     }
   });
 
-  it('an Anthropic-only environment gets an Anthropic model, not gpt-4o-mini', () => {
+  it('an Anthropic-only environment gets an Anthropic model, not gpt-6-luna', () => {
     process.env.ANTHROPIC_API_KEY = 'sk-ant-test';
 
     expect(resolveDefaultModel()).toBe('anthropic/claude-sonnet-5-5');
@@ -136,15 +136,15 @@ describe('default model follows the available credential (Python: _resolve_defau
   it('control: an OpenAI-only environment is unchanged', () => {
     process.env.OPENAI_API_KEY = 'sk-test';
 
-    expect(resolveDefaultModel()).toBe('gpt-4o-mini');
-    expect((new Agent({ instructions: 'x', ...quiet }) as any).llm).toBe('gpt-4o-mini');
+    expect(resolveDefaultModel()).toBe('gpt-6-luna');
+    expect((new Agent({ instructions: 'x', ...quiet }) as any).llm).toBe('gpt-6-luna');
   });
 
   it('control: OpenAI wins when several credentials are present', () => {
     process.env.OPENAI_API_KEY = 'sk-test';
     process.env.ANTHROPIC_API_KEY = 'sk-ant-test';
 
-    expect(resolveDefaultModel()).toBe('gpt-4o-mini');
+    expect(resolveDefaultModel()).toBe('gpt-6-luna');
   });
 
   it('control: an explicit model or llm still wins over the walk', () => {
@@ -161,8 +161,8 @@ describe('default model follows the available credential (Python: _resolve_defau
     expect(resolveDefaultModel()).toBe('my-proxy-model');
   });
 
-  it('no credential at all still falls back to gpt-4o-mini', () => {
-    expect(resolveDefaultModel()).toBe('gpt-4o-mini');
+  it('no credential at all still falls back to gpt-6-luna', () => {
+    expect(resolveDefaultModel()).toBe('gpt-6-luna');
   });
 });
 
