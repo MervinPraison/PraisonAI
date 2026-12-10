@@ -99,12 +99,16 @@ image = [
 ]
 # `task: classification`: AutoModelForSequenceClassification + peft LoRA;
 # unsloth (from [llm]) is used when present for FastModel, otherwise plain PyTorch.
+# sentencepiece + protobuf: AutoTokenizer converts a slow tokenizer to a fast one
+# when a checkpoint ships no tokenizer.json (e.g. DeBERTa-v3, prajjwal1/bert-tiny).
 classification = [
     "torch>=2.6.0",
     "transformers>=4.52.4",
     "datasets>=3.4.1",
     "peft>=0.18.0",
     "accelerate>=0.34.1",
+    "sentencepiece>=0.2.0",
+    "protobuf",
 ]
 # `task: tts`: transformers + peft (unsloth from [llm] is used when present);
 # snac encodes Orpheus audio, soundfile/scipy read and resample clips.

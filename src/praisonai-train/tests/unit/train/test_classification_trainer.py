@@ -20,6 +20,22 @@ def test_task_names_route_to_the_classification_trainer():
         "-m", "praisonai_train.train.classification.trainer", "train"]
 
 
+def test_classification_extra_declares_slow_tokenizer_converters():
+    """Checkpoints without tokenizer.json need sentencepiece (and protobuf) for
+    AutoTokenizer to build a fast tokenizer; the extra must install them."""
+    import re
+    from pathlib import Path
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # 3.10
+        import tomli as tomllib
+    root = Path(__file__).resolve().parents[3]
+    extra = tomllib.loads((root / "pyproject.toml").read_text())[
+        "project"]["optional-dependencies"]["classification"]
+    names = {re.match(r"[A-Za-z0-9_.-]+", s).group(0).lower() for s in extra}
+    assert {"sentencepiece", "protobuf"} <= names, names
+
+
 def test_columns_found_by_alias_or_named():
     assert clf.resolve_columns(["sentence", "class"]) == {"text": "sentence", "label": "class"}
     assert clf.resolve_columns(["sentence1", "sentence2", "label"]) == {
