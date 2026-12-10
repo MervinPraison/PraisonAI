@@ -90,7 +90,7 @@ def test_openai_default_still_uses_openai_client(clean_env, monkeypatch):
 
     agent = Agent(instructions="test")
 
-    assert agent.llm == "gpt-4o-mini"
+    assert agent.llm == "gpt-6-luna"
     assert agent._using_custom_llm is False
     assert getattr(agent, "_llm_init_params", None) is None
 
