@@ -5,6 +5,9 @@
 ### New
 - `task: decision` trains Unsloth decision models (`FastDecisionModel` + `DecisionTrainer`, CUDA and Apple Silicon): rows of `state`, `questions` (`choice`, `noul` yes/no, `score`) and `gold`. Gold answers are checked against their questions before the model loads, with the row number. Held-out rows score the base and tuned models and calibrate the confidences; `eval.json` has both.
 
+### Changes
+- A compressed `save_method` (`fp8`, `mxfp4`, `nvfp4`, `mxfp8`) checks that `llmcompressor` imports before training starts. Before, unsloth installed it after training, and on transformers > 5.10.1 or torch > 2.12 it picked an old build that failed on import, so the merge failed after the whole run.
+
 ## 0.2.16 (10 Dec 2026)
 
 ### Changes
