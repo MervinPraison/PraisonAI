@@ -15,10 +15,23 @@ from typing import Optional
 import yaml
 import typer
 
-from ..configuration.resolver import resolve_config, get_resolver
+from ..configuration.resolver import resolve_config, get_resolver, get_project_overlay_path
 from ..output.console import get_output_controller
 
 app = typer.Typer(help="Configuration management")
+
+
+def _scope_path(scope: str) -> Path:
+    """Config file for a writable scope.
+
+    ``user`` is the global file, ``project`` the committed repo file, and
+    ``local`` the machine-local overlay for this project (never committed).
+    """
+    if scope == "project":
+        return Path.cwd() / ".praisonai" / "config.yaml"
+    if scope == "local":
+        return get_project_overlay_path(Path.cwd())
+    return Path.home() / ".praisonai" / "config.yaml"
 
 
 @app.command("list")
@@ -27,7 +40,7 @@ def config_list(
         "all",
         "--scope",
         "-s",
-        help="Scope to list: all, user, project",
+        help="Scope to list: all, user, project, local",
     ),
 ):
     """List configuration values.
@@ -39,11 +52,12 @@ def config_list(
     - ``all`` (default) -- the resolved, merged configuration
     - ``user``          -- only what the global user config file contributes
     - ``project``       -- only what this project's config file contributes
+    - ``local``         -- only this project's machine-local overlay
     """
     output = get_output_controller()
 
     scope = (scope or "all").lower()
-    valid = ("all", "user", "project")
+    valid = ("all", "user", "project", "local")
     if scope not in valid:
         output.print_error(
             f"Unknown scope: {scope!r}. Use one of {', '.join(valid)}."
@@ -58,11 +72,12 @@ def config_list(
             title = "PraisonAI Config"
         else:
             resolver = get_resolver()
-            layer = (
-                resolver._load_global_config()
-                if scope == "user"
-                else resolver._load_project_config()
-            ) or {}
+            loader = {
+                "user": resolver._load_global_config,
+                "project": resolver._load_project_config,
+                "local": resolver._load_project_overlay_config,
+            }[scope]
+            layer = loader() or {}
             source = layer.pop("_source", None)
             config_dict = layer
             sources = [f"{scope}:{source}"] if source else []
@@ -139,12 +154,16 @@ def config_set(
         "user",
         "--scope",
         "-s",
-        help="Scope: user or project",
+        help="Scope: user, project (committed), or local (this project, machine-local)",
     ),
 ):
     """Set a configuration value."""
     output = get_output_controller()
-    
+
+    if scope not in ("user", "project", "local"):
+        output.print_error(f"Unknown scope: {scope!r}. Use user, project or local.")
+        raise typer.Exit(2)
+
     # Parse value
     if value.lower() == "true":
         parsed_value = True
@@ -160,12 +179,9 @@ def config_set(
                 parsed_value = value
     
     # Determine which config file to update
-    if scope == "user":
-        config_path = Path.home() / ".praisonai" / "config.yaml"
-        config_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    else:  # project
-        config_path = Path.cwd() / ".praisonai" / "config.yaml"
-        config_path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+    private = scope != "project"
+    config_path = _scope_path(scope)
+    config_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700 if private else 0o755)
     
     # Load existing config
     config = {}
@@ -202,7 +218,7 @@ def config_set(
     try:
         with open(config_path, 'w') as f:
             yaml.dump(config, f, default_flow_style=False, sort_keys=False)
-        config_path.chmod(0o600 if scope == "user" else 0o644)
+        config_path.chmod(0o600 if private else 0o644)
         
         if output.is_json_mode:
             output.print_json({"key": key, "value": parsed_value, "scope": scope})
@@ -219,7 +235,7 @@ def config_reset(
         "user",
         "--scope",
         "-s",
-        help="Scope to reset: user or project",
+        help="Scope to reset: user, project or local",
     ),
     confirm: bool = typer.Option(
         False,
@@ -237,12 +253,8 @@ def config_reset(
             output.print_info("Cancelled")
             raise typer.Exit(0)
     
-    # Determine which config file to reset
-    if scope == "user":
-        config_path = Path.home() / ".praisonai" / "config.yaml"
-    else:  # project
-        config_path = Path.cwd() / ".praisonai" / "config.yaml"
-    
+    config_path = _scope_path(scope)
+
     if config_path.exists():
         config_path.unlink()
         if output.is_json_mode:
@@ -262,17 +274,14 @@ def config_path(
         "user",
         "--scope",
         "-s",
-        help="Scope: user or project",
+        help="Scope: user, project or local",
     ),
 ):
     """Show configuration file path."""
     output = get_output_controller()
-    
-    if scope == "project":
-        path = Path.cwd() / ".praisonai" / "config.yaml"
-    else:
-        path = Path.home() / ".praisonai" / "config.yaml"
-    
+
+    path = _scope_path(scope)
+
     if output.is_json_mode:
         output.print_json({"path": str(path), "exists": path.exists()})
     else:
@@ -753,24 +762,32 @@ def config_sources():
             if value:
                 output.print(f"   • {var}={value}")
         
-        # 3. Project config
-        output.print("3. [cyan]Project config:[/cyan]")
+        # 3. Personal per-project overlay (machine-local)
+        output.print("3. [cyan]Local project overlay:[/cyan]")
+        overlay_config = resolver._load_project_overlay_config()
+        if overlay_config and "_source" in overlay_config:
+            output.print(f"   • {overlay_config['_source']} ✓")
+        else:
+            output.print(f"   • {get_project_overlay_path(resolver.cwd)} (not found)")
+
+        # 4. Project config
+        output.print("4. [cyan]Project config:[/cyan]")
         project_config = resolver._load_project_config()
         if project_config and "_source" in project_config:
             output.print(f"   • {project_config['_source']} ✓")
         else:
             output.print("   • (none found)")
         
-        # 4. Global config
-        output.print("4. [cyan]Global config:[/cyan]")
+        # 5. Global config
+        output.print("5. [cyan]Global config:[/cyan]")
         global_config = resolver._load_global_config()
         if global_config and "_source" in global_config:
             output.print(f"   • {global_config['_source']} ✓")
         else:
             output.print(f"   • {Path.home() / '.praisonai' / 'config.yaml'} (not found)")
         
-        # 5. Built-in defaults
-        output.print("5. [cyan]Built-in defaults[/cyan]")
+        # 6. Built-in defaults
+        output.print("6. [cyan]Built-in defaults[/cyan]")
         
     except Exception as e:
         output.print_error(f"Failed to list sources: {e}")

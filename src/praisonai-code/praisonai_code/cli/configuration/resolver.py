@@ -6,6 +6,8 @@ Implements a single, project-aware configuration hierarchy with proper precedenc
 2. Managed non-policy defaults (optional; below local so teams suggest, not clobber)
 3. Global user config (~/.praisonai/config.yaml)
 4. Project config (discovered by walking up from cwd)
+4b. Personal project overlay (``<config-dir>/projects/<project-id>/config.yaml``;
+    machine-local, keyed by the session project identity, never committed)
 5. Environment variables
 6. Explicit CLI flags
 7. Managed policy (optional; above local so an org can enforce, not just suggest)
@@ -73,6 +75,24 @@ _MANAGED_CACHE_DIRNAME = "state"
 # safe default; plain ``http`` is permitted solely so an operator can point at an
 # explicit loopback dev server (validated separately below).
 _MANAGED_ALLOWED_SCHEMES = ("https", "http")
+
+
+def _project_overlays_root() -> Path:
+    """Directory holding per-project personal overlays (honours ``PRAISONAI_HOME``)."""
+    from praisonaiagents.paths import get_config_dir
+    return get_config_dir() / "projects"
+
+
+def get_project_overlay_path(cwd: Optional[Union[str, Path]] = None) -> Path:
+    """Path of the machine-local config overlay for the project at ``cwd``.
+
+    Keyed by the same project identity that scopes sessions
+    (``get_project_id``: git remote, then root commit, then cached id, then
+    path hash), so worktrees and fresh clones of one repo share an overlay.
+    """
+    from ..utils.project import get_project_id
+    project_id = get_project_id(str(cwd) if cwd else None)
+    return _project_overlays_root() / project_id / "config.yaml"
 
 
 def _is_safe_managed_url(url: str) -> bool:
@@ -508,7 +528,13 @@ class ConfigResolver:
             if project_config:
                 config = self._merge_configs(config, project_config)
                 config.sources.append(f"project:{project_config['_source']}")
-        
+
+            # Layer 4b: Personal per-project overlay (machine-local).
+            overlay_config = self._load_project_overlay_config()
+            if overlay_config:
+                config = self._merge_configs(config, overlay_config)
+                config.sources.append(f"overlay:{overlay_config['_source']}")
+
         # Layer 5: Environment variables
         env_config = self._load_env_config()
         if env_config:
@@ -698,7 +724,29 @@ class ConfigResolver:
                         self._validate(data, str(config_path))
                         return data
         return None
-    
+
+    def _load_project_overlay_config(self) -> Optional[Dict[str, Any]]:
+        """Load the personal per-project overlay, if one exists.
+
+        The file lives under the user's config dir (not in the repo), so it is
+        user-owned like the global config and keeps its trust keys. Absent by
+        default: when no overlay directory exists no git lookup is made.
+        """
+        try:
+            if not _project_overlays_root().is_dir():
+                return None
+            overlay_path = get_project_overlay_path(self.cwd)
+        except (OSError, RuntimeError):
+            return None
+        if not overlay_path.is_file():
+            return None
+        data = self._read_config_file(overlay_path)
+        if not isinstance(data, dict) or not data:
+            return None
+        data["_source"] = str(overlay_path)
+        self._validate(data, str(overlay_path))
+        return data
+
     def _managed_source_spec(self) -> Dict[str, Any]:
         """Resolve where the managed config should be fetched from, if anywhere.
 
@@ -923,6 +971,12 @@ class ConfigResolver:
                 source = project_config.get("_source")
                 _record("project", source, {k: v for k, v in project_config.items() if k != "_source"})
 
+            # Layer 4b: personal per-project overlay.
+            overlay_config = self._load_project_overlay_config()
+            if overlay_config:
+                source = overlay_config.get("_source")
+                _record("overlay", source, {k: v for k, v in overlay_config.items() if k != "_source"})
+
         # Layer 5: environment variables.
         env_config = self._load_env_config()
         if env_config:
@@ -977,6 +1031,9 @@ class ConfigResolver:
         project_config = self._load_project_config()
         if project_config:
             raw.append(project_config)
+        overlay_config = self._load_project_overlay_config()
+        if overlay_config:
+            raw.append(overlay_config)
         return raw
 
     def _load_env_config(self) -> Dict[str, Any]:
