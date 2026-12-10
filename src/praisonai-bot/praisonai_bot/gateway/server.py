@@ -1444,6 +1444,8 @@ class WebSocketGateway:
         # ``/webhooks/<channel>`` — one port, one public URL, routed by path —
         # instead of each binding its own private ``TCPSite``.
         self._webhook_channels: Dict[str, Any] = {}
+        # Issue #6892: portals (agent-created loopback services), built lazily.
+        self._portals: Optional[Any] = None
         # Issue #3159: channels configured but skipped at startup because their
         # credential was unavailable (empty token) are tracked here so they stay
         # visible in ``health()`` as ``degraded`` instead of vanishing — a
@@ -2073,6 +2075,7 @@ class WebSocketGateway:
                 # The caller's effective operator scopes, so `gateway status`
                 # can tell "reachable but under-authorised" apart (#5776).
                 "scopes": _resolve_operator_scopes(request),
+                "portals": [p.to_dict() for p in self._portals.list()] if self._portals else [],
             })
         
         async def _reject_connection(
@@ -2859,6 +2862,9 @@ class WebSocketGateway:
                 return PlainTextResponse("Dispatch failed", status_code=500)
             return PlainTextResponse(text, status_code=status)
 
+        async def portal_handler(request):
+            return await self.portals.handle(request)
+
         routes = [
             Route("/", magic_link_handler, methods=["GET"]),
             Route("/hooks/{path:path}", hook_handler, methods=["POST"]),
@@ -2882,6 +2888,8 @@ class WebSocketGateway:
             Route("/api/channels/{name}/resume", _guard(resume_channel_handler, OperatorScope.ADMIN), methods=["POST"]),
             Route("/api/channels/{name}/reconnect", _guard(reconnect_channel_handler, OperatorScope.ADMIN), methods=["POST"]),
             Route("/_wake", _guard(wake_handler, OperatorScope.ADMIN), methods=["POST"]),
+            # Issue #6892: credential is the per-portal token in the path.
+            Route("/portal/{portal_id}/{token}/{path:path}", portal_handler, methods=["GET", "POST"]),
             WebSocketRoute("/ws", websocket_endpoint),
         ]
 
@@ -4234,7 +4242,9 @@ class WebSocketGateway:
         
         for session_id in list(self._sessions.keys()):
             self.close_session(session_id)
-        
+        if self._portals is not None:
+            self._portals.discard_all()
+
         if self._server:
             self._server.should_exit = True
 
@@ -7509,6 +7519,22 @@ class WebSocketGateway:
         """Get a session by ID."""
         return self._sessions.get(session_id)
     
+    @property
+    def portals(self):
+        """Portal registry: ``await gw.portals.open(5173, name="dashboard")`` (#6892).
+
+        Set ``gw.portals.public_origin`` to the externally reachable base URL
+        when the gateway sits behind a proxy or tunnel.
+        """
+        if self._portals is None:
+            from .portals import PortalRegistry
+
+            host = self._host if self._host not in ("0.0.0.0", "::", "") else "127.0.0.1"
+            if ":" in host:
+                host = f"[{host}]"
+            self._portals = PortalRegistry(f"http://{host}:{self._port}")
+        return self._portals
+
     def close_session(self, session_id: str, persist: bool = True) -> bool:
         """Close a session, optionally persisting it for later resumption.
         
@@ -7558,7 +7584,9 @@ class WebSocketGateway:
         session.close()
         self._sessions.pop(session_id, None)
         self._drop_session_observers(session_id)
-        
+        if self._portals is not None:
+            self._portals.discard_session(session_id)
+
         logger.info(f"Session closed: {session_id}")
         return True
     

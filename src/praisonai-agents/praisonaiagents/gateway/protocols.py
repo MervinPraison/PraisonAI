@@ -8054,6 +8054,55 @@ _register_core_gateway_methods()
 
 
 # ---------------------------------------------------------------------------
+# Portals: publish an agent-created local service as a shareable URL (#6892)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Portal:
+    """A loopback service the gateway exposes behind its own access token.
+
+    ``url`` carries the portal's token, so it is the shareable secret and is
+    left out of :meth:`to_dict` (used by status surfaces such as ``/info``).
+    """
+
+    id: str
+    name: str
+    target_port: int
+    url: str
+    session_id: Optional[str] = None
+    created_at: float = 0.0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "target_port": self.target_port,
+            "session_id": self.session_id,
+            "created_at": self.created_at,
+        }
+
+
+@runtime_checkable
+class PortalProtocol(Protocol):
+    """Contract for publishing, listing and retiring gateway portals."""
+
+    async def open(
+        self, target_port: int, *, name: str = "app", session_id: Optional[str] = None
+    ) -> Portal:
+        """Expose ``127.0.0.1:<target_port>`` and return the portal (with its URL)."""
+        ...
+
+    async def close(self, portal_id: str) -> bool:
+        """Retire a portal; return whether it existed."""
+        ...
+
+    def list(self) -> List[Portal]:
+        """Return the portals currently exposed."""
+        ...
+
+
+# ---------------------------------------------------------------------------
 # Global operator emergency-stop / pause brake (Issue #4220)
 # ---------------------------------------------------------------------------
 #
