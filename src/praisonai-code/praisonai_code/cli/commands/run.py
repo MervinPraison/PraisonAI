@@ -1532,6 +1532,7 @@ def run_main(
     append_system_prompt: Optional[str] = typer.Option(None, "--append-system-prompt", help="Append text (or @file) to the system prompt for this invocation only. Env fallback: PRAISONAI_APPEND_SYSTEM_PROMPT"),
     # Multimodal attachment for one-shot runs
     image: Optional[List[str]] = typer.Option(None, "--image", help="Attach an image (local path or http(s):// URL) to a one-shot run so the agent can see it. Repeatable."),
+    dry_run: bool = typer.Option(False, "--dry-run", "--explain", help="Print the resolved model, tools, permissions, MCP servers, session, config sources and paths, then exit without calling the LLM"),
 ):
     """
     Run agents from a file or prompt.
@@ -1547,6 +1548,7 @@ def run_main(
         praisonai run "Compare these" --image a.png --image b.png
         praisonai run --durable "Migrate the module"
         praisonai run --resume last
+        praisonai run "Fix the failing test" --tools github --explain
     """
     output = get_output_controller()
     _ = get_current_context()  # Initialize context
@@ -1722,6 +1724,28 @@ def run_main(
     if continue_session and session:
         output.print_error("Cannot use both --continue and --session together")
         raise typer.Exit(1)
+
+    # --dry-run / --explain: report what this invocation resolves to and exit
+    # before the credential gate, agent construction or any LLM call.
+    if dry_run:
+        _print_effective_config(
+            output,
+            output_mode,
+            target,
+            model=model,
+            tools=tools,
+            toolset=toolset,
+            approval=approval,
+            allow=allow,
+            deny=deny,
+            permissions=permissions,
+            permission_default=permission_default,
+            continue_session=continue_session,
+            session=session,
+            fork=fork,
+            agent=agent,
+        )
+        return
 
     is_yaml_target = bool(target and _is_yaml_file(target))
 
@@ -2238,6 +2262,39 @@ def run_main(
             durable=durable,
             resume_run_id=resume_run_id,
         )
+
+
+def _print_effective_config(output, output_mode: Optional[str], target, **options) -> None:
+    """Print the ``--dry-run``/``--explain`` report (JSON or human-readable)."""
+    from ..configuration.effective import resolve_effective_config
+
+    report = resolve_effective_config(target, **options)
+    if output_mode == "json" or output.is_json_mode:
+        import json
+
+        typer.echo(json.dumps(report, indent=2, default=str))
+        return
+
+    target_info = report["target"]
+    model_info = report["model"]
+    perms = report["permissions"]
+    sess = report["session"]
+    output.print("[bold]Effective configuration (dry run, no LLM call):[/bold]")
+    output.print(f"  target: {target_info['kind']} {target_info['value'] or ''}".rstrip())
+    output.print(f"  model: {model_info['value']}  [dim]({model_info['source']})[/dim]")
+    tool_list = ", ".join(f"{t['name']} [{t['kind']}]" for t in report["tools"])
+    output.print(f"  tools: {tool_list or '(none requested)'}")
+    output.print(f"  permission mode: {perms['mode']}")
+    for pattern, action in perms["rules"].items():
+        output.print(f"    {pattern}: {action}")
+    output.print(f"  mcp servers: {', '.join(report['mcp_servers']) or '(none)'}")
+    output.print(f"  session: {sess['mode']}{' ' + sess['id'] if sess['id'] else ''}")
+    output.print("  config sources (low → high precedence):")
+    for source in report["config_sources"] or ["(defaults only)"]:
+        output.print(f"    {source}")
+    output.print("  paths:")
+    for name, path in report["paths"].items():
+        output.print(f"    {name}: {path}")
 
 
 def _yaml_json_stdout(output_mode, output):
