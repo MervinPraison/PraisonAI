@@ -320,6 +320,8 @@ def _run(tmp_path, pipeline_dir, data, **extra):
     assert saved["base"]["denoise_loss"] > 0 and saved["tuned"]["denoise_loss"] > 0
     assert saved == json.loads(json.dumps(report, default=float))
     assert (out / "samples_base.png").exists() and (out / "samples_tuned.png").exists()
+    card = (out / "README.md").read_text()
+    assert "tags: [praisonai-train, image]" in card and "| denoise_loss |" in card
     return out, saved
 
 
@@ -616,3 +618,183 @@ def test_tiny_sd_killed_mid_loop_resumes_to_the_same_weights(tmp_path, capsys):
 def torch_equal(a, b):
     import torch
     return torch.allclose(a.float(), b.float(), atol=1e-6)
+
+
+# ---- Z-Image (Turbo) and Qwen-Image-2.1, diffusers 0.43 ------------------------------
+CHAT = ("{% for m in messages %}<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n"
+        "{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}")
+
+
+def _zimage_pipeline(root):
+    import torch
+    from diffusers import (FlowMatchEulerDiscreteScheduler, ZImagePipeline,
+                           ZImageTransformer2DModel)
+    from transformers import Qwen3Config, Qwen3Model
+    torch.manual_seed(0)
+    tok, vocab = _byte_tokenizer(root / "ztok", 600, pad_token="<|endoftext|>")
+    tok.chat_template = CHAT
+    tok.save_pretrained(root / "ztok")
+    transformer = ZImageTransformer2DModel(
+        in_channels=4, dim=32, n_layers=1, n_refiner_layers=1, n_heads=2, n_kv_heads=2,
+        cap_feat_dim=16, axes_dims=[4, 6, 6], axes_lens=[512, 32, 32])
+    text = Qwen3Model(Qwen3Config(vocab_size=vocab, hidden_size=16, intermediate_size=16,
+                                  num_hidden_layers=2, num_attention_heads=2,
+                                  num_key_value_heads=2, head_dim=8,
+                                  max_position_embeddings=1024)).eval()
+    vae = _vae((4,))
+    vae.register_to_config(shift_factor=0.06, scaling_factor=1.5)
+    pipe = ZImagePipeline(scheduler=FlowMatchEulerDiscreteScheduler(shift=3.0), vae=vae,
+                          text_encoder=text, tokenizer=tok, transformer=transformer)
+    pipe.save_pretrained(root / "zimage")
+    return ZImagePipeline, root / "zimage"
+
+
+def test_zimage_and_qwen_image_21_by_class_and_short_name():
+    for cls, family, adapter in [("ZImagePipeline", "z-image", "ZImageAdapter"),
+                                 ("QwenImage21Pipeline", "qwen-image-2.1", "QwenImage21Adapter")]:
+        for ad in (adapters.adapter_for(cls), adapters.adapter_for("", family)):
+            assert type(ad).__name__ == adapter and (ad.denoiser, ad.objective) == (
+                "transformer", "flow")
+    assert adapters.adapter_for("", "Z_Image").eval_steps == 8  # Turbo is distilled
+    assert adapters.adapter_for("StableDiffusionPipeline").eval_steps == 25
+
+
+def test_tiny_zimage_lora_trains_and_reloads_and_matches_the_pipeline_step(tmp_path):
+    pytest.importorskip("diffusers")
+    pytest.importorskip("peft")
+    import torch
+    cls, zimage = _zimage_pipeline(tmp_path)
+    out, report = _run(tmp_path, zimage, _images(tmp_path / "data", captions=True),
+                       max_sequence_length=16, eval_inference_steps=2, cache_latents=True)
+    assert report["adapter"] == "ZImageAdapter"
+    _reloads_and_changes_output(cls, zimage, out, "transformer", "a g square",
+                                guidance_scale=0.0)
+
+    pipe = cls.from_pretrained(str(zimage))
+    pipe.set_progress_bar_config(disable=True)
+    seen = {}
+
+    def hook(_mod, args, kwargs, output):
+        seen.setdefault("call", (args, output[0]))
+
+    handle = pipe.transformer.register_forward_hook(hook, with_kwargs=True)
+    pipe("a g square", num_inference_steps=1, height=16, width=16, guidance_scale=0.0,
+         max_sequence_length=16, generator=torch.Generator().manual_seed(0),
+         output_type="latent")
+    handle.remove()
+    (xs, t, _caps), expected = seen["call"]
+    sigma = 1 - t  # the pipeline feeds the transformer 1 - sigma
+    ad = adapters.adapter_for("", "z-image", {"max_sequence_length": 16})
+    with torch.no_grad():
+        pred = ad.predict(pipe, torch.stack(xs).squeeze(2), sigma * ad.timestep_scale,
+                          ad.encode(pipe, ["a g square"], 16))
+    # the scheduler steps with -transformer output, which is what predict returns
+    assert torch.allclose(pred, -torch.stack(expected).squeeze(2), atol=1e-5)
+
+
+def _qwen21_pipeline(root):
+    pytest.importorskip("torchvision")  # transformers' Qwen3-VL video processor needs it
+    import torch
+    from diffusers import (AutoencoderKLQwenImage21, FlowMatchEulerDiscreteScheduler,
+                           QwenImage21Pipeline, QwenImage21Transformer2DModel)
+    from transformers import (Qwen2VLImageProcessor, Qwen3VLConfig,
+                              Qwen3VLForConditionalGeneration, Qwen3VLProcessor,
+                              Qwen3VLVideoProcessor)
+    torch.manual_seed(0)
+    tok, _ = _byte_tokenizer(root / "q21tok", 600, pad_token="<|endoftext|>")
+    tok.add_special_tokens({"additional_special_tokens": [
+        "<|im_start|>", "<|im_end|>", "<|image_pad|>", "<|vision_start|>", "<|vision_end|>",
+        "<|video_pad|>"]})
+    chat = ("{% for m in messages %}<|im_start|>{{ m['role'] }}\n{% if m['content'] is string %}"
+            "{{ m['content'] }}{% else %}{% for c in m['content'] %}{{ c['text'] }}{% endfor %}"
+            "{% endif %}<|im_end|>\n{% endfor %}")
+    tok.chat_template = chat
+    proc = Qwen3VLProcessor(image_processor=Qwen2VLImageProcessor(), tokenizer=tok,
+                            video_processor=Qwen3VLVideoProcessor(), chat_template=chat)
+    ids = {n: tok.convert_tokens_to_ids(t) for n, t in (
+        ("image_token_id", "<|image_pad|>"), ("video_token_id", "<|video_pad|>"),
+        ("vision_start_token_id", "<|vision_start|>"), ("vision_end_token_id", "<|vision_end|>"))}
+    text = Qwen3VLForConditionalGeneration(Qwen3VLConfig(
+        text_config={"vocab_size": len(tok), "hidden_size": 16, "intermediate_size": 16,
+                     "num_hidden_layers": 2, "num_attention_heads": 2, "num_key_value_heads": 2,
+                     "head_dim": 8, "rope_scaling": {"rope_type": "default",
+                                                     "mrope_section": [2, 1, 1]}},
+        vision_config={"depth": 1, "hidden_size": 16, "intermediate_size": 16, "num_heads": 2,
+                       "out_hidden_size": 16, "deepstack_visual_indexes": [0]}, **ids)).eval()
+    vae = AutoencoderKLQwenImage21(
+        base_dim=8, decoder_base_dim=8, z_dim=4, dim_mult=[1, 1, 1, 1, 1], num_res_blocks=1,
+        temperal_downsample=[False, True, True, True], latents_mean=[0.1, -0.2, 0.0, 0.3],
+        latents_std=[1.5, 0.8, 1.0, 2.0])
+    transformer = QwenImage21Transformer2DModel(
+        in_channels=4, out_channels=4, num_layers=1, attention_head_dim=16,
+        num_attention_heads=2, context_in_dim=16, axes_dims_rope=(4, 6, 6))
+    pipe = QwenImage21Pipeline(
+        scheduler=FlowMatchEulerDiscreteScheduler(shift=3.0, use_dynamic_shifting=True),
+        vae=vae, text_encoder=text, processor=proc, transformer=transformer)
+    pipe.save_pretrained(root / "qwen21")
+    return QwenImage21Pipeline, root / "qwen21"
+
+
+def test_tiny_qwen_image_21_lora_trains_and_reloads_and_matches_the_pipeline_step(tmp_path):
+    pytest.importorskip("diffusers")
+    pytest.importorskip("peft")
+    import torch
+    cls, qwen = _qwen21_pipeline(tmp_path)
+    out, report = _run(tmp_path, qwen, _images(tmp_path / "data", captions=True),
+                       resolution=32, eval_inference_steps=2, cache_latents=False)
+    assert report["adapter"] == "QwenImage21Adapter"
+
+    pipe = cls.from_pretrained(str(qwen))
+    pipe.set_progress_bar_config(disable=True)
+
+    def sample():
+        return pipe("a y square", num_inference_steps=2, height=32, width=32,
+                    generator=torch.Generator().manual_seed(0), output_type="np").images
+
+    import numpy as np
+    before = np.asarray(sample())
+    pipe.load_lora_weights(str(out))
+    assert any("lora" in n for n, _ in pipe.transformer.named_modules())
+    assert not np.allclose(before, np.asarray(sample()))
+
+    seen = {}
+
+    def hook(_mod, args, kwargs, output):
+        seen.setdefault("call", (kwargs, output[0]))
+
+    pipe = cls.from_pretrained(str(qwen))
+    pipe.set_progress_bar_config(disable=True)
+    handle = pipe.transformer.register_forward_hook(hook, with_kwargs=True)
+    pipe("a y square", num_inference_steps=1, height=32, width=32,
+         generator=torch.Generator().manual_seed(0), output_type="latent")
+    handle.remove()
+    kwargs, expected = seen["call"]
+    tokens = kwargs["hidden_states"]  # (1, 4 tokens, C): the unpatched latents
+    noisy = tokens.transpose(1, 2).reshape(1, tokens.shape[2], 1, 2, 2)
+    ad = adapters.adapter_for("", "qwen-image-2.1")
+    with torch.no_grad():
+        pred = ad.predict(pipe, noisy, kwargs["timestep"] * ad.timestep_scale,
+                          ad.encode(pipe, ["a y square"], 32))
+    want = expected[:, -tokens.shape[1]:]  # the pipeline keeps the target image's tokens
+    assert torch.allclose(pred.reshape(1, tokens.shape[2], 4).transpose(1, 2), want, atol=1e-5)
+
+
+# ---- a diffusers too old for the pipeline class is refused up front ------------------
+@pytest.mark.parametrize("family, cls", [("z-image", "ZImagePipeline"),
+                                         ("qwen-image-2.1", "QwenImage21Pipeline")])
+def test_old_diffusers_without_the_pipeline_class_is_refused_with_versions(
+        monkeypatch, family, cls):
+    import sys
+    import types
+    fake = types.ModuleType("diffusers")
+    fake.__version__ = "0.41.2"
+    monkeypatch.setitem(sys.modules, "diffusers", fake)
+    ad = adapters.adapter_for("", family)
+    with pytest.raises(RuntimeError, match=rf"{cls}.*diffusers>=0\.43\.0.*installed 0\.41\.2"):
+        adapters.require_pipeline_class(ad)
+    setattr(fake, cls, object)  # a diffusers that has it passes
+    adapters.require_pipeline_class(ad)
+
+
+def test_families_with_older_pipelines_need_no_class_check():
+    assert adapters.require_pipeline_class(adapters.adapter_for("", "flux")) is None

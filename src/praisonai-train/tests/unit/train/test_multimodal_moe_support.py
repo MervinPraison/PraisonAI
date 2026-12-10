@@ -355,6 +355,49 @@ def test_no_template_at_all_still_fails_fast(monkeypatch):
         tm.prepare_model()
 
 
+def test_continuing_an_adapter_uses_the_adapters_own_lora_settings(monkeypatch):
+    """model_name = an earlier run's adapter: unsloth raises unless get_peft_model gets
+    the adapter's own settings, so those win over the config's lora_* keys."""
+    tm, flm, _ = _trainer({"lora_r": 8, "lora_alpha": 8, "lora_target_modules": ["q_proj"],
+                           "use_rslora": False,
+                           "peft_kwargs": {"layers_to_transform": [0], "layers_pattern": "blocks",
+                                           "init_lora_weights": False}},
+                          LLAMA_CFG, monkeypatch)
+    adapter = types.SimpleNamespace(
+        r=128, lora_alpha=64, lora_dropout=0.0, bias="none", use_rslora=True, use_dora=False,
+        target_modules={"v_proj", "q_proj"},
+        modules_to_save=["embed_tokens", "model.embed_tokens", "model.final_norm"],
+        modules_to_tie={"lm_head"}, layers_to_transform=[2], layers_pattern=None,
+        init_lora_weights=True)
+    flm.from_pretrained = lambda **kw: (
+        types.SimpleNamespace(peft_config={"default": adapter}, generation_config=_GenCfg(0),
+                              config=_Cfg()), flm.tokenizer)
+    monkeypatch.setattr(trainer_mod, "FastModel", None, raising=False)
+    tm.prepare_model()
+    peft = _calls(flm, "get_peft_model")[0]
+    assert (peft["r"], peft["lora_alpha"], peft["use_rslora"]) == (128, 64, True)
+    assert peft["target_modules"] == ["q_proj", "v_proj"]
+    assert peft["modules_to_save"] == ["embed_tokens", "model.final_norm", "lm_head"]
+    assert peft["layers_to_transform"] == [2]
+    assert "layers_pattern" not in peft
+    assert peft["init_lora_weights"] is True
+    assert peft["ensure_weight_tying"] is True
+
+
+def test_fresh_model_keeps_the_config_lora_settings(monkeypatch):
+    tm, flm, _ = _trainer({"lora_r": 8}, LLAMA_CFG, monkeypatch)
+    monkeypatch.setattr(trainer_mod, "FastModel", None, raising=False)
+    tm.prepare_model()
+    assert _calls(flm, "get_peft_model")[0]["r"] == 8
+
+
+def test_cpt_on_a_base_model_without_template_does_not_fail(monkeypatch):
+    """Continued pretraining reads raw text, so a BASE model (no chat template) is fine."""
+    tok = _ChatMLTok(chat_template=None)
+    tm, _, _ = _trainer({"method": "cpt"}, LLAMA_CFG, monkeypatch, tok=tok)
+    tm.prepare_model()          # must not raise "no chat template"
+
+
 def test_own_template_markers_for_new_families():
     chatml = trainer_mod.RESPONSE_MARKERS["chatml"]
     assert trainer_mod.resolve_response_markers(None, "Qwen/Qwen4-35B-A3B") == chatml
@@ -576,3 +619,35 @@ def test_redaction_masks_credentials_not_special_tokens():
     assert out["nested"]["token"] == "***"
     assert out["eos_token"] == "<|im_end|>" and out["pad_token"] == "<pad>"
     assert out["max_new_tokens"] == 5
+
+
+# ---- Qwen4 reasoning_effort: exactly what encoding_qwen4.py accepts (unsloth 2026.12.5) ----
+QWEN4 = {"model_name": "unsloth/Qwen4-35B-A3B"}
+
+
+@pytest.mark.parametrize("effort", ["xhigh", "high", "low", "off"])
+def test_qwen4_accepts_its_reasoning_efforts(effort):
+    assert mc.chat_template_kwargs({**QWEN4, "reasoning_effort": effort}) == {"reasoning_effort": effort}
+
+
+@pytest.mark.parametrize("effort", ["medium", "max", "minimal", "none", "HIGH", 3])
+def test_qwen4_rejects_other_reasoning_efforts_naming_allowed_values(effort):
+    with pytest.raises(ValueError, match=r"xhigh, high, low, off"):
+        mc.chat_template_kwargs({**QWEN4, "reasoning_effort": effort})
+    with pytest.raises(ValueError, match=r"xhigh, high, low, off"):
+        mc.chat_template_kwargs({**QWEN4, "chat_template_kwargs": {"reasoning_effort": effort}})
+
+
+def test_qwen4_rejects_thinking_settings_the_template_calls_a_conflict():
+    with pytest.raises(ValueError, match="enable_thinking"):
+        mc.chat_template_kwargs({**QWEN4, "enable_thinking": False, "reasoning_effort": "high"})
+    with pytest.raises(ValueError, match="enable_thinking"):
+        mc.chat_template_kwargs({**QWEN4, "enable_thinking": True, "reasoning_effort": "off"})
+    assert mc.chat_template_kwargs({**QWEN4, "enable_thinking": False, "reasoning_effort": "off"})
+
+
+def test_qwen4_unset_and_other_families_are_untouched():
+    assert mc.chat_template_kwargs(QWEN4) == {}
+    assert mc.chat_template_kwargs({"model_name": "openai/gpt-oss-20b",
+                                    "reasoning_effort": "medium"}) == {"reasoning_effort": "medium"}
+    assert mc.chat_template_kwargs({"model_name": "Qwen40-x", "reasoning_effort": "medium"})

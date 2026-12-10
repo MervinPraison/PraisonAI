@@ -3,7 +3,9 @@
 import asyncio
 from collections import defaultdict
 from contextlib import ExitStack, contextmanager
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
+from uuid import UUID
 
 import pytest
 
@@ -323,6 +325,14 @@ def test_native_overflow_does_not_rerun_completed_tools(
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(
         "praisonaiagents.agent.chat_mixin._abackoff", AsyncMock(return_value=True)
+    )
+    # HTTP-like digits in a generated error run ID must not trigger retries.
+    monkeypatch.setattr(
+        "praisonaiagents.errors.uuid",
+        SimpleNamespace(uuid4=lambda: UUID("c429edbe-8b07-4e04-a99a-69b811cde761")),
+    )
+    monkeypatch.setattr(
+        "praisonaiagents.agent.retry_utils.interruptible_sleep", AsyncMock(return_value=True)
     )
     executed = []
 

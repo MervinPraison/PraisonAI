@@ -164,8 +164,8 @@ esac
 #      (trl, transformers, datasets upper limits) hold and torch cannot move.
 # The floors equal the `llm` extra in pyproject.toml (a test keeps them equal).
 PIP_PACKAGES=(
-    "unsloth>=2026.12.4"
-    "unsloth_zoo>=2026.12.3"
+    "unsloth>=2026.12.5"
+    "unsloth_zoo>=2026.12.4"
     "transformers>=4.52.4"
     "trl>=0.18.2"
     "peft>=0.18.0"
@@ -173,6 +173,7 @@ PIP_PACKAGES=(
     "bitsandbytes>=0.45.5,!=0.46.0,!=0.48.0"
     "datasets>=3.4.1"
     "sentencepiece>=0.2.0"
+    "gguf>=0.10.0"
     "protobuf"
     "huggingface_hub>=0.34.0"
     "wandb"
@@ -186,7 +187,7 @@ if [ -n "$TORCH_INDEX" ]; then
     TORCH_INDEX_URL="https://download.pytorch.org/whl/$TORCH_INDEX"
 fi
 # Opt-in: a newer transformers than unsloth allows (new architectures such as
-# qwen4_moe need >=5.26 while unsloth 2026.12.4 caps it at 5.17). "latest" or a
+# qwen4_moe need >=5.26 while unsloth 2026.12.5 caps it at 5.17). "latest" or a
 # version; installed with --no-deps after everything else.
 TRANSFORMERS_OVERRIDE="${PRAISONAI_TRANSFORMERS:-}"
 

@@ -30,6 +30,7 @@ class PipelineAdapter(Protocol):
     lora_targets: Tuple[str, ...]  # default LoRA target modules
     timestep_scale: float          # flow only: the denoiser's timestep = sigma * this
     sample_kwargs: Dict[str, object]  # extra pipeline() arguments for the eval samples
+    eval_steps: int                # eval sample steps when eval_inference_steps is not set
 
     def encode(self, pipe, prompts: Sequence[str], size: int) -> Dict[str, object]: ...
 
@@ -116,6 +117,7 @@ class UNetAdapter:
     lora_targets: Tuple[str, ...] = ("to_k", "to_q", "to_v", "to_out.0")
     timestep_scale = 1000.0
     sample_kwargs: Dict[str, object] = {}
+    eval_steps = 25
 
     def __init__(self, options: Optional[Mapping] = None):
         self.options = dict(options or {})
@@ -256,6 +258,95 @@ class QwenImageAdapter(FlowTransformerAdapter):
         return unpack_latents(out, h, w).unsqueeze(2)
 
 
+def require_pipeline_class(adapter) -> None:
+    """Refuse up front when the installed diffusers lacks the pipeline class an adapter
+    needs (``pipeline_class``, set only by families newer than the ``[image]`` extra's
+    diffusers floor), instead of failing inside ``from_pretrained``."""
+    name = getattr(adapter, "pipeline_class", None)
+    if not name:
+        return
+    import diffusers
+    if not hasattr(diffusers, name):
+        raise RuntimeError(f"{type(adapter).__name__} needs {name}, which is in diffusers>=0.43.0 "
+                           f"(installed {getattr(diffusers, '__version__', 'unknown')}). "
+                           "Upgrade: pip install -U diffusers")
+
+
+class QwenImage21Adapter(QwenImageAdapter):
+    """Qwen-Image-2.1: a Qwen3-VL prompt encoder, a 16x VAE and a single-stream
+    transformer that reads the latents unpatched, one token per latent pixel (so no
+    2x2 packing). The transformer also takes ``img_mask``: the encoder's image slots
+    (none for text-to-image) followed by one slot per 2x2 group of latent tokens."""
+
+    eval_steps = 40  # the pipeline's own default
+    pipeline_class = "QwenImage21Pipeline"
+
+    def encode(self, pipe, prompts, size):
+        import torch
+        emb, mask, image_pad = pipe.encode_prompt(prompt=list(prompts), device=pipe.device,
+                                                  num_images_per_prompt=1)
+        if mask is None:  # the pipeline drops an all-ones mask; batches need one
+            mask = torch.ones(emb.shape[:2], dtype=torch.long, device=emb.device)
+        return {"encoder_hidden_states": emb, "encoder_hidden_states_mask": mask.long(),
+                "image_pad_mask": image_pad.long()}
+
+    def to_latents(self, pipe, pixels):
+        import torch
+        if pixels.shape[1] == 3 and pipe.vae.config.in_channels == 4:
+            # the VAE reads RGBA: training photos are opaque, alpha 255 = +1 in [-1, 1]
+            pixels = torch.cat([pixels, torch.ones_like(pixels[:, :1])], 1)
+        return super().to_latents(pipe, pixels)
+
+    def predict(self, pipe, noisy, timesteps, cond):
+        import torch
+        b, c, _, h, w = noisy.shape  # (B, C, 1 frame, H, W)
+        if h % 2 or w % 2:
+            raise ValueError(f"Latents of {h}x{w} do not fit Qwen-Image-2.1; use a resolution "
+                             "that is a multiple of 32.")
+        cond = dict(cond)
+        mask = cond.pop("encoder_hidden_states_mask").bool()
+        img_mask = torch.cat([cond.pop("image_pad_mask").bool(),
+                              torch.ones(b, h * w // 4, dtype=torch.bool, device=noisy.device)], 1)
+        out = pipe.transformer(
+            hidden_states=noisy[:, :, 0].reshape(b, c, h * w).transpose(1, 2),
+            timestep=timesteps, img_shapes=[[(1, h, w)]] * b, img_mask=img_mask,
+            encoder_hidden_states_mask=None if bool(mask.all()) else mask,
+            return_dict=False, **cond)[0]
+        return out[:, -h * w:].transpose(1, 2).reshape(b, c, 1, h, w)
+
+
+class ZImageAdapter(FlowTransformerAdapter):
+    """Z-Image (Turbo): a Qwen3 text encoder whose per-prompt states have different
+    lengths (the pipeline hands the transformer a list), latents in VAE shape, and a
+    transformer that takes a list of (C, 1, H, W) latents with ``t = 1 - sigma`` and
+    predicts the NEGATIVE velocity, so ``predict`` returns ``-output``. Turbo is
+    distilled: the pipeline's own example samples 8 steps with guidance 0."""
+
+    timestep_scale = 1.0
+    pipeline_class = "ZImagePipeline"
+    eval_steps = 8
+    sample_kwargs = {"guidance_scale": 0.0}
+
+    def encode(self, pipe, prompts, size):
+        import torch
+        embeds = pipe.encode_prompt(prompt=list(prompts), device=pipe.device,
+                                    do_classifier_free_guidance=False,
+                                    **self._seq_kwargs())[0]
+        n = max(e.shape[0] for e in embeds)
+        mask = torch.tensor([[1] * e.shape[0] + [0] * (n - e.shape[0]) for e in embeds],
+                            device=embeds[0].device)
+        pad = [torch.nn.functional.pad(e, (0, 0, 0, n - e.shape[0])) for e in embeds]
+        return {"encoder_hidden_states": torch.stack(pad), "encoder_hidden_states_mask": mask}
+
+    def predict(self, pipe, noisy, timesteps, cond):
+        import torch
+        emb, mask = cond["encoder_hidden_states"], cond["encoder_hidden_states_mask"].bool()
+        caps = [e[m] for e, m in zip(emb, mask)]
+        out = pipe.transformer(list(noisy.unsqueeze(2).unbind(0)), 1 - timesteps, caps,
+                               return_dict=False)[0]
+        return -torch.stack([o.float() for o in out]).squeeze(2).to(noisy.dtype)
+
+
 class PixArtAdapter(UNetAdapter):
     """PixArt-alpha / -sigma: a DiT on T5 states (with their mask), epsilon or v
     prediction, resolution/aspect micro-conditioning when the transformer uses it.
@@ -314,6 +405,8 @@ ADAPTERS = {
     "StableDiffusion3Pipeline": FlowTransformerAdapter,
     "FluxPipeline": FluxAdapter,
     "QwenImagePipeline": QwenImageAdapter,
+    "QwenImage21Pipeline": QwenImage21Adapter,
+    "ZImagePipeline": ZImageAdapter,
     "PixArtAlphaPipeline": PixArtAdapter,
     "PixArtSigmaPipeline": PixArtAdapter,
 }
@@ -323,6 +416,8 @@ FAMILIES = {
     "sd2": "StableDiffusionPipeline", "sdxl": "StableDiffusionXLPipeline",
     "sd3": "StableDiffusion3Pipeline", "flux": "FluxPipeline",
     "qwen-image": "QwenImagePipeline", "qwen": "QwenImagePipeline",
+    "qwen-image-2.1": "QwenImage21Pipeline", "qwen-image-21": "QwenImage21Pipeline",
+    "z-image": "ZImagePipeline", "zimage": "ZImagePipeline", "z-image-turbo": "ZImagePipeline",
     "pixart": "PixArtSigmaPipeline", "pixart-sigma": "PixArtSigmaPipeline",
     "pixart-alpha": "PixArtAlphaPipeline",
 }

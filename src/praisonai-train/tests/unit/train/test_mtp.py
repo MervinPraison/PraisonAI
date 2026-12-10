@@ -221,3 +221,29 @@ def test_parse_llama_timings_n_accept_fraction():
            "n_accept = 80\nn_drafted = 100\n"
     parsed = llamacpp.parse_llama_timings(text)
     assert parsed["accept_rate"] == pytest.approx(0.80)
+
+
+# ---- Qwen4 drafter rows (unsloth/Qwen4-35B-A3B-GGUF, checked on the Hub) -------
+
+
+@pytest.mark.parametrize("name", [
+    "Qwen4-35B-A3B", "unsloth/Qwen4-35B-A3B-GGUF", "me/praisonai-qwen4-35b-a3b-tamil"])
+def test_resolve_drafter_qwen4(name):
+    assert mtp.resolve_drafter(name) == (
+        "unsloth/Qwen4-35B-A3B-GGUF", "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf")
+    assert mtp.resolve_drafter(name, precision="bf16")[1] == "MTP/mtp-Qwen4-35B-A3B-BF16.gguf"
+
+
+def test_qwen4_has_no_f16_drafter_file():
+    with pytest.raises(ValueError, match="f16"):
+        mtp.resolve_drafter("Qwen4-35B-A3B", precision="f16")
+
+
+def test_other_qwen4_sizes_have_no_table_row():
+    assert mtp.resolve_drafter("Qwen4-72B") is None
+
+
+def test_default_draft_n_max_is_3_for_qwen4_2_otherwise():
+    assert mtp.default_draft_n_max("unsloth/Qwen4-35B-A3B-GGUF") == 3
+    assert mtp.default_draft_n_max("gemma-4-E4B-it") == 2
+    assert mtp.default_draft_n_max(None) == 2

@@ -14,7 +14,7 @@ import inspect
 import uuid
 
 # Decomposed agent functionality - real implementations in mixin files
-from .chat_mixin import ChatMixin, _deadline_scope
+from .chat_mixin import ChatMixin, _TurnCancelToken, _deadline_scope
 from .execution_mixin import ExecutionMixin
 from .memory_mixin import MemoryMixin, _memory_write_metadata
 from .async_memory_mixin import AsyncMemoryMixin
@@ -4122,7 +4122,8 @@ Summary:"""
             # CancelledError propagates.
             await asyncio.to_thread(self._take_pre_autonomous_snapshot)
 
-            # Execute the autonomous loop
+            # Include stop signals from the enclosing workflow or background task.
+            interrupt = _TurnCancelToken(self.interrupt_controller)
             while iterations < effective_max_iter:
                 iterations += 1
                 await execute_callback('autonomy_iteration', iteration=iterations,
@@ -4135,8 +4136,8 @@ Summary:"""
                     return _timed_out
                 
                 # G2: Check for interrupt request (cooperative cancellation)
-                if self.interrupt_controller and self.interrupt_controller.is_set():
-                    reason = self.interrupt_controller.reason or "unknown"
+                if interrupt.is_set():
+                    reason = interrupt.reason or "unknown"
                     return AutonomyResult(
                         success=False,
                         output=f"Task interrupted: {reason}",
@@ -5550,11 +5551,13 @@ Summary:"""
         Lazy-loaded RAG instance for advanced retrieval with citations.
         
         Returns RAG instance configured with agent's knowledge and retrieval_config.
-        Returns None if no knowledge is configured.
+        Returns None if no knowledge is configured. Unlike ``agent.query()``,
+        calls on this instance are not scoped to the agent automatically.
         
         Usage:
             agent = Agent(knowledge=["doc.pdf"], retrieval_config={"citations": True})
-            result = agent.rag.query("What is the main finding?")
+            result = agent.rag.query("What is the main finding?",
+                                     user_id=agent.user_id, agent_id=agent.agent_id)
             print(result.answer)
             for citation in result.citations:
                 print(f"[{citation.id}] {citation.source}")
@@ -5781,7 +5784,7 @@ Summary:"""
             ImportError: If RAG module is not available
             
         Usage:
-            agent = Agent(knowledge=["doc.pdf"], rag_config={"include_citations": True})
+            agent = Agent(knowledge=["doc.pdf"], retrieval_config={"citations": True})
             result = agent.rag_query("What is the main finding?")
             print(result.answer)
             for citation in result.citations:

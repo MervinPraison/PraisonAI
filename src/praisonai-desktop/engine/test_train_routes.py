@@ -355,6 +355,27 @@ class MethodPreflight(unittest.TestCase):
                                             reward_funcs=["mod:fn"])})
         self.assertEqual(status, 200, body)
 
+    def test_rloo_needs_reward_functions_like_grpo(self):
+        status, body = self.engine.request(
+            "/train/start", {"config": dict(CONFIG, method="rloo")})
+        self.assertEqual(status, 400, body)
+        self.assertIn("reward_funcs", body.get("error", ""))
+        status, body = self.engine.request(
+            "/train/start", {"config": dict(CONFIG, method="rloo",
+                                            reward_funcs=["mod:fn"])})
+        self.assertEqual(status, 200, body)
+
+    def test_distill_needs_a_teacher_model_and_the_form_collects_it(self):
+        status, body = self.engine.request(
+            "/train/start", {"config": dict(CONFIG, method="distill")})
+        self.assertEqual(status, 400, body)
+        self.assertIn("teacher_model", body.get("error", ""))
+        self.assertNotIn("command line", body["error"])  # the form has the field
+        status, body = self.engine.request(
+            "/train/start", {"config": dict(CONFIG, method="distill",
+                                            teacher_model="org/teacher")})
+        self.assertEqual(status, 200, body)
+
     def test_the_default_method_still_starts(self):
         status, body = self.engine.request("/train/start", {"config": CONFIG})
         self.assertEqual(status, 200, body)

@@ -21,6 +21,7 @@ Each trainer module follows :class:`TaskTrainer` and ends with
 from __future__ import annotations
 
 import argparse
+import os
 import ast
 import difflib
 import logging
@@ -136,7 +137,10 @@ def cli(trainer_cls: Callable, description: str) -> Callable[[Optional[List[str]
         parser = argparse.ArgumentParser(description=description)
         parser.add_argument("command", choices=["train"])
         parser.add_argument("--config", default="config.yaml")
+        parser.add_argument("--allow-personal-info", action="store_true", help="Push despite personal info.")
         args = parser.parse_args(argv)
+        if args.allow_personal_info:
+            os.environ["PRAISONAI_TRAIN_ALLOW_PERSONAL_INFO"] = "1"
         try:
             trainer_cls(config_path=args.config).train()
         except (ValueError, RuntimeError) as exc:

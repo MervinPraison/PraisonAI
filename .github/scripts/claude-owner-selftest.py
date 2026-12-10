@@ -38,13 +38,24 @@ elif command == ["api", "--paginate"]:
         if os.environ.get("GH_COMMENT_HISTORY_FAILURE"):
             raise SystemExit(3)
         print(os.environ.get("GH_COMMENT_HISTORY", ""))
+    elif "/actions/workflows/claude.yml/runs?" in args[2]:
+        if os.environ.get("GH_DAILY_RUNS_FAILURE"):
+            raise SystemExit(3)
+        ids = os.environ.get("GH_DAILY_RUN_IDS", "")
+        if ids:
+            print(ids)
 elif args[1].endswith("/pulls/17"):
     head = os.environ["PR_HEAD"]
     if "--jq" in args:
         print(head)
     else:
-        print(json.dumps({"state": "open", "head": {"sha": head},
-                          "base": {"sha": os.environ.get("PR_BASE", os.environ["GITHUB_SHA"]), "ref": "main"}}))
+        head_repo_env = os.environ.get("PR_HEAD_REPO", "MervinPraison/PraisonAI")
+        head_repo = None if head_repo_env == "__NULL__" else {"full_name": head_repo_env}
+        print(json.dumps({
+            "state": os.environ.get("PR_STATE", "open"),
+            "head": {"sha": head, "ref": os.environ.get("PR_HEAD_REF", "contributor"), "repo": head_repo},
+            "base": {"sha": os.environ.get("PR_BASE", os.environ["GITHUB_SHA"]), "ref": "main"},
+        }))
 elif args[1].endswith("/issues/17"):
     state = os.environ.get("ISSUE_STATE", "open")
     print(state if "--jq" in args else json.dumps({
@@ -70,7 +81,7 @@ if mode == "triage-issue":
     assert args[args.index("--tools") + 1] == ""
     assert not Path(".git").exists()
     print("SDK value: Marginal\nNeeds a reproducible case.")
-elif mode == "fix-issue":
+elif mode in ("fix-issue", "fix-pr"):
     assert set(args[args.index("--tools") + 1].split(",")) == {"Read", "Edit", "Write", "Glob", "Grep"}
     assert not Path(".git").exists()
     permissions = json.loads(args[args.index("--settings") + 1])["permissions"]
@@ -97,6 +108,8 @@ class OwnerClaudeTest(unittest.TestCase):
         self.git("config", "user.email", "test@example.invalid")
         self.git("config", "user.name", "Test")
         (self.checkout / "AGENTS.md").write_text("Trusted main rules\n")
+        (self.checkout / ".gitattributes").write_text("keep.txt export-ignore\n")
+        (self.checkout / "keep.txt").write_text("must not be deleted\n")
         package = self.checkout / "src" / "praisonai-agents"
         package.mkdir(parents=True)
         (package / "AGENTS.md").write_text("Trusted package rules\n")
@@ -294,6 +307,168 @@ class OwnerClaudeTest(unittest.TestCase):
         self.assertIn("Maintainer review required", result.stderr)
         self.assertFalse(any(call[:2] == ["pr", "create"] for call in self.calls()))
 
+    def test_daily_limit_skips_automatic_issue_runs_at_cap(self):
+        twenty_ids = "\n".join(str(1000 + i) for i in range(20))
+        self.run_handler(
+            "fix-issue", "prepare",
+            GITHUB_EVENT_NAME="issues",
+            CLAUDE_MAX_DAILY_RUNS="20",
+            GH_DAILY_RUN_IDS=twenty_ids,
+        )
+        self.assertIn("skip=true", (self.root / "output").read_text())
+        self.assertIn("Daily automatic Claude limit reached (20/20", (self.root / "summary").read_text())
+        self.assertFalse(any(call[-1].endswith("/issues/17") for call in self.calls()))
+
+    def test_daily_limit_skips_when_github_cannot_verify_usage(self):
+        self.run_handler(
+            "fix-issue", "prepare",
+            GITHUB_EVENT_NAME="issues",
+            CLAUDE_MAX_DAILY_RUNS="20",
+            GH_DAILY_RUNS_FAILURE="1",
+        )
+        self.assertIn("skip=true", (self.root / "output").read_text())
+        summary = (self.root / "summary").read_text()
+        self.assertIn("Could not verify the daily automatic Claude limit", summary)
+        self.assertFalse(any(call[-1].endswith("/issues/17") for call in self.calls()))
+
+    def test_daily_limit_accepts_decimal_with_leading_zero(self):
+        self.run_handler(
+            "fix-issue", "prepare",
+            GITHUB_EVENT_NAME="issues",
+            CLAUDE_MAX_DAILY_RUNS="08",
+            GH_DAILY_RUN_IDS="\n".join(str(1000 + i) for i in range(8)),
+        )
+        self.assertIn("skip=true", (self.root / "output").read_text())
+        self.assertIn("8/8", (self.root / "summary").read_text())
+
+    def test_daily_limit_allows_below_cap_and_workflow_dispatch_override(self):
+        out_path = self.root / "output"
+        nineteen_ids = "\n".join(str(1000 + i) for i in range(19))
+        self.run_handler(
+            "fix-issue", "prepare",
+            GITHUB_EVENT_NAME="issues",
+            CLAUDE_MAX_DAILY_RUNS="20",
+            GH_DAILY_RUN_IDS=nineteen_ids,
+        )
+        self.assertNotIn("skip=true", out_path.read_text())
+
+        twenty_five_ids = "\n".join(str(2000 + i) for i in range(25))
+        out_path.write_text("")
+        self.run_handler(
+            "fix-issue", "prepare",
+            GITHUB_EVENT_NAME="workflow_dispatch",
+            CLAUDE_MAX_DAILY_RUNS="20",
+            GH_DAILY_RUN_IDS=twenty_five_ids,
+        )
+        self.assertNotIn("skip=true", out_path.read_text())
+
+        out_path.write_text("")
+        self.run_handler(
+            "fix-issue", "prepare",
+            GITHUB_EVENT_NAME="issues",
+            CLAUDE_MAX_DAILY_RUNS="0",
+            GH_DAILY_RUN_IDS=twenty_five_ids,
+        )
+        self.assertNotIn("skip=true", out_path.read_text())
+
+    def test_pull_request_daily_limit_and_review_dedupe(self):
+        out_path = self.root / "output"
+        twenty_ids = "\n".join(str(3000 + i) for i in range(20))
+        self.run_handler(
+            "review-pr", "prepare",
+            GITHUB_EVENT_NAME="pull_request",
+            CLAUDE_MAX_DAILY_PR_REVIEWS="20",
+            GH_DAILY_RUN_IDS=twenty_ids,
+        )
+        self.assertIn("skip=true", out_path.read_text())
+        self.assertIn("20/20 pull_request runs", (self.root / "summary").read_text())
+
+        out_path.write_text("")
+        # Already-reviewed commit skips in prepare BEFORE invoking Claude on pull_request events.
+        self.run_handler(
+            "review-pr", "prepare",
+            GITHUB_EVENT_NAME="pull_request",
+            CLAUDE_MAX_DAILY_PR_REVIEWS="20",
+            GH_DAILY_RUN_IDS="\n".join(str(3000 + i) for i in range(19)),
+            GH_REVIEW_HISTORY=f"<!-- claude-owner-review:42:{self.pr_head} -->",
+        )
+        self.assertIn("skip=true", out_path.read_text())
+        self.assertIn("Skipping duplicate review", (self.root / "summary").read_text())
+
+        out_path.write_text("")
+        self.run_handler(
+            "review-pr", "prepare",
+            GITHUB_EVENT_NAME="pull_request",
+            CLAUDE_MAX_DAILY_PR_REVIEWS="20",
+            GH_DAILY_RUN_IDS="\n".join(str(3000 + i) for i in range(19)),
+        )
+        self.assertNotIn("skip=true", out_path.read_text())
+        self.run_handler("review-pr", "run")
+        self.run_handler("review-pr", "stage")
+
+        # Final guard in publish-review: if a review landed in the meantime, pull_request dedupes, dispatch still posts.
+        self.run_handler(
+            "review-pr", "publish-review", cwd=self.publisher,
+            GITHUB_EVENT_NAME="pull_request",
+            GITHUB_RUN_ID="99",
+            GH_REVIEW_HISTORY=f"<!-- claude-owner-review:42:{self.pr_head} -->",
+        )
+        self.assertFalse(any("POST" in call for call in self.calls()))
+        self.run_handler(
+            "review-pr", "publish-review", cwd=self.publisher,
+            GITHUB_EVENT_NAME="workflow_dispatch",
+            GITHUB_RUN_ID="99",
+            GH_REVIEW_HISTORY=f"<!-- claude-owner-review:42:{self.pr_head} -->",
+        )
+        self.assertTrue(any("POST" in call for call in self.calls()))
+
+    def test_fix_pr_pushes_followup_commit_to_existing_pr_branch(self):
+        self.git("push", "origin", f"{self.pr_head}:refs/heads/contributor")
+        self.run_handler("fix-pr", "prepare", GITHUB_EVENT_NAME="issue_comment")
+        self.run_handler("fix-pr", "run")
+        self.run_handler("fix-pr", "stage")
+        call = json.loads((self.root / "claude.json").read_text())
+        policy, _ = call["prompt"].split("--- PR diff ---")
+        self.assertIn("Trusted main rules", policy)
+        self.assertNotIn("Instructions from PR head", policy)
+        self.run_handler(
+            "fix-pr", "verify-fix", cwd=self.verifier,
+            VALIDATION_COMMAND='test "$(cat app.py)" = fixed && test "$(cat AGENTS.md)" = "Instructions from PR head"',
+        )
+        result = self.run_handler("fix-pr", "publish-fix", cwd=self.publisher)
+        self.assertIn("https://example.invalid/comment", result.stdout)
+        self.assertEqual(self.git("show", "main:app.py", cwd=self.origin), "original\n")
+        self.assertEqual(self.git("show", "contributor:app.py", cwd=self.origin), "fixed\n")
+        self.assertEqual(self.git("show", "contributor:keep.txt", cwd=self.origin), "must not be deleted\n")
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.publisher).strip(), self.base)
+        self.assertEqual(self.git("rev-parse", "contributor^", cwd=self.origin).strip(), self.pr_head)
+        self.assertFalse(any(c[:2] == ["pr", "create"] for c in self.calls()))
+        post = next(c for c in self.calls() if "POST" in c)
+        self.assertEqual(post[3], "repos/MervinPraison/PraisonAI/issues/17/comments")
+
+    def test_fix_pr_rejects_fork_protected_branch_forbidden_files_and_moved_head(self):
+        self.git("push", "origin", f"{self.pr_head}:refs/heads/contributor")
+        res_fork = self.run_handler("fix-pr", "prepare", expected=1, PR_HEAD_REPO="outsider/PraisonAI")
+        self.assertIn("same-repository", res_fork.stderr)
+        res_null = self.run_handler("fix-pr", "prepare", expected=1, PR_HEAD_REPO="__NULL__")
+        self.assertIn("same-repository", res_null.stderr)
+        res_main = self.run_handler("fix-pr", "prepare", expected=1, PR_HEAD_REF="main")
+        self.assertIn("protected or invalid branch", res_main.stderr)
+
+        # Forbidden file edit in fix-pr is rejected by verify-fix and publish-fix.
+        self.run_handler("fix-pr", "prepare")
+        self.run_handler("fix-pr", "run", FIX_PATH="AGENTS.md")
+        self.run_handler("fix-pr", "stage")
+        res_verify = self.run_handler("fix-pr", "verify-fix", cwd=self.verifier, expected=1)
+        self.assertIn("Maintainer review required", res_verify.stderr)
+
+        # Clean patch fails closed if PR head moved before publish-fix.
+        self.run_handler("fix-pr", "run", FIX_PATH="app.py")
+        self.run_handler("fix-pr", "stage")
+        res_moved = self.run_handler("fix-pr", "publish-fix", cwd=self.publisher, expected=1, PR_HEAD=self.base)
+        self.assertIn("PR head changed", res_moved.stderr)
+        self.assertEqual(self.git("rev-parse", "contributor", cwd=self.origin).strip(), self.pr_head)
+
 
 class ClaudeWorkflowRoutingTest(unittest.TestCase):
     """Evaluate the actual claude.yml routing expressions across event scenarios."""
@@ -304,6 +479,7 @@ class ClaudeWorkflowRoutingTest(unittest.TestCase):
         cls.mode_expr = cls._extract_env_expr(text, "CLAUDE_MODE")
         cls.prepare_if = cls._extract_job_if(text, "prepare")
         cls.verify_if = cls._extract_job_if(text, "verify-fix")
+        cls.publish_review_if = cls._extract_job_if(text, "publish-review")
         cls.publish_if = cls._extract_job_if(text, "publish-fix")
 
     @staticmethod
@@ -327,10 +503,10 @@ class ClaudeWorkflowRoutingTest(unittest.TestCase):
         py = expr
         py = re.sub(
             r"contains\(([^,]+),\s*([^)]+)\)",
-            r"(\2 in \1)",
+            r"_contains(\1, \2)",
             py,
         )
-        # Replace dotted property lookups outside string literals with _get(ctx, 'a.b.c').
+        # Replace dotted property lookups and GHA literals outside string literals.
         tokens = re.split(r"('(?:[^'\\]|\\.)*')", py)
         for i in range(0, len(tokens), 2):
             seg = tokens[i]
@@ -339,6 +515,9 @@ class ClaudeWorkflowRoutingTest(unittest.TestCase):
                 lambda m: f"_get(ctx, {m.group(0)!r})",
                 seg,
             )
+            seg = re.sub(r"\bnull\b", "None", seg)
+            seg = re.sub(r"\bfalse\b", "False", seg)
+            seg = re.sub(r"\btrue\b", "True", seg)
             seg = seg.replace("&&", " and ").replace("||", " or ")
             seg = re.sub(r"!(?!=)", " not ", seg)
             tokens[i] = seg
@@ -352,12 +531,19 @@ class ClaudeWorkflowRoutingTest(unittest.TestCase):
                 elif isinstance(cur, list):
                     cur = [item.get(part) for item in cur if isinstance(item, dict)]
                 elif isinstance(cur, dict):
-                    cur = cur.get(part, "")
+                    cur = cur.get(part, None)
                 else:
-                    return ""
+                    return None
             return cur
 
-        return eval(py_expr, {"__builtins__": {}}, {"_get": _get, "ctx": ctx})
+        def _contains(haystack, needle):
+            if isinstance(haystack, str) and isinstance(needle, str):
+                return needle.lower() in haystack.lower()
+            if isinstance(haystack, list):
+                return needle in haystack
+            return False
+
+        return eval(py_expr, {"__builtins__": {}}, {"_get": _get, "_contains": _contains, "ctx": ctx})
 
     def test_issue_and_dispatch_routing(self):
         base_github = {
@@ -377,7 +563,7 @@ class ClaudeWorkflowRoutingTest(unittest.TestCase):
                         "triggering_actor": "MervinPraison",
                         "event": {
                             "action": "opened",
-                            "issue": {"state": "open", "user": {"type": "User"}, "labels": []},
+                            "issue": {"state": "open", "author_association": "OWNER", "user": {"type": "User"}, "labels": []},
                             "label": {"name": ""},
                         },
                     },
@@ -399,7 +585,7 @@ class ClaudeWorkflowRoutingTest(unittest.TestCase):
                         "triggering_actor": "MervinPraison",
                         "event": {
                             "action": "opened",
-                            "issue": {"state": "open", "user": {"type": "User"}, "labels": [{"name": "claude"}]},
+                            "issue": {"state": "open", "author_association": "OWNER", "user": {"type": "User"}, "labels": [{"name": "claude"}]},
                             "label": {"name": ""},
                         },
                     },
@@ -409,6 +595,68 @@ class ClaudeWorkflowRoutingTest(unittest.TestCase):
                 False,
                 "fix-issue",
                 True,
+            ),
+            (
+                "contributor opens issue -> fix-issue",
+                {
+                    "github": {
+                        **base_github,
+                        "event_name": "issues",
+                        "actor": "established-contrib",
+                        "actor_id": "123456",
+                        "triggering_actor": "established-contrib",
+                        "event": {
+                            "action": "opened",
+                            "issue": {"state": "open", "author_association": "CONTRIBUTOR", "user": {"type": "User"}, "labels": []},
+                            "label": {"name": ""},
+                        },
+                    },
+                    "inputs": {"mode": ""},
+                    "needs": {"prepare": {"outputs": {"publish": "true"}}},
+                },
+                True,
+                "fix-issue",
+                True,
+            ),
+            (
+                "owner reruns contributor issue -> fix-issue allowed",
+                {
+                    "github": {
+                        **base_github,
+                        "event_name": "issues",
+                        "actor": "established-contrib",
+                        "actor_id": "123456",
+                        "triggering_actor": "MervinPraison",
+                        "event": {
+                            "action": "opened",
+                            "issue": {"state": "open", "author_association": "CONTRIBUTOR", "user": {"type": "User"}, "labels": []},
+                            "label": {"name": ""},
+                        },
+                    },
+                    "inputs": {"mode": ""},
+                    "needs": {"prepare": {"outputs": {"publish": "true"}}},
+                },
+                True,
+                "fix-issue",
+                True,
+            ),
+            (
+                "contributor cannot trigger workflow_dispatch -> blocked",
+                {
+                    "github": {
+                        **base_github,
+                        "event_name": "workflow_dispatch",
+                        "actor": "established-contrib",
+                        "actor_id": "123456",
+                        "triggering_actor": "established-contrib",
+                        "event": {},
+                    },
+                    "inputs": {"mode": "fix-issue"},
+                    "needs": {"prepare": {"outputs": {"publish": "true"}}},
+                },
+                False,
+                "fix-issue",
+                False,
             ),
             (
                 "owner labels open issue with claude -> fix-issue",
@@ -421,7 +669,7 @@ class ClaudeWorkflowRoutingTest(unittest.TestCase):
                         "triggering_actor": "MervinPraison",
                         "event": {
                             "action": "labeled",
-                            "issue": {"state": "open", "user": {"type": "User"}, "labels": [{"name": "claude"}]},
+                            "issue": {"state": "open", "author_association": "NONE", "user": {"type": "User"}, "labels": [{"name": "claude"}]},
                             "label": {"name": "claude"},
                         },
                     },
@@ -433,7 +681,7 @@ class ClaudeWorkflowRoutingTest(unittest.TestCase):
                 True,
             ),
             (
-                "outsider opens issue -> read-only triage-issue, no fix jobs",
+                "outsider (NONE) opens issue -> read-only triage-issue, no fix jobs",
                 {
                     "github": {
                         **base_github,
@@ -443,7 +691,7 @@ class ClaudeWorkflowRoutingTest(unittest.TestCase):
                         "triggering_actor": "external-user",
                         "event": {
                             "action": "opened",
-                            "issue": {"state": "open", "user": {"type": "User"}, "labels": []},
+                            "issue": {"state": "open", "author_association": "NONE", "user": {"type": "User"}, "labels": []},
                             "label": {"name": ""},
                         },
                     },
@@ -465,7 +713,7 @@ class ClaudeWorkflowRoutingTest(unittest.TestCase):
                         "triggering_actor": "other-collaborator",
                         "event": {
                             "action": "opened",
-                            "issue": {"state": "open", "user": {"type": "User"}, "labels": []},
+                            "issue": {"state": "open", "author_association": "OWNER", "user": {"type": "User"}, "labels": []},
                             "label": {"name": ""},
                         },
                     },
@@ -503,6 +751,255 @@ class ClaudeWorkflowRoutingTest(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(bool(self._eval_expr(self.prepare_if, ctx)), expect_prepare)
                 self.assertEqual(self._eval_expr(self.mode_expr, ctx), expect_mode)
+                self.assertEqual(bool(self._eval_expr(self.verify_if, ctx)), expect_fix_jobs)
+                self.assertEqual(bool(self._eval_expr(self.publish_if, ctx)), expect_fix_jobs)
+                self.assertFalse(bool(self._eval_expr(self.publish_review_if, ctx)))
+
+    def test_pull_request_and_comment_routing(self):
+        pr_base = {
+            "repository": "MervinPraison/PraisonAI",
+            "ref": "refs/pull/17/merge",
+            "event_name": "pull_request",
+            "actor": "praisonai-triage-agent[bot]",
+            "actor_id": "254572146",
+            "triggering_actor": "praisonai-triage-agent[bot]",
+        }
+        comment_base = {
+            "repository": "MervinPraison/PraisonAI",
+            "ref": "refs/heads/main",
+            "event_name": "issue_comment",
+        }
+        cases = [
+            # (name, ctx, expect_prepare, expect_mode, expect_review_job, expect_fix_jobs)
+            (
+                "same-repo non-draft PR targeting main -> automatic review-pr",
+                {
+                    "github": {
+                        **pr_base,
+                        "event": {
+                            "action": "opened",
+                            "pull_request": {
+                                "draft": False,
+                                "user": {"login": "praisonai-triage-agent[bot]"},
+                                "base": {"ref": "main"},
+                                "head": {"repo": {"full_name": "MervinPraison/PraisonAI"}},
+                            },
+                        },
+                    },
+                    "inputs": {"mode": ""},
+                    "needs": {"prepare": {"outputs": {"publish": "true"}}},
+                },
+                True, "review-pr", True, False,
+            ),
+            (
+                "dependabot PR -> skipped (no repo secrets)",
+                {
+                    "github": {
+                        **pr_base,
+                        "actor": "dependabot[bot]",
+                        "event": {
+                            "action": "opened",
+                            "pull_request": {
+                                "draft": False,
+                                "user": {"login": "dependabot[bot]"},
+                                "base": {"ref": "main"},
+                                "head": {"repo": {"full_name": "MervinPraison/PraisonAI"}},
+                            },
+                        },
+                    },
+                    "inputs": {"mode": ""},
+                    "needs": {"prepare": {"outputs": {"publish": "true"}}},
+                },
+                False, "review-pr", False, False,
+            ),
+            (
+                "draft PR -> skipped",
+                {
+                    "github": {
+                        **pr_base,
+                        "event": {
+                            "action": "opened",
+                            "pull_request": {
+                                "draft": True,
+                                "base": {"ref": "main"},
+                                "head": {"repo": {"full_name": "MervinPraison/PraisonAI"}},
+                            },
+                        },
+                    },
+                    "inputs": {"mode": ""},
+                    "needs": {"prepare": {"outputs": {"publish": "true"}}},
+                },
+                False, "review-pr", False, False,
+            ),
+            (
+                "fork PR -> skipped",
+                {
+                    "github": {
+                        **pr_base,
+                        "event": {
+                            "action": "opened",
+                            "pull_request": {
+                                "draft": False,
+                                "base": {"ref": "main"},
+                                "head": {"repo": {"full_name": "outsider/PraisonAI"}},
+                            },
+                        },
+                    },
+                    "inputs": {"mode": ""},
+                    "needs": {"prepare": {"outputs": {"publish": "true"}}},
+                },
+                False, "review-pr", False, False,
+            ),
+            (
+                "deleted head repo PR -> skipped",
+                {
+                    "github": {
+                        **pr_base,
+                        "event": {
+                            "action": "synchronize",
+                            "pull_request": {
+                                "draft": False,
+                                "base": {"ref": "main"},
+                                "head": {"repo": None},
+                            },
+                        },
+                    },
+                    "inputs": {"mode": ""},
+                    "needs": {"prepare": {"outputs": {"publish": "true"}}},
+                },
+                False, "review-pr", False, False,
+            ),
+            (
+                "non-main base PR -> skipped",
+                {
+                    "github": {
+                        **pr_base,
+                        "event": {
+                            "action": "opened",
+                            "pull_request": {
+                                "draft": False,
+                                "base": {"ref": "release/v2"},
+                                "head": {"repo": {"full_name": "MervinPraison/PraisonAI"}},
+                            },
+                        },
+                    },
+                    "inputs": {"mode": ""},
+                    "needs": {"prepare": {"outputs": {"publish": "true"}}},
+                },
+                False, "review-pr", False, False,
+            ),
+            (
+                "owner @claude comment on open PR -> fix-pr",
+                {
+                    "github": {
+                        **comment_base,
+                        "actor": "MervinPraison",
+                        "actor_id": "454862",
+                        "triggering_actor": "MervinPraison",
+                        "event": {
+                            "issue": {"state": "open", "pull_request": {"url": "https://api.github.com/pulls/17"}},
+                            "comment": {"body": "@Claude please fix the lint issue"},
+                        },
+                    },
+                    "inputs": {"mode": ""},
+                    "needs": {"prepare": {"outputs": {"publish": "true"}}},
+                },
+                True, "fix-pr", False, True,
+            ),
+            (
+                "non-owner @claude comment on open PR -> blocked",
+                {
+                    "github": {
+                        **comment_base,
+                        "actor": "established-contrib",
+                        "actor_id": "123456",
+                        "triggering_actor": "established-contrib",
+                        "event": {
+                            "issue": {"state": "open", "pull_request": {"url": "https://api.github.com/pulls/17"}},
+                            "comment": {"body": "@claude please fix"},
+                        },
+                    },
+                    "inputs": {"mode": ""},
+                    "needs": {"prepare": {"outputs": {"publish": "true"}}},
+                },
+                False, "fix-pr", False, False,
+            ),
+            (
+                "owner comment without @claude on PR -> skipped",
+                {
+                    "github": {
+                        **comment_base,
+                        "actor": "MervinPraison",
+                        "actor_id": "454862",
+                        "triggering_actor": "MervinPraison",
+                        "event": {
+                            "issue": {"state": "open", "pull_request": {"url": "https://api.github.com/pulls/17"}},
+                            "comment": {"body": "Looks good!"},
+                        },
+                    },
+                    "inputs": {"mode": ""},
+                    "needs": {"prepare": {"outputs": {"publish": "true"}}},
+                },
+                False, "fix-pr", False, False,
+            ),
+            (
+                "owner @claude comment on plain issue (not PR) -> skipped",
+                {
+                    "github": {
+                        **comment_base,
+                        "actor": "MervinPraison",
+                        "actor_id": "454862",
+                        "triggering_actor": "MervinPraison",
+                        "event": {
+                            "issue": {"state": "open"},
+                            "comment": {"body": "@claude fix this"},
+                        },
+                    },
+                    "inputs": {"mode": ""},
+                    "needs": {"prepare": {"outputs": {"publish": "true"}}},
+                },
+                False, "fix-pr", False, False,
+            ),
+            (
+                "owner workflow_dispatch fix-pr -> allowed",
+                {
+                    "github": {
+                        "repository": "MervinPraison/PraisonAI",
+                        "ref": "refs/heads/main",
+                        "event_name": "workflow_dispatch",
+                        "actor": "MervinPraison",
+                        "actor_id": "454862",
+                        "triggering_actor": "MervinPraison",
+                        "event": {},
+                    },
+                    "inputs": {"mode": "fix-pr"},
+                    "needs": {"prepare": {"outputs": {"publish": "true"}}},
+                },
+                True, "fix-pr", False, True,
+            ),
+            (
+                "owner workflow_dispatch review-pr -> allowed",
+                {
+                    "github": {
+                        "repository": "MervinPraison/PraisonAI",
+                        "ref": "refs/heads/main",
+                        "event_name": "workflow_dispatch",
+                        "actor": "MervinPraison",
+                        "actor_id": "454862",
+                        "triggering_actor": "MervinPraison",
+                        "event": {},
+                    },
+                    "inputs": {"mode": "review-pr"},
+                    "needs": {"prepare": {"outputs": {"publish": "true"}}},
+                },
+                True, "review-pr", True, False,
+            ),
+        ]
+        for name, ctx, expect_prepare, expect_mode, expect_review_job, expect_fix_jobs in cases:
+            with self.subTest(name):
+                self.assertEqual(bool(self._eval_expr(self.prepare_if, ctx)), expect_prepare)
+                self.assertEqual(self._eval_expr(self.mode_expr, ctx), expect_mode)
+                self.assertEqual(bool(self._eval_expr(self.publish_review_if, ctx)), expect_review_job)
                 self.assertEqual(bool(self._eval_expr(self.verify_if, ctx)), expect_fix_jobs)
                 self.assertEqual(bool(self._eval_expr(self.publish_if, ctx)), expect_fix_jobs)
 

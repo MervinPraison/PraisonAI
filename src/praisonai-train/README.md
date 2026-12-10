@@ -30,6 +30,7 @@ Unsloth inside. Text LLMs, vision, embeddings, rerankers, classifiers, speech, t
 - [Install](#install)
 - [Fine-tune a model in five steps](#fine-tune-a-model-in-five-steps)
 - [What you can train](#what-you-can-train)
+- [More options, one config key at a time](#more-options-one-config-key-at-a-time)
 - [Train an agent (no GPU)](#train-an-agent-no-gpu)
 - [All commands](#all-commands)
 - [Dataset tooling](#dataset-tooling)
@@ -156,7 +157,7 @@ setup-conda-env   # or: bash praisonai_train/setup/setup_conda_env.sh
 PRAISONAI_SETUP_DRY_RUN=1 bash praisonai_train/setup/setup_conda_env.sh
 ```
 
-The `[llm]` floors are unsloth 2026.12.4's own minimums, and `praisonai-train llm` checks them at start-up, so an
+The `[llm]` floors are unsloth 2026.12.5's own minimums, and `praisonai-train llm` checks them at start-up, so an
 environment built with `--no-deps` or by hand fails with a message naming what to upgrade. There are no upper bounds:
 a newer transformers installed on purpose (Qwen 4 needs `>=5.26`) is not refused.
 
@@ -195,7 +196,8 @@ praisonai-train remote preflight gpu-box
 praisonai-train remote start gpu-box -c config.yaml -d data/clean.jsonl
 ```
 
-Methods for text LLMs (`--method` or `method:`): `sft` (default), `cpt`, `dpo`, `orpo`, `grpo`, `rloo`, `cpo`, `kto`.
+Methods for text LLMs (`--method` or `method:`): `sft` (default), `cpt`, `dpo`, `orpo`, `grpo`, `rloo`, `cpo`, `kto`,
+`reward` and `distill` (both described under [More options](#more-options-one-config-key-at-a-time)).
 
 **04 Test.** Score the tuned model on rows it did not train on, next to the base model:
 
@@ -239,7 +241,7 @@ model and the tuned one on held-out rows and saves both in `eval.json` next to t
 | `classification` | Text / text-pair classifiers, single- or multi-label (BERT, ModernBERT, LLMs) | accuracy, macro/micro F1 | New: unit-tested, not yet GPU-tested |
 | `speech` | Speech-to-text: Whisper, any `AutoModelForSpeechSeq2Seq` | WER, CER | New: unit-tested, not yet GPU-tested |
 | `tts` | Text-to-speech: Orpheus (SNAC), Sesame CSM, Llasa\*, Spark-TTS\*, OuteTTS\* | eval loss, optional ASR WER/CER | New: unit-tested, not yet GPU-tested |
-| `image` | LoRA for text-to-image diffusion: SD 1.x/2.x, SDXL, SD3, Flux\*, Qwen-Image\*, PixArt\* | denoising loss, sample grids, optional CLIP score | New: unit-tested, not yet GPU-tested |
+| `image` | LoRA for text-to-image diffusion: SD 1.x/2.x, SDXL, SD3, Flux\*, Qwen-Image\*, Qwen-Image-2.1, Z-Image, PixArt\* | denoising loss, sample grids, optional CLIP score | New: unit-tested, not yet GPU-tested |
 
 "Unit-tested" means the trainer passed tiny real runs on CPU with stand-in models; no full-size checkpoint has been
 trained on a GPU with it yet. \*Merged after the 0.2.12 release (for text-diffusion: the fixes from its first GPU
@@ -274,6 +276,166 @@ Each trainer's config keys and data columns are listed at the top of its module:
 [`text-diffusion`](praisonai_train/train/text_diffusion/trainer.py).
 A new task is a new package with a `TASK` dict in its `__init__.py`
 ([`train/tasks.py`](praisonai_train/train/tasks.py)); nothing else changes.
+
+## More options, one config key at a time
+
+Each snippet is a piece of the same `config.yaml`. The checks named here run before any download or GPU time, so a
+bad combination fails fast with a message. The code that does each check is named so you can read it.
+
+### Methods that need more than a dataset: `reward`, `rloo`, `distill`
+
+```yaml
+# reward: train a reward model (a scorer). Data columns: chosen, rejected.
+method: reward
+model_name: Qwen/Qwen3-0.6B     # loaded as a sequence classifier with one score
+# A reward model has no generate and no GGUF, so the GGUF and Ollama exports refuse it.
+```
+
+```yaml
+# grpo and rloo: reinforcement learning scored by your own functions. Data column: prompt.
+method: rloo                    # or grpo; rloo is REINFORCE leave-one-out
+reward_funcs:                   # 'module:function', importable from where you run
+  - myproject.rewards:contains_answer
+```
+
+```yaml
+# distill: the student writes answers to your prompts and learns the teacher's token probabilities.
+method: distill                 # data column: prompt
+teacher_model: Qwen/Qwen3-8B    # required
+```
+
+`praisonai-train llm -c config.yaml --dry-run` resolves every `reward_funcs` path and names the ones that do not
+import ([`rewards.py`](praisonai_train/rewards.py)). `distill`, `reward` and `rloo` do not run on Apple Silicon
+(MLX), and `distill` is refused with `num_gpus` / `fsdp2`
+([`train/llm/methods.py`](praisonai_train/train/llm/methods.py)).
+
+### Apple Silicon (MLX)
+
+```bash
+pip install "praisonai-train[mlx]"      # unsloth + unsloth_zoo[mlx], Apple Silicon only
+```
+
+```yaml
+backend: auto                   # auto (default) | cuda | mlx | cpu
+```
+
+`auto` picks MLX on an arm64 Mac when the extra is installed, CUDA with an NVIDIA GPU, else CPU. MLX runs
+`sft`, `cpt`, `dpo`, `orpo`, `kto`, `cpo` and `grpo`; other methods say so and stop. 4-bit bitsandbytes, vLLM
+(`fast_inference`), `gguf_file` and multi-GPU are CUDA only ([`train/backend.py`](praisonai_train/train/backend.py)).
+
+### More than one GPU
+
+```yaml
+num_gpus: 4                     # data parallel: one process per GPU, run under torchrun
+fsdp2: true                     # optional: shard the model with unsloth's FSDP2 (all visible GPUs, or num_gpus)
+```
+
+Needs at least 2 NVIDIA GPUs, the text LLM trainer (not `task:` or vision), no `fast_inference`, and not MIG
+instances. With `fsdp2` only the LoRA adapter is saved: export a merged model or GGUF afterwards in a one-GPU run
+([`launch.py`](praisonai_train/train/llm/launch.py), `distributed_plan`).
+
+### Train on a GGUF base, and export the adapter as a GGUF
+
+```yaml
+model_name: unsloth/Qwen3-8B-GGUF
+gguf_file: Qwen3-8B-Q4_K_M.gguf # the file inside model_name to load
+gguf_packed: true               # keep it quantized (needs gguf_file); false dequantizes to 16-bit
+gguf_lora: true                 # export the LoRA adapter itself as a GGUF, no merge
+quantization_method: q8_0       # the adapter's GGUF type: f32, f16, bf16, q8_0 or auto (default f16)
+```
+
+`gguf_file` is refused with `fast_inference`, and `gguf_packed` also with `full_finetuning` and `load_in_fp8`.
+`gguf_lora` is refused with `full_finetuning` (no adapter) and with `ollama_save` (Ollama needs a merged GGUF)
+([`model_compat.py`](praisonai_train/train/llm/model_compat.py)).
+
+### Precision: 4-bit, 8-bit, FP8, float8 training, layer offload
+
+```yaml
+load_in_4bit: nvfp4             # true | false | nvfp4 | mxfp4 | nf4  (a name stays a name)
+# load_in_8bit: int8            # true | int8 (rotated int8 base) | bnb
+# load_in_fp8: block            # true | block
+# float8_training: true         # a 16-bit base trained with float8 matmuls; or a recipe name such as int8
+# offload_layers: auto          # keep some layers in CPU memory to fit a bigger model; an integer or auto
+```
+
+Use one base precision. `float8_training` needs a 16-bit base, so the trainer switches 4-bit off for it. The values
+go to unsloth as written, and unsloth 2026.12.5 refuses what the GPU cannot do
+([`model_compat.py`](praisonai_train/train/llm/model_compat.py): `PRECISION_FORMATS`, `LOADER_KWARGS_ONLY`).
+
+### Optimizers
+
+```yaml
+optim: muon_8bit                # default adamw_8bit; also muon, adamw_4bit_unsloth
+# loraplus_lr_ratio: 16         # LoRA+ (sft and cpt only)
+```
+
+`optim` goes to the training arguments unchanged, so any name your transformers and unsloth versions know works.
+`loraplus_lr_ratio` and `q_galore_config` need `method: sft` or `cpt` and cannot be used together.
+
+### Image LoRAs: families
+
+```yaml
+task: image
+model_name: Tongyi-MAI/Z-Image-Turbo   # or Qwen/Qwen-Image-2.1, black-forest-labs/FLUX.1-dev, ...
+image_family: z-image                  # optional: the pipeline class in model_index.json picks it
+resolution: 1024
+```
+
+`image_family` values: `sd`, `sdxl`, `sd3`, `flux`, `qwen-image`, `qwen-image-2.1`, `z-image`, `pixart` (or a
+pipeline class name). These two were checked with diffusers 0.43.0, newer than the `[image]` extra's floor, so
+upgrade diffusers for them. Qwen-Image-2.1 wants a `resolution` that is a
+multiple of 32, and its VAE reads four channels, so photos get an opaque alpha channel. Z-Image-Turbo is distilled:
+the sample images default to 8 steps and guidance 0, not 25 steps. Set `eval_inference_steps` and
+`eval_guidance_scale` to change that ([`train/image/adapters.py`](praisonai_train/train/image/adapters.py)).
+
+### Qwen 4: MTP drafter and `reasoning_effort`
+
+```yaml
+model_name: Qwen/Qwen4-35B-A3B
+enable_thinking: true           # leave unset to use the model's default
+reasoning_effort: high          # xhigh | high | low | off
+```
+
+Qwen 4 accepts exactly `xhigh`, `high`, `low` and `off`, and thinking on by default (`high`, with earlier thinking
+kept). Any other value, or `enable_thinking: false` with an effort other than `off`, stops with a message naming the
+allowed values. Other model families are not checked by this package: their own chat templates decide.
+
+`praisonai-train serve` fetches the stock MTP drafter (a small second model that speeds up decoding) for a GGUF
+model. For Qwen4-35B-A3B it is `unsloth/Qwen4-35B-A3B-GGUF`, `MTP/mtp-Qwen4-35B-A3B-<Q8_0|Q6_K|Q5_K|Q4_K|BF16>.gguf`:
+
+```bash
+praisonai-train serve --gguf model.gguf --base-model Qwen/Qwen4-35B-A3B   # 3 draft tokens for Qwen 4, else 2
+praisonai-train serve --gguf model.gguf --spec-draft-n-max 2              # CPU, Apple Silicon, or several GPUs
+```
+
+GGUF files downloaded before 7 December 2026 carry the older MTP head. Update one in place with Unsloth's
+`MTP/graft_mtp.py` (`hf download unsloth/Qwen4-35B-A3B-GGUF MTP/graft_mtp.py --local-dir .`, then
+`python MTP/graft_mtp.py path/to/model-00001-of-0000N.gguf`); it writes only after a checksum check
+([`_mtp.py`](praisonai_train/train/_mtp.py)).
+
+### Model card and what is pushed
+
+```yaml
+model_card: auto                # auto (default) | off | path/to/README.md
+hf_model_name: your-user/my-model
+hf_private: true                # default
+# allow_personal_info: true     # push even if the check below finds something
+```
+
+A saved model folder gets a `README.md` built from what the run knows (base model, method, data, scores, settings,
+how to load it), with no local paths. `auto` replaces a card a library wrote, and keeps one you wrote by hand; `off`
+writes none; a path copies your file instead ([`train/model_card.py`](praisonai_train/train/model_card.py)).
+
+Hub uploads use checks for the export format. In task-trainer folders and merged LLM or vision exports,
+eligible `.md`, `.json`, `.jinja`, `.yaml`, and `.yml` files up to 20 MiB are uploaded as scrubbed copies.
+Matches in scanned `.txt`, `.py`, `.cfg`, or `.toml` files up to 20 MiB block the upload and identify the file
+and line. Folder uploads exclude `training_args.bin`. GGUF uploads check string metadata, excluding keys
+under `tokenizer.*`. A metadata read error blocks the upload by default.
+
+`allow_personal_info: true`, `--allow-personal-info`, and `PRAISONAI_TRAIN_ALLOW_PERSONAL_INFO=1` allow an
+otherwise blocked upload and emit a warning ([`_privacy.py`](praisonai_train/_privacy.py)). For text LLMs,
+use `huggingface_save: true` with `hf_model_name` to upload the export. Training-time uploads via
+`push_to_hub: true` require the personal-information override.
 
 ## Train an agent (no GPU)
 

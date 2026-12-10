@@ -17,20 +17,24 @@ Every run scores the base and the tuned model the same way and writes both to
 ``eval.json`` beside the LoRA: the held-out denoising loss (same latents,
 noise and timesteps for both), sample grids (``samples_base.png`` and
 ``samples_tuned.png``, same prompts and seed) and, when ``eval_clip_model`` is
-set, the CLIP score of those samples against their prompts.
+set, the CLIP score of those samples against their prompts. With
+``eval_subject_model`` (a DINOv2 id) it adds ``subject_fidelity``: the mean
+DINOv2 cosine of the samples to the instance photos (rows captioned
+``instance_prompt``), off when there are none; CLIP can fall while it rises.
 
 Config keys (defaults in DEFAULTS):
   model_name            diffusers pipeline id or folder (``model`` also works)
   dataset               hub id, data file or image folder; ``max_samples`` caps rows
   image_column, caption_column, instance_prompt   see Data above
-  image_family          sd | sd1 | sd2 | sdxl | sd3 | flux | qwen-image | pixart
-                        (= pixart-sigma) | pixart-alpha (or a pipeline class name)
+  image_family          sd | sd1 | sd2 | sdxl | sd3 | flux | qwen-image |
+                        qwen-image-2.1 | z-image | pixart (= pixart-sigma) |
+                        pixart-alpha (or a pipeline class name)
   max_sequence_length   text tokens for Flux / Qwen-Image / PixArt prompts
                         (default: the pipeline's own)
   train_guidance_scale  Flux guidance-distilled checkpoints (dev): the guidance
                         embedding value while training (default 3.5)
   resolution            square training size in pixels (Flux / Qwen-Image: a
-                        multiple of 16, their latents are packed 2x2)
+                        multiple of 16, their latents are packed 2x2; Qwen-Image-2.1: 32)
   center_crop           centre crop after resizing (False: random crop)
   random_flip           horizontal flip half of the time (on the cached latent
                         when cache_latents is on)
@@ -48,6 +52,7 @@ Config keys (defaults in DEFAULTS):
                         captions, else instance_prompt)
   eval_num_prompts, eval_inference_steps, eval_guidance_scale
   eval_clip_model       CLIP id for the CLIP score (off when unset)
+  eval_subject_model    DINOv2 id for subject_fidelity (off when unset)
   output_dir, final_model_dir, logging_steps, model_kwargs
   hf_model_name         upload the LoRA folder to this hub repo (hf_private, hf_token)
 
@@ -79,7 +84,7 @@ DEFAULTS = {
     "learning_rate": 1e-4, "max_grad_norm": 1.0, "seed": 3407,
     "lora_r": 16, "lora_alpha": 16, "lora_dropout": 0.0,
     "gradient_checkpointing": False, "mixed_precision": "no",
-    "eval_size": 0.1, "eval_num_prompts": 4, "eval_inference_steps": 25,
+    "eval_size": 0.1, "eval_num_prompts": 4,
     "output_dir": "outputs", "logging_steps": 10,
 }
 
@@ -200,6 +205,13 @@ def cat_padded(tensors):
     return torch.cat(tensors)
 
 
+def log_step(step: int, loss: float, logging_steps: int) -> None:
+    """``step N: loss X`` on step 1 and every ``logging_steps``, flushed at once:
+    under nohup stdout is a block-buffered file and a stall watchdog reads it."""
+    if step == 1 or step % max(1, int(logging_steps)) == 0:
+        print(f"step {step}: loss {loss:.4f}", flush=True)
+
+
 def make_grid(images):
     from PIL import Image
     cols = min(4, len(images))
@@ -226,6 +238,43 @@ def clip_score(model_name: str, images, prompts: Sequence[str]) -> float:
     return float((img * txt).sum(-1).clamp(min=0).mean() * 100)
 
 
+def instance_images(recs, config: Mapping) -> list:
+    """The subject photos: images whose caption is ``instance_prompt``."""
+    prompt = config.get("instance_prompt")
+    return [im for im, cap in recs if prompt and cap == prompt]
+
+
+def dino_embed(model_name: str, images):
+    """DINOv2 image embeddings (the CLS token), one row per image."""
+    import torch
+    from transformers import AutoImageProcessor, AutoModel
+    model = AutoModel.from_pretrained(model_name).eval()
+    proc = AutoImageProcessor.from_pretrained(model_name)
+    with torch.no_grad():
+        out = model(**proc(images=list(images), return_tensors="pt"))
+    return out.last_hidden_state[:, 0]
+
+
+def subject_fidelity(model_name: str, images, references) -> float:
+    """Mean DINOv2 cosine of every sample to every instance photo (DreamBooth's DINO score)."""
+    import torch
+    emb = torch.nn.functional.normalize(
+        dino_embed(model_name, list(images) + list(references)).float(), dim=-1)
+    gen, ref = emb[: len(images)], emb[len(images):]
+    return float((gen @ ref.T).mean())
+
+
+def sample_scores(config: Mapping, images, prompts: Sequence[str], references) -> dict:
+    """CLIP score and subject fidelity of the samples, each only when configured."""
+    res = {}
+    if config.get("eval_clip_model") and prompts:
+        res["clip_score"] = clip_score(config["eval_clip_model"], images, prompts)
+    if config.get("eval_subject_model") and references and images:
+        res["subject_fidelity"] = subject_fidelity(config["eval_subject_model"],
+                                                   images, references)
+    return res
+
+
 class ImageTrainer:
     """Reads the same config.yaml as the LLM trainer, with ``task: image``."""
 
@@ -248,6 +297,7 @@ class ImageTrainer:
         self.adapter = adapters.adapter_for(
             "" if cfg.get("image_family") else adapters.pipeline_class_name(cfg["model_name"]),
             cfg.get("image_family"), cfg)
+        adapters.require_pipeline_class(self.adapter)
         dtype = {"fp16": torch.float16, "bf16": torch.bfloat16}.get(
             cfg["mixed_precision"], torch.float32)
         pipe = DiffusionPipeline.from_pretrained(cfg["model_name"], torch_dtype=dtype,
@@ -298,13 +348,14 @@ class ImageTrainer:
         import torch
         cfg, pipe, ad = self.config, self.pipe, self.adapter
         res = int(cfg["resolution"])
-        pixels = [to_pixels(img, res, bool(cfg["center_crop"]), rng) for img, _ in recs]
-        bs = max(1, int(cfg["train_batch_size"]))
+        crop, bs = bool(cfg["center_crop"]), max(1, int(cfg["train_batch_size"]))
         with torch.no_grad():
-            if cfg["cache_latents"]:
-                pixels = [lat for i in range(0, len(pixels), bs)
-                          for lat in ad.to_latents(pipe, torch.stack(pixels[i:i + bs])
-                                                   ).unsqueeze(1).cpu()]
+            if cfg["cache_latents"]:  # a batch at a time: never every full-size pixel tensor
+                pixels = [lat for i in range(0, len(recs), bs) for lat in ad.to_latents(
+                    pipe, torch.stack([to_pixels(img, res, crop, rng) for img, _ in recs[i:i + bs]])
+                ).unsqueeze(1).cpu()]
+            else:
+                pixels = [to_pixels(img, res, crop, rng) for img, _ in recs]
             caps = sorted({c for _, c in recs})
             conds: Dict[str, dict] = {}
             for i in range(0, len(caps), bs):
@@ -381,7 +432,7 @@ class ImageTrainer:
         if not prompts:
             return []
         cfg = self.config
-        kw = {"num_inference_steps": int(cfg["eval_inference_steps"]),
+        kw = {"num_inference_steps": int(cfg.get("eval_inference_steps") or self.adapter.eval_steps),
               "height": int(cfg["resolution"]), "width": int(cfg["resolution"])}
         kw.update(self.adapter.sample_kwargs)
         if cfg.get("eval_guidance_scale") is not None:
@@ -415,6 +466,7 @@ class ImageTrainer:
         rng = random.Random(int(cfg["seed"]))
         train_items, held_items = self._encode(train_recs, rng), self._encode(held_recs, rng)
         prompts = eval_prompts(cfg, [c for _, c in held_recs])
+        subject = instance_images(train_recs + held_recs, cfg)
         out = common.output_dir(cfg)
         os.makedirs(out, exist_ok=True)
         report = {"model": cfg["model_name"], "adapter": type(self.adapter).__name__,
@@ -426,8 +478,7 @@ class ImageTrainer:
                 den.eval()
                 res = {"denoise_loss": self.heldout_loss(held_items)}
                 images = self.samples(prompts, tag, out)
-                if cfg.get("eval_clip_model") and prompts:
-                    res["clip_score"] = clip_score(cfg["eval_clip_model"], images, prompts)
+                res.update(sample_scores(cfg, images, prompts, subject))
                 return {k: v for k, v in res.items() if v is not None}
             return run
 
@@ -441,7 +492,9 @@ class ImageTrainer:
         report["tuned"] = tl.run("tuned_eval", evaluate("tuned"))
         tl.run("save", lambda: self.save_lora(out))
         common.write_report(out, report)
-        common.print_report(report, ("denoise_loss", "clip_score"))
+        from praisonai_train.train import model_card
+        model_card.write(out, {"task": "image", **cfg}, report, common.hub_repo(cfg) or out)
+        common.print_report(report, ("denoise_loss", "clip_score", "subject_fidelity"))
         tl.run("report", lambda: report)
         return common.finish(tl, cfg)
 
@@ -479,8 +532,7 @@ class ImageTrainer:
             fp16_scaler.step(opt)
             fp16_scaler.update()
             opt.zero_grad(set_to_none=True)
-            if step % int(cfg["logging_steps"]) == 0 or step == 1:
-                print(f"step {step}: loss {loss.item() * accum:.4f}")
+            log_step(step, loss.item() * accum, int(cfg["logging_steps"]))
             if step % every == 0 or step == last:
                 self._checkpoint(tl, step, {
                     "params": {n: p.detach().cpu() for n, p in params.items()},

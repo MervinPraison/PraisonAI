@@ -265,3 +265,30 @@ def test_asr_eval_resamples_to_the_asr_rate_without_torchaudio(monkeypatch):
     asr = tts.TTSTrainer.load_asr("asr-model", "cuda")
     assert asr({"raw": np.ones(2400, dtype="float32"), "sampling_rate": 24000}) == {"text": "hi"}
     assert seen["sampling_rate"] == 16000 and len(seen["raw"]) == 1600 and seen["device"] == "cuda"
+
+
+def test_asr_eval_saves_each_clip_for_base_and_tuned(tmp_path):
+    """Listeners can compare base vs tuned: the same prompts land as wavs under
+    final/eval_audio/{base,tuned}/ with an index of text, transcript and CER."""
+    np = pytest.importorskip("numpy")
+    import types
+    import wave
+    t = tts.TTSTrainer(config={"model": "m", "dataset": "d", "tts_format": "orpheus",
+                               "output_dir": str(tmp_path / "out"), "eval_asr_model": "asr"})
+    assert t.config["eval_asr_samples"] == 30  # 10 clips flipped the CER verdict
+    t.format = types.SimpleNamespace(family="orpheus", synthesize=lambda ctx, model, text, speaker, **kw:
+                                     np.full(800, 0.25, dtype="float32"))
+    t._context = lambda: formats.TTSContext(None, None, 8000)
+    t.model, t._asr = types.SimpleNamespace(eval=lambda: None), lambda a: {"text": "hello world"}
+    t.eval_rows = [("hello world", None), ("good day", "anna")]
+    fake = types.SimpleNamespace(evaluate=lambda ex: {"eval_loss": 1.0})
+    for side, trained in (("base", False), ("tuned", True)):
+        t.timeline = types.SimpleNamespace(done=lambda name, v=trained: v and name == "train")
+        assert t.evaluate(fake, [])["asr_samples"] == 2
+        folder = tmp_path / "out" / "final" / "eval_audio" / side
+        index = json.loads((folder / "index.json").read_text())
+        assert [r["text"] for r in index] == ["hello world", "good day"]
+        assert index[0]["transcript"] == "hello world" and index[0]["cer"] == 0
+        assert index[1]["cer"] == pytest.approx(10 / 8)  # 10 edits over "good day"
+        with wave.open(str(folder / index[1]["file"])) as w:
+            assert w.getframerate() == 8000 and w.getnframes() == 800 and w.getsampwidth() == 2

@@ -33,7 +33,9 @@ Evaluation, on the held-out rows, base model first then the tuned one:
 ``eval_loss`` always; with ``eval_asr_model`` set (an ASR model id, off by
 default) the model also speaks ``eval_asr_samples`` held-out texts, the ASR
 model transcribes them and ``asr_cer`` / ``asr_wer`` are reported. Both go
-to ``eval.json`` next to the saved model and print as ``base -> tuned``.
+to ``eval.json`` next to the saved model and print as ``base -> tuned``. The
+spoken clips are kept to listen to: ``eval_audio/{base,tuned}/NNN.wav`` in the
+saved model folder, with ``index.json`` (file, text, transcript, cer).
 
 Config keys (defaults in ``DEFAULTS``):
   model_name / model, dataset, max_samples, eval_size, eval_dataset (held-out
@@ -92,7 +94,7 @@ DEFAULTS = {
     "seed": 3407,
     "output_dir": "outputs",
     "eval_asr_model": None,
-    "eval_asr_samples": 8,
+    "eval_asr_samples": 30,  # fewer clips gave CER verdicts that flipped
     "eval_max_new_tokens": 1200,
 }
 
@@ -257,7 +259,28 @@ class TTSTrainer:
 
         return transcribe
 
-    def _speak_and_transcribe(self) -> Dict[str, float]:
+    @staticmethod
+    def save_clips(folder: str, sample_rate: int, clips: Sequence[tuple]) -> None:
+        """Write ``(text, transcript, wav)`` clips as 16-bit wavs + ``index.json``."""
+        import json
+        import wave
+        import numpy as np
+        os.makedirs(folder, exist_ok=True)
+        index = []
+        for i, (text, heard, wav) in enumerate(clips):
+            name = f"{i:03d}.wav"
+            pcm = (np.clip(np.asarray(wav, dtype="float32"), -1, 1) * 32767).astype("<i2")
+            with wave.open(os.path.join(folder, name), "wb") as fh:
+                fh.setnchannels(1)
+                fh.setsampwidth(2)
+                fh.setframerate(int(sample_rate))
+                fh.writeframes(pcm.tobytes())
+            cer = intelligibility([heard], [text])["asr_cer"]
+            index.append({"file": name, "text": text, "transcript": heard, "cer": cer})
+        with open(os.path.join(folder, "index.json"), "w") as fh:
+            json.dump(index, fh, indent=2)
+
+    def _speak_and_transcribe(self, side: str = "base") -> Dict[str, float]:
         cfg = self.config
         if self._asr is None:
             self._asr = self.load_asr(cfg["eval_asr_model"], formats.codec_device(cfg))
@@ -267,19 +290,22 @@ class TTSTrainer:
             self._fast.for_inference(model)
         model.eval()
         rows = self.eval_rows[: int(cfg["eval_asr_samples"])]
-        preds = []
+        preds, clips = [], []
         for text, speaker in rows:
             wav = fmt.synthesize(ctx, model, str(text), speaker, **gen)
             heard = self._asr({"raw": wav, "sampling_rate": ctx.sample_rate}) if len(wav) else {"text": ""}
             preds.append(heard["text"])
+            clips.append((str(text), heard["text"], wav))
         if self._fast is not None:
             self._fast.for_training(model)
+        self.save_clips(os.path.join(common.output_dir(cfg), "eval_audio", side), ctx.sample_rate, clips)
         return intelligibility(preds, [str(t) for t, _ in rows])
 
     def evaluate(self, trainer, eval_ex) -> Dict[str, float]:
         scores = {"eval_loss": float(trainer.evaluate(eval_ex)["eval_loss"])}
         if self.config.get("eval_asr_model") and self.eval_rows:
-            scores.update(self._speak_and_transcribe())
+            trained = self.timeline is not None and self.timeline.done("train")
+            scores.update(self._speak_and_transcribe("tuned" if trained else "base"))
         return scores
 
     # -- run --------------------------------------------------------------
