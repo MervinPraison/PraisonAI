@@ -6,20 +6,31 @@ mode="${CLAUDE_MODE:?missing mode}"
 handoff="${HANDOFF:-${RUNNER_TEMP:?missing runner temp directory}/claude-handoff}"
 publish="$handoff/publish"
 repo="${GITHUB_REPOSITORY:?missing repository}"
-base="${GITHUB_SHA:?missing main commit}"
+base="${POLICY_SHA:-${GITHUB_SHA:?missing main commit}}"
 [[ "$number" =~ ^[1-9][0-9]*$ ]] || { echo "Expected a positive issue or PR number" >&2; exit 1; }
 [[ "$base" =~ ^[0-9a-f]{40}$ ]] || { echo "Expected a main commit SHA" >&2; exit 1; }
 
 check_daily_limit() {
-  local max_daily="${CLAUDE_MAX_DAILY_RUNS:-20}"
-  [[ "${GITHUB_EVENT_NAME:-}" == 'issues' ]] || return 0
+  local event="${GITHUB_EVENT_NAME:-}" max_daily
+  if [[ "$event" == 'issues' ]]; then
+    max_daily="${CLAUDE_MAX_DAILY_RUNS:-20}"
+  elif [[ "$event" == 'pull_request' ]]; then
+    max_daily="${CLAUDE_MAX_DAILY_PR_REVIEWS:-20}"
+  else
+    return 0
+  fi
   [[ "$max_daily" =~ ^[0-9]{1,9}$ ]] || max_daily=20
   max_daily=$((10#$max_daily))
   (( max_daily > 0 )) || return 0
-  local today ids count
+  local today ids count jq_filter
   today=$(date -u +%Y-%m-%d)
+  if [[ "$event" == 'pull_request' ]]; then
+    jq_filter=".workflow_runs[] | select((.id | tostring) != \"${GITHUB_RUN_ID:-0}\" and .event == \"pull_request\" and .conclusion != \"skipped\") | .id"
+  else
+    jq_filter=".workflow_runs[] | select((.id | tostring) != \"${GITHUB_RUN_ID:-0}\" and .event == \"$event\" and .conclusion != \"skipped\" and .conclusion != \"cancelled\") | .id"
+  fi
   if ! ids=$(gh api --paginate "repos/$repo/actions/workflows/claude.yml/runs?created=%3E%3D${today}T00:00:00Z&per_page=100" \
-    --jq ".workflow_runs[] | select((.id | tostring) != \"${GITHUB_RUN_ID:-0}\" and .event == \"issues\" and .conclusion != \"skipped\" and .conclusion != \"cancelled\") | .id"); then
+    --jq "$jq_filter"); then
     printf 'Could not verify the daily automatic Claude limit. Skipping #%s; use workflow_dispatch to override.\n' \
       "$number" >> "$GITHUB_STEP_SUMMARY"
     echo 'skip=true' >> "$GITHUB_OUTPUT"
@@ -27,8 +38,8 @@ check_daily_limit() {
   fi
   count=$(grep -c . <<< "$ids" || true)
   if (( count >= max_daily )); then
-    printf 'Daily automatic Claude limit reached (%s/%s runs on %s UTC). Skipping #%s; use workflow_dispatch to override.\n' \
-      "$count" "$max_daily" "$today" "$number" >> "$GITHUB_STEP_SUMMARY"
+    printf 'Daily automatic Claude limit reached (%s/%s %s runs on %s UTC). Skipping #%s; use workflow_dispatch to override.\n' \
+      "$count" "$max_daily" "$event" "$today" "$number" >> "$GITHUB_STEP_SUMMARY"
     echo 'skip=true' >> "$GITHUB_OUTPUT"
     return 1
   fi
@@ -94,9 +105,19 @@ PROMPT
         --jq '.[] | {user:.user.login,body}' >> "$handoff/prompt"
       ;;
     review-pr)
-      local pr head_sha base_sha
+      local pr head_sha base_sha reviews
       pr=$(gh api "repos/$repo/pulls/$number")
       head_sha=$(jq -er 'select(.state == "open") | .head.sha | select(test("^[0-9a-f]{40}$"))' <<< "$pr")
+      if [[ "${GITHUB_EVENT_NAME:-}" == 'pull_request' ]]; then
+        reviews=$(gh api --paginate "repos/$repo/pulls/$number/reviews?per_page=100" \
+          --jq '.[] | select(.user.login == "github-actions[bot]") | .body')
+        if grep -F ":$head_sha -->" <<< "$reviews" > /dev/null; then
+          printf "PR #%s commit \`%s\` was already reviewed. Skipping duplicate review.\n" \
+            "$number" "$head_sha" >> "$GITHUB_STEP_SUMMARY"
+          echo 'skip=true' >> "$GITHUB_OUTPUT"
+          return
+        fi
+      fi
       base_sha=$(jq -er '.base.sha | select(test("^[0-9a-f]{40}$"))' <<< "$pr")
       if ! git cat-file -e "$base_sha^{commit}" 2>/dev/null; then
         git fetch --no-tags origin "$base_sha"
@@ -123,6 +144,44 @@ PROMPT
       git diff --no-ext-diff --no-textconv "$base_sha...$head_sha" >> "$handoff/prompt"
       printf 'head_sha=%s\n' "$head_sha" >> "$GITHUB_OUTPUT"
       ;;
+    fix-pr)
+      local pr head_sha base_sha head_ref head_repo
+      pr=$(gh api "repos/$repo/pulls/$number")
+      head_sha=$(jq -er 'select(.state == "open") | .head.sha | select(test("^[0-9a-f]{40}$"))' <<< "$pr")
+      base_sha=$(jq -er '.base.sha | select(test("^[0-9a-f]{40}$"))' <<< "$pr")
+      head_ref=$(jq -er '.head.ref' <<< "$pr")
+      head_repo=$(jq -r '.head.repo.full_name // ""' <<< "$pr")
+      [[ "$head_repo" == "$repo" ]] ||
+        { echo "fix-pr only supports same-repository pull requests." >&2; exit 1; }
+      [[ "$head_ref" != "main" && "$head_ref" != "master" && "$head_ref" =~ ^[A-Za-z0-9._/-]+$ && "$head_ref" != *".."* && "$head_ref" != -* ]] ||
+        { echo "Refusing to push to protected or invalid branch: $head_ref" >&2; exit 1; }
+      if ! git cat-file -e "$base_sha^{commit}" 2>/dev/null; then
+        git fetch --no-tags origin "$base_sha"
+      fi
+      git fetch --no-tags origin "refs/pull/$number/head"
+      [[ "$(git rev-parse FETCH_HEAD)" == "$head_sha" ]] ||
+        { echo "PR moved while fetching. Dispatch again for the new head." >&2; exit 1; }
+      printf 'HEAD_SHA=%s\nHEAD_REF=%s\n' "$head_sha" "$head_ref" > "$handoff/pr-meta.env"
+      cat >> "$handoff/prompt" <<'PROMPT'
+
+Address the maintainer instructions and review feedback on this pull request.
+Make the smallest clean fix on the PR branch and include focused regression
+coverage where appropriate. Summarize the change, affected packages and exact
+recommended test commands. Keep GitHub and agent instructions outside the patch.
+If no code change is needed, explain why. Start with exactly Status: PATCH_READY
+or Status: NO_CHANGE. Workflow jobs handle patch verification and pushing to the PR branch.
+
+--- PR context ---
+PROMPT
+      jq '{number,title,body,head:.head.sha,base:.base.ref,head_ref:.head.ref}' <<< "$pr" >> "$handoff/prompt"
+      gh api --paginate "repos/$repo/commits/$head_sha/check-runs?per_page=100" \
+        --jq '.check_runs[] | {name,status,conclusion}' >> "$handoff/prompt"
+      gh api --paginate "repos/$repo/issues/$number/comments?per_page=100" \
+        --jq '.[] | {user:.user.login,body}' >> "$handoff/prompt"
+      printf '\n--- PR diff ---\n' >> "$handoff/prompt"
+      git diff --no-ext-diff --no-textconv "$base_sha...$head_sha" >> "$handoff/prompt"
+      printf 'head_sha=%s\nhead_ref=%s\n' "$head_sha" "$head_ref" >> "$GITHUB_OUTPUT"
+      ;;
     *) echo "Unknown Claude mode" >&2; exit 1 ;;
   esac
   if (( $(wc -c < "$handoff/prompt") > 400000 )); then
@@ -138,6 +197,21 @@ validate_grade() {
     { echo "Claude did not return a valid SDK value grade" >&2; return 1; }
 }
 
+read_pr_meta() {
+  local file="$1" key val
+  HEAD_SHA=""
+  HEAD_REF=""
+  while IFS='=' read -r key val; do
+    case "$key" in
+      HEAD_SHA) HEAD_SHA="$val" ;;
+      HEAD_REF) HEAD_REF="$val" ;;
+    esac
+  done < "$file"
+  [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Invalid PR head SHA in metadata." >&2; exit 1; }
+  [[ "$HEAD_REF" != "main" && "$HEAD_REF" != "master" && "$HEAD_REF" =~ ^[A-Za-z0-9._/-]+$ && "$HEAD_REF" != *".."* && "$HEAD_REF" != -* ]] ||
+    { echo "Refusing to push to protected or invalid branch: $HEAD_REF" >&2; exit 1; }
+}
+
 run_claude() {
   local tools="" workdir="$handoff" model="claude-opus-5-5"
   if [[ "$mode" == triage-issue ]]; then
@@ -148,6 +222,17 @@ run_claude() {
     workdir="$handoff/source"
     mkdir -p "$workdir"
     git checkout-index --all --prefix="$workdir/"
+  elif [[ "$mode" == fix-pr ]]; then
+    local HEAD_SHA="" HEAD_REF=""
+    read_pr_meta "$handoff/pr-meta.env"
+    tools="Read,Edit,Write,Glob,Grep"
+    workdir="$handoff/source"
+    rm -rf "$workdir"
+    mkdir -p "$workdir"
+    rm -f "$handoff/checkout.idx"
+    GIT_INDEX_FILE="$handoff/checkout.idx" git read-tree "$HEAD_SHA"
+    GIT_INDEX_FILE="$handoff/checkout.idx" git checkout-index --all --prefix="$workdir/"
+    rm -f "$handoff/checkout.idx"
   fi
   # A fresh config directory keeps host settings out while preserving OAuth.
   mkdir -p "$handoff/claude-config"
@@ -184,8 +269,18 @@ stage_result() {
     fi
     [[ "$status" == 'Status: PATCH_READY' ]] ||
       { echo "Claude did not report a proposed patch" >&2; exit 1; }
-    git --work-tree="$handoff/source" add -A
-    git diff --cached --binary --no-ext-diff --no-textconv "$base" > "$publish/fix.patch"
+    if [[ "$mode" == fix-pr ]]; then
+      local HEAD_SHA="" HEAD_REF=""
+      read_pr_meta "$handoff/pr-meta.env"
+      rm -f "$handoff/stage.idx"
+      GIT_INDEX_FILE="$handoff/stage.idx" git read-tree "$HEAD_SHA"
+      GIT_INDEX_FILE="$handoff/stage.idx" git --work-tree="$handoff/source" add -A
+      GIT_INDEX_FILE="$handoff/stage.idx" git diff --cached --binary --no-ext-diff --no-textconv "$HEAD_SHA" > "$publish/fix.patch"
+      cp "$handoff/pr-meta.env" "$publish/pr-meta.env"
+    else
+      git --work-tree="$handoff/source" add -A
+      git diff --cached --binary --no-ext-diff --no-textconv "$base" > "$publish/fix.patch"
+    fi
     [[ -s "$publish/fix.patch" ]] || { echo "Claude reported a fix but produced no patch" >&2; exit 1; }
     cp "$handoff/result" "$publish/fix.md"
   fi
@@ -216,6 +311,9 @@ publish_review() {
   if grep -F "$marker" <<< "$reviews" > /dev/null; then
     return
   fi
+  if [[ "${GITHUB_EVENT_NAME:-}" == 'pull_request' ]] && grep -F ":$REVIEW_HEAD -->" <<< "$reviews" > /dev/null; then
+    return
+  fi
   validate_grade "$publish/review.md"
   {
     printf "Reviewed commit \`%s\` using AGENTS.md from main at \`%s\`.\n\n" "$REVIEW_HEAD" "$base"
@@ -227,32 +325,73 @@ publish_review() {
 }
 
 stage_fix_patch() {
-  local path
-  git apply --cached "$publish/fix.patch"
-  git diff --cached --check
+  local dir="${1:-.}" path
+  git -C "$dir" apply --cached "$publish/fix.patch"
+  git -C "$dir" diff --cached --check
   while IFS= read -r -d '' path; do
     case "$path" in
       .github|.github/*|.claude|.claude/*|*/.claude|*/.claude/*|AGENTS.md|*/AGENTS.md|CLAUDE.md|*/CLAUDE.md|CLAUDE.local.md|*/CLAUDE.local.md|.mcp.json|*/.mcp.json)
         echo "Maintainer review required for a fix touching repository automation or agent instructions." >&2
         exit 1 ;;
     esac
-  done < <(git diff --cached --name-only --no-renames -z)
+  done < <(git -C "$dir" diff --cached --name-only --no-renames -z)
 }
 
 verify_fix() {
-  local command="${VALIDATION_COMMAND:-}"
+  local command="${VALIDATION_COMMAND:-}" workdir="."
   if [[ -n "$command" && ! "$command" =~ [^[:space:]] ]]; then
     echo "Validation must contain a command or be omitted." >&2
     exit 1
   fi
-  stage_fix_patch
+  if [[ "$mode" == fix-pr ]]; then
+    local HEAD_SHA="" HEAD_REF=""
+    read_pr_meta "$publish/pr-meta.env"
+    if ! git cat-file -e "$HEAD_SHA^{commit}" 2>/dev/null; then
+      git fetch --no-tags origin "refs/pull/$number/head"
+    fi
+    workdir="$handoff/verify-worktree"
+    rm -rf "$workdir"
+    git worktree prune
+    git worktree add --detach "$workdir" "$HEAD_SHA"
+  fi
+  stage_fix_patch "$workdir"
   if [[ -n "$command" ]]; then
-    git apply "$publish/fix.patch"
-    bash --noprofile --norc -e -o pipefail -c "$command"
+    git -C "$workdir" apply "$publish/fix.patch"
+    (cd "$workdir" && bash --noprofile --norc -e -o pipefail -c "$command")
   fi
 }
 
 publish_fix() {
+  if [[ "$mode" == fix-pr ]]; then
+    local HEAD_SHA="" HEAD_REF="" pr cur_sha cur_ref cur_repo workdir
+    read_pr_meta "$publish/pr-meta.env"
+    pr=$(gh api "repos/$repo/pulls/$number")
+    cur_sha=$(jq -er 'select(.state == "open") | .head.sha' <<< "$pr")
+    cur_ref=$(jq -er '.head.ref' <<< "$pr")
+    cur_repo=$(jq -r '.head.repo.full_name // ""' <<< "$pr")
+    [[ "$cur_repo" == "$repo" && "$cur_ref" == "$HEAD_REF" && "$cur_sha" == "$HEAD_SHA" ]] ||
+      { echo "PR head changed, closed, or is not same-repo. Dispatch again." >&2; exit 1; }
+    gh auth setup-git
+    git fetch --no-tags origin "refs/heads/$HEAD_REF"
+    [[ "$(git rev-parse FETCH_HEAD)" == "$HEAD_SHA" ]] ||
+      { echo "Remote branch moved while preparing. Dispatch again." >&2; exit 1; }
+    workdir="$handoff/publish-worktree"
+    rm -rf "$workdir"
+    git worktree prune
+    git worktree add --detach "$workdir" "$HEAD_SHA"
+    stage_fix_patch "$workdir"
+    git -C "$workdir" -c core.hooksPath=/dev/null -c user.name='github-actions[bot]' \
+      -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+      commit -m "fix: address feedback on PR #$number"
+    git -C "$workdir" push origin "HEAD:refs/heads/$HEAD_REF"
+    {
+      printf "Pushed follow-up commit to \`%s\` for PR #%s.\n\n" "$HEAD_REF" "$number"
+      cat "$publish/fix.md"
+    } > "$handoff/fix-comment.md"
+    gh api --method POST "repos/$repo/issues/$number/comments" \
+      -F "body=@$handoff/fix-comment.md" --jq .html_url
+    return
+  fi
   local branch="claude/issue-$number-$GITHUB_RUN_ID" existing remote_head
   existing=$(gh pr list --repo "$repo" --head "$branch" --state all --json url --jq '.[0].url // empty')
   if [[ -n "$existing" ]]; then

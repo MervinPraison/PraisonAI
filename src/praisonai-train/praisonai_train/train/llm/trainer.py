@@ -51,6 +51,7 @@ from praisonai_train.train.llm.model_compat import (
     unwrap_tokenizer,
     wants_own_template,
 )
+from praisonai_train.train.llm.qat import qat_options, route_qat, save_torchao
 
 logger = logging.getLogger(__name__)
 
@@ -865,7 +866,7 @@ class TrainModel:
         "finetune_last_n_layers", "layers_to_transform", "layers_pattern",
         "target_parameters", "init_lora_weights",
         # Offline merged export; merged weights could only be PUSHED before.
-        "merged_save_dir", "imatrix_file",
+        "merged_save_dir", "imatrix_file", "torchao_save_dir",
         # GGUF export: route (unsloth's BF16 intermediate vs llama.cpp direct),
         # the direct route's intermediate type, and the resource preflight.
         "gguf_route", "gguf_intermediate", "gguf_merged_dir", "keep_merged",
@@ -955,6 +956,7 @@ class TrainModel:
         unsloth_optimizer_options(self.config)
         rl_options(self.config)
         unsloth_env(self.config)
+        qat_options(self.config)
 
         # A warning, not a refusal: unsloth loads plenty of models it does not
         # map (loader.py falls through to a generic path), so refusing would
@@ -1327,6 +1329,9 @@ class TrainModel:
         load_kwargs.update(passthrough_kwargs(
             self.config, loader_cls.from_pretrained, "model_kwargs", load_kwargs))
         self._check_one_precision(load_kwargs)
+        qat_peft = {}
+        route_qat(self.config, load_kwargs, qat_peft)  # LoRA QAT goes to get_peft_model
+        self._qat_scheme = qat_peft.get("qat_scheme")
         if load_kwargs.get("gguf_file"):
             from praisonai_train.preflight import GGUF_MIN_VERSION, check, describe
             problems = check({"gguf": GGUF_MIN_VERSION})
@@ -1449,6 +1454,8 @@ class TrainModel:
             print("NOTE: model_name is an earlier run's LoRA adapter: training continues "
                   "that adapter with its own settings"
                   + (f" ({', '.join(differs)} from the config are ignored)." if differs else "."))
+        if getattr(self, "_qat_scheme", None):
+            peft_kwargs.setdefault("qat_scheme", self._qat_scheme)
         self.model = peft_cls.get_peft_model(self.model, **peft_kwargs)
         _debug("DEBUG: LoRA adapters added.")
 
@@ -2214,9 +2221,26 @@ class TrainModel:
         load_kwargs.update(passthrough_kwargs(
             self.config, loader_cls.from_pretrained, "model_kwargs", load_kwargs))
         self._check_one_precision(load_kwargs)
+        qat_peft = {}
+        route_qat(self.config, load_kwargs, qat_peft)  # LoRA QAT cannot ride on from_pretrained
+        self._qat_scheme = qat_peft.get("qat_scheme")
         model, tokenizer = loader_cls.from_pretrained(**load_kwargs)
         disable_router_logits(model)
         return model, tokenizer
+
+    def apply_qat_to_loaded(self):
+        """Re-attach QAT to a reloaded adapter so unsloth can quantize it (torchao export).
+
+        get_peft_model returns early for a model that already has an adapter, so
+        the scheme is attached with the same helper it calls
+        (unsloth FastLlamaModel._prepare_for_qat). The adapter keeps its weights.
+        """
+        scheme = getattr(self, "_qat_scheme", None)
+        if not scheme:
+            return
+        from unsloth.models.llama import FastLlamaModel
+        self.model = FastLlamaModel._prepare_for_qat(
+            self.model, scheme, lora_mode=None, lora_default="auto")
 
     @staticmethod
     def _raise_hf_push_error(exc, repo, kept=None):
@@ -2278,6 +2302,15 @@ class TrainModel:
         print(f"Merged model written to {target}")
         return target
 
+    def save_torchao_locally(self):
+        """QAT-trained model -> torchao checkpoint in ``torchao_save_dir`` (None when unset)."""
+        target = self.config.get("torchao_save_dir")
+        if not target:
+            return None
+        out = save_torchao(self.model, self._saver(), target)
+        print(f"torchao model written to {out}")
+        return out
+
     def save_model_merged(self):
         """Merged weights to the Hub through the privacy guard (_hub.push_merged)."""
         from praisonai_train import _hub
@@ -2286,6 +2319,39 @@ class TrainModel:
         self._clean_local_repo_dir()
         _hub.push_merged(self.model, self._saver(), self.config["hf_model_name"], self.config,
                          save_method=method, **budget)
+
+    # save_method values unsloth exports through llm-compressor (unsloth/save.py).
+    _COMPRESSED_SAVE_METHODS = frozenset({"fp8", "mxfp4", "nvfp4", "mxfp8"})
+
+    def _compressed_save_preflight(self, importer=None):
+        """Before training: a compressed merge (fp8 / mxfp4 / nvfp4 / mxfp8) needs
+        llm-compressor. Unsloth installs it only after training, and its releases pin
+        transformers and torch tightly (0.12.0: transformers<=5.10.1, torch<=2.12), so a
+        newer stack gets an old build that fails on import -- after the whole run."""
+        method = str(self.config.get("save_method") or "").lower()
+        if method not in self._COMPRESSED_SAVE_METHODS:
+            return
+        hub = self._flag(self.config.get("huggingface_save")) and self.config.get("hf_model_name")
+        if not (self.config.get("merged_save_dir") or hub):
+            return
+        if importer is None:
+            import importlib
+            importer = importlib.import_module
+        fix = ("Install it before training, keeping your torch and transformers: "
+               "uv pip install 'llmcompressor>=0.6.0,<=0.12.0' (llmcompressor 0.12.0 needs "
+               "transformers>=5.9,<=5.10.1 and torch>=2.10,<=2.12), or choose save_method: "
+               "merged_16bit.")
+        try:
+            importer("llmcompressor")
+        except ModuleNotFoundError:
+            raise RuntimeError(
+                f"save_method: {method} exports through llmcompressor, which is not installed. "
+                f"Checked before training so the run is not lost. {fix}") from None
+        except Exception as exc:  # a build that installs but cannot import
+            raise RuntimeError(
+                f"save_method: {method} exports through llmcompressor, which is installed but "
+                f"fails to import ({type(exc).__name__}: {exc}). Checked before training so the "
+                f"run is not lost. {fix}") from None
 
     def _merge_preflight(self, method, target_dir=None):
         """Before a 16-bit merge: refuse when the target disk is short, and keep
@@ -2904,6 +2970,7 @@ class TrainModel:
         self.print_system_info()
         self.check_gpu()
         self.check_ram()
+        self._compressed_save_preflight()
         if self._flag(self.config.get("train"), default=True):
             self.prepare_model()
             self.train_model()
@@ -2923,6 +2990,7 @@ class TrainModel:
         if self._flag(self.config.get("huggingface_save")) and self.config.get("hf_model_name"):
             self.save_model_merged()
         self.save_merged_locally()
+        self.save_torchao_locally()
         if self._flag(self.config.get("huggingface_save_gguf")) and self.config.get("hf_model_name"):
             self.push_model_gguf()
         if self.config.get("hf_model_name") and (self._flag(self.config.get("huggingface_save"))
