@@ -165,7 +165,7 @@ def test_llm_endpoint_resolution():
         
         # Test basic resolution without key
         endpoint = resolve_llm_endpoint()
-        assert endpoint.model == "gpt-4o-mini", "Should use default model"
+        assert endpoint.model == "gpt-6-luna", "Should use default model"
         assert endpoint.api_key is None, "Should have no API key"
         
         # Test with mock fallback
@@ -187,7 +187,7 @@ def test_llm_endpoint_resolution():
         # Note: inject_credentials_into_env uses default CredentialStore location
         # So we'll test the integration differently
         endpoint = resolve_llm_endpoint_with_credentials()
-        assert endpoint.model == "gpt-4o-mini", "Should use default model when no stored creds"
+        assert endpoint.model == "gpt-6-luna", "Should use default model when no stored creds"
         assert endpoint.api_key is None, "Should have no key when no stored creds"
             
         print("✅ LLM endpoint resolution tests passed")
@@ -245,7 +245,7 @@ def test_auth_integration():
         
         # Test endpoint resolution without credentials
         endpoint = resolve_llm_endpoint_with_credentials()
-        assert endpoint.model == "gpt-4o-mini", "Should use default model"
+        assert endpoint.model == "gpt-6-luna", "Should use default model"
         # Note: api_key may be None without stored credentials
         
         # Set env key

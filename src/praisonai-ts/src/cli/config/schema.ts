@@ -15,7 +15,7 @@ export interface FullConfig extends ConfigSchema {
 }
 
 export const DEFAULT_CONFIG: FullConfig = {
-  model: 'openai/gpt-4o-mini',
+  model: 'openai/gpt-6-luna',
   verbose: false,
   stream: false,
   profiles: {}

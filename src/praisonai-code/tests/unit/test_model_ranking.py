@@ -187,10 +187,15 @@ def test_fallback_models_contain_active_models_only():
         "gemini-2.0-flash-exp",
     }
     assert ids.isdisjoint(retired)
-    assert PROVIDER_ENV_CATALOGUE["openai"][1] == "gpt-4o-mini"
+    assert PROVIDER_ENV_CATALOGUE["openai"][1] == "gpt-6-luna"
+    assert PROVIDER_ENV_CATALOGUE["openrouter"][1] == "openrouter/openai/gpt-6-luna"
     assert PROVIDER_ENV_CATALOGUE["anthropic"][1] == "anthropic/claude-sonnet-5-5"
     assert PROVIDER_ENV_CATALOGUE["gemini"][1] == "gemini/gemini-3.8-flash"
     assert PROVIDER_ENV_CATALOGUE["google"][1] == "google/gemini-3.8-flash"
+
+    from praisonai_code.llm.env import DEFAULT_FALLBACK_MODEL
+
+    assert DEFAULT_FALLBACK_MODEL == "gpt-6-luna"
 
 
 def test_best_available_ranks_sol_and_terra_above_luna():

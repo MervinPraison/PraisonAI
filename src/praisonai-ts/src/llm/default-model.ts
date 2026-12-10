@@ -4,7 +4,7 @@
  * Python parity: `Agent._PROVIDER_DEFAULT_MODELS` / `Agent._resolve_default_model`
  * (src/praisonai-agents/praisonaiagents/agent/agent.py).
  *
- * A hardcoded `gpt-4o-mini` default is only correct for a user who has an
+ * A hardcoded `gpt-6-luna` default is only correct for a user who has an
  * OpenAI key. A user whose only credential is `ANTHROPIC_API_KEY` used to get
  * an OpenAI model that could not authenticate -- a default that cannot work.
  * The walk below picks a model matching whichever credential is actually
@@ -23,7 +23,7 @@ import { getEnv } from './openaiClientOptions';
  * pick the same model from the same environment.
  */
 export const PROVIDER_DEFAULT_MODELS: ReadonlyArray<readonly [string, string]> = [
-  ['OPENAI_API_KEY', 'gpt-4o-mini'],
+  ['OPENAI_API_KEY', 'gpt-6-luna'],
   ['ANTHROPIC_API_KEY', 'anthropic/claude-sonnet-5-5'],
   ['GEMINI_API_KEY', 'gemini/gemini-3.8-flash'],
   ['GOOGLE_API_KEY', 'google/gemini-3.8-flash'],
@@ -33,14 +33,14 @@ export const PROVIDER_DEFAULT_MODELS: ReadonlyArray<readonly [string, string]> =
 ] as const;
 
 /** The final fallback when no credential at all is configured. */
-export const FALLBACK_DEFAULT_MODEL = 'gpt-4o-mini';
+export const FALLBACK_DEFAULT_MODEL = 'gpt-6-luna';
 
 /**
  * Resolve the default model for an agent that named none.
  *
  * Precedence (Python parity, plus the TypeScript-only `PRAISONAI_MODEL`):
  * `OPENAI_MODEL_NAME` > `PRAISONAI_MODEL` > first provider whose credential
- * env var is set > `gpt-4o-mini`.
+ * env var is set > `gpt-6-luna`.
  *
  * Unlike Python this is not memoised: reading the environment on every call
  * keeps a `process.env` change (a test, a CLI that loads `.env` late) honest.

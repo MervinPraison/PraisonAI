@@ -198,13 +198,13 @@ def key_url_for_provider(provider: str) -> Optional[str]:
 #   prefix         - model-id prefix that maps a model back to this provider
 #                    (empty for OpenAI, whose models are bare, e.g. ``gpt-4o``)
 PROVIDER_ENV_CATALOGUE: Dict[str, tuple] = {
-    "openai":     (("OPENAI_API_KEY",),               "gpt-4o-mini",                          ""),
+    "openai":     (("OPENAI_API_KEY",),               "gpt-6-luna",                           ""),
     "anthropic":  (("ANTHROPIC_API_KEY",),            "anthropic/claude-sonnet-5-5",          "anthropic/"),
     "gemini":     (("GEMINI_API_KEY",),               "gemini/gemini-3.8-flash",              "gemini/"),
     "google":     (("GOOGLE_API_KEY",),               "google/gemini-3.8-flash",              "google/"),
     "groq":       (("GROQ_API_KEY",),                 "groq/llama-3.3-70b-versatile",         "groq/"),
     "cohere":     (("COHERE_API_KEY",),               "cohere/command-r",                     "cohere/"),
-    "openrouter": (("OPENROUTER_API_KEY",),           "openrouter/openai/gpt-4o-mini",        "openrouter/"),
+    "openrouter": (("OPENROUTER_API_KEY",),           "openrouter/openai/gpt-6-luna",         "openrouter/"),
     "ollama":     (("OLLAMA_HOST",),                  "ollama/llama3.2",                      "ollama/"),
     "mistral":    (("MISTRAL_API_KEY",),              "mistral/mistral-large-latest",         "mistral/"),
     "deepseek":   (("DEEPSEEK_API_KEY",),             "deepseek/deepseek-chat",               "deepseek/"),

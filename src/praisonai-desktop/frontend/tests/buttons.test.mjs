@@ -38,7 +38,7 @@ function makeFetch(calls) {
     calls.push(`${opts.method || 'GET'} ${String(url).replace(`http://127.0.0.1:${PORT}`, '')}`);
     const u = String(url);
     const body =
-      u.includes('/settings') ? { model: 'gpt-4o-mini', theme: 'system', temperature: 0.7,
+      u.includes('/settings') ? { model: 'gpt-6-luna', theme: 'system', temperature: 0.7,
                                   approval_mode: 'ask', approval_timeout: 300 }
       : u.includes('/chats/') ? { id: 'c1', title: 'Hi', messages: [
           { role: 'user', content: 'hi' }, { role: 'assistant', content: '**hello**' }] }
@@ -284,7 +284,7 @@ async function bootStreaming() {
             read: () => held.then(() => ({ done: true })), cancel: async () => {} }) } };
         }
         return { ok: true, json: async () => ({ chats: [], lines: [], hits: [],
-          model: 'gpt-4o-mini', theme: 'system' }), text: async () => '' };
+          model: 'gpt-6-luna', theme: 'system' }), text: async () => '' };
       };
       w.requestAnimationFrame = (cb) => setTimeout(cb, 0);
       w.navigator.clipboard = { writeText: async () => {} };
@@ -399,7 +399,7 @@ async function bootWithDelete(deleteOk) {
               { role: 'user', content: 'hi' },
               { role: 'assistant', content: '**hello**' }] }
           : u.includes('/chats')  ? { chats: [{ id: 'c1', title: 'Hi', updated: 1, count: 2, project: '' }] }
-          : { ok: true, model: 'gpt-4o-mini', theme: 'system' };
+          : { ok: true, model: 'gpt-6-luna', theme: 'system' };
         return { ok: true, status: 200, json: async () => body, text: async () => '' };
       };
       w.requestAnimationFrame = (cb) => setTimeout(cb, 0);
@@ -471,7 +471,7 @@ async function bootWithClear(failIds) {
           : u.includes('/chats')  ? { chats: [
               { id: 'c1', title: 'One', updated: 2, count: 2, project: '' },
               { id: 'c2', title: 'Two', updated: 1, count: 2, project: '' }] }
-          : { ok: true, model: 'gpt-4o-mini', theme: 'system' };
+          : { ok: true, model: 'gpt-6-luna', theme: 'system' };
         return { ok: true, status: 200, json: async () => body, text: async () => '' };
       };
       w.requestAnimationFrame = (cb) => setTimeout(cb, 0);
