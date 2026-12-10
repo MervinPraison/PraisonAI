@@ -45,7 +45,8 @@ Third-party plugins::
     always win.
 """
 
-from typing import Any, Callable, Dict
+import warnings
+from typing import Any, Callable, Dict, Tuple
 
 # Lazy imports to avoid performance impact
 __all__ = [
@@ -60,10 +61,9 @@ __all__ = [
     'AnthropicManagedAgent',
     'LocalManagedAgent',           # backward compat alias
     'LocalManagedConfig',          # backward compat alias
-    'SandboxedAgent',              # new honest name
-    'SandboxedAgentConfig',        # new honest name
-    'ManagedAgentIntegration',     # backward compat alias
-    'ManagedBackendConfig',        # backward compat alias
+    # Deprecated duplicates (SandboxedAgent, SandboxedAgentConfig,
+    # ManagedAgentIntegration, ManagedBackendConfig) still resolve via
+    # __getattr__ with a DeprecationWarning; see _DEPRECATED_ALIASES.
     # New canonical agent backends
     'HostedAgent',
     'HostedAgentConfig',
@@ -99,11 +99,8 @@ _STATIC_EXPORTS: Dict[str, str] = {
     "ManagedAgent": "praisonai.integrations.managed_agents:ManagedAgent",
     "AnthropicManagedAgent": "praisonai.integrations.managed_agents:AnthropicManagedAgent",
     "ManagedConfig": "praisonai.integrations.managed_agents:ManagedConfig",
-    "ManagedBackendConfig": "praisonai.integrations.managed_agents:ManagedConfig",
     "LocalManagedAgent": "praisonai.integrations.managed_local:LocalManagedAgent",
     "LocalManagedConfig": "praisonai.integrations.managed_local:LocalManagedConfig",
-    "SandboxedAgent": "praisonai.integrations.managed_local:SandboxedAgent",
-    "SandboxedAgentConfig": "praisonai.integrations.managed_local:SandboxedAgentConfig",
     "HostedAgent": "praisonai.integrations.hosted_agent:HostedAgent",
     "HostedAgentConfig": "praisonai.integrations.hosted_agent:HostedAgentConfig",
     "LocalAgent": "praisonai.integrations.local_agent:LocalAgent",
@@ -114,11 +111,32 @@ _STATIC_EXPORTS: Dict[str, str] = {
     "create_integration": "praisonai.integrations.registry:create_integration",
 }
 
-# Backward-compat aliases handled by ManagedAgent's own module already, but the
-# public surface historically exposed these two names too.
-_ALIASES: Dict[str, str] = {
-    "ManagedAgentIntegration": "ManagedAgent",
+# Deprecated duplicate names: old name -> (export it is identical to, replacement
+# to recommend). They keep returning the very same object, so isinstance/identity
+# checks are unaffected; only a DeprecationWarning is added. Shared by
+# ``praisonai``, ``praisonai.integrations`` and ``integrations.sandboxed_agent``.
+_DEPRECATED_ALIASES: Dict[str, Tuple[str, str]] = {
+    "ManagedAgentIntegration": ("ManagedAgent", "HostedAgent or LocalAgent"),
+    "ManagedBackendConfig": ("ManagedConfig", "HostedAgentConfig"),
+    "SandboxedAgent": ("LocalManagedAgent", "LocalAgent"),
+    "SandboxedAgentConfig": ("LocalManagedConfig", "LocalAgentConfig"),
 }
+
+
+def _deprecated_alias(name: str, stacklevel: int = 3) -> Any:
+    """Warn that ``name`` is deprecated and return the object it aliases.
+
+    ``stacklevel=3`` points at the user's import when called from a module
+    ``__getattr__`` (helper -> ``__getattr__`` -> caller).
+    """
+    canonical, replacement = _DEPRECATED_ALIASES[name]
+    warnings.warn(
+        f"{name} is deprecated; use {replacement} instead. "
+        f"{name} still returns the same object for now.",
+        DeprecationWarning,
+        stacklevel=stacklevel,
+    )
+    return _load(_STATIC_EXPORTS[canonical])
 
 
 def _entry_point_plugin(name: str) -> Any:
@@ -156,8 +174,10 @@ def __getattr__(name: str) -> Any:
     if name.startswith("_"):
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
-    canonical = _ALIASES.get(name, name)
-    dotted = _STATIC_EXPORTS.get(canonical)
+    if name in _DEPRECATED_ALIASES:
+        return _deprecated_alias(name)
+
+    dotted = _STATIC_EXPORTS.get(name)
     if dotted is not None:
         return _load(dotted)
 
