@@ -1274,6 +1274,17 @@ class Export(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no trained model"):
             self.trainer.export(missing.id)
 
+    def test_a_model_dir_outside_the_run_folder_is_refused(self):
+        outside = tempfile.mkdtemp(prefix="praison-outside-")
+        self.addCleanup(shutil.rmtree, outside, True)
+        for bad in (outside, os.path.join("..", "..", os.path.basename(outside))):
+            run = self.trainer.start({"model_name": "unsloth/tiny", "dataset": "d",
+                                      "final_model_dir": bad})
+            self.assertTrue(_wait(lambda: run.state in training.TERMINAL))
+            with self.assertRaisesRegex(ValueError, "outside the run"):
+                self.trainer.export(run.id)
+        self.assertEqual([a for a in self.spawned if a], [])   # no export argv
+
     def test_an_export_is_refused_while_a_job_holds_the_gpu(self):
         source = self._finished_run()
         self.trainer.command_builder = _script("import time; time.sleep(60)")

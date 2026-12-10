@@ -400,8 +400,11 @@ class Trainer:
         if not _SAFE_QUANT.match(quant):
             raise ValueError(f"unknown quantization method: {quant!r}")
         config = _read_config(source.config_path)
-        model_dir = os.path.join(os.path.dirname(source.config_path),
-                                 str(config.get("final_model_dir") or "lora_model"))
+        run_dir = os.path.dirname(source.config_path)
+        model_dir = os.path.join(run_dir, str(config.get("final_model_dir") or "lora_model"))
+        if os.path.commonpath([os.path.realpath(run_dir),
+                               os.path.realpath(model_dir)]) != os.path.realpath(run_dir):
+            raise ValueError("the trained model folder is outside the run folder")
         if not os.path.isdir(model_dir):
             raise ValueError(f"no trained model found at {model_dir}")
         argv = self._export_base() + [
