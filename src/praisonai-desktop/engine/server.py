@@ -2780,7 +2780,7 @@ class Handler(BaseHTTPRequestHandler):
                 out = self._media().generate_image(
                     str(payload.get("prompt") or ""),
                     settings=load_settings(),
-                    model=str(payload.get("model") or "dall-e-3"),
+                    model=str(payload.get("model") or "gpt-image-2.5-flare"),
                     size=str(payload.get("size") or "1024x1024"),
                 )
             except (ValueError, RuntimeError) as exc:

@@ -32,8 +32,35 @@ class MediaSupervisorTests(unittest.TestCase):
     def test_capabilities(self):
         caps = self.sup.capabilities()
         self.assertTrue(caps["image"])
-        self.assertIn("dall-e-3", caps["image_models"])
+        self.assertEqual(caps["image_models"][0], "gpt-image-2.5-flare")
+        self.assertNotIn("dall-e-2", caps["image_models"])
         self.assertIn("video_models", caps)
+
+    def test_generate_image_default_model_saves_b64_json(self):
+        image = b"\x89PNG\r\n\x1a\nfake-flare-png"
+        encoded = base64.b64encode(image).decode()
+        response = io.BytesIO(json.dumps({"data": [{"b64_json": encoded}]}).encode())
+        with patch("media.urllib.request.urlopen", return_value=response) as request:
+            result = self.sup.generate_image(
+                "a watercolor lighthouse",
+                settings={"api_key": "sk-test-openai"},
+            )
+        request.assert_called_once()
+        req = request.call_args.args[0]
+        self.assertEqual(req.full_url, "https://api.openai.com/v1/images/generations")
+        self.assertEqual(req.get_header("Authorization"), "Bearer sk-test-openai")
+        self.assertEqual(
+            json.loads(req.data),
+            {
+                "model": "gpt-image-2.5-flare",
+                "prompt": "a watercolor lighthouse",
+                "n": 1,
+                "size": "1024x1024",
+            },
+        )
+        self.assertEqual(result["model"], "gpt-image-2.5-flare")
+        self.assertEqual(Path(result["path"]).read_bytes(), image)
+        self.assertEqual(result["data_url"], "data:image/png;base64," + encoded)
 
     def test_video_models_include_multiple_providers(self):
         models = self.sup.list_video_models()
