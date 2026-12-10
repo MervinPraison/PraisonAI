@@ -7,7 +7,9 @@ Resolution order (first match wins):
 1. Local tools.py (backward compat, custom tools, custom variables)
 2. praisonaiagents.tools.TOOL_MAPPINGS (built-in SDK tools)
 3. praisonai-tools package (external tools, optional)
-4. Tool registry (plugins via entry_points)
+4. Core tool registry — single-tool packages published under the
+   ``praisonai.tools`` entry-point group (aliases: ``praisonaiagents.tools``)
+5. Third-party ToolSource plugins (``praisonai.tool_sources`` entry points)
 
 Usage:
     from praisonai_code.tool_resolver import ToolResolver, resolve_tool
@@ -360,7 +362,9 @@ class ToolResolver:
         2. Wrapper ``ToolRegistry`` (register_function API)
         3. ``praisonaiagents.tools`` (built-in SDK tools)
         4. ``praisonai-tools`` package (external, optional)
-        5. Core SDK tool registry (plugins)
+        5. Core SDK tool registry — lazily discovers single tools published
+           under the ``praisonai.tools`` entry-point group, so a tool that
+           ``praisonai_tools.list_tools()`` advertises is resolvable by name
 
         Exposed so callers can compose around the defaults, e.g.::
 
