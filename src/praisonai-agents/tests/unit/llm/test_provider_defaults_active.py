@@ -145,3 +145,161 @@ def test_memory_calculate_quality_metrics_litellm_normalizes_gpt6_luna(monkeypat
     assert captured["temperature"] == 0.3
     assert captured["reasoning_effort"] == "none"
     assert captured["allowed_openai_params"] == ["reasoning_effort"]
+
+
+def test_secondary_component_defaults_use_gpt6_luna(monkeypatch, tmp_path):
+    monkeypatch.delenv("OPENAI_MODEL_NAME", raising=False)
+    monkeypatch.delenv("FAST_CONTEXT_MODEL", raising=False)
+
+    from praisonaiagents.agent.code_agent import CodeAgent
+    from praisonaiagents.agent.prompt_expander_agent import PromptExpanderAgent
+    from praisonaiagents.agent.query_rewriter_agent import QueryRewriterAgent
+    from praisonaiagents.agent.router_agent import RouterAgent
+    from praisonaiagents.agents.agents import AgentTeam
+    from praisonaiagents.agents.autoagents import AutoAgents
+    from praisonaiagents.approval.backends import AgentApproval
+    from praisonaiagents.context.adapters import ContextCompactionPolicyAdapter
+    from praisonaiagents.context.budgeter import ContextBudgeter
+    from praisonaiagents.context.fast.fast_context import FastContext
+    from praisonaiagents.context.fast.fast_context_agent import FastContextAgent
+    from praisonaiagents.context.manager import ContextManager, create_context_manager
+    from praisonaiagents.context.optimizer import LLMSummarizeOptimizer
+    from praisonaiagents.context.protocols import ContextCompactionPolicyProtocol
+    from praisonaiagents.eval.accuracy import AccuracyEvaluator
+    from praisonaiagents.eval.criteria import CriteriaEvaluator
+    from praisonaiagents.eval.grader import BaseLLMGrader
+    from praisonaiagents.eval.judge import Judge, JudgeConfig
+    from praisonaiagents.eval.loop import EvaluationLoop, EvaluationLoopConfig
+    from praisonaiagents.eval.media import MediaEvaluator
+    from praisonaiagents.eval.prompt_optimizer import PromptOptimizer
+    from praisonaiagents.goal.config import GoalConfig
+    from praisonaiagents.goal.judge import _default_judge_model
+    from praisonaiagents.lite import create_openai_llm_fn
+    from praisonaiagents.planning.planner import PlanningAgent
+    from praisonaiagents.workflows.yaml_parser import YAMLWorkflowParser
+
+    assert PlanningAgent().llm_model == DEFAULT_MODEL
+    assert ModelRouter().default_model == DEFAULT_MODEL
+    assert CodeAgent().llm == DEFAULT_MODEL
+    assert QueryRewriterAgent().model == DEFAULT_MODEL
+    assert PromptExpanderAgent().model == DEFAULT_MODEL
+    assert RouterAgent(instructions="route", models=[DEFAULT_MODEL]).fallback_model == DEFAULT_MODEL
+    assert AgentTeam(agents=[Agent(instructions="x")]).manager_llm == DEFAULT_MODEL
+    monkeypatch.setattr(AutoAgents, "_generate_config", lambda self: {})
+    monkeypatch.setattr(
+        AutoAgents,
+        "_create_agents_and_tasks",
+        lambda self, cfg: ([Agent(instructions="x")], None),
+    )
+    assert AutoAgents(instructions="test").llm == DEFAULT_MODEL
+    assert AgentApproval()._llm == DEFAULT_MODEL
+    assert BaseLLMGrader().model == DEFAULT_MODEL
+    assert JudgeConfig().model == DEFAULT_MODEL
+    assert Judge().model == DEFAULT_MODEL
+    assert CriteriaEvaluator(criteria="ok", func=lambda x: x).model == DEFAULT_MODEL
+    assert AccuracyEvaluator(func=lambda x: x, expected_output="ok").model == DEFAULT_MODEL
+    assert MediaEvaluator().model == DEFAULT_MODEL
+    assert EvaluationLoopConfig().model == DEFAULT_MODEL
+    assert inspect.signature(EvaluationLoop.__init__).parameters["model"].default == DEFAULT_MODEL
+    assert inspect.signature(PromptOptimizer.__init__).parameters["model"].default == DEFAULT_MODEL
+    assert GoalConfig().model == DEFAULT_MODEL
+    assert _default_judge_model() == DEFAULT_MODEL
+    assert inspect.signature(create_openai_llm_fn).parameters["model"].default == DEFAULT_MODEL
+    assert FastContext(workspace_path=str(tmp_path)).model == DEFAULT_MODEL
+    assert FastContextAgent(workspace_path=str(tmp_path)).model == DEFAULT_MODEL
+    assert ContextManager().model == DEFAULT_MODEL
+    assert inspect.signature(create_context_manager).parameters["model"].default == DEFAULT_MODEL
+    assert ContextBudgeter().model == DEFAULT_MODEL
+    assert LLMSummarizeOptimizer().model == DEFAULT_MODEL
+    assert inspect.signature(ContextCompactionPolicyAdapter.compute_context_budget).parameters["model"].default == DEFAULT_MODEL
+    assert inspect.signature(ContextCompactionPolicyProtocol.compute_context_budget).parameters["model"].default == DEFAULT_MODEL
+
+    parsed = YAMLWorkflowParser()._convert_roles_to_agents({"r": {"role": "R", "llm": {}}})
+    assert parsed["r"]["llm"] == DEFAULT_MODEL
+
+
+def test_eval_and_goal_litellm_calls_normalize_gpt6_luna(monkeypatch):
+    import sys
+    import types
+
+    from praisonaiagents.eval.accuracy import AccuracyEvaluator
+    from praisonaiagents.eval.criteria import CriteriaEvaluator
+    from praisonaiagents.eval.grader import BaseLLMGrader
+    from praisonaiagents.eval.judge import Judge
+    from praisonaiagents.eval.media import MediaEvaluator
+    from praisonaiagents.goal.judge import judge_goal
+    from praisonaiagents.goal.models import GoalState
+
+    monkeypatch.delenv("OPENAI_MODEL_NAME", raising=False)
+    calls = []
+
+    def _fake_completion(**kwargs):
+        calls.append(kwargs)
+        content = '{"verdict": "done", "reason": "ok"}' if kwargs.get("max_completion_tokens") == 300 else "SCORE: 9\nREASONING: good"
+        msg = types.SimpleNamespace(content=content)
+        return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg)])
+
+    monkeypatch.setitem(sys.modules, "litellm", types.SimpleNamespace(completion=_fake_completion))
+
+    BaseLLMGrader().grade("in", "out", "exp")
+    Judge().run(output="out", expected="exp")
+    CriteriaEvaluator(criteria="good", func=lambda x: "out")._judge_output("out")
+    AccuracyEvaluator(func=lambda x: "out", expected_output="out")._judge_output("out")
+    MediaEvaluator(criteria="good")._evaluate_text("hello")
+    MediaEvaluator(criteria="good")._evaluate_image("https://example.com/img.png")
+    judge_goal(GoalState(goal="finish"), "done")
+
+    assert len(calls) == 7
+    for idx, kwargs in enumerate(calls):
+        assert kwargs["model"] == "gpt-6-luna"
+        assert "max_tokens" not in kwargs
+        assert "max_completion_tokens" in kwargs
+        if idx != 5:  # _evaluate_image does not pass temperature
+            assert kwargs["reasoning_effort"] == "none"
+            assert "reasoning_effort" in kwargs["allowed_openai_params"]
+
+
+def test_context_optimizer_and_lite_normalize_gpt6_luna(monkeypatch):
+    import sys
+    import types
+
+    from praisonaiagents.context.optimizer import LLMSummarizeOptimizer
+    from praisonaiagents.lite import create_openai_llm_fn
+
+    captured_opt = {}
+
+    class _FakeCompletions:
+        def __init__(self, sink):
+            self._sink = sink
+
+        def create(self, **kwargs):
+            self._sink.update(kwargs)
+            msg = types.SimpleNamespace(content="summary")
+            return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg)])
+
+    fake_client = types.SimpleNamespace(
+        chat=types.SimpleNamespace(completions=_FakeCompletions(captured_opt))
+    )
+    opt = LLMSummarizeOptimizer(llm_client=fake_client)
+    res = opt._llm_summarize([{"role": "user", "content": "hello"}], max_tokens=150)
+    assert "summary" in res
+    assert captured_opt["model"] == "gpt-6-luna"
+    assert captured_opt["max_completion_tokens"] == 150
+    assert "max_tokens" not in captured_opt
+    assert captured_opt["temperature"] == 0.3
+    assert captured_opt["reasoning_effort"] == "none"
+
+    captured_lite = {}
+
+    class _FakeOpenAI:
+        def __init__(self, **kwargs):
+            self.chat = types.SimpleNamespace(completions=_FakeCompletions(captured_lite))
+
+    monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(OpenAI=_FakeOpenAI))
+    llm_fn = create_openai_llm_fn(temperature=0.2, max_tokens=128)
+    assert llm_fn([{"role": "user", "content": "hi"}]) == "summary"
+    assert captured_lite["model"] == "gpt-6-luna"
+    assert captured_lite["max_completion_tokens"] == 128
+    assert "max_tokens" not in captured_lite
+    assert captured_lite["temperature"] == 0.2
+    assert captured_lite["reasoning_effort"] == "none"

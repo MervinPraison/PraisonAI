@@ -9,6 +9,7 @@ import os
 from praisonaiagents._logging import get_logger
 from typing import Dict, List, Optional, Any, Union
 from .agent import Agent
+from ..llm.model_providers import DEFAULT_MODEL
 from ..llm.model_router import ModelRouter
 from ..llm import LLM, TokenUsage
 from ..trace.protocol import get_default_emitter
@@ -44,7 +45,7 @@ class RouterAgent(Agent):
         # Initialize model router
         self.model_router = model_router or ModelRouter()
         self.routing_strategy = routing_strategy
-        self.fallback_model = fallback_model or os.getenv('OPENAI_MODEL_NAME', 'gpt-4o-mini')
+        self.fallback_model = fallback_model or os.getenv('OPENAI_MODEL_NAME', DEFAULT_MODEL)
         
         # Process models configuration
         self.available_models = self._process_models_config(models)

@@ -12,7 +12,8 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Literal, Optional
 
 from .base import BaseEvaluator
-from .grader import parse_score_reasoning
+from .grader import _normalize_litellm_params, parse_score_reasoning
+from ..llm.model_providers import DEFAULT_MODEL
 
 logger = get_logger(__name__)
 
@@ -68,7 +69,7 @@ class MediaEvaluator(BaseEvaluator):
             expected_text: Expected text content (for audio transcription comparison)
             expected_content: Expected content description (for image/video)
             min_file_size: Minimum acceptable file size in bytes
-            model: LLM model for evaluation (defaults to gpt-4o-mini)
+            model: LLM model for evaluation (defaults to gpt-6-luna)
             verbose: Enable verbose output
             name: Name for this evaluation
             save_results_path: Path to save results
@@ -80,7 +81,7 @@ class MediaEvaluator(BaseEvaluator):
         self.expected_text = expected_text
         self.expected_content = expected_content
         self.min_file_size = min_file_size
-        self.model = model or os.getenv("OPENAI_MODEL_NAME", "gpt-4o-mini")
+        self.model = model or os.getenv("OPENAI_MODEL_NAME", DEFAULT_MODEL)
     
     def _detect_media_type(self, output: Any) -> str:
         """Auto-detect media type from output."""
@@ -228,12 +229,13 @@ class MediaEvaluator(BaseEvaluator):
                 eval_prompt = self.criteria or f"Does this image match the description: {self.expected_content}"
                 
                 response = litellm.completion(
-                    model="gpt-4o-mini",  # Multimodal model
-                    messages=[
-                        {
-                            "role": "user",
-                            "content": [
-                                {"type": "text", "text": f"""Evaluate this image based on the criteria.
+                    **_normalize_litellm_params({
+                        "model": self.model,  # Multimodal model
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": [
+                                    {"type": "text", "text": f"""Evaluate this image based on the criteria.
 
 Criteria: {eval_prompt}
 
@@ -241,11 +243,12 @@ Score from 1-10 and explain your reasoning.
 Format:
 SCORE: [1-10]
 REASONING: [explanation]"""},
-                                {"type": "image_url", "image_url": {"url": image_url}}
-                            ]
-                        }
-                    ],
-                    max_tokens=200
+                                    {"type": "image_url", "image_url": {"url": image_url}}
+                                ]
+                            }
+                        ],
+                        "max_tokens": 200,
+                    })
                 )
                 
                 response_text = response.choices[0].message.content or ""
@@ -333,11 +336,12 @@ REASONING: [explanation]"""},
             import litellm
             
             response = litellm.completion(
-                model=self.model,
-                messages=[
-                    {
-                        "role": "user",
-                        "content": f"""Evaluate this text against the criteria.
+                **_normalize_litellm_params({
+                    "model": self.model,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": f"""Evaluate this text against the criteria.
 
 Criteria: {self.criteria}
 
@@ -347,10 +351,11 @@ Score from 1-10 and explain your reasoning.
 Format:
 SCORE: [1-10]
 REASONING: [explanation]"""
-                    }
-                ],
-                temperature=0.1,
-                max_tokens=200
+                        }
+                    ],
+                    "temperature": 0.1,
+                    "max_tokens": 200,
+                })
             )
             
             response_text = response.choices[0].message.content or ""

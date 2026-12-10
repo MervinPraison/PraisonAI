@@ -10,6 +10,7 @@ from praisonaiagents._logging import get_logger
 from typing import Dict, List, Optional, Tuple
 from dataclasses import dataclass
 from enum import IntEnum
+from .model_providers import DEFAULT_MODEL
 
 logger = get_logger(__name__)
 
@@ -142,7 +143,7 @@ class ModelRouter:
             preferred_providers: List of preferred providers in order
         """
         self.models = models or self.DEFAULT_MODELS
-        self.default_model = default_model or os.getenv('OPENAI_MODEL_NAME', 'gpt-4o-mini')
+        self.default_model = default_model or os.getenv('OPENAI_MODEL_NAME', DEFAULT_MODEL)
         self.cost_threshold = cost_threshold
         self.preferred_providers = preferred_providers or []
         

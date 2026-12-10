@@ -25,6 +25,7 @@ from dataclasses import dataclass, field, asdict
 from datetime import datetime
 from pathlib import Path
 from enum import Enum
+from ..llm.model_providers import DEFAULT_MODEL
 
 from .models import (
     ContextLedger, BudgetAllocation, OptimizerStrategy, OptimizationResult,
@@ -250,7 +251,7 @@ class ContextManager:
     
     def __init__(
         self,
-        model: str = "gpt-4o-mini",
+        model: str = DEFAULT_MODEL,
         config: Optional[ManagerConfig] = None,
         session_id: str = "",
         agent_name: str = "",
@@ -968,7 +969,7 @@ class MultiAgentContextManager:
     def get_agent_manager(
         self,
         agent_id: str,
-        model: str = "gpt-4o-mini",
+        model: str = DEFAULT_MODEL,
     ) -> ContextManager:
         """Get or create context manager for an agent."""
         if agent_id not in self._agents:
@@ -1080,7 +1081,7 @@ class MultiAgentContextManager:
 
 # Convenience function for creating manager with config precedence
 def create_context_manager(
-    model: str = "gpt-4o-mini",
+    model: str = DEFAULT_MODEL,
     session_id: str = "",
     agent_name: str = "",
     config_file: Optional[str] = None,

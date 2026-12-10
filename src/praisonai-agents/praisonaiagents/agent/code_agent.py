@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional, Union
 import asyncio
 import logging
 from praisonaiagents._logging import get_logger
+from ..llm.model_providers import DEFAULT_MODEL
 
 @dataclass
 class CodeConfig:
@@ -71,7 +72,7 @@ class CodeAgent:
         Args:
             name: Agent name
             llm: Deprecated alias for model=. Passing both raises TypeError.
-            model: Model to use (default: gpt-4o-mini)
+            model: Model to use (default: gpt-6-luna)
             code: Code configuration (bool, dict, or CodeConfig)
             instructions: System instructions
             verbose: Enable verbose output
@@ -79,7 +80,7 @@ class CodeAgent:
         """
         from ..utils.model_alias import resolve_model_name
         self.name = name
-        self.llm = resolve_model_name(llm, model, "CodeAgent") or "gpt-4o-mini"
+        self.llm = resolve_model_name(llm, model, "CodeAgent") or DEFAULT_MODEL
         self.instructions = instructions
         self.verbose = verbose
         

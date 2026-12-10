@@ -15,7 +15,39 @@ from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+from ..llm.model_providers import DEFAULT_MODEL
+
 logger = get_logger(__name__)
+
+
+def _normalize_litellm_params(params: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalize litellm completion kwargs for gpt-6-luna and reasoning models."""
+    from ..llm.model_capabilities import is_gpt6_luna_model, is_reasoning_model
+
+    model = params.get("model") or ""
+    if is_gpt6_luna_model(model):
+        effort = params.get("reasoning_effort")
+        has_non_default_sampling = (
+            ("temperature" in params and params["temperature"] != 1.0)
+            or ("top_p" in params and params["top_p"] is not None and params["top_p"] != 1.0)
+        )
+        if (bool(params.get("tools")) or has_non_default_sampling) and (
+            effort is None or effort == "none"
+        ):
+            params["reasoning_effort"] = "none"
+        if "max_tokens" in params:
+            params.setdefault("max_completion_tokens", params.pop("max_tokens"))
+        if "reasoning_effort" in params:
+            allowed = list(params.get("allowed_openai_params") or [])
+            if "reasoning_effort" not in allowed:
+                allowed.append("reasoning_effort")
+            params["allowed_openai_params"] = allowed
+    elif is_reasoning_model(model):
+        if "max_tokens" in params:
+            params.setdefault("max_completion_tokens", params.pop("max_tokens"))
+        params.pop("temperature", None)
+        params.pop("top_p", None)
+    return params
 
 # Tolerant matcher for judge field labels. Handles markdown bolding (**SCORE:**),
 # leading bullets/whitespace, and case variations - the default output style of
@@ -136,11 +168,11 @@ If no suggestions are needed, write "SUGGESTIONS: None"
         Initialize the grader.
         
         Args:
-            model: LLM model to use for grading (default: gpt-4o-mini)
+            model: LLM model to use for grading (default: gpt-6-luna)
             temperature: Temperature for LLM calls (default: 0.1 for consistency)
             max_tokens: Maximum tokens for LLM response
         """
-        self.model = model or os.getenv("OPENAI_MODEL_NAME", "gpt-4o-mini")
+        self.model = model or os.getenv("OPENAI_MODEL_NAME", DEFAULT_MODEL)
         self.temperature = temperature
         self.max_tokens = max_tokens
     
@@ -257,10 +289,12 @@ EXPECTED OUTPUT (ideal response):
         
         try:
             response = litellm.completion(
-                model=self.model,
-                messages=messages,
-                temperature=self.temperature,
-                max_tokens=self.max_tokens,
+                **_normalize_litellm_params({
+                    "model": self.model,
+                    "messages": messages,
+                    "temperature": self.temperature,
+                    "max_tokens": self.max_tokens,
+                })
             )
             
             return response.choices[0].message.content or ""
@@ -292,10 +326,12 @@ EXPECTED OUTPUT (ideal response):
         
         try:
             response = litellm.completion(
-                model=self.model,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=self.temperature,
-                max_tokens=self.max_tokens,
+                **_normalize_litellm_params({
+                    "model": self.model,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "temperature": self.temperature,
+                    "max_tokens": self.max_tokens,
+                })
             )
             
             response_text = response.choices[0].message.content or ""
@@ -335,10 +371,12 @@ EXPECTED OUTPUT (ideal response):
         
         try:
             response = await litellm.acompletion(
-                model=self.model,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=self.temperature,
-                max_tokens=self.max_tokens,
+                **_normalize_litellm_params({
+                    "model": self.model,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "temperature": self.temperature,
+                    "max_tokens": self.max_tokens,
+                })
             )
             
             response_text = response.choices[0].message.content or ""
