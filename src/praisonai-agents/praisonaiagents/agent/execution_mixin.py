@@ -150,7 +150,9 @@ def _retain_turn_owner(agent, task):
             return
         error = done.exception()
         if error is not None:
-            logger.debug("async turn persistence failed: %s", error)
+            # The caller already returned if it was cancelled, so this no
+            # longer surfaces there. A warning keeps the write failure visible.
+            logger.warning("async turn persistence failed: %s", error)
 
     task.add_done_callback(_finished)
 
@@ -421,10 +423,16 @@ class ExecutionMixin:
                 await asyncio.shield(pending)
             except asyncio.CancelledError:
                 cancelled = True
+                # 3.11+ keeps a cancellation count, so the next await raises
+                # again until uncancel(). 3.10 has neither method: a caught
+                # CancelledError does not stick, and calling them raises
+                # AttributeError, which leaves this lock while the write runs.
                 current = asyncio.current_task()
-                if current is not None:
-                    while current.cancelling():
-                        current.uncancel()
+                uncancel = getattr(current, "uncancel", None) if current is not None else None
+                cancelling = getattr(current, "cancelling", None) if current is not None else None
+                if uncancel is not None and cancelling is not None:
+                    while cancelling():
+                        uncancel()
                 continue
         pending.result()
         if cancelled:

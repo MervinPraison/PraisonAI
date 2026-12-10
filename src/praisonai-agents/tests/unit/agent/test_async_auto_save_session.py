@@ -216,17 +216,15 @@ async def test_enclosing_timeout_during_persistence_returns_before_the_write(
     writer = agent._auto_save_session
     monkeypatch.setattr(agent, "_auto_save_session", wait_before_first_write)
 
-    async def run():
-        async with asyncio.timeout(0.2):
-            await agent.arun("first")
-
-    task = asyncio.create_task(run())
+    # asyncio.timeout is 3.11+. wait_for cancels the same caller on 3.10.
+    task = asyncio.create_task(asyncio.wait_for(agent.arun("first"), timeout=0.2))
     second = None
     try:
         await asyncio.wait_for(first_write.wait(), timeout=5)
         done, _ = await asyncio.wait({task}, timeout=1)
         assert task in done, "enclosing timeout stayed pending until the write finished"
-        with pytest.raises(TimeoutError):
+        # 3.10's asyncio.TimeoutError is not the builtin TimeoutError.
+        with pytest.raises(asyncio.TimeoutError):
             task.result()
         second = asyncio.create_task(agent.arun("second"))
         await asyncio.sleep(0.05)
