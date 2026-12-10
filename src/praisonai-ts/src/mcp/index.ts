@@ -135,6 +135,7 @@ export class MCPClient {
     private config: Required<MCPClientConfig>;
     private session: MCPSession;
     private transport: any = null;
+    private connecting?: Promise<void>;
     private disconnectGeneration = 0;
 
     constructor(config: MCPClientConfig = {}) {
@@ -165,6 +166,15 @@ export class MCPClient {
      */
     async connect(): Promise<void> {
         if (this.session.connected) return;
+        if (!this.connecting) {
+            this.connecting = this.openConnection().finally(() => {
+                this.connecting = undefined;
+            });
+        }
+        return this.connecting;
+    }
+
+    private async openConnection(): Promise<void> {
         const generation = this.disconnectGeneration;
 
         if (this.config.verbose) {
@@ -202,13 +212,16 @@ export class MCPClient {
             } else {
                 await this.initialize();
             }
+            if (generation !== this.disconnectGeneration) {
+                throw new Error('MCP connection disconnected during initialization');
+            }
             this.session.connected = true;
 
             if (this.config.verbose) {
                 console.log(`[MCP] Connected to ${this.session.serverInfo?.name ?? 'server'}`);
             }
         } catch (error) {
-            if (generation === this.disconnectGeneration) await this.disconnect();
+            if (this.transport) await this.disconnect();
             throw error;
         }
     }

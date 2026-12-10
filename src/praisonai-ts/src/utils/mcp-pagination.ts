@@ -1,6 +1,4 @@
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import type { AnySchema, SchemaOutput } from '@modelcontextprotocol/sdk/server/zod-compat.js';
-import type { RequestOptions } from '@modelcontextprotocol/sdk/shared/protocol.js';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 
 const MAX_TOOL_DISCOVERY_PAGES = 1_000;
@@ -33,24 +31,19 @@ export function createToolDiscoveryClient(
   ClientClass: typeof Client,
   info: ConstructorParameters<typeof Client>[0],
 ): Client {
-  class ToolDiscoveryClient extends ClientClass {
-    override async request<T extends AnySchema>(
-      request: Parameters<Client['request']>[0],
-      schema: T,
-      options?: RequestOptions,
-    ): Promise<SchemaOutput<T>> {
-      const first = await super.request(request, schema, options);
-      if (request.method !== 'tools/list' || request.params?.cursor !== undefined) {
-        return first;
-      }
-
-      const page = first as ToolPage<Tool>;
-      const tools = await listAllTools(page, async cursor => await super.request(
-        { ...request, params: { ...request.params, cursor } }, schema, options,
-      ) as ToolPage<Tool>);
-      return { ...page, tools, nextCursor: undefined } as SchemaOutput<T>;
+  const client = new ClientClass(info);
+  const request = client.request.bind(client);
+  client.request = async (message, schema, options) => {
+    const first = await request(message, schema, options);
+    if (message.method !== 'tools/list' || message.params?.cursor !== undefined) {
+      return first;
     }
-  }
 
-  return new ToolDiscoveryClient(info);
+    const page = first as ToolPage<Tool>;
+    const tools = await listAllTools(page, async cursor => await request(
+      { ...message, params: { ...message.params, cursor } }, schema, options,
+    ) as ToolPage<Tool>);
+    return { ...page, tools, nextCursor: undefined } as typeof first;
+  };
+  return client;
 }

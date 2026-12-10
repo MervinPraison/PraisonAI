@@ -67,22 +67,37 @@ describe('MCP tools/list pagination', () => {
     expect(client.getSession().tools.map(tool => tool.name)).toEqual(['a', 'b', 'c']);
   });
 
-  it('closes the transport when initial pagination fails', async () => {
+  it('shares initial discovery and retries after closing a failed connection', async () => {
     const client = new MCPClient({ transport: 'websocket' });
     const close = jest.fn();
-    Object.assign(client, {
-      connectWebSocket: async () => {
-        const send = async (method: string, params?: Request['params']) => {
-          if (method === 'initialize') return { serverInfo: { name: 'test' } };
-          if (params?.cursor) throw new Error('page fetch failed');
-          return readPage({ method, params });
-        };
-        Object.assign(client, { transport: { type: 'websocket', ws: { close }, send } });
-      },
+    const failure = new Error('page fetch failed');
+    let failDiscovery = true;
+    const connectWebSocket = jest.fn(async () => {
+      const send = async (method: string, params?: Request['params']) => {
+        if (method === 'initialize') return { serverInfo: { name: 'test' } };
+        if (method === 'tools/call') return { content: [{ type: 'text', text: 'ok' }] };
+        if (failDiscovery && params?.cursor) throw failure;
+        return readPage({ method, params });
+      };
+      Object.assign(client, { transport: { type: 'websocket', ws: { close }, send } });
     });
-    await expect(client.connect()).rejects.toThrow('page fetch failed');
+    Object.assign(client, { connectWebSocket });
+
+    const initial = await Promise.allSettled([client.listTools(), client.callTool('a')]);
+    expect(connectWebSocket).toHaveBeenCalledTimes(1);
+    expect(initial).toEqual([
+      { status: 'rejected', reason: failure },
+      { status: 'rejected', reason: failure },
+    ]);
     expect(client.isConnected()).toBe(false);
     expect(close).toHaveBeenCalledTimes(1);
+
+    failDiscovery = false;
+    const [tools, result] = await Promise.all([client.listTools(), client.callTool('a')]);
+    expect(connectWebSocket).toHaveBeenCalledTimes(2);
+    expect(tools.map(tool => tool.name)).toEqual(['a', 'b', 'c']);
+    expect(result.content).toEqual([{ type: 'text', text: 'ok' }]);
+    await client.disconnect();
   });
 
   it('stops when the server repeats a cursor', async () => {
