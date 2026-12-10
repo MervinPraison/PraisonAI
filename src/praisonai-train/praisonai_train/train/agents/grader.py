@@ -53,7 +53,7 @@ class TrainingGrader(BaseLLMGrader):
         Initialize the grader.
         
         Args:
-            model: LLM model to use for grading (default: gpt-4o-mini)
+            model: LLM model to use for grading (default: gpt-6-luna)
             temperature: Temperature for LLM calls (default: 0.1 for consistency)
         """
         # DRY: Use parent class initialization

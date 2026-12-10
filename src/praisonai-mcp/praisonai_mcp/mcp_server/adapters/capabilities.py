@@ -25,7 +25,7 @@ def register_capability_tools() -> None:
     @register_tool("praisonai.audio.transcribe", annotations=_READ_ONLY)
     def audio_transcribe(
         file_path: str,
-        model: str = "whisper-1",
+        model: str = "gpt-transcribe",
         language: Optional[str] = None,
     ) -> str:
         """Transcribe audio file to text."""
@@ -90,7 +90,7 @@ def register_capability_tools() -> None:
     @register_tool("praisonai.chat.completion", annotations=_READ_ONLY)
     def chat_completion(
         message: str,
-        model: str = "gpt-4o-mini",
+        model: str = "gpt-6-luna",
         system_prompt: Optional[str] = None,
     ) -> str:
         """Generate chat completion."""

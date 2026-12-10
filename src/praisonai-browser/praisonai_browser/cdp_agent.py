@@ -108,7 +108,7 @@ class CDPBrowserAgent:
     def __init__(
         self,
         port: int = 9222,
-        model: str = "gpt-4o-mini",
+        model: str = "gpt-6-luna",
         max_steps: int = 15,
         verbose: bool = False,
         max_retries: int = 3,
@@ -1475,7 +1475,7 @@ Respond in this exact JSON format:
 async def run_cdp_only(
     goal: str,
     url: str = "https://www.google.com",
-    model: str = "gpt-4o-mini",
+    model: str = "gpt-6-luna",
     port: int = 9222,
     max_steps: int = 15,
     verbose: bool = False,
@@ -1535,7 +1535,7 @@ async def run_cdp_only(
 async def run_hybrid(
     goal: str,
     url: str = "https://www.google.com",
-    model: str = "gpt-4o-mini",
+    model: str = "gpt-6-luna",
     max_steps: int = 15,
     verbose: bool = False,
     prefer_extension: bool = True,

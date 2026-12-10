@@ -97,11 +97,11 @@ def check_api_keys() -> List[DiagnosticResult]:
     return results
 
 
-def check_api_key_valid(model: str = "gpt-4o-mini") -> DiagnosticResult:
+def check_api_key_valid(model: str = "gpt-6-luna") -> DiagnosticResult:
     """Test if API key for given model is valid by making a minimal call.
     
     Args:
-        model: Model name to test (e.g., "gpt-4o-mini", "gemini/gemini-2.0-flash")
+        model: Model name to test (e.g., "gpt-6-luna", "gemini/gemini-2.0-flash")
     
     Returns:
         DiagnosticResult with validation status
@@ -421,7 +421,7 @@ async def check_extension_loaded(port: int = 9222) -> DiagnosticResult:
 # AGENT / LLM CAPABILITY
 # =============================================================================
 
-async def check_agent_llm(model: str = "gpt-4o-mini") -> DiagnosticResult:
+async def check_agent_llm(model: str = "gpt-6-luna") -> DiagnosticResult:
     """Test agent's LLM capability with a mock observation.
     
     Sends a minimal observation and checks if agent returns valid action.
@@ -559,7 +559,7 @@ def get_environment_info() -> DiagnosticResult:
 async def run_all_diagnostics(
     bridge_port: int = 8765,
     chrome_port: int = 9222,
-    model: str = "gpt-4o-mini",
+    model: str = "gpt-6-luna",
     skip_llm: bool = False,
 ) -> Dict[str, Any]:
     """Run all diagnostic checks and return summary.

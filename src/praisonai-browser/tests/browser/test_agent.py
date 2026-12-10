@@ -13,7 +13,7 @@ class TestBrowserAgent:
         """Test agent initialization with defaults."""
         agent = BrowserAgent()
         
-        assert agent.model == "gpt-4o-mini"
+        assert agent.model == "gpt-6-luna"
         assert agent.max_steps == 20
         assert agent.verbose is False
         assert agent._agent is None  # Lazy initialization

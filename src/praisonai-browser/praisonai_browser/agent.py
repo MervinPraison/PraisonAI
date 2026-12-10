@@ -364,7 +364,7 @@ class BrowserAgent:
     
     def __init__(
         self,
-        model: str = "gpt-4o-mini",
+        model: str = "gpt-6-luna",
         max_steps: int = 20,
         verbose: bool = False,
         session_id: Optional[str] = None,

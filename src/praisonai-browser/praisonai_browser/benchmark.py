@@ -300,7 +300,7 @@ class BrowserBenchmark:
         self,
         engine: str = "cdp",
         port: int = 9222,
-        model: str = "gpt-4o-mini",
+        model: str = "gpt-6-luna",
         verbose: bool = False,
         capture_screenshots: bool = True,
         debug: bool = False,
