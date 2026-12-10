@@ -32,6 +32,14 @@ SUPPORTED_IMAGE_GEN_MODELS = [
 ]
 
 
+def _resolve_image_gen_model(model: str) -> str:
+    """Prefix bare OpenAI ``gpt-image-*`` models with ``openai/`` so LiteLLM
+    resolves the provider even when ``LITELLM_LOCAL_MODEL_COST_MAP=True``."""
+    if "/" not in model and model.lower().startswith("gpt-image"):
+        return f"openai/{model}"
+    return model
+
+
 class ImageHandler(FlagHandler):
     """
     Handler for --image flag (Image Description/Vision).
@@ -314,18 +322,21 @@ class ImageGenerateHandler(FlagHandler):
         # Use provided model or default
         model = llm or DEFAULT_IMAGE_GEN_MODEL
         
-        # Validate model is supported for generation
-        if model not in SUPPORTED_IMAGE_GEN_MODELS:
+        # Validate model is supported for generation (accept optional openai/ prefix)
+        bare_model = model.split("/", 1)[1] if model.startswith("openai/") else model
+        if bare_model not in SUPPORTED_IMAGE_GEN_MODELS:
             return {
                 "error": f"Invalid model: '{model}'. Supported image generation models: {', '.join(SUPPORTED_IMAGE_GEN_MODELS)}"
             }
+        
+        resolved_model = _resolve_image_gen_model(model)
         
         try:
             agent = ImageAgent(
                 name="ImageGenerator",
                 role="Image Generation Assistant",
                 goal="Generate high-quality images from text descriptions",
-                llm=model
+                llm=resolved_model
             )
             
             result = agent.chat(prompt)

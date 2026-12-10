@@ -143,7 +143,13 @@ class CapabilitiesHandler:
         parser.add_argument("prompt", help="Text description of the image")
         parser.add_argument("--model", "-m", default="gpt-image-2.5-flare", help="Model to use")
         parser.add_argument("--size", "-s", default="1024x1024", help="Image size")
-        parser.add_argument("--quality", "-q", default="standard", choices=["standard", "hd"])
+        parser.add_argument(
+            "--quality",
+            "-q",
+            default=None,
+            choices=["auto", "low", "medium", "high", "standard", "hd"],
+            help="Image quality",
+        )
         parser.add_argument("--output", "-o", default="output.png", help="Output file path")
         parser.add_argument("--n", type=int, default=1, help="Number of images")
         
@@ -153,13 +159,15 @@ class CapabilitiesHandler:
             return 1
         image_generate = _cap("images", "image_generate")
         try:
-            results = image_generate(
-                prompt=parsed.prompt,
-                model=parsed.model,
-                size=parsed.size,
-                quality=parsed.quality,
-                n=parsed.n,
-            )
+            gen_kwargs = {
+                "prompt": parsed.prompt,
+                "model": parsed.model,
+                "size": parsed.size,
+                "n": parsed.n,
+            }
+            if parsed.quality is not None:
+                gen_kwargs["quality"] = parsed.quality
+            results = image_generate(**gen_kwargs)
             
             for i, result in enumerate(results):
                 output_path = parsed.output if len(results) == 1 else f"{parsed.output.rsplit('.', 1)[0]}_{i}.{parsed.output.rsplit('.', 1)[1]}"
