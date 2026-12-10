@@ -732,6 +732,141 @@ def save_mcp(servers: list) -> None:
     _replace_with_retry(tmp, MCP_PATH)
 
 
+# --- remote MCP connectors ------------------------------------------------------
+# The catalog, OAuth flow and handshake probe are the ones `praisonai connectors`
+# uses (praisonai_mcp + praisonaiagents.mcp), imported lazily so an install
+# without praisonai-mcp still starts. Tokens live in the CLI's MCPAuthStorage,
+# so authenticating here or in a terminal is the same sign-in; no reply carries
+# a token. A remote URL only enters mcp.json from the bundled catalog.
+CONNECTORS_HINT = "Remote connectors need praisonai-mcp: pip install praisonai-mcp"
+_CONNECTOR_STATE: dict = {}
+_CONNECTOR_LOCK = threading.Lock()
+
+
+def connector_catalog() -> list:
+    from praisonai_mcp.connect.connectors_catalog import list_connectors
+    return [{"id": e.id, "label": e.label, "url": e.url, "oauth": e.oauth,
+             "docs_url": e.docs_url} for e in list_connectors()]
+
+
+def add_connector(connector_id: str) -> dict:
+    from praisonai_mcp.connect.connectors_catalog import get_connector
+    entry = get_connector(connector_id)
+    if entry is None:
+        raise ValueError(f"unknown connector: {connector_id}")
+    row = {"name": entry.id, "label": entry.label, "url": entry.url,
+           "oauth": entry.oauth, "enabled": True}
+    save_mcp([x for x in load_mcp() if x.get("name") != entry.id] + [row])
+    with _CONNECTOR_LOCK:
+        _CONNECTOR_STATE.pop(entry.id, None)
+    return row
+
+
+def _remote_connector(name: str) -> dict:
+    for row in load_mcp():
+        if row.get("name") == name and row.get("url"):
+            return row
+    raise KeyError(f"no such remote connector: {name}")
+
+
+def _oauth_provider(row: dict, open_browser: bool = False):
+    from praisonaiagents.mcp.oauth_provider import MCPOAuthProvider
+    return MCPOAuthProvider(mcp_name=row["name"], server_url=row["url"],
+                            open_browser=open_browser)
+
+
+def _connector_token(row: dict):
+    """The stored bearer for `row`, or None. Never leaves the engine."""
+    if not row.get("oauth"):
+        return None
+    try:
+        return _oauth_provider(row).get_valid_token()
+    except Exception as exc:  # noqa: BLE001 - absent storage reads as signed out
+        logging.getLogger(__name__).debug("connector token lookup failed: %s", exc)
+        return None
+
+
+def _set_connector_state(name: str, **values) -> dict:
+    with _CONNECTOR_LOCK:
+        state = _CONNECTOR_STATE.setdefault(name, {})
+        state.update(values)
+        return dict(state)
+
+
+def check_connector(name: str, timeout: float = 20.0) -> dict:
+    """Real initialize + tools/list against the connector; records the result."""
+    row = _remote_connector(name)
+    from praisonai_mcp.connect import probe
+    from praisonai_mcp.connect.catalog import ServerSpec
+    token = _connector_token(row)
+    result = probe.verify(ServerSpec(name=name, url=row["url"]), timeout=timeout,
+                          headers={"Authorization": f"Bearer {token}"} if token else None)
+    return _set_connector_state(
+        name, health="ok" if result.ok else "error",
+        tools=result.tools if result.ok else 0,
+        health_error="" if result.ok else (result.error or "handshake failed")[:300],
+        checked_at=int(time.time()))
+
+
+def start_connector_auth(name: str) -> dict:
+    """Run the CLI's PKCE loopback flow in the background, then test."""
+    row = _remote_connector(name)
+    if not row.get("oauth"):
+        raise ValueError(f"{name} does not use OAuth")
+    with _CONNECTOR_LOCK:
+        state = _CONNECTOR_STATE.setdefault(name, {})
+        if state.get("auth") == "pending":
+            return dict(state)
+        state.update(auth="pending", auth_error="")
+        snapshot = dict(state)
+
+    def run() -> None:
+        try:
+            token = _oauth_provider(row, open_browser=True).ensure_authenticated(
+                timeout=30.0, callback_timeout=300.0)
+            if not token:
+                raise RuntimeError("authentication returned no token")
+            _set_connector_state(name, auth="ok", auth_error="")
+            check_connector(name)
+            outcome = "ok"
+        except Exception as exc:  # noqa: BLE001 - reported to the UI, not raised
+            _set_connector_state(name, auth="error",
+                                 auth_error=(str(exc) or type(exc).__name__)[:300])
+            outcome = "error"
+        _LOG.append(f"[connectors] auth {name}: {outcome}")
+
+    threading.Thread(target=run, daemon=True, name=f"mcp-auth-{name}").start()
+    return snapshot
+
+
+def connector_status() -> list:
+    """Remote connectors with auth and health; `connected` needs a passing tools/list."""
+    out = []
+    for row in load_mcp():
+        if not row.get("url"):
+            continue
+        with _CONNECTOR_LOCK:
+            st = dict(_CONNECTOR_STATE.get(row["name"], {}))
+        authed = bool(_connector_token(row)) if row.get("oauth") else None
+        if st.get("auth") == "pending":
+            state = "authenticating"
+        elif row.get("oauth") and not authed:
+            state = "needs_auth"
+        elif st.get("health") == "ok":
+            state = "connected"
+        elif st.get("health") == "error" or st.get("auth") == "error":
+            state = "needs_attention"
+        else:
+            state = "untested"
+        out.append({"name": row["name"], "label": row.get("label") or row["name"],
+                    "url": row["url"], "oauth": bool(row.get("oauth")),
+                    "enabled": bool(row.get("enabled", True)),
+                    "authenticated": authed, "state": state,
+                    "tools": st.get("tools", 0), "checked_at": st.get("checked_at"),
+                    "error": st.get("auth_error") or st.get("health_error") or ""})
+    return out
+
+
 # --- Connect hub ------------------------------------------------------------
 class ConnectUnavailable(RuntimeError):
     """The engine's MCP package cannot provide the Connect catalog."""
@@ -2498,6 +2633,15 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/mcp":
             self._json({"servers": load_mcp()})
             return
+        if self.path in ("/connectors/catalog", "/connectors/status"):
+            try:
+                if self.path == "/connectors/catalog":
+                    self._json({"ok": True, "connectors": connector_catalog()})
+                else:
+                    self._json({"ok": True, "connectors": connector_status()})
+            except ImportError:
+                self._json({"ok": False, "error": CONNECTORS_HINT}, 503)
+            return
         if route == "/connect/clients":
             try:
                 self._json({"ok": True, "clients": connect_clients()})
@@ -2903,6 +3047,26 @@ class Handler(BaseHTTPRequestHandler):
                 return
             save_mcp(servers)
             self._json({"ok": True, "servers": servers})
+            return
+
+        if route in ("/connectors/add", "/connectors/auth", "/connectors/test"):
+            payload = self._body()
+            try:
+                if route == "/connectors/add":
+                    self._json({"ok": True, "server": add_connector(
+                        str(payload.get("id") or ""))})
+                elif route == "/connectors/auth":
+                    self._json({"ok": True, "state": start_connector_auth(
+                        str(payload.get("name") or ""))}, 202)
+                else:
+                    self._json({"ok": True, "state": check_connector(
+                        str(payload.get("name") or ""))})
+            except ImportError:
+                self._json({"ok": False, "error": CONNECTORS_HINT}, 503)
+            except KeyError as exc:
+                self._json({"ok": False, "error": str(exc.args[0])}, 404)
+            except ValueError as exc:
+                self._json({"ok": False, "error": str(exc)}, 400)
             return
 
         if self.path.startswith("/version/"):
