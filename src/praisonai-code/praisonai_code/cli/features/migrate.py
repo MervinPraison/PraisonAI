@@ -608,7 +608,7 @@ class CodeConverter:
         # Convert Agno-specific patterns
         agno_replacements = [
             # Convert model parameter to llm
-            (r'model\s*=\s*Gemini\s*\([^)]*\)', 'llm="gemini/gemini-2.0-flash"'),
+            (r'model\s*=\s*Gemini\s*\([^)]*\)', 'llm="gemini/gemini-3.8-flash"'),
             (r'model\s*=\s*OpenAI\s*\([^)]*\)', 'llm="gpt-4o-mini"'),
             # Convert members to agents
             (r'\bmembers\s*=', 'agents='),

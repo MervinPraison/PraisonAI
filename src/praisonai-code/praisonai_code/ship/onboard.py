@@ -20,8 +20,8 @@ from praisonai_code.ship.review import EFFORTS, normalize_effort
 _MODEL_SAFE_RE = re.compile(r"^[A-Za-z0-9._:/@-]{1,128}$")
 _PROVIDER_DEFAULTS: Tuple[Tuple[str, str], ...] = (
     ("OPENAI_API_KEY", "gpt-4o-mini"),
-    ("ANTHROPIC_API_KEY", "claude-sonnet-4-6"),
-    ("GEMINI_API_KEY", "gemini/gemini-2.5-flash"),
+    ("ANTHROPIC_API_KEY", "claude-sonnet-5-5"),
+    ("GEMINI_API_KEY", "gemini/gemini-3.8-flash"),
     ("OPENROUTER_API_KEY", "openrouter/openai/gpt-4o-mini"),
 )
 _API_KEY_VARS: Tuple[str, ...] = tuple(k for k, _ in _PROVIDER_DEFAULTS)
