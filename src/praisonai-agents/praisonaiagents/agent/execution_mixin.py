@@ -333,13 +333,49 @@ class ExecutionMixin:
                 stream_requested = sys.stdout.isatty()
         
         kwargs['stream'] = stream_requested
-        result = await self._aexecute_run_prompt(prompt, **kwargs)
-        # Same as start(): write output_file if configured, off the event loop
-        if result and self._output_file:
-            await asyncio.to_thread(self._save_output_to_file, str(result))
+        save_output = bool(getattr(self, "_output_file", None))
+        return await self._aexecute_run_prompt(prompt, save_output, **kwargs)
+
+    async def _aexecute_run_prompt(self, prompt, save_output=False, /, **kwargs):
+        # Managed backends save inside their delegation path.
+        save_session = (
+            bool(getattr(self, "auto_save", None))
+            and getattr(self, "backend", None) is None
+            and not self._is_ephemeral()
+        )
+        if save_session or save_output:
+            return await self._aexecute_run_with_saves(prompt, save_session, save_output, **kwargs)
+        return await self._aexecute_chat_or_plan(prompt, **kwargs)
+
+    @serial_aturn
+    async def _aexecute_run_with_saves(self, prompt, save_session, save_output, /, **kwargs):
+        result = await self._aexecute_chat_or_plan(prompt, **kwargs)
+        output = str(result) if save_output and result else None
+        if not save_session and output is None:
+            return result
+
+        def persist():
+            if save_session:
+                self._auto_save_session()
+            if output is not None:
+                self._save_output_to_file(output)
+
+        # Keep the turn locked until the worker finishes reading history and writing.
+        # Cancelling to_thread only cancels the await, so drain the worker on cancellation.
+        pending = asyncio.create_task(asyncio.to_thread(persist))
+        try:
+            await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            while not pending.done():
+                try:
+                    await asyncio.shield(pending)
+                except asyncio.CancelledError:
+                    continue
+            pending.result()
+            raise
         return result
 
-    async def _aexecute_run_prompt(self, prompt, **kwargs):
+    async def _aexecute_chat_or_plan(self, prompt, **kwargs):
         # Initial async parity covers planning with the Agent's native model.
         if (
             self.planning
@@ -350,13 +386,8 @@ class ExecutionMixin:
             and not self.planning_tools
             and getattr(self._planning_config, "llm", None) in (None, "", self.llm)
         ):
-            result = await self._astart_with_planning(prompt, **kwargs)
-        else:
-            result = await self.achat(prompt, **kwargs)
-        # Managed backends save inside their delegation path.
-        if self.auto_save and getattr(self, "backend", None) is None and not self._is_ephemeral():
-            await asyncio.to_thread(self._auto_save_session)
-        return result
+            return await self._astart_with_planning(prompt, **kwargs)
+        return await self.achat(prompt, **kwargs)
 
     @staticmethod
     def _caller_mode_timeout_result(start_time, started_at):
