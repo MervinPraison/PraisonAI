@@ -40,7 +40,7 @@ export class ImageAgent {
   constructor(config: ImageAgentConfig = {}) {
     this.name = config.name || `ImageAgent_${Math.random().toString(36).substr(2, 9)}`;
     this.llmModel = config.llm || 'openai/gpt-4o-mini';
-    this.imageModel = config.imageModel || 'dall-e-3';
+    this.imageModel = config.imageModel || 'gpt-image-2.5-flare';
     this.verbose = config.verbose ?? false;
   }
 
