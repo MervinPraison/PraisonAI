@@ -435,10 +435,37 @@ def _print_resolved_config(config_path, overrides, remote_overrides=None):
         get_output_controller().print_error("Bad reward_funcs", remediation=str(exc))
         raise typer.Exit(1) from exc
 
+    for problem in _task_import_problems(resolved):
+        typer.echo(f"Warning: {problem}", err=True)
+
     typer.echo(yaml.safe_dump(resolved, sort_keys=True, default_flow_style=False).rstrip())
     if overrides:
         typer.echo(f"\n# {len(overrides)} value(s) came from flags: "
                    f"{', '.join(sorted(overrides))}")
+
+
+def _task_import_problems(resolved):
+    """Why the task's declared libraries cannot import here, if they cannot.
+
+    An installed library can still fail to import (a torch the rest of the
+    environment pins, issue #7342); the preview says so before any GPU time.
+    """
+    import importlib
+
+    from praisonai_train.train import tasks
+    from praisonai_train.train._st_common import missing_dependency
+
+    if resolved.get("remote"):
+        return []  # the libraries that matter are on the remote host
+    spec = tasks.spec_for(resolved.get("task"))
+    problems = []
+    for module in (spec.imports if spec else ()):
+        try:
+            importlib.import_module(module)
+        except (ImportError, AttributeError, RuntimeError) as exc:
+            hint = f"pip install 'praisonai-train[{spec.extra}]'"
+            problems.append(str(missing_dependency(module, hint, exc)))
+    return problems
 
 
 def _check_reward_funcs(resolved):
