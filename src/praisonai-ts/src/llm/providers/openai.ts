@@ -5,7 +5,12 @@
 import OpenAI from 'openai';
 import type { ChatCompletionMessageParam, ChatCompletionTool } from 'openai/resources/chat/completions';
 import { buildOpenAIClientOptions, resolveOpenAIApiKey } from '../openaiClientOptions';
-import { openaiSamplingParams, openaiTokenLimitParam } from '../openai';
+import {
+  openaiSamplingParams,
+  openaiTokenLimitParam,
+  isUnverifiedStreamError,
+  warnUnverifiedStreamFallback,
+} from '../openai';
 import { BaseProvider } from './base';
 import type {
   ProviderConfig,
@@ -23,6 +28,7 @@ import type {
 export class OpenAIProvider extends BaseProvider {
   readonly providerId = 'openai';
   private client: OpenAI;
+  private unverifiedStreamWarned = new Set<string>();
 
   constructor(modelId: string, config: ProviderConfig = {}) {
     super(modelId, config);
@@ -101,20 +107,37 @@ export class OpenAIProvider extends BaseProvider {
     return {
       async *[Symbol.asyncIterator]() {
         const tools = options.tools ? self.formatTools(options.tools) : undefined;
-        const stream = await self.client.chat.completions.create({
-          model: self.modelId,
-          messages: self.formatMessages(options.messages),
-          ...openaiSamplingParams(self.modelId, options.temperature ?? 0.7, Boolean(tools?.length)),
-          ...openaiTokenLimitParam(self.modelId, options.maxTokens),
-          tools,
-          tool_choice: options.toolChoice as any,
-          stop: options.stop,
-          stream: true,
-          // OpenAI-compatible endpoints may reject this optional field.
-          stream_options: self.client.baseURL?.replace(/\/+$/, '') === 'https://api.openai.com/v1'
-            ? { include_usage: true }
-            : undefined,
-        }, { signal: options.signal });
+        let stream: AsyncIterable<OpenAI.Chat.Completions.ChatCompletionChunk>;
+        try {
+          stream = await self.client.chat.completions.create({
+            model: self.modelId,
+            messages: self.formatMessages(options.messages),
+            ...openaiSamplingParams(self.modelId, options.temperature ?? 0.7, Boolean(tools?.length)),
+            ...openaiTokenLimitParam(self.modelId, options.maxTokens),
+            tools,
+            tool_choice: options.toolChoice as any,
+            stop: options.stop,
+            stream: true,
+            // OpenAI-compatible endpoints may reject this optional field.
+            stream_options: self.client.baseURL?.replace(/\/+$/, '') === 'https://api.openai.com/v1'
+              ? { include_usage: true }
+              : undefined,
+          }, { signal: options.signal });
+        } catch (err) {
+          if (!isUnverifiedStreamError(err)) throw err;
+          await warnUnverifiedStreamFallback(self.modelId, self.unverifiedStreamWarned);
+          const result = await self.generateText(options);
+          if (result.text && options.onToken) {
+            options.onToken(result.text);
+          }
+          yield {
+            ...(result.text ? { text: result.text } : {}),
+            toolCalls: result.toolCalls && result.toolCalls.length > 0 ? result.toolCalls : undefined,
+            usage: result.usage,
+            finishReason: result.finishReason,
+          };
+          return;
+        }
 
         const toolCalls: ToolCall[] = [];
         const indexedCalls = new Map<number, ToolCall>();
