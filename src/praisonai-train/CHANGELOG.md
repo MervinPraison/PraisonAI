@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### New
+- `praisonai-train serve --engine vllm|sglang MODEL --lora name=path ...` serves a base or merged model with LoRA adapters through vLLM (`vllm serve --enable-lora --lora-modules`) or SGLang (`--enable-lora --lora-paths`). `--max-lora-rank` is read from each adapter's `adapter_config.json` (rounded up to a rank vLLM accepts); an adapter whose base model differs is refused (`--skip-base-check` overrides). Also `--port`, `--gpu-memory-utilization`, `--host`, `--extra-arg`, and `--dry-run` (prints the exact command). A missing engine stops with the install command (`pip install "praisonai-train[vllm]"` / `[sglang]`); the engines are never imported. The default `--engine llamacpp` is unchanged.
+- LoRA hot-swap on a running server: `praisonai-train serve lora load|unload --url URL --name N [--path P] [--engine vllm|sglang]`. Start the server with `--allow-hot-swap` (vLLM: sets `VLLM_ALLOW_RUNTIME_LORA_UPDATING=True`; SGLang: needs `SGLANG_ADMIN_API_KEY` in both shells).
+
 ## 0.2.16 (10 Dec 2026)
 
 ### Changes
