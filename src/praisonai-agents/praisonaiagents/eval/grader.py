@@ -21,32 +21,15 @@ logger = get_logger(__name__)
 
 
 def _normalize_litellm_params(params: Dict[str, Any]) -> Dict[str, Any]:
-    """Normalize litellm completion kwargs for gpt-6-luna and reasoning models."""
-    from ..llm.model_capabilities import is_gpt6_luna_model, is_reasoning_model
+    """Normalize litellm completion kwargs via the shared Chat Completions helper."""
+    from ..llm.openai_client import _normalize_chat_params
 
-    model = params.get("model") or ""
-    if is_gpt6_luna_model(model):
-        effort = params.get("reasoning_effort")
-        has_non_default_sampling = (
-            ("temperature" in params and params["temperature"] != 1.0)
-            or ("top_p" in params and params["top_p"] is not None and params["top_p"] != 1.0)
-        )
-        if (bool(params.get("tools")) or has_non_default_sampling) and (
-            effort is None or effort == "none"
-        ):
-            params["reasoning_effort"] = "none"
-        if "max_tokens" in params:
-            params.setdefault("max_completion_tokens", params.pop("max_tokens"))
-        if "reasoning_effort" in params:
-            allowed = list(params.get("allowed_openai_params") or [])
-            if "reasoning_effort" not in allowed:
-                allowed.append("reasoning_effort")
-            params["allowed_openai_params"] = allowed
-    elif is_reasoning_model(model):
-        if "max_tokens" in params:
-            params.setdefault("max_completion_tokens", params.pop("max_tokens"))
-        params.pop("temperature", None)
-        params.pop("top_p", None)
+    _normalize_chat_params(params)
+    if "reasoning_effort" in params:
+        allowed = list(params.get("allowed_openai_params") or [])
+        if "reasoning_effort" not in allowed:
+            allowed.append("reasoning_effort")
+        params["allowed_openai_params"] = allowed
     return params
 
 # Tolerant matcher for judge field labels. Handles markdown bolding (**SCORE:**),

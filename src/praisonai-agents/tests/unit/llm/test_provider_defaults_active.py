@@ -303,3 +303,21 @@ def test_context_optimizer_and_lite_normalize_gpt6_luna(monkeypatch):
     assert "max_tokens" not in captured_lite
     assert captured_lite["temperature"] == 0.2
     assert captured_lite["reasoning_effort"] == "none"
+
+
+def test_normalize_litellm_params_matches_chat_params_for_luna():
+    from praisonaiagents.eval.grader import _normalize_litellm_params
+    from praisonaiagents.llm.openai_client import _normalize_chat_params
+
+    for raw in (
+        {"model": "gpt-6-luna", "temperature": 1.0, "max_tokens": 500},
+        {"model": "gpt-6-luna", "temperature": 0.1, "max_tokens": 500},
+        {"model": "gpt-6-luna", "temperature": 0.2, "reasoning_effort": "medium", "max_tokens": 200},
+    ):
+        chat_out = _normalize_chat_params(dict(raw))
+        litellm_out = _normalize_litellm_params(dict(raw))
+        expected_allowed = ["reasoning_effort"] if "reasoning_effort" in chat_out else None
+        assert litellm_out.get("allowed_openai_params") == expected_allowed
+        comparable = {k: v for k, v in litellm_out.items() if k != "allowed_openai_params"}
+        assert comparable == chat_out
+
