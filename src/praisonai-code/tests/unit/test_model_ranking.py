@@ -157,3 +157,121 @@ def test_cache_dir_is_canonical_home(monkeypatch, tmp_path):
     cat = ModelCatalogue()
     assert ".praison/cache" not in str(cat.cache_dir)
     assert ".praisonai" in str(cat.cache_dir)
+
+
+def test_fallback_models_contain_active_models_only():
+    from praisonai_code.llm.catalogue import FALLBACK_MODELS, PROVIDER_ENV_CATALOGUE
+
+    ids = {m.id for m in FALLBACK_MODELS}
+    assert {
+        "gpt-6.2-sol",
+        "gpt-6.1-terra",
+        "gpt-6-luna",
+        "claude-sonnet-5-5",
+        "claude-haiku-4-5-20251001",
+        "claude-opus-5-5",
+        "gemini-3.8-flash",
+        "gemini-3.5-flash-lite",
+    }.issubset(ids)
+    retired = {
+        "gpt-4o",
+        "gpt-4o-mini",
+        "gpt-3.5-turbo",
+        "o1",
+        "o1-mini",
+        "claude-3-5-sonnet-latest",
+        "claude-3-5-haiku-latest",
+        "claude-3-opus-latest",
+        "gemini-1.5-pro",
+        "gemini-1.5-flash",
+        "gemini-2.0-flash-exp",
+    }
+    assert ids.isdisjoint(retired)
+    assert PROVIDER_ENV_CATALOGUE["openai"][1] == "gpt-4o-mini"
+    assert PROVIDER_ENV_CATALOGUE["anthropic"][1] == "anthropic/claude-sonnet-5-5"
+    assert PROVIDER_ENV_CATALOGUE["gemini"][1] == "gemini/gemini-3.8-flash"
+    assert PROVIDER_ENV_CATALOGUE["google"][1] == "google/gemini-3.8-flash"
+
+
+def test_best_available_ranks_sol_and_terra_above_luna():
+    cat = _catalogue_with([
+        ModelInfo(id="gpt-6-luna", provider="openai", max_context=400000,
+                  supports_tools=True, supports_vision=True),
+        ModelInfo(id="gpt-6.1-terra", provider="openai", max_context=400000,
+                  supports_tools=True, supports_vision=True, supports_reasoning=True),
+        ModelInfo(id="gpt-6.2-sol", provider="openai", max_context=400000,
+                  supports_tools=True, supports_vision=True, supports_reasoning=True),
+    ])
+    ranked_ids = [m.id for m in cat.rank_models(provider="openai")]
+    assert ranked_ids[-1] == "gpt-6-luna"
+    assert cat.best_available("openai") in {"gpt-6.2-sol", "gpt-6.1-terra"}
+
+
+def test_deprecated_models_rank_below_active_models_even_with_larger_context():
+    openai_cat = _catalogue_with([
+        ModelInfo(id="gpt-4.1", provider="openai", max_context=1000000,
+                  supports_tools=True, supports_vision=True, supports_reasoning=True),
+        ModelInfo(id="gpt-4o", provider="openai", max_context=128000,
+                  supports_tools=True, supports_vision=True, supports_reasoning=True),
+        ModelInfo(id="gpt-5", provider="openai", max_context=400000,
+                  supports_tools=True, supports_vision=True, supports_reasoning=True),
+        ModelInfo(id="gpt-5-mini", provider="openai", max_context=400000,
+                  supports_tools=True),
+        ModelInfo(id="gpt-5-nano", provider="openai", max_context=400000,
+                  supports_tools=True),
+        ModelInfo(id="o3", provider="openai", max_context=200000,
+                  supports_tools=True, supports_reasoning=True),
+        ModelInfo(id="gpt-6.2-sol", provider="openai", max_context=400000,
+                  supports_tools=True, supports_vision=True, supports_reasoning=True),
+    ])
+    assert openai_cat.best_available("openai") == "gpt-6.2-sol"
+
+    anthropic_cat = _catalogue_with([
+        ModelInfo(id="claude-3-5-sonnet-latest", provider="anthropic", max_context=200000,
+                  supports_tools=True, supports_vision=True, supports_reasoning=True),
+        ModelInfo(id="claude-sonnet-4-20250514", provider="anthropic", max_context=200000,
+                  supports_tools=True, supports_vision=True, supports_reasoning=True),
+        ModelInfo(id="claude-sonnet-5-5", provider="anthropic", max_context=200000,
+                  supports_tools=True, supports_vision=True, supports_reasoning=True),
+    ])
+    assert anthropic_cat.best_available("anthropic") == "claude-sonnet-5-5"
+
+    google_cat = _catalogue_with([
+        ModelInfo(id="gemini-1.5-pro", provider="google", max_context=2000000,
+                  supports_tools=True, supports_vision=True, supports_reasoning=True),
+        ModelInfo(id="gemini-2.0-flash", provider="google", max_context=1000000,
+                  supports_tools=True, supports_vision=True, supports_reasoning=True),
+        ModelInfo(id="gemini-3.8-flash", provider="google", max_context=1048576,
+                  supports_tools=True, supports_vision=True, supports_reasoning=True),
+    ])
+    assert google_cat.best_available("google") == "gemini-3.8-flash"
+
+
+def test_load_from_litellm_prefers_metadata_and_falls_back_to_modern_heuristics(monkeypatch, tmp_path):
+    import sys
+    import types
+
+    fake_litellm = types.ModuleType("litellm")
+    fake_litellm.model_list = ["gpt-6.2-sol", "claude-sonnet-5-5", "gemini-3.8-flash", "custom-explicit"]
+    fake_litellm.model_cost = {
+        "custom-explicit": {
+            "supports_function_calling": False,
+            "supports_vision": True,
+            "supports_reasoning": True,
+            "max_input_tokens": 64000,
+        },
+        "gpt-6.2-sol": {"max_input_tokens": 400000},
+        "claude-sonnet-5-5": {"max_input_tokens": 200000},
+        "gemini-3.8-flash": {"max_input_tokens": 1048576},
+    }
+    monkeypatch.setitem(sys.modules, "litellm", fake_litellm)
+
+    cat = ModelCatalogue(cache_dir=tmp_path)
+    loaded = {m.id: m for m in cat._load_from_litellm()}
+    assert loaded["custom-explicit"].supports_tools is False
+    assert loaded["custom-explicit"].supports_vision is True
+    assert loaded["custom-explicit"].supports_reasoning is True
+    for mid in ("gpt-6.2-sol", "claude-sonnet-5-5", "gemini-3.8-flash"):
+        assert loaded[mid].supports_tools is True
+        assert loaded[mid].supports_vision is True
+        assert loaded[mid].supports_reasoning is True
