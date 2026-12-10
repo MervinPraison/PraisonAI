@@ -166,6 +166,7 @@ class ConnectRoutesWithFakeHelpers(_Http):
         self.assertEqual(status, 200)
         self.assertTrue(body["ok"])
         self.assertEqual([c["id"] for c in body["clients"]], ["cursor"])
+        self.assertFalse(self.cfg.parent.exists())
 
     def test_install_without_confirm_writes_nothing(self):
         status, body = self.call("POST", "/connect/install", {"client": "cursor"})
@@ -261,7 +262,7 @@ class ConnectWithoutPraisonaiMcp(_Http):
             status, body = self.call(method, path, {"client": "cursor"}
                                      if method == "POST" else None)
             self.assertEqual(status, 503, path)
-            self.assertIn("praisonai-mcp", body["error"])
+            self.assertIn("praisonai-mcp>=0.2.11", body["error"])
 
 
 def _real_mcp_available() -> bool:
@@ -282,7 +283,10 @@ class ConnectWithRealHelpers(_Http):
 
     def test_catalog_count_matches_the_cli(self):
         from praisonai_mcp.cli.commands import connect as cli
-        _, body = self.call("GET", "/connect/clients")
+        status, body = self.call("GET", "/connect/clients")
+        self.assertEqual(status, 200)
+        self.assertTrue(body["ok"])
+        self.assertFalse((self.home / ".cursor").exists())
         self.assertEqual(len(body["clients"]), len(cli.status_rows(self.home)))
         self.assertGreaterEqual(len(body["clients"]), 3)
 

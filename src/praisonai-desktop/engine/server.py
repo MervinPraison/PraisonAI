@@ -749,7 +749,9 @@ def _connect_api():
         from praisonai_mcp.connect import catalog, config_io, probe
     except ImportError as exc:
         raise ConnectUnavailable(
-            "Connect needs praisonai-mcp: pip install praisonai-mcp") from exc
+            "Connect needs praisonai-mcp>=0.2.11 in the Desktop engine's Python environment. "
+            "Update that environment or use praisonai connect in your CLI installation."
+        ) from exc
     return cli, catalog, config_io, probe
 
 
