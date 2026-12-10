@@ -43,6 +43,10 @@ function makeFetch(calls) {
       : u.includes('/chats/') ? { id: 'c1', title: 'Hi', messages: [
           { role: 'user', content: 'hi' }, { role: 'assistant', content: '**hello**' }] }
       : u.includes('/chats')  ? { chats: [{ id: 'c1', title: 'Hi', updated: 1, count: 2, project: '' }] }
+      : u.includes('/workspace/list') ? { ok: true, path: '', entries: [
+          { name: 'README.md', path: 'README.md', dir: false }] }
+      : u.includes('/workspace/preview') ? { ok: true, text: '<b>example</b>' }
+      : u.includes('/workspace') ? { ok: true, root: '/project' }
       : u.includes('/logs')   ? { lines: ['12:00:00  turn start'] }
       : u.includes('/search') ? { hits: [{ id: 'c1', title: 'Hi', snippet: 'hi' }] }
       : u.includes('/mcp')    ? { servers: [{ name: 'fs', command: 'npx x', enabled: false }] }
@@ -108,6 +112,24 @@ test('Sidebar toggle hides and restores the sidebar', async () => {
   assert.notEqual(side.classList.contains('hidden'), before, 'toggle did nothing');
   click(doc.getElementById('toggle'));
   assert.equal(side.classList.contains('hidden'), before, 'toggle not reversible');
+});
+
+test('workspace previews a file as text and inserts the selected preview', async (t) => {
+  const { doc, window, calls } = await boot();
+  t.after(() => window.close());
+  click(doc.getElementById('wsToggle'));
+  await settle();
+  const file = doc.querySelector('#wsTree [role="treeitem"]');
+  assert.equal(file.textContent.trim(), 'README.md');
+  click(file);
+  await settle();
+  const preview = doc.getElementById('wsPreview');
+  assert.equal(preview.textContent, '<b>example</b>');
+  assert.equal(preview.children.length, 0);
+  window.getSelection().selectAllChildren(preview);
+  click(doc.getElementById('wsInsert'));
+  assert.ok(doc.getElementById('p').value.includes('<b>example</b>'));
+  assert.ok(calls.includes('GET /workspace/preview?path=README.md'));
 });
 
 test('Tools button toggles its own state', async () => {

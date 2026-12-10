@@ -1,11 +1,6 @@
 """The workspace pane: one folder the user opened, read-only, beside the chat.
 
-What is pinned here is the boundary, not the layout: nothing is reachable
-before a folder is opened, no path escapes that folder (``..``, absolute
-paths, a sibling sharing its prefix, a symlink), previews keep read_file's
-200 KB cap, and the command runner is off until the user turns it on, has no
-shell, is bounded in time and output, and never sees the provider keys this
-engine exported.
+Verify folder selection, path containment and bounded text previews.
 
 The shared ``resolve_inside`` helper from praisonaiagents is the one under
 test. CI runs this file with a bare interpreter, so when the package cannot be
@@ -17,7 +12,6 @@ import importlib.util
 import json
 import os
 import pathlib
-import shutil
 import sys
 import tempfile
 import threading
@@ -26,16 +20,11 @@ import unittest
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-_HOME = tempfile.mkdtemp(prefix="praison-workspace-test-")
-os.environ["PRAISONAI_DESKTOP_HOME"] = _HOME
-os.environ.setdefault("PRAISONAI_KEYCHAIN_SERVICE", "ai.praison.desktop.test")
-
 import server                                            # noqa: E402
-
-_STUBBED = []
 
 
 def _ensure_path_safety():
@@ -49,34 +38,21 @@ def _ensure_path_safety():
     target = src / "praisonaiagents" / "tools" / "path_safety.py" if src else None
     if target is None or not target.is_file():
         raise unittest.SkipTest("praisonaiagents path_safety is not available")
-    for name in [k for k in sys.modules if k.startswith("praisonaiagents")]:
-        sys.modules.pop(name, None)
+    modules = {}
     for name in ("praisonaiagents", "praisonaiagents.tools"):
         pkg = types.ModuleType(name)
         pkg.__path__ = []
-        sys.modules[name] = pkg
-        _STUBBED.append(name)
+        modules[name] = pkg
     spec = importlib.util.spec_from_file_location(
         "praisonaiagents.tools.path_safety", target)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    sys.modules["praisonaiagents.tools.path_safety"] = mod
-    _STUBBED.append("praisonaiagents.tools.path_safety")
+    modules[spec.name] = mod
+    unittest.enterModuleContext(patch.dict(sys.modules, modules))
 
 
 def setUpModule():
     _ensure_path_safety()
-
-
-def tearDownModule():
-    for name in _STUBBED:
-        sys.modules.pop(name, None)
-    shutil.rmtree(_HOME, ignore_errors=True)
-
-
-def _py(code: str) -> str:
-    """A command line running `code` with this interpreter, on any platform."""
-    return f'"{sys.executable}" -c "{code}"'
 
 
 class WorkspacePane(unittest.TestCase):
@@ -93,11 +69,8 @@ class WorkspacePane(unittest.TestCase):
         cls.server.server_close()
 
     def setUp(self):
-        try:
-            server.WORKSPACE_PATH.unlink()
-        except FileNotFoundError:
-            pass
-        self.base = pathlib.Path(tempfile.mkdtemp(prefix="ws-", dir=_HOME)).resolve()
+        self.base = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch.object(server, "WORKSPACE_PATH", self.base / "workspace.json"))
         self.root = self.base / "proj"
         (self.root / "src").mkdir(parents=True)
         # Bytes, so Windows newline translation cannot change what is read back.
@@ -106,9 +79,6 @@ class WorkspacePane(unittest.TestCase):
         (self.base / "secret.txt").write_text("outside", encoding="utf-8")
         (self.base / "proj-evil").mkdir()
         (self.base / "proj-evil" / "x.txt").write_text("sibling", encoding="utf-8")
-
-    def tearDown(self):
-        shutil.rmtree(self.base, ignore_errors=True)
 
     # -- helpers ---------------------------------------------------------
 
@@ -129,9 +99,8 @@ class WorkspacePane(unittest.TestCase):
     def _post(self, path, body):
         return self._req("POST", path, body)
 
-    def _open(self, terminal=False):
-        status, data = self._post("/workspace", {"root": str(self.root),
-                                                 "terminal": terminal})
+    def _open(self):
+        status, data = self._post("/workspace", {"root": str(self.root)})
         self.assertEqual(status, 200, data)
         return data
 
@@ -139,7 +108,7 @@ class WorkspacePane(unittest.TestCase):
 
     def test_nothing_is_reachable_before_a_folder_is_opened(self):
         status, data = self._get("/workspace")
-        self.assertEqual((status, data["root"], data["terminal"]), (200, "", False))
+        self.assertEqual((status, data["root"]), (200, ""))
         status, _ = self._get("/workspace/list?path=")
         self.assertEqual(status, 409)
         status, _ = self._get("/workspace/preview?path=README.md")
@@ -154,10 +123,14 @@ class WorkspacePane(unittest.TestCase):
             self.assertEqual(status, 400, f"{bad!r} was accepted: {data}")
         self.assertEqual(server.load_workspace()["root"], "")
 
-    def test_terminal_flag_needs_a_real_true(self):
+    def test_older_state_keeps_only_the_open_folder(self):
+        server.WORKSPACE_PATH.write_text(
+            json.dumps({"root": str(self.root), "terminal": True}), encoding="utf-8"
+        )
+        status, data = self._get("/workspace")
+        self.assertEqual((status, data), (200, {"ok": True, "root": str(self.root)}))
         self._open()
-        _, data = self._post("/workspace", {"terminal": "yes"})
-        self.assertFalse(data["terminal"])
+        self.assertEqual(json.loads(server.WORKSPACE_PATH.read_text()), {"root": str(self.root)})
 
     # -- listing and preview ---------------------------------------------
 
@@ -175,7 +148,7 @@ class WorkspacePane(unittest.TestCase):
         status, data = self._get("/workspace/preview?path=src/app.py")
         self.assertEqual(status, 200, data)
         self.assertEqual(data["text"], "print('hi')\n")
-        # read_file passes absolute paths; one inside the folder is fine.
+        # read_file tool cards may carry an absolute path inside the folder.
         status, _ = self._get("/workspace/preview?path="
                               + urllib.request.quote(str(self.root / "README.md")))
         self.assertEqual(status, 200)
@@ -215,89 +188,18 @@ class WorkspacePane(unittest.TestCase):
         status, _ = self._get("/workspace/preview?path=src")
         self.assertEqual(status, 400)
 
-    # -- command runner --------------------------------------------------
+    def test_workspace_only_accepts_folder_selection(self):
+        self._open()
+        with patch.object(server.subprocess, "Popen") as popen:
+            status, _ = self._post("/workspace/run", {})
+        self.assertEqual(status, 404)
+        popen.assert_not_called()
 
-    def test_run_is_refused_until_the_terminal_is_enabled(self):
-        self._open(terminal=False)
-        marker = self.root / "ran.txt"
-        status, _ = self._post("/workspace/run", {
-            "command": _py(f"open(r'{marker}', 'w').write('x')")})
+    def test_workspace_applies_the_engine_origin_guard(self):
+        self._open()
+        status, _ = self._req("GET", "/workspace/preview?path=README.md",
+                              headers={"Origin": "https://example.invalid"})
         self.assertEqual(status, 403)
-        self.assertFalse(marker.exists())
-
-    def test_run_executes_inside_the_folder(self):
-        self._open(terminal=True)
-        status, data = self._post("/workspace/run", {
-            "command": _py("import os; print(os.getcwd())"), "cwd": "src"})
-        self.assertEqual(status, 200, data)
-        self.assertTrue(data["ok"], data)
-        self.assertEqual(data["exit_code"], 0)
-        self.assertEqual(pathlib.Path(data["output"].strip()).resolve(),
-                         (self.root / "src").resolve())
-
-    def test_run_cwd_cannot_leave_the_folder(self):
-        self._open(terminal=True)
-        status, _ = self._post("/workspace/run", {
-            "command": _py("print(1)"), "cwd": ".."})
-        self.assertEqual(status, 400)
-
-    def test_run_reports_a_nonzero_exit(self):
-        self._open(terminal=True)
-        _, data = self._post("/workspace/run", {
-            "command": _py("import sys; sys.exit(3)")})
-        self.assertEqual((data["ok"], data["exit_code"]), (False, 3))
-
-    def test_run_is_bounded_in_time(self):
-        self._open(terminal=True)
-        old = server.WORKSPACE_RUN_TIMEOUT_S
-        server.WORKSPACE_RUN_TIMEOUT_S = 1
-        try:
-            _, data = self._post("/workspace/run", {
-                "command": _py("import time; time.sleep(30)")})
-        finally:
-            server.WORKSPACE_RUN_TIMEOUT_S = old
-        self.assertTrue(data["timed_out"], data)
-        self.assertFalse(data["ok"])
-
-    def test_run_is_bounded_in_output(self):
-        self._open(terminal=True)
-        old = server.WORKSPACE_RUN_OUTPUT_MAX
-        server.WORKSPACE_RUN_OUTPUT_MAX = 1000
-        try:
-            _, data = self._post("/workspace/run", {
-                "command": _py("import sys; sys.stdout.write('x' * 500000)")})
-        finally:
-            server.WORKSPACE_RUN_OUTPUT_MAX = old
-        self.assertTrue(data["truncated"], data)
-        self.assertLessEqual(len(data["output"]), 1000)
-
-    def test_run_does_not_use_a_shell(self):
-        self._open(terminal=True)
-        _, data = self._post("/workspace/run", {
-            "command": _py("import sys; print(sys.argv[1:])") + " a;b $HOME"})
-        self.assertIn("'a;b'", data["output"])
-        self.assertIn("'$HOME'", data["output"])
-
-    def test_engine_exported_secrets_do_not_reach_the_command(self):
-        self._open(terminal=True)
-        server._export("PRAISONAI_WS_TEST_SECRET", "sk-should-not-leak")
-        try:
-            _, data = self._post("/workspace/run", {
-                "command": _py("import os; print(os.environ.get("
-                               "'PRAISONAI_WS_TEST_SECRET', 'absent'))")})
-        finally:
-            server._unset_if_ours("PRAISONAI_WS_TEST_SECRET")
-        self.assertNotIn("sk-should-not-leak", data["output"])
-        self.assertIn("absent", data["output"])
-
-    def test_a_foreign_origin_cannot_run_commands(self):
-        self._open(terminal=True)
-        marker = self.root / "ran.txt"
-        status, _ = self._req("POST", "/workspace/run", {
-            "command": _py(f"open(r'{marker}', 'w').write('x')")},
-            headers={"Origin": "https://evil.example"})
-        self.assertEqual(status, 403)
-        self.assertFalse(marker.exists())
 
 
 if __name__ == "__main__":

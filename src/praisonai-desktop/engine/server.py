@@ -18,6 +18,7 @@ import secrets
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -804,36 +805,34 @@ def project_instructions(name: str) -> str:
 
 
 # --- workspace pane -----------------------------------------------------------
-# One folder the user opened, browsed read-only beside the chat. Nothing is
-# reachable until the user picks it, every path is resolved inside it with the
-# shared resolve_inside() helper, and the command runner is off until the user
-# turns it on. Kept in its own file so it never rides along with settings.
 WORKSPACE_PATH = DATA_DIR / "workspace.json"
 WORKSPACE_LIST_MAX = 500
 WORKSPACE_PREVIEW_MAX = 200_000          # the same cap read_file uses
-WORKSPACE_RUN_TIMEOUT_S = 30
-WORKSPACE_RUN_OUTPUT_MAX = 64_000
-WORKSPACE_COMMAND_MAX = 4_000
 
 
 def load_workspace() -> dict:
-    """The open folder and whether its command runner is enabled."""
+    """Read the open folder from Desktop's local state."""
     try:
-        stored = json.loads(WORKSPACE_PATH.read_text())
+        stored = json.loads(WORKSPACE_PATH.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         stored = {}
-    if not isinstance(stored, dict):
-        stored = {}
-    return {"root": str(stored.get("root") or ""),
-            "terminal": stored.get("terminal") is True}
+    root = stored.get("root") if isinstance(stored, dict) else None
+    return {"root": root if isinstance(root, str) else ""}
 
 
-def save_workspace(patch: dict) -> dict:
-    state = {**load_workspace(), **patch}
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = WORKSPACE_PATH.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, indent=1))
-    _replace_with_retry(tmp, WORKSPACE_PATH)
+def save_workspace(root: str) -> dict:
+    state = {"root": root}
+    WORKSPACE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    stream = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=WORKSPACE_PATH.parent, delete=False
+    )
+    tmp = pathlib.Path(stream.name)
+    try:
+        with stream:
+            json.dump(state, stream)
+        _replace_with_retry(tmp, WORKSPACE_PATH)
+    finally:
+        tmp.unlink(missing_ok=True)
     return state
 
 
@@ -843,7 +842,7 @@ def validate_workspace_root(path: str) -> str:
     A drive root or the home folder is refused so opening the pane can never
     mean browsing the whole disk.
     """
-    raw = str(path or "").strip()
+    raw = path.strip() if isinstance(path, str) else ""
     if not raw:
         raise ValueError("choose a folder to open")
     p = pathlib.Path(os.path.expanduser(raw))
@@ -861,14 +860,14 @@ def _workspace_root() -> str:
     root = load_workspace()["root"]
     if not root or not os.path.isdir(root):
         raise LookupError("no workspace folder is open")
-    return root
+    return os.path.realpath(root)
 
 
-def workspace_resolve(rel: str) -> pathlib.Path:
+def workspace_resolve(root: str, rel: str) -> pathlib.Path:
     """Resolve `rel` inside the open folder; ValueError if it escapes."""
     from praisonaiagents.tools.path_safety import resolve_inside
 
-    return pathlib.Path(resolve_inside(_workspace_root(), str(rel or ".")))
+    return pathlib.Path(resolve_inside(root, rel or "."))
 
 
 def _workspace_rel(path: pathlib.Path, root: str) -> str:
@@ -878,10 +877,10 @@ def _workspace_rel(path: pathlib.Path, root: str) -> str:
 
 def workspace_list(rel: str) -> dict:
     """Entries of one folder inside the workspace, folders first."""
-    folder = workspace_resolve(rel)
+    root = _workspace_root()
+    folder = workspace_resolve(root, rel)
     if not folder.is_dir():
         raise ValueError("not a folder")
-    root = os.path.realpath(_workspace_root())
     entries = []
     with os.scandir(folder) as it:
         for entry in it:
@@ -900,84 +899,20 @@ def workspace_list(rel: str) -> dict:
 
 def workspace_preview(rel: str) -> dict:
     """A text file inside the workspace, under read_file's size cap."""
-    f = workspace_resolve(rel)
-    if not f.is_file():
+    root = _workspace_root()
+    path = workspace_resolve(root, rel)
+    if not path.is_file():
         raise ValueError("not a file")
-    size = f.stat().st_size
-    if size > WORKSPACE_PREVIEW_MAX:
-        raise OverflowError(f"File too large ({size} bytes); preview is limited "
-                            f"to {WORKSPACE_PREVIEW_MAX} bytes.")
-    data = f.read_bytes()
+    with path.open("rb") as stream:
+        data = stream.read(WORKSPACE_PREVIEW_MAX + 1)
+    if len(data) > WORKSPACE_PREVIEW_MAX:
+        raise OverflowError(f"File too large; preview is limited to {WORKSPACE_PREVIEW_MAX} bytes.")
     if b"\x00" in data[:8192]:
         raise OverflowError("Binary file; no text preview.")
-    return {"path": _workspace_rel(f, os.path.realpath(_workspace_root())),
-            "size": size,
+    return {"path": _workspace_rel(path, root), "size": len(data),
             "text": data.decode("utf-8", "replace")}
 
 
-def workspace_run(command: str, cwd_rel: str = "") -> dict:
-    """Run one command inside the workspace, bounded in time and output.
-
-    No shell: the command is split into argv, so pipes and globbing are not
-    interpreted. Values this engine exported (provider keys from the keychain)
-    are removed from the child's environment so they cannot be echoed back.
-    """
-    if not load_workspace()["terminal"]:
-        raise PermissionError("the workspace terminal is off; enable it first")
-    cwd = workspace_resolve(cwd_rel)
-    if not cwd.is_dir():
-        raise ValueError("not a folder")
-    command = str(command or "").strip()
-    if not command or len(command) > WORKSPACE_COMMAND_MAX:
-        raise ValueError("enter a command")
-    if os.name == "nt":
-        args = command
-    else:
-        import shlex
-        args = shlex.split(command)
-    env = {k: v for k, v in os.environ.items() if k not in _EXPORTED}
-    log(f"workspace run: {command.split()[0][:80]}")
-    try:
-        proc = subprocess.Popen(args, cwd=str(cwd), env=env,
-                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT,
-                                **_quiet_subprocess_kwargs())
-    except (FileNotFoundError, PermissionError) as exc:
-        return {"ok": False, "exit_code": None, "timed_out": False,
-                "truncated": False, "output": f"Cannot run: {exc}"}
-
-    buf = bytearray()
-    lock = threading.Lock()
-    truncated = threading.Event()
-
-    def _pump():
-        while True:
-            chunk = proc.stdout.read1(8192)
-            if not chunk:
-                return
-            with lock:
-                room = WORKSPACE_RUN_OUTPUT_MAX - len(buf)
-                buf.extend(chunk[:room])
-            if len(chunk) > room:
-                truncated.set()
-                proc.kill()
-                return
-
-    reader = threading.Thread(target=_pump, daemon=True)
-    reader.start()
-    timed_out = False
-    try:
-        code = proc.wait(timeout=WORKSPACE_RUN_TIMEOUT_S)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        proc.kill()
-        code = proc.wait()
-    reader.join(timeout=2)
-    with lock:
-        output = bytes(buf).decode("utf-8", "replace")
-    return {"ok": code == 0 and not timed_out and not truncated.is_set(),
-            "exit_code": code, "timed_out": timed_out,
-            "truncated": truncated.is_set(), "output": output}
 # Mirrors frontend/dist/settings-registry.js. The registry is the source of
 # truth for the UI; this is the storage contract, and load_settings() drops
 # unknown keys and defaults missing ones so a hand-edited or older file can
@@ -2312,17 +2247,8 @@ class Handler(BaseHTTPRequestHandler):
             elif method == "GET" and route == "/workspace/preview":
                 self._json({"ok": True, **workspace_preview(rel)})
             elif method == "POST" and route == "/workspace":
-                body = self._body()
-                patch = {}
-                if "root" in body:
-                    patch["root"] = validate_workspace_root(body["root"])
-                if "terminal" in body:
-                    patch["terminal"] = body["terminal"] is True
-                self._json({"ok": True, **save_workspace(patch)})
-            elif method == "POST" and route == "/workspace/run":
-                body = self._body()
-                self._json(workspace_run(body.get("command", ""),
-                                         str(body.get("cwd") or "")))
+                root = validate_workspace_root(self._body().get("root"))
+                self._json({"ok": True, **save_workspace(root)})
             else:
                 if method == "POST":
                     self._drain()
