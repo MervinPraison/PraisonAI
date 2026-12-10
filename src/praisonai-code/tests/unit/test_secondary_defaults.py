@@ -234,3 +234,74 @@ def test_compare_reports_agent_selected_model_when_unset(monkeypatch):
 
     assert res.error is None
     assert res.model_used == "gpt-4o-mini"
+
+
+def test_migrate_handles_deeply_nested_agno_model_constructors():
+    from praisonai_code.cli.features.migrate import CodeConverter
+
+    converter = CodeConverter()
+    nested_code = '''
+from agno.agent import Agent
+from agno.models.openai import OpenAI, OpenAIChat
+from agno.models.google import Gemini
+
+a1 = Agent(role="R1", model=OpenAI(id="gpt-4o-mini", api_key=os.getenv("KEY", get_api_key())))
+a2 = Agent(role="R2", model=OpenAIChat(api_key=os.getenv("KEY", get_api_key(")")), id="gpt-4o"))
+a3 = Agent(role="R3", model=OpenAI(api_key=os.getenv("KEY", get_api_key())))
+a4 = Agent(role="R4", model=Gemini(api_key=os.getenv("GKEY", get_api_key()), id="gemini-2.5-flash"))
+a5 = Agent(role="R5", model=Gemini(api_key=os.getenv("GKEY", get_api_key())))
+'''
+    res = converter.convert_code(nested_code)
+    assert res.success
+    assert 'a1 = Agent(role="R1", llm="gpt-4o-mini")' in res.converted_code
+    assert 'a2 = Agent(role="R2", llm="gpt-4o")' in res.converted_code
+    assert 'a3 = Agent(role="R3", llm="gpt-6-luna")' in res.converted_code
+    assert 'a4 = Agent(role="R4", llm="gemini/gemini-2.5-flash")' in res.converted_code
+    assert 'a5 = Agent(role="R5", llm="gemini/gemini-3.8-flash")' in res.converted_code
+
+
+def test_recipe_creator_fallback_when_model_capabilities_lacks_is_gpt6_luna_model(monkeypatch):
+    import sys
+    import types
+    from praisonai_code.cli.features.recipe_creator import RecipeCreator
+
+    monkeypatch.delenv("OPENAI_MODEL_NAME", raising=False)
+
+    # Simulate an older praisonaiagents install whose model_capabilities module
+    # does not export is_gpt6_luna_model.
+    older_mc = types.ModuleType("praisonaiagents.llm.model_capabilities")
+    older_mc.is_reasoning_model = lambda m: False
+
+    def _run_with_older_sdk(model_arg):
+        mock_litellm = MagicMock()
+        mock_resp = MagicMock()
+        mock_resp.choices = [MagicMock()]
+        mock_resp.choices[0].message.content = "framework: praisonai\nagents: {}\n"
+        mock_litellm.completion.return_value = mock_resp
+        creator = RecipeCreator(model=model_arg, temperature=0.7)
+        with patch.dict(sys.modules, {"praisonaiagents.llm.model_capabilities": older_mc}):
+            with patch.object(creator, "_get_litellm", return_value=mock_litellm):
+                creator.generate_agents_yaml("Build a news summarizer")
+        return mock_litellm.completion.call_args.kwargs
+
+    luna_kwargs = _run_with_older_sdk(None)
+    assert luna_kwargs["model"] == "gpt-6-luna"
+    assert luna_kwargs["temperature"] == 0.7
+    assert luna_kwargs["reasoning_effort"] == "none"
+    assert luna_kwargs["allowed_openai_params"] == ["reasoning_effort"]
+    assert luna_kwargs["max_completion_tokens"] == 2000
+    assert "max_tokens" not in luna_kwargs
+
+    o3_kwargs = _run_with_older_sdk("openai/o3-mini")
+    assert o3_kwargs["model"] == "openai/o3-mini"
+    assert "temperature" not in o3_kwargs
+    assert "reasoning_effort" not in o3_kwargs
+    assert o3_kwargs["max_completion_tokens"] == 2000
+    assert "max_tokens" not in o3_kwargs
+
+    std_kwargs = _run_with_older_sdk("gpt-4o-mini")
+    assert std_kwargs["model"] == "gpt-4o-mini"
+    assert std_kwargs["temperature"] == 0.7
+    assert std_kwargs["max_tokens"] == 2000
+    assert "reasoning_effort" not in std_kwargs
+    assert "max_completion_tokens" not in std_kwargs

@@ -587,10 +587,20 @@ NOW GENERATE THE RECIPE FOR: "{goal}"
 """
         
         try:
-            from praisonaiagents.llm.model_capabilities import (
-                is_gpt6_luna_model,
-                is_reasoning_model,
-            )
+            try:
+                from praisonaiagents.llm.model_capabilities import (
+                    is_gpt6_luna_model,
+                    is_reasoning_model,
+                )
+            except ImportError:
+                def is_gpt6_luna_model(model_name: str) -> bool:
+                    return isinstance(model_name, str) and "gpt-6-luna" in model_name.lower()
+
+                def is_reasoning_model(model_name: str) -> bool:
+                    if not model_name or not isinstance(model_name, str):
+                        return False
+                    base = model_name.split("/")[-1].lower()
+                    return base.startswith(("o1", "o3", "o4", "gpt-5", "gpt-6"))
 
             completion_kwargs: Dict[str, Any] = {
                 "model": self.model,
