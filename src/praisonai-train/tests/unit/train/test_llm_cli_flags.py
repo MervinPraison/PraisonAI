@@ -92,6 +92,36 @@ def test_dry_run_output_is_valid_yaml(tmp_path):
     assert _dry(["-c", str(cfg), "--lora-r", "8"])["max_seq_length"] == 2048
 
 
+def test_dry_run_resolves_builtin_rewards(tmp_path):
+    cfg = _write(tmp_path, method="grpo",
+                 reward_funcs=["builtin:correctness", "builtin:soft_format"])
+    assert _dry(["-c", str(cfg)])["reward_funcs"] == [
+        "builtin:correctness", "builtin:soft_format"]
+
+
+def test_dry_run_refuses_a_bad_reward_path(tmp_path):
+    # Caught before any GPU time, the same way training would refuse it.
+    cfg = _write(tmp_path, method="rloo",
+                 reward_funcs=["builtin:nope", "no_such_module_xyz:fn"])
+    result = runner.invoke(app_mod.app, ["llm", "-c", str(cfg), "--dry-run"])
+    assert result.exit_code == 1
+    assert "nope" in result.output and "no_such_module_xyz" in result.output
+
+
+def test_dry_run_refuses_grpo_without_rewards(tmp_path):
+    cfg = _write(tmp_path, method="grpo")
+    result = runner.invoke(app_mod.app, ["llm", "-c", str(cfg), "--dry-run"])
+    assert result.exit_code == 1
+    assert "reward_funcs" in result.output
+
+
+def test_dry_run_leaves_module_paths_to_the_remote_host(tmp_path):
+    cfg = _write(tmp_path, method="grpo",
+                 reward_funcs=["builtin:correctness", "only_on_remote_xyz:fn"])
+    resolved = _dry(["-c", str(cfg), "--remote-host", "gpubox"])
+    assert "only_on_remote_xyz:fn" in resolved["reward_funcs"]
+
+
 # --------------------------------------------------------------------------- #
 # The flags themselves
 # --------------------------------------------------------------------------- #

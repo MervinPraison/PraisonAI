@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Fixes
+- `praisonai-train llm --dry-run` resolves `reward_funcs` for `grpo` and `rloo` as training does, so a missing list, an unknown `builtin:` name or a bad `module:function` path is refused before the run. With `--remote-host`, only `builtin:` names are checked locally (#7341).
+
 ## 0.2.16 (10 Dec 2026)
 
 ### Changes

@@ -429,10 +429,37 @@ def _print_resolved_config(config_path, overrides, remote_overrides=None):
     if block:
         resolved["remote"] = remote_settings.redact(block)
 
+    try:
+        _check_reward_funcs(resolved, remote=bool(block))
+    except ValueError as exc:
+        get_output_controller().print_error("Bad reward_funcs", remediation=str(exc))
+        raise typer.Exit(1) from exc
+
     typer.echo(yaml.safe_dump(resolved, sort_keys=True, default_flow_style=False).rstrip())
     if overrides:
         typer.echo(f"\n# {len(overrides)} value(s) came from flags: "
                    f"{', '.join(sorted(overrides))}")
+
+
+def _check_reward_funcs(resolved, remote=False):
+    """Resolve reward_funcs the way training will, for methods that need them.
+
+    A remote run imports `module:function` paths on the remote host, where they
+    may be the only copy, so only the presence of the list and `builtin:` names
+    are checked locally then.
+    """
+    from praisonai_train.rewards import require, resolve_all
+    from praisonai_train.train.llm.methods import TRAINING_METHODS
+
+    method = str(resolved.get("method", "sft")).lower()
+    if not TRAINING_METHODS.get(method, {}).get("needs_rewards"):
+        return
+    specs = resolved.get("reward_funcs")
+    require(method, specs)
+    if remote:
+        specs = [s for s in (specs if isinstance(specs, list) else [specs])
+                 if isinstance(s, str) and s.startswith("builtin:")]
+    resolve_all(specs)
 
 
 def _materialize_config(resolved):
