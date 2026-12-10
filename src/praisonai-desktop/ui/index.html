@@ -507,9 +507,7 @@ body.studio .inner.studio-wrap{max-width:52rem}
 .errhint{color:var(--bad)}
 .logpre{max-height:52vh;overflow:auto;font-size:.74rem}
 .runshd{padding:0 0 .3rem}
-/* Workspace pane: an opened folder, a read-only preview and an opt-in command
-   runner beside the chat. #ws sets display, so its hidden state needs the id
-   too or the class would lose on specificity. */
+/* Workspace pane beside the chat. */
 #ws{width:24rem;flex:none;border-left:1px solid var(--rule);background:var(--panel);
   display:flex;flex-direction:column;min-height:0;font-size:.82rem}
 #ws.is-hidden{display:none}
@@ -520,10 +518,6 @@ body.studio .inner.studio-wrap{max-width:52rem}
 #wsTree li:hover,#wsTree li:focus{background:var(--ground);outline:none}
 #wsPreview{flex:1 1 40%;overflow:auto;margin:0;padding:.5rem .7rem;border-top:1px solid var(--rule);
   font-size:.74rem;white-space:pre-wrap}
-.ws-term{border-top:1px solid var(--rule);padding:.5rem .6rem;display:flex;flex-direction:column;gap:.35rem}
-.ws-row{display:flex;gap:.4rem}
-#wsCmd{flex:1;min-width:0}
-#wsOut{max-height:12rem;overflow:auto;margin:0;font-size:.72rem;white-space:pre-wrap}
 </style></head><body>
 <div class="titlebar" data-tauri-drag-region>
   <button class="modelpill" id="modelpill" type="button">
@@ -1024,16 +1018,7 @@ body.studio .inner.studio-wrap{max-width:52rem}
     </div>
     <ul id="wsTree" role="tree" aria-label="Workspace files"></ul>
     <pre id="wsPreview" tabindex="0" aria-label="File preview"></pre>
-    <div class="ws-term">
-      <label><input type="checkbox" id="wsTermOn"/> Command runner (runs real programs in this folder)</label>
-      <div class="ws-row">
-        <input type="text" id="wsCmd" placeholder="e.g. git status" disabled
-               aria-label="Command to run in the workspace folder"/>
-        <button class="ghost" id="wsRun" type="button" disabled>Run</button>
-      </div>
-      <pre id="wsOut" aria-live="polite" aria-label="Command output"></pre>
-      <button class="ghost" id="wsInsert" type="button">Insert selection or output into chat</button>
-    </div>
+    <button class="ghost" id="wsInsert" type="button">Insert selected preview text into chat</button>
   </aside>
 </div>
 <div id="overlay"><div class="panel" id="panel"></div></div>
@@ -2534,18 +2519,13 @@ document.getElementById('logsBtn').addEventListener('click',async()=>{
 // resolved inside that folder by the engine; text is only ever assigned with
 // textContent, so a previewed file can never run script in the webview.
 const wsPane=document.getElementById('ws'), wsTree=document.getElementById('wsTree');
-const wsPreview=document.getElementById('wsPreview'), wsOut=document.getElementById('wsOut');
-const wsCmd=document.getElementById('wsCmd'), wsRun=document.getElementById('wsRun');
-const wsTermOn=document.getElementById('wsTermOn'), wsRootEl=document.getElementById('wsRoot');
+const wsPreview=document.getElementById('wsPreview'), wsRootEl=document.getElementById('wsRoot');
 let wsPath='';
 async function wsCall(path, body){
   const opts=body===undefined ? {} : {method:'POST', headers:{'content-type':'application/json'},
                                        body:JSON.stringify(body)};
   const r=await fetch('http://127.0.0.1:'+PORT+path, opts);
   return r.json();
-}
-function wsTermState(on){
-  wsTermOn.checked=!!on; wsCmd.disabled=!on; wsRun.disabled=!on;
 }
 async function wsLoad(path=''){
   const r=await wsCall('/workspace/list?path='+encodeURIComponent(path));
@@ -2578,7 +2558,6 @@ async function wsShow(on){
   try{
     const s=await wsCall('/workspace');
     wsRootEl.textContent=s.root||'No folder open'; wsRootEl.title=s.root||'';
-    wsTermState(s.terminal);
     if(s.root) await wsLoad(wsPath);
   }catch(e){ wsPreview.textContent='The engine is not reachable.'; }
 }
@@ -2595,36 +2574,14 @@ document.getElementById('wsOpen').addEventListener('click',async()=>{
   wsRootEl.textContent=r.root; wsRootEl.title=r.root; wsPath=''; wsPreview.textContent='';
   await wsLoad('');
 });
-wsTermOn.addEventListener('change',async()=>{
-  let on=wsTermOn.checked;
-  if(on) on=await askConfirm('The command runner starts real programs in the open folder '
-    +'with your permissions. Only run commands you understand. Turn it on?',
-    {danger:true, ok:'Turn on'});
-  const r=await wsCall('/workspace',{terminal:on});
-  wsTermState(r.ok?r.terminal:false);
-});
-async function wsRunCmd(){
-  const command=wsCmd.value.trim();
-  if(!command) return;
-  wsRun.disabled=true; wsOut.textContent='running…';
-  try{
-    const r=await wsCall('/workspace/run',{command, cwd:wsPath});
-    const tail=r.timed_out?'\n[timed out]':r.truncated?'\n[output truncated]'
-      :(r.exit_code!=null&&r.exit_code!==0?`\n[exit ${r.exit_code}]`:'');
-    wsOut.textContent=(r.output??r.error??'')+tail;
-  }catch(e){ wsOut.textContent='The engine is not reachable.'; }
-  finally{ wsRun.disabled=!wsTermOn.checked; }
-}
-wsRun.addEventListener('click',wsRunCmd);
-wsCmd.addEventListener('keydown',e=>{ if(e.key==='Enter'){ e.preventDefault(); wsRunCmd(); } });
 document.getElementById('wsInsert').addEventListener('click',()=>{
-  const sel=String(window.getSelection?window.getSelection():'').trim();
-  const text=sel||wsOut.textContent.trim();
+  const selection=window.getSelection();
+  if(!selection||!wsPreview.contains(selection.anchorNode)||!wsPreview.contains(selection.focusNode)) return;
+  const text=String(selection).trim();
   if(!text) return;
   setComposer((box.value?box.value+'\n\n':'')+'```\n'+text+'\n```');
   box.focus();
 });
-
 
 /** Grow the composer with its content, up to the CSS max-height. */
 function autosize(){
