@@ -490,7 +490,7 @@ impl Default for RAG {
     fn default() -> Self {
         Self {
             config: RAGConfig::default(),
-            model: "gpt-4o-mini".to_string(),
+            model: "gpt-6-luna".to_string(),
             sources: Vec::new(),
         }
     }
@@ -595,7 +595,7 @@ impl RAGBuilder {
     pub fn build(self) -> Result<RAG> {
         Ok(RAG {
             config: self.config,
-            model: self.model.unwrap_or_else(|| "gpt-4o-mini".to_string()),
+            model: self.model.unwrap_or_else(|| "gpt-6-luna".to_string()),
             sources: self.sources,
         })
     }
@@ -751,6 +751,13 @@ mod tests {
         assert_eq!(rag.model, "gpt-4o");
         assert_eq!(rag.sources.len(), 1);
         assert_eq!(rag.config.top_k, 10);
+    }
+
+    #[test]
+    fn test_rag_default_model() {
+        assert_eq!(RAG::default().model, "gpt-6-luna");
+        let built = RAG::new().build().unwrap();
+        assert_eq!(built.model, "gpt-6-luna");
     }
 
     #[test]

@@ -34,7 +34,7 @@ async fn main() -> anyhow::Result<()> {
     let agent = Agent::new()
         .name("tool-agent")
         .instructions("You are a helpful assistant with access to tools.")
-        .model("gpt-4o-mini")
+        .model("gpt-6-luna")
         .tool(weather_tool)
         .tool(add_tool)
         .build()?;

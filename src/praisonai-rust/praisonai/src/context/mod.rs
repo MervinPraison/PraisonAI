@@ -12,7 +12,7 @@
 //! use praisonai::{ContextManager, ContextConfig, OptimizerStrategy};
 //!
 //! let config = ContextConfig::new()
-//!     .model("gpt-4o")
+//!     .model("gpt-6-luna")
 //!     .strategy(OptimizerStrategy::Smart);
 //!
 //! let manager = ContextManager::new(config);
@@ -214,7 +214,7 @@ pub struct ContextConfig {
 }
 
 fn default_model() -> String {
-    "gpt-4o".to_string()
+    "gpt-6-luna".to_string()
 }
 
 fn default_output_reserve_pct() -> f64 {
@@ -224,7 +224,7 @@ fn default_output_reserve_pct() -> f64 {
 impl Default for ContextConfig {
     fn default() -> Self {
         Self {
-            model: "gpt-4o".to_string(),
+            model: "gpt-6-luna".to_string(),
             max_tokens: 0,
             strategy: OptimizerStrategy::Smart,
             monitoring: false,
@@ -731,7 +731,7 @@ impl Default for FastContextConfig {
     fn default() -> Self {
         Self {
             workspace_path: None,
-            model: "gpt-4o-mini".to_string(),
+            model: "gpt-6-luna".to_string(),
             max_turns: 4,
             max_parallel: 8,
             timeout: 30.0,
@@ -797,8 +797,14 @@ mod tests {
     #[test]
     fn test_context_config_defaults() {
         let config = ContextConfig::new();
-        assert_eq!(config.model, "gpt-4o");
+        assert_eq!(config.model, "gpt-6-luna");
         assert_eq!(config.strategy, OptimizerStrategy::Smart);
+
+        let deserialized: ContextConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(deserialized.model, "gpt-6-luna");
+
+        let fast_config = FastContextConfig::default();
+        assert_eq!(fast_config.model, "gpt-6-luna");
     }
 
     #[test]

@@ -10,7 +10,7 @@ async fn main() -> anyhow::Result<()> {
     let agent = Agent::new()
         .name("assistant")
         .instructions("You are a helpful AI assistant. Be concise and friendly.")
-        .model("gpt-4o-mini")
+        .model("gpt-6-luna")
         .build()?;
 
     println!("Agent created: {}", agent.name());
