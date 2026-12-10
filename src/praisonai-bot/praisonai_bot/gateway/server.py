@@ -8591,6 +8591,8 @@ class WebSocketGateway:
             authored_by: ``"agent"`` or ``"external"`` (non-agent text such as
                 command stdout); decides the seeded mirror role (#5928).
         """
+        from praisonai_bot.bots._provenance import record_proactive_delivery
+
         channel = getattr(delivery, "channel", "") or ""
         channel_id = getattr(delivery, "channel_id", "") or ""
         thread_id = getattr(delivery, "thread_id", None)
@@ -8644,6 +8646,9 @@ class WebSocketGateway:
                 logger.info(
                     "Delivered scheduled result to %s:%s", channel, channel_id,
                 )
+                # Tag the delivery so a later reply/quote is framed as a past
+                # report, not a new instruction (#7163).
+                record_proactive_delivery(channel, channel_id, text, "scheduled")
                 # Seed a resumable session so the user's reply in this chat
                 # resumes the job's conversation with full context (#3444).
                 self._seed_continuable_session(delivery, text, authored_by)
@@ -8675,6 +8680,7 @@ class WebSocketGateway:
             logger.info(
                 "Delivered scheduled result to %s:%s", channel, channel_id,
             )
+            record_proactive_delivery(channel, channel_id, text, "scheduled")
             # Seed a resumable session so the user's reply resumes context (#3444).
             self._seed_continuable_session(delivery, text, authored_by)
         except Exception as e:

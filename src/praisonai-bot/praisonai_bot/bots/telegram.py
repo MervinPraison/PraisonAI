@@ -2631,7 +2631,21 @@ def _resolve_quoted_ref(update, bot: "TelegramBot") -> Optional["QuotedRef"]:
             bot_id = bot._bot_user.user_id if bot._bot_user else None
             if from_user is not None and bot_id and str(from_user.id) == str(bot_id):
                 author = "bot"
-        return QuotedRef(message_id=ref_id, text=quoted_text, author=author)
+        source = ""
+        if author == "bot":
+            # Issue #7163: a quote of one of the bot's proactive deliveries
+            # (scheduled report) is framed as a past report, not an instruction.
+            from ._provenance import lookup_proactive_source
+
+            chat = getattr(update.message, "chat", None) or getattr(replied, "chat", None)
+            chat_id = str(getattr(chat, "id", "") or "")
+            source = lookup_proactive_source("telegram", chat_id, quoted_text)
+        ref = QuotedRef(message_id=ref_id, text=quoted_text, author=author)
+        if source:
+            # Set after construction so an older core without the field
+            # still resolves the quote (bot and core release independently).
+            ref.source = source
+        return ref
     except Exception:  # pragma: no cover — defensive
         return None
 
