@@ -7,10 +7,29 @@ import { resolveBackend } from '../llm/backend-resolver';
 
 export interface ImageGenerationConfig {
   prompt: string;
-  size?: '256x256' | '512x512' | '1024x1024' | '1792x1024' | '1024x1792';
-  quality?: 'standard' | 'hd';
+  size?: 'auto' | '256x256' | '512x512' | '1024x1024' | '1536x1024' | '1024x1536' | '1792x1024' | '1024x1792';
+  quality?: 'standard' | 'hd' | 'auto' | 'low' | 'medium' | 'high';
   style?: 'vivid' | 'natural';
+  response_format?: 'url' | 'b64_json';
   n?: number;
+}
+
+const stripModelPrefix = (modelId: string): string => modelId.split('/').pop() ?? modelId;
+
+function isGptImageModel(modelId: string): boolean {
+  return stripModelPrefix(modelId).toLowerCase().startsWith('gpt-image');
+}
+
+function mapGptImageQuality(
+  quality?: ImageGenerationConfig['quality']
+): 'auto' | 'low' | 'medium' | 'high' | undefined {
+  if (!quality || quality === 'standard') {
+    return undefined;
+  }
+  if (quality === 'hd') {
+    return 'high';
+  }
+  return quality;
 }
 
 export interface ImageAnalysisConfig {
@@ -98,7 +117,7 @@ export class ImageAgent {
   }
 
   /**
-   * Generate an image (requires OpenAI DALL-E)
+   * Generate an image (supports OpenAI GPT-image and DALL-E models)
    */
   async generate(config: ImageGenerationConfig): Promise<string[]> {
     if (this.verbose) {
@@ -111,22 +130,39 @@ export class ImageAgent {
       const { buildOpenAIClientOptions } = await import('../llm/openaiClientOptions');
       const client = new OpenAI(buildOpenAIClientOptions());
 
-      const response = await client.images.generate({
+      const params: Parameters<typeof client.images.generate>[0] = {
         model: this.imageModel,
         prompt: config.prompt,
         n: config.n || 1,
         size: config.size || '1024x1024',
-        quality: config.quality || 'standard',
-        style: config.style || 'vivid',
-      });
+      };
 
-      const urls = (response.data ?? []).map(img => img.url).filter((url): url is string => !!url);
-
-      if (this.verbose) {
-        console.log(`[ImageAgent] Generated ${urls.length} image(s)`);
+      if (isGptImageModel(this.imageModel)) {
+        // gpt-image-* rejects DALL-E 3's `style` and `response_format` (returns `b64_json` natively)
+        // and accepts `auto | low | medium | high` for `quality`.
+        const quality = mapGptImageQuality(config.quality);
+        if (quality) {
+          params.quality = quality;
+        }
+      } else {
+        params.quality = config.quality || 'standard';
+        params.style = config.style || 'vivid';
+        if (config.response_format) {
+          params.response_format = config.response_format;
+        }
       }
 
-      return urls;
+      const response = await client.images.generate(params);
+
+      const images = (response.data ?? [])
+        .map((img) => img.url || (img.b64_json ? `data:image/png;base64,${img.b64_json}` : ''))
+        .filter((item): item is string => Boolean(item));
+
+      if (this.verbose) {
+        console.log(`[ImageAgent] Generated ${images.length} image(s)`);
+      }
+
+      return images;
     } catch (error: any) {
       if (error.code === 'MODULE_NOT_FOUND' || error.message?.includes('Cannot find module')) {
         throw new Error('Image generation requires the OpenAI SDK. Run: npm install openai');

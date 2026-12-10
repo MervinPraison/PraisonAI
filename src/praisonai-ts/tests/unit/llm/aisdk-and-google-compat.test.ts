@@ -12,6 +12,21 @@ const aiCalls: Record<string, any[]> = {
   generateObject: [],
 };
 
+const mockImagesGenerate = jest.fn(
+  async (_params: Record<string, unknown>): Promise<{ data?: Array<{ url?: string; b64_json?: string }> }> => ({
+    data: [],
+  })
+);
+
+jest.mock('openai', () => ({
+  __esModule: true,
+  default: jest.fn().mockImplementation(() => ({
+    images: {
+      generate: mockImagesGenerate,
+    },
+  })),
+}));
+
 jest.mock('ai', () => ({
   generateText: jest.fn(async (opts: any) => {
     aiCalls.generateText.push(opts);
@@ -334,12 +349,122 @@ describe('GoogleProvider Gemini thought filtering and API key fallback', () => {
 });
 
 describe('ImageAgent default model & AI SDK provider-map o4 inference', () => {
+  beforeEach(() => {
+    mockImagesGenerate.mockReset();
+  });
+
   it('defaults ImageAgent imageModel to gpt-image-2.5-flare', () => {
     const agent = new ImageAgent();
     expect((agent as any).imageModel).toBe('gpt-image-2.5-flare');
 
     const custom = new ImageAgent({ imageModel: 'gpt-image-1' });
     expect((custom as any).imageModel).toBe('gpt-image-1');
+  });
+
+  it('omits style, response_format, and default standard quality for gpt-image-* and preserves b64_json', async () => {
+    mockImagesGenerate.mockResolvedValueOnce({
+      data: [{ b64_json: 'iVBORw0KGgo=' }],
+    });
+
+    const agent = new ImageAgent();
+    const images = await agent.generate({ prompt: 'a glowing lighthouse' });
+
+    expect(mockImagesGenerate).toHaveBeenCalledTimes(1);
+    const req = mockImagesGenerate.mock.calls[0][0] as Record<string, unknown>;
+    expect(req).toEqual({
+      model: 'gpt-image-2.5-flare',
+      prompt: 'a glowing lighthouse',
+      n: 1,
+      size: '1024x1024',
+    });
+    expect(req).not.toHaveProperty('style');
+    expect(req).not.toHaveProperty('response_format');
+    expect(req).not.toHaveProperty('quality');
+    expect(images).toEqual(['data:image/png;base64,iVBORw0KGgo=']);
+  });
+
+  it('maps legacy quality and strips unsupported params for prefixed and versioned gpt-image-* models', async () => {
+    mockImagesGenerate.mockResolvedValue({
+      data: [{ b64_json: 'AAAA' }],
+    });
+
+    // Legacy standard + style + response_format on prefixed gpt-image model
+    const flare26 = new ImageAgent({ imageModel: 'openai/gpt-image-2.6-flare' });
+    await flare26.generate({
+      prompt: 'prefixed',
+      quality: 'standard',
+      style: 'vivid',
+      response_format: 'url',
+    });
+    const req1 = mockImagesGenerate.mock.calls[0][0] as Record<string, unknown>;
+    expect(req1).not.toHaveProperty('style');
+    expect(req1).not.toHaveProperty('response_format');
+    expect(req1).not.toHaveProperty('quality');
+
+    // Legacy hd maps to high
+    const gptImg2 = new ImageAgent({ imageModel: 'gpt-image-2' });
+    await gptImg2.generate({ prompt: 'hd test', quality: 'hd', style: 'natural' });
+    const req2 = mockImagesGenerate.mock.calls[1][0] as Record<string, unknown>;
+    expect(req2.quality).toBe('high');
+    expect(req2).not.toHaveProperty('style');
+    expect(req2).not.toHaveProperty('response_format');
+
+    // Native gpt-image quality values pass through
+    await gptImg2.generate({ prompt: 'medium test', quality: 'medium' });
+    const req3 = mockImagesGenerate.mock.calls[2][0] as Record<string, unknown>;
+    expect(req3.quality).toBe('medium');
+    expect(req3).not.toHaveProperty('style');
+    expect(req3).not.toHaveProperty('response_format');
+  });
+
+  it('preserves style, quality, response_format, and url responses for explicit dall-e-3 calls', async () => {
+    mockImagesGenerate
+      .mockResolvedValueOnce({
+        data: [{ url: 'https://example.com/dalle3-default.png' }],
+      })
+      .mockResolvedValueOnce({
+        data: [{ url: 'https://example.com/dalle3-hd.png' }],
+      })
+      .mockResolvedValueOnce({
+        data: [{ b64_json: 'ZGFsbGUtYg==' }],
+      });
+
+    const dalle3 = new ImageAgent({ imageModel: 'dall-e-3' });
+
+    const resDefault = await dalle3.generate({ prompt: 'a mountain lake' });
+    expect(mockImagesGenerate.mock.calls[0][0]).toEqual({
+      model: 'dall-e-3',
+      prompt: 'a mountain lake',
+      n: 1,
+      size: '1024x1024',
+      quality: 'standard',
+      style: 'vivid',
+    });
+    expect(resDefault).toEqual(['https://example.com/dalle3-default.png']);
+
+    const resCustom = await dalle3.generate({
+      prompt: 'a desert sunrise',
+      quality: 'hd',
+      style: 'natural',
+      response_format: 'url',
+    });
+    expect(mockImagesGenerate.mock.calls[1][0]).toEqual({
+      model: 'dall-e-3',
+      prompt: 'a desert sunrise',
+      n: 1,
+      size: '1024x1024',
+      quality: 'hd',
+      style: 'natural',
+      response_format: 'url',
+    });
+    expect(resCustom).toEqual(['https://example.com/dalle3-hd.png']);
+
+    const resB64 = await dalle3.generate({
+      prompt: 'a forest trail',
+      response_format: 'b64_json',
+    });
+    expect((mockImagesGenerate.mock.calls[2][0] as Record<string, unknown>).response_format).toBe('b64_json');
+    expect(resB64).toEqual(['data:image/png;base64,ZGFsbGUtYg==']);
   });
 
   it('infers openai provider for o4 models in parseModelString', () => {
