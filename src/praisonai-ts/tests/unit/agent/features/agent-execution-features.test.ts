@@ -580,7 +580,7 @@ describe('Agent: auth', () => {
     // A subscription seat belongs to one vendor, so the plain OpenAI default
     // would ship the OAuth token to the wrong endpoint.
     expect(new Agent({ instructions: 'x', ...quiet, auth: 'claude-code' }).getModel())
-      .toBe('anthropic/claude-sonnet-4-5');
+      .toBe('anthropic/claude-sonnet-5-5');
     // An explicit model still wins.
     expect(new Agent({ instructions: 'x', ...quiet, auth: 'claude-code', llm: 'gpt-4o-mini' }).getModel())
       .toBe('gpt-4o-mini');

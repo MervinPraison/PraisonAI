@@ -24,9 +24,9 @@ import { getEnv } from './openaiClientOptions';
  */
 export const PROVIDER_DEFAULT_MODELS: ReadonlyArray<readonly [string, string]> = [
   ['OPENAI_API_KEY', 'gpt-4o-mini'],
-  ['ANTHROPIC_API_KEY', 'anthropic/claude-3-5-sonnet-latest'],
-  ['GEMINI_API_KEY', 'gemini/gemini-1.5-flash'],
-  ['GOOGLE_API_KEY', 'google/gemini-1.5-flash'],
+  ['ANTHROPIC_API_KEY', 'anthropic/claude-sonnet-5-5'],
+  ['GEMINI_API_KEY', 'gemini/gemini-3.8-flash'],
+  ['GOOGLE_API_KEY', 'google/gemini-3.8-flash'],
   ['GROQ_API_KEY', 'groq/llama-3.3-70b-versatile'],
   ['COHERE_API_KEY', 'cohere/command-r'],
   ['OLLAMA_HOST', 'ollama/llama3.2'],
@@ -48,7 +48,7 @@ export const FALLBACK_DEFAULT_MODEL = 'gpt-4o-mini';
  * @returns A model string, provider-prefixed unless it is an OpenAI model.
  * @example
  * // Only ANTHROPIC_API_KEY set:
- * resolveDefaultModel(); // 'anthropic/claude-3-5-sonnet-latest'
+ * resolveDefaultModel(); // 'anthropic/claude-sonnet-5-5'
  */
 export function resolveDefaultModel(): string {
   const explicit = getEnv('OPENAI_MODEL_NAME') || getEnv('PRAISONAI_MODEL');
