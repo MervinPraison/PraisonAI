@@ -33,7 +33,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Code Execution | 2 | 14 | 5052 |
 | ✅ Conditions | 1 | 3 | 1386 |
 | ✅ Configuration | 3 | 8 | 3440 |
-| ✅ Context Management | 16 | 37 | 15059 |
+| ✅ Context Management | 16 | 37 | 15061 |
 | ✅ Deep Research | 8 | 2 | 591 |
 | ✅ Display | 6 | 3 | 848 |
 | ✅ Embeddings | 6 | 23 | 2078 |
