@@ -346,6 +346,35 @@ override-dependencies = [
     "magika ; sys_platform == 'never'",
     "neo4j-graphrag ; sys_platform == 'never'",
 ]
+# [flow] (Langflow) conflicts with [dashboard]/[claw] (a2a-sdk<1.0 via A2UI),
+# [crewai]/[autogen] (tomli/json-repair/pydantic pins), and [sandbox] (rich>=14);
+# install separately.
+conflicts = [
+    [
+        { extra = "flow" },
+        { extra = "dashboard" },
+    ],
+    [
+        { extra = "flow" },
+        { extra = "claw" },
+    ],
+    [
+        { extra = "flow" },
+        { extra = "crewai" },
+    ],
+    [
+        { extra = "flow" },
+        { extra = "autogen" },
+    ],
+    [
+        { extra = "flow" },
+        { extra = "sandbox" },
+    ],
+    [
+        { extra = "autogen" },
+        { extra = "train" },
+    ],
+]
 
 [build-system]
 requires = ["setuptools>=64"]
