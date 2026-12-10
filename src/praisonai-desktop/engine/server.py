@@ -2910,7 +2910,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "error": "config must be an object"}, 400)
                 return
             from training import preflight
-            self._json({"ok": True, **preflight(config)})
+            self._json({"ok": True, **preflight(config, runs_dir=DATA_DIR / "runs")})
             return
 
         if self.path == "/train/start":

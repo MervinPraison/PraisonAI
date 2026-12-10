@@ -28,6 +28,7 @@ import itertools
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -626,8 +627,8 @@ def check_method_requirements(config):
     return method
 
 
-def preflight(config):
-    """Check local dataset paths and the selected trainer environment."""
+def preflight(config, *, runs_dir=None):
+    """Check local datasets, output space and the trainer environment."""
     problems, warnings = [], []
     if config.get("remote"):
         warnings.append("Dataset and GPU checks run on the remote training machine.")
@@ -656,7 +657,29 @@ def preflight(config):
         problem = _driver_probe(check_cuda=sys.platform != "darwin" and config.get("train") is not False)
         if problem:
             problems.append(problem)
+    if runs_dir is not None:
+        # Relative output directories sit beneath a new run folder.
+        output = os.path.expanduser(str(config.get("output_dir") or "outputs"))
+        free_gib = _free_gib(os.path.join(runs_dir, output))
+        if free_gib is not None and free_gib < 10:  # LLM trainer's minimum
+            warnings.append(
+                f"Low disk: {free_gib:.1f} GiB free for {output}. "
+                "Free up space or choose an output folder with at least 10 GiB free.")
     return {"problems": problems, "warnings": warnings}
+
+
+def _free_gib(path):
+    """Measure the nearest existing directory on the output volume."""
+    path = os.path.abspath(path)
+    while not os.path.isdir(path):
+        parent = os.path.dirname(path)
+        if parent == path:
+            return None
+        path = parent
+    try:
+        return shutil.disk_usage(path).free / 2 ** 30
+    except OSError:
+        return None
 
 
 # Run in a child so the engine stays stdlib-only: the probe imports torch.
