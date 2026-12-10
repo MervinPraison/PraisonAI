@@ -2,8 +2,20 @@
 
 ## Unreleased
 
+### New
+- `praisonai-train serve --engine vllm|sglang MODEL --lora name=path ...` serves a base or merged model with LoRA adapters through vLLM (`vllm serve --enable-lora --lora-modules`) or SGLang (`--enable-lora --lora-paths`). `--max-lora-rank` is read from each adapter's `adapter_config.json` (rounded up to a rank vLLM accepts); an adapter whose base model differs is refused (`--skip-base-check` overrides). Also `--port`, `--gpu-memory-utilization`, `--host`, `--extra-arg`, and `--dry-run` (prints the exact command). A missing engine stops with the install command (`pip install "praisonai-train[vllm]"` / `[sglang]`); the engines are never imported. The default `--engine llamacpp` is unchanged.
+- LoRA hot-swap on a running server: `praisonai-train serve lora load|unload --url URL --name N [--path P] [--engine vllm|sglang]`. Start the server with `--allow-hot-swap` (vLLM: sets `VLLM_ALLOW_RUNTIME_LORA_UPDATING=True`; SGLang: needs `SGLANG_ADMIN_API_KEY` in both shells).
+
+### New
+- `praisonai-train from-docs FILES... --out data.jsonl --format qa|sft [--model M]` turns PDF, text, Markdown and HTML files into Q&A training rows with any OpenAI-compatible model (local Ollama by default). Answers not found in the document are dropped. `qa` writes Alpaca rows and `sft` writes chat rows; both load directly in `praisonai-train llm`. A `.meta.json` file records the run. PDFs need `pip install 'praisonai-train[docs]'`.
+
 ### Fixes
 - `praisonai-train llm --dry-run` checks `reward_funcs` in GRPO and RLOO configs. It reports missing rewards, unknown built-ins and malformed paths. Custom modules load only when training starts (#7341).
+- `praisonai-train llm --dry-run` on an `embedding`, `reranker` or `classification` config warns when the task's libraries are installed but fail to import (a torch the environment pins), and the trainers say so instead of asking to install what is already there (#7342). Each task declares its libraries in `TASK["imports"]`.
+- The CUDA driver mismatch message names the PyTorch wheel index for the driver and GPU (Blackwell gets cu128/cu130 only) (#7289).
+
+### New
+- `task: decision` trains Unsloth decision models (`FastDecisionModel` + `DecisionTrainer`, CUDA and Apple Silicon): rows of `state`, `questions` (`choice`, `noul` yes/no, `score`) and `gold`. Gold answers are checked against their questions before the model loads, with the row number. Held-out rows score the base and tuned models and calibrate the confidences; `eval.json` has both.
 
 ### New
 - Vision RL: `praisonai-train llm` on a vision model accepts `method: grpo` (GRPO with Unsloth's `FastVisionModel` and TRL's `GRPOTrainer`). The prompt is the image plus the question, and `reward_funcs` (`builtin:` or `module:function`) read the `answer` column. GSPO is `importance_sampling_level: sequence`; `loss_type`, `epsilon`, `temperature` and the other named RL keys work as they do for text. Bad combinations are refused at config load: other methods (`dpo`, `rloo`, ...), RL keys on an `sft` run, missing rewards, eval keys that only apply to SFT, `fast_inference` with `finetune_vision_layers: true`, and a batch not divisible by `num_generations`.
