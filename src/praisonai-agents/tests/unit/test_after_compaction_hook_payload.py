@@ -1,6 +1,7 @@
 import asyncio
 import json
 import shlex
+import subprocess
 import sys
 
 import pytest
@@ -15,6 +16,12 @@ from praisonaiagents.plugins.manager import PluginManager
 from praisonaiagents.plugins.plugin import Plugin, PluginInfo, PluginHook
 
 
+@pytest.fixture(autouse=True)
+def isolated_agent_config(monkeypatch, tmp_path):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+
+
 @pytest.mark.parametrize("kind", ["proactive", "in_run"])
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("strict", [False, True])
@@ -23,7 +30,9 @@ def test_after_compaction_command_and_function_hooks_receive_result(tmp_path, ki
     script = tmp_path / "record.py"
     script.write_text("import pathlib,sys\npathlib.Path(sys.argv[1]).write_text(sys.stdin.read())\n")
     registry = HookRegistry()
-    registry.register_command(HookEvent.AFTER_COMPACTION, f"{shlex.quote(sys.executable)} {shlex.quote(str(script))} {shlex.quote(str(target))}")
+    argv = [sys.executable, str(script), str(target)]
+    command = subprocess.list2cmdline(argv) if sys.platform == "win32" else shlex.join(argv)
+    registry.register_command(HookEvent.AFTER_COMPACTION, command)
     seen = []
     def observe(data):
         seen.append(data)
