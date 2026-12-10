@@ -64,6 +64,9 @@ mlx = [
     "sentencepiece>=0.2.0",
     "huggingface_hub>=0.34.0",
 ]
+# `praisonai-train serve --engine vllm|sglang` (Linux + CUDA GPU).
+vllm = ["vllm"]
+sglang = ["sglang[all]"]
 # `task: embedding`: sentence-transformers trains it; unsloth (from [llm]) is
 # used when present for FastSentenceTransformer, otherwise plain PyTorch.
 embedding = [

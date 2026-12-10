@@ -90,7 +90,9 @@ def test_importing_the_train_module_alone_registers_every_command():
         del sys.modules[mod]
     app = importlib.import_module("praisonai_train.cli.commands.train").app
 
+    # `serve` is a group (serve [run] | serve lora load/unload), the rest are commands.
     names = {c.name or c.callback.__name__ for c in app.registered_commands}
+    names |= {g.name for g in app.registered_groups}
     for expected in ("llm", "models", "checkpoints", "infer", "serve",
                      "benchmark", "generate", "dedup", "validate"):
         assert expected in names, f"`praisonai train {expected}` is unreachable"
