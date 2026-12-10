@@ -33,6 +33,7 @@ from .sandbox_mixin import SandboxMixin
 from .message_steering import SteeringMixin
 from .skill_review import SkillReviewMixin
 from ..goal.loop import GoalLoopMixin
+from ..llm.model_providers import DEFAULT_MODEL
 
 # Module-level logger for thread safety errors and debugging
 logger = get_logger(__name__)
@@ -332,7 +333,7 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
     # existing OpenAI users keep their default; any other single configured
     # provider yields a matching default instead of a failing OpenAI default.
     _PROVIDER_DEFAULT_MODELS = (
-        ("OPENAI_API_KEY", "gpt-4o-mini"),
+        ("OPENAI_API_KEY", DEFAULT_MODEL),
         ("ANTHROPIC_API_KEY", "anthropic/claude-sonnet-5-5"),
         ("GEMINI_API_KEY", "gemini/gemini-3.8-flash"),
         ("GOOGLE_API_KEY", "google/gemini-3.8-flash"),
@@ -355,7 +356,7 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         """Resolve a provider-aware default model from present credentials.
 
         Precedence: ``OPENAI_MODEL_NAME`` (backward compatible) > first
-        provider whose credential env var is set > hardcoded ``gpt-4o-mini``.
+        provider whose credential env var is set > ``DEFAULT_MODEL``.
         Keeps core free of provider-detection policy beyond a simple env scan;
         the wrapper layer owns recency state and first-run notices.
         """
@@ -365,7 +366,7 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         for key_var, model in cls._PROVIDER_DEFAULT_MODELS:
             if os.environ.get(key_var):
                 return model
-        return 'gpt-4o-mini'
+        return DEFAULT_MODEL
 
     @classmethod
     def _get_default_model(cls):
@@ -1744,7 +1745,7 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
             # (``_env_base_url``) so the message names where the request goes.
             if (
                 llm is None
-                and model_name == 'gpt-4o-mini'
+                and model_name == DEFAULT_MODEL
                 and not os.getenv('OPENAI_MODEL_NAME')
                 # Guard keeps the default Agent() from eagerly importing openai_client.
                 and (os.getenv('OPENAI_BASE_URL') or os.getenv('OPENAI_API_BASE'))
@@ -3041,7 +3042,7 @@ Your Role: {self.role}
         if self._context_param is True:
             # Enable with safe defaults
             self._context_manager = ContextManager(
-                model=self.llm if isinstance(self.llm, str) else "gpt-4o-mini",
+                model=self.llm if isinstance(self.llm, str) else DEFAULT_MODEL,
                 agent_name=self.name or "Agent",
                 session_cache=self._session_dedup_cache,  # Share session cache from workflow
                 llm_summarize_fn=self._create_llm_summarize_fn(),  # Auto-wire LLM summarization
@@ -3049,7 +3050,7 @@ Your Role: {self.role}
         elif isinstance(self._context_param, ManagerConfig):
             # Use provided ManagerConfig
             self._context_manager = ContextManager(
-                model=self.llm if isinstance(self.llm, str) else "gpt-4o-mini",
+                model=self.llm if isinstance(self.llm, str) else DEFAULT_MODEL,
                 config=self._context_param,
                 agent_name=self.name or "Agent",
                 session_cache=self._session_dedup_cache,  # Share session cache from workflow
@@ -3067,7 +3068,7 @@ Your Role: {self.role}
                     if llm_summarize_enabled:
                         manager_config.llm_summarize = True
                     self._context_manager = ContextManager(
-                        model=self.llm if isinstance(self.llm, str) else "gpt-4o-mini",
+                        model=self.llm if isinstance(self.llm, str) else DEFAULT_MODEL,
                         config=manager_config,
                         agent_name=self.name or "Agent",
                         session_cache=self._session_dedup_cache,  # Share session cache from workflow
@@ -3093,7 +3094,7 @@ Your Role: {self.role}
                     context_config = _ContextConfig(**preset_config)
                     manager_config = self._manager_config_from_context_config(context_config)
                     self._context_manager = ContextManager(
-                        model=self.llm if isinstance(self.llm, str) else "gpt-4o-mini",
+                        model=self.llm if isinstance(self.llm, str) else DEFAULT_MODEL,
                         config=manager_config,
                         agent_name=self.name or "Agent",
                         session_cache=self._session_dedup_cache,
@@ -3113,7 +3114,7 @@ Your Role: {self.role}
                 manager_config = self._manager_config_from_context_config(context_config)
                 llm_summarize_enabled = self._context_param.get('llm_summarize', False)
                 self._context_manager = ContextManager(
-                    model=self.llm if isinstance(self.llm, str) else "gpt-4o-mini",
+                    model=self.llm if isinstance(self.llm, str) else DEFAULT_MODEL,
                     config=manager_config,
                     agent_name=self.name or "Agent",
                     session_cache=self._session_dedup_cache,
@@ -3188,10 +3189,10 @@ Summary:"""
                 try:
                     from ..config.loader import get_small_model
                     model_name = get_small_model(
-                        primary_model=primary_model, fallback="gpt-4o-mini"
-                    ) or "gpt-4o-mini"
+                        primary_model=primary_model, fallback=DEFAULT_MODEL
+                    ) or DEFAULT_MODEL
                 except Exception:
-                    model_name = primary_model or "gpt-4o-mini"
+                    model_name = primary_model or DEFAULT_MODEL
                 
                 response = client.chat.completions.create(
                     model=model_name,
@@ -5100,7 +5101,7 @@ Summary:"""
         elif hasattr(self, 'llm') and self.llm:
             model_name = self.llm
         else:
-            model_name = "gpt-4o-mini"
+            model_name = DEFAULT_MODEL
         
         return supports_web_search(model_name)
     
@@ -5122,7 +5123,7 @@ Summary:"""
         elif hasattr(self, 'llm') and self.llm:
             model_name = self.llm
         else:
-            model_name = "gpt-4o-mini"
+            model_name = DEFAULT_MODEL
         
         return supports_web_fetch(model_name)
     
@@ -5144,7 +5145,7 @@ Summary:"""
         elif hasattr(self, 'llm') and self.llm:
             model_name = self.llm
         else:
-            model_name = "gpt-4o-mini"
+            model_name = DEFAULT_MODEL
         
         return supports_prompt_caching(model_name)
     
@@ -5551,7 +5552,7 @@ Summary:"""
             return self.llm
         else:
             # Default fallback
-            return "gpt-4o-mini"
+            return DEFAULT_MODEL
 
     def _ensure_knowledge_processed(self):
         """Ensure knowledge is initialized and processed when first accessed."""
