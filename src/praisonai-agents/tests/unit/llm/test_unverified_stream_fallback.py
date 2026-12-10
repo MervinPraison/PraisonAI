@@ -162,12 +162,16 @@ class TestOpenAIClientStreamFallback:
 
     def test_responses_api_async_fallback(self, caplog):
         client = self._make_client()
-        client._async_client.responses.create = AsyncMock(
-            side_effect=[
-                Exception(OPENAI_UNVERIFIED_MSG),
-                _fake_responses_obj("Luna async responses"),
-            ]
-        )
+        order = []
+
+        async def _create(**kw):
+            order.append(("create", kw.get("stream")))
+            if kw.get("stream") is not False:
+                raise Exception(OPENAI_UNVERIFIED_MSG)
+            return _fake_responses_obj("Luna async responses")
+
+        before_request = AsyncMock(side_effect=lambda: order.append(("before_request", None)))
+        client._async_client.responses.create = AsyncMock(side_effect=_create)
         events = []
 
         with caplog.at_level(logging.INFO):
@@ -177,6 +181,7 @@ class TestOpenAIClientStreamFallback:
                     model="gpt-6-luna",
                     stream_callback=events.append,
                     emit_events=True,
+                    _before_request=before_request,
                 )
             )
 
@@ -184,6 +189,13 @@ class TestOpenAIClientStreamFallback:
         assert resp.choices[0].message.content == "Luna async responses"
         assert client._async_client.responses.create.call_count == 2
         assert client._async_client.responses.create.call_args_list[1].kwargs["stream"] is False
+        assert before_request.await_count == 2
+        assert order == [
+            ("before_request", None),
+            ("create", None),
+            ("before_request", None),
+            ("create", False),
+        ]
         assert any(e.type == StreamEventType.FIRST_TOKEN for e in events)
 
     def test_chat_completions_sync_fallback_and_log_once(self, caplog):
@@ -231,12 +243,16 @@ class TestOpenAIClientStreamFallback:
     def test_chat_completions_async_fallback(self):
         client = self._make_client()
         client._use_responses_api = lambda _m: False
-        client._async_client.chat.completions.create = AsyncMock(
-            side_effect=[
-                Exception(OPENAI_UNVERIFIED_MSG),
-                _fake_chat_completion("Async chat fallback", model="gpt-4o"),
-            ]
-        )
+        order = []
+
+        async def _create(**kw):
+            order.append(("create", kw.get("stream")))
+            if kw.get("stream"):
+                raise Exception(OPENAI_UNVERIFIED_MSG)
+            return _fake_chat_completion("Async chat fallback", model="gpt-4o")
+
+        before_request = AsyncMock(side_effect=lambda: order.append(("before_request", None)))
+        client._async_client.chat.completions.create = AsyncMock(side_effect=_create)
         events = []
         resp = asyncio.run(
             client.process_stream_response_async(
@@ -244,6 +260,7 @@ class TestOpenAIClientStreamFallback:
                 model="gpt-4o",
                 stream_callback=events.append,
                 emit_events=True,
+                _before_request=before_request,
             )
         )
         assert resp is not None
@@ -251,7 +268,35 @@ class TestOpenAIClientStreamFallback:
         retry_kwargs = client._async_client.chat.completions.create.call_args_list[1].kwargs
         assert retry_kwargs["stream"] is False
         assert "stream_options" not in retry_kwargs
+        assert before_request.await_count == 2
+        assert order == [
+            ("before_request", None),
+            ("create", True),
+            ("before_request", None),
+            ("create", False),
+        ]
         assert any(e.type == StreamEventType.FIRST_TOKEN and e.content == "Async chat fallback" for e in events)
+
+    def test_astream_or_fallback_honors_before_request_cancellation(self):
+        client = self._make_client()
+        client._use_responses_api = lambda _m: False
+        before_request = AsyncMock(side_effect=[None, InterruptedError("cancelled")])
+        client._async_client.chat.completions.create = AsyncMock(
+            side_effect=[
+                Exception(OPENAI_UNVERIFIED_MSG),
+                _fake_chat_completion("Should not run", model="gpt-4o"),
+            ]
+        )
+        with pytest.raises(InterruptedError, match="cancelled"):
+            asyncio.run(
+                client.process_stream_response_async(
+                    messages=[{"role": "user", "content": "hi"}],
+                    model="gpt-4o",
+                    _before_request=before_request,
+                )
+            )
+        assert before_request.await_count == 2
+        assert client._async_client.chat.completions.create.await_count == 1
 
     def test_chat_completion_with_tools_stream_fallback(self):
         client = self._make_client()
@@ -342,7 +387,11 @@ class TestLLMLiteLLMStreamFallback:
             litellm,
             "aresponses",
             new=AsyncMock(side_effect=[Exception(OPENAI_UNVERIFIED_MSG), fake_resp]),
-        ) as mock_aresponses:
+        ) as mock_aresponses, patch.object(
+            llm,
+            "_track_token_usage",
+            wraps=llm._track_token_usage,
+        ) as mock_track:
             text, tool_calls, final = asyncio.run(
                 llm._stream_responses_api_async(
                     {"model": "openai/gpt-6-luna", "input": [{"role": "user", "content": "hi"}]},
@@ -356,7 +405,46 @@ class TestLLMLiteLLMStreamFallback:
         assert final is fake_resp
         assert mock_aresponses.call_count == 2
         assert mock_aresponses.call_args_list[1].kwargs["stream"] is False
+        assert mock_track.call_count == 0
         assert any(e.type == StreamEventType.DELTA_TEXT and e.content == text for e in events)
+
+    def test_responses_api_get_response_fallback_tracks_tokens_once(self):
+        litellm = pytest.importorskip("litellm")
+        from praisonaiagents.llm.llm import LLM
+
+        # Async path: get_response_async -> _stream_responses_api_async fallback -> _track_token_usage once
+        llm_async = LLM(model="openai/gpt-6-luna")
+        fake_async_resp = _fake_responses_obj("Async tracked once")
+        with patch.object(
+            litellm,
+            "aresponses",
+            new=AsyncMock(side_effect=[Exception(OPENAI_UNVERIFIED_MSG), fake_async_resp]),
+        ), patch.object(
+            llm_async,
+            "_track_token_usage",
+            wraps=llm_async._track_token_usage,
+        ) as mock_track_async:
+            out_async = asyncio.run(llm_async.get_response_async("hi", stream=True, verbose=False))
+
+        assert out_async == "Async tracked once"
+        assert mock_track_async.call_count == 1
+
+        # Sync path: get_response -> _stream_responses_api fallback -> _track_token_usage once
+        llm_sync = LLM(model="openai/gpt-6-luna")
+        fake_sync_resp = _fake_responses_obj("Sync tracked once")
+        with patch.object(
+            litellm,
+            "responses",
+            side_effect=[Exception(OPENAI_UNVERIFIED_MSG), fake_sync_resp],
+        ), patch.object(
+            llm_sync,
+            "_track_token_usage",
+            wraps=llm_sync._track_token_usage,
+        ) as mock_track_sync:
+            out_sync = llm_sync.get_response("hi", stream=True, verbose=False)
+
+        assert out_sync == "Sync tracked once"
+        assert mock_track_sync.call_count == 1
 
     def test_responses_api_unrelated_400_raises_without_retry(self):
         litellm = pytest.importorskip("litellm")

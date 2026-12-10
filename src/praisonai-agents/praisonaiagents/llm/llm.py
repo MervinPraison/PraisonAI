@@ -8440,7 +8440,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         _replay_llm_end(span)
         return response
 
-    async def _call_responses_api_async_impl(self, **params) -> Any:
+    async def _call_responses_api_async_impl(self, *, _track_usage: bool = True, **params) -> Any:
         """
         Call ``litellm.aresponses()`` asynchronously with retry support.
         Returns a ``ResponsesAPIResponse`` object.
@@ -8466,7 +8466,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             return response
 
         response = await self._call_with_retry_async(call_responses, **params)
-        self._track_token_usage(response, self._response_model_for_tracking(response))
+        if _track_usage:
+            self._track_token_usage(response, self._response_model_for_tracking(response))
         return response
 
     def _raise_responses_failure(self, error) -> None:
@@ -8958,7 +8959,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             fb = None if response_text else _unverified_stream_fallback_params(exc, logger, params.get("model", self.model), self, params)
             if fb is None:
                 raise
-            return self._emit_responses_fallback(await self._call_responses_api_async_impl(**fb), stream_callback, _emit)
+            return self._emit_responses_fallback(
+                await self._call_responses_api_async_impl(_track_usage=False, **fb),
+                stream_callback,
+                _emit,
+            )
         finally:
             if response_stream is not None:
                 await self._aclose_responses_stream(response_stream)

@@ -1407,7 +1407,16 @@ class OpenAIClient:
             resp = fn(**fb)
             return [_completion_to_stream_chunk(resp)] if wrap else resp
 
-    async def _astream_or_fallback(self, fn: Callable, params: Dict[str, Any], model: str, wrap: bool = True):
+    async def _astream_or_fallback(
+        self,
+        fn: Callable,
+        params: Dict[str, Any],
+        model: str,
+        wrap: bool = True,
+        before_request: Optional[Callable] = None,
+    ):
+        if before_request is not None:
+            await before_request()
         try:
             return await fn(**params)
         except Exception as e:
@@ -1415,6 +1424,8 @@ class OpenAIClient:
             fb = _unverified_stream_fallback_params(e, self.logger, model, self, params)
             if fb is None:
                 raise
+            if before_request is not None:
+                await before_request()
             resp = await fn(**fb)
             return _async_single_chunk(resp) if wrap else resp
 
@@ -1767,9 +1778,13 @@ class OpenAIClient:
                     resp_params = self._build_responses_input(
                         messages, model, temperature, tools, **kwargs
                     )
-                    if before_request is not None:
-                        await before_request()
-                    raw = await self._astream_or_fallback(self.async_client.responses.create, resp_params, model, wrap=False)
+                    raw = await self._astream_or_fallback(
+                        self.async_client.responses.create,
+                        resp_params,
+                        model,
+                        wrap=False,
+                        before_request=before_request,
+                    )
                     final_response = self._responses_to_chat_completion(raw)
                     
                     # Display the response text if display_fn provided
@@ -1819,17 +1834,20 @@ class OpenAIClient:
             # stream_options so we never clobber an explicit choice.
             stream_options = kwargs.pop("stream_options", {"include_usage": True})
             # Create the response stream
-            if before_request is not None:
-                await before_request()
-            response_stream = await self._astream_or_fallback(self.async_client.chat.completions.create, _normalize_chat_params(dict(
-                model=model,
-                messages=messages,
-                temperature=temperature,
-                tools=tools if tools else None,
-                stream=True,
-                stream_options=stream_options,
-                **kwargs
-            )), model)
+            response_stream = await self._astream_or_fallback(
+                self.async_client.chat.completions.create,
+                _normalize_chat_params(dict(
+                    model=model,
+                    messages=messages,
+                    temperature=temperature,
+                    tools=tools if tools else None,
+                    stream=True,
+                    stream_options=stream_options,
+                    **kwargs
+                )),
+                model,
+                before_request=before_request,
+            )
             
             # Emit HEADERS_RECEIVED event
             if _emit:
