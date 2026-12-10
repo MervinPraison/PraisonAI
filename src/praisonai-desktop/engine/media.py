@@ -137,8 +137,10 @@ class MediaSupervisor:
                 raise ValueError(f"Unknown Yir image model: {model!r}")
             if size not in YIR_ASPECT_RATIOS:
                 raise ValueError(f"Yir image size must be one of: {', '.join(YIR_ASPECT_RATIOS)}")
-            job_id, url = self._yir_job("images", model, prompt, {"aspect_ratio": YIR_ASPECT_RATIOS[size]})
-            raw = _yir_artifact(job_id, url, timeout=120)
+            job_id, raw = self._yir_media(
+                "images", model, prompt, {"aspect_ratio": YIR_ASPECT_RATIOS[size]},
+                wait=600, timeout=120,
+            )
             result = self._save_image(None, None, model=model, prompt=prompt, raw=raw)
             return {**result, "provider_job_id": job_id}
         is_h3 = model in MINIMAX_H3_IMAGE_MODELS
@@ -294,7 +296,39 @@ class MediaSupervisor:
             },
         )
 
-    def _yir_job(self, kind: str, model: str, prompt: str, parameters: dict, *, wait: int = 600) -> tuple[str, str]:
+    def _yir_media(
+        self, kind: str, model: str, prompt: str, parameters: dict, *, wait: int, timeout: int,
+    ) -> tuple[str, bytes]:
+        # Check the installed engine before submitting a billable job.
+        try:
+            import httpx
+            from praisonaiagents.tools.url_safety import UnsafeURLError, safe_stream
+        except ImportError:
+            raise RuntimeError(
+                "Yir requires praisonaiagents 1.8.8 or later with httpx. Update the Desktop engine."
+            ) from None
+
+        job_id, url = self._yir_job(kind, model, prompt, parameters, wait=wait)
+        for attempt in range(2):
+            try:
+                with safe_stream(url, timeout=timeout, allow_local=False) as response:
+                    response.raise_for_status()
+                    data = bytearray()
+                    for chunk in response.iter_bytes(chunk_size=65536):
+                        if len(data) + len(chunk) > YIR_ARTIFACT_LIMIT:
+                            raise RuntimeError(f"Yir job {job_id} artifact exceeds the size limit")
+                        data.extend(chunk)
+                if not data:
+                    raise RuntimeError(f"Yir job {job_id} returned an empty artifact")
+                return job_id, bytes(data)
+            except UnsafeURLError:
+                raise RuntimeError(f"Yir job {job_id} artifact URL was refused") from None
+            except (httpx.HTTPError, OSError):
+                if attempt:
+                    raise RuntimeError(f"Yir job {job_id} completed but its artifact could not be downloaded") from None
+                time.sleep(1)
+
+    def _yir_job(self, kind: str, model: str, prompt: str, parameters: dict, *, wait: int) -> tuple[str, str]:
         """Submit and poll a Yir job. Return the job ID with its first result URL."""
         import os
 
@@ -325,7 +359,7 @@ class MediaSupervisor:
             job = _yir_call(request, uncertain=uncertain, previous_uncertain=True)
         job_id = job.get("id")
         if not isinstance(job_id, str) or not job_id:
-            raise RuntimeError("Yir returned no job id")
+            raise RuntimeError(f"Yir returned no job id{uncertain}")
         poll_url = f"{YIR_API_BASE}/jobs/{urllib.parse.quote(job_id, safe='')}"
         deadline = time.monotonic() + wait
         while job.get("status") not in ("succeeded", "failed", "cancelled"):
@@ -423,10 +457,9 @@ class MediaSupervisor:
         }
 
     def _generate_video_yir(self, prompt: str, *, model: str) -> dict:
-        job_id, url = self._yir_job("videos", model, prompt, {}, wait=900)
+        job_id, raw = self._yir_media("videos", model, prompt, {}, wait=900, timeout=300)
         file_id = f"vid_{int(time.time())}_{uuid.uuid4().hex[:8]}"
         local_path = self.out / "videos" / f"{file_id}.mp4"
-        raw = _yir_artifact(job_id, url, timeout=300)
         local_path.write_bytes(raw)
         # Like the SDK path: the app CSP blocks remote media, so preview from a data URL.
         data_url = "data:video/mp4;base64," + base64.b64encode(raw).decode()
@@ -512,30 +545,6 @@ def _env_key(name: str) -> str:
             if sep and k.strip() == name:
                 key = value.strip().strip('"').strip("'")
     return key
-
-
-def _yir_artifact(job_id: str, url: str, *, timeout: int) -> bytes:
-    import httpx
-    from praisonaiagents.tools.url_safety import UnsafeURLError, safe_stream
-
-    for attempt in range(2):
-        try:
-            with safe_stream(url, timeout=timeout, allow_local=False) as response:
-                response.raise_for_status()
-                data = bytearray()
-                for chunk in response.iter_bytes(chunk_size=65536):
-                    if len(data) + len(chunk) > YIR_ARTIFACT_LIMIT:
-                        raise RuntimeError(f"Yir job {job_id} artifact exceeds the size limit")
-                    data.extend(chunk)
-            if not data:
-                raise RuntimeError(f"Yir job {job_id} returned an empty artifact")
-            return bytes(data)
-        except UnsafeURLError:
-            raise RuntimeError(f"Yir job {job_id} artifact URL was refused") from None
-        except (httpx.HTTPError, OSError):
-            if attempt:
-                raise RuntimeError(f"Yir job {job_id} completed but its artifact could not be downloaded") from None
-            time.sleep(1)
 
 
 def _yir_call(

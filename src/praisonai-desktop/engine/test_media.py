@@ -432,6 +432,30 @@ class YirMediaTests(unittest.TestCase):
             by_id = {m["id"]: m for m in self.sup.list_video_models()}
             self.assertFalse(by_id["yir/bytedance/seedance-2.0-mini"]["configured"])
 
+    def test_older_sdk_stops_image_and_video_before_submission(self):
+        old_sdk = SimpleNamespace(UnsafeURLError=ValueError)
+        with patch.dict(sys.modules, {"praisonaiagents.tools.url_safety": old_sdk}), patch(
+            "media.urllib.request.urlopen"
+        ) as request:
+            for generate, model in (
+                (self.sup.generate_image, "yir/openai/gpt-image-2"),
+                (self.sup.generate_video, "yir/bytedance/seedance-2.0-mini"),
+            ):
+                with self.subTest(model=model), self.assertRaisesRegex(
+                    RuntimeError, "praisonaiagents.*1[.]8[.]8"
+                ):
+                    generate("a lighthouse", settings={}, model=model)
+            request.assert_not_called()
+
+    def test_retry_without_job_id_keeps_charge_warning(self):
+        with patch("media.urllib.request.urlopen", side_effect=[
+            TimeoutError("timed out"), _json_response({"status": "queued"}),
+        ]) as submit, self.assertRaisesRegex(
+            RuntimeError, "no job id.*may still have accepted the job"
+        ):
+            self.sup.generate_image("a lighthouse", settings={}, model="yir/openai/gpt-image-2")
+        self.assertEqual(submit.call_count, 2)
+
     def test_download_retry_does_not_submit_another_job(self):
         done = {"id": "job_3", "status": "succeeded",
                 "result": {"files": [{"url": "https://files.example/a.png"}]}}
