@@ -162,13 +162,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ needs.prepare.outputs.policy_sha }}
           persist-credentials: false
 
-      - name: Link the triage summary from the issue
+      - name: Link the triage or no-change summary from the issue
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash .github/scripts/claude-owner.sh publish-triage
+          POLICY_SHA: ${{ needs.prepare.outputs.policy_sha }}
+        run: GITHUB_SHA="$POLICY_SHA" bash .github/scripts/claude-owner.sh publish-triage
 
   verify-fix:
     needs: prepare

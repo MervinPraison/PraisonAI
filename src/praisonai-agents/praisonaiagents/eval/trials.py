@@ -242,6 +242,11 @@ def _isolated_agent_copy(agent: Any) -> Any:
     except Exception:
         logger.debug("Could not give the attempt copy its own chat history; attempts may share it", exc_info=True)
 
+    # Separate cost/token totals: a shallow copy shares the original's dict, so
+    # one attempt's spend would count against the next attempt's budget.
+    if hasattr(clone, "_usage_totals"):
+        clone._usage_totals = dict(clone._usage_totals)
+
     # Give the clone its own cache object rather than clearing the shared one,
     # so wiping per-attempt state cannot evict the original agent's cache.
     cache = getattr(clone, "_system_prompt_cache", None)

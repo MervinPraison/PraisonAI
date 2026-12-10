@@ -16,6 +16,7 @@ import types
 import threading
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import training                                          # noqa: E402
@@ -713,11 +714,17 @@ class SurvivingARestart(unittest.TestCase):
         # write. Were the write non-atomic, an interrupted _reload would skip
         # the record, the live run would vanish, and stop() and the single-GPU
         # guard would both lose it.
-        run = self._start_a_live_run()
+        self._start_a_live_run()
         state = pathlib.Path(self.home, "runs", "run-live", "run.json")
         self.assertTrue(state.exists(), "the live run was never persisted")
         import json
-        json.loads(state.read_text())          # complete JSON, not a fragment
+
+        # RUNNING is visible in memory before the supervisor replaces run.json.
+        # Read complete snapshots until that write has finished.
+        self.assertTrue(
+            _wait(lambda: json.loads(state.read_text(encoding="utf-8"))["state"] == training.RUNNING),
+            "the running state was not persisted",
+        )
         siblings = list(state.parent.glob("run.json.*.tmp"))
         self.assertEqual(siblings, [], f"a temp file was left behind: {siblings}")
 
@@ -1124,6 +1131,68 @@ class TrainForm(unittest.TestCase):
             for v in values:
                 self.assertIn(f'value="{v}"', block)
 
+
+class Preflight(unittest.TestCase):
+    def setUp(self):
+        self.env = mock.patch.dict(os.environ)
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        os.environ.pop("PRAISONAI_TRAIN_CMD", None)
+
+    def test_local_paths_are_checked_without_guessing_hub_ids(self):
+        with tempfile.TemporaryDirectory() as path, mock.patch.dict(
+            os.environ, {"PRAISONAI_TRAIN_CMD": "other-python"}
+        ):
+            file = pathlib.Path(path) / "dataset.jsonl"
+            config = {"dataset": [{"name": str(file)}, {"name": "org/hub.jsonl"}]}
+            out = training.preflight(config)
+            self.assertEqual(out["problems"], [f"dataset file not found: {file}"])
+            self.assertIn("another environment", out["warnings"][0])
+            file.touch()
+            self.assertEqual(training.preflight(config)["problems"], [])
+
+    def test_remote_paths_and_gpu_are_left_to_the_remote_trainer(self):
+        with mock.patch("training.os.path.isfile") as isfile:
+            out = training.preflight({"dataset": "/remote/data.jsonl", "remote": {"host": "gpubox"}})
+        isfile.assert_not_called()
+        self.assertEqual(out["problems"], [])
+        self.assertIn("remote", out["warnings"][0])
+
+    def test_confirmed_cuda_mismatch_is_reported(self):
+        with mock.patch("training._driver_probe", return_value="Update the CUDA driver"), \
+                mock.patch("sys.platform", "linux"):
+            out = training.preflight({"dataset": "org/data"})
+        self.assertEqual(out["problems"], ["Update the CUDA driver"])
+
+    def test_mlx_host_checks_the_package_without_probing_nvidia(self):
+        with mock.patch("training._driver_probe", return_value="Install praisonai-train") as probe, \
+                mock.patch("sys.platform", "darwin"):
+            self.assertEqual(training.preflight({})["problems"], ["Install praisonai-train"])
+        probe.assert_called_once_with(check_cuda=False)
+
+    def test_the_probe_runs_in_a_child_so_the_engine_never_imports_torch(self):
+        before = set(sys.modules)
+        run = mock.Mock(return_value=types.SimpleNamespace(returncode=0, stdout="mismatch\n"))
+        self.assertEqual(training._driver_probe("py", run=run), "mismatch")
+        self.assertEqual(run.call_args.args[0][:2], ["py", "-c"])
+        self.assertFalse({m for m in set(sys.modules) - before
+                          if m.split(".")[0] in ("torch", "praisonai_train")})
+
+    def test_probe_outcomes(self):
+        def child(code, out=""):
+            return mock.Mock(return_value=types.SimpleNamespace(returncode=code, stdout=out))
+        self.assertIsNone(training._driver_probe("py", run=child(0)))          # no mismatch
+        self.assertIsNone(training._driver_probe("py", run=child(1, "x")))     # probe crashed
+        self.assertIn("Install praisonai-train", training._driver_probe("py", run=child(3)))
+        boom = mock.Mock(side_effect=subprocess.TimeoutExpired("py", 60))
+        self.assertIsNone(training._driver_probe("py", run=boom))
+
+    def test_the_real_probe_script_runs(self):
+        # The script itself, in this interpreter: exit 0 (installed) or 3 (not).
+        out = subprocess.run([sys.executable, "-c", training._PROBE.replace(
+            "praisonai_train.preflight", "praisonai_train_absent_xyz"), "package"],
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 3, out.stderr)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

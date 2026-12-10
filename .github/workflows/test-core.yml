@@ -9,6 +9,7 @@ on:
       - 'src/praisonai-code/**'
       - 'src/praisonai-bot/**'
       - 'src/praisonai-train/**'
+      - 'src/aitrain/**'
       - 'src/praisonai-browser/**'
       - 'src/praisonai-mcp/**'
       - 'src/praisonai-sandbox/**'
@@ -213,6 +214,11 @@ jobs:
           exit 1
         fi
         python -m pytest "${TESTS[@]}" "${PYTEST_ARGS[@]}"
+
+    - name: Verify the aitrain CLI alias
+      if: matrix.shard == 'train'
+      working-directory: src/aitrain
+      run: python -m pytest tests/ -q
 
   test-core-integration:
     name: test-core-integration
