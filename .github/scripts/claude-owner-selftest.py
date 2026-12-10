@@ -108,6 +108,8 @@ class OwnerClaudeTest(unittest.TestCase):
         self.git("config", "user.email", "test@example.invalid")
         self.git("config", "user.name", "Test")
         (self.checkout / "AGENTS.md").write_text("Trusted main rules\n")
+        (self.checkout / ".gitattributes").write_text("keep.txt export-ignore\n")
+        (self.checkout / "keep.txt").write_text("must not be deleted\n")
         package = self.checkout / "src" / "praisonai-agents"
         package.mkdir(parents=True)
         (package / "AGENTS.md").write_text("Trusted package rules\n")
@@ -437,6 +439,8 @@ class OwnerClaudeTest(unittest.TestCase):
         self.assertIn("https://example.invalid/comment", result.stdout)
         self.assertEqual(self.git("show", "main:app.py", cwd=self.origin), "original\n")
         self.assertEqual(self.git("show", "contributor:app.py", cwd=self.origin), "fixed\n")
+        self.assertEqual(self.git("show", "contributor:keep.txt", cwd=self.origin), "must not be deleted\n")
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.publisher).strip(), self.base)
         self.assertEqual(self.git("rev-parse", "contributor^", cwd=self.origin).strip(), self.pr_head)
         self.assertFalse(any(c[:2] == ["pr", "create"] for c in self.calls()))
         post = next(c for c in self.calls() if "POST" in c)
@@ -776,6 +780,7 @@ class ClaudeWorkflowRoutingTest(unittest.TestCase):
                             "action": "opened",
                             "pull_request": {
                                 "draft": False,
+                                "user": {"login": "praisonai-triage-agent[bot]"},
                                 "base": {"ref": "main"},
                                 "head": {"repo": {"full_name": "MervinPraison/PraisonAI"}},
                             },
@@ -785,6 +790,27 @@ class ClaudeWorkflowRoutingTest(unittest.TestCase):
                     "needs": {"prepare": {"outputs": {"publish": "true"}}},
                 },
                 True, "review-pr", True, False,
+            ),
+            (
+                "dependabot PR -> skipped (no repo secrets)",
+                {
+                    "github": {
+                        **pr_base,
+                        "actor": "dependabot[bot]",
+                        "event": {
+                            "action": "opened",
+                            "pull_request": {
+                                "draft": False,
+                                "user": {"login": "dependabot[bot]"},
+                                "base": {"ref": "main"},
+                                "head": {"repo": {"full_name": "MervinPraison/PraisonAI"}},
+                            },
+                        },
+                    },
+                    "inputs": {"mode": ""},
+                    "needs": {"prepare": {"outputs": {"publish": "true"}}},
+                },
+                False, "review-pr", False, False,
             ),
             (
                 "draft PR -> skipped",

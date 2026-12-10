@@ -5,7 +5,7 @@ on:
   issues:
     types: [opened, labeled]
   pull_request:
-    types: [opened, synchronize, ready_for_review]
+    types: [opened, synchronize, ready_for_review, reopened]
   issue_comment:
     types: [created]
   workflow_dispatch:
@@ -29,7 +29,12 @@ on:
 permissions: {}
 
 concurrency:
-  group: claude-${{ inputs.mode || (github.event_name == 'pull_request' && 'review-pr') || (github.event_name == 'issue_comment' && 'fix-pr') || ((github.event_name == 'issues' && ((github.event.action == 'opened' && github.event.issue.user.type == 'User' && (github.event.issue.author_association == 'OWNER' || github.event.issue.author_association == 'MEMBER' || github.event.issue.author_association == 'COLLABORATOR' || github.event.issue.author_association == 'CONTRIBUTOR') && (github.triggering_actor == github.actor || github.triggering_actor == 'MervinPraison')) || (github.event.action == 'labeled' && github.event.label.name == 'claude' && github.actor == 'MervinPraison' && github.actor_id == '454862' && github.triggering_actor == 'MervinPraison'))) && 'fix-issue' || 'triage-issue') }}-${{ inputs.number || github.event.issue.number || github.event.pull_request.number }}
+  group: >-
+    claude-${{
+      github.event_name == 'pull_request' && format('review-pr-auto-{0}', github.event.pull_request.number) ||
+      (github.event_name == 'issue_comment' && !(github.event.issue.pull_request != null && github.event.issue.state == 'open' && contains(github.event.comment.body, '@claude') && github.actor == 'MervinPraison' && github.actor_id == '454862') && format('comment-skip-{0}', github.event.comment.id)) ||
+      format('{0}-{1}', inputs.mode || (github.event_name == 'issue_comment' && 'fix-pr') || ((github.event_name == 'issues' && ((github.event.action == 'opened' && github.event.issue.user.type == 'User' && (github.event.issue.author_association == 'OWNER' || github.event.issue.author_association == 'MEMBER' || github.event.issue.author_association == 'COLLABORATOR' || github.event.issue.author_association == 'CONTRIBUTOR') && (github.triggering_actor == github.actor || github.triggering_actor == 'MervinPraison')) || (github.event.action == 'labeled' && github.event.label.name == 'claude' && github.actor == 'MervinPraison' && github.actor_id == '454862' && github.triggering_actor == 'MervinPraison'))) && 'fix-issue' || 'triage-issue'), inputs.number || github.event.issue.number || github.event.pull_request.number)
+    }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -52,7 +57,9 @@ jobs:
         (github.event_name == 'pull_request' &&
          github.event.pull_request.draft == false &&
          github.event.pull_request.base.ref == 'main' &&
-         github.event.pull_request.head.repo.full_name == 'MervinPraison/PraisonAI') ||
+         github.event.pull_request.head.repo.full_name == 'MervinPraison/PraisonAI' &&
+         github.actor != 'dependabot[bot]' &&
+         github.event.pull_request.user.login != 'dependabot[bot]') ||
         (github.ref == 'refs/heads/main' &&
          (
            (github.event_name == 'issues' &&
@@ -222,7 +229,9 @@ jobs:
         (github.event_name == 'pull_request' &&
          github.event.pull_request.draft == false &&
          github.event.pull_request.base.ref == 'main' &&
-         github.event.pull_request.head.repo.full_name == 'MervinPraison/PraisonAI')
+         github.event.pull_request.head.repo.full_name == 'MervinPraison/PraisonAI' &&
+         github.actor != 'dependabot[bot]' &&
+         github.event.pull_request.user.login != 'dependabot[bot]')
       )
     runs-on: ubuntu-latest
     timeout-minutes: 10

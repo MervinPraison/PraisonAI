@@ -22,10 +22,15 @@ check_daily_limit() {
   [[ "$max_daily" =~ ^[0-9]{1,9}$ ]] || max_daily=20
   max_daily=$((10#$max_daily))
   (( max_daily > 0 )) || return 0
-  local today ids count
+  local today ids count jq_filter
   today=$(date -u +%Y-%m-%d)
+  if [[ "$event" == 'pull_request' ]]; then
+    jq_filter=".workflow_runs[] | select((.id | tostring) != \"${GITHUB_RUN_ID:-0}\" and .event == \"pull_request\" and .conclusion != \"skipped\") | .id"
+  else
+    jq_filter=".workflow_runs[] | select((.id | tostring) != \"${GITHUB_RUN_ID:-0}\" and .event == \"$event\" and .conclusion != \"skipped\" and .conclusion != \"cancelled\") | .id"
+  fi
   if ! ids=$(gh api --paginate "repos/$repo/actions/workflows/claude.yml/runs?created=%3E%3D${today}T00:00:00Z&per_page=100" \
-    --jq ".workflow_runs[] | select((.id | tostring) != \"${GITHUB_RUN_ID:-0}\" and .event == \"$event\" and .conclusion != \"skipped\") | .id"); then
+    --jq "$jq_filter"); then
     printf 'Could not verify the daily automatic Claude limit. Skipping #%s; use workflow_dispatch to override.\n' \
       "$number" >> "$GITHUB_STEP_SUMMARY"
     echo 'skip=true' >> "$GITHUB_OUTPUT"
@@ -222,8 +227,12 @@ run_claude() {
     read_pr_meta "$handoff/pr-meta.env"
     tools="Read,Edit,Write,Glob,Grep"
     workdir="$handoff/source"
+    rm -rf "$workdir"
     mkdir -p "$workdir"
-    git archive "$HEAD_SHA" | tar -x -C "$workdir"
+    rm -f "$handoff/checkout.idx"
+    GIT_INDEX_FILE="$handoff/checkout.idx" git read-tree "$HEAD_SHA"
+    GIT_INDEX_FILE="$handoff/checkout.idx" git checkout-index --all --prefix="$workdir/"
+    rm -f "$handoff/checkout.idx"
   fi
   # A fresh config directory keeps host settings out while preserving OAuth.
   mkdir -p "$handoff/claude-config"
@@ -316,20 +325,20 @@ publish_review() {
 }
 
 stage_fix_patch() {
-  local path
-  git apply --cached "$publish/fix.patch"
-  git diff --cached --check
+  local dir="${1:-.}" path
+  git -C "$dir" apply --cached "$publish/fix.patch"
+  git -C "$dir" diff --cached --check
   while IFS= read -r -d '' path; do
     case "$path" in
       .github|.github/*|.claude|.claude/*|*/.claude|*/.claude/*|AGENTS.md|*/AGENTS.md|CLAUDE.md|*/CLAUDE.md|CLAUDE.local.md|*/CLAUDE.local.md|.mcp.json|*/.mcp.json)
         echo "Maintainer review required for a fix touching repository automation or agent instructions." >&2
         exit 1 ;;
     esac
-  done < <(git diff --cached --name-only --no-renames -z)
+  done < <(git -C "$dir" diff --cached --name-only --no-renames -z)
 }
 
 verify_fix() {
-  local command="${VALIDATION_COMMAND:-}"
+  local command="${VALIDATION_COMMAND:-}" workdir="."
   if [[ -n "$command" && ! "$command" =~ [^[:space:]] ]]; then
     echo "Validation must contain a command or be omitted." >&2
     exit 1
@@ -340,18 +349,21 @@ verify_fix() {
     if ! git cat-file -e "$HEAD_SHA^{commit}" 2>/dev/null; then
       git fetch --no-tags origin "refs/pull/$number/head"
     fi
-    git checkout --detach "$HEAD_SHA"
+    workdir="$handoff/verify-worktree"
+    rm -rf "$workdir"
+    git worktree prune
+    git worktree add --detach "$workdir" "$HEAD_SHA"
   fi
-  stage_fix_patch
+  stage_fix_patch "$workdir"
   if [[ -n "$command" ]]; then
-    git apply "$publish/fix.patch"
-    bash --noprofile --norc -e -o pipefail -c "$command"
+    git -C "$workdir" apply "$publish/fix.patch"
+    (cd "$workdir" && bash --noprofile --norc -e -o pipefail -c "$command")
   fi
 }
 
 publish_fix() {
   if [[ "$mode" == fix-pr ]]; then
-    local HEAD_SHA="" HEAD_REF="" pr cur_sha cur_ref cur_repo
+    local HEAD_SHA="" HEAD_REF="" pr cur_sha cur_ref cur_repo workdir
     read_pr_meta "$publish/pr-meta.env"
     pr=$(gh api "repos/$repo/pulls/$number")
     cur_sha=$(jq -er 'select(.state == "open") | .head.sha' <<< "$pr")
@@ -363,12 +375,15 @@ publish_fix() {
     git fetch --no-tags origin "refs/heads/$HEAD_REF"
     [[ "$(git rev-parse FETCH_HEAD)" == "$HEAD_SHA" ]] ||
       { echo "Remote branch moved while preparing. Dispatch again." >&2; exit 1; }
-    git checkout --detach "$HEAD_SHA"
-    stage_fix_patch
-    git -c core.hooksPath=/dev/null -c user.name='github-actions[bot]' \
+    workdir="$handoff/publish-worktree"
+    rm -rf "$workdir"
+    git worktree prune
+    git worktree add --detach "$workdir" "$HEAD_SHA"
+    stage_fix_patch "$workdir"
+    git -C "$workdir" -c core.hooksPath=/dev/null -c user.name='github-actions[bot]' \
       -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
       commit -m "fix: address feedback on PR #$number"
-    git push origin "HEAD:refs/heads/$HEAD_REF"
+    git -C "$workdir" push origin "HEAD:refs/heads/$HEAD_REF"
     {
       printf "Pushed follow-up commit to \`%s\` for PR #%s.\n\n" "$HEAD_REF" "$number"
       cat "$publish/fix.md"
