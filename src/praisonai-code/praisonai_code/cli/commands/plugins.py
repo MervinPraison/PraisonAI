@@ -546,27 +546,64 @@ def plugins_create(
         raise typer.Exit(1)
 
 
-@app.command("install")  
-def plugins_install(
-    source: str = typer.Argument(..., help="Path to plugin file to install"),
-    force: bool = typer.Option(False, "--force", "-f", help="Overwrite existing plugin"),
+@app.command("search")
+def plugins_search(
+    query: str = typer.Argument(..., help="Text to match in name, summary or hooks"),
 ):
-    """Install a single-file plugin.
-    
+    """Search the plugin catalogue, showing hooks, required env and trust tier.
+
+    Examples:
+        praisonai plugins search guardrail
+    """
+    from praisonai_code.cli.extension_catalogue import search_catalogue
+
+    entries = search_catalogue(query, "plugin")
+    if not entries:
+        typer.echo(f"No catalogue plugins matching '{query}'.")
+        return
+    for e in entries:
+        typer.echo(
+            f"{e.name}  [{e.trust_tier}]  hooks: {', '.join(e.provides_hooks) or '-'}  "
+            f"requires_env: {', '.join(e.requires_env) or '-'}  {e.summary}"
+        )
+
+
+@app.command("install")
+def plugins_install(
+    source: str = typer.Argument(..., help="Path to plugin file, or a catalogue plugin name"),
+    force: bool = typer.Option(False, "--force", "-f", help="Overwrite existing plugin"),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip the trust confirmation for catalogue plugins"),
+):
+    """Install a single-file plugin, or a catalogue plugin by name.
+
     Copies a plugin file to the user's plugin directory (~/.praison/plugins/).
-    
+    A name that is not a file is looked up in the plugin catalogue; its
+    capabilities and trust tier are shown before the package is installed.
+
     Examples:
         praisonai plugins install ./my_weather_plugin.py
         praisonai plugins install ./my_weather_plugin.py --force
+        praisonai plugins install pii-redactor
     """
     try:
         from pathlib import Path
         import shutil
         from praisonaiagents.plugins.discovery import ensure_plugin_dir
         from praisonaiagents.plugins.parser import parse_plugin_header_from_file
-        
+
         source_path = Path(source).expanduser().resolve()
-        
+
+        if not source_path.exists() and source_path.suffix != ".py":
+            from praisonai_code.cli.extension_catalogue import confirm_install, get_entry
+
+            entry = get_entry(source, "plugin")
+            if entry is not None:
+                if not confirm_install(entry, yes, typer.echo):
+                    typer.echo("Cancelled.")
+                    raise typer.Exit(1)
+                plugins_add(entry.requirement, dry_run=False, upgrade=False, global_env=False)
+                return
+
         # Validate source file
         if not source_path.exists():
             typer.echo(f"Error: File not found: {source}", err=True)
@@ -784,6 +821,8 @@ Manage plugins with: praisonai plugins <command>
 [bold]Commands:[/bold]
   [green]list[/green]        List available plugins
   [green]add[/green]         Install a plugin package and verify it registers
+  [green]search[/green]      Search the plugin catalogue
+  [green]install[/green]     Install a plugin file, or a catalogue plugin by name
   [green]info[/green]        Show plugin details
   [green]enable[/green]      Enable a plugin
   [green]disable[/green]     Disable a plugin
