@@ -12,6 +12,7 @@ import sys
 from praisonaiagents._logging import get_logger
 import threading
 import json
+import logging
 import time
 import uuid
 import weakref
@@ -67,6 +68,29 @@ def _cleanup_all_clients():
         except Exception:
             # Ignore exceptions during cleanup
             pass
+
+class _BenignSessionTerminationFilter(logging.Filter):
+    """Demote the SDK's DELETE-at-close warning when the server has no session to end.
+
+    404/405/410 on the Streamable HTTP session DELETE mean the session is already
+    gone or teardown is unsupported; every other record passes through unchanged.
+    """
+
+    _BENIGN = {f"Session termination failed: {code}" for code in (404, 405, 410)}
+
+    def filter(self, record):
+        if record.levelno == logging.WARNING and record.getMessage() in self._BENIGN:
+            logger.debug("MCP session teardown skipped (%s)", record.getMessage())
+            return False
+        return True
+
+
+def _install_session_termination_filter():
+    """Attach the benign-teardown filter to the SDK transport logger once."""
+    sdk_logger = logging.getLogger("mcp.client.streamable_http")
+    if not any(isinstance(f, _BenignSessionTerminationFilter) for f in sdk_logger.filters):
+        sdk_logger.addFilter(_BenignSessionTerminationFilter())
+
 
 def _register_cleanup():
     """Register the cleanup function to run at program exit."""
@@ -631,7 +655,8 @@ class HTTPStreamMCPClient:
         # Register this client for cleanup and setup exit handler
         _active_clients.add(self)
         _register_cleanup()
-        
+        _install_session_termination_filter()
+
         self._initialize()
         
     def _initialize(self):
