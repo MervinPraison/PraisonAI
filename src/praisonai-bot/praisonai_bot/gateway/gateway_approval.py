@@ -21,6 +21,7 @@ import logging
 from typing import Optional
 
 from praisonaiagents.approval.protocols import (
+    ApprovalAudienceProtocol,
     ApprovalDecision,
     ApprovalRequest,
 )
@@ -50,6 +51,13 @@ class GatewayApprovalBackend:
         timeout: Seconds to wait for a human decision (default 120).
         notify_url: Optional HTTP endpoint to POST a notification when
                     a request is pending (e.g. Slack webhook).
+        audience: Optional :class:`ApprovalAudienceProtocol`. When a request
+                  carries a ``session_id`` but no explicit
+                  ``authorized_reviewers``, the reviewers are derived from the
+                  session lineage (at most ``max_reviewers``) and re-checked
+                  with ``is_custody_current`` at decision time. An empty
+                  audience is denied (fail-closed).
+        max_reviewers: Upper bound on a derived audience (default 8).
 
     Example::
 
@@ -68,10 +76,14 @@ class GatewayApprovalBackend:
         manager: Optional[ExecApprovalManager] = None,
         timeout: float = 120.0,
         notify_url: Optional[str] = None,
+        audience: Optional[ApprovalAudienceProtocol] = None,
+        max_reviewers: int = 8,
     ) -> None:
         self._manager = manager
         self._timeout = timeout
         self._notify_url = notify_url
+        self._audience = audience
+        self._max_reviewers = max_reviewers
 
     @property
     def manager(self) -> ExecApprovalManager:
@@ -92,14 +104,37 @@ class GatewayApprovalBackend:
         if isinstance(request.context, dict):
             run_generation = request.context.get("run_generation")
 
+        # Explicit reviewers win; otherwise derive them from session lineage.
+        reviewers = request.authorized_reviewers
+        custody_check = None
+        if self._audience is not None and request.session_id and not reviewers:
+            audience, session_id = self._audience, request.session_id
+            try:
+                reviewers = audience.resolve_audience(
+                    session_id, max_reviewers=self._max_reviewers,
+                ).reviewers
+            except Exception as exc:
+                logger.warning("Approval audience lookup failed for %s: %s", session_id, exc)
+                reviewers = []
+            if not reviewers:
+                return ApprovalDecision(
+                    approved=False,
+                    reason="No approval audience found for this session",
+                    approver="gateway:audience",
+                )
+            custody_check = lambda resolver: bool(  # noqa: E731
+                resolver and audience.is_custody_current(session_id, resolver)
+            )
+
         request_id, future = await self.manager.register(
             tool_name=request.tool_name,
             arguments=request.arguments,
             agent_name=request.agent_name or "",
             risk_level=request.risk_level,
-            authorized_reviewers=request.authorized_reviewers,
+            authorized_reviewers=reviewers,
             session_id=request.session_id,
             run_generation=run_generation,
+            custody_check=custody_check,
         )
 
         # Fire optional notification (fire-and-forget)
