@@ -95,21 +95,12 @@ export class ExpressionCondition implements ConditionProtocol {
     // Supports: ==, !=, >, <, >=, <=, &&, ||, !
     return (context: Record<string, any>) => {
       try {
-        // Create a safe evaluation context
-        const keys = Object.keys(context);
-        const values = Object.values(context);
-        
-        // Replace variable names with context values
-        let evalExpr = expr;
-        for (const key of keys) {
-          const value = context[key];
-          const replacement = typeof value === 'string' ? `"${value}"` : String(value);
-          evalExpr = evalExpr.replace(new RegExp(`\\b${key}\\b`, 'g'), replacement);
-        }
-        
+        // Variables are resolved from the context by evaluateSimple; do not
+        // substitute their values into the text first, or the variable name
+        // being compared is replaced by its value and the lookup fails.
         // Evaluate the expression (simplified - in production use a proper parser)
         // This is a basic implementation for common cases
-        return this.evaluateSimple(evalExpr, context);
+        return this.evaluateSimple(expr.trim(), context);
       } catch {
         return false;
       }
