@@ -56,6 +56,7 @@ class TestAgent:
         assert agent.name == "Tool Agent"
         assert len(agent.tools) >= 1
     
+    @patch.object(LLM, '_supports_responses_api', lambda self: False)
     @patch('litellm.completion')
     def test_agent_execution(self, mock_completion, sample_agent_config):
         """Test agent task execution."""
@@ -214,6 +215,7 @@ class TestLLMIntegration:
         assert llm.model == 'gpt-5-nano'
         assert llm.api_key == 'test-key'
     
+    @patch.object(LLM, '_supports_responses_api', lambda self: False)
     @patch('litellm.completion')
     def test_llm_chat(self, mock_completion):
         """Test LLM chat functionality."""
