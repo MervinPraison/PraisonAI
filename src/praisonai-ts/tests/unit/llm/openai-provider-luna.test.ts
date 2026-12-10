@@ -370,4 +370,137 @@ describe('BaseLLM.buildRequestParams Luna & reasoning compatibility', () => {
     expect(sentBodies[1]).not.toHaveProperty('reasoning_effort');
     expect(sentBodies[1]).not.toHaveProperty('max_completion_tokens');
   });
+
+  it('strips temperature, top_p, and penalties on non-Luna reasoning models and strips unsupported penalties on Luna', () => {
+    for (const model of ['o3-mini', 'gpt-6.2-sol', 'gpt-5-mini', 'o1', 'o4-mini']) {
+      const body = new BaseLLM({
+        model,
+        maxTokens: 200,
+        temperature: 0.2,
+        topP: 0.9,
+        presencePenalty: 0.3,
+        frequencyPenalty: 0.4,
+        logitBias: { 42: -1 },
+      }).buildRequestParams([{ role: 'user', content: 'reason' }]);
+
+      expect(body).toMatchObject({ model, max_completion_tokens: 200 });
+      expect(body).not.toHaveProperty('max_tokens');
+      expect(body).not.toHaveProperty('temperature');
+      expect(body).not.toHaveProperty('top_p');
+      expect(body).not.toHaveProperty('presence_penalty');
+      expect(body).not.toHaveProperty('frequency_penalty');
+      expect(body).not.toHaveProperty('logit_bias');
+      expect(body).not.toHaveProperty('reasoning_effort');
+    }
+
+    const lunaPenalties = new BaseLLM({
+      model: 'gpt-6-luna',
+      maxTokens: 200,
+      presencePenalty: 0.3,
+      frequencyPenalty: 0.4,
+      logitBias: { 42: -1 },
+    }).buildRequestParams([{ role: 'user', content: 'hi' }]);
+
+    expect(lunaPenalties).toMatchObject({ model: 'gpt-6-luna', max_completion_tokens: 200 });
+    expect(lunaPenalties).not.toHaveProperty('presence_penalty');
+    expect(lunaPenalties).not.toHaveProperty('frequency_penalty');
+    expect(lunaPenalties).not.toHaveProperty('logit_bias');
+    expect(lunaPenalties).not.toHaveProperty('reasoning_effort');
+
+    const lunaSamplingAndPenalties = new BaseLLM({
+      model: 'gpt-6-luna',
+      temperature: 0.2,
+      topP: 0.9,
+      presencePenalty: 0.3,
+      frequencyPenalty: 0.4,
+      logitBias: { 42: -1 },
+    }).buildRequestParams([{ role: 'user', content: 'hi' }]);
+
+    expect(lunaSamplingAndPenalties).toMatchObject({
+      model: 'gpt-6-luna',
+      reasoning_effort: 'none',
+      temperature: 0.2,
+      top_p: 0.9,
+    });
+    expect(lunaSamplingAndPenalties).not.toHaveProperty('presence_penalty');
+    expect(lunaSamplingAndPenalties).not.toHaveProperty('frequency_penalty');
+    expect(lunaSamplingAndPenalties).not.toHaveProperty('logit_bias');
+  });
+
+  it('strips temperature and top_p on o3-mini/gpt-6.2-sol and preserves them on failover to gpt-4o-mini', async () => {
+    for (const primaryModel of ['o3-mini', 'gpt-6.2-sol']) {
+      const sentBodies: any[] = [];
+      const profiles = [
+        { name: 'primary', model: primaryModel, apiKey: 'key-1' },
+        { name: 'fallback', model: 'gpt-4o-mini', apiKey: 'key-2' },
+      ];
+      let idx = 0;
+      const failoverManager = {
+        getNextProfile: () => profiles[idx++ % profiles.length],
+        markFailure: jest.fn(),
+        markSuccess: jest.fn(),
+      };
+
+      const llm = new BaseLLM({
+        model: primaryModel,
+        maxTokens: 200,
+        temperature: 0.2,
+        topP: 0.9,
+        presencePenalty: 0.3,
+        frequencyPenalty: 0.4,
+        logitBias: { 7: 1 },
+        failoverManager,
+      });
+
+      const createPrimary = jest.fn(async (body: any) => {
+        sentBodies.push(body);
+        const err: any = new Error('rate limit exceeded');
+        err.status = 429;
+        throw err;
+      });
+      const createFallback = jest.fn(async (body: any) => {
+        sentBodies.push(body);
+        return {
+          id: 'chatcmpl-fallback',
+          model: 'gpt-4o-mini',
+          choices: [{ message: { role: 'assistant', content: 'recovered' }, finish_reason: 'stop' }],
+        };
+      });
+
+      jest.spyOn(llm as any, 'getClientFor').mockImplementation(async (profile: any) => ({
+        chat: {
+          completions: {
+            create: profile?.model === 'gpt-4o-mini' ? createFallback : createPrimary,
+          },
+        },
+      }));
+
+      const result = await llm.generate('hello');
+      expect(result.text).toBe('recovered');
+      expect(sentBodies).toHaveLength(2);
+
+      expect(sentBodies[0]).toMatchObject({
+        model: primaryModel,
+        max_completion_tokens: 200,
+      });
+      expect(sentBodies[0]).not.toHaveProperty('max_tokens');
+      expect(sentBodies[0]).not.toHaveProperty('temperature');
+      expect(sentBodies[0]).not.toHaveProperty('top_p');
+      expect(sentBodies[0]).not.toHaveProperty('presence_penalty');
+      expect(sentBodies[0]).not.toHaveProperty('frequency_penalty');
+      expect(sentBodies[0]).not.toHaveProperty('logit_bias');
+
+      expect(sentBodies[1]).toMatchObject({
+        model: 'gpt-4o-mini',
+        max_tokens: 200,
+        temperature: 0.2,
+        top_p: 0.9,
+        presence_penalty: 0.3,
+        frequency_penalty: 0.4,
+        logit_bias: { 7: 1 },
+      });
+      expect(sentBodies[1]).not.toHaveProperty('max_completion_tokens');
+      expect(sentBodies[1]).not.toHaveProperty('reasoning_effort');
+    }
+  });
 });

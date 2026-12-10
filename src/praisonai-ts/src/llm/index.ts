@@ -669,12 +669,29 @@ export class BaseLLM implements LLM {
 
   /**
    * Apply model-specific compatibility params (`max_tokens` vs
-   * `max_completion_tokens`, and Luna `reasoning_effort: 'none'`) for `model`.
+   * `max_completion_tokens`, Luna `reasoning_effort: 'none'`, and stripping
+   * unsupported sampling/penalty params on reasoning models) for `model`.
    * Re-evaluated per-attempt in {@link completion} so failover to another
-   * model never leaks Luna-only or reasoning-only fields onto the fallback.
+   * model never leaks reasoning-only fields or loses config sampling params.
    */
   private applyModelCompatParams(body: Record<string, unknown>, model: string): Record<string, unknown> {
     const out: Record<string, unknown> = { ...body, model };
+    if (out.temperature === undefined && this.config.temperature !== undefined) {
+      out.temperature = this.config.temperature;
+    }
+    if (out.top_p === undefined && this.config.topP !== undefined) {
+      out.top_p = this.config.topP;
+    }
+    if (out.presence_penalty === undefined && this.config.presencePenalty !== undefined) {
+      out.presence_penalty = this.config.presencePenalty;
+    }
+    if (out.frequency_penalty === undefined && this.config.frequencyPenalty !== undefined) {
+      out.frequency_penalty = this.config.frequencyPenalty;
+    }
+    if (out.logit_bias === undefined && this.config.logitBias !== undefined) {
+      out.logit_bias = this.config.logitBias;
+    }
+
     const tokenLimit =
       (out.max_completion_tokens as number | undefined) ??
       (out.max_tokens as number | undefined) ??
@@ -684,12 +701,11 @@ export class BaseLLM implements LLM {
     Object.assign(out, openaiTokenLimitParam(model, tokenLimit));
 
     delete out.reasoning_effort;
+    const isReasoningModel = 'max_completion_tokens' in openaiTokenLimitParam(model, 1);
     const hasTools = Array.isArray(out.tools) && out.tools.length > 0;
     const hasExplicitSampling =
       out.temperature !== undefined ||
       out.top_p !== undefined ||
-      out.presence_penalty !== undefined ||
-      out.frequency_penalty !== undefined ||
       out.logprobs !== undefined ||
       out.top_logprobs !== undefined;
     const lunaSampling = openaiSamplingParams(
@@ -700,6 +716,15 @@ export class BaseLLM implements LLM {
     );
     if (lunaSampling.reasoning_effort) {
       out.reasoning_effort = lunaSampling.reasoning_effort;
+    }
+    if (isReasoningModel) {
+      delete out.presence_penalty;
+      delete out.frequency_penalty;
+      delete out.logit_bias;
+      if ((lunaSampling.reasoning_effort as string | undefined) !== 'none') {
+        delete out.temperature;
+        delete out.top_p;
+      }
     }
     return out;
   }
