@@ -20,6 +20,21 @@ class BuildImageKwargsTests(unittest.TestCase):
         self.assertEqual(kw["size"], "1024x1024")
         self.assertEqual(kw["n"], 1)
 
+    def test_retired_models_excluded_from_defaults(self):
+        image_ids = [m["id"] for m in studio.IMAGE_MODELS]
+        self.assertNotIn("openai/dall-e-3", image_ids)
+        self.assertNotIn("openai/dall-e-2", image_ids)
+        video_ids = [m["id"] for m in studio.DEFAULT_MODELS]
+        self.assertNotIn("openai/sora-2", video_ids)
+        self.assertNotIn("openai/sora-2-pro", video_ids)
+        openai_hint_models = studio.credential_hints()["openai"]["models"]
+        self.assertNotIn("openai/dall-e-3", openai_hint_models)
+        self.assertNotIn("openai/sora-2", openai_hint_models)
+        self.assertNotIn("openai/sora-2-pro", openai_hint_models)
+        # Explicit dall-e-3 backward-compat kwarg mapping remains intact
+        kw = studio.build_image_kwargs("openai/dall-e-3", quality="high")
+        self.assertEqual(kw["quality"], "hd")
+
 
 class StudioProjectTests(unittest.TestCase):
     def setUp(self):

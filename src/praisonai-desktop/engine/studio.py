@@ -20,8 +20,6 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 DEFAULT_MODELS = [
-    {"id": "openai/sora-2", "label": "OpenAI Sora 2", "provider": "openai"},
-    {"id": "openai/sora-2-pro", "label": "OpenAI Sora 2 Pro", "provider": "openai"},
     {
         "id": "gemini/veo-3.1-generate-preview",
         "label": "Gemini Veo 3.1",
@@ -49,8 +47,6 @@ IMAGE_MODELS = [
         "label": "GPT-Image 2.5 Flare (alias)",
         "provider": "openai",
     },
-    {"id": "openai/dall-e-3", "label": "DALL·E 3", "provider": "openai"},
-    {"id": "openai/dall-e-2", "label": "DALL·E 2", "provider": "openai"},
 ]
 
 # Billing note shown in API + UI: frequent Flare calls burn through prepaid credit fast.
@@ -633,10 +629,8 @@ def credential_hints() -> Dict[str, Any]:
         "openai": {
             "env": ["OPENAI_API_KEY"],
             "models": [
-                "openai/sora-2",
-                "openai/sora-2-pro",
                 DEFAULT_IMAGE_MODEL,
-                "openai/dall-e-3",
+                "openai/gpt-image-2.5-flare",
             ],
             "url": "https://platform.openai.com/api-keys",
             "billing_note": IMAGE_COST_NOTICE,
