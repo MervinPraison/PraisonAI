@@ -160,6 +160,46 @@ export interface OpenAIServiceOptions {
 
 export const DEFAULT_OPENAI_SERVICE_MODEL = 'gpt-6-luna';
 
+const LUNA_MODEL_RE = /^gpt-6-luna(?:$|-)/i;
+const REASONING_FAMILY_RE = /^(gpt-5|gpt-6|o1|o3|o4)(?:$|[.-])/i;
+
+function bareOpenAIModel(model: string): string {
+    return model.split('/').pop() ?? model;
+}
+
+export function openaiSamplingParams(
+    model: string,
+    temperature: number,
+    hasTools = false,
+    hasCustomSampling = false
+): {
+    temperature?: number;
+    reasoning_effort?: ChatCompletionReasoningEffort;
+} {
+    const bare = bareOpenAIModel(model);
+    const customTemperature = temperature !== 0.7;
+    // Chat Completions only supports tools and custom sampling on Luna
+    // at reasoning effort "none". The installed SDK predates that value.
+    if (LUNA_MODEL_RE.test(bare) && (hasTools || customTemperature || hasCustomSampling)) {
+        return {
+            reasoning_effort: 'none' as ChatCompletionReasoningEffort,
+            ...(customTemperature ? { temperature } : {}),
+        };
+    }
+    const reasoningFamily = REASONING_FAMILY_RE.test(bare);
+    return reasoningFamily && !customTemperature ? {} : { temperature };
+}
+
+export function openaiTokenLimitParam(
+    model: string,
+    maxTokens?: number
+): { max_tokens?: number; max_completion_tokens?: number } {
+    if (maxTokens === undefined) return {};
+    return REASONING_FAMILY_RE.test(bareOpenAIModel(model))
+        ? { max_completion_tokens: maxTokens }
+        : { max_tokens: maxTokens };
+}
+
 export class OpenAIService {
     private model: string;
     private client: OpenAI | null = null;
@@ -197,17 +237,7 @@ export class OpenAIService {
         temperature?: number;
         reasoning_effort?: ChatCompletionReasoningEffort;
     } {
-        const customTemperature = temperature !== 0.7;
-        // Chat Completions only supports tools and custom temperature on Luna
-        // at reasoning effort "none". The installed SDK predates that value.
-        if (/^gpt-6-luna(?:$|-)/.test(this.model) && (hasTools || customTemperature)) {
-            return {
-                reasoning_effort: 'none' as ChatCompletionReasoningEffort,
-                ...(customTemperature ? { temperature } : {}),
-            };
-        }
-        const reasoningFamily = /^(gpt-5|gpt-6|o1|o3|o4)/.test(this.model);
-        return reasoningFamily && !customTemperature ? {} : { temperature };
+        return openaiSamplingParams(this.model, temperature, hasTools);
     }
 
     async generateText(

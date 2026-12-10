@@ -22,6 +22,7 @@
 import OpenAI from 'openai';
 import type { ChatCompletionMessageParam } from 'openai/resources/chat/completions';
 import { buildOpenAIClientOptions, resolveOpenAIApiKey } from './openaiClientOptions';
+import { openaiSamplingParams, openaiTokenLimitParam } from './openai';
 import { FunctionTool, type ToolConfig, type ToolContext } from '../tools/decorator';
 
 // ============================================================================
@@ -679,7 +680,7 @@ export class BaseLLM implements LLM {
     // request body that aliases it would change after the request was sent.
     const body: Record<string, unknown> = { model: c.model, messages: this.applyPromptCaching(messages).slice() };
     if (c.temperature !== undefined) body.temperature = c.temperature;
-    if (c.maxTokens !== undefined) body.max_tokens = c.maxTokens;
+    Object.assign(body, openaiTokenLimitParam(c.model, c.maxTokens));
     if (c.topP !== undefined) body.top_p = c.topP;
     if (c.n !== undefined) body.n = c.n;
     if (c.presencePenalty !== undefined) body.presence_penalty = c.presencePenalty;
@@ -706,6 +707,22 @@ export class BaseLLM implements LLM {
     const memory = this.claudeMemoryToolDefinition();
     if (memory) allTools.push(memory);
     if (allTools.length > 0) body.tools = allTools;
+    const hasExplicitSampling =
+      c.temperature !== undefined ||
+      c.topP !== undefined ||
+      c.presencePenalty !== undefined ||
+      c.frequencyPenalty !== undefined ||
+      c.logprobs !== undefined ||
+      c.topLogprobs !== undefined;
+    const lunaSampling = openaiSamplingParams(
+      c.model,
+      c.temperature ?? 0.7,
+      allTools.length > 0,
+      hasExplicitSampling
+    );
+    if (lunaSampling.reasoning_effort) {
+      body.reasoning_effort = lunaSampling.reasoning_effort;
+    }
     return body;
   }
 
