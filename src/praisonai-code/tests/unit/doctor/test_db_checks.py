@@ -147,4 +147,5 @@ def test_chromadb_protobuf_mismatch_names_the_dependency(monkeypatch):
 
     assert result.status == CheckStatus.WARN
     assert "gencode/runtime mismatch" in result.details
-    assert "python -m pip install --upgrade chromadb protobuf" in result.remediation
+    assert "upgrade chromadb and protobuf together" in result.remediation
+    assert db_checks.sys.executable in result.remediation

@@ -5,6 +5,7 @@ Validates database connectivity and configuration.
 """
 
 import os
+import sys
 
 from ..models import (
     CheckCategory,
@@ -432,7 +433,9 @@ def check_db_chromadb(config: DoctorConfig) -> CheckResult:
             "ChromaDB (Vector Store)",
             "chromadb",
             e,
-            remediation="Align the Protobuf runtime with the generated code: "
-                        "python -m pip install --upgrade chromadb protobuf"
-                        if protobuf_mismatch else None,
+            remediation=(
+                "Use the installer for this Python environment "
+                f"({sys.executable}) to upgrade chromadb and protobuf together."
+                if protobuf_mismatch else None
+            ),
         )
