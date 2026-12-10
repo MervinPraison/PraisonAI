@@ -240,6 +240,22 @@ class BotSupervisorTests(unittest.TestCase):
         self.assertIn("slack", cards)
         self.assertIn("SLACK_APP_TOKEN", [e["name"] for e in cards["slack"]["env"]])
 
+    def test_platform_catalog_reads_config_without_changing_the_environment(self):
+        import pathlib
+        from unittest.mock import patch
+
+        dotenv = pathlib.Path(self.home) / "catalog.env"
+        dotenv.write_text("TELEGRAM_BOT_TOKEN=fixture-token\nCATALOG_TEST_MARKER=fixture\n",
+                          encoding="utf-8")
+        with patch.dict(sys.modules, self._wizard_modules({})), \
+                patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": ""}, clear=True), \
+                patch.object(bots, "_praison_env_path", return_value=dotenv):
+            telegram = next(c for c in bots.platform_catalog() if c["platform"] == "telegram")
+            self.assertTrue(telegram["ready"])
+            self.assertEqual(os.environ["TELEGRAM_BOT_TOKEN"], "")
+            self.assertNotIn("CATALOG_TEST_MARKER", os.environ)
+        self.assertNotIn("fixture-token", json.dumps(telegram))
+
     def test_platform_catalog_without_praisonai_bot(self):
         from unittest.mock import patch
 
