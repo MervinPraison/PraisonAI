@@ -2910,26 +2910,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "error": "config must be an object"}, 400)
                 return
             from training import preflight
-            self._json({"ok": True, **preflight(
-                config, base=os.path.join(DATA_DIR, "runs"))})
-            return
-
-        if route == "/train/export":
-            payload = self._body()
-            try:
-                run = self._training().export(payload.get("run"),
-                                              payload.get("quant") or "q4_k_m")
-            except ValueError as exc:
-                self._json({"ok": False, "error": str(exc)}, 400)
-                return
-            except RuntimeError as exc:
-                self._json({"ok": False, "error": str(exc)}, 409)   # a job is live
-                return
-            except OSError as exc:
-                self._json({"ok": False, "error":
-                            f"could not create the export directory: {exc}"}, 500)
-                return
-            self._json({"ok": True, "run": run.summary()})
+            self._json({"ok": True, **preflight(config, runs_dir=DATA_DIR / "runs")})
             return
 
         if self.path == "/train/start":
