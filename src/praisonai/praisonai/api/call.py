@@ -82,7 +82,7 @@ def _resolve_realtime_endpoint():
         return explicit_url, headers
 
     model = os.getenv(
-        'PRAISONAI_REALTIME_MODEL', 'gpt-4o-realtime-preview-2024-10-01'
+        'PRAISONAI_REALTIME_MODEL', 'gpt-realtime-2.1'
     )
     return (
         f"wss://api.openai.com/v1/realtime?model={model}",

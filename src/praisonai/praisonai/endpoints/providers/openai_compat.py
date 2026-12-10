@@ -279,6 +279,12 @@ class OpenAICompatProvider(BaseProvider):
         # Return common models supported by LiteLLM
         models = [
             {
+                "id": "gpt-6-luna",
+                "object": "model",
+                "created": int(time.time()),
+                "owned_by": "openai",
+            },
+            {
                 "id": "gpt-4o-mini",
                 "object": "model",
                 "created": int(time.time()),
@@ -297,7 +303,7 @@ class OpenAICompatProvider(BaseProvider):
                 "owned_by": "openai",
             },
             {
-                "id": "claude-3-5-sonnet-20241022",
+                "id": "claude-sonnet-5-5",
                 "object": "model",
                 "created": int(time.time()),
                 "owned_by": "anthropic",
