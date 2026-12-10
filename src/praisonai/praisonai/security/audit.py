@@ -49,17 +49,30 @@ _DEFAULT_SENSITIVE_KEYS = frozenset({
 _REDACTED = "***REDACTED***"
 
 
-def _default_redactor(obj: Any, sensitive: frozenset = _DEFAULT_SENSITIVE_KEYS) -> Any:
-    """Recursively redact values whose key matches a sensitive name."""
-    if isinstance(obj, dict):
-        return {
-            k: (_REDACTED if isinstance(k, str) and k.lower() in sensitive
-                else _default_redactor(v, sensitive))
-            for k, v in obj.items()
-        }
-    if isinstance(obj, (list, tuple)):
-        return type(obj)(_default_redactor(v, sensitive) for v in obj)
-    return obj
+def _default_redactor(
+    obj: Any, sensitive: frozenset = _DEFAULT_SENSITIVE_KEYS, _active: Optional[set] = None,
+) -> Any:
+    """Redact sensitive keys, replacing recursive references with a marker."""
+    if not isinstance(obj, (dict, list, tuple)):
+        return obj
+    active = set() if _active is None else _active
+    identity = id(obj)
+    if identity in active:
+        return _REDACTED
+    active.add(identity)
+    try:
+        if isinstance(obj, dict):
+            return {
+                k: (_REDACTED if isinstance(k, str) and k.lower() in sensitive
+                    else _default_redactor(v, sensitive, active))
+                for k, v in obj.items()
+            }
+        values = [_default_redactor(v, sensitive, active) for v in obj]
+        if isinstance(obj, tuple):
+            return type(obj)._make(values) if hasattr(obj, "_fields") else tuple(values)
+        return values
+    finally:
+        active.remove(identity)
 
 
 class AuditLogHook:

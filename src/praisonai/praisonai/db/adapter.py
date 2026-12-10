@@ -699,10 +699,21 @@ class PraisonAIDB:
             try:
                 decoded = json.loads(value)
             except ValueError:
-                return redact_outbound(value)
+                # The streaming path can pass str(dict) instead of JSON.
+                from ast import literal_eval
+
+                if len(value) > 65536:
+                    return redact_outbound(value)
+                try:
+                    decoded = literal_eval(value.strip())
+                except (SyntaxError, ValueError, RecursionError):
+                    return redact_outbound(value)
+                render = str
+            else:
+                render = json.dumps
             redacted = _default_redactor(decoded)
             if redacted != decoded:
-                return redact_outbound(json.dumps(redacted, ensure_ascii=False))
+                return redact_outbound(render(redacted))
         return redact_outbound(value)
 
     @classmethod
@@ -720,19 +731,15 @@ class PraisonAIDB:
 
     @classmethod
     def _serialize_tool_call(cls, tool_name: str, args: Any, result: Any) -> str:
-        """Serialise a tool call for persistence, preserving the legacy payload shape.
-
-        A persistence layer's contract is preservation: the full tool result is
-        kept verbatim so an agent that resumes sees exactly what it did. Shared
-        by both the sync and async paths so they cannot drift. Non-JSON-native
-        args (datetime, Path, bytes, UUID, ...) fall back to ``str()`` so the
-        persistence hook never crashes a tool call that succeeded.
-        """
+        """Preserve the legacy payload format while redacting stored tool data."""
         import json
+
+        from praisonaiagents.secrets import redact_outbound
+
         return json.dumps({
             "tool": tool_name,
             "args": cls._redact_tool_value(args),
-            "result": cls._redact_tool_value(str(cls._redact_tool_value(result))),
+            "result": redact_outbound(str(cls._redact_tool_value(result))),
         }, default=str)
 
     def on_tool_call(

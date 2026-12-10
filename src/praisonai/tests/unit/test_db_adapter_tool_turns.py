@@ -11,6 +11,8 @@ import os
 import tempfile
 import unittest
 
+import pytest
+
 
 class TestPraisonAIDBToolTurnRoundTrip(unittest.TestCase):
     def setUp(self):
@@ -64,10 +66,6 @@ class TestPraisonAIDBToolTurnRoundTrip(unittest.TestCase):
         self.assertIsNone(history[3].tool_call_id)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 def test_stored_tool_turns_keep_their_shape_after_redaction(tmp_path):
     import asyncio
     import json
@@ -109,3 +107,63 @@ def test_stored_tool_turns_keep_their_shape_after_redaction(tmp_path):
     assert json.loads(async_turn.content) == {
         "tool": "lookup", "args": {"q": "a"}, "result": str({"token": _REDACTED, "ok": True})
     }
+
+
+@pytest.mark.parametrize("result_kind", ["namedtuple", "cycle"])
+def test_legacy_tool_results_keep_non_json_values(tmp_path, result_kind):
+    import asyncio
+    import json
+    from collections import namedtuple
+
+    from praisonai.db.adapter import SQLiteDB
+    from praisonai.security.audit import _REDACTED
+
+    if result_kind == "namedtuple":
+        result_type = namedtuple("Result", ["details"])
+        result = result_type({"message": "done", "token": "fixture"})
+        expected = str(result_type({"message": "done", "token": _REDACTED}))
+    else:
+        result = [{"message": "done", "token": "fixture"}]
+        result.append(result)
+        expected = str([{"message": "done", "token": _REDACTED}, _REDACTED])
+
+    path = str(tmp_path / "legacy-turns.db")
+    with SQLiteDB(path=path) as db:
+        db.on_agent_start("agent", "legacy")
+        db.on_tool_call("legacy", "lookup", {}, result)
+        asyncio.run(db.aon_tool_call("legacy", "lookup", {}, result))
+
+    with SQLiteDB(path=path) as db:
+        assert [json.loads(turn.content)["result"]
+                for turn in db.on_agent_start("agent", "legacy")] == [expected, expected]
+
+
+@pytest.mark.parametrize("is_streamed", [True, False])
+def test_tool_result_restores_sanitized_text_and_call_id(tmp_path, is_streamed):
+    import json
+
+    from praisonai.db.adapter import SQLiteDB
+    from praisonai.security.audit import _REDACTED
+
+    result = {"message": "done", "token": "fixture"} if is_streamed else {
+        "message": "\ud800", "token": "fixture"
+    }
+    content = str(result) if is_streamed else json.dumps(result)
+    path = str(tmp_path / "tool-results.db")
+    with SQLiteDB(path=path) as db:
+        db.on_agent_start("agent", "conversation")
+        db.on_tool_message("conversation", content, "call_1")
+
+    with SQLiteDB(path=path) as db:
+        (turn,) = db.on_agent_start("agent", "conversation")
+    assert turn.tool_call_id == "call_1"
+    result["token"] = _REDACTED
+    if is_streamed:
+        # Streaming passes the tool's Python string representation to the adapter.
+        assert turn.content == str(result)
+    else:
+        assert json.loads(turn.content) == result
+
+
+if __name__ == "__main__":
+    unittest.main()
