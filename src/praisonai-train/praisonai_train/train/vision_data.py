@@ -239,3 +239,26 @@ def holdout_split(rows: Sequence, size, seed: int = 3407):
     shuffled = list(rows)
     random.Random(seed).shuffle(shuffled)
     return shuffled[n:], shuffled[:n]
+
+
+def to_rl_row(row: Mapping) -> Dict[str, Any]:
+    """A converted ``{"messages": [...]}`` row as a GRPO row.
+
+    ``prompt``: the turns before the last assistant turn, each image reduced to
+    a ``{"type": "image"}`` placeholder. ``images``: those images in order (TRL's
+    ``images`` column). ``answer``: the last assistant turn's text, which reward
+    functions read as ``answer=[...]``.
+    """
+    prompt, answer = split_for_generation(row["messages"])
+    images, turns = [], []
+    for msg in prompt:
+        parts = []
+        for part in msg.get("content") or []:
+            if isinstance(part, Mapping) and part.get("type") == "image":
+                if "image" in part:
+                    images.append(part["image"])
+                parts.append({"type": "image"})
+            else:
+                parts.append(dict(part) if isinstance(part, Mapping) else part)
+        turns.append({"role": msg["role"], "content": parts})
+    return {"prompt": turns, "images": images, "answer": answer}
