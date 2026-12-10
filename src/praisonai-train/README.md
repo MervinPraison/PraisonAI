@@ -259,6 +259,7 @@ model and the tuned one on held-out rows and saves both in `eval.json` next to t
 | `text-diffusion` | Text-diffusion LMs (DiffusionGemma, LLaDA, Dream, SDAR) via Unsloth | exact match, CER, token F1, JSON fields | GPU-tested\* |
 | `reranker` | Cross-encoder rerankers on (query, passage) pairs | NDCG@10, MRR@10, MAP | New: unit-tested, not yet GPU-tested |
 | `classification` | Text / text-pair classifiers, single- or multi-label (BERT, ModernBERT, LLMs) | accuracy, macro/micro F1 | New: unit-tested, not yet GPU-tested |
+| `decision` | Unsloth decision models: score named choice / yes-no / score questions about a text, with calibrated confidence | accuracy, calibration error | New: unit-tested |
 | `speech` | Speech-to-text: Whisper, any `AutoModelForSpeechSeq2Seq` | WER, CER | New: unit-tested, not yet GPU-tested |
 | `tts` | Text-to-speech: Orpheus (SNAC), Sesame CSM, Llasa\*, Spark-TTS\*, OuteTTS\* | eval loss, optional ASR WER/CER | New: unit-tested, not yet GPU-tested |
 | `image` | LoRA for text-to-image diffusion: SD 1.x/2.x, SDXL, SD3, Flux\*, Qwen-Image\*, Qwen-Image-2.1, Z-Image, PixArt\* | denoising loss, sample grids, optional CLIP score | New: unit-tested, not yet GPU-tested |
