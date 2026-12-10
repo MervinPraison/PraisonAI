@@ -222,6 +222,10 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
         )
         self._interactive_registry = create_registry(store=self._callback_store)
         self._register_interactive_handlers()
+        # Content of the bot's own sent messages, so a reply/quote whose
+        # inbound event carries no text still resolves its referent.
+        from praisonaiagents.bots.protocols import InMemorySentMessageIndex
+        self._sent_index = InMemorySentMessageIndex()
         self._bot_context: Optional[BotContext] = None
         
         # Audio capabilities (set by BotCapabilities)
@@ -1743,7 +1747,8 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                 "reply_to": reply_to or "",
             }
         )
-        
+        self._record_sent(channel_id, sent, text)
+
         return BotMessage(
             message_id=str(sent.message_id),
             content=text,
@@ -1776,7 +1781,7 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
             # Use retry wrapper for reliable delivery
             # Create a lambda that captures kwargs properly
             send_kwargs = dict(kwargs)  # Copy to avoid closure issues
-            await deliver_with_retry(
+            sent = await deliver_with_retry(
                 lambda: self._application.bot.send_message(**send_kwargs),
                 policy=self._outbound_backoff,
                 platform="telegram",
@@ -1787,6 +1792,7 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                     "reply_to": str(reply_to) if reply_to else "",
                 }
             )
+            self._record_sent(chat_id, sent, text)
         else:
             chunks = chunk_message(
                 text,
@@ -1805,7 +1811,7 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                 
                 # Use retry wrapper for each chunk
                 send_kwargs = dict(kwargs)  # Copy to avoid closure issues
-                await deliver_with_retry(
+                sent = await deliver_with_retry(
                     lambda: self._application.bot.send_message(**send_kwargs),
                     policy=self._outbound_backoff,
                     platform="telegram",
@@ -1816,7 +1822,19 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                         "reply_to": str(reply_to) if reply_to and i == 0 else "",
                     }
                 )
-    
+                self._record_sent(chat_id, sent, chunk)
+
+    def _record_sent(self, chat_id: Any, sent: Any, text: str) -> None:
+        """Record a sent message in the sent-message index (best effort)."""
+        index = getattr(self, "_sent_index", None)
+        message_id = getattr(sent, "message_id", None)
+        if index is None or message_id is None:
+            return
+        try:
+            index.record(str(chat_id), str(message_id), text)
+        except Exception as e:  # noqa: BLE001 — indexing must never break a send
+            logger.debug("Sent-message index record failed: %s", e)
+
     @staticmethod
     def _remove_inbound_media(paths: List[str]) -> None:
         """Remove per-turn cached inbound media temp files (best effort).
@@ -2589,6 +2607,7 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                     ]
                 )
             message = await self._application.bot.send_message(**send_kwargs)
+            self._record_sent(target, message, rendered.get("text") or "")
             return str(message.message_id)
         except Exception as e:
             logger.error(f"Failed to render presentation: {e}")
@@ -2604,8 +2623,10 @@ def _resolve_quoted_ref(update, bot: "TelegramBot") -> Optional["QuotedRef"]:
 
     Telegram carries the referenced message on ``reply_to_message`` including
     its text/caption (and, on newer clients, an explicit ``quote`` of the
-    selected span) for both peer *and* bot messages — so the referent can be
-    resolved directly on the inbound path with no separate sent-message store.
+    selected span) for both peer *and* bot messages, so the referent is
+    resolved directly from the inbound update first. When the update carries
+    only the id (e.g. the bot's own rich message has no echoed text), the
+    bot's sent-message index (Issue #7164) is consulted as a fallback.
     Best-effort: any missing field or error yields ``None`` (degrades to
     today's context-blind behaviour, never drops the turn). Quoted content is
     returned as context only; callers render it as a quoted block, never as a
@@ -2621,7 +2642,13 @@ def _resolve_quoted_ref(update, bot: "TelegramBot") -> Optional["QuotedRef"]:
         if not quoted_text and replied is not None:
             quoted_text = getattr(replied, "text", "") or getattr(replied, "caption", "") or ""
         if not quoted_text:
-            return None
+            index = getattr(bot, "_sent_index", None)
+            ref_id = getattr(replied, "message_id", None) if replied is not None else None
+            chat = getattr(update.message, "chat", None)
+            chat_id = getattr(chat, "id", None)
+            if index is None or ref_id is None or chat_id is None:
+                return None
+            return index.lookup(str(chat_id), str(ref_id))
 
         author = "user"
         ref_id = ""
