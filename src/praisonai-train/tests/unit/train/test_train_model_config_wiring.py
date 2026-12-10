@@ -16,7 +16,7 @@ _COMMON = dict(output_dir="o", per_device_train_batch_size=1, gradient_accumulat
                warmup_steps=0.0, learning_rate=0.0, fp16=False, bf16=False, logging_steps=1,
                logging_first_step=True, optim="x", weight_decay=0.0, lr_scheduler_type="x",
                seed=0, report_to="none", max_steps=-1, num_train_epochs=1.0,
-               save_strategy="no", save_steps=1, max_length=0)
+               save_strategy="no", save_steps=1, max_length=0, ddp_find_unused_parameters=True)
 
 
 def _cfg_class(name, extra):
@@ -63,16 +63,19 @@ class _Tok:
         raise ValueError("no template")
 
 
-def _run(monkeypatch, tmp_path, config, method="dpo"):
+def _run(monkeypatch, tmp_path, config, method="dpo", model_config=None):
     monkeypatch.setattr(trainer_mod, "is_bfloat16_supported", lambda: False, raising=False)
     monkeypatch.setattr(trainer_mod, "SFTConfig", FakeSFTConfig, raising=False)
     monkeypatch.setattr(trainer_mod, "DPOConfig", FakeDPOConfig, raising=False)
     monkeypatch.setattr(trainer_mod, "DPOTrainer", _Trainer, raising=False)
     monkeypatch.setattr(trainer_mod, "SFTTrainer", _Trainer, raising=False)
+    monkeypatch.setattr(trainer_mod, "DistillationTrainer", _Trainer, raising=False)
     tm = trainer_mod.TrainModel.__new__(trainer_mod.TrainModel)
     tm.config = {"model_name": "m", "max_seq_length": 64, "method": method,
                  "final_model_dir": str(tmp_path / "out"), "output_dir": str(tmp_path),
                  "max_steps": 1, **config}
+    tm._distributed = model_config is not None
+    tm._model_cfg_cache = model_config
     tm.model, tm.hf_tokenizer, tm.processor = _Model(), _Tok(), None
     tm.load_datasets = lambda: _DS([{"prompt": "p", "chosen": "c", "rejected": "r"}])
     tm.train_model()
@@ -84,10 +87,45 @@ def _warnings_about(key, capsys):
             if "WARNING" in ln and key in ln]
 
 
+@pytest.mark.parametrize("overrides, model_fields, expected", [
+    ({}, {}, False),
+    ({"ddp_find_unused_parameters": True}, {}, True),
+    ({"ddp_find_unused_parameters": False}, {"num_experts": 8}, False),
+    ({"fsdp2": True}, {}, True),
+])
+def test_ddp_default_and_overrides_reach_the_trainer(
+    monkeypatch, tmp_path, overrides, model_fields, expected,
+):
+    args = _run(monkeypatch, tmp_path, overrides, method="sft", model_config={
+        "architectures": ["Qwen3ForCausalLM"], **model_fields,
+    })
+    assert args.ddp_find_unused_parameters is expected
+
+
 def test_training_arguments_reach_a_non_sft_config(monkeypatch, tmp_path):
     """P0-5: an SFTConfig-only filter deleted every DPO/GRPO-only key."""
     args = _run(monkeypatch, tmp_path, {"training_arguments": {"loss_type": "ipo"}})
     assert args.loss_type == "ipo"
+
+
+@pytest.mark.parametrize("accepts_max_length", [False, True])
+def test_distill_respects_its_length_fields(monkeypatch, tmp_path, capsys, accepts_max_length):
+    fields = {**_COMMON, "max_completion_length": 0}
+    if not accepts_max_length:
+        fields.pop("max_length")
+    config_cls = dataclasses.make_dataclass(
+        "DistillationConfig",
+        [(key, type(value), dataclasses.field(default=value)) for key, value in fields.items()],
+    )
+    monkeypatch.setattr(trainer_mod, "DistillationConfig", config_cls, raising=False)
+
+    args = _run(monkeypatch, tmp_path, {"teacher_model": "teacher", "max_completion_length": 32},
+                method="distill")
+    output = capsys.readouterr().out
+    assert args.max_completion_length == 32
+    assert getattr(args, "max_length", None) == (64 if accepts_max_length else None)
+    assert ("max_seq_length does not cap" in output) is not accepts_max_length
+    assert not any("WARNING" in line and "max_length" in line for line in output.splitlines())
 
 
 def test_warmup_ratio_becomes_fractional_warmup_steps(monkeypatch, tmp_path, capsys):
