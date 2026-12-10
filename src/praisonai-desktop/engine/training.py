@@ -28,6 +28,7 @@ import itertools
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -94,6 +95,12 @@ _RESERVED = frozenset(
     + [f"LPT{i}" for i in range(1, 10)])
 
 _SAFE_RUN_ID = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+# A llama.cpp quant name (q4_k_m, q8_0, f16, ...); it becomes an argv value.
+_SAFE_QUANT = re.compile(r"\A[a-z0-9_]{1,16}\Z")
+
+# The trainer refuses below this much free space on the output disk (its own
+# check in praisonai_train), and a GGUF export needs the same headroom.
+MIN_FREE_GB = 10
 
 
 def split_command(text, windows=None):
@@ -174,6 +181,10 @@ class Run:
         # an unrelated process. The start time pins which process the pid meant,
         # exactly as src-tauri/src/adopt.rs does for the engine.
         self.pid_start = None
+        # Set only on an export job: its argv (instead of the fine-tune's) and
+        # the folder its GGUF files are written to.
+        self.argv = None
+        self.artifact_dir = None
         self._lock = threading.Lock()
 
     # -- event history --------------------------------------------------
@@ -204,13 +215,17 @@ class Run:
 
     # -- lifecycle -------------------------------------------------------
     def summary(self):
-        return {
+        out = {
             "id": self.id, "state": self.state, "step": self.step,
             "total": self.total, "started": self.started, "ended": self.ended,
             "error": self.error,
             "elapsed": round((self.ended or time.time()) - self.started, 1),
             "last_loss": self.metrics[-1]["loss"] if self.metrics else None,
         }
+        if self.artifact_dir:
+            out["artifacts"] = (list_artifacts(self.artifact_dir)
+                                if self.state == DONE else [])
+        return out
 
     def finish(self, state, error=None):
         if self.state in TERMINAL:
@@ -283,7 +298,8 @@ class Trainer:
         try:
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump({**run.summary(), "pid": run.pid,
-                             "pid_start": run.pid_start}, fh)
+                             "pid_start": run.pid_start,
+                             "artifact_dir": run.artifact_dir}, fh)
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(tmp, path)
@@ -324,6 +340,7 @@ class Trainer:
             run.ended, run.error = saved.get("ended"), saved.get("error")
             run.pid = saved.get("pid")
             run.pid_start = saved.get("pid_start")
+            run.artifact_dir = saved.get("artifact_dir")
             if run.state not in TERMINAL:
                 if run.pid and _same_process(run.pid, run.pid_start):
                     run.state = RUNNING
@@ -343,10 +360,7 @@ class Trainer:
         so the honest answer is no.
         """
         with self._lock:
-            if self.current and self.current.state not in TERMINAL:
-                raise RuntimeError(
-                    f"run {self.current.id} is {self.current.state}. "
-                    "Stop it before starting another; one GPU runs one job.")
+            self._refuse_if_live()
             # Settle the id before creating anything.
             #
             # Two runs must never share a directory: they overwrite each
@@ -363,19 +377,83 @@ class Trainer:
                         "compared case-insensitively, because directories are)")
             else:
                 run_id = self._unused_id()
+            run = self._create(run_id, config)
+        self._launch(run)
+        return run
 
-            run_dir = os.path.join(self.dir, run_id)
-            os.makedirs(run_dir, exist_ok=True)
-            config_path = os.path.join(run_dir, "config.yaml")
-            _write_config(config_path, config)
-            run = Run(run_id, config_path, os.path.join(run_dir, "train.log"))
-            self.current = run
-            # appendleft, not insert(0): insert on a *full* bounded deque
-            # raises IndexError("deque already at its maximum size"), so the
-            # 51st run would have failed to start. appendleft evicts from the
-            # far end, which is the oldest run -- what the cap is for.
-            self.history.appendleft(run)
+    def export(self, run_id, quant="q4_k_m"):
+        """Export a finished run to GGUF as a job of its own.
 
+        The work is `praisonai-train export gguf` in a child process -- the
+        engine never imports torch -- and it is a run like any other: the same
+        one-GPU guard, log, progress stream, stop and restart survival. The
+        files it writes are listed in the job's summary once it is done.
+        """
+        source = self.get(run_id)
+        if source is None:
+            raise ValueError(f"no such run: {run_id!r}")
+        if source.state != DONE or source.artifact_dir:
+            raise ValueError(
+                f"only a finished training run can be exported; {source.id} is "
+                f"{'an export' if source.artifact_dir else source.state}")
+        quant = str(quant or "q4_k_m").lower()
+        if not _SAFE_QUANT.match(quant):
+            raise ValueError(f"unknown quantization method: {quant!r}")
+        config = _read_config(source.config_path)
+        model_dir = os.path.join(os.path.dirname(source.config_path),
+                                 str(config.get("final_model_dir") or "lora_model"))
+        if not os.path.isdir(model_dir):
+            raise ValueError(f"no trained model found at {model_dir}")
+        argv = self._export_base() + [
+            "export", "gguf", "--model-dir", model_dir, "--quant", quant]
+        if config.get("model_name"):
+            argv += ["--base-model", str(config["model_name"])]
+        with self._lock:
+            self._refuse_if_live()
+            run = self._create(self._unused_id(f"{source.id}-gguf"),
+                               {"export": "gguf", "source_run": source.id,
+                                "model_dir": model_dir, "quant": quant})
+            run.argv = argv
+            run.artifact_dir = os.path.join(model_dir, "gguf")
+        self._launch(run)
+        return run
+
+    def _export_base(self):
+        """The interpreter half of the export argv: the trainer's, not ours."""
+        override = os.environ.get("PRAISONAI_TRAIN_CMD", "").strip()
+        if not override:
+            return [self.python, "-m", "praisonai_train"]
+        base = split_command(override)
+        if not base or base[-1] != "llm":
+            raise ValueError(
+                "PRAISONAI_TRAIN_CMD does not end in `llm`, so the export command "
+                "cannot be derived from it. Run `praisonai-train export gguf "
+                "--model-dir <run>/lora_model` in the trainer's environment.")
+        return base[:-1]
+
+    def _refuse_if_live(self):
+        """Two jobs on one GPU OOM; called under self._lock."""
+        if self.current and self.current.state not in TERMINAL:
+            raise RuntimeError(
+                f"run {self.current.id} is {self.current.state}. "
+                "Stop it before starting another; one GPU runs one job.")
+
+    def _create(self, run_id, config):
+        """Make the run's directory and record it as current; under self._lock."""
+        run_dir = os.path.join(self.dir, run_id)
+        os.makedirs(run_dir, exist_ok=True)
+        config_path = os.path.join(run_dir, "config.yaml")
+        _write_config(config_path, config)
+        run = Run(run_id, config_path, os.path.join(run_dir, "train.log"))
+        self.current = run
+        # appendleft, not insert(0): insert on a *full* bounded deque
+        # raises IndexError("deque already at its maximum size"), so the
+        # 51st run would have failed to start. appendleft evicts from the
+        # far end, which is the oldest run -- what the cap is for.
+        self.history.appendleft(run)
+        return run
+
+    def _launch(self, run):
         # Record the run as pending *before* the supervisor thread exists.
         # start() returns the moment the thread is created, so an engine that
         # exits between here and the first post-spawn _persist would otherwise
@@ -384,9 +462,8 @@ class Trainer:
         # record with no pid is adopted as failed on the next boot, which is
         # the honest reading of "spawned, engine died, pid unknown".
         self._persist(run)
-        run.emit("start", {"id": run.id, "config": config_path})
+        run.emit("start", {"id": run.id, "config": run.config_path})
         threading.Thread(target=self._supervise, args=(run,), daemon=True).start()
-        return run
 
     def _id_taken(self, run_id):
         """Whether this id would land on an existing run or directory."""
@@ -399,13 +476,13 @@ class Trainer:
             return False       # nothing has been created yet
         return any(name.casefold() == folded for name in existing)
 
-    def _unused_id(self):
+    def _unused_id(self, prefix="run"):
         """A generated id that is free, even for two runs in the same second."""
         stamp = int(time.time())
-        candidate = f"run-{stamp}"
+        candidate = f"{prefix}-{stamp}"
         suffix = 2
         while self._id_taken(candidate):
-            candidate = f"run-{stamp}-{suffix}"
+            candidate = f"{prefix}-{stamp}-{suffix}"
             suffix += 1
         return candidate
 
@@ -421,6 +498,8 @@ class Trainer:
         """
         if self.command_builder:
             return self.command_builder(run)
+        if run.argv:
+            return list(run.argv)      # an export job carries its own argv
         override = os.environ.get("PRAISONAI_TRAIN_CMD", "").strip()
         base = (split_command(override) if override
                 else [self.python, "-m", "praisonai_train", "llm"])
@@ -626,8 +705,12 @@ def check_method_requirements(config):
     return method
 
 
-def preflight(config):
-    """Check local dataset paths and the selected trainer environment."""
+def preflight(config, base=None):
+    """Check local dataset paths, free disk and the selected trainer environment.
+
+    `base` is the folder a relative output_dir resolves against -- the runs
+    directory, since each run's trainer starts in its own folder there.
+    """
     problems, warnings = [], []
     if config.get("remote"):
         warnings.append("Dataset and GPU checks run on the remote training machine.")
@@ -656,7 +739,68 @@ def preflight(config):
         problem = _driver_probe(check_cuda=sys.platform != "darwin" and config.get("train") is not False)
         if problem:
             problems.append(problem)
+
+    output = os.path.expanduser(str(config.get("output_dir") or "outputs"))
+    free = free_gb(os.path.join(base or os.getcwd(), output))
+    if free is not None and free < MIN_FREE_GB:
+        warnings.append(
+            f"Low disk: {free:.1f} GB free for {output}; training and GGUF "
+            f"export need about {MIN_FREE_GB} GB.")
     return {"problems": problems, "warnings": warnings}
+
+
+def free_gb(path):
+    """Free GB on the volume that will hold `path`, or None if unknowable.
+
+    The output folder usually does not exist before the first run, so walk up
+    to the nearest folder that does: it is on the same volume.
+    """
+    path = os.path.abspath(path)
+    while not os.path.exists(path):
+        parent = os.path.dirname(path)
+        if parent == path:
+            return None
+        path = parent
+    try:
+        return shutil.disk_usage(path).free / 2 ** 30
+    except OSError:
+        return None
+
+
+def list_artifacts(gguf_dir):
+    """The GGUF files and Modelfile an export wrote, as full paths.
+
+    unsloth writes to the named folder or to `<name>_gguf` depending on its
+    version, so both are listed; its intermediate full-precision GGUF is not.
+    """
+    found = []
+    for folder in (gguf_dir, f"{gguf_dir}_gguf"):
+        try:
+            names = sorted(os.listdir(folder))
+        except OSError:
+            continue
+        found += [os.path.join(folder, name) for name in names
+                  if (name.endswith(".gguf") and "intermediate" not in name)
+                  or name == "Modelfile"]
+    return found
+
+
+def _read_config(path):
+    """Read back what _write_config wrote: JSON, or YAML when PyYAML exists."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+    except OSError:
+        return {}
+    try:
+        data = json.loads(text)
+    except ValueError:
+        try:
+            import yaml
+            data = yaml.safe_load(text)
+        except Exception:                               # noqa: BLE001
+            data = None
+    return data if isinstance(data, dict) else {}
 
 
 # Run in a child so the engine stays stdlib-only: the probe imports torch.

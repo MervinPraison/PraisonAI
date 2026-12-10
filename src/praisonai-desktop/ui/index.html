@@ -575,7 +575,8 @@ body.studio .inner.studio-wrap{max-width:52rem}
       <div class="inner">
         <div class="trainhd">
           <h2>Fine-tune a model</h2>
-          <p>Runs locally through praisonai-train.</p>
+          <p>Runs locally through praisonai-train.
+             <a href="https://docs.praison.ai/train">Training docs</a></p>
         </div>
 
         <form id="trainForm" class="tcard">
@@ -3618,10 +3619,51 @@ async function loadHistory(){
       meta.textContent=[run.last_loss!=null?`loss ${run.last_loss.toFixed(4)}`:null,
                         formatElapsed(run.elapsed)].filter(Boolean).join(' · ');
       row.append(pill,id,grow,meta);
+      if(run.state==='done'&&!Array.isArray(run.artifacts)){
+        // A finished fine-tune can be exported; an export job cannot.
+        const exp=document.createElement('button');
+        exp.type='button'; exp.className='ghost'; exp.textContent='Export GGUF';
+        exp.title='Run praisonai-train export gguf (q4_k_m) on this run';
+        exp.addEventListener('click',()=>exportRun(run.id,exp));
+        row.append(exp);
+      }
       if(run.error){ row.title=run.error; }
       tHistory.appendChild(row);
+      if(Array.isArray(run.artifacts)&&run.artifacts.length){
+        const files=document.createElement('div');
+        files.className='tartifacts';
+        files.style.cssText='color:var(--soft);font-size:.72rem;padding:0 0 6px 12px;white-space:pre-wrap;word-break:break-all';
+        files.textContent=run.artifacts.join('\n');
+        tHistory.appendChild(files);
+      }
     });
   }catch(e){ /* the history is a convenience; a failure here must not block training */ }
+}
+
+async function exportRun(runId,button){
+  button.disabled=true;
+  tError.textContent='';
+  try{
+    const res=await fetch(`http://127.0.0.1:${PORT}/train/export`,{
+      method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({run:runId,quant:'q4_k_m'})});
+    const body=await res.json();
+    if(!res.ok){
+      tError.textContent=body.error||`The engine refused the export (${res.status}).`;
+      button.disabled=false;
+      return;
+    }
+    // The export is a job like a run: same log, stop button and history row.
+    resetTrainDisplay();
+    tLive.hidden=false;
+    trainRunId=body.run.id;
+    setTrainState(body.run.state);
+    follow(trainRunId);
+    loadHistory();
+  }catch(err){
+    tError.textContent=`Could not reach the engine: ${err.message}`;
+    button.disabled=false;
+  }
 }
 
 async function refreshTraining(){

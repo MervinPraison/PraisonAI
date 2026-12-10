@@ -415,6 +415,63 @@ class EnvironmentPreflight(unittest.TestCase):
         self.assertEqual(status, 400, body)
 
 
+# Stands in for `praisonai-train`: `llm` writes the trained model where the real
+# trainer does (lora_model in the run folder); `export gguf` writes a .gguf
+# beside it. The command ends in `llm`, so the engine derives the export argv.
+FAKE_TRAIN_CLI = (
+    "import os, sys\n"
+    "args = sys.argv[1:]\n"
+    "if args[0] == 'llm':\n"
+    "    os.makedirs('lora_model'); print('trained')\n"
+    "else:\n"
+    "    assert args[:2] == ['export', 'gguf'], args\n"
+    "    out = os.path.join(args[args.index('--model-dir') + 1], 'gguf')\n"
+    "    os.makedirs(out)\n"
+    "    open(os.path.join(out, 'model.Q4_K_M.gguf'), 'w').close()\n"
+    "    open(os.path.join(out, 'Modelfile'), 'w').close()\n"
+    "    print('exported', args[args.index('--quant') + 1])\n")
+
+
+class TrainExport(unittest.TestCase):
+    """POST /train/export runs the export CLI as a job and lists its files."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.engine = EngineProcess(_python(FAKE_TRAIN_CLI) + " llm")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.engine.close()
+
+    def _finish(self, path, payload):
+        status, body = self.engine.request(path, payload)
+        self.assertEqual(status, 200, body)
+        run_id = body["run"]["id"]
+        events = self.engine.stream(f"/train/progress?run={run_id}&cursor=-1")
+        ending = next(data for kind, data in events if kind == "end")
+        self.assertEqual(ending["state"], "done", events)
+        return ending
+
+    def test_a_finished_run_exports_to_gguf_and_lists_the_files(self):
+        trained = self._finish("/train/start", {"config": CONFIG})
+        self.assertNotIn("artifacts", trained)       # a fine-tune, not an export
+        exported = self._finish("/train/export", {"run": trained["id"]})
+        names = sorted(os.path.basename(p) for p in exported["artifacts"])
+        self.assertEqual(names, ["Modelfile", "model.Q4_K_M.gguf"])
+        # An export cannot itself be exported.
+        status, body = self.engine.request("/train/export", {"run": exported["id"]})
+        self.assertEqual(status, 400, body)
+
+    def test_an_unknown_run_or_bad_quant_is_refused(self):
+        status, body = self.engine.request("/train/export", {"run": "no-such-run"})
+        self.assertEqual(status, 400, body)
+        trained = self._finish("/train/start", {"config": CONFIG})
+        status, body = self.engine.request(
+            "/train/export", {"run": trained["id"], "quant": "q4; rm -rf /"})
+        self.assertEqual(status, 400, body)
+        self.assertIn("quantization", body["error"])
+
+
 class TrainConcurrency(unittest.TestCase):
     """The long-running case: start, refuse a second, stop, and confirm."""
 

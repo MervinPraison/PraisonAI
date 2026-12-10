@@ -1187,12 +1187,101 @@ class Preflight(unittest.TestCase):
         boom = mock.Mock(side_effect=subprocess.TimeoutExpired("py", 60))
         self.assertIsNone(training._driver_probe("py", run=boom))
 
+    def test_low_disk_on_the_output_volume_is_a_warning_with_numbers(self):
+        os.environ["PRAISONAI_TRAIN_CMD"] = "other-python"
+        usage = types.SimpleNamespace(free=3 * 2 ** 30)
+        with tempfile.TemporaryDirectory() as base, \
+                mock.patch("training.shutil.disk_usage", return_value=usage) as du:
+            out = training.preflight({"output_dir": "outputs"}, base=base)
+        # outputs/ does not exist yet, so its nearest existing parent is asked.
+        self.assertEqual(os.path.realpath(du.call_args.args[0]), os.path.realpath(base))
+        self.assertEqual(out["problems"], [])
+        self.assertIn("Low disk: 3.0 GB free", out["warnings"][-1])
+
+    def test_enough_disk_adds_nothing(self):
+        os.environ["PRAISONAI_TRAIN_CMD"] = "other-python"
+        usage = types.SimpleNamespace(free=50 * 2 ** 30)
+        with mock.patch("training.shutil.disk_usage", return_value=usage):
+            out = training.preflight({})
+        self.assertFalse(any("disk" in w for w in out["warnings"]))
+
     def test_the_real_probe_script_runs(self):
         # The script itself, in this interpreter: exit 0 (installed) or 3 (not).
         out = subprocess.run([sys.executable, "-c", training._PROBE.replace(
             "praisonai_train.preflight", "praisonai_train_absent_xyz"), "package"],
             capture_output=True, text=True, timeout=60)
         self.assertEqual(out.returncode, 3, out.stderr)
+
+class Export(unittest.TestCase):
+    """The export argv reuses the praisonai-train CLI; nothing is reimplemented."""
+
+    def setUp(self):
+        self.env = mock.patch.dict(os.environ)
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        os.environ.pop("PRAISONAI_TRAIN_CMD", None)
+        self.home = tempfile.mkdtemp(prefix="praison-export-test-")
+        self.addCleanup(shutil.rmtree, self.home, True)
+        self.trainer = training.Trainer(self.home, "py")
+        self.spawned = []
+        # Record the argv the export would run, and run a no-op in its place.
+        self.trainer.command_builder = lambda run: (
+            self.spawned.append(run.argv) or [sys.executable, "-c", "pass"])
+
+    def _finished_run(self, final_model_dir="lora_model"):
+        run = self.trainer.start({"model_name": "unsloth/tiny", "dataset": "d",
+                                  "final_model_dir": final_model_dir})
+        self.assertTrue(_wait(lambda: run.state in training.TERMINAL))
+        os.makedirs(os.path.join(os.path.dirname(run.config_path), final_model_dir))
+        return run
+
+    def test_the_export_runs_the_train_cli_in_a_child(self):
+        source = self._finished_run()
+        job = self.trainer.export(source.id, "Q8_0")
+        self.assertTrue(_wait(lambda: job.state in training.TERMINAL))
+        model_dir = os.path.join(os.path.dirname(source.config_path), "lora_model")
+        self.assertEqual(self.spawned[-1], [
+            "py", "-m", "praisonai_train", "export", "gguf", "--model-dir", model_dir,
+            "--quant", "q8_0", "--base-model", "unsloth/tiny"])
+        self.assertEqual(job.summary()["artifacts"], [])    # nothing was written
+
+    def test_artifacts_are_listed_from_either_unsloth_folder(self):
+        with tempfile.TemporaryDirectory() as base:
+            gguf = os.path.join(base, "gguf")
+            os.makedirs(gguf + "_gguf")
+            for name in ("m.Q4_K_M.gguf", "m.BF16-intermediate.gguf", "Modelfile", "x.txt"):
+                open(os.path.join(gguf + "_gguf", name), "w").close()
+            self.assertEqual(
+                [os.path.basename(p) for p in training.list_artifacts(gguf)],
+                ["Modelfile", "m.Q4_K_M.gguf"])
+
+    def test_an_override_ending_in_llm_selects_the_trainer_interpreter(self):
+        os.environ["PRAISONAI_TRAIN_CMD"] = "/envs/cuda/bin/python -m praisonai_train llm"
+        self.assertEqual(self.trainer._export_base(),
+                         ["/envs/cuda/bin/python", "-m", "praisonai_train"])
+        os.environ["PRAISONAI_TRAIN_CMD"] = "/envs/cuda/bin/train-wrapper"
+        with self.assertRaises(ValueError):
+            self.trainer._export_base()
+
+    def test_refusals(self):
+        with self.assertRaises(ValueError):
+            self.trainer.export("no-such-run")
+        source = self._finished_run()
+        with self.assertRaises(ValueError):
+            self.trainer.export(source.id, "q4 --hf me/x")
+        missing = self._finished_run("elsewhere")
+        shutil.rmtree(os.path.join(os.path.dirname(missing.config_path), "elsewhere"))
+        with self.assertRaisesRegex(ValueError, "no trained model"):
+            self.trainer.export(missing.id)
+
+    def test_an_export_is_refused_while_a_job_holds_the_gpu(self):
+        source = self._finished_run()
+        self.trainer.command_builder = _script("import time; time.sleep(60)")
+        live = self.trainer.start({"model_name": "m", "dataset": "d"})
+        self.addCleanup(self.trainer.stop)
+        with self.assertRaisesRegex(RuntimeError, live.id):
+            self.trainer.export(source.id)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
