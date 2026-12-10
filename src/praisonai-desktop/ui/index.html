@@ -491,6 +491,7 @@ body.studio .inner.studio-wrap{max-width:52rem}
 .trun .grow{flex:1}
 .tnote{font-size:.76rem;color:var(--bad);margin-top:.6rem}
 .tnote:empty{display:none}
+#tError{white-space:pre-line}
 
 /* Utility classes standing in for inline style attributes.
    A style="" attribute is governed by style-src, and Tauri stamps a nonce on
@@ -739,7 +740,7 @@ body.studio .inner.studio-wrap{max-width:52rem}
             <button class="tbtn danger" id="tStop" type="button" hidden>Stop</button>
             <span class="pill" id="tState" hidden></span>
           </div>
-          <p class="tnote" id="tError" role="alert" style="white-space:pre-line"></p>
+          <p class="tnote" id="tError" role="alert"></p>
         </form>
 
         <div class="tcard" id="tLive" hidden>
@@ -3403,6 +3404,7 @@ function resetTrainDisplay(){
 let trainPreflightSeen='';     // the config whose preflight problems were shown
 trainForm.addEventListener('submit',async e=>{
   e.preventDefault();
+  if(tStart.disabled) return;
   tError.textContent='';
   const model=document.getElementById('tModel').value.trim();
   const dataset=document.getElementById('tDataset').value.trim();
@@ -3432,6 +3434,7 @@ trainForm.addEventListener('submit',async e=>{
         return;
       }
     }
+    trainPreflightSeen='';
     const res=await fetch(`http://127.0.0.1:${PORT}/train/start`,{
       method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({config})});

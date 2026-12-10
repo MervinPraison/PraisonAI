@@ -628,25 +628,24 @@ def check_method_requirements(config):
 
 GB = 1024 ** 3
 _DATA_SUFFIXES = (".json", ".jsonl", ".csv")
+_DATA_SAMPLE_BYTES = 1024 * 1024
+_SAMPLE_SKIPPED = object()
 # unsloth's GGUF export writes a merged 16-bit copy, then an f16 GGUF, then the
 # quantized file beside them: ~2 + 2 + 0.6 bytes per parameter, rounded up.
 _GGUF_BYTES_PER_PARAM = 5
 _PARAMS = re.compile(r"(?<![\d.])(\d+(?:\.\d+)?)\s*[Bb](?![A-Za-z])")
 
 
-def _dataset_names(dataset):
-    items = dataset if isinstance(dataset, list) else [dataset]
-    return [str((d.get("name") if isinstance(d, dict) else d) or "").strip()
-            for d in items]
-
-
 def dataset_problems(dataset, method="sft"):
-    """What is wrong with the local dataset files, read before any download.
-
-    Hub ids are left to the trainer: knowing their columns means fetching them.
-    """
+    """Sample the local sources whose path and format are known."""
     problems = []
-    for name in filter(None, _dataset_names(dataset)):
+    sources = dataset if isinstance(dataset, list) else [dataset]
+    for source in sources:
+        if not isinstance(source, dict):
+            source = {"name": source}
+        name = str(source.get("name") or "").strip()
+        if not name or source.get("data_files"):
+            continue  # Explicit data_files follows a separate trainer path.
         path = os.path.expanduser(name)
         if not os.path.isabs(path):
             if name.lower().endswith(_DATA_SUFFIXES + (".parquet",)):
@@ -656,37 +655,52 @@ def dataset_problems(dataset, method="sft"):
         if not os.path.isfile(path):
             problems.append(f"dataset file not found: {name}")
             continue
-        if not path.lower().endswith(_DATA_SUFFIXES):
-            continue                     # parquet etc.: the trainer reads it
+        if not path.lower().endswith(_DATA_SUFFIXES) or source.get("format"):
+            continue
         try:
             first = _first_row(path)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, RecursionError) as exc:
             problems.append(f"could not read dataset {name}: {exc}")
+            continue
+        if first is _SAMPLE_SKIPPED:
             continue
         if not first:
             problems.append(f"dataset {name} has no rows")
             continue
-        missing = [c for c in METHOD_COLUMNS.get(method, ()) if c not in first]
+        rename = source.get("rename")
+        columns = {rename.get(c, c) if isinstance(rename, dict) else c for c in first}
+        missing = [c for c in METHOD_COLUMNS.get(method, ()) if c not in columns]
         if missing:
             problems.append(f"{method} needs column(s) {', '.join(missing)}; "
-                            f"{os.path.basename(path)} has {', '.join(sorted(first))}")
+                            f"{os.path.basename(path)} has {', '.join(sorted(columns))}")
     return problems
 
 
 def _first_row(path):
-    """The first record of a JSON, JSONL or CSV file, as a dict (or None)."""
+    """Read at most one MiB to sample a JSON, JSONL or CSV source."""
     import csv
-    with open(path, encoding="utf-8") as fh:
-        if path.lower().endswith(".csv"):
-            return next(csv.DictReader(fh), None)
-        if path.lower().endswith(".jsonl"):
-            line = next((ln for ln in fh if ln.strip()), None)
-            return json.loads(line) if line else None
-        data = json.load(fh)
-    row = data[0] if isinstance(data, list) and data else data
-    if row is not None and not isinstance(row, dict):
-        raise ValueError("expected a list of objects")
-    return row or None
+    import io
+
+    ext = os.path.splitext(path)[1].lower()
+    with open(path, "rb") as fh:
+        sample = fh.read(_DATA_SAMPLE_BYTES + 1)
+    truncated = len(sample) > _DATA_SAMPLE_BYTES
+    if truncated:
+        if ext == ".json" or b"\n" not in sample:
+            return _SAMPLE_SKIPPED
+        sample = sample.rsplit(b"\n", 1)[0]
+    text = sample.decode("utf-8-sig")
+    if ext == ".csv":
+        row = next(csv.DictReader(io.StringIO(text, newline="")), None)
+    elif ext == ".jsonl":
+        line = next((ln for ln in text.splitlines() if ln.strip()), None)
+        row = json.loads(line) if line else (_SAMPLE_SKIPPED if truncated else None)
+    else:
+        data = json.loads(text)
+        row = (data[0] if data else None) if isinstance(data, list) else data
+    if row is not None and row is not _SAMPLE_SKIPPED and not isinstance(row, dict):
+        raise ValueError("expected a JSON object in the first row")
+    return row
 
 
 def estimate_gguf_bytes(model_name):
@@ -723,9 +737,13 @@ def _cuda_available():
 def preflight(config, home, *, helpers=None, cuda=None, disk_usage=None):
     """Problems (start would fail) and warnings, checked before any download."""
     method = (config.get("method") or "sft").lower()
+    if config.get("remote"):
+        return {"problems": [], "warnings": ["GPU checks skipped: the trainer runs remotely; "
+                                             "check dataset and disk on that machine"],
+                "disk": {"free_gb": None, "export_need_gb": None}}
     problems = dataset_problems(config.get("dataset"), method)
     warnings = []
-    if config.get("remote") or os.environ.get("PRAISONAI_TRAIN_CMD", "").strip():
+    if os.environ.get("PRAISONAI_TRAIN_CMD", "").strip():
         warnings.append("GPU checks skipped: the trainer runs in another environment")
     else:
         helpers = helpers or _train_helpers()
@@ -735,7 +753,8 @@ def preflight(config, home, *, helpers=None, cuda=None, disk_usage=None):
             stale = helpers.check()
             if stale:
                 problems.append(helpers.describe(stale))
-            mismatch = helpers.torch_driver_problem()
+            probe_cuda_driver = getattr(helpers, "torch_driver_problem", None)
+            mismatch = probe_cuda_driver() if probe_cuda_driver else None
             if mismatch:
                 problems.append(mismatch)
             elif (cuda or _cuda_available)() is False:
@@ -747,7 +766,7 @@ def preflight(config, home, *, helpers=None, cuda=None, disk_usage=None):
         free = (disk_usage or shutil.disk_usage)(probe).free
     except OSError:
         free = None
-    need = estimate_gguf_bytes(config.get("model_name"))
+    need = None if method == "reward" else estimate_gguf_bytes(config.get("model_name"))
     if need and free is not None and free < need:
         warnings.append(f"GGUF export needs about {need / GB:.1f} GB free; "
                         f"this disk has {free / GB:.1f} GB")

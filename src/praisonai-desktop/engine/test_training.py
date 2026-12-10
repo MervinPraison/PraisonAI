@@ -1189,6 +1189,20 @@ class Preflight(unittest.TestCase):
         self.assertIn("rejected", out[0])
         self.assertIn("chosen, prompt", out[0])
 
+    def test_dataset_columns_respect_trainer_rename(self):
+        path = self._file("pairs.jsonl", '{"question":"q","yes":"y","no":"n"}\n')
+        source = {"name": path, "rename": {"question": "prompt", "yes": "chosen", "no": "rejected"}}
+        self.assertEqual(training.dataset_problems([source], "dpo"), [])
+
+    def test_jsonl_row_must_be_an_object(self):
+        path = self._file("array.jsonl", '["not an object"]\n')
+        self.assertIn("expected a JSON object", training.dataset_problems(path)[0])
+
+    def test_large_json_array_is_left_for_the_trainer(self):
+        path = self._file("large.json", "x" * 100)
+        with mock.patch.object(training, "_DATA_SAMPLE_BYTES", 16):
+            self.assertEqual(training.dataset_problems(path), [])
+
     def test_good_json_and_csv_pass(self):
         js = self._file("ok.json", '[{"prompt": "p", "chosen": "c", "rejected": "r"}]')
         cs = self._file("ok.csv", "prompt,chosen,rejected\np,c,r\n")
@@ -1222,6 +1236,17 @@ class Preflight(unittest.TestCase):
                         helpers=FakeHelpers(stale=[("torch", None, "2.6.0")]))
         self.assertEqual(out["problems"], [])
         self.assertIn("skipped", out["warnings"][0])
+
+    def test_remote_paths_and_disk_are_left_for_the_remote_trainer(self):
+        out = self._run({"model_name": "Qwen3-8B", "remote": {"host": "gpubox"},
+                         "dataset": "/remote/data.jsonl"}, disk_usage=_disk(1))
+        self.assertEqual(out["problems"], [])
+        self.assertEqual(out["disk"], {"free_gb": None, "export_need_gb": None})
+
+    def test_older_helpers_without_cuda_mismatch_probe_still_work(self):
+        helpers = types.SimpleNamespace(check=lambda: [])
+        out = self._run({"model_name": "m"}, helpers=helpers)
+        self.assertEqual(out["problems"], [])
 
     def test_the_real_helpers_have_the_surface_used_here(self):
         root = pathlib.Path(__file__).resolve().parents[2] / "praisonai-train"
