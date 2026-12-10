@@ -43,7 +43,7 @@ class ModelSupportUnit(unittest.TestCase):
         self.assertTrue(server.model_needs_litellm("anthropic/claude-3"))
 
     def test_a_bare_id_does_not(self):
-        self.assertFalse(server.model_needs_litellm("gpt-4o-mini"))
+        self.assertFalse(server.model_needs_litellm("gpt-6-luna"))
         self.assertFalse(server.model_needs_litellm(""))
 
     def test_the_reason_matches_the_litellm_capability(self):
@@ -54,7 +54,7 @@ class ModelSupportUnit(unittest.TestCase):
             self.assertIsNone(server.unsupported_model_reason("ollama/llama3.2"))
         else:
             self.assertIsNotNone(server.unsupported_model_reason("ollama/llama3.2"))
-        self.assertIsNone(server.unsupported_model_reason("gpt-4o-mini"))
+        self.assertIsNone(server.unsupported_model_reason("gpt-6-luna"))
 
 
 class ModelSupportOverTheWire(unittest.TestCase):
@@ -96,9 +96,9 @@ class ModelSupportOverTheWire(unittest.TestCase):
     def test_a_rejected_write_does_not_change_the_model(self):
         if server.litellm_available():
             self.skipTest("litellm is installed in this venv; the guard is inert")
-        self.call("POST", "/settings", {"model": "gpt-4o-mini"})
+        self.call("POST", "/settings", {"model": "gpt-6-luna"})
         self.call("POST", "/settings", {"model": "ollama/llama3.2"})
-        self.assertEqual(server.load_settings().get("model"), "gpt-4o-mini",
+        self.assertEqual(server.load_settings().get("model"), "gpt-6-luna",
                          "a rejected model write still changed the saved model")
 
     def test_a_bare_id_still_saves(self):

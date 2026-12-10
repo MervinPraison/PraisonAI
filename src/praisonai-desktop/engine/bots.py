@@ -160,11 +160,11 @@ def _yaml_token(key: str, token_ref: str) -> str:
     return f'{key}: "${{{var}}}"'
 
 
-def _default_agent_block(model: str = "gpt-4o-mini") -> dict:
+def _default_agent_block(model: str = "gpt-6-luna") -> dict:
     return {
         "name": "Desktop Assistant",
         "instructions": "You are a helpful assistant. Reply briefly and clearly.",
-        "llm": model or "gpt-4o-mini",
+        "llm": model or "gpt-6-luna",
     }
 
 
@@ -263,7 +263,7 @@ class _ProcessHandle:
 class BotSupervisor:
     """Channel bots + optional gateway, persisted under the desktop data dir."""
 
-    def __init__(self, home: pathlib.Path, python: str, *, model: str = "gpt-4o-mini"):
+    def __init__(self, home: pathlib.Path, python: str, *, model: str = "gpt-6-luna"):
         self.home = home
         self.python = resolve_praison_python(python)
         self.model = model

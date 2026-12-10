@@ -1095,7 +1095,7 @@ def workspace_preview(rel: str) -> dict:
 # unknown keys and defaults missing ones so a hand-edited or older file can
 # never leave the engine half-configured.
 DEFAULT_SETTINGS = {
-    "model": os.environ.get("PRAISONAI_MODEL", "gpt-4o-mini"),
+    "model": os.environ.get("PRAISONAI_MODEL", "gpt-6-luna"),
     "temperature": 0.7,
     "max_tokens": 0,
     "top_p": 1,
@@ -2273,7 +2273,7 @@ class Handler(BaseHTTPRequestHandler):
             _BOTS = BotSupervisor(
                 DATA_DIR,
                 sys.executable,
-                model=str(cfg.get("model") or "gpt-4o-mini"),
+                model=str(cfg.get("model") or DEFAULT_SETTINGS["model"]),
             )
         return _BOTS
 
@@ -2285,7 +2285,7 @@ class Handler(BaseHTTPRequestHandler):
             cfg = load_settings()
             _KNOWLEDGE = KnowledgeSupervisor(
                 DATA_DIR,
-                model=str(cfg.get("model") or "gpt-4o-mini"),
+                model=str(cfg.get("model") or DEFAULT_SETTINGS["model"]),
             )
         return _KNOWLEDGE
 
