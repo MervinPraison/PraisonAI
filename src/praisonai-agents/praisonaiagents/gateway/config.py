@@ -21,7 +21,7 @@ from typing import (
 )
 
 if TYPE_CHECKING:  # pragma: no cover - typing only, no runtime import cost
-    from .protocols import TurnExecutorProtocol
+    from .protocols import GatewayRolePolicyProtocol, TurnExecutorProtocol
 
 
 # ---------------------------------------------------------------------------
@@ -1272,6 +1272,10 @@ class GatewayConfig:
     # Issue #6253: a value is either a scope list or
     # ``{"scopes": [...], "agents": [...]}`` (agent confinement).
     auth_scopes: Optional[Dict[str, Any]] = None
+    # Issue #7075: optional named roles assigned to identities
+    # (``{"default": ..., "defs": {...}, "assign": {...}}``). ``None`` keeps
+    # today's token-keyed behaviour. Validated at construction (fails closed).
+    roles: Optional[Dict[str, Any]] = None
     # Additive protocol surfaces (OpenAI-compatible / MCP) served on the same
     # app and auth. Opt-in; disabled by default so the gateway is unchanged.
     api: ApiConfig = field(default_factory=ApiConfig)
@@ -1359,6 +1363,19 @@ class GatewayConfig:
                 "max_unauthorized_frames must be >= 0 (use 0 to disable the "
                 "unauthorized-frame flood guard)"
             )
+        self._role_policy = None
+        if self.roles:
+            from .roles import StaticRolePolicy
+
+            self._role_policy = StaticRolePolicy.from_dict(self.roles)
+
+    @property
+    def role_policy(self) -> "Optional[GatewayRolePolicyProtocol]":
+        """The named-role policy, or ``None`` when no ``roles`` are configured.
+
+        Feed ``role_policy.effective_scopes(identity)`` to ``authorize_method``.
+        """
+        return self._role_policy
 
     @property
     def has_scope_policy(self) -> bool:
@@ -1459,6 +1476,9 @@ class GatewayConfig:
             "max_unauthorized_frames": self.max_unauthorized_frames,
             "push": self.push.to_dict(),
             "scope_policy_enabled": self.has_scope_policy,
+            "roles": (
+                self._role_policy.to_dict() if self._role_policy is not None else None
+            ),
             "api": self.api.to_dict(),
             "liveness": self.liveness.to_dict(),
             "turn_lock": self.turn_lock.to_dict(),
@@ -1571,7 +1591,7 @@ class MultiChannelGatewayConfig:
     _KNOWN_TOP_KEYS = frozenset({"gateway", "agents", "channels", "hooks", "config_version"})
     _KNOWN_GATEWAY_KEYS = frozenset({
         "host", "port", "trusted_proxies", "trust_operator_header", "cors_origins", "allowed_origins",
-        "auth_token", "auth", "auth_scopes", "max_connections",
+        "auth_token", "auth", "auth_scopes", "roles", "max_connections",
         "max_sessions_per_agent", "session_config", "heartbeat_interval",
         "reconnect_timeout", "per_turn_timeout", "ssl_cert", "ssl_key",
         "max_buffered_bytes", "max_queued_frames", "max_concurrent_runs",
@@ -1714,6 +1734,7 @@ class MultiChannelGatewayConfig:
                 gw_data.get("max_unauthorized_frames", 10)
             ),
             auth_scopes=auth_scopes,
+            roles=gw_data.get("roles") or None,
             api=ApiConfig.from_dict(gw_data.get("api")),
             liveness=LivenessConfig.from_dict(gw_data.get("liveness")),
             turn_lock=TurnLockConfig.from_dict(gw_data.get("turn_lock")),
