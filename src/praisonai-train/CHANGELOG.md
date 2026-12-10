@@ -5,6 +5,9 @@
 ### New
 - Vision RL: `praisonai-train llm` on a vision model accepts `method: grpo` (GRPO with Unsloth's `FastVisionModel` and TRL's `GRPOTrainer`). The prompt is the image plus the question, and `reward_funcs` (`builtin:` or `module:function`) read the `answer` column. GSPO is `importance_sampling_level: sequence`; `loss_type`, `epsilon`, `temperature` and the other named RL keys work as they do for text. Bad combinations are refused at config load: other methods (`dpo`, `rloo`, ...), RL keys on an `sft` run, missing rewards, eval keys that only apply to SFT, `fast_inference` with `finetune_vision_layers: true`, and a batch not divisible by `num_generations`.
 
+### Changes
+- A compressed `save_method` (`fp8`, `mxfp4`, `nvfp4`, `mxfp8`) checks that `llmcompressor` imports before training starts. Before, unsloth installed it after training, and on transformers > 5.10.1 or torch > 2.12 it picked an old build that failed on import, so the merge failed after the whole run.
+
 ## 0.2.16 (10 Dec 2026)
 
 ### Changes
