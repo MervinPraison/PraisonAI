@@ -140,7 +140,7 @@ Each kind of model has its own extra, so you install only what you train:
 | `[vision]` | same as `[llm]` | image → text models |
 | `[embedding]` | sentence-transformers, peft | `embedding` |
 | `[reranker]` | same as `[embedding]` | `reranker` |
-| `[classification]` | transformers, peft | `classification` |
+| `[classification]` | transformers with SentencePiece support, peft | `classification` |
 | `[audio]` | transformers, peft, torchcodec (needs FFmpeg) | `speech` |
 | `[tts]` | transformers, peft, snac, soundfile | `tts` |
 | `[image]` | diffusers, peft, pillow | `image` |

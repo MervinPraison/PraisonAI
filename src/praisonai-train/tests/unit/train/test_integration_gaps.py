@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from packaging.requirements import Requirement
 
 ROOT = Path(__file__).resolve().parents[3]
 REPO = ROOT.parents[1]
@@ -167,3 +168,10 @@ def test_the_llm_extra_pulls_no_other_praisonai_package():
     llm = data["project"]["optional-dependencies"]["llm"]
     names = {re.split(r"[<>=!\[ ]", spec)[0].strip() for spec in llm}
     assert not {n for n in names if n.startswith("praisonai")}, names
+
+
+def test_classification_extra_supports_sentencepiece_tokenizers():
+    data = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    classification = data["project"]["optional-dependencies"]["classification"]
+    requirements = {req.name: req for req in map(Requirement, classification)}
+    assert "sentencepiece" in requirements["transformers"].extras
