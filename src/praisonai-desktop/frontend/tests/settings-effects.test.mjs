@@ -41,7 +41,7 @@ function sseReader(frames) {
 }
 
 async function boot(cfg = {}, { confirmAnswer = true, sse = [], prefersReducedMotion = false,
-                                failSettingsWrite = false, connectClients } = {}) {
+                                failSettingsWrite = false, connectClients, connectors = [] } = {}) {
   const calls = [];
   const bodies = [];
   const settings = {
@@ -68,6 +68,8 @@ async function boot(cfg = {}, { confirmAnswer = true, sse = [], prefersReducedMo
       : u.includes('/chats/') ? { id: 'c1', title: 'Hi', messages: [] }
       : u.includes('/chats')  ? { chats: [{ id: 'c1', title: 'Hi', updated: 1, count: 2, project: '' }] }
       : u.includes('/connect/clients') ? connectClients
+      : u.includes('/connectors/status') ? { ok: true, connectors }
+      : u.includes('/connectors/catalog') ? { ok: true, connectors: [] }
       : u.includes('/update') ? { current: '1.0.0', latest: '2.0.0', checked: true,
                                   update_available: true, message: 'newer' }
       : { ok: true };
@@ -428,4 +430,20 @@ test('Connect lists clients and copies a snippet without writing config', async 
   } finally {
     b.window.close();
   }
+});
+
+test('MCP settings distinguish connector verification from Desktop chat tools', async (t) => {
+  const b = await boot({}, { connectors: [
+    { name: 'example', label: 'Example', state: 'connected', tools: 3, oauth: false },
+  ] });
+  t.after(() => b.window.close());
+  await openSettings(b, 'Integrations');
+  const row = [...b.doc.querySelectorAll('#setbody .srow')]
+    .find((element) => element.textContent.includes('MCP servers'));
+  click(row.querySelector('button'));
+  for (let i = 0; i < 40 && !b.doc.querySelector('#connlist .srow'); i++) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.match(b.doc.querySelector('#connlist .srow').textContent, /Connection verified · 3 tool/);
+  assert.match(b.doc.getElementById('panel').textContent, /Desktop chat uses its built-in tools/);
 });

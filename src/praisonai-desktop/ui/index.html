@@ -2841,7 +2841,7 @@ async function runActionInner(def){
       .filter(sv=>!sv.url);
     panel.innerHTML='<h2>MCP servers</h2>'
       +'<h3>Remote connectors</h3>'
-      +'<div class="hint">Sign in with OAuth and test the connection. Uses the same sign-in as <code>praisonai connectors</code>.</div>'
+      +'<div class="hint">Verify tool discovery here. OAuth sign-in is shared with <code>praisonai connectors</code>. Desktop chat uses its built-in tools.</div>'
       +'<div id="connlist"></div>'
       +'<div class="fld"><label>Add connector</label><select id="c-pick"></select></div>'
       +'<div class="row"><button id="c-add">Add connector</button></div>'
@@ -2889,13 +2889,11 @@ async function runActionInner(def){
       if(!r.ok){ await askConfirm(r.error,{danger:false,ok:'OK',cancel:'Dismiss'}); return; }
       runAction(def);
     };
-    // Remote connectors: catalog + OAuth loopback + health. "Connected" only
-    // after a real tools/list succeeds; tokens never reach the page.
     const connApi=(p,b)=>fetch('http://127.0.0.1:'+PORT+p,b?{method:'POST',
       headers:{'content-type':'application/json'},body:JSON.stringify(b)}:undefined)
       .then(r=>r.json());
     const connList=panel.querySelector('#connlist'), pick=panel.querySelector('#c-pick');
-    const LABEL={connected:'Connected',needs_auth:'Sign in required',authenticating:'Waiting for browser sign-in…',
+    const LABEL={connected:'Connection verified',needs_auth:'Sign in required',authenticating:'Waiting for browser sign-in…',
       needs_attention:'Needs attention',untested:'Not tested'};
     const showErr=async m=>askConfirm(m,{danger:false,ok:'OK',cancel:'Dismiss'});
     const renderConn=async()=>{

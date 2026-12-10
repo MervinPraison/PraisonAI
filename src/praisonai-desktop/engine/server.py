@@ -718,6 +718,13 @@ SETTINGS_PATH = DATA_DIR / "settings.json"
 MCP_PATH = DATA_DIR / "mcp.json"
 
 
+_MCP_CONFIG_LOCK = threading.Lock()
+
+
+class MCPNameConflict(ValueError):
+    """An MCP name already belongs to a different configuration."""
+
+
 def load_mcp() -> list:
     try:
         return json.loads(MCP_PATH.read_text()).get("servers", [])
@@ -730,6 +737,34 @@ def save_mcp(servers: list) -> None:
     tmp = MCP_PATH.with_suffix(".tmp")
     tmp.write_text(json.dumps({"servers": servers}, indent=1))
     _replace_with_retry(tmp, MCP_PATH)
+
+
+def update_mcp(body: dict) -> list:
+    if not isinstance(body, dict):
+        raise ValueError("expected an MCP configuration object")
+    action = body.get("action")
+    name = body.get("name")
+    with _MCP_CONFIG_LOCK:
+        servers = load_mcp()
+        if action == "add":
+            name = str(name or "").strip()
+            if not name:
+                raise ValueError("name is required")
+            if any(row.get("name") == name and row.get("url") for row in servers):
+                raise MCPNameConflict(f"MCP name {name!r} is already in use")
+            servers = [row for row in servers if row.get("name") != name]
+            servers.append({"name": name, "command": str(body.get("command", "")),
+                            "args": body.get("args") or [], "enabled": bool(body.get("enabled", True))})
+        elif action == "remove":
+            servers = [row for row in servers if row.get("name") != name]
+        elif action == "toggle":
+            for row in servers:
+                if row.get("name") == name:
+                    row["enabled"] = not row.get("enabled", True)
+        else:
+            raise ValueError("unknown action")
+        save_mcp(servers)
+    return servers
 
 
 # --- remote MCP connectors ------------------------------------------------------
@@ -756,9 +791,16 @@ def add_connector(connector_id: str) -> dict:
         raise ValueError(f"unknown connector: {connector_id}")
     row = {"name": entry.id, "label": entry.label, "url": entry.url,
            "oauth": entry.oauth, "enabled": True}
-    save_mcp([x for x in load_mcp() if x.get("name") != entry.id] + [row])
-    with _CONNECTOR_LOCK:
-        _CONNECTOR_STATE.pop(entry.id, None)
+    with _MCP_CONFIG_LOCK:
+        servers = load_mcp()
+        for existing in servers:
+            if existing.get("name") == entry.id:
+                if existing.get("url") == entry.url:
+                    return existing
+                raise MCPNameConflict(f"MCP name {entry.id!r} is already in use")
+        save_mcp([*servers, row])
+        with _CONNECTOR_LOCK:
+            _CONNECTOR_STATE.pop(entry.id, None)
     return row
 
 
@@ -3024,28 +3066,14 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, TypeError):
                 self.send_error(400)
                 return
-            servers = load_mcp()
-            action = body.get("action")
-            if action == "add":
-                name = str(body.get("name", "")).strip()
-                if not name:
-                    self._json({"ok": False, "error": "name is required"}, 400)
-                    return
-                servers = [x for x in servers if x.get("name") != name]
-                servers.append({"name": name,
-                                "command": str(body.get("command", "")),
-                                "args": body.get("args") or [],
-                                "enabled": bool(body.get("enabled", True))})
-            elif action == "remove":
-                servers = [x for x in servers if x.get("name") != body.get("name")]
-            elif action == "toggle":
-                for x in servers:
-                    if x.get("name") == body.get("name"):
-                        x["enabled"] = not x.get("enabled", True)
-            else:
-                self._json({"ok": False, "error": "unknown action"}, 400)
+            try:
+                servers = update_mcp(body)
+            except MCPNameConflict as exc:
+                self._json({"ok": False, "error": str(exc)}, 409)
                 return
-            save_mcp(servers)
+            except ValueError as exc:
+                self._json({"ok": False, "error": str(exc)}, 400)
+                return
             self._json({"ok": True, "servers": servers})
             return
 
@@ -3065,6 +3093,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "error": CONNECTORS_HINT}, 503)
             except KeyError as exc:
                 self._json({"ok": False, "error": str(exc.args[0])}, 404)
+            except MCPNameConflict as exc:
+                self._json({"ok": False, "error": str(exc)}, 409)
             except ValueError as exc:
                 self._json({"ok": False, "error": str(exc)}, 400)
             return
