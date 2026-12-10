@@ -2,6 +2,7 @@
 config errors, and (when sentence-transformers is installed) real tiny runs."""
 import json
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -210,6 +211,41 @@ def test_reranker_launch_does_not_need_unsloth(monkeypatch):
     launch_mod.launch({"task": "reranker", "model_name": "m"})
     assert calls == [[sys.executable, "-u", "-m",
                       "praisonai_train.train.reranker.trainer", "train"]]
+
+
+@pytest.mark.parametrize(("device", "mode", "n_gpu", "expected_n_gpu"), [
+    ("cuda", "not_distributed", 2, 1),
+    ("cuda", "distributed", 2, 2),
+    ("cuda", "not_parallel", 1, 1),
+    ("cpu", "not_parallel", 0, 0),
+    ("mps", "not_parallel", 1, 1),
+])
+def test_reranker_avoids_implicit_cuda_data_parallel(
+    tmp_path, monkeypatch, device, mode, n_gpu, expected_n_gpu,
+):
+    args = SimpleNamespace(device=SimpleNamespace(type=device), parallel_mode=mode, _n_gpu=n_gpu)
+    monkeypatch.setitem(sys.modules, "transformers.training_args", SimpleNamespace(
+        ParallelMode=SimpleNamespace(NOT_DISTRIBUTED="not_distributed"),
+    ))
+
+    def build_trainer(**kwargs):
+        assert kwargs["args"] is args
+        assert args._n_gpu == expected_n_gpu
+        return object()
+
+    monkeypatch.setitem(sys.modules, "sentence_transformers.cross_encoder", SimpleNamespace(
+        CrossEncoderTrainingArguments=lambda **kwargs: args,
+        CrossEncoderTrainer=build_trainer,
+    ))
+    monkeypatch.setattr(rr.common, "run_stages", lambda *a, **kw: None)
+    reranker = rr.RerankerTrainer(config={
+        "model_name": "m", "dataset": "d", "output_dir": str(tmp_path),
+    })
+    reranker.model = SimpleNamespace(save_pretrained=lambda *a: None)
+    monkeypatch.setattr(reranker, "load_dataset", lambda: ([{}], None))
+    monkeypatch.setattr(reranker, "build_loss", lambda model: object())
+
+    reranker.train()
 
 
 def _tiny_bert(tmp_path):
