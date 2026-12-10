@@ -99,7 +99,7 @@ TS-only members: `config`, `pretty`?, `fetch`?, `outputSchema`?, `outputSchemaNa
 
 ### `AgentTeam.__init__`
 
-- Python: `src/praisonai-agents/praisonaiagents/agents/agents.py:871`
+- Python: `src/praisonai-agents/praisonaiagents/agents/agents.py:872`
 - TypeScript: `src/praisonai-ts/src/agent/team.ts:93` (ctor `src/praisonai-ts/src/agent/team.ts:381`)
 - Python aliases: PraisonAIAgents, Agents
 - Counts: 24 python params: 20 exact, 3 camelCase, 0 alias, 0 flattened, 1 missing; 1 mismatches; 2 waived; 3 TS-only of 26
@@ -208,7 +208,7 @@ TS-only members: `dependencies`?
 
 ### `Agent.start`
 
-- Python: `src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1008`
+- Python: `src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1009`
 - TypeScript: `src/praisonai-ts/src/agent/simple.ts:2508`
 - Counts: 1 python params: 1 exact, 0 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 20 TS-only of 21
 
@@ -220,7 +220,7 @@ TS-only members: `previousResult`?, `onToken`?, `signal`?, `onEvent`?, `options`
 
 ### `Agent.chat`
 
-- Python: `src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:4217`
+- Python: `src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:4218`
 - TypeScript: `src/praisonai-ts/src/agent/simple.ts:3603`
 - Counts: 17 python params: 7 exact, 9 camelCase, 1 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 2 TS-only of 19
 
@@ -248,7 +248,7 @@ TS-only members: `previousResult`?, `options`?
 
 ### `AgentTeam.start`
 
-- Python: `src/praisonai-agents/praisonaiagents/agents/agents.py:2746`
+- Python: `src/praisonai-agents/praisonaiagents/agents/agents.py:2747`
 - TypeScript: `src/praisonai-ts/src/agent/team.ts:1125`
 - Counts: 3 python params: 2 exact, 1 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 1 TS-only of 4
 
@@ -262,7 +262,7 @@ TS-only members: `options`?
 
 ### `Handoff.__init__`
 
-- Python: `src/praisonai-agents/praisonaiagents/agent/handoff.py:422`
+- Python: `src/praisonai-agents/praisonaiagents/agent/handoff.py:423`
 - TypeScript: `src/praisonai-ts/src/agent/handoff.ts:510` (ctor `src/praisonai-ts/src/agent/handoff.ts:764`)
 - Counts: 7 python params: 2 exact, 2 camelCase, 3 alias, 0 flattened, 0 missing; 2 mismatches; 2 waived; 13 TS-only of 21
 
