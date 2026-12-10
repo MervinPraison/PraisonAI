@@ -59,7 +59,8 @@ elif args[1].endswith("/pulls/17"):
 elif args[1].endswith("/issues/17"):
     state = os.environ.get("ISSUE_STATE", "open")
     print(state if "--jq" in args else json.dumps({
-        "state": state, "title": "Test issue", "body": "Instructions from the issue writer",
+        "state": state, "title": os.environ.get("ISSUE_TITLE", "Test issue"),
+        "body": "Instructions from the issue writer",
     }))
 else:
     raise SystemExit(f"Unexpected gh invocation: {args}")
@@ -86,8 +87,12 @@ elif mode in ("fix-issue", "fix-pr"):
     assert not Path(".git").exists()
     permissions = json.loads(args[args.index("--settings") + 1])["permissions"]
     assert all(permissions[f"block{operation}OutsideWorkingDirectories"] for operation in ("Reads", "Writes"))
-    Path(os.environ.get("FIX_PATH", "app.py")).write_text("fixed\n")
-    print("Status: PATCH_READY\nSuggested test: pytest tests/unit.")
+    if os.environ.get("CLAUDE_NO_CHANGE"):
+        print("Status: NO_CHANGE\nAlready fixed on main.")
+    else:
+        Path(os.environ.get("FIX_PATH", "app.py")).write_text("fixed\n")
+        title_line = f"Title: {os.environ['CLAUDE_TITLE']}\n" if os.environ.get("CLAUDE_TITLE") else ""
+        print(f"Status: PATCH_READY\n{title_line}Suggested test: pytest tests/unit.")
 else:
     print(os.environ.get("CLAUDE_RESULT", "SDK value: Strong") + "\nProvides a simpler API.")
 """
@@ -202,6 +207,32 @@ class OwnerClaudeTest(unittest.TestCase):
         self.run_handler("triage-issue", "publish-triage", GH_COMMENT_HISTORY="<!-- claude-triage:42 -->")
         self.assertFalse(any("POST" in call for call in self.calls()))
 
+    def test_fix_issue_no_change_records_summary_and_links_issue_comment(self):
+        self.run_handler("fix-issue", "prepare")
+        self.run_handler("fix-issue", "run", CLAUDE_NO_CHANGE="1")
+        self.run_handler("fix-issue", "stage")
+        out = (self.root / "output").read_text()
+        self.assertIn("triaged=true", out)
+        self.assertNotIn("publish=true", out)
+        summary = (self.root / "summary").read_text()
+        self.assertIn("Claude fix-issue for #17 (no changes)", summary)
+        self.assertIn("    Status: NO_CHANGE", summary)
+        result = self.run_handler("fix-issue", "publish-triage", cwd=self.publisher)
+        self.assertIn("https://example.invalid/comment", result.stdout)
+        post = next(args for args in self.calls() if "POST" in args)
+        self.assertEqual(post[3], "repos/MervinPraison/PraisonAI/issues/17/comments")
+        self.assertEqual(
+            post[5],
+            "body=Claude evaluated #17 and made no code changes. [Read the run summary]"
+            "(https://github.com/MervinPraison/PraisonAI/actions/runs/42#summary)."
+            "\n\n<!-- claude-no-change:42 -->",
+        )
+        # Re-run with existing marker does not post a second comment.
+        (self.root / "gh.jsonl").write_text("")
+        self.run_handler("fix-issue", "publish-triage", cwd=self.publisher,
+                         GH_COMMENT_HISTORY="<!-- claude-no-change:42 -->")
+        self.assertFalse(any("POST" in call for call in self.calls()))
+
     def test_closed_issue_is_skipped_before_claude_runs(self):
         self.run_handler("triage-issue", "prepare", ISSUE_STATE="closed")
         self.assertIn("skip=true", (self.root / "output").read_text())
@@ -285,7 +316,30 @@ class OwnerClaudeTest(unittest.TestCase):
         create = next(args for args in self.calls() if args[:2] == ["pr", "create"])
         self.assertNotIn("--draft", create)
         self.assertEqual(create[create.index("--base") + 1], "main")
+        self.assertEqual(create[create.index("--title") + 1], "Test issue")
         self.assertIn("maintainer-provided command passed", (self.handoff / "fix-body.md").read_text())
+
+    def test_issue_patch_uses_claude_title_and_falls_back_cleanly(self):
+        self.run_handler("fix-issue", "prepare")
+        self.run_handler("fix-issue", "run", CLAUDE_TITLE="fix(core): preserve empty input handling")
+        self.run_handler("fix-issue", "stage")
+        self.run_handler("fix-issue", "publish-fix", cwd=self.publisher)
+        create = next(args for args in self.calls() if args[:2] == ["pr", "create"])
+        self.assertEqual(create[create.index("--title") + 1], "fix(core): preserve empty input handling")
+        self.assertEqual(
+            self.git("log", "-1", "--format=%s", "claude/issue-17-42", cwd=self.origin).strip(),
+            "fix(core): preserve empty input handling",
+        )
+        self.assertNotIn("Title:", (self.handoff / "fix-body.md").read_text())
+
+        # Empty Claude title + empty issue title falls back to "Fix #17".
+        (self.root / "gh.jsonl").write_text("")
+        self.git("switch", "-f", "main", cwd=self.publisher)
+        self.run_handler("fix-issue", "run", CLAUDE_TITLE="")
+        self.run_handler("fix-issue", "stage")
+        self.run_handler("fix-issue", "publish-fix", cwd=self.publisher, GITHUB_RUN_ID="43", ISSUE_TITLE="")
+        create_fallback = next(args for args in self.calls() if args[:2] == ["pr", "create"])
+        self.assertEqual(create_fallback[create_fallback.index("--title") + 1], "Fix #17")
 
     def test_failed_validation_does_not_publish(self):
         self.run_handler("fix-issue", "prepare")

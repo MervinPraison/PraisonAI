@@ -2,15 +2,29 @@
 
 ## Unreleased
 
+## 0.2.17 (10 Dec 2026)
+
 ### New
+- `praisonai-train serve --engine vllm|sglang MODEL --lora name=path ...` serves a base or merged model with LoRA adapters through vLLM (`vllm serve --enable-lora --lora-modules`) or SGLang (`--enable-lora --lora-paths`). `--max-lora-rank` is read from each adapter's `adapter_config.json` (rounded up to a rank vLLM accepts); an adapter whose base model differs is refused (`--skip-base-check` overrides). Also `--port`, `--gpu-memory-utilization`, `--host`, `--extra-arg`, and `--dry-run` (prints the exact command). A missing engine stops with the install command (`pip install "praisonai-train[vllm]"` / `[sglang]`); the engines are never imported. The default `--engine llamacpp` is unchanged.
+- LoRA hot-swap on a running server: `praisonai-train serve lora load|unload --url URL --name N [--path P] [--engine vllm|sglang]`. Start the server with `--allow-hot-swap` (vLLM: sets `VLLM_ALLOW_RUNTIME_LORA_UPDATING=True`; SGLang: needs `SGLANG_ADMIN_API_KEY` in both shells).
+- `praisonai-train from-docs FILES... --out data.jsonl --format qa|sft [--model M]` turns PDF, text, Markdown and HTML files into Q&A training rows with any OpenAI-compatible model (local Ollama by default). Answers not found in the document are dropped. `qa` writes Alpaca rows and `sft` writes chat rows; both load directly in `praisonai-train llm`. A `.meta.json` file records the run. PDFs need `pip install 'praisonai-train[docs]'`.
+- `task: decision` trains Unsloth decision models (`FastDecisionModel` + `DecisionTrainer`; tested on CUDA, Apple Silicon not yet tested here): rows of `state`, `questions` (`choice`, `noul` yes/no, `score`) and `gold`. Gold answers are checked against their questions before the model loads, with the row number. Held-out rows score the base and tuned models and calibrate the confidences; `eval.json` has both.
 - Vision RL: `praisonai-train llm` on a vision model accepts `method: grpo` (GRPO with Unsloth's `FastVisionModel` and TRL's `GRPOTrainer`). The prompt is the image plus the question, and `reward_funcs` (`builtin:` or `module:function`) read the `answer` column. GSPO is `importance_sampling_level: sequence`; `loss_type`, `epsilon`, `temperature` and the other named RL keys work as they do for text. Bad combinations are refused at config load: other methods (`dpo`, `rloo`, ...), RL keys on an `sft` run, missing rewards, eval keys that only apply to SFT, `fast_inference` with `finetune_vision_layers: true`, and a batch not divisible by `num_generations`.
 
 ### Changes
 - QAT: `qat_scheme` (`int4`, `int8`, `int8-int4`, `phone-deployment`, `cactus`, `fp8-int4`, `fp8-fp8`, `nvfp4`, `mxfp8`) is checked when the config loads, and with LoRA it now goes to `get_peft_model` (Unsloth refuses it on `from_pretrained` unless `full_finetuning` is on). `torchao_save_dir: DIR` writes the torchao checkpoint after training (`DIR-torchao` for LoRA models); `praisonai-train export torchao --model-dir D --qat-scheme S` does it for an already-trained adapter.
 - `praisonai-train export lmstudio --gguf FILE [--publisher praisonai] [--name N] [--models-dir D] [--force]` places a GGUF at `~/.lmstudio/models/<publisher>/<name>/<file>.gguf` (uses `lms import --copy` when `lms` is installed). It will not overwrite without `--force`.
-
-### Changes
 - A compressed `save_method` (`fp8`, `mxfp4`, `nvfp4`, `mxfp8`) checks that `llmcompressor` imports before training starts. Before, unsloth installed it after training, and on transformers > 5.10.1 or torch > 2.12 it picked an old build that failed on import, so the merge failed after the whole run.
+- `[classification]` installs transformers with SentencePiece support (#7380).
+
+### Fixes
+- Single-process reranker training uses one CUDA device on multi-GPU hosts, avoiding the cross-encoder loss crash caused by automatic DataParallel (#7379). For earlier releases, run with `CUDA_VISIBLE_DEVICES=0`.
+- `praisonai-train llm --dry-run` checks `reward_funcs` in GRPO and RLOO configs. It reports missing rewards, unknown built-ins and malformed paths. Custom modules load only when training starts (#7341).
+- `praisonai-train llm --dry-run` on an `embedding`, `reranker` or `classification` config warns when the task's libraries are installed but fail to import (a torch the environment pins), and the trainers say so instead of asking to install what is already there (#7342). Each task declares its libraries in `TASK["imports"]`.
+- The CUDA driver mismatch message names the PyTorch wheel index for the driver and GPU (Blackwell gets cu128/cu130 only) (#7289).
+- `[reranker]` now installs a Sentence Transformers version that supports LoRA and scores retrieved lists correctly when they contain one candidate or miss relevant documents. It requires Transformers 5 and Hugging Face Hub 1.3 or later.
+- `task: text-diffusion` on a gated Hugging Face model without access names the model page and `hf auth login` / `HF_TOKEN` instead of a raw `OSError` (#7343).
+- Embedding, reranker and classification trainers report a library that is installed but fails to import, with the installed torch version, instead of asking to install it again (#7342).
 
 ## 0.2.16 (10 Dec 2026)
 
