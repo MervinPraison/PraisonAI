@@ -37,6 +37,7 @@ export interface SessionStats {
  */
 export const MODEL_PRICING: Record<string, ModelPricing> = {
   // OpenAI
+  'gpt-6-luna': { inputCostPer1k: 0.0001, outputCostPer1k: 0.0005 },
   'gpt-4o': { inputCostPer1k: 0.005, outputCostPer1k: 0.015 },
   'gpt-4o-mini': { inputCostPer1k: 0.00015, outputCostPer1k: 0.0006 },
   'gpt-4-turbo': { inputCostPer1k: 0.01, outputCostPer1k: 0.03 },
