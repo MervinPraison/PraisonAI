@@ -146,6 +146,11 @@ Each kind of model has its own extra, so you install only what you train:
 | `[image]` | diffusers, peft, pillow | `image` |
 | `[all]` | everything above | all of them |
 
+Keep `[embedding]`, `[reranker]` and `[classification]` in their own virtual environment when the LLM environment pins
+an older torch (such as `2.6.0+cu124` for a CUDA 12.4 driver): their newer transformers and sentence-transformers need
+a newer torch. `praisonai-train llm -c config.yaml --dry-run` warns when a task's libraries are installed but fail to
+import.
+
 GPU machines often do better with the conda installer. It reads the CPU (`x86_64` or `aarch64`, e.g. DGX Spark) and
 the GPU's compute capability and driver, picks the matching PyTorch CUDA wheels (cu128/cu130 for Blackwell, cu126/cu124
 for older cards, CPU wheels without a GPU), and installs unsloth with its companions in one pip resolve:
