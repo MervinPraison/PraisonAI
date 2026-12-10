@@ -34,6 +34,25 @@ export function getEnv(name: string): string | undefined {
     : undefined;
 }
 
+/** Key sent to a custom base URL when none is configured (same as Python). */
+export const LOCAL_SERVER_API_KEY_PLACEHOLDER = 'not-needed';
+
+/**
+ * Pick the API key for an OpenAI-compatible client. A custom base URL (Ollama,
+ * LM Studio, ...) does not require one, so a placeholder satisfies the SDK.
+ *
+ * @param apiKey - Explicitly configured key, if any.
+ * @param baseURL - Explicit base URL; falls back to `OPENAI_BASE_URL`.
+ * @returns The key to use, or `undefined` when there is no key and no base URL.
+ * @example
+ * const apiKey = resolveOpenAIApiKey(config.apiKey, config.baseURL);
+ */
+export function resolveOpenAIApiKey(apiKey?: string, baseURL?: string): string | undefined {
+  const key = apiKey || getEnv('OPENAI_API_KEY');
+  if (key) return key;
+  return baseURL || getEnv('OPENAI_BASE_URL') ? LOCAL_SERVER_API_KEY_PLACEHOLDER : undefined;
+}
+
 /**
  * Detect whether we are running in a browser-like runtime: a real browser,
  * an embedded webview / Electron renderer, or React Native.

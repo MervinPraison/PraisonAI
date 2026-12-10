@@ -1,5 +1,5 @@
 import OpenAI from 'openai';
-import { buildOpenAIClientOptions, getEnv } from './openaiClientOptions';
+import { buildOpenAIClientOptions, resolveOpenAIApiKey, getEnv } from './openaiClientOptions';
 import { Logger } from '../utils/logger';
 import type { ChatCompletionTool, ChatCompletionToolChoiceOption, ChatCompletionMessageParam, ChatCompletionReasoningEffort } from 'openai/resources/chat/completions';
 
@@ -103,7 +103,7 @@ let cachedIdentity: string | null = null;
 // Get cached OpenAI client instance. Rebuilds when the API key or base URL
 // changes so a rotated/updated credential is picked up without a restart.
 export async function getOpenAIClient(): Promise<OpenAI> {
-    const apiKey = getEnv('OPENAI_API_KEY');
+    const apiKey = resolveOpenAIApiKey();
     if (!apiKey) {
         throw new Error('OPENAI_API_KEY not found in environment variables');
     }
@@ -180,7 +180,7 @@ export class OpenAIService {
             if (this.options.apiKey || this.options.baseURL || this.options.fetch) {
                 this.client = new OpenAI(buildOpenAIClientOptions(
                     {
-                        apiKey: this.options.apiKey || getEnv('OPENAI_API_KEY'),
+                        apiKey: resolveOpenAIApiKey(this.options.apiKey, this.options.baseURL),
                         ...(this.options.baseURL ? { baseURL: this.options.baseURL } : {}),
                     },
                     {

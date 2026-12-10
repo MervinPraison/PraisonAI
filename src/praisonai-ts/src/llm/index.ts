@@ -21,7 +21,7 @@
 
 import OpenAI from 'openai';
 import type { ChatCompletionMessageParam } from 'openai/resources/chat/completions';
-import { buildOpenAIClientOptions, getEnv } from './openaiClientOptions';
+import { buildOpenAIClientOptions, resolveOpenAIApiKey, getEnv } from './openaiClientOptions';
 import { FunctionTool, type ToolConfig, type ToolContext } from '../tools/decorator';
 
 // ============================================================================
@@ -526,6 +526,9 @@ export class BaseLLM implements LLM {
       Object.assign(headers, profile.headers ?? {});
     }
     if (Object.keys(headers).length > 0) options.defaultHeaders = headers;
+    if (!options.apiKey) {
+      options.apiKey = resolveOpenAIApiKey(undefined, options.baseURL as string | undefined);
+    }
     return buildOpenAIClientOptions(options);
   }
 
