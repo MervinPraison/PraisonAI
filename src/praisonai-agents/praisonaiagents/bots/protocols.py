@@ -130,6 +130,13 @@ class PlatformCapabilities:
             curated activity line there instead of degrading to ``off``.
         supports_reactions: Whether the adapter supports adding message reactions.
             ``None`` keeps the legacy reaction callback behavior.
+        draft_stream_is_message: Whether the live streamed message IS the
+            delivered reply (a native streaming surface) rather than a preview
+            to be replaced. When True the streamer emits prefix-stable frames
+            (each frame is a prefix of the next, no ellipsis/cursor suffix,
+            only settled lines) and reconciles the final answer by editing the
+            streamed message, never by sending a duplicate beside it. Requires
+            ``edit_message``.
     """
     
     max_message_length: int = 4096
@@ -153,7 +160,8 @@ class PlatformCapabilities:
     supports_delete: bool = False
     supports_status_text: bool = False
     supports_reactions: Optional[bool] = None
-    
+    draft_stream_is_message: bool = False
+
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary."""
         result = {
@@ -175,6 +183,7 @@ class PlatformCapabilities:
             "supports_media": self.supports_media,
             "supports_threads": self.supports_threads,
             "supports_status_text": self.supports_status_text,
+            "draft_stream_is_message": self.draft_stream_is_message,
         }
         if self.supports_reactions is not None:
             result["supports_reactions"] = self.supports_reactions
@@ -203,6 +212,7 @@ class PlatformCapabilities:
             supports_threads=data.get("supports_threads", False),
             supports_status_text=data.get("supports_status_text", False),
             supports_reactions=data.get("supports_reactions"),
+            draft_stream_is_message=data.get("draft_stream_is_message", False),
         )
 
 

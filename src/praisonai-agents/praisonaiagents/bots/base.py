@@ -99,6 +99,7 @@ CAPABILITY_BACKING: Dict[str, str] = {
     "supports_edit": "edit_message",
     "supports_delete": "delete_message",
     "supports_reactions": "add_reaction",
+    "draft_stream_is_message": "edit_message",
 }
 
 
