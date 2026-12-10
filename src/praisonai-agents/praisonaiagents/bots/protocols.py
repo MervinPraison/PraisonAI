@@ -1678,55 +1678,6 @@ class InMemoryCallbackPayloadStore:
         return value
 
 
-@runtime_checkable
-class SentMessageIndexProtocol(Protocol):
-    """Index of the bot's own sent messages for reply/quote resolution.
-
-    When a user replies to or quotes one of the bot's earlier messages, some
-    channels carry only the quoted message *id* on the inbound event. Adapters
-    ``record`` the readable content of each message they send and consult
-    ``lookup`` as a fallback when the inbound event does not echo the quoted
-    content. Adapters resolve inline content first; the index is only a
-    fallback.
-    """
-
-    def record(self, chat_id: str, message_id: str, text: str) -> None:
-        """Remember ``text`` as the content of sent message ``message_id``."""
-        ...
-
-    def lookup(self, chat_id: str, message_id: str) -> Optional[QuotedRef]:
-        """Return the recorded message as a bot-authored :class:`QuotedRef`."""
-        ...
-
-
-class InMemorySentMessageIndex:
-    """Bounded, zero-dependency in-memory :class:`SentMessageIndexProtocol`.
-
-    Keeps at most ``max_entries`` messages (oldest evicted first). Per-process
-    only; a restart forgets earlier messages and resolution degrades to the
-    inbound content, as before.
-    """
-
-    def __init__(self, *, max_entries: int = 1024) -> None:
-        self._max_entries = max(1, int(max_entries))
-        self._entries: "Dict[tuple[str, str], str]" = {}
-
-    def record(self, chat_id: str, message_id: str, text: str) -> None:
-        if not message_id or not text:
-            return
-        key = (str(chat_id), str(message_id))
-        self._entries.pop(key, None)
-        self._entries[key] = text
-        while len(self._entries) > self._max_entries:
-            self._entries.pop(next(iter(self._entries)), None)
-
-    def lookup(self, chat_id: str, message_id: str) -> Optional[QuotedRef]:
-        text = self._entries.get((str(chat_id), str(message_id)))
-        if not text:
-            return None
-        return QuotedRef(message_id=str(message_id), text=text, author="bot")
-
-
 # ``Protocol``-suffixed names (G-26, the project naming rule). The original
 # names stay and are the same class, so existing imports keep working.
 ChannelDescriptorProtocol = ChannelDescriptor
