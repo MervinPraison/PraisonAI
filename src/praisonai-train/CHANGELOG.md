@@ -10,6 +10,7 @@
 - `praisonai-train from-docs FILES... --out data.jsonl --format qa|sft [--model M]` turns PDF, text, Markdown and HTML files into Q&A training rows with any OpenAI-compatible model (local Ollama by default). Answers not found in the document are dropped. `qa` writes Alpaca rows and `sft` writes chat rows; both load directly in `praisonai-train llm`. A `.meta.json` file records the run. PDFs need `pip install 'praisonai-train[docs]'`.
 
 ### Fixes
+- Single-process reranker training uses one CUDA device on multi-GPU hosts, avoiding the cross-encoder loss crash caused by automatic DataParallel (#7379). For earlier releases, run with `CUDA_VISIBLE_DEVICES=0`.
 - `praisonai-train llm --dry-run` checks `reward_funcs` in GRPO and RLOO configs. It reports missing rewards, unknown built-ins and malformed paths. Custom modules load only when training starts (#7341).
 - `praisonai-train llm --dry-run` on an `embedding`, `reranker` or `classification` config warns when the task's libraries are installed but fail to import (a torch the environment pins), and the trainers say so instead of asking to install what is already there (#7342). Each task declares its libraries in `TASK["imports"]`.
 - The CUDA driver mismatch message names the PyTorch wheel index for the driver and GPU (Blackwell gets cu128/cu130 only) (#7289).
