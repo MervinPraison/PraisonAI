@@ -406,7 +406,12 @@ impl TokenBudget {
 
 /// Get model context window size.
 pub fn get_model_context_window(model: &str) -> usize {
-    match model {
+    let bare = model.rsplit('/').next().unwrap_or(model);
+    match bare {
+        m if m.starts_with("gpt-6") => 922_000,
+        m if m.starts_with("gpt-5") => 272_000,
+        m if m.starts_with("gpt-4.1") => 1_047_576,
+        m if m.starts_with("o3") || m.starts_with("o4") => 200_000,
         m if m.contains("gpt-4o") => 128000,
         m if m.contains("gpt-4-turbo") => 128000,
         m if m.contains("gpt-4") => 8192,
@@ -715,6 +720,12 @@ mod tests {
 
     #[test]
     fn test_model_context_window() {
+        assert_eq!(get_model_context_window("gpt-6-luna"), 922_000);
+        assert_eq!(get_model_context_window("openai/gpt-6-luna"), 922_000);
+        assert_eq!(get_model_context_window("gpt-5"), 272_000);
+        assert_eq!(get_model_context_window("gpt-4.1"), 1_047_576);
+        assert_eq!(get_model_context_window("o3-mini"), 200_000);
+        assert_eq!(get_model_context_window("o4-mini"), 200_000);
         assert_eq!(get_model_context_window("gpt-4o"), 128000);
         assert_eq!(get_model_context_window("claude-3-opus"), 200000);
         assert_eq!(get_model_context_window("unknown-model"), 8192);
