@@ -52,6 +52,11 @@ class TestRows:
         with pytest.raises(ValueError, match=r"row 1.*team.*sales"):
             dec.check_rows([row(gold={"team": "sales", "refund": True, "urgency": 1})])
 
+    def test_choice_gold_keeps_literal_json_shaped_names(self):
+        question = {"intent": {"type": "choice", "criteria": ["{}", "other"]}}
+        rows = dec.check_rows([row(questions=question, gold={"intent": "{}"})])
+        assert rows[0]["gold"] == {"intent": "{}"}
+
     def test_score_gold_out_of_range(self):
         with pytest.raises(ValueError, match=r"row 1.*urgency.*3"):
             dec.check_rows([row(gold={"team": "billing", "refund": True, "urgency": 3})])
@@ -117,6 +122,20 @@ class TestConfig:
             dec.DecisionTaskTrainer(config=self._cfg(
                 questions={"x": {"type": "choice"}}, output_dir=str(tmp_path)))
 
+    def test_local_rows_keep_their_individual_questions_and_options(self, tmp_path):
+        path = tmp_path / "decisions.jsonl"
+        records = [
+            row(questions={name: {"type": "choice", "criteria": criteria}}, gold={name: gold})
+            for name, criteria, gold in [
+                ("team", {"billing": "money", "support": "issues"}, "billing"),
+                ("team", {"technical": "bugs", "order": "orders"}, "technical"),
+                ("other", {"refund": "refunds", "credit": "credits"}, "refund"),
+            ]
+        ]
+        path.write_text("\n".join(map(json.dumps, records)), encoding="utf-8")
+        trainer = dec.DecisionTaskTrainer(config=self._cfg(dataset=str(path)))
+        assert trainer.load_dataset() == records
+
 
 # -- the run, on a fake unsloth ---------------------------------------------------
 
@@ -157,13 +176,15 @@ def fake_unsloth(monkeypatch, log, cap):
             return items[n:], items[:n]
 
         @staticmethod
-        def calibrate(model, tok, items):
+        def calibrate(model, tok, items, batch_size=None):
             log.append("calibrate")
+            cap["calibration_batch"] = batch_size
             return {"accuracy": 0.9, "ece": 0.05}
 
         @staticmethod
-        def evaluate(model, tok, items):
+        def evaluate(model, tok, items, batch_size=None):
             log.append("evaluate")
+            cap["eval_batch"] = batch_size
             return {"accuracy": 0.5 if "trained" not in log else 0.9}
 
     class DecisionTrainer:
@@ -195,17 +216,34 @@ def test_run_trains_calibrates_on_heldout_saves(tmp_path, monkeypatch):
     t = dec.DecisionTaskTrainer(config={
         "model_name": "unsloth/Qwen3.5-0.8B", "dataset": str(data), "output_dir": str(tmp_path / "o"),
         "final_model_dir": str(tmp_path / "f"), "max_steps": 3, "eval_size": 0.2,
-        "head_learning_rate": 1e-4, "lora_r": 8})
+        "head_learning_rate": 1e-4, "lora_r": 8,
+        "training_kwargs": {"per_device_eval_batch_size": 1}})
     t.train()
     assert cap["peft"]["r"] == 8
     assert cap["trainer"]["head_learning_rate"] == 1e-4
     assert cap["trainer"]["args"].max_steps == 3
     assert len(cap["trainer"]["eval_dataset"]) == 2
+    assert cap["eval_batch"] == cap["calibration_batch"] == 1
     i_train, i_cal, i_save = log.index("trained"), log.index("calibrate"), log.index(("save", str(tmp_path / "f")))
     assert i_train < i_cal < i_save
     report = json.loads((tmp_path / "f" / "eval.json").read_text())
     assert report["base"]["accuracy"] == 0.5 and report["tuned"]["accuracy"] == 0.9
     assert report["calibration"]["ece"] == 0.05
+
+def test_run_uses_explicit_evaluation_rows(tmp_path, monkeypatch):
+    log, cap = [], {}
+    fake_unsloth(monkeypatch, log, cap)
+    train = tmp_path / "train.jsonl"
+    evaluation = tmp_path / "eval.jsonl"
+    train.write_text("\n".join(json.dumps(row()) for _ in range(4)), encoding="utf-8")
+    evaluation.write_text(json.dumps(row(state="Held-out example.")), encoding="utf-8")
+    trainer = dec.DecisionTaskTrainer(config={
+        "model_name": "m", "dataset": str(train), "eval_dataset": str(evaluation),
+        "output_dir": str(tmp_path / "o"), "final_model_dir": str(tmp_path / "f"),
+    })
+    report = trainer.train()
+    assert report["train_items"] == 4 and report["eval_items"] == 1
+    assert [item["state"] for item in cap["built"]] == ["Held-out example."]
 
 
 def test_bad_row_stops_before_the_model_loads(tmp_path, monkeypatch):

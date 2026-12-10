@@ -19,9 +19,9 @@ When every row asks the same questions, give them once as ``questions:`` in
 the config and leave the column out; rows then hold only ``state`` and ``gold``.
 
 Rows are checked before the model loads (gold must fit its question), so a bad
-row fails in a second, with its row number. Held-out rows (``eval_size``)
-score the base model, the tuned model, and fit the confidence calibration
-(``calibrate: false`` turns that off); the report is ``eval.json``.
+row fails before training, with its row number. Held-out rows from
+``eval_dataset`` or an ``eval_size`` split score the base and tuned models.
+They also fit confidence calibration unless ``calibrate: false`` is set.
 
 Config keys (defaults in ``DEFAULTS``): model_name, dataset, questions,
 max_samples, max_seq_length, load_in_4bit, lora_r, lora_alpha, lora_dropout,
@@ -36,13 +36,10 @@ Heavy imports happen inside functions: importing this module needs only yaml.
 from __future__ import annotations
 
 import json
-import logging
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from praisonai_train.train import _st_common as common
 from praisonai_train.train.tasks import cli
-
-logger = logging.getLogger(__name__)
 
 QUESTION_TYPES = ("choice", "noul", "score")
 _RECIPE_KEYS = ("head_learning_rate", "label_smoothing", "brier_weight", "ordinal_weight",
@@ -125,6 +122,8 @@ def check_rows(rows: Sequence[Mapping], shared_questions: Optional[Mapping] = No
     out = []
     for n, raw in enumerate(rows, 1):
         try:
+            if not isinstance(raw, Mapping):
+                raise ValueError("expected an object with state, questions and gold.")
             state = _parsed(raw.get("state"))
             if state is None or (isinstance(state, str) and not state.strip()):
                 raise ValueError("it has no state (the input text).")
@@ -140,7 +139,7 @@ def check_rows(rows: Sequence[Mapping], shared_questions: Optional[Mapping] = No
                 _check_question(name, q)
                 if name not in gold:
                     raise ValueError(f"question {name!r} has no gold answer.")
-                clean[name] = _check_gold(name, q, _parsed(gold[name]))
+                clean[name] = _check_gold(name, q, gold[name])
         except ValueError as exc:
             raise ValueError(f"row {n}: {exc}") from None
         out.append({"state": state, "questions": dict(questions), "gold": clean})
@@ -158,8 +157,10 @@ class DecisionTaskTrainer:
                              "refuses it); use load_in_4bit or 16-bit.")
         if cfg["save_method"] not in ("lora", "merged"):
             raise ValueError("save_method must be lora or merged.")
-        if not 0 <= float(cfg["eval_size"] or 0) < 1:
+        eval_size = float(cfg["eval_size"] or 0)
+        if not 0 <= eval_size < 1:
             raise ValueError(f"eval_size must be from 0 up to (not including) 1, got {cfg['eval_size']}.")
+        cfg["eval_size"] = eval_size
         shared = _parsed(cfg.get("questions"))
         if shared is not None:
             if not isinstance(shared, Mapping) or not shared:
@@ -170,9 +171,18 @@ class DecisionTaskTrainer:
         self.model = self.tokenizer = None
 
     # -- data -------------------------------------------------------------
+    def _load_rows(self, config: Mapping) -> List[dict]:
+        from praisonai_train.train.llm.eval import read_rows
+
+        name, split = common.dataset_source(config)
+        # Reading JSON directly preserves row-specific question and option keys.
+        rows = read_rows(name, split=split or "train")
+        if config.get("max_samples"):
+            rows = rows[:max(0, int(config["max_samples"]))]
+        return check_rows(rows, self.config["questions"])
+
     def load_dataset(self) -> List[dict]:
-        ds = common.load_raw_dataset(self.config)
-        return check_rows(list(ds), self.config["questions"])
+        return self._load_rows(self.config)
 
     # -- model ------------------------------------------------------------
     def load_model(self):
@@ -220,7 +230,12 @@ class DecisionTaskTrainer:
         tl = common.open_timeline(cfg)
         if tl.finished:
             return common.finish(tl, cfg)
-        rows = self.load_dataset()  # a bad row stops here, before the model loads
+        rows = self.load_dataset()
+        eval_rows = None
+        if cfg.get("eval_dataset"):
+            eval_rows = self._load_rows({
+                "dataset": cfg["eval_dataset"], "max_samples": cfg.get("max_eval_samples"),
+            })
         model = self.model or self.load_model()
         from unsloth import DecisionTrainer, FastDecisionModel
         tok = self.tokenizer
@@ -228,25 +243,31 @@ class DecisionTaskTrainer:
         if build.get("skipped"):
             print(f"NOTE: {build['skipped']} of {build['total']} decisions skipped: "
                   f"{build.get('reason')}")
-        eval_size = float(cfg["eval_size"] or 0)
-        train_items, eval_items = (FastDecisionModel.split_holdout(
-            items, seed=int(cfg["seed"]), fraction=eval_size) if eval_size else (items, []))
+        train_items, eval_items = items, []
+        if eval_rows is not None:
+            eval_items, _ = FastDecisionModel.build_dataset(eval_rows, tok, model)
+            if not eval_items:
+                raise ValueError("No usable decisions in eval_dataset.")
+        elif cfg["eval_size"]:
+            train_items, eval_items = FastDecisionModel.split_holdout(
+                items, seed=int(cfg["seed"]), fraction=cfg["eval_size"],
+            )
         if not train_items:
             raise ValueError("No decisions are left to train on (all skipped or held out).")
         report: Dict[str, Any] = {"model": cfg["model_name"], "train_items": len(train_items),
                                   "eval_items": len(eval_items), "skipped": build.get("skipped", 0)}
         extra = {k: cfg[k] for k in _RECIPE_KEYS if cfg.get(k) is not None}
+        args = self._args(tl)
+        eval_batch_size = getattr(args, "per_device_eval_batch_size", None)
         trainer = DecisionTrainer(model=model, processing_class=tok, train_dataset=train_items,
-                                  eval_dataset=eval_items or None, args=self._args(tl), **extra)
+                                  eval_dataset=eval_items or None, args=args, **extra)
 
         def fit():
             stats = common.fit(trainer, tl)
             if eval_items and cfg["calibrate"]:
-                report["calibration"] = FastDecisionModel.calibrate(model, tok, eval_items)
-            elif eval_items:
-                pass
-            else:
-                print("NOTE: eval_size is 0, so confidences are not calibrated.")
+                report["calibration"] = FastDecisionModel.calibrate(
+                    model, tok, eval_items, batch_size=eval_batch_size,
+                )
             return stats
 
         def save(out):
@@ -255,7 +276,9 @@ class DecisionTaskTrainer:
 
         return common.run_stages(
             tl, cfg, report, fit=fit, save=save,
-            evaluate=(lambda: FastDecisionModel.evaluate(model, tok, eval_items)) if eval_items else None,
+            evaluate=(lambda: FastDecisionModel.evaluate(
+                model, tok, eval_items, batch_size=eval_batch_size,
+            )) if eval_items else None,
             metrics=("accuracy", "ece", "loss"))
 
 
