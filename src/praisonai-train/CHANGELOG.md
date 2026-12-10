@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Changes
+- README: upgrade `[llm]` without replacing a CUDA 12.x PyTorch build by passing the installed `torch`/`torchvision`/`torchaudio` versions as pip constraints (#7344).
+
 ## 0.2.16 (10 Dec 2026)
 
 ### Changes
