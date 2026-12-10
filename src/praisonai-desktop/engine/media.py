@@ -7,6 +7,7 @@ import http.client
 import json
 import pathlib
 import time
+import urllib.parse
 import urllib.error
 import urllib.request
 import uuid
@@ -25,6 +26,7 @@ MINIMAX_IMAGE_ENDPOINTS = {
 }
 
 YIR_API_BASE = "https://gateway.yir.ai/v1"
+YIR_ARTIFACT_LIMIT = 128 * 1024 * 1024
 YIR_IMAGE_MODELS = ("yir/google/nano-banana-2", "yir/openai/gpt-image-2")
 # Yir image models take an aspect ratio rather than exact pixels.
 YIR_ASPECT_RATIOS = {"1024x1024": "1:1", "1792x1024": "16:9", "1024x1792": "9:16"}
@@ -88,7 +90,10 @@ class MediaSupervisor:
                     "id": m["id"],
                     "display_name": m["display_name"],
                     "provider": m["provider"],
-                    "configured": any(_env_key(k) for k in m["env"]),
+                    "configured": (
+                        bool(_env_key("YIR_API_KEY")) if m["provider"] == "yir"
+                        else any(os.environ.get(k) for k in m["env"])
+                    ),
                 }
             )
         return models
@@ -132,8 +137,10 @@ class MediaSupervisor:
                 raise ValueError(f"Unknown Yir image model: {model!r}")
             if size not in YIR_ASPECT_RATIOS:
                 raise ValueError(f"Yir image size must be one of: {', '.join(YIR_ASPECT_RATIOS)}")
-            url = self._yir_job("images", model, prompt, {"aspect_ratio": YIR_ASPECT_RATIOS[size]})
-            return self._save_image(url, None, model=model, prompt=prompt)
+            job_id, url = self._yir_job("images", model, prompt, {"aspect_ratio": YIR_ASPECT_RATIOS[size]})
+            raw = _yir_artifact(job_id, url, timeout=120)
+            result = self._save_image(None, None, model=model, prompt=prompt, raw=raw)
+            return {**result, "provider_job_id": job_id}
         is_h3 = model in MINIMAX_H3_IMAGE_MODELS
         if model.startswith("minimax/"):
             req = self._minimax_image_request(prompt, model=model, size=size)
@@ -205,11 +212,16 @@ class MediaSupervisor:
             b64 = item.get("b64_json")
         return self._save_image(url, b64, model=model, prompt=prompt)
 
-    def _save_image(self, url: str | None, b64: str | None, *, model: str, prompt: str) -> dict:
+    def _save_image(
+        self, url: str | None, b64: str | None, *,
+        model: str, prompt: str, raw: bytes | None = None,
+    ) -> dict:
         file_id = f"img_{int(time.time())}_{uuid.uuid4().hex[:8]}"
         local_path = self.out / "images" / f"{file_id}.png"
 
-        if b64:
+        if raw is not None:
+            local_path.write_bytes(raw)
+        elif b64:
             local_path.write_bytes(base64.b64decode(b64))
         elif url:
             with urllib.request.urlopen(url, timeout=120) as img:
@@ -217,7 +229,8 @@ class MediaSupervisor:
         else:
             raise RuntimeError("image API returned no url or b64_json")
 
-        raw = local_path.read_bytes()
+        if raw is None:
+            raw = local_path.read_bytes()
         if not raw:
             local_path.unlink(missing_ok=True)
             raise RuntimeError("image download was empty")
@@ -281,8 +294,8 @@ class MediaSupervisor:
             },
         )
 
-    def _yir_job(self, kind: str, model: str, prompt: str, parameters: dict, *, wait: int = 600) -> str:
-        """Submit a Yir job, poll it to a terminal state and return the first result URL."""
+    def _yir_job(self, kind: str, model: str, prompt: str, parameters: dict, *, wait: int = 600) -> tuple[str, str]:
+        """Submit and poll a Yir job. Return the job ID with its first result URL."""
         import os
 
         api_key = _env_key("YIR_API_KEY")
@@ -293,13 +306,27 @@ class MediaSupervisor:
         headers = {"Authorization": f"Bearer {api_key}",
                    "User-Agent": f"praisonai-desktop/{version}" if version else "praisonai-desktop"}
         body = {"model": model.split("/", 1)[1], "input": {"type": "text", "prompt": prompt}, "parameters": parameters}
-        job = _yir_call(urllib.request.Request(
+        request = urllib.request.Request(
             f"{YIR_API_BASE}/{kind}/generations", data=json.dumps(body).encode(), method="POST",
             headers={**headers, "Content-Type": "application/json", "Idempotency-Key": uuid.uuid4().hex},
-        ), uncertain=". Yir may still have accepted the job and may charge for it; check your Yir jobs before retrying.")
+        )
+        uncertain = ". Yir may still have accepted the job and may charge for it; check your Yir jobs before retrying."
+        try:
+            job = _yir_call(request, uncertain=uncertain)
+        except RuntimeError as exc:
+            cause = exc.__cause__
+            retry = (
+                cause.code >= 500 if isinstance(cause, urllib.error.HTTPError)
+                else isinstance(cause, (OSError, http.client.HTTPException))
+            )
+            if not retry:
+                raise
+            time.sleep(1)
+            job = _yir_call(request, uncertain=uncertain, previous_uncertain=True)
         job_id = job.get("id")
         if not isinstance(job_id, str) or not job_id:
             raise RuntimeError("Yir returned no job id")
+        poll_url = f"{YIR_API_BASE}/jobs/{urllib.parse.quote(job_id, safe='')}"
         deadline = time.monotonic() + wait
         while job.get("status") not in ("succeeded", "failed", "cancelled"):
             if time.monotonic() >= deadline:
@@ -309,7 +336,7 @@ class MediaSupervisor:
                 )
             time.sleep(3)
             try:
-                job = _yir_call(urllib.request.Request(f"{YIR_API_BASE}/jobs/{job_id}", headers=headers))
+                job = _yir_call(urllib.request.Request(poll_url, headers=headers))
             except RuntimeError as exc:
                 raise RuntimeError(f"{exc} (job {job_id} may still complete and be charged)") from exc
         if job["status"] != "succeeded":
@@ -320,7 +347,7 @@ class MediaSupervisor:
         url = files[0].get("url") if isinstance(files, list) and files and isinstance(files[0], dict) else None
         if not isinstance(url, str) or not url:
             raise RuntimeError(f"Yir job {job_id} returned no files")
-        return url
+        return job_id, url
 
     def generate_video(
         self,
@@ -396,19 +423,15 @@ class MediaSupervisor:
         }
 
     def _generate_video_yir(self, prompt: str, *, model: str) -> dict:
-        url = self._yir_job("videos", model, prompt, {}, wait=900)
+        job_id, url = self._yir_job("videos", model, prompt, {}, wait=900)
         file_id = f"vid_{int(time.time())}_{uuid.uuid4().hex[:8]}"
         local_path = self.out / "videos" / f"{file_id}.mp4"
-        # Result URLs are pre-signed, so the download carries no Yir credentials.
-        with urllib.request.urlopen(url, timeout=300) as vid:
-            raw = vid.read()
-        if not raw:
-            raise RuntimeError("video download was empty")
+        raw = _yir_artifact(job_id, url, timeout=300)
         local_path.write_bytes(raw)
         # Like the SDK path: the app CSP blocks remote media, so preview from a data URL.
         data_url = "data:video/mp4;base64," + base64.b64encode(raw).decode()
         return {"id": file_id, "path": str(local_path), "url": None, "data_url": data_url,
-                "model": model, "prompt": prompt}
+                "model": model, "prompt": prompt, "provider_job_id": job_id}
 
     def _generate_video_replicate(self, prompt: str) -> dict:
         import os
@@ -475,10 +498,7 @@ class MediaSupervisor:
 
 
 def _env_key(name: str) -> str:
-    """Read one key from the environment, else from ~/.praisonai/.env (not loaded at startup).
-
-    Only that key is filled in, so keys already set in the environment are never replaced.
-    """
+    """Read the environment or the Desktop dotenv file without modifying either."""
     import os
 
     key = str(os.environ.get(name) or "").strip()
@@ -491,12 +511,36 @@ def _env_key(name: str) -> str:
             k, sep, value = line.strip().partition("=")
             if sep and k.strip() == name:
                 key = value.strip().strip('"').strip("'")
-        if key:
-            os.environ[name] = key
     return key
 
 
-def _yir_call(req: urllib.request.Request, uncertain: str = "") -> dict:
+def _yir_artifact(job_id: str, url: str, *, timeout: int) -> bytes:
+    import httpx
+    from praisonaiagents.tools.url_safety import UnsafeURLError, safe_stream
+
+    for attempt in range(2):
+        try:
+            with safe_stream(url, timeout=timeout, allow_local=False) as response:
+                response.raise_for_status()
+                data = bytearray()
+                for chunk in response.iter_bytes(chunk_size=65536):
+                    if len(data) + len(chunk) > YIR_ARTIFACT_LIMIT:
+                        raise RuntimeError(f"Yir job {job_id} artifact exceeds the size limit")
+                    data.extend(chunk)
+            if not data:
+                raise RuntimeError(f"Yir job {job_id} returned an empty artifact")
+            return bytes(data)
+        except UnsafeURLError:
+            raise RuntimeError(f"Yir job {job_id} artifact URL was refused") from None
+        except (httpx.HTTPError, OSError):
+            if attempt:
+                raise RuntimeError(f"Yir job {job_id} completed but its artifact could not be downloaded") from None
+            time.sleep(1)
+
+
+def _yir_call(
+    req: urllib.request.Request, uncertain: str = "", *, previous_uncertain: bool = False,
+) -> dict:
     """Send one Yir request. `uncertain` is appended when the server may have acted on it."""
     try:
         with urllib.request.urlopen(req, timeout=60) as resp:
@@ -510,7 +554,7 @@ def _yir_call(req: urllib.request.Request, uncertain: str = "") -> dict:
             detail = json.loads(detail)["error"]["message"]
         except (ValueError, KeyError, TypeError):
             pass
-        suffix = uncertain if exc.code >= 500 else ""
+        suffix = uncertain if exc.code >= 500 or previous_uncertain else ""
         raise RuntimeError(f"Yir: {str(detail)[:400] or exc}{suffix}") from exc
     except (OSError, ValueError, http.client.HTTPException) as exc:  # network, timeout, cut-short or non-JSON body
         raise RuntimeError(f"Yir request failed: {exc}{uncertain}") from exc
