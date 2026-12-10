@@ -400,16 +400,13 @@ class EnvironmentPreflight(unittest.TestCase):
     def tearDownClass(cls):
         cls.engine.close()
 
-    def test_a_missing_dataset_file_is_reported_with_disk_numbers(self):
+    def test_a_missing_dataset_file_is_reported_without_starting_training(self):
         missing = os.path.join(self.engine.home, "absent.jsonl")
         status, body = self.engine.request("/train/preflight", {"config": {
             "model_name": "unsloth/Qwen3-8B", "dataset": [{"name": missing}]}})
         self.assertEqual(status, 200, body)
         self.assertTrue(any("not found" in p for p in body["problems"]), body)
         self.assertTrue(any("skipped" in w for w in body["warnings"]), body)
-        self.assertEqual(body["disk"]["export_need_gb"], 37.3)
-        self.assertIsInstance(body["disk"]["free_gb"], float)
-        self.assertNotIn("path", body["disk"])
         _, runs = self.engine.request("/train/runs")
         self.assertEqual(runs["runs"], [])            # a check is not a run
 

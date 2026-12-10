@@ -1126,154 +1126,53 @@ class TrainForm(unittest.TestCase):
                 self.assertIn(f'value="{v}"', block)
 
 
-class FakeHelpers:
-    """praisonai_train.preflight's surface, with chosen answers."""
-
-    def __init__(self, stale=(), mismatch=None):
-        self.stale, self.mismatch = list(stale), mismatch
-
-    def check(self):
-        return self.stale
-
-    def describe(self, problems):
-        return "stale: " + ", ".join(p[0] for p in problems)
-
-    def torch_driver_problem(self):
-        return self.mismatch
-
-
-def _disk(free_gb):
-    return lambda path: types.SimpleNamespace(free=int(free_gb * training.GB))
-
-
 class Preflight(unittest.TestCase):
-    """Checks that turn an hour-later failure into a message before Start."""
-
     def setUp(self):
-        self.home = tempfile.mkdtemp(prefix="praison-preflight-")
-        self.addCleanup(shutil.rmtree, self.home, ignore_errors=True)
-        env = mock.patch.dict(os.environ)
-        env.start()
-        self.addCleanup(env.stop)
+        self.env = mock.patch.dict(os.environ)
+        self.env.start()
+        self.addCleanup(self.env.stop)
         os.environ.pop("PRAISONAI_TRAIN_CMD", None)
 
-    def _file(self, name, text):
-        path = os.path.join(self.home, name)
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        return path
+    def test_local_paths_are_checked_without_guessing_hub_ids(self):
+        with tempfile.TemporaryDirectory() as path, mock.patch.dict(
+            os.environ, {"PRAISONAI_TRAIN_CMD": "other-python"}
+        ):
+            file = pathlib.Path(path) / "dataset.jsonl"
+            config = {"dataset": [{"name": str(file)}, {"name": "org/hub.jsonl"}]}
+            out = training.preflight(config)
+            self.assertEqual(out["problems"], [f"dataset file not found: {file}"])
+            self.assertIn("another environment", out["warnings"][0])
+            file.touch()
+            self.assertEqual(training.preflight(config)["problems"], [])
 
-    def _run(self, config, **kw):
-        kw.setdefault("helpers", FakeHelpers())
-        kw.setdefault("cuda", lambda: True)
-        kw.setdefault("disk_usage", _disk(500))
-        return training.preflight(config, self.home, **kw)
-
-    # -- dataset ----------------------------------------------------------
-    def test_a_hub_id_is_left_to_the_trainer(self):
-        self.assertEqual(training.dataset_problems("yahma/alpaca-cleaned"), [])
-
-    def test_a_missing_file_is_named(self):
-        missing = os.path.join(self.home, "nope.jsonl")
-        out = training.dataset_problems([{"name": missing, "split_type": "train"}])
-        self.assertEqual(len(out), 1)
-        self.assertIn("not found", out[0])
-
-    def test_a_relative_file_is_refused_because_the_trainer_runs_elsewhere(self):
-        out = training.dataset_problems("data/train.jsonl")
-        self.assertIn("full path", out[0])
-
-    def test_missing_preference_columns_are_named_with_what_is_there(self):
-        path = self._file("pairs.jsonl", '\n{"prompt": "p", "chosen": "c"}\n')
-        out = training.dataset_problems([{"name": path}], "dpo")
-        self.assertIn("rejected", out[0])
-        self.assertIn("chosen, prompt", out[0])
-
-    def test_dataset_columns_respect_trainer_rename(self):
-        path = self._file("pairs.jsonl", '{"question":"q","yes":"y","no":"n"}\n')
-        source = {"name": path, "rename": {"question": "prompt", "yes": "chosen", "no": "rejected"}}
-        self.assertEqual(training.dataset_problems([source], "dpo"), [])
-
-    def test_jsonl_row_must_be_an_object(self):
-        path = self._file("array.jsonl", '["not an object"]\n')
-        self.assertIn("expected a JSON object", training.dataset_problems(path)[0])
-
-    def test_large_json_array_is_left_for_the_trainer(self):
-        path = self._file("large.json", "x" * 100)
-        with mock.patch.object(training, "_DATA_SAMPLE_BYTES", 16):
-            self.assertEqual(training.dataset_problems(path), [])
-
-    def test_good_json_and_csv_pass(self):
-        js = self._file("ok.json", '[{"prompt": "p", "chosen": "c", "rejected": "r"}]')
-        cs = self._file("ok.csv", "prompt,chosen,rejected\np,c,r\n")
-        self.assertEqual(training.dataset_problems([{"name": js}, {"name": cs}], "dpo"), [])
-
-    def test_an_empty_or_broken_file_is_reported(self):
-        empty = self._file("empty.jsonl", "\n")
-        broken = self._file("broken.json", "{not json")
-        out = training.dataset_problems([empty, broken])
-        self.assertIn("no rows", out[0])
-        self.assertIn("could not read", out[1])
-
-    # -- GPU / CUDA -------------------------------------------------------
-    def test_a_cuda_driver_mismatch_is_a_problem(self):
-        out = self._run({"model_name": "m"}, helpers=FakeHelpers(
-            mismatch="built for CUDA 13.0, but the NVIDIA driver reports CUDA 12.6"))
-        self.assertTrue(any("CUDA 13.0" in p for p in out["problems"]), out)
-
-    def test_cuda_unavailable_is_a_problem_before_start(self):
-        out = self._run({"model_name": "m"}, cuda=lambda: False)
-        self.assertTrue(any("is_available" in p for p in out["problems"]), out)
-
-    def test_no_torch_is_left_to_the_version_floors(self):
-        out = self._run({"model_name": "m"}, cuda=lambda: None,
-                        helpers=FakeHelpers(stale=[("torch", None, "2.6.0")]))
-        self.assertEqual(out["problems"], ["stale: torch"])
-
-    def test_gpu_checks_are_skipped_when_the_trainer_is_elsewhere(self):
-        boom = lambda: self.fail("the engine's torch is not the trainer's")  # noqa: E731
-        out = self._run({"model_name": "m", "remote": {"host": "gpubox"}}, cuda=boom,
-                        helpers=FakeHelpers(stale=[("torch", None, "2.6.0")]))
+    def test_remote_paths_and_gpu_are_left_to_the_remote_trainer(self):
+        with mock.patch("training.os.path.isfile") as isfile:
+            out = training.preflight({"dataset": "/remote/data.jsonl", "remote": {"host": "gpubox"}})
+        isfile.assert_not_called()
         self.assertEqual(out["problems"], [])
-        self.assertIn("skipped", out["warnings"][0])
+        self.assertIn("remote", out["warnings"][0])
 
-    def test_remote_paths_and_disk_are_left_for_the_remote_trainer(self):
-        out = self._run({"model_name": "Qwen3-8B", "remote": {"host": "gpubox"},
-                         "dataset": "/remote/data.jsonl"}, disk_usage=_disk(1))
-        self.assertEqual(out["problems"], [])
-        self.assertEqual(out["disk"], {"free_gb": None, "export_need_gb": None})
+    def test_confirmed_cuda_mismatch_is_reported(self):
+        helpers = types.SimpleNamespace(torch_driver_problem=lambda: "Update the CUDA driver")
+        pkg = types.ModuleType("praisonai_train")
+        pkg.preflight = helpers
+        with mock.patch.dict(sys.modules, {"praisonai_train": pkg}), mock.patch("sys.platform", "linux"):
+            out = training.preflight({"dataset": "org/data"})
+        self.assertEqual(out["problems"], ["Update the CUDA driver"])
 
-    def test_older_helpers_without_cuda_mismatch_probe_still_work(self):
-        helpers = types.SimpleNamespace(check=lambda: [])
-        out = self._run({"model_name": "m"}, helpers=helpers)
-        self.assertEqual(out["problems"], [])
+    def test_mlx_host_skips_nvidia_diagnostics(self):
+        probe = mock.Mock()
+        pkg = types.ModuleType("praisonai_train")
+        pkg.preflight = types.SimpleNamespace(torch_driver_problem=probe)
+        with mock.patch.dict(sys.modules, {"praisonai_train": pkg}), mock.patch("sys.platform", "darwin"):
+            self.assertEqual(training.preflight({})["problems"], [])
+        probe.assert_not_called()
 
-    def test_the_real_helpers_have_the_surface_used_here(self):
-        root = pathlib.Path(__file__).resolve().parents[2] / "praisonai-train"
-        if not root.is_dir():
-            self.skipTest("praisonai-train is not beside the desktop app")
-        sys.path.insert(0, str(root))
-        self.addCleanup(sys.path.remove, str(root))
-        helpers = training._train_helpers()
-        for name in ("check", "describe", "torch_driver_problem"):
-            self.assertTrue(callable(getattr(helpers, name, None)), name)
-        self.assertIn("CUDA 13.0", helpers.cuda_driver_problem("13.0", "12.6"))
-
-    # -- disk for a GGUF export -------------------------------------------
-    def test_the_estimate_comes_from_the_parameter_count(self):
-        self.assertEqual(training.estimate_gguf_bytes("unsloth/Qwen3-8B"), 40 * 10 ** 9)
-        self.assertEqual(training.estimate_gguf_bytes("Qwen3-0.6B"), 3 * 10 ** 9)
-        self.assertIsNone(training.estimate_gguf_bytes("unsloth/llama-bnb-4bit"))
-
-    def test_too_little_disk_names_both_numbers(self):
-        out = self._run({"model_name": "unsloth/Qwen3-8B"}, disk_usage=_disk(10))
-        self.assertIn("37.3 GB free; this disk has 10.0 GB", out["warnings"][0])
-        self.assertEqual(out["disk"], {"free_gb": 10.0, "export_need_gb": 37.3})
-
-    def test_enough_disk_is_quiet(self):
-        out = self._run({"model_name": "unsloth/Qwen3-8B"})
-        self.assertEqual(out["warnings"], [])
-        self.assertEqual(out["problems"], [])
+    def test_older_training_package_skips_unavailable_driver_diagnostic(self):
+        pkg = types.ModuleType("praisonai_train")
+        pkg.preflight = types.SimpleNamespace()
+        with mock.patch.dict(sys.modules, {"praisonai_train": pkg}), mock.patch("sys.platform", "linux"):
+            self.assertEqual(training.preflight({})["problems"], [])
 
 
 if __name__ == "__main__":

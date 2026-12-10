@@ -150,7 +150,7 @@ test('starting a run sends dataset as a list of sources, not a string', async ()
 test('preflight problems are shown before Start and block it once', async () => {
   const { doc, calls } = await boot({ preflight: {
     ok: true, problems: ['PyTorch cannot see a CUDA GPU'],
-    warnings: ['GGUF export needs about 37.3 GB free; this disk has 10.0 GB'] } });
+    warnings: ['Check the trainer runtime settings'] } });
   click(doc.getElementById('viewTrain'));
   await settle();
   const submit = () => doc.getElementById('trainForm').dispatchEvent(
@@ -160,7 +160,7 @@ test('preflight problems are shown before Start and block it once', async () => 
   assert.equal(posted(calls, '/train/preflight').length, 1);
   assert.equal(posted(calls, '/train/start').length, 0, 'started despite a preflight problem');
   assert.match(doc.getElementById('tError').textContent, /CUDA GPU/);
-  assert.match(doc.getElementById('tError').textContent, /37\.3 GB/);
+  assert.match(doc.getElementById('tError').textContent, /runtime settings/);
   assert.equal(doc.getElementById('tStart').disabled, false);
   submit();                     // the same config again: the user chose to run anyway
   await settle();

@@ -632,7 +632,7 @@ body.studio .inner.studio-wrap{max-width:52rem}
             <div class="tf">
               <label for="tDataset">Dataset</label>
               <input id="tDataset" name="dataset" required value="yahma/alpaca-cleaned"/>
-              <span class="hint">A Hugging Face dataset id, or the full path to a .json, .jsonl or .csv file.</span>
+              <span class="hint">A Hugging Face dataset ID or the full path to a local dataset.</span>
             </div>
             <div class="tf">
               <label for="tSplit">Split</label>
@@ -3416,8 +3416,6 @@ trainForm.addEventListener('submit',async e=>{
   tStart.disabled=true;
   try{
     const config=trainConfig(), key=JSON.stringify(config);
-    // Dataset, CUDA and disk checks before the download, not an hour into it.
-    // Problems block once; pressing Start again on the same config runs anyway.
     if(trainPreflightSeen!==key){
       let pre=null;
       try{

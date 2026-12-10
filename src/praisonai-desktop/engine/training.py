@@ -28,9 +28,9 @@ import itertools
 import os
 import re
 import shlex
-import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 
@@ -626,153 +626,43 @@ def check_method_requirements(config):
     return method
 
 
-GB = 1024 ** 3
-_DATA_SUFFIXES = (".json", ".jsonl", ".csv")
-_DATA_SAMPLE_BYTES = 1024 * 1024
-_SAMPLE_SKIPPED = object()
-# unsloth's GGUF export writes a merged 16-bit copy, then an f16 GGUF, then the
-# quantized file beside them: ~2 + 2 + 0.6 bytes per parameter, rounded up.
-_GGUF_BYTES_PER_PARAM = 5
-_PARAMS = re.compile(r"(?<![\d.])(\d+(?:\.\d+)?)\s*[Bb](?![A-Za-z])")
-
-
-def dataset_problems(dataset, method="sft"):
-    """Sample the local sources whose path and format are known."""
-    problems = []
-    sources = dataset if isinstance(dataset, list) else [dataset]
-    for source in sources:
-        if not isinstance(source, dict):
-            source = {"name": source}
-        name = str(source.get("name") or "").strip()
-        if not name or source.get("data_files"):
-            continue  # Explicit data_files follows a separate trainer path.
-        path = os.path.expanduser(name)
-        if not os.path.isabs(path):
-            if name.lower().endswith(_DATA_SUFFIXES + (".parquet",)):
-                problems.append(f"dataset {name!r} is a relative path; the trainer runs "
-                                "inside the run folder, so give the full path")
-            continue
-        if not os.path.isfile(path):
-            problems.append(f"dataset file not found: {name}")
-            continue
-        if not path.lower().endswith(_DATA_SUFFIXES) or source.get("format"):
-            continue
-        try:
-            first = _first_row(path)
-        except (OSError, ValueError, RecursionError) as exc:
-            problems.append(f"could not read dataset {name}: {exc}")
-            continue
-        if first is _SAMPLE_SKIPPED:
-            continue
-        if not first:
-            problems.append(f"dataset {name} has no rows")
-            continue
-        rename = source.get("rename")
-        columns = {rename.get(c, c) if isinstance(rename, dict) else c for c in first}
-        missing = [c for c in METHOD_COLUMNS.get(method, ()) if c not in columns]
-        if missing:
-            problems.append(f"{method} needs column(s) {', '.join(missing)}; "
-                            f"{os.path.basename(path)} has {', '.join(sorted(columns))}")
-    return problems
-
-
-def _first_row(path):
-    """Read at most one MiB to sample a JSON, JSONL or CSV source."""
-    import csv
-    import io
-
-    ext = os.path.splitext(path)[1].lower()
-    with open(path, "rb") as fh:
-        sample = fh.read(_DATA_SAMPLE_BYTES + 1)
-    truncated = len(sample) > _DATA_SAMPLE_BYTES
-    if truncated:
-        if ext == ".json" or b"\n" not in sample:
-            return _SAMPLE_SKIPPED
-        sample = sample.rsplit(b"\n", 1)[0]
-    text = sample.decode("utf-8-sig")
-    if ext == ".csv":
-        row = next(csv.DictReader(io.StringIO(text, newline="")), None)
-    elif ext == ".jsonl":
-        line = next((ln for ln in text.splitlines() if ln.strip()), None)
-        row = json.loads(line) if line else (_SAMPLE_SKIPPED if truncated else None)
-    else:
-        data = json.loads(text)
-        row = (data[0] if data else None) if isinstance(data, list) else data
-    if row is not None and row is not _SAMPLE_SKIPPED and not isinstance(row, dict):
-        raise ValueError("expected a JSON object in the first row")
-    return row
-
-
-def estimate_gguf_bytes(model_name):
-    """Disk a GGUF export needs, from the parameter count in the model name.
-
-    None when the name does not say ("Qwen3-8B" does; a local folder may not).
-    """
-    m = _PARAMS.search(os.path.basename(str(model_name or "").rstrip("/\\")))
-    return int(float(m.group(1)) * 1e9 * _GGUF_BYTES_PER_PARAM) if m else None
-
-
-def _train_helpers():
-    """praisonai_train.preflight, or None when this environment lacks it."""
-    try:
-        from praisonai_train import preflight
-    except ImportError:
-        return None
-    return preflight
-
-
-def _cuda_available():
-    """True/False from torch (a CPU-only wheel is False), None without torch.
-
-    Imported only here, on request: torch costs seconds the engine never pays
-    otherwise. A missing torch is already reported by the version floors.
-    """
-    try:
-        import torch
-        return bool(torch.cuda.is_available())
-    except Exception:                                  # noqa: BLE001
-        return None
-
-
-def preflight(config, home, *, helpers=None, cuda=None, disk_usage=None):
-    """Problems (start would fail) and warnings, checked before any download."""
-    method = (config.get("method") or "sft").lower()
+def preflight(config):
+    """Check local dataset paths and the selected trainer environment."""
+    problems, warnings = [], []
     if config.get("remote"):
-        return {"problems": [], "warnings": ["GPU checks skipped: the trainer runs remotely; "
-                                             "check dataset and disk on that machine"],
-                "disk": {"free_gb": None, "export_need_gb": None}}
-    problems = dataset_problems(config.get("dataset"), method)
-    warnings = []
+        warnings.append("Dataset and GPU checks run on the remote training machine.")
+        return {"problems": problems, "warnings": warnings}
+
+    dataset = config.get("dataset")
+    for source in dataset if isinstance(dataset, list) else [dataset]:
+        if isinstance(source, dict):
+            if source.get("data_files"):
+                continue  # The trainer resolves explicit data_files.
+            source = source.get("name")
+        if not isinstance(source, str) or not source.strip():
+            continue
+        path = os.path.expanduser(source.strip())
+        if os.path.isabs(path):
+            if not os.path.isfile(path):
+                problems.append(f"dataset file not found: {path}")
+        elif path.startswith(("./", "../", ".\\", "..\\")) or os.path.isfile(path):
+            problems.append(f"Use the full path to the local dataset: {path}")
+
     if os.environ.get("PRAISONAI_TRAIN_CMD", "").strip():
-        warnings.append("GPU checks skipped: the trainer runs in another environment")
+        warnings.append("GPU checks skipped: the trainer runs in another environment.")
     else:
-        helpers = helpers or _train_helpers()
-        if helpers is None:
-            problems.append('praisonai-train is not installed: pip install "praisonai-train[llm]"')
+        try:
+            from praisonai_train import preflight as checks
+        except ImportError:
+            problems.append("Install praisonai-train in the Desktop engine's Python environment.")
         else:
-            stale = helpers.check()
-            if stale:
-                problems.append(helpers.describe(stale))
-            probe_cuda_driver = getattr(helpers, "torch_driver_problem", None)
-            mismatch = probe_cuda_driver() if probe_cuda_driver else None
-            if mismatch:
-                problems.append(mismatch)
-            elif (cuda or _cuda_available)() is False:
-                problems.append("PyTorch cannot see a CUDA GPU (torch.cuda.is_available() "
-                                "is False); training needs an NVIDIA GPU")
-    runs = os.path.join(str(home), "runs")
-    probe = runs if os.path.isdir(runs) else str(home)
-    try:
-        free = (disk_usage or shutil.disk_usage)(probe).free
-    except OSError:
-        free = None
-    need = None if method == "reward" else estimate_gguf_bytes(config.get("model_name"))
-    if need and free is not None and free < need:
-        warnings.append(f"GGUF export needs about {need / GB:.1f} GB free; "
-                        f"this disk has {free / GB:.1f} GB")
-    return {"problems": problems, "warnings": warnings,
-            "disk": {"free_gb": round(free / GB, 1) if free is not None else None,
-                     "export_need_gb": round(need / GB, 1) if need else None}}
+            # An Apple Silicon trainer can use MLX without an NVIDIA GPU.
+            if sys.platform != "darwin" and config.get("train") is not False:
+                probe = getattr(checks, "torch_driver_problem", None)
+                mismatch = probe() if probe else None
+                if mismatch:
+                    problems.append(mismatch)
+    return {"problems": problems, "warnings": warnings}
 
 
 def _new_process_group():
