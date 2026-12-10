@@ -2,6 +2,7 @@
 config errors, and (when sentence-transformers is installed) real tiny runs."""
 import json
 import sys
+from importlib import import_module
 from types import SimpleNamespace
 
 import pytest
@@ -269,6 +270,55 @@ def _tiny_bert(tmp_path):
              "negative": f"w{(i + 20) % 40}"} for i in range(30)]
     data.write_text("\n".join(json.dumps(r) for r in rows))
     return base, data
+
+
+def test_reranker_keeps_model_unwrapped_with_real_training_arguments(tmp_path, monkeypatch):
+    torch = pytest.importorskip("torch")
+    st = pytest.importorskip("sentence_transformers")
+    from transformers.training_args import ParallelMode
+
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    base, data = _tiny_bert(tmp_path)
+    args_class = st.cross_encoder.CrossEncoderTrainingArguments
+    trainer_class = st.cross_encoder.CrossEncoderTrainer
+    wrap_checks = []
+
+    def simulate_two_cuda_devices(**kwargs):
+        args = args_class(**kwargs, use_cpu=True)
+        args._setup_devices = torch.device("cuda:0")
+        args._n_gpu = 2
+        assert args.parallel_mode == ParallelMode.NOT_DISTRIBUTED
+        return args
+
+    def check_wrap(*, model, args, **kwargs):
+        # Only GPU discovery is simulated. Construct the real trainer on CPU.
+        args._setup_devices = torch.device("cpu")
+        trainer = trainer_class(model=model, args=args, **kwargs)
+        assert trainer._wrap_model(model) is model
+        assert args.train_batch_size == args.per_device_train_batch_size
+
+        with monkeypatch.context() as patch:
+            patch.setattr(args, "_n_gpu", 2)
+            wrapped = trainer._wrap_model(model)
+        assert isinstance(wrapped, torch.nn.DataParallel)
+        assert not hasattr(wrapped, "device")
+        wrap_checks.append(wrapped)
+        return trainer
+
+    # Run the real DataParallel branch without allocating GPU tensors.
+    monkeypatch.setattr(import_module("torch.nn.parallel.data_parallel"),
+                        "_get_available_device_type", lambda: None)
+    monkeypatch.setattr(st.cross_encoder, "CrossEncoderTrainingArguments", simulate_two_cuda_devices)
+    monkeypatch.setattr(st.cross_encoder, "CrossEncoderTrainer", check_wrap)
+    monkeypatch.setattr(rr.common, "run_stages", lambda *args, **kwargs: None)
+    reranker = rr.RerankerTrainer(config={
+        "model_name": str(base), "model_kwargs": {"device": "cpu"}, "dataset": str(data),
+        "eval_size": 0, "output_dir": str(tmp_path / "out"),
+    })
+
+    reranker.train()
+
+    assert len(wrap_checks) == 1
 
 
 @pytest.mark.parametrize("extra", [{}, {"loss": "listnet"}, {"lora_r": 4}],
