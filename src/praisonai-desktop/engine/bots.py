@@ -306,13 +306,17 @@ class BotSupervisor:
 
     def _channel_status(self, ch: dict) -> dict:
         handle = self._bots.get(ch["id"])
-        running = handle.alive() if handle else False
-        state = RUNNING if running else ch.get("state", STOPPED)
+        proc = handle.proc if handle else None
+        exit_code = proc.poll() if proc is not None else None
         out = dict(ch)
-        out["state"] = state
-        out["pid"] = handle.proc.pid if running and handle and handle.proc else None
-        if handle and handle.error and not running:
-            out["error"] = handle.error
+        out.setdefault("state", STOPPED)
+        out["pid"] = None
+        if proc is not None and exit_code is None:
+            out.update(state=RUNNING, pid=proc.pid)
+        elif exit_code:
+            out.update(state=ERROR, error=f"Bot exited with code {exit_code}")
+        elif out["state"] == RUNNING:
+            out["state"] = STOPPED
         token_ref = ch.get("token_ref") or ""
         out["token_set"] = bool(resolve_token_ref(token_ref))
         if ch.get("platform") == "slack":

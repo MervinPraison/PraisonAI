@@ -161,6 +161,45 @@ class BotSupervisorTests(unittest.TestCase):
             ch = self.sup.add_channel({"platform": "telegram", "token_ref": "env:MY_TG_TOKEN"})
             self.assertEqual(ch["health"], "needs_token")
 
+    def test_started_channel_reports_process_exit_and_can_restart(self):
+        from unittest.mock import Mock, patch
+
+        for exit_code, state, error in ((0, "stopped", None), (1, "error", "Bot exited with code 1")):
+            with self.subTest(exit_code=exit_code):
+                channel = self.sup.add_channel({"platform": "telegram", "token_ref": "test-token"})
+                channel_id = channel["id"]
+                child = Mock(pid=42, stdout=None, poll=Mock(return_value=None))
+                replacement = Mock(pid=43, stdout=None, poll=Mock(return_value=None))
+                with patch.object(bots.subprocess, "Popen", side_effect=[child, replacement]):
+                    started = self.sup.start_channel(channel_id)
+                    self.assertEqual((started["state"], started["health"], started["pid"]),
+                                     ("running", "running", 42))
+
+                    child.poll.return_value = exit_code
+                    saved = self.sup.channels_path.read_bytes()
+                    ended = self.sup.list_channels()[-1]
+                    self.assertEqual((ended["state"], ended["health"], ended["pid"], ended.get("error")),
+                                     (state, state, None, error))
+                    self.assertEqual(self.sup.channels_path.read_bytes(), saved)
+
+                    restarted = self.sup.start_channel(channel_id)
+                    self.assertEqual((restarted["state"], restarted["health"], restarted["pid"]),
+                                     ("running", "running", 43))
+                    self.assertNotIn("error", restarted)
+
+    def test_stop_clears_failed_channel_spawn_from_health(self):
+        from unittest.mock import patch
+
+        channel = self.sup.add_channel({"platform": "telegram", "token_ref": "test-token"})
+        with patch.object(bots.subprocess, "Popen", side_effect=OSError("spawn failed")):
+            with self.assertRaisesRegex(RuntimeError, "spawn failed"):
+                self.sup.start_channel(channel["id"])
+
+        self.assertEqual(self.sup.list_channels()[0]["health"], "error")
+        stopped = self.sup.stop_channel(channel["id"])
+        self.assertEqual((stopped["state"], stopped["health"]), ("stopped", "stopped"))
+        self.assertNotIn("error", stopped)
+
     def _wizard_modules(self, platforms):
         import types
 
