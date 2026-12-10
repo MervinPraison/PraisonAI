@@ -573,7 +573,7 @@ def train_agents(
     model: Optional[str] = typer.Option(
         None,
         "--model", "-m",
-        help="LLM model for grading (default: gpt-4o-mini)"
+        help="LLM model for grading (default: gpt-6-luna)"
     ),
     verbose: bool = typer.Option(
         True,

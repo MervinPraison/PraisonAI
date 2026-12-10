@@ -5,6 +5,7 @@
  */
 
 import { randomUUID } from '../utils/uuid';
+import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
 import { CompactionStrategy } from './compaction-types';
 import type { ContextBudgetResult, ContextCompactionPolicyProtocol } from './policy';
 
@@ -127,7 +128,7 @@ export class ContextManager {
      * model's context window rather than this manager's maxTokens.
      * Returns null when no policy is configured.
      */
-    evaluateBudget(model: string = 'gpt-4o-mini'): ContextBudgetResult | null {
+    evaluateBudget(model: string = FALLBACK_DEFAULT_MODEL): ContextBudgetResult | null {
         if (!this.policy) return null;
         return this.policy.computeContextBudget(this.buildMessages(), model);
     }

@@ -4,6 +4,7 @@
 
 import { type LLMProvider, type Message } from '../llm/providers';
 import { resolveBackend } from '../llm/backend-resolver';
+import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
 
 export interface AgentConfig {
   name: string;
@@ -45,7 +46,7 @@ export class AutoAgents {
   private verbose: boolean;
 
   constructor(config: AutoAgentsConfig = {}) {
-    this.llmModel = config.llm || 'openai/gpt-4o-mini';
+    this.llmModel = config.llm || `openai/${FALLBACK_DEFAULT_MODEL}`;
     this.pattern = config.pattern || 'sequential';
     this.singleAgent = config.singleAgent ?? false;
     this.verbose = config.verbose ?? false;

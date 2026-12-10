@@ -364,7 +364,7 @@ class BrowserAgent:
     
     def __init__(
         self,
-        model: str = "gpt-4o-mini",
+        model: str = "gpt-6-luna",
         max_steps: int = 20,
         verbose: bool = False,
         session_id: Optional[str] = None,
@@ -472,9 +472,9 @@ class BrowserAgent:
         
         # Check if we have a screenshot for vision-based decision making
         screenshot_base64 = observation.get('screenshot')
-        # Enable vision for models that support it: GPT-4, GPT-4o, Gemini, Claude, etc.
+        # Enable vision for models that support it: GPT-4/5/6, Gemini, Claude, etc.
         model_lower = self.model.lower()
-        vision_capable = any(m in model_lower for m in ['gpt-4', 'gpt-4o', 'gemini', 'claude'])
+        vision_capable = any(m in model_lower for m in ['gpt-4', 'gpt-4o', 'gpt-5', 'gpt-6', 'gemini', 'claude'])
         use_vision = screenshot_base64 and vision_capable
         
         # Flow tracing for vision decision
@@ -510,20 +510,17 @@ class BrowserAgent:
                 
                 llm_start = time.time()
                 try:
+                    from ._model_utils import is_reasoning_model
+                    _token_key = "max_completion_tokens" if is_reasoning_model(self.model) else "max_tokens"
+                    _completion_kwargs = {
+                        "model": self.model,
+                        "messages": messages,
+                        _token_key: 500,
+                    }
                     # Use response_format for structured output if model supports it
                     if action_model is not None:
-                        response = completion(
-                            model=self.model,
-                            messages=messages,
-                            max_tokens=500,
-                            response_format=action_model,  # Structured output!
-                        )
-                    else:
-                        response = completion(
-                            model=self.model,
-                            messages=messages,
-                            max_tokens=500,
-                        )
+                        _completion_kwargs["response_format"] = action_model
+                    response = completion(**_completion_kwargs)
                     llm_elapsed = time.time() - llm_start
                     
                     response_content = response.choices[0].message.content

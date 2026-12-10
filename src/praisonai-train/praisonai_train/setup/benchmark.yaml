@@ -6,7 +6,7 @@
 
 deployments:                       # deployment/model names to compare (ranked fastest first)
   - gpt-4o
-  - gpt-4o-mini
+  - gpt-6-luna
 # Cross-endpoint form: each target may override endpoint/api_key/azure/api_version
 # deployments:
 #   - {deployment: gpt-4o, azure: true}

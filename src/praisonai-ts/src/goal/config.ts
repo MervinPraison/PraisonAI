@@ -5,9 +5,11 @@
  * `XConfig` convention: `false=disabled, true=defaults, Config=custom`.
  */
 
+import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
+
 /** Constructor options for {@link GoalConfig} (goal/config.py:14-30). */
 export interface GoalConfigOptions {
-  /** LLM model used for decomposition/verification (default: `OPENAI_MODEL_NAME` env, then "gpt-4o-mini"). */
+  /** LLM model used for decomposition/verification (default: `OPENAI_MODEL_NAME` env, then "gpt-6-luna"). */
   model?: string | null;
   /** Maximum number of success criteria to generate (default 5). */
   maxCriteria?: number;
@@ -41,8 +43,8 @@ export class GoalConfig {
   }
 }
 
-/** Python parity: goal/config.py:34 `os.getenv("OPENAI_MODEL_NAME", "gpt-4o-mini")`. */
+/** Python parity: goal/config.py:34 `os.getenv("OPENAI_MODEL_NAME", "gpt-6-luna")`. */
 export function resolveDefaultModel(): string {
   const env = typeof process !== 'undefined' && process.env ? process.env.OPENAI_MODEL_NAME : undefined;
-  return env ?? 'gpt-4o-mini';
+  return env ?? FALLBACK_DEFAULT_MODEL;
 }
