@@ -231,5 +231,35 @@ async def test_queued_turns_use_distinct_correlations_in_trace_and_agent():
     assert current_correlation_id() is None
 
 
+@pytest.mark.asyncio
+async def test_eventbus_trace_hook_emits_diagnostics_for_gateway_turn():
+    """Issue #7293: the shipped core hook turns a gateway turn into events."""
+    from praisonaiagents.agent.interrupt import InterruptController
+    from praisonaiagents.bus import EventBus
+    from praisonaiagents.gateway.trace_events import (
+        GATEWAY_STAGE_ENDED,
+        GATEWAY_STAGE_STARTED,
+        EventBusGatewayTraceHook,
+    )
+
+    bus = EventBus()
+    events = []
+    bus.subscribe(events.append, [GATEWAY_STAGE_STARTED, GATEWAY_STAGE_ENDED])
+    gw = WebSocketGateway(trace_hook=EventBusGatewayTraceHook(bus))
+
+    with use_correlation_id("cid-7293"):
+        result = await gw._drive_turn(
+            _session("s-otel"), _Agent("r"), "m", InterruptController(), 0.0
+        )
+
+    assert result == "r:m"
+    assert [e.type for e in events] == [GATEWAY_STAGE_STARTED, GATEWAY_STAGE_ENDED]
+    end = events[-1].data
+    assert end["stage"] == "agent.run"
+    assert end["correlation_id"] == "cid-7293"
+    assert end["attrs"]["session"] == "s-otel"
+    assert end["outcome"] == "ok"
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

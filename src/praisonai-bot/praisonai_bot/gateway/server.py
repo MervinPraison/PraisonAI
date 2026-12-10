@@ -1263,8 +1263,10 @@ class WebSocketGateway:
                 value wins over the declarative ``identity:`` block in
                 ``gateway.yaml``. ``None`` preserves today's per-platform keys.
             trace_hook: Optional ``GatewayTraceHook`` (e.g. an OTel exporter
-                plugin) fired around each agent turn as an ``agent.run``
-                stage. ``None`` resolves to the zero-cost no-op hook.
+                plugin, or ``praisonaiagents.gateway.EventBusGatewayTraceHook``
+                to publish structured stage events on an ``EventBus``) fired
+                around each agent turn as an ``agent.run`` stage. ``None``
+                resolves to the zero-cost no-op hook.
         """
         self.config = config or GatewayConfig(host=host, port=port)
 
