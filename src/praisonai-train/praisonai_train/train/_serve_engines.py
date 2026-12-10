@@ -114,7 +114,7 @@ def _model_identity(model: str) -> Optional[str]:
 
 # ---- command ------------------------------------------------------------ #
 def prepare(engine: str, model: str, loras: Sequence[Tuple[str, str]], *,
-            host: str = "0.0.0.0", port: Optional[int] = None,
+            host: str = "127.0.0.1", port: Optional[int] = None,
             max_lora_rank: Optional[int] = None,
             gpu_memory_utilization: Optional[float] = None,
             allow_hot_swap: bool = False, check_base: bool = True,

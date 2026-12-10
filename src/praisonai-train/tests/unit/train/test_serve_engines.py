@@ -248,3 +248,13 @@ def test_sglang_python_env_selects_interpreter(monkeypatch, tmp_path):
     py.write_text("#!/bin/sh\nexit 1\n")
     with pytest.raises(RuntimeError, match="SGLANG_PYTHON"):
         se.ensure_installed("sglang")
+
+
+def test_engines_bind_to_localhost_unless_asked():
+    """vllm/sglang serve (and hot-swap endpoints) stay off the network by default."""
+    from typer.testing import CliRunner
+    from praisonai_train.cli.app import app
+    for engine in ("vllm", "sglang"):
+        res = CliRunner().invoke(app, ["serve", "--engine", engine, "Qwen/Qwen3-0.6B", "--dry-run"])
+        assert res.exit_code == 0, res.output
+        assert "--host 127.0.0.1" in res.output and "0.0.0.0" not in res.output

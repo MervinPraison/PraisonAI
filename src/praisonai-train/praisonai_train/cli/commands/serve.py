@@ -101,7 +101,7 @@ def train_serve(
         "(vLLM: sets VLLM_ALLOW_RUNTIME_LORA_UPDATING=True; SGLang: needs SGLANG_ADMIN_API_KEY)"),
     skip_base_check: bool = typer.Option(
         False, "--skip-base-check", help="vllm/sglang: serve adapters even if their base model differs"),
-    host: str = typer.Option("0.0.0.0", "--host", help="vllm/sglang: bind address"),
+    host: str = typer.Option("127.0.0.1", "--host", help="vllm/sglang: bind address (0.0.0.0 opens it to the network; the hot-swap endpoints have no auth)"),
     extra_arg: Optional[List[str]] = typer.Option(
         None, "--extra-arg", help="vllm/sglang: one more engine flag, passed as is (repeatable)"),
     dry_run: bool = typer.Option(
