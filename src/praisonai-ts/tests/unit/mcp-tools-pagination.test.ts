@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
+import { EventEmitter } from 'node:events';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { ListToolsResult, Request } from '@modelcontextprotocol/sdk/types.js';
 import { createMCP } from '../../src/ai/mcp';
@@ -19,6 +20,24 @@ const pages: Record<string, ListToolsResult> = {
   p3: { tools: [{ name: 'c', inputSchema }] },
 };
 const readPage = (request: Request) => pages[String(request.params?.cursor ?? 'first')];
+
+class MockWebSocket extends EventEmitter {
+  static sockets: MockWebSocket[] = [];
+  static onRequest: (socket: MockWebSocket, request: Request & { id: string }) => void;
+  close = jest.fn();
+
+  constructor() {
+    super();
+    MockWebSocket.sockets.push(this);
+    queueMicrotask(() => this.emit('open'));
+  }
+
+  send(data: string) {
+    MockWebSocket.onRequest(this, JSON.parse(data));
+  }
+}
+
+jest.mock('ws', () => ({ __esModule: true, default: MockWebSocket }), { virtual: true });
 
 describe('MCP tools/list pagination', () => {
   beforeEach(() => {
@@ -79,7 +98,7 @@ describe('MCP tools/list pagination', () => {
         if (failDiscovery && params?.cursor) throw failure;
         return readPage({ method, params });
       };
-      Object.assign(client, { transport: { type: 'websocket', ws: { close }, send } });
+      Object.assign(client, { transport: { type: 'websocket', close, send } });
     });
     Object.assign(client, { connectWebSocket });
 
@@ -100,32 +119,100 @@ describe('MCP tools/list pagination', () => {
     await client.disconnect();
   });
 
-  it('stays disconnected when an in-flight discovery page completes', async () => {
+  it.each(['abort', 'late response'])('reconnects during HTTP discovery after %s', async (mode) => {
     const client = new MCPClient({ serverUrl: 'http://localhost:1234' });
     let markPageStarted!: () => void;
     let finishPage!: () => void;
+    let markReconnectStarted!: () => void;
+    let finishReconnect!: () => void;
+    let firstSignal: AbortSignal | null | undefined;
+    let initializations = 0;
     const pageStarted = new Promise<void>(resolve => { markPageStarted = resolve; });
     const pendingPage = new Promise<void>(resolve => { finishPage = resolve; });
+    const reconnectStarted = new Promise<void>(resolve => { markReconnectStarted = resolve; });
+    const pendingReconnect = new Promise<void>(resolve => { finishReconnect = resolve; });
     jest.spyOn(globalThis, 'fetch').mockImplementation(async (_url, options) => {
       const message = JSON.parse(String(options?.body)) as Request;
       if (message.method === 'initialize') {
-        return Response.json({ result: { serverInfo: { name: 'test' } } });
+        const attempt = ++initializations;
+        if (attempt > 1) {
+          markReconnectStarted();
+          await pendingReconnect;
+        }
+        return Response.json({ result: { serverInfo: { name: String(attempt) } } });
       }
       if (message.params?.cursor) {
+        firstSignal = options?.signal;
         markPageStarted();
+        if (mode === 'abort') {
+          return new Promise((_resolve, reject) => {
+            firstSignal?.addEventListener('abort', () => reject(firstSignal?.reason), { once: true });
+          });
+        }
         await pendingPage;
         return Response.json({ result: { tools: [] } });
       }
-      return Response.json({ result: readPage(message) });
+      const result = initializations === 1 ? readPage(message) : { tools: pages.p3.tools };
+      return Response.json({ result });
     });
 
-    const rejected = expect(client.listTools()).rejects.toThrow('disconnected during initialization');
+    const old = client.listTools().catch(error => error);
+    await pageStarted;
+    try {
+      await client.disconnect();
+      expect(firstSignal?.aborted).toBe(true);
+      if (mode === 'abort') {
+        expect(await old).toEqual(expect.objectContaining({ message: expect.stringMatching(/disconnected/) }));
+      }
+      const replacement = client.listTools();
+      await reconnectStarted;
+      finishPage();
+      expect(await old).toEqual(expect.objectContaining({ message: expect.stringMatching(/disconnected/) }));
+      const concurrent = client.listTools();
+      finishReconnect();
+      const [tools, concurrentTools] = await Promise.all([replacement, concurrent]);
+      expect(tools.map(tool => tool.name)).toEqual(['c']);
+      expect(concurrentTools).toEqual(tools);
+      expect(initializations).toBe(2);
+      expect(client.isConnected()).toBe(true);
+      expect(client.getSession()).toMatchObject({ serverInfo: { name: '2' }, tools });
+    } finally {
+      finishPage();
+      finishReconnect();
+      await client.disconnect();
+    }
+  }, 2500);
+
+  it('rejects pending WebSocket discovery and leaves the replacement open', async () => {
+    MockWebSocket.sockets = [];
+    let markPageStarted!: () => void;
+    const pageStarted = new Promise<void>(resolve => { markPageStarted = resolve; });
+    MockWebSocket.onRequest = (socket, message) => {
+      const first = socket === MockWebSocket.sockets[0];
+      if (first && message.params?.cursor) {
+        markPageStarted();
+        return;
+      }
+      const result = message.method === 'initialize'
+        ? { serverInfo: { name: 'test' } }
+        : first ? readPage(message) : { tools: pages.p3.tools };
+      socket.emit('message', JSON.stringify({ id: message.id, result }));
+    };
+
+    const client = new MCPClient({ transport: 'websocket', serverUrl: 'ws://localhost' });
+    const old = client.listTools().catch(error => error);
     await pageStarted;
     await client.disconnect();
-    finishPage();
-    await rejected;
-    expect(client.isConnected()).toBe(false);
-  });
+    expect(MockWebSocket.sockets[0].close).toHaveBeenCalledTimes(1);
+    expect(await old).toEqual(expect.objectContaining({ message: expect.stringMatching(/disconnected/) }));
+
+    const tools = await client.listTools();
+    MockWebSocket.sockets[0].emit('close');
+    expect(tools.map(tool => tool.name)).toEqual(['c']);
+    expect(MockWebSocket.sockets[1].close).not.toHaveBeenCalled();
+    expect(client.isConnected()).toBe(true);
+    await client.disconnect();
+  }, 2500);
 
   it('stops when the server repeats a cursor', async () => {
     const request = jest.spyOn(Client.prototype, 'request')
