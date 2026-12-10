@@ -11,6 +11,7 @@ a wasted hour.
 
 from pathlib import Path
 
+import pytest
 import yaml
 from typer.testing import CliRunner
 
@@ -90,6 +91,59 @@ def test_dry_run_output_is_valid_yaml(tmp_path):
     # It should be pasteable back into a config file.
     cfg = _write(tmp_path, model_name="m", max_seq_length=2048)
     assert _dry(["-c", str(cfg), "--lora-r", "8"])["max_seq_length"] == 2048
+
+
+def test_dry_run_resolves_builtin_rewards(tmp_path):
+    cfg = _write(tmp_path, method="grpo",
+                 reward_funcs=["builtin:correctness", "builtin:soft_format"])
+    assert _dry(["-c", str(cfg)])["reward_funcs"] == [
+        "builtin:correctness", "builtin:soft_format"]
+
+
+def test_dry_run_refuses_a_bad_reward_path(tmp_path):
+    # Caught before any GPU time, the same way training would refuse it.
+    cfg = _write(tmp_path, method="rloo",
+                 reward_funcs=["builtin:nope", "invalid.module:invalid-fn"])
+    result = runner.invoke(app_mod.app, ["llm", "-c", str(cfg), "--dry-run"])
+    assert result.exit_code == 1
+    assert "nope" in result.output and "invalid-fn" in result.output
+
+
+def test_dry_run_checks_custom_reward_paths_without_importing(tmp_path, monkeypatch):
+    import importlib
+
+    cfg = _write(tmp_path, method="grpo", reward_funcs=["custom_rewards:score"])
+    original_import_module = importlib.import_module
+
+    def check_import(name, *args, **kwargs):
+        if name == "custom_rewards":
+            pytest.fail("dry run imported a custom reward module")
+        return original_import_module(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib, "import_module", check_import)
+    assert _dry(["-c", str(cfg)])["reward_funcs"] == ["custom_rewards:score"]
+
+
+@pytest.mark.parametrize("rewards", [1, {"builtin:correctness": True}, [1]])
+def test_dry_run_refuses_malformed_reward_lists(tmp_path, rewards):
+    cfg = _write(tmp_path, method="grpo", reward_funcs=rewards)
+    result = runner.invoke(app_mod.app, ["llm", "-c", str(cfg), "--dry-run"])
+    assert result.exit_code == 1
+    assert "Bad reward_funcs" in result.output
+
+
+def test_dry_run_refuses_grpo_without_rewards(tmp_path):
+    cfg = _write(tmp_path, method="grpo")
+    result = runner.invoke(app_mod.app, ["llm", "-c", str(cfg), "--dry-run"])
+    assert result.exit_code == 1
+    assert "reward_funcs" in result.output
+
+
+def test_dry_run_leaves_module_paths_to_the_remote_host(tmp_path):
+    cfg = _write(tmp_path, method="grpo",
+                 reward_funcs=["builtin:correctness", "only_on_remote_xyz:fn"])
+    resolved = _dry(["-c", str(cfg), "--remote-host", "gpubox"])
+    assert "only_on_remote_xyz:fn" in resolved["reward_funcs"]
 
 
 # --------------------------------------------------------------------------- #

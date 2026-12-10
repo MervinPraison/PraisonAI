@@ -157,9 +157,29 @@ setup-conda-env   # or: bash praisonai_train/setup/setup_conda_env.sh
 PRAISONAI_SETUP_DRY_RUN=1 bash praisonai_train/setup/setup_conda_env.sh
 ```
 
+With plain pip, `pip install "praisonai-train[llm]"` takes PyPI's newest torch, which may target a newer CUDA than
+the driver (e.g. a cu130 wheel on a CUDA 12.x driver): `nvidia-smi` sees the GPU but `torch.cuda.is_available()` is
+False. When `llm`, `infer` or `export` detects that mismatch, it names a wheel index when the GPU and driver match
+a supported build. Use compatible PyTorch versions in the training environment, or run `setup-conda-env` to resolve
+the stack. The installer warns before selecting CPU wheels when the driver is too old for the detected Blackwell GPU.
+
 The `[llm]` floors are unsloth 2026.12.5's own minimums, and `praisonai-train llm` checks them at start-up, so an
 environment built with `--no-deps` or by hand fails with a message naming what to upgrade. There are no upper bounds:
 a newer transformers installed on purpose (Qwen 4 needs `>=5.26`) is not refused.
+
+**Upgrading on a CUDA 12.x driver.** Inside the existing training environment, save the installed
+PyTorch package versions as pip constraints. This keeps the local CUDA version suffix (such as
+`+cu124`) even if the wheel was installed from a direct URL:
+
+```bash
+python -m pip list --format=freeze | grep -Ei '^(torch|torchvision|torchaudio)==' > torch-pin.txt
+grep -qi '^torch==' torch-pin.txt && python -m pip install -U "praisonai-train[llm]" -c torch-pin.txt
+python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
+```
+
+Pip selects a training release compatible with these constraints, or reports a conflict when
+the requested release needs another PyTorch build. To move to a newer CUDA build, update the
+NVIDIA driver and rebuild the training environment with `setup-conda-env`.
 
 ## Fine-tune a model in five steps
 
