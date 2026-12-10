@@ -7754,6 +7754,204 @@ class InProcessTurnExecutor:
 
 
 # ---------------------------------------------------------------------------
+# Conversation-ownership lease (Issue #7125)
+#
+# ``TurnLockProtocol`` serialises one *turn* and ``TurnExecutorProtocol`` places
+# one *turn*; nothing records which replica owns a *conversation*. This is the
+# pure contract for a durable, fenced conversation owner so a multi-replica
+# gateway can route stickily, hand a conversation to a successor on drain, and
+# take over (with a higher fence) when an owner dies. Distributed backends
+# (Redis, DB, ...) live in the wrapper/bot package; core keeps the protocol and
+# an in-process default that gives single-replica deployments today's behaviour.
+# ---------------------------------------------------------------------------
+
+
+class OwnershipLostError(RuntimeError, PraisonAIError):
+    """Raised when a lease is no longer the current owner of its conversation.
+
+    Signals that the holder was superseded (expired and re-claimed, handed
+    off, or released), so its late writes must be dropped rather than applied.
+    """
+
+
+@dataclass(frozen=True)
+class OwnershipLease:
+    """A fenced claim on a conversation by one replica (Issue #7125).
+
+    Attributes:
+        session_key: The resolved session key the conversation is keyed on.
+        owner_id: Opaque id of the owning replica/process.
+        fence: Monotonic per-key token; a higher fence supersedes a lower one,
+            so a superseded owner's late writes can be rejected.
+        expires_at: Absolute expiry on the backend's clock. Once passed, a
+            sibling may claim the conversation with a higher fence.
+    """
+
+    session_key: str
+    owner_id: str
+    fence: int
+    expires_at: float
+
+
+@runtime_checkable
+class SessionOwnershipProtocol(Protocol):
+    """Contract for which replica owns a live conversation (Issue #7125).
+
+    Contract:
+        * :meth:`claim` returns the current unexpired lease for
+          ``session_key``. If there is none (or it expired) the caller becomes
+          the owner with a strictly higher fence. If another owner holds it,
+          their lease is returned unchanged, so callers compare ``owner_id``
+          to decide between running locally and routing stickily.
+        * :meth:`renew` extends a lease only while it is still current;
+          otherwise it raises :class:`OwnershipLostError`.
+        * :meth:`owner_of` returns the current unexpired lease or ``None``.
+        * :meth:`handoff` transfers a current lease to ``to_owner`` with a
+          higher fence (drain hand-off) and returns the successor's lease.
+        * :meth:`release` is identity-checked and idempotent.
+
+    A backend outage should fail open to local ownership, matching the other
+    gateway coordination seams.
+    """
+
+    async def claim(
+        self, session_key: str, *, owner_id: str, ttl: float
+    ) -> OwnershipLease:
+        """Return the current lease, claiming it for ``owner_id`` if free."""
+        ...
+
+    async def renew(self, lease: OwnershipLease) -> OwnershipLease:
+        """Extend ``lease``; raise :class:`OwnershipLostError` if superseded."""
+        ...
+
+    async def owner_of(self, session_key: str) -> Optional[OwnershipLease]:
+        """Return the current unexpired lease for ``session_key``, if any."""
+        ...
+
+    async def handoff(
+        self, lease: OwnershipLease, *, to_owner: str
+    ) -> OwnershipLease:
+        """Transfer ``lease`` to ``to_owner`` and return the successor lease."""
+        ...
+
+    async def release(self, lease: OwnershipLease) -> None:
+        """Release ``lease`` (identity-checked, idempotent)."""
+        ...
+
+
+class LocalSessionOwnership:
+    """Default in-process :class:`SessionOwnershipProtocol` implementation.
+
+    Keeps leases in a dict, so it gives no cross-process guarantee: with one
+    replica every conversation is owned by that replica, which is today's
+    behaviour. The fencing rules match what a distributed backend must enforce,
+    so the claim/renew/takeover logic can be tested in isolation.
+
+    Args:
+        clock: Time source used for expiry; injectable for deterministic tests.
+    """
+
+    def __init__(self, *, clock: Optional[Callable[[], float]] = None) -> None:
+        self._clock: Callable[[], float] = clock or time.time
+        self._leases: Dict[str, OwnershipLease] = {}
+        self._ttls: Dict[str, float] = {}
+        # Highest fence ever issued per key, kept after release/expiry so a
+        # re-claim always supersedes every earlier holder.
+        self._fences: Dict[str, int] = {}
+
+    @staticmethod
+    def _check_ttl(ttl: float) -> float:
+        if not isinstance(ttl, (int, float)) or not math.isfinite(ttl) or ttl <= 0:
+            raise ValueError(f"ownership ttl must be a positive finite number, got {ttl!r}")
+        return float(ttl)
+
+    def _current(self, session_key: str) -> Optional[OwnershipLease]:
+        lease = self._leases.get(session_key)
+        if lease is not None and lease.expires_at <= self._clock():
+            return None
+        return lease
+
+    def _issue(self, session_key: str, owner_id: str, ttl: float) -> OwnershipLease:
+        fence = self._fences.get(session_key, 0) + 1
+        self._fences[session_key] = fence
+        lease = OwnershipLease(
+            session_key=session_key,
+            owner_id=owner_id,
+            fence=fence,
+            expires_at=self._clock() + ttl,
+        )
+        self._leases[session_key] = lease
+        self._ttls[session_key] = ttl
+        return lease
+
+    def _require_current(self, lease: OwnershipLease) -> OwnershipLease:
+        current = self._current(lease.session_key)
+        if (
+            current is None
+            or current.owner_id != lease.owner_id
+            or current.fence != lease.fence
+        ):
+            raise OwnershipLostError(
+                f"owner {lease.owner_id!r} (fence {lease.fence}) no longer owns "
+                f"session {lease.session_key!r}; re-claim it before writing"
+            )
+        return current
+
+    async def claim(
+        self, session_key: str, *, owner_id: str, ttl: float
+    ) -> OwnershipLease:
+        ttl = self._check_ttl(ttl)
+        current = self._current(session_key)
+        if current is None:
+            return self._issue(session_key, owner_id, ttl)
+        if current.owner_id == owner_id:
+            # Re-claim by the live owner keeps its fence and refreshes expiry.
+            renewed = OwnershipLease(
+                session_key=session_key,
+                owner_id=owner_id,
+                fence=current.fence,
+                expires_at=self._clock() + ttl,
+            )
+            self._leases[session_key] = renewed
+            self._ttls[session_key] = ttl
+            return renewed
+        return current
+
+    async def renew(self, lease: OwnershipLease) -> OwnershipLease:
+        current = self._require_current(lease)
+        renewed = OwnershipLease(
+            session_key=current.session_key,
+            owner_id=current.owner_id,
+            fence=current.fence,
+            expires_at=self._clock() + self._ttls[current.session_key],
+        )
+        self._leases[current.session_key] = renewed
+        return renewed
+
+    async def owner_of(self, session_key: str) -> Optional[OwnershipLease]:
+        return self._current(session_key)
+
+    async def handoff(
+        self, lease: OwnershipLease, *, to_owner: str
+    ) -> OwnershipLease:
+        current = self._require_current(lease)
+        return self._issue(
+            current.session_key, to_owner, self._ttls[current.session_key]
+        )
+
+    async def release(self, lease: OwnershipLease) -> None:
+        current = self._leases.get(lease.session_key)
+        if (
+            current is None
+            or current.owner_id != lease.owner_id
+            or current.fence != lease.fence
+        ):
+            return
+        del self._leases[lease.session_key]
+        self._ttls.pop(lease.session_key, None)
+
+
+# ---------------------------------------------------------------------------
 # Declarative method -> required-scope registry (Issue #3206)
 # ---------------------------------------------------------------------------
 
