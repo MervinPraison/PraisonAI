@@ -7,6 +7,8 @@ from praisonaiagents.workflows import Workflow
 def test_workflow_reuses_agent_after_another_step(monkeypatch, tmp_path):
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(Agent, "_default_model", "gpt-4o-mini")
+    monkeypatch.setattr(Agent, "_default_model_checked", True)
     calls = []
 
     def chat(self, prompt, *args, **kwargs):
