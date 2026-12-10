@@ -279,7 +279,7 @@ class BasicRAGSchemaProvider:
             CliMapping(
                 field_name="model",
                 cli_flag="model",
-                description="LLM model to use (defaults to gpt-4o-mini)",
+                description="LLM model to use (defaults to gpt-6-luna)",
                 type_hint=str,
                 default=None,
                 env_var="PRAISONAI_MODEL"

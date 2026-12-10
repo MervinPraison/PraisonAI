@@ -83,7 +83,7 @@ if TEXTUAL_AVAILABLE:
                 # Model setting
                 yield Static("Model:", classes="setting-label")
                 yield Input(
-                    value=self._settings.get("model", "gpt-4o-mini"),
+                    value=self._settings.get("model", "gpt-6-luna"),
                     id="setting-model",
                     placeholder="Model name"
                 )

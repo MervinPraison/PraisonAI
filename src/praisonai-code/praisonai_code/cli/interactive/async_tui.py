@@ -148,7 +148,7 @@ class ReviewDiffError(RuntimeError):
 @dataclass
 class AsyncTUIConfig:
     """Configuration for the Async TUI application."""
-    model: str = "gpt-4o-mini"
+    model: str = "gpt-6-luna"
     show_logo: bool = True
     show_status_bar: bool = True
     session_id: Optional[str] = None
@@ -2044,6 +2044,20 @@ Example: /handoff code "refactor the auth module" """
     def _fmt_tokens(n: int) -> str:
         return f"{n / 1000:.1f}k" if n >= 1000 else str(n)
 
+    def _effective_model(self) -> str:
+        """Resolve the effective model name for budgeting and status reporting."""
+        if self.config.model:
+            return self.config.model
+        agent = getattr(self, "_agent", None)
+        agent_llm = getattr(agent, "llm", None) if agent is not None else None
+        if isinstance(agent_llm, str) and agent_llm:
+            return agent_llm
+        if agent_llm is not None:
+            model_attr = getattr(agent_llm, "model", None)
+            if isinstance(model_attr, str) and model_attr:
+                return model_attr
+        return os.environ.get("OPENAI_MODEL_NAME") or "gpt-6-luna"
+
     def _resolved_window(self) -> Optional[int]:
         """Current full window for the status bar, or None when unknown.
 
@@ -2056,7 +2070,7 @@ Example: /handoff code "refactor the auth module" """
         except Exception:  # noqa: BLE001
             return None
         # Same default ``_get_context_manager`` builds the budgeter with.
-        return resolved_model_limit(self.config.model or "gpt-4o-mini")
+        return resolved_model_limit(self._effective_model())
 
     def _refresh_usage_status(self) -> None:
         """Recompute the context-window / cost readout shown in the status bar.
@@ -2133,14 +2147,14 @@ Example: /handoff code "refactor the auth module" """
         compaction" rather than breaking the session.
         """
         mgr = getattr(self, "_context_manager", None)
-        current_model = self.config.model
+        current_model = self._effective_model()
         if mgr is not None and getattr(self, "_context_manager_model", None) == current_model:
             return mgr
         try:
             from praisonai_code.cli.features.context_manager import ContextManagerHandler
 
             mgr = ContextManagerHandler(
-                model=current_model or "gpt-4o-mini",
+                model=current_model,
                 session_id=self.session_id or "",
                 agent_name="praisonai-code",
             )
@@ -3200,7 +3214,7 @@ Example: /handoff code "refactor the auth module" """
 
 
 def start_async_tui(
-    model: str = "gpt-4o-mini",
+    model: str = "gpt-6-luna",
     show_logo: bool = True,
     **kwargs
 ) -> None:

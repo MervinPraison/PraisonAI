@@ -195,7 +195,7 @@ class HybridWorkflowExecutor:
             agent_info = step.get("agent", {})
             if isinstance(agent_info, dict):
                 role = agent_info.get("role", "Assistant")
-                model = agent_info.get("model", "gpt-4o-mini")
+                model = agent_info.get("model", "gpt-6-luna")
                 return f"agent: {role} (model: {model})"
             return f"agent: {agent_info}"
         elif step_type == "judge":
@@ -260,7 +260,7 @@ class HybridWorkflowExecutor:
                 name=agent_config.get("name", agent_ref),
                 role=agent_config.get("role", "Assistant"),
                 instructions=agent_config.get("instructions", ""),
-                llm=agent_config.get("model", "gpt-4o-mini"),
+                llm=agent_config.get("model", "gpt-6-luna"),
             )
             
             action = workflow_config.get("action", agent_config.get("goal", ""))

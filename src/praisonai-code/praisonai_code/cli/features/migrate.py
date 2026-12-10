@@ -605,11 +605,109 @@ class CodeConverter:
                 converted = re.sub(pattern, replacement, converted)
                 imports_to_add.add("from praisonaiagents import AgentTeam")
         
-        # Convert Agno-specific patterns
+        def _advance_string_or_comment(text: str, i: int) -> int:
+            """Advance past a Python string literal or # comment starting at text[i]."""
+            n = len(text)
+            ch = text[i]
+            if ch == "#":
+                nl = text.find("\n", i)
+                return n if nl == -1 else nl + 1
+            quote = ch * 3 if text[i:i + 3] == ch * 3 else ch
+            i += len(quote)
+            while i < n:
+                if text[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if text.startswith(quote, i):
+                    return i + len(quote)
+                i += 1
+            return n
+
+        def _extract_agno_model_id(args: str) -> Optional[str]:
+            """Extract an explicit string model/id argument from top-level constructor args."""
+            parts: List[str] = []
+            buf: List[str] = []
+            depth = 0
+            i, n = 0, len(args)
+            while i < n:
+                ch = args[i]
+                if ch in ("'", '"', "#"):
+                    nxt = _advance_string_or_comment(args, i)
+                    if ch != "#":
+                        buf.append(args[i:nxt])
+                    i = nxt
+                    continue
+                if ch in "([{":
+                    depth += 1
+                elif ch in ")]}":
+                    depth = max(0, depth - 1)
+                elif ch == "," and depth == 0:
+                    parts.append("".join(buf).strip())
+                    buf = []
+                    i += 1
+                    continue
+                buf.append(ch)
+                i += 1
+            if buf:
+                parts.append("".join(buf).strip())
+
+            kw_re = re.compile(r'^(?:id|model)\s*=\s*([\'"])([^\'"]+)\1$')
+            for part in parts:
+                m = kw_re.match(part)
+                if m and m.group(2).strip():
+                    return m.group(2).strip()
+            if parts:
+                pos_m = re.match(r'^([\'"])([^\'"]+)\1$', parts[0])
+                if pos_m and pos_m.group(2).strip():
+                    return pos_m.group(2).strip()
+            return None
+
+        def _replace_agno_model_calls(text: str) -> str:
+            """Replace model=(Gemini|OpenAI|OpenAIChat)(...) using balanced-paren scanning."""
+            ctor_re = re.compile(r'\bmodel\s*=\s*(Gemini|OpenAI(?:Chat)?)\s*\(')
+            out: List[str] = []
+            pos, n = 0, len(text)
+            while True:
+                match = ctor_re.search(text, pos)
+                if not match:
+                    out.append(text[pos:])
+                    break
+                out.append(text[pos:match.start()])
+                i, depth = match.end(), 1
+                while i < n and depth > 0:
+                    ch = text[i]
+                    if ch in ("'", '"', "#"):
+                        i = _advance_string_or_comment(text, i)
+                        continue
+                    if ch == "(":
+                        depth += 1
+                    elif ch == ")":
+                        depth -= 1
+                    i += 1
+                if depth != 0:
+                    out.append(text[match.start():match.end()])
+                    pos = match.end()
+                    continue
+
+                ctor = match.group(1)
+                default_model = "gemini/gemini-3.8-flash" if ctor == "Gemini" else "gpt-6-luna"
+                prefix = "gemini/" if ctor == "Gemini" else ""
+                model_id = _extract_agno_model_id(text[match.end():i - 1])
+                if model_id:
+                    if prefix and "/" not in model_id:
+                        model_id = f"{prefix}{model_id}"
+                    escaped = model_id.replace('"', '\\"')
+                    out.append(f'llm="{escaped}"')
+                else:
+                    out.append(f'llm="{default_model}"')
+                pos = i
+            return "".join(out)
+
+        # Convert Agno-specific model constructor patterns (supports arbitrary nested parens)
+        converted = _replace_agno_model_calls(converted)
+
+        # Convert remaining Agno-specific patterns
         agno_replacements = [
-            # Convert model parameter to llm
-            (r'model\s*=\s*Gemini\s*\([^)]*\)', 'llm="gemini/gemini-3.8-flash"'),
-            (r'model\s*=\s*OpenAI\s*\([^)]*\)', 'llm="gpt-4o-mini"'),
             # Convert members to agents
             (r'\bmembers\s*=', 'agents='),
             # Convert Step to Task-like
@@ -917,12 +1015,15 @@ class ConfigMigrator:
             "steps": [],
         }
         
-        llm_config = config.get("llm_config", {})
-        model = "gpt-4o-mini"
-        if "config_list" in llm_config:
-            config_list = llm_config["config_list"]
-            if config_list:
-                model = config_list[0].get("model", model)
+        llm_config = config.get("llm_config") or {}
+        model = "gpt-6-luna"
+        config_list = (
+            llm_config.get("config_list")
+            if isinstance(llm_config, dict) and llm_config.get("config_list")
+            else config.get("config_list")
+        )
+        if config_list and isinstance(config_list[0], dict):
+            model = config_list[0].get("model") or model
         
         for agent in config.get("agents", []):
             result["agents"].append({
@@ -989,7 +1090,7 @@ def handle_migrate_command(args) -> None:
     target_format = getattr(args, "to_format", "praisonai")
     use_ai = not getattr(args, "no_ai", False)  # AI is default
     max_retries = getattr(args, "max_retries", 3)
-    llm = getattr(args, "llm", "gpt-4o-mini")
+    llm = getattr(args, "llm", "gpt-6-luna")
     
     if not source:
         console.print("[red]Error: Source file or directory required[/red]")
@@ -1315,8 +1416,8 @@ def add_migrate_parser(subparsers) -> None:
     )
     migrate_parser.add_argument(
         "--llm",
-        default="gpt-4o-mini",
-        help="LLM model for AI migration (default: gpt-4o-mini)",
+        default="gpt-6-luna",
+        help="LLM model for AI migration (default: gpt-6-luna)",
     )
     migrate_parser.set_defaults(func=_migrate_command_wrapper)
 

@@ -24,7 +24,7 @@ except ImportError:
 class StatusInfo:
     """Status information."""
     session_id: str = ""
-    model: str = "gpt-4o-mini"
+    model: str = "gpt-6-luna"
     total_tokens: int = 0
     total_cost: float = 0.0
     queued_count: int = 0
@@ -57,7 +57,7 @@ if TEXTUAL_AVAILABLE:
         """
         
         session_id: reactive[str] = reactive("")
-        model: reactive[str] = reactive("gpt-4o-mini")
+        model: reactive[str] = reactive("gpt-6-luna")
         total_tokens: reactive[int] = reactive(0)
         total_cost: reactive[float] = reactive(0.0)
         queued_count: reactive[int] = reactive(0)
