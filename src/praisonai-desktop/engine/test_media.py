@@ -7,13 +7,13 @@ import http.client
 import io
 import json
 import os
+import sys
 import tempfile
 import unittest
 from contextlib import nullcontext
 from pathlib import Path
-from unittest.mock import patch
-
-import httpx
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import media
 
@@ -338,8 +338,9 @@ class MiniMaxImageTests(unittest.TestCase):
 
 
 def _artifact(content):
-    return nullcontext(httpx.Response(
-        200, content=content, request=httpx.Request("GET", "https://files.example/result")
+    return nullcontext(SimpleNamespace(
+        raise_for_status=Mock(),
+        iter_bytes=Mock(return_value=iter((content,))),
     ))
 
 
@@ -352,7 +353,13 @@ class YirMediaTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(prefix="desktop-yir-")
         self.addCleanup(self.tmp.cleanup)
         self.sup = media.MediaSupervisor(Path(self.tmp.name))
+        self.url_safety = SimpleNamespace(safe_stream=Mock(), UnsafeURLError=ValueError)
+        optional_modules = {
+            "httpx": SimpleNamespace(HTTPError=type("HTTPError", (Exception,), {})),
+            "praisonaiagents.tools.url_safety": self.url_safety,
+        }
         for patcher in (
+            patch.dict(sys.modules, optional_modules),
             patch.dict(os.environ, {"YIR_API_KEY": "yir-key", "PRAISONAI_DESKTOP_VERSION": "1.2.3"}, clear=True),
             patch("pathlib.Path.home", return_value=Path(self.tmp.name)),
             patch("media.time.sleep"),
@@ -368,8 +375,8 @@ class YirMediaTests(unittest.TestCase):
             _json_response({"id": "job_1", "status": "queued"}),
             _json_response({"id": "job_1", "status": "running"}),
             _json_response(done),
-        ]) as request, patch(
-            "praisonaiagents.tools.url_safety.safe_stream", return_value=_artifact(image)
+        ]) as request, patch.object(
+            self.url_safety, "safe_stream", return_value=_artifact(image)
         ) as stream:
             result = self.sup.generate_image(
                 "a lighthouse", settings={}, model="yir/google/nano-banana-2", size="1792x1024"
@@ -400,8 +407,8 @@ class YirMediaTests(unittest.TestCase):
                 "result": {"files": [{"url": "https://files.example/v.mp4"}]}}
         with patch("media.urllib.request.urlopen", side_effect=[
             _json_response(done),
-        ]) as request, patch(
-            "praisonaiagents.tools.url_safety.safe_stream", return_value=_artifact(b"mp4-bytes")
+        ]) as request, patch.object(
+            self.url_safety, "safe_stream", return_value=_artifact(b"mp4-bytes")
         ) as stream:
             result = self.sup.generate_video("a drone shot", settings={}, model="yir/bytedance/seedance-2.0-mini")
         submit = request.call_args_list[0].args[0]
@@ -428,9 +435,9 @@ class YirMediaTests(unittest.TestCase):
     def test_download_retry_does_not_submit_another_job(self):
         done = {"id": "job_3", "status": "succeeded",
                 "result": {"files": [{"url": "https://files.example/a.png"}]}}
-        with patch("media.urllib.request.urlopen", return_value=_json_response(done)) as submit, patch(
-            "praisonaiagents.tools.url_safety.safe_stream",
-            side_effect=[httpx.ReadTimeout("timed out"), _artifact(b"png")],
+        with patch("media.urllib.request.urlopen", return_value=_json_response(done)) as submit, patch.object(
+            self.url_safety, "safe_stream",
+            side_effect=[TimeoutError("timed out"), _artifact(b"png")],
         ) as stream:
             result = self.sup.generate_image("a lighthouse", settings={}, model="yir/openai/gpt-image-2")
         self.assertEqual(submit.call_count, 1)
@@ -443,8 +450,8 @@ class YirMediaTests(unittest.TestCase):
                 "result": {"files": [{"url": "https://files.example/a.png"}]}}
         with patch("media.urllib.request.urlopen", side_effect=[
             media.urllib.error.URLError(TimeoutError("timed out")), _json_response(done),
-        ]) as submit, patch(
-            "praisonaiagents.tools.url_safety.safe_stream", return_value=_artifact(b"png")
+        ]) as submit, patch.object(
+            self.url_safety, "safe_stream", return_value=_artifact(b"png")
         ):
             self.sup.generate_image("a lighthouse", settings={}, model="yir/openai/gpt-image-2")
         first, retry = (call.args[0] for call in submit.call_args_list)
@@ -457,7 +464,7 @@ class YirMediaTests(unittest.TestCase):
                 "result": {"files": [{"url": "https://files.example/a.png"}]}}
         with patch("media.YIR_ARTIFACT_LIMIT", 2, create=True), patch(
             "media.urllib.request.urlopen", return_value=_json_response(done)
-        ), patch("praisonaiagents.tools.url_safety.safe_stream", return_value=_artifact(b"png")):
+        ), patch.object(self.url_safety, "safe_stream", return_value=_artifact(b"png")):
             with self.assertRaisesRegex(RuntimeError, "job_5.*size limit"):
                 self.sup.generate_image("a lighthouse", settings={}, model="yir/openai/gpt-image-2")
         self.assertEqual(list((self.sup.out / "images").iterdir()), [])
