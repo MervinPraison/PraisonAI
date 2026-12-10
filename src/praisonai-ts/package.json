@@ -45,7 +45,7 @@
     "./package.json": "./package.json"
   },
   "bin": {
-    "praisonai-ts": "./dist/cli/index.js"
+    "praisonai-ts": "dist/cli/index.js"
   },
   "scripts": {
     "build": "npm run build:cjs && npm run build:esm",

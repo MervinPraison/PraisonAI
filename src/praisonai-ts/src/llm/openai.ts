@@ -205,10 +205,41 @@ export function openaiTokenLimitParam(
         : { max_tokens: maxTokens };
 }
 
+export function isUnverifiedStreamError(err: unknown): boolean {
+    const seen = new Set<unknown>();
+    let cur: unknown = err;
+    while (cur != null && !seen.has(cur)) {
+        seen.add(cur);
+        const rec = typeof cur === 'object' ? (cur as Record<string, unknown>) : null;
+        const nested = rec && typeof rec.error === 'object' && rec.error !== null
+            ? (rec.error as Record<string, unknown>).message
+            : undefined;
+        const msg = `${cur instanceof Error ? cur.message : rec && 'message' in rec ? String(rec.message) : String(cur)} ${nested ? String(nested) : ''}`.toLowerCase();
+        if (
+            msg.includes('must be verified to stream') ||
+            (msg.includes('organization') && msg.includes('verified') && msg.includes('stream'))
+        ) {
+            return true;
+        }
+        cur = rec && 'cause' in rec ? rec.cause : undefined;
+    }
+    return false;
+}
+
+export async function warnUnverifiedStreamFallback(model: string, warned: Set<string>): Promise<void> {
+    if (warned.has(model)) return;
+    warned.add(model);
+    await Logger.warn(
+        `OpenAI organization is not verified for streaming on ${model}; falling back to non-streaming response. ` +
+        `To enable streaming, verify at https://platform.openai.com/settings/organization/general`
+    );
+}
+
 export class OpenAIService {
     private model: string;
     private client: OpenAI | null = null;
     private options: OpenAIServiceOptions;
+    private unverifiedStreamWarned = new Set<string>();
 
     constructor(model: string = DEFAULT_OPENAI_SERVICE_MODEL, options: OpenAIServiceOptions = {}) {
         this.model = model;
@@ -388,16 +419,28 @@ export class OpenAIService {
             // Convert tools to OpenAI format if provided
             const openAITools = tools ? tools.map(convertToOpenAITool) : undefined;
             
-            const stream = await this.getClient().then(client =>
-                client.chat.completions.create({
-                    model: this.model,
-                    ...this.samplingParams(temperature, Boolean(openAITools?.length)),
-                    messages: openAIMessages,
-                    stream: true,
-                    tools: openAITools,
-                    tool_choice
-                }, { signal })
-            );
+            const client = await this.getClient();
+            const requestParams = {
+                model: this.model,
+                ...this.samplingParams(temperature, Boolean(openAITools?.length)),
+                messages: openAIMessages,
+                tools: openAITools,
+                tool_choice
+            };
+            let stream;
+            try {
+                stream = await client.chat.completions.create({ ...requestParams, stream: true }, { signal });
+            } catch (streamError) {
+                if (!isUnverifiedStreamError(streamError)) throw streamError;
+                await warnUnverifiedStreamFallback(this.model, this.unverifiedStreamWarned);
+                const completion = await client.chat.completions.create({ ...requestParams, stream: false }, { signal });
+                const msg = completion.choices[0]?.message;
+                if (msg?.content) onToken(msg.content);
+                if (msg?.tool_calls && onToolCall) {
+                    for (const tc of msg.tool_calls) onToolCall(tc);
+                }
+                return;
+            }
 
             let fullResponse = '';
             const toolCalls: Record<number, any> = {};
@@ -462,14 +505,23 @@ export class OpenAIService {
         try {
             const openAIMessages = messages.map(convertToOpenAIMessage);
             
-            const stream = await this.getClient().then(client =>
-                client.chat.completions.create({
-                    model: this.model,
-                    ...this.samplingParams(temperature),
-                    messages: openAIMessages,
-                    stream: true
-                }, { signal })
-            );
+            const client = await this.getClient();
+            const requestParams = {
+                model: this.model,
+                ...this.samplingParams(temperature),
+                messages: openAIMessages
+            };
+            let stream;
+            try {
+                stream = await client.chat.completions.create({ ...requestParams, stream: true }, { signal });
+            } catch (streamError) {
+                if (!isUnverifiedStreamError(streamError)) throw streamError;
+                await warnUnverifiedStreamFallback(this.model, this.unverifiedStreamWarned);
+                const completion = await client.chat.completions.create({ ...requestParams, stream: false }, { signal });
+                const content = completion.choices[0]?.message?.content || '';
+                if (content) onToken(content);
+                return content;
+            }
 
             let fullResponse = '';
             
@@ -517,17 +569,31 @@ export class OpenAIService {
             const openAIMessages = messages.map(convertToOpenAIMessage);
             const openAITools = tools ? tools.map(convertToOpenAITool) : undefined;
 
-            const stream = await this.getClient().then(client =>
-                client.chat.completions.create({
-                    model: this.model,
-                    ...this.samplingParams(temperature, Boolean(openAITools?.length)),
-                    messages: openAIMessages,
-                    stream: true,
-                    tools: openAITools,
-                    tool_choice,
-                    ...(responseFormat ? { response_format: responseFormat } : {})
-                }, { signal })
-            );
+            const client = await this.getClient();
+            const requestParams = {
+                model: this.model,
+                ...this.samplingParams(temperature, Boolean(openAITools?.length)),
+                messages: openAIMessages,
+                tools: openAITools,
+                tool_choice,
+                ...(responseFormat ? { response_format: responseFormat } : {})
+            };
+            let stream;
+            try {
+                stream = await client.chat.completions.create({ ...requestParams, stream: true }, { signal });
+            } catch (streamError) {
+                if (!isUnverifiedStreamError(streamError)) throw streamError;
+                await warnUnverifiedStreamFallback(this.model, this.unverifiedStreamWarned);
+                const completion = await client.chat.completions.create({ ...requestParams, stream: false }, { signal });
+                const msg = completion.choices[0]?.message;
+                const content = msg?.content || '';
+                if (content && onToken) onToken(content);
+                return {
+                    content,
+                    role: msg?.role || 'assistant',
+                    ...(msg?.tool_calls && msg.tool_calls.length > 0 ? { tool_calls: msg.tool_calls } : {})
+                };
+            }
 
             let fullResponse = '';
             const toolCalls: Record<number, any> = {};
