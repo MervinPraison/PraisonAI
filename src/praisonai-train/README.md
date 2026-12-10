@@ -161,6 +161,20 @@ The `[llm]` floors are unsloth 2026.12.5's own minimums, and `praisonai-train ll
 environment built with `--no-deps` or by hand fails with a message naming what to upgrade. There are no upper bounds:
 a newer transformers installed on purpose (Qwen 4 needs `>=5.26`) is not refused.
 
+**Upgrading on a CUDA 12.x driver.** Inside the existing training environment, save the installed
+PyTorch package versions as pip constraints. This keeps the local CUDA version suffix (such as
+`+cu124`) even if the wheel was installed from a direct URL:
+
+```bash
+python -m pip list --format=freeze | grep -Ei '^(torch|torchvision|torchaudio)==' > torch-pin.txt
+grep -qi '^torch==' torch-pin.txt && python -m pip install -U "praisonai-train[llm]" -c torch-pin.txt
+python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
+```
+
+Pip selects a training release compatible with these constraints, or reports a conflict when
+the requested release needs another PyTorch build. To move to a newer CUDA build, update the
+NVIDIA driver and rebuild the training environment with `setup-conda-env`.
+
 ## Fine-tune a model in five steps
 
 The numbers match the diagram at the top.
