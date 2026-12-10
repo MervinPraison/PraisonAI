@@ -113,6 +113,12 @@ impl AgentBuilder {
         self
     }
 
+    /// Set reasoning effort (e.g., "none", "low", "medium", "high")
+    pub fn reasoning_effort(mut self, effort: impl Into<String>) -> Self {
+        self.llm_config.reasoning_effort = Some(effort.into());
+        self
+    }
+
     /// Add a tool
     pub fn tool(mut self, tool: impl Tool + 'static) -> Self {
         self.tools.push(Box::new(tool));
@@ -237,6 +243,7 @@ mod tests {
             .instructions("Be concise")
             .model("gpt-4")
             .temperature(0.5)
+            .reasoning_effort("low")
             .max_iterations(5)
             .verbose(true)
             .build()
