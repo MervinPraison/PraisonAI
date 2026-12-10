@@ -92,6 +92,29 @@ class RunDecision(Enum):
     MERGED = "merged"            # Message merged into existing pending slot
     INTERRUPTED = "interrupted"  # Current run was interrupted, start new run
     STEERED = "steered"          # Message injected into the live run via steering
+    DISPATCH = "dispatch"        # Command runs now; no agent turn is started
+    REJECTED = "rejected"        # Command refused because a turn is running
+
+
+def coerce_command_busy_policy(value: Any) -> Optional[Any]:
+    """Return a ``CommandBusyPolicy`` for *value*, or ``None`` for session default.
+
+    Accepts the enum or its string value. ``None``, ``SESSION_DEFAULT`` and
+    unknown values (logged) resolve to ``None`` so the session ``busy_mode``
+    applies, keeping legacy behaviour.
+    """
+    if value is None:
+        return None
+    from praisonaiagents.bots.protocols import CommandBusyPolicy
+
+    try:
+        policy = CommandBusyPolicy(value)
+    except ValueError:
+        logger.warning("Invalid command busy_policy %r, using session default", value)
+        return None
+    if policy is CommandBusyPolicy.SESSION_DEFAULT:
+        return None
+    return policy
 
 
 class BusyMode(Enum):
@@ -179,21 +202,37 @@ class SessionRunControl:
             self._sessions[user_id] = SessionRunState()
         return self._sessions[user_id]
 
-    async def submit(self, user_id: str, text: str) -> RunDecision:
+    async def submit(
+        self,
+        user_id: str,
+        text: str,
+        command_busy_policy: Optional[Any] = None,
+    ) -> RunDecision:
         """Submit a message and get decision on how to handle it.
-        
+
         Args:
             user_id: User identifier
             text: Message text
-            
+            command_busy_policy: Optional ``CommandBusyPolicy`` (or its string
+                value) declared by the command being submitted. ``None`` or
+                ``session_default`` applies the session ``busy_mode``. Any other
+                policy returns ``DISPATCH`` when idle (commands do not start an
+                agent turn); when busy, ``dispatch`` returns ``DISPATCH``,
+                ``reject`` returns ``REJECTED`` and ``interrupt_then_dispatch``
+                stops the running turn, then returns ``DISPATCH``.
+
         Returns:
             RunDecision indicating how to proceed
         """
+        policy = coerce_command_busy_policy(command_busy_policy)
         lock = self._get_lock(user_id)
         async with lock:
             session = self._get_session(user_id)
             session.last_activity = time.time()  # Update activity timestamp
-            
+
+            if policy is not None:
+                return self._apply_command_policy(user_id, session, policy)
+
             if not session.is_running:
                 # No active run, start immediately
                 session.is_running = True
@@ -273,6 +312,34 @@ class SessionRunControl:
                 session.pending_message = f"{session.pending_message}\n{text}"
                 return RunDecision.MERGED
 
+    def _apply_command_policy(
+        self, user_id: str, session: SessionRunState, policy: Any
+    ) -> RunDecision:
+        """Resolve a command's own busy policy. Caller holds the user lock."""
+        if not session.is_running or policy.value == "dispatch":
+            return RunDecision.DISPATCH
+        if policy.value == "reject":
+            return RunDecision.REJECTED
+        # interrupt_then_dispatch: stop the running turn, then dispatch.
+        self._clear_run(user_id, session, "user_command_interrupt")
+        return RunDecision.DISPATCH
+
+    def _clear_run(self, user_id: str, session: SessionRunState, reason: str) -> None:
+        """Interrupt the active run and reset its state. Caller holds the lock."""
+        if session.interrupt_controller:
+            session.interrupt_controller.request(reason)
+
+        # Cancel any pending approval bound to this turn so a turn parked on
+        # a blocking approval wait unwinds promptly and a resolution that
+        # arrives after the stop is dropped.
+        self._notify_supersede(user_id, session.run_generation)
+
+        session.is_running = False
+        session.pending_message = None
+        session.interrupt_controller = None
+        session.start_time = None
+        session.agent = None
+
     async def get_busy_ack_message(self, user_id: str, decision: RunDecision) -> str:
         """Get appropriate busy acknowledgment message.
         
@@ -295,6 +362,8 @@ class SessionRunControl:
             return "⚠️ Previous task cancelled, starting your new request"
         elif decision == RunDecision.STEERED:
             return "🧭 Steering the current task with your new guidance"
+        elif decision == RunDecision.REJECTED:
+            return "⛔ A task is running; try this command again when it finishes (or /stop it)"
         else:
             return ""  # No ack needed for RUN_NOW
             
@@ -324,23 +393,8 @@ class SessionRunControl:
             
             if not session.is_running:
                 return False
-                
-            # Request interrupt
-            if session.interrupt_controller:
-                session.interrupt_controller.request("user_stop_command")
 
-            # Cancel any pending approval bound to this turn so a turn parked on
-            # a blocking approval wait unwinds promptly (making /stop visible)
-            # and a resolution that arrives after the stop is dropped.
-            self._notify_supersede(user_id, session.run_generation)
-
-            # Clear state
-            session.is_running = False
-            session.pending_message = None
-            session.interrupt_controller = None
-            session.start_time = None
-            session.agent = None
-            
+            self._clear_run(user_id, session, "user_stop_command")
             return True
 
     def next_pending(self, user_id: str) -> Optional[str]:

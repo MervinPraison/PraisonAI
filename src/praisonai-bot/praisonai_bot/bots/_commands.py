@@ -148,27 +148,49 @@ class CommandRegistry:
         # Consent-first automation suggestions & blueprints (accept/dismiss in chat)
         self.register("automations", {"description": "List and accept/dismiss suggested automations", "builtin": True})
         self.register("blueprint", {"description": "Create an automation from a template: /blueprint <name> [slot=value ...]", "builtin": True})
-    
+        # Read-only commands answer immediately, even while a turn is running.
+        for name in ("help", "status", "whoami", "usage", "recap"):
+            self._commands[name]["busy_policy"] = "dispatch"
+
     def register(
-        self, 
-        command: str, 
+        self,
+        command: str,
         metadata: Optional[Dict[str, Any]] = None,
-        handler: Optional[Callable] = None
+        handler: Optional[Callable] = None,
+        busy_policy: Optional[Any] = None,
     ) -> None:
         """Register a command.
-        
+
         Args:
             command: Command name (without prefix)
             metadata: Command metadata (description, category, etc.)
             handler: Optional command handler function
+            busy_policy: Optional ``CommandBusyPolicy`` (or its string value)
+                for when a turn is already running. ``None`` defers to the
+                session ``busy_mode``. May also be given as
+                ``metadata["busy_policy"]``.
         """
         if metadata is None:
             metadata = {}
-        
+
         self._commands[command] = {
             "handler": handler,
             **metadata
         }
+        if busy_policy is not None:
+            self._commands[command]["busy_policy"] = busy_policy
+
+    def busy_policy_for(self, command: str) -> Optional[Any]:
+        """Return the command's ``CommandBusyPolicy``, or ``None`` for session default.
+
+        Pass the result to ``SessionRunControl.submit(..., command_busy_policy=)``.
+        """
+        cmd_info = self._commands.get(command)
+        if not cmd_info:
+            return None
+        from ._run_control import coerce_command_busy_policy
+
+        return coerce_command_busy_policy(cmd_info.get("busy_policy"))
     
     def unregister(self, command: str) -> bool:
         """Unregister a command.
