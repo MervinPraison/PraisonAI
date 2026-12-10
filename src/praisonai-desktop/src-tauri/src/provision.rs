@@ -239,7 +239,8 @@ pub fn needs_reprovision(existing_stamp: Option<&str>, packages: &[&str]) -> boo
 // forever. 1.7.1 ends a tool-using turn without ever asking the model for its
 // answer: the stream yields nothing, the engine reports "the engine produced
 // no output", and the user sees a failure for a turn whose tools all ran. The
-// fix is in 1.7.2.
+// fix is in 1.7.2. Yir artifact downloads require safe_stream, available in
+// praisonaiagents 1.8.8.
 //
 // A floor rather than an exact pin, so a user who already has something newer
 // is not downgraded.
@@ -249,7 +250,7 @@ pub fn needs_reprovision(existing_stamp: Option<&str>, packages: &[&str]) -> boo
 // workflow surface (AgentsGenerator, AgentTeam, AgentFlow). Without it the
 // app's venv has no `praisonai` binary, so that entire surface is unreachable
 // from inside the bundle even though the docs point users straight at it.
-pub const ENGINE_PACKAGES: &[&str] = &["praisonaiagents>=1.7.2", "praisonai>=4.7.5"];
+pub const ENGINE_PACKAGES: &[&str] = &["praisonaiagents>=1.8.8", "praisonai>=4.7.5"];
 
 #[cfg(test)]
 mod tests {

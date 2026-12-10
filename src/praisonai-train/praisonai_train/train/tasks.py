@@ -59,6 +59,8 @@ class TaskSpec:
     needs_unsloth: bool = True
     extra: str = "llm"
     summary: str = ""
+    # Fully qualified trainer imports checked by `llm --dry-run`.
+    imports: Tuple[str, ...] = ()
 
 
 def normalise(task) -> str:
@@ -93,7 +95,8 @@ def registry() -> Dict[str, TaskSpec]:
                         trainer=decl.get("trainer") or f"{_PACKAGE}.{pkg}.trainer",
                         needs_unsloth=bool(decl.get("needs_unsloth", True)),
                         extra=decl.get("extra") or pkg,
-                        summary=decl.get("summary", ""))
+                        summary=decl.get("summary", ""),
+                        imports=tuple(decl.get("imports") or ()))
         for n in names:
             if n in table:
                 raise ValueError(f"task name {n!r} is declared by both "
