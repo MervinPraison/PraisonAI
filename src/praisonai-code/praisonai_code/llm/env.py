@@ -38,13 +38,10 @@ _BASE_URL_VARS = ("OPENAI_BASE_URL", "OPENAI_API_BASE", "OLLAMA_API_BASE")
 # Single source of truth for the terminal fallback model, used only when no
 # explicit model, recency, env override, or provider credential is available.
 # CLI entry points must route through resolve_default_model() rather than
-# re-declaring this literal.
-try:
-    from praisonaiagents.llm.model_providers import (
-        DEFAULT_MODEL as DEFAULT_FALLBACK_MODEL,
-    )
-except ImportError:
-    DEFAULT_FALLBACK_MODEL = "gpt-6-luna"
+# re-declaring this literal. Kept as a zero-import constant (matching
+# praisonaiagents.llm.model_providers.DEFAULT_MODEL) so importing env.py
+# does not eagerly load praisonaiagents and violate CLI lazy-import invariants.
+DEFAULT_FALLBACK_MODEL = "gpt-6-luna"
 _DEFAULT_MODEL = DEFAULT_FALLBACK_MODEL
 _DEFAULT_BASE = "https://api.openai.com/v1"
 _DEFAULT_KEY_VAR = "OPENAI_API_KEY"
