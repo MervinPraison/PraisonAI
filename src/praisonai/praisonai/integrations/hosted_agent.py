@@ -33,8 +33,27 @@ Provider -> backend resolution is delegated to the ``ManagedBackendRegistry``
 work without editing this file.
 """
 
+import logging
 from typing import Optional, Any
 from .managed_agents import AnthropicManagedAgent, ManagedConfig
+
+logger = logging.getLogger(__name__)
+
+
+def _compute_provider_names() -> set:
+    """Every compute place ``tools_run_on=`` accepts, from the shared registry.
+
+    Asks the core compute bridge (the same source ``ManagedBackendRegistry``
+    uses) instead of a hand-maintained list, so a newly registered compute
+    plugin gets the right hint with no edit here.
+    """
+    try:
+        from praisonaiagents.managed._compute_bridge import available_providers
+
+        return {name.lower() for name in available_providers()}
+    except Exception:
+        logger.debug("compute provider discovery failed for hint", exc_info=True)
+        return set()
 
 
 # Use the existing ManagedConfig as HostedAgentConfig for now
@@ -119,7 +138,6 @@ class HostedAgent(AnthropicManagedAgent):
         from .backend_registry import get_backend_registry
 
         _llm_hints = {"openai", "gemini", "ollama", "local"}
-        _compute_hints = {"e2b", "modal", "flyio", "daytona", "docker", "tenki"}
 
         if provider in _llm_hints:
             hint = (
@@ -127,15 +145,16 @@ class HostedAgent(AnthropicManagedAgent):
                 "LocalAgent(config=LocalAgentConfig(model='...')) "
                 "(e.g. 'gpt-4o-mini', 'gemini/gemini-2.0-flash', 'ollama/llama3')."
             )
-        elif provider in _compute_hints:
+        elif provider.lower() in _compute_provider_names():
             hint = (
                 f"For local execution with cloud compute, use: "
-                f"LocalAgent(compute='{provider}', config=LocalAgentConfig(...))"
+                f"LocalAgent(tools_run_on='{provider}', config=LocalAgentConfig(...))"
             )
         else:
             hint = (
                 "Use LocalAgent(config=LocalAgentConfig(model='...')) for local loops, "
-                "or LocalAgent(compute='e2b'|'modal'|'docker'|...) for cloud-sandboxed tools."
+                "or LocalAgent(tools_run_on='e2b'|'modal'|'docker'|...) for "
+                "cloud-sandboxed tools."
             )
 
         available = sorted(get_backend_registry().list_all_names())
