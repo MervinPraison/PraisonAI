@@ -25,7 +25,7 @@ check_daily_limit() {
   local today ids count
   today=$(date -u +%Y-%m-%d)
   if ! ids=$(gh api --paginate "repos/$repo/actions/workflows/claude.yml/runs?created=%3E%3D${today}T00:00:00Z&per_page=100" \
-    --jq ".workflow_runs[] | select((.id | tostring) != \"${GITHUB_RUN_ID:-0}\" and .event == \"$event\" and .conclusion != \"skipped\" and .conclusion != \"cancelled\") | .id"); then
+    --jq ".workflow_runs[] | select((.id | tostring) != \"${GITHUB_RUN_ID:-0}\" and .event == \"$event\" and .conclusion != \"skipped\") | .id"); then
     printf 'Could not verify the daily automatic Claude limit. Skipping #%s; use workflow_dispatch to override.\n' \
       "$number" >> "$GITHUB_STEP_SUMMARY"
     echo 'skip=true' >> "$GITHUB_OUTPUT"
@@ -100,9 +100,19 @@ PROMPT
         --jq '.[] | {user:.user.login,body}' >> "$handoff/prompt"
       ;;
     review-pr)
-      local pr head_sha base_sha
+      local pr head_sha base_sha reviews
       pr=$(gh api "repos/$repo/pulls/$number")
       head_sha=$(jq -er 'select(.state == "open") | .head.sha | select(test("^[0-9a-f]{40}$"))' <<< "$pr")
+      if [[ "${GITHUB_EVENT_NAME:-}" == 'pull_request' ]]; then
+        reviews=$(gh api --paginate "repos/$repo/pulls/$number/reviews?per_page=100" \
+          --jq '.[] | select(.user.login == "github-actions[bot]") | .body')
+        if grep -F ":$head_sha -->" <<< "$reviews" > /dev/null; then
+          printf "PR #%s commit \`%s\` was already reviewed. Skipping duplicate review.\n" \
+            "$number" "$head_sha" >> "$GITHUB_STEP_SUMMARY"
+          echo 'skip=true' >> "$GITHUB_OUTPUT"
+          return
+        fi
+      fi
       base_sha=$(jq -er '.base.sha | select(test("^[0-9a-f]{40}$"))' <<< "$pr")
       if ! git cat-file -e "$base_sha^{commit}" 2>/dev/null; then
         git fetch --no-tags origin "$base_sha"

@@ -382,6 +382,18 @@ class OwnerClaudeTest(unittest.TestCase):
         self.assertIn("20/20 pull_request runs", (self.root / "summary").read_text())
 
         out_path.write_text("")
+        # Already-reviewed commit skips in prepare BEFORE invoking Claude on pull_request events.
+        self.run_handler(
+            "review-pr", "prepare",
+            GITHUB_EVENT_NAME="pull_request",
+            CLAUDE_MAX_DAILY_PR_REVIEWS="20",
+            GH_DAILY_RUN_IDS="\n".join(str(3000 + i) for i in range(19)),
+            GH_REVIEW_HISTORY=f"<!-- claude-owner-review:42:{self.pr_head} -->",
+        )
+        self.assertIn("skip=true", out_path.read_text())
+        self.assertIn("Skipping duplicate review", (self.root / "summary").read_text())
+
+        out_path.write_text("")
         self.run_handler(
             "review-pr", "prepare",
             GITHUB_EVENT_NAME="pull_request",
@@ -392,7 +404,7 @@ class OwnerClaudeTest(unittest.TestCase):
         self.run_handler("review-pr", "run")
         self.run_handler("review-pr", "stage")
 
-        # Same commit already reviewed by a different run ID: pull_request dedupes, dispatch still posts.
+        # Final guard in publish-review: if a review landed in the meantime, pull_request dedupes, dispatch still posts.
         self.run_handler(
             "review-pr", "publish-review", cwd=self.publisher,
             GITHUB_EVENT_NAME="pull_request",

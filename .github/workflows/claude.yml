@@ -106,7 +106,7 @@ jobs:
         run: |
           POLICY_SHA="$(git rev-parse HEAD)"
           printf 'policy_sha=%s\n' "$POLICY_SHA" >> "$GITHUB_OUTPUT"
-          POLICY_SHA="$POLICY_SHA" bash .github/scripts/claude-owner.sh prepare
+          GITHUB_SHA="$POLICY_SHA" POLICY_SHA="$POLICY_SHA" bash .github/scripts/claude-owner.sh prepare
 
       - name: Install Claude Code
         if: steps.context.outputs.skip != 'true'
@@ -127,14 +127,14 @@ jobs:
         env:
           POLICY_SHA: ${{ steps.context.outputs.policy_sha }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.oauth.outputs.token }}
-        run: bash .github/scripts/claude-owner.sh run
+        run: GITHUB_SHA="$POLICY_SHA" bash .github/scripts/claude-owner.sh run
 
       - name: Record triage or stage review or patch
         if: steps.context.outputs.skip != 'true'
         id: stage
         env:
           POLICY_SHA: ${{ steps.context.outputs.policy_sha }}
-        run: bash .github/scripts/claude-owner.sh stage
+        run: GITHUB_SHA="$POLICY_SHA" bash .github/scripts/claude-owner.sh stage
 
       - uses: actions/upload-artifact@v4
         if: steps.stage.outputs.publish == 'true'
@@ -246,7 +246,7 @@ jobs:
           GITHUB_EVENT_NAME: ${{ github.event_name }}
           POLICY_SHA: ${{ needs.prepare.outputs.policy_sha }}
           REVIEW_HEAD: ${{ needs.prepare.outputs.head_sha }}
-        run: bash .github/scripts/claude-owner.sh publish-review
+        run: GITHUB_SHA="$POLICY_SHA" bash .github/scripts/claude-owner.sh publish-review
 
   publish-fix:
     needs: [prepare, verify-fix]
