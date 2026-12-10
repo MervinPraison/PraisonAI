@@ -214,9 +214,9 @@ class ClassificationTrainer:
                 raise ValueError("The classes are unknown: call load_dataset first or set labels.")
             self.labels = [str(n) for n in cfg["labels"]]
         try:
-            from transformers import set_seed
-        except ImportError as exc:
-            raise RuntimeError(f"transformers is needed: {INSTALL_HINT}") from exc
+            from transformers import set_seed, Trainer  # noqa: F401  (fail early on torch skew)
+        except (ImportError, AttributeError) as exc:  # AttributeError: torch skew
+            raise common.missing_dependency("transformers", INSTALL_HINT, exc) from exc
         task = {"num_labels": len(self.labels),
                 "id2label": dict(enumerate(self.labels)),
                 "label2id": {n: i for i, n in enumerate(self.labels)},

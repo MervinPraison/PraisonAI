@@ -24,6 +24,30 @@ LOCAL_DATA_EXTENSIONS = (".json", ".jsonl", ".csv", ".parquet")
 HEAD_NAMES = frozenset({"lm_head", "score", "classifier", "proj_out"})
 
 
+def missing_dependency(module: str, hint: str, exc: BaseException) -> RuntimeError:
+    """The error for a failed import of ``module``: missing, or installed but
+    broken (usually transformers/torchao needing a newer torch than a pinned one)."""
+    import importlib.util
+    from importlib import metadata
+
+    name = module.replace("_", "-")
+    try:
+        installed = importlib.util.find_spec(module) is not None
+    except (ImportError, ValueError):
+        installed = False
+    if not installed:
+        return RuntimeError(f"{name} is needed: {hint}")
+    try:
+        torch = metadata.version("torch")
+    except metadata.PackageNotFoundError:
+        torch = "not installed"
+    return RuntimeError(
+        f"{name} is installed but failed to import ({type(exc).__name__}: {exc}). "
+        f"Its dependencies do not match the installed torch ({torch}); a torch pin for "
+        f"LLM training is the usual cause. Use a separate virtualenv without the pin: "
+        f"python -m venv venv-tasks && venv-tasks/bin/{hint}")
+
+
 def read_config(config_path: str, config: Optional[Mapping], defaults: Mapping,
                 what: str) -> dict:
     """The trainer's config: ``defaults`` under the file (or given mapping).
