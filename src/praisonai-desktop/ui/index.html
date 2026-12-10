@@ -2745,7 +2745,7 @@ async function runActionInner(def){
     const request=(path,opts)=>fetch(base+path,opts).then(r=>r.json()).catch(()=>unavailable);
     const data=await request('/connect/clients');
     panel.innerHTML='<h2>Connect editors</h2>'
-      +'<p class="hint">Copy the PraisonAI MCP entry into your editor configuration or use <code>praisonai connect</code> in your terminal.</p>'
+      +'<p class="hint">Copy the PraisonAI MCP entry into your editor configuration or use <code>praisonai connect</code> in your terminal. <a id="c-docs" href="https://docs.praison.ai/docs/cli/connect" target="_blank" rel="noreferrer">Read the Connect guide</a>.</p>'
       +'<div id="clist"></div><p class="hint" id="c-status" role="status"></p>'
       +'<div class="row"><button class="ghost" id="c-close">Close</button><button id="c-check">Verify</button></div>';
     panel.querySelector('#c-close').onclick=closeOverlay;
