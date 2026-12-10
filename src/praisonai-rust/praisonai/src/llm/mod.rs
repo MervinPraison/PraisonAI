@@ -183,6 +183,9 @@ pub struct LlmConfig {
     /// Reasoning effort for reasoning models (e.g., "none", "low", "medium", "high")
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    /// Whether `temperature` was explicitly set by the caller (distinguishes explicit `0.7` from default)
+    #[serde(skip)]
+    pub temperature_explicit: bool,
 }
 
 fn default_temperature() -> f32 {
@@ -198,6 +201,7 @@ impl Default for LlmConfig {
             temperature: default_temperature(),
             max_tokens: None,
             reasoning_effort: None,
+            temperature_explicit: false,
         }
     }
 }
@@ -226,6 +230,7 @@ impl LlmConfig {
     /// Set the temperature
     pub fn temperature(mut self, temp: f32) -> Self {
         self.temperature = temp;
+        self.temperature_explicit = true;
         self
     }
 
@@ -313,7 +318,8 @@ impl OpenAiProvider {
         });
 
         let has_tools = tools.is_some_and(|t| !t.is_empty());
-        let custom_temp = (self.config.temperature - default_temperature()).abs() > f32::EPSILON;
+        let custom_temp = self.config.temperature_explicit
+            || (self.config.temperature - default_temperature()).abs() > f32::EPSILON;
 
         if let Some(ref eff) = self.config.reasoning_effort {
             body["reasoning_effort"] = serde_json::json!(eff);
@@ -598,6 +604,16 @@ mod tests {
         assert_eq!(body["reasoning_effort"], "none");
         let temp = body["temperature"].as_f64().expect("temperature present");
         assert!((temp - 0.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_build_request_body_gpt6_luna_explicit_default_temperature() {
+        let provider = OpenAiProvider::new(LlmConfig::new("gpt-6-luna").temperature(0.7));
+        let body = provider.build_request_body(&[Message::user("Hi")], None);
+
+        assert_eq!(body["reasoning_effort"], "none");
+        let temp = body["temperature"].as_f64().expect("temperature present");
+        assert!((temp - 0.7).abs() < 1e-6);
     }
 
     #[test]

@@ -104,6 +104,7 @@ impl AgentBuilder {
     /// Set the temperature
     pub fn temperature(mut self, temp: f32) -> Self {
         self.llm_config.temperature = temp;
+        self.llm_config.temperature_explicit = true;
         self
     }
 
