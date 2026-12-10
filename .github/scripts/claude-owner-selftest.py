@@ -86,8 +86,11 @@ elif mode in ("fix-issue", "fix-pr"):
     assert not Path(".git").exists()
     permissions = json.loads(args[args.index("--settings") + 1])["permissions"]
     assert all(permissions[f"block{operation}OutsideWorkingDirectories"] for operation in ("Reads", "Writes"))
-    Path(os.environ.get("FIX_PATH", "app.py")).write_text("fixed\n")
-    print("Status: PATCH_READY\nSuggested test: pytest tests/unit.")
+    if os.environ.get("CLAUDE_NO_CHANGE"):
+        print("Status: NO_CHANGE\nAlready fixed on main.")
+    else:
+        Path(os.environ.get("FIX_PATH", "app.py")).write_text("fixed\n")
+        print("Status: PATCH_READY\nSuggested test: pytest tests/unit.")
 else:
     print(os.environ.get("CLAUDE_RESULT", "SDK value: Strong") + "\nProvides a simpler API.")
 """
@@ -200,6 +203,32 @@ class OwnerClaudeTest(unittest.TestCase):
     def test_triage_comment_requires_a_successful_lookup_and_skips_reruns(self):
         self.run_handler("triage-issue", "publish-triage", expected=3, GH_COMMENT_HISTORY_FAILURE="true")
         self.run_handler("triage-issue", "publish-triage", GH_COMMENT_HISTORY="<!-- claude-triage:42 -->")
+        self.assertFalse(any("POST" in call for call in self.calls()))
+
+    def test_fix_issue_no_change_records_summary_and_links_issue_comment(self):
+        self.run_handler("fix-issue", "prepare")
+        self.run_handler("fix-issue", "run", CLAUDE_NO_CHANGE="1")
+        self.run_handler("fix-issue", "stage")
+        out = (self.root / "output").read_text()
+        self.assertIn("triaged=true", out)
+        self.assertNotIn("publish=true", out)
+        summary = (self.root / "summary").read_text()
+        self.assertIn("Claude fix-issue for #17 (no changes)", summary)
+        self.assertIn("    Status: NO_CHANGE", summary)
+        result = self.run_handler("fix-issue", "publish-triage", cwd=self.publisher)
+        self.assertIn("https://example.invalid/comment", result.stdout)
+        post = next(args for args in self.calls() if "POST" in args)
+        self.assertEqual(post[3], "repos/MervinPraison/PraisonAI/issues/17/comments")
+        self.assertEqual(
+            post[5],
+            "body=Claude evaluated #17 and made no code changes. [Read the run summary]"
+            "(https://github.com/MervinPraison/PraisonAI/actions/runs/42#summary)."
+            "\n\n<!-- claude-no-change:42 -->",
+        )
+        # Re-run with existing marker does not post a second comment.
+        (self.root / "gh.jsonl").write_text("")
+        self.run_handler("fix-issue", "publish-triage", cwd=self.publisher,
+                         GH_COMMENT_HISTORY="<!-- claude-no-change:42 -->")
         self.assertFalse(any("POST" in call for call in self.calls()))
 
     def test_closed_issue_is_skipped_before_claude_runs(self):
