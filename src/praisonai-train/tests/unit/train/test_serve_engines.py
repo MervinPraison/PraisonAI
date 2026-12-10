@@ -3,7 +3,10 @@
 Everything is offline: no engine is installed, no server is started, HTTP is stubbed.
 """
 import json
+import socket
 import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
 
 import httpx
 import pytest
@@ -184,6 +187,66 @@ def test_connection_refused_is_explained(monkeypatch):
     _capture(monkeypatch, httpx.ConnectError("refused"))
     with pytest.raises(RuntimeError, match=r"http://127\.0\.0\.1:1: refused.*Is it running"):
         se.lora_load("http://127.0.0.1:1", "vllm", "x", "/p/x")
+
+
+@pytest.mark.parametrize("family", [socket.AF_INET, socket.AF_INET6])
+def test_lora_unload_uses_other_localhost_address_before_sending(monkeypatch, family):
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            requests.append((self.path, self.headers["Host"], self.headers["Authorization"], json.loads(body)))
+            self.send_response(204)
+            self.end_headers()
+
+    class LocalServer(HTTPServer):
+        address_family = family
+
+    ipv4 = family == socket.AF_INET
+    try:
+        server = LocalServer(("127.0.0.1" if ipv4 else "::1", 0), Handler)
+    except OSError:
+        if not ipv4:
+            pytest.skip("IPv6 loopback is unavailable")
+        raise
+
+    port = server.server_port
+    candidates = [
+        (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", port)),
+        (socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("::1", port, 0, 0)),
+    ]
+    if ipv4:
+        candidates.reverse()
+
+    resolve = socket.getaddrinfo
+    connect = socket.socket.connect
+    attempts = []
+
+    def resolve_localhost(host, *args, **kwargs):
+        if host == "localhost":
+            return candidates
+        return resolve(host, *args, **kwargs)
+
+    def track_connect(sock, address):
+        attempts.append(sock.family)
+        return connect(sock, address)
+
+    monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1,::1")
+    monkeypatch.setenv("SGLANG_ADMIN_API_KEY", "test-key")
+    monkeypatch.setattr(socket, "getaddrinfo", resolve_localhost)
+    monkeypatch.setattr(socket.socket, "connect", track_connect)
+
+    thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    thread.start()
+    try:
+        assert se.lora_unload(f"http://localhost:{port}", "sglang", "x") == ""
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+    assert attempts == [candidate[0] for candidate in candidates]
+    assert requests == [("/unload_lora_adapter", f"localhost:{port}", "Bearer test-key", {"lora_name": "x"})]
 
 
 def test_list_models(monkeypatch):

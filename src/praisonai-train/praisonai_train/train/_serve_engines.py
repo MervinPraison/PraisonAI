@@ -226,16 +226,15 @@ _PATHS = {
 }
 
 
-def _fetch_server(url: str, path: str, *, timeout: float, **kwargs):
-    from httpx import InvalidURL, RequestError
-    from praisonaiagents.tools.url_safety import UnsafeURLError, safe_fetch
+def _fetch_server(url: str, path: str, *, timeout: float, method: str = "GET", **kwargs):
+    """Fetch a path on the operator's serving endpoint without following redirects."""
+    import httpx
 
-    # The operator supplies the base URL. Keep private endpoints usable and
-    # limit each operation to that endpoint.
     target = url.rstrip("/") + path
     try:
-        return safe_fetch(target, allow_local=True, max_redirects=0, timeout=timeout, **kwargs)
-    except (InvalidURL, RequestError, UnsafeURLError) as exc:
+        with httpx.Client(timeout=timeout, follow_redirects=False) as client:
+            return client.request(method, target, **kwargs)
+    except (httpx.InvalidURL, httpx.RequestError) as exc:
         raise RuntimeError(f"Cannot reach the server at {url}: {exc}. Is it running?") from exc
 
 
