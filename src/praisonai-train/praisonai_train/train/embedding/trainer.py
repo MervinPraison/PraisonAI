@@ -269,8 +269,8 @@ class EmbeddingTrainer:
         else:
             try:
                 from sentence_transformers import SentenceTransformer
-            except ImportError as exc:
-                raise RuntimeError(f"sentence-transformers is needed: {INSTALL_HINT}") from exc
+            except (ImportError, AttributeError, RuntimeError) as exc:
+                raise common.missing_dependency("sentence_transformers", INSTALL_HINT, exc) from exc
             model = SentenceTransformer(cfg["model_name"], **extra)
             model.max_seq_length = int(cfg["max_seq_length"])
             if cfg.get("lora_r"):
@@ -342,9 +342,14 @@ class EmbeddingTrainer:
 
     # -- run --------------------------------------------------------------
     def train(self):
-        from sentence_transformers import (SentenceTransformerTrainer,
-                                           SentenceTransformerTrainingArguments)
-        from sentence_transformers.training_args import BatchSamplers
+        try:
+            from sentence_transformers import (
+                SentenceTransformerTrainer,
+                SentenceTransformerTrainingArguments,
+            )
+            from sentence_transformers.training_args import BatchSamplers
+        except (ImportError, AttributeError, RuntimeError) as exc:
+            raise common.missing_dependency("sentence_transformers", INSTALL_HINT, exc) from exc
 
         from praisonai_train.train.llm.model_compat import warmup_kwargs
         cfg = self.config
