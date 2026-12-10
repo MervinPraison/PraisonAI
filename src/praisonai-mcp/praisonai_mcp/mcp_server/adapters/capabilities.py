@@ -50,7 +50,7 @@ def register_capability_tools() -> None:
     @register_tool("praisonai.images.generate")
     def images_generate(
         prompt: str,
-        model: str = "dall-e-3",
+        model: str = "gpt-image-2.5-flare",
         size: str = "1024x1024",
         n: int = 1,
     ) -> str:
