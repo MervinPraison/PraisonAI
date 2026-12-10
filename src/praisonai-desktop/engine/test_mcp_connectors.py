@@ -154,6 +154,29 @@ class ConnectorRoutes(unittest.TestCase):
         stored = [s for s in server.load_mcp() if s["name"] == "github"]
         self.assertEqual(stored[0]["url"], "https://api.example/mcp/")
 
+    def test_stdio_and_remote_entries_cannot_replace_each_other(self):
+        code, before = self.call("/mcp", {"action": "add", "name": "github", "command": "npx"})
+        self.assertEqual(code, 200)
+        code, _ = self.call("/connectors/add", {"id": "github"})
+        self.assertEqual(code, 409)
+        self.assertEqual(server.load_mcp(), before["servers"])
+
+        code, remote = self.call("/connectors/add", {"id": "deepwiki"})
+        self.assertEqual(code, 200)
+        code, _ = self.call("/mcp", {"action": "add", "name": "deepwiki", "command": "npx"})
+        self.assertEqual(code, 409)
+        self.assertEqual(server.load_mcp(), [*before["servers"], remote["server"]])
+
+    def test_readding_remote_connector_preserves_previous_check(self):
+        self.call("/connectors/add", {"id": "deepwiki"})
+        self.call("/connectors/test", {"name": "deepwiki"})
+        _, before = self.call("/connectors/status")
+        self.assertEqual(before["connectors"][0]["state"], "connected")
+        code, _ = self.call("/connectors/add", {"id": "deepwiki"})
+        self.assertEqual(code, 200)
+        _, after = self.call("/connectors/status")
+        self.assertEqual(after, before)
+
     def test_status_needs_auth_until_signed_in(self):
         self.call("/connectors/add", {"id": "github"})
         _, body = self.call("/connectors/status")
