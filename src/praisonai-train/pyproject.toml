@@ -118,8 +118,12 @@ tts = [
     "soundfile>=0.12.1",
     "scipy>=1.10",
 ]
+# `from-docs`: reading PDFs (text, Markdown and HTML need nothing extra).
+docs = [
+    "pypdf>=4.0",
+]
 all = [
-    "praisonai-train[llm,vision,embedding,reranker,classification,image,audio,tts]",
+    "praisonai-train[llm,vision,embedding,reranker,classification,image,audio,tts,docs]",
 ]
 
 [project.urls]
