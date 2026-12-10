@@ -58,9 +58,12 @@ import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, List, Literal, Optional, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple, Union
 
 from .protocols import HealthResult, PlatformCapabilities, ProbeResult
+
+if TYPE_CHECKING:  # pragma: no cover - typing only, keeps import light
+    from ..gateway.protocols import OutboundDeliveryProtocol
 
 logger = logging.getLogger(__name__)
 
@@ -468,6 +471,10 @@ def _chunk_text(text: str, max_length: int) -> List[str]:
     return chunks
 
 
+class _PermanentOutboxError(RuntimeError, PraisonAIError):
+    """Raised to an outbound backend's drain for a non-retryable send failure."""
+
+
 class BasePlatformAdapter(ABC):
     """Inheritable base class for gateway platform/channel adapters.
 
@@ -495,6 +502,13 @@ class BasePlatformAdapter(ABC):
     max_retries: int = 3
     #: Base backoff (seconds) for exponential retry when no ``retry_after``.
     retry_base_delay: float = 0.5
+    #: Optional durable outbound backend (``OutboundDeliveryProtocol``).
+    #: When attached (normally by the runtime), :meth:`deliver` persists each
+    #: chunk before sending, so crash recovery, dead-lettering and outbound
+    #: dedupe apply to every adapter built on this contract. ``None`` keeps
+    #: the in-memory retry. Use one backend per adapter so
+    #: :meth:`drain_outbox` replays only this adapter's entries.
+    delivery_backend: Optional["OutboundDeliveryProtocol"] = None
     # ------------------------------------------------------------------ #
     # Required contract — subclasses MUST implement these four primitives. #
     # ------------------------------------------------------------------ #
@@ -843,7 +857,13 @@ class BasePlatformAdapter(ABC):
         - per-platform formatting (:meth:`format_message`);
         - long-message chunking (:meth:`chunk`) when *content* is text;
         - typing heartbeat before the first chunk (if supported);
-        - retry with exponential backoff honouring ``retry_after``.
+        - retry with exponential backoff honouring ``retry_after``;
+        - durable outbox when :attr:`delivery_backend` is attached: every
+          chunk is enqueued before sending, then marked sent/failed. A
+          retryable failure stays queued for :meth:`drain_outbox` and is
+          reported with ``queued=True``. A caller-supplied
+          ``metadata["idempotency_key"]`` that the backend already recorded as
+          sent is not re-sent.
 
         Non-text (dict) content is passed straight through to :meth:`send`
         without chunking/formatting.
@@ -863,14 +883,38 @@ class BasePlatformAdapter(ABC):
         else:
             chunks = [content]  # type: ignore[list-item]
 
+        backend = self.delivery_backend
+        entries: List[Tuple[Optional[str], bool]] = [(None, False)] * len(chunks)
+        if backend is not None and chunks:
+            entries = await self._outbox_enqueue(
+                backend, chat_id, chunks, reply_to, metadata
+            )
+
         aggregate = SendResult(ok=True, chat_id=chat_id)
+        deduplicated = 0
         for index, chunk in enumerate(chunks):
+            entry_key, already_sent = entries[index]
+            if already_sent:
+                deduplicated += 1
+                continue
             result = await self._send_with_retry(
                 chat_id,
                 chunk,
                 reply_to=reply_to if index == 0 else None,
                 metadata=metadata,
             )
+            if entry_key is not None:
+                await self._outbox_settle(backend, entry_key, result)
+                if not result.ok:
+                    if result.retryable:
+                        # Persisted: drain_outbox() delivers it and the
+                        # remaining chunks later, in order.
+                        result.queued = True
+                    else:
+                        # The target is unreachable; dead-letter the rest too.
+                        for later_key, later_sent in entries[index + 1:]:
+                            if later_key is not None and not later_sent:
+                                await self._outbox_settle(backend, later_key, result)
             if not result.ok:
                 result.message_ids = aggregate.message_ids + result.message_ids
                 return result
@@ -887,7 +931,114 @@ class BasePlatformAdapter(ABC):
                 aggregate.message_ids.append(result.message_id)
                 aggregate.message_id = result.message_id
         aggregate.metadata = {"chunks": len(chunks)}
+        if deduplicated:
+            aggregate.metadata["deduplicated"] = deduplicated
         return aggregate
+
+    def _outbox_target(self, chat_id: Any) -> str:
+        platform = getattr(self, "platform_name", "") or type(self).__name__.lower()
+        return f"{platform}:{chat_id}"
+
+    async def _outbox_enqueue(
+        self,
+        backend: "OutboundDeliveryProtocol",
+        chat_id: Any,
+        chunks: List[Any],
+        reply_to: Optional[str],
+        metadata: Optional[Dict[str, Any]],
+    ) -> List[Tuple[Optional[str], bool]]:
+        """Persist every chunk before sending.
+
+        Returns one ``(entry_key, already_sent)`` pair per chunk. If the
+        backend fails, the pair is ``(None, False)`` and that chunk falls back
+        to in-memory delivery, so a broken outbox never drops a reply.
+        """
+        import json
+        import uuid
+
+        base_key = (metadata or {}).get("idempotency_key")
+        caller_keyed = bool(base_key)
+        if not caller_keyed:
+            base_key = uuid.uuid4().hex
+        safe_metadata = metadata
+        if metadata:
+            try:
+                json.dumps(metadata)
+            except (TypeError, ValueError):
+                # Keep only the thread id so a replay still reaches the thread.
+                thread_id = metadata.get("thread_id")
+                safe_metadata = {"thread_id": thread_id} if thread_id else None
+        target = self._outbox_target(chat_id)
+        status_for = getattr(backend, "status_for", None) if caller_keyed else None
+
+        entries: List[Tuple[Optional[str], bool]] = []
+        for index, chunk in enumerate(chunks):
+            idem = base_key if len(chunks) == 1 else f"{base_key}:{index}"
+            try:
+                if callable(status_for) and await asyncio.to_thread(status_for, idem) == "sent":
+                    entries.append((None, True))
+                    continue
+                payload = {
+                    "chat_id": chat_id,
+                    "content": chunk,
+                    "reply_to": reply_to if index == 0 else None,
+                    "metadata": safe_metadata,
+                    "idempotency_key": idem,
+                }
+                key = await backend.enqueue(idem, target, payload)
+                entries.append((key, False))
+            except Exception:
+                logger.warning(
+                    "Outbound backend enqueue failed for %s; delivering in memory",
+                    target, exc_info=True,
+                )
+                entries.append((None, False))
+        return entries
+
+    async def _outbox_settle(
+        self, backend: "OutboundDeliveryProtocol", key: str, result: SendResult
+    ) -> None:
+        """Record the terminal or retryable outcome of a persisted chunk."""
+        try:
+            if result.ok:
+                await backend.mark_sent(key)
+            else:
+                await backend.mark_failed(
+                    key, result.error or "send failed", permanent=not result.retryable
+                )
+        except Exception:
+            logger.warning(
+                "Outbound backend could not record outcome for %s", key, exc_info=True
+            )
+
+    async def drain_outbox(self, limit: Optional[int] = None) -> Tuple[int, int]:
+        """Replay entries persisted by :meth:`deliver` through :meth:`send`.
+
+        Call on startup (and periodically) to deliver chunks that a crash or a
+        retryable failure left in :attr:`delivery_backend`. Provably permanent
+        failures are raised to the backend so it dead-letters them.
+
+        Returns:
+            ``(succeeded, failed)`` counts, or ``(0, 0)`` with no backend.
+        """
+        backend = self.delivery_backend
+        if backend is None:
+            return 0, 0
+
+        async def _sender(_target: str, payload: Dict[str, Any]) -> bool:
+            result = await self._send_with_retry(
+                payload.get("chat_id"),
+                payload.get("content", ""),
+                reply_to=payload.get("reply_to"),
+                metadata=payload.get("metadata"),
+            )
+            if result.ok:
+                return True
+            if not result.retryable:
+                raise _PermanentOutboxError(result.error or "permanent send failure")
+            return False
+
+        return await backend.drain(_sender, limit=limit)
 
     async def _send_with_retry(
         self,
