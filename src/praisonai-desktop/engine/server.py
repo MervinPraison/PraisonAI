@@ -122,6 +122,8 @@ _BOTS = None
 _KNOWLEDGE = None
 _MEDIA = None
 _STUDIO = None
+# The Channels supervisor can load dotenv credentials into os.environ later.
+_INHERITED_YIR_KEY = os.environ.get("YIR_API_KEY", "")
 LOCK_FORMAT_VERSION = 2
 
 
@@ -863,6 +865,44 @@ def connector_status() -> list:
                     "tools": st.get("tools", 0), "checked_at": st.get("checked_at"),
                     "error": st.get("auth_error") or st.get("health_error") or ""})
     return out
+
+
+# --- Connect hub ------------------------------------------------------------
+class ConnectUnavailable(RuntimeError):
+    """The engine's MCP package cannot provide the Connect catalog."""
+
+
+def _connect_api():
+    try:
+        from praisonai_mcp.cli.commands.connect import status_rows
+        from praisonai_mcp.connect.catalog import export_catalog, local_spec
+        from praisonai_mcp.connect.probe import verify
+    except ImportError as exc:
+        raise ConnectUnavailable(
+            "Connect needs praisonai-mcp>=0.2.11 in the Desktop engine's Python environment. "
+            "Update that environment or use praisonai connect in your CLI installation."
+        ) from exc
+    return status_rows, export_catalog, local_spec, verify
+
+
+def connect_clients() -> list:
+    """Join CLI status with generated configuration for local editors."""
+    status_rows, export_catalog, local_spec, _ = _connect_api()
+    home = pathlib.Path.home()
+    guides = {row["id"]: row for row in export_catalog(local_spec(), home)}
+    return [
+        {"id": row["id"], "label": row["label"], "status": row["status"],
+         "snippet": guides[row["id"]]["snippet"], "config_path": row["config_path"]}
+        for row in status_rows(home) if row["id"] in guides
+    ]
+
+
+def connect_verify() -> dict:
+    """Run the same local MCP handshake as the CLI."""
+    _, _, local_spec, verify = _connect_api()
+    result = verify(local_spec())
+    return {"ok": result.ok, "tools": result.tools,
+            "server": result.server, "error": result.error}
 
 
 PROJECTS_PATH = DATA_DIR / "projects.json"
@@ -2099,7 +2139,7 @@ class Handler(BaseHTTPRequestHandler):
         global _MEDIA
         if _MEDIA is None:
             from media import MediaSupervisor
-            _MEDIA = MediaSupervisor(DATA_DIR)
+            _MEDIA = MediaSupervisor(DATA_DIR, inherited_yir_key=_INHERITED_YIR_KEY)
         return _MEDIA
 
     def _studio(self):
@@ -2376,6 +2416,12 @@ class Handler(BaseHTTPRequestHandler):
             except ImportError:
                 self._json({"ok": False, "error": CONNECTORS_HINT}, 503)
             return
+        if route == "/connect/clients":
+            try:
+                self._json({"ok": True, "clients": connect_clients()})
+            except ConnectUnavailable as exc:
+                self._json({"ok": False, "error": str(exc)}, 503)
+            return
         if self.path == "/update":
             self._json(check_for_update())
             return
@@ -2487,6 +2533,14 @@ class Handler(BaseHTTPRequestHandler):
 
         if route.startswith("/studio"):
             self._studio_dispatch("POST", route)
+            return
+
+        if route == "/connect/verify":
+            self._body()
+            try:
+                self._json(connect_verify())
+            except ConnectUnavailable as exc:
+                self._json({"ok": False, "error": str(exc)}, 503)
             return
 
         if route == "/knowledge/configure":
@@ -2618,6 +2672,15 @@ class Handler(BaseHTTPRequestHandler):
         if route == "/bots/gateway/stop":
             status = self._bots().stop_gateway()
             self._json({"ok": True, "gateway": status})
+            return
+
+        if route == "/train/preflight":
+            config = self._body().get("config")
+            if not isinstance(config, dict):
+                self._json({"ok": False, "error": "config must be an object"}, 400)
+                return
+            from training import preflight
+            self._json({"ok": True, **preflight(config)})
             return
 
         if self.path == "/train/start":

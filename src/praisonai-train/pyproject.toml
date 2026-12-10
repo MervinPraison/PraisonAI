@@ -1,6 +1,6 @@
 [project]
 name = "praisonai-train"
-version = "0.2.15"
+version = "0.2.16"
 description = "Training for PraisonAI — LLM fine-tuning (Unsloth) and iterative agent training extracted from the praisonai wrapper."
 readme = "README.md"
 license = "MIT"
@@ -29,8 +29,8 @@ llm = [
     # praisonai-code nor the praisonai wrapper: Tier 2 packages depend only on
     # praisonaiagents.
     # Floors = unsloth 2026.12.5's own lower bounds (its requires_dist), the
-    # release the Qwen3.5 / Qwen4 FastModel path was proven on. preflight.FLOORS
-    # mirrors every floor here and a test keeps them equal. No upper bounds:
+    # release the Qwen3.5 / Qwen4 FastModel path was proven on. Tests keep these
+    # floors in sync with preflight.py and the conda installer. No upper bounds:
     # unsloth carries its own (trl<=1.15, transformers<=5.17, datasets<5, torch<2.15), and
     # copying them here would block a deliberate `--no-deps` install of
     # transformers>=5.26, which qwen4_moe needs.
@@ -45,6 +45,7 @@ llm = [
     "bitsandbytes>=0.45.5,!=0.46.0,!=0.48.0",
     "datasets>=3.4.1",
     "sentencepiece>=0.2.0",
+    "gguf>=0.10.0",             # unsloth refuses `gguf_file` without it
     "protobuf",
     # hf_transfer dropped: huggingface_hub 1.x ignores it (hf_xet replaced it),
     # and unsloth still installs it for older hubs.
@@ -63,6 +64,9 @@ mlx = [
     "sentencepiece>=0.2.0",
     "huggingface_hub>=0.34.0",
 ]
+# `praisonai-train serve --engine vllm|sglang` (Linux + CUDA GPU).
+vllm = ["vllm"]
+sglang = ["sglang[all]"]
 # `task: embedding`: sentence-transformers trains it; unsloth (from [llm]) is
 # used when present for FastSentenceTransformer, otherwise plain PyTorch.
 embedding = [
@@ -81,9 +85,12 @@ audio = [
     "soundfile>=0.12.1",
     "scipy>=1.10",
 ]
-# `task: reranker`: CrossEncoder + CrossEncoderTrainer from sentence-transformers.
+# `task: reranker`: 6.3 fixes one-result evaluations and counts missed positives.
 reranker = [
-    "praisonai-train[embedding]",
+    "sentence-transformers>=6.3.0",
+    "datasets>=3.4.1",
+    # Transformers 5.17 (Unsloth's supported version) requires this for adapters.
+    "peft>=0.19.1",
 ]
 # `task: image`: LoRA for text-to-image diffusion models (diffusers + peft;
 # unsloth has no image generation, so this extra does not pull [llm]).
@@ -100,7 +107,7 @@ image = [
 # unsloth (from [llm]) is used when present for FastModel, otherwise plain PyTorch.
 classification = [
     "torch>=2.6.0",
-    "transformers>=4.52.4",
+    "transformers[sentencepiece]>=4.52.4",
     "datasets>=3.4.1",
     "peft>=0.18.0",
     "accelerate>=0.34.1",
@@ -117,8 +124,12 @@ tts = [
     "soundfile>=0.12.1",
     "scipy>=1.10",
 ]
+# `from-docs`: reading PDFs (text, Markdown and HTML need nothing extra).
+docs = [
+    "pypdf>=4.0",
+]
 all = [
-    "praisonai-train[llm,vision,embedding,reranker,classification,image,audio,tts]",
+    "praisonai-train[llm,vision,embedding,reranker,classification,image,audio,tts,docs]",
 ]
 
 [project.urls]

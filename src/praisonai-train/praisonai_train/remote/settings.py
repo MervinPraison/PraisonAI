@@ -147,3 +147,23 @@ def validate(block: dict) -> None:
 def redact(block: dict) -> dict:
     """The block as it is safe to print."""
     return {k: v for k, v in (block or {}).items() if k.lower() not in FORBIDDEN_KEYS}
+
+
+def fetch_hint(host: str, run_id: str, path: str = "lora_model",
+               python: str = "python3", workdir: str = "~/.praisonai-train") -> str:
+    """The `remote fetch` command that brings a finished run's folder back.
+
+    A run ends with only `status: completed`; the adapter stays on the host
+    until fetched. --python and --workdir are named only when they are not the
+    defaults, and quoted so the local shell keeps a `~` for the remote one.
+    """
+    import shlex
+
+    cmd = ["praisonai-train", "remote", "fetch"]
+    if python != "python3":
+        cmd.extend(["--python", python])
+    if workdir != "~/.praisonai-train":
+        cmd.extend(["--workdir", workdir])
+    if path.startswith("-"):
+        cmd.append("--")
+    return shlex.join([*cmd, host, run_id, path])

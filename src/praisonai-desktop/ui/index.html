@@ -491,6 +491,7 @@ body.studio .inner.studio-wrap{max-width:52rem}
 .trun .grow{flex:1}
 .tnote{font-size:.76rem;color:var(--bad);margin-top:.6rem}
 .tnote:empty{display:none}
+#tError{white-space:pre-line}
 
 /* Utility classes standing in for inline style attributes.
    A style="" attribute is governed by style-src, and Tauri stamps a nonce on
@@ -631,7 +632,7 @@ body.studio .inner.studio-wrap{max-width:52rem}
             <div class="tf">
               <label for="tDataset">Dataset</label>
               <input id="tDataset" name="dataset" required value="yahma/alpaca-cleaned"/>
-              <span class="hint">A Hugging Face dataset id.</span>
+              <span class="hint">A Hugging Face dataset ID or the full path to a local dataset.</span>
             </div>
             <div class="tf">
               <label for="tSplit">Split</label>
@@ -830,7 +831,7 @@ body.studio .inner.studio-wrap{max-width:52rem}
           <p>Create images with DALL·E (OpenAI API key in Settings or ~/.praisonai/.env).</p>
         </div>
         <div class="tcard">
-          <p class="meta">For MiniMax, set MINIMAX_API_KEY in the engine environment.</p>
+          <p class="meta">For MiniMax, set MINIMAX_API_KEY in the engine environment. For Yir, set YIR_API_KEY.</p>
           <div class="tf">
             <label for="imgPrompt">Prompt</label>
             <textarea id="imgPrompt" rows="3" placeholder="A watercolor lighthouse at sunset"></textarea>
@@ -842,7 +843,9 @@ body.studio .inner.studio-wrap{max-width:52rem}
                 <option value="dall-e-2">dall-e-2</option>
                 <option value="minimax/image-01">MiniMax image-01</option>
                 <option value="minimax/MiniMax-H3-Image">MiniMax H3 Image</option>
-                <option value="minimax/MiniMax-H3-Image-Highspeed">MiniMax H3 Image Highspeed</option></select>
+                <option value="minimax/MiniMax-H3-Image-Highspeed">MiniMax H3 Image Highspeed</option>
+                <option value="yir/google/nano-banana-2">Nano Banana 2 (Yir)</option>
+                <option value="yir/openai/gpt-image-2">GPT Image 2 (Yir)</option></select>
             </div>
             <div class="tf">
               <label for="imgSize">Size</label>
@@ -1224,6 +1227,11 @@ const SETTINGS = [
     description: "Saved for a future release. Servers listed here are stored only \u2014 the engine does not launch them yet, so the model cannot use them.",
     keywords: ["tools", "model context protocol", "stdio", "extensions"],
     control: { kind: "action", verb: "Manage" }, action: "mcp" },
+
+  { key: "connect_clients", section: "integrations", label: "Connect editors",
+    description: "Find setup snippets and check the local MCP server.",
+    keywords: ["connect", "cursor", "vs code", "claude desktop", "windsurf", "codex", "mcp", "editor"],
+    control: { kind: "action", verb: "Open" }, action: "connect" },
 ];
 
 // A duplicate key would silently shadow, so fail at load instead.
@@ -2790,6 +2798,44 @@ async function runActionInner(def){
     };
     renderConn().catch(()=>{});
     overlay.classList.add('open');
+  } else if(def.action==='connect'){
+    const base='http://127.0.0.1:'+PORT;
+    const unavailable={ok:false,error:'The engine did not answer.'};
+    const request=(path,opts)=>fetch(base+path,opts).then(r=>r.json()).catch(()=>unavailable);
+    const data=await request('/connect/clients');
+    panel.innerHTML='<h2>Connect editors</h2>'
+      +'<p class="hint">Copy the PraisonAI MCP entry into your editor configuration or use <code>praisonai connect</code> in your terminal.</p>'
+      +'<div id="clist"></div><p class="hint" id="c-status" role="status"></p>'
+      +'<div class="row"><button class="ghost" id="c-close">Close</button><button id="c-check">Verify</button></div>';
+    panel.querySelector('#c-close').onclick=closeOverlay;
+    const list=panel.querySelector('#clist'), status=panel.querySelector('#c-status');
+    const check=panel.querySelector('#c-check');
+    check.disabled=!data.ok;
+    if(!data.ok) status.textContent=data.error||'Connect is unavailable.';
+    for(const client of data.clients||[]){
+      const row=document.createElement('div');
+      row.className='srow';
+      row.innerHTML='<div class="srow-top"><div class="srow-lbl"><b></b><span></span></div>'
+        +'<button class="ghost">Copy config</button></div>';
+      row.querySelector('b').textContent=client.label;
+      row.querySelector('span').textContent=client.status;
+      row.querySelector('button').onclick=async()=>{
+        try{
+          await navigator.clipboard.writeText(client.snippet);
+          status.textContent='Copied. Merge the entry into '+client.config_path;
+        }catch{ status.textContent='Clipboard unavailable. Use praisonai connect in your terminal.'; }
+      };
+      list.appendChild(row);
+    }
+    check.onclick=async()=>{
+      check.disabled=true;
+      status.textContent='Checking the MCP handshake…';
+      const result=await request('/connect/verify',{method:'POST'});
+      status.textContent=result.ok?result.tools+' tools ready from '+(result.server||'praisonai')+'.'
+        :result.error||'The MCP server did not respond.';
+      check.disabled=false;
+    };
+    overlay.classList.add('open');
   } else if(def.action==='logs'){
     closeOverlay(); document.getElementById('logsBtn').click();
   } else if(def.action==='engine_restart'){
@@ -3459,8 +3505,10 @@ function resetTrainDisplay(){
   tElapsed.textContent='—'; drawLoss();
 }
 
+let trainPreflightSeen=null;   // the config whose preflight problems were shown
 trainForm.addEventListener('submit',async e=>{
   e.preventDefault();
+  if(tStart.disabled) return;
   tError.textContent='';
   const model=document.getElementById('tModel').value.trim();
   const dataset=document.getElementById('tDataset').value.trim();
@@ -3471,9 +3519,29 @@ trainForm.addEventListener('submit',async e=>{
   }
   tStart.disabled=true;
   try{
+    const config=trainConfig(), key=JSON.stringify(config);
+    if(trainPreflightSeen?.key===key){
+      tError.textContent=trainPreflightSeen.warnings.join('\n');
+    }else{
+      let pre=null;
+      try{
+        const r=await fetch(`http://127.0.0.1:${PORT}/train/preflight`,{
+          method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({config})});
+        if(r.ok) pre=await r.json();
+      }catch(_){ /* an older engine without the route: start as before */ }
+      const problems=(pre&&pre.problems)||[], warnings=(pre&&pre.warnings)||[];
+      tError.textContent=problems.concat(warnings).join('\n');
+      if(problems.length){
+        trainPreflightSeen={key,warnings};
+        tError.textContent+='\nFix the above, or press Start again to run anyway.';
+        tStart.disabled=false;
+        return;
+      }
+    }
+    trainPreflightSeen=null;
     const res=await fetch(`http://127.0.0.1:${PORT}/train/start`,{
       method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({config:trainConfig()})});
+      body:JSON.stringify({config})});
     const body=await res.json();
     if(!res.ok){
       // The engine's message names the run that is already going; showing our

@@ -73,6 +73,9 @@ pick_torch_index() {
     [ -n "$driver" ] || return 0
     while read -r row_cap row_driver row_index; do
         [ -n "$row_index" ] || continue
+        if ver_ge "$cap" 10.0 && ! ver_ge "$row_cap" 10.0; then
+            continue  # Older CUDA wheels cannot run on Blackwell.
+        fi
         if ver_ge "$cap" "$row_cap" && ver_ge "$driver" "$row_driver"; then
             echo "$row_index"; return 0
         fi
@@ -173,6 +176,7 @@ PIP_PACKAGES=(
     "bitsandbytes>=0.45.5,!=0.46.0,!=0.48.0"
     "datasets>=3.4.1"
     "sentencepiece>=0.2.0"
+    "gguf>=0.10.0"
     "protobuf"
     "huggingface_hub>=0.34.0"
     "wandb"

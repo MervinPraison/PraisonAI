@@ -241,26 +241,24 @@ class TestDirectoryScanning:
             assert len(files) == 2
             assert all(f.endswith(".py") for f in files)
     
-    def test_scan_excludes_venv_and_pycache(self):
-        """Scan should exclude venv and __pycache__ directories."""
+    def test_scan_excludes_venv_and_pycache(self, tmp_path):
+        """Scan only the project Python files, even when the root contains 'venv'."""
         from praisonai.cli.features.migrate import CodeConverter
-        
-        with tempfile.TemporaryDirectory() as tmpdir:
-            # Create test structure
-            (Path(tmpdir) / "main.py").write_text('role = "Test"')
-            venv = Path(tmpdir) / "venv"
-            venv.mkdir()
-            (venv / "lib.py").write_text('# venv file')
-            pycache = Path(tmpdir) / "__pycache__"
-            pycache.mkdir()
-            (pycache / "cache.pyc").write_text('# cache')
-            
-            converter = CodeConverter()
-            files = converter.scan_directory(tmpdir)
-            
-            assert len(files) == 1
-            assert "venv" not in files[0]
-            assert "__pycache__" not in files[0]
+
+        root = tmp_path / "project-venv-example"
+        root.mkdir()
+        source = root / "main.py"
+        source.write_text('role = "Test"')
+        venv = root / "venv"
+        venv.mkdir()
+        (venv / "lib.py").write_text("# venv file")
+        pycache = root / "__pycache__"
+        pycache.mkdir()
+        (pycache / "cache.py").write_text("# cache file")
+
+        files = CodeConverter().scan_directory(str(root))
+
+        assert [Path(file) for file in files] == [source]
 
 
 class TestYAMLMigration:

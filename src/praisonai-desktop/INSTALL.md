@@ -114,6 +114,10 @@ The engine sends image requests to the regional MiniMax image endpoint and
 saves the result in the data folder for preview. All sizes in the image picker
 are supported.
 
+Choose **Nano Banana 2 (Yir)** or **GPT Image 2 (Yir)** and set `YIR_API_KEY`
+(from [yir.ai](https://yir.ai)) the same way. Yir runs each image as a job,
+maps the picker size to an aspect ratio, and the engine waits for the result.
+
 ## Video generation
 
 The **Video** tab has a model picker. MiniMax video-01 (Replicate) is a preset,
@@ -126,6 +130,7 @@ the data folder above:
 | `REPLICATE_API_TOKEN` | MiniMax video-01 |
 | `OPENAI_API_KEY` | Sora 2 |
 | `GEMINI_API_KEY` / `GOOGLE_API_KEY` | Veo 3.1 |
+| `YIR_API_KEY` | Seedance 2.0 Mini through Yir. Set it in the engine environment or `~/.praisonai/.env`. |
 
 Models without a configured key appear disabled in the dropdown.
 

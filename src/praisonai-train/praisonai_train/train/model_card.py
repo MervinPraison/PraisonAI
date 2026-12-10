@@ -37,6 +37,8 @@ TASKS = {
             'model = AutoModelForCausalLM.from_pretrained("{w}")']),
     "image": ("text-to-image", "diffusers", ["from diffusers import DiffusionPipeline",
               'pipe = DiffusionPipeline.from_pretrained("{b}")', 'pipe.load_lora_weights("{w}")']),
+    "decision": ("text-classification", "unsloth", ["from unsloth import FastDecisionModel",
+                 'model, tokenizer = FastDecisionModel.from_pretrained("{w}")']),
     "text-diffusion": ("text-generation", "transformers", ["from transformers import AutoModel",
                        'model = AutoModel.from_pretrained("{w}", trust_remote_code=True)']),
 }
@@ -72,6 +74,17 @@ def _num(v) -> str:
     return f"{v:.4f}" if ok else "not measured"
 
 
+def _row_counts(report: Mapping) -> str:
+    """": N training rows, M held-out rows." with what the run knows; "." when it knows neither.
+
+    The text LLM trainer passes an empty report, which printed "? training rows".
+    """
+    parts = [f"{report[k]} {label}" for k, label in (("train_rows", "training rows"),
+                                                     ("eval_rows", "held-out rows"))
+             if isinstance(report.get(k), int) and not isinstance(report.get(k), bool)]
+    return (": " + ", ".join(parts) + ".") if parts else "."
+
+
 def render(out: str, config: Mapping, report: Mapping, where: str) -> str:
     from praisonai_train.train._st_common import dataset_source
     task, raw_base = _task(config, report), config.get("model_name") or report.get("model", "")
@@ -79,7 +92,7 @@ def render(out: str, config: Mapping, report: Mapping, where: str) -> str:
     adapter_path = os.path.join(out, "adapter_config.json")
     adapter = json.loads(_read(adapter_path)) if os.path.isfile(adapter_path) else None
     base = _base_id(raw_base, adapter)
-    if adapter and task != "image":
+    if adapter and task not in ("image", "decision"):
         cls = "AutoPeftModel" + PEFT_CLASSES.get(str(adapter.get("task_type")), "")
         lib, load = "peft", [f"from peft import {cls}", f'model = {cls}.from_pretrained("{{w}}")']
     r = int(config.get("lora_r") or 0)
@@ -98,9 +111,7 @@ def render(out: str, config: Mapping, report: Mapping, where: str) -> str:
     lines = front + [f"# {title}", "",
                      f"Fine-tuned from {f'`{base}`' if base else 'a local model'} with PraisonAI Train: task `{task}`, method {method}.",
                      "", "## Data", "", (f"`{data}`" if data else "A local dataset") +
-                     (f" (split `{split}`)" if split else "") +
-                     f": {report.get('train_rows', '?')} training rows, "
-                     f"{report.get('eval_rows', '?')} held-out rows."]
+                     (f" (split `{split}`)" if split else "") + _row_counts(report)]
     base_m, tuned = report.get("base") or {}, report.get("tuned") or {}
     keys = [k for k in sorted(tuned) if isinstance(tuned[k], (int, float)) and not isinstance(tuned[k], bool)]
     lines += ["", "## Evaluation (held-out rows)", ""]

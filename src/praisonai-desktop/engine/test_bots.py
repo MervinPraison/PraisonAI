@@ -35,6 +35,24 @@ class BotSupervisorTests(unittest.TestCase):
         ch = self.sup.add_channel({"platform": "slack", "name": "Slack"})
         self.assertIn("app_token_ref", ch)
 
+    def test_channel_token_fields_round_trip_without_exposing_values(self):
+        channel = self.sup.add_channel({
+            "platform": "slack",
+            "token_ref": "sample-bot-token",
+            "app_token_ref": "sample-app-token",
+        })
+        self.assertTrue(channel["token_set"])
+        self.assertTrue(channel["app_token_set"])
+        self.assertEqual((channel["token_ref"], channel["app_token_ref"]), ("***", "***"))
+
+        updated = self.sup.update_channel(channel["id"], {
+            **self.sup.list_channels()[0], "name": "***",
+        })
+        self.assertEqual(updated["name"], "***")
+        (saved,) = json.loads(self.sup.channels_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["token_ref"], "sample-bot-token")
+        self.assertEqual(saved["app_token_ref"], "sample-app-token")
+
     def test_write_bot_yaml_uses_env_placeholder(self):
         os.environ["TELEGRAM_BOT_TOKEN"] = "test-token-1234567890"
         ch = self.sup.add_channel(
