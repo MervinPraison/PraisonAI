@@ -7,6 +7,11 @@
 
 ### Fixes
 - `praisonai-train llm --dry-run` checks `reward_funcs` in GRPO and RLOO configs. It reports missing rewards, unknown built-ins and malformed paths. Custom modules load only when training starts (#7341).
+- `praisonai-train llm --dry-run` on an `embedding`, `reranker` or `classification` config warns when the task's libraries are installed but fail to import (a torch the environment pins), and the trainers say so instead of asking to install what is already there (#7342). Each task declares its libraries in `TASK["imports"]`.
+- The CUDA driver mismatch message names the PyTorch wheel index for the driver and GPU (Blackwell gets cu128/cu130 only) (#7289).
+
+### New
+- `task: decision` trains Unsloth decision models (`FastDecisionModel` + `DecisionTrainer`, CUDA and Apple Silicon): rows of `state`, `questions` (`choice`, `noul` yes/no, `score`) and `gold`. Gold answers are checked against their questions before the model loads, with the row number. Held-out rows score the base and tuned models and calibrate the confidences; `eval.json` has both.
 
 ### New
 - Vision RL: `praisonai-train llm` on a vision model accepts `method: grpo` (GRPO with Unsloth's `FastVisionModel` and TRL's `GRPOTrainer`). The prompt is the image plus the question, and `reward_funcs` (`builtin:` or `module:function`) read the `answer` column. GSPO is `importance_sampling_level: sequence`; `loss_type`, `epsilon`, `temperature` and the other named RL keys work as they do for text. Bad combinations are refused at config load: other methods (`dpo`, `rloo`, ...), RL keys on an `sft` run, missing rewards, eval keys that only apply to SFT, `fast_inference` with `finetune_vision_layers: true`, and a batch not divisible by `num_generations`.
