@@ -491,6 +491,7 @@ body.studio .inner.studio-wrap{max-width:52rem}
 .trun .grow{flex:1}
 .tnote{font-size:.76rem;color:var(--bad);margin-top:.6rem}
 .tnote:empty{display:none}
+#tError{white-space:pre-line}
 
 /* Utility classes standing in for inline style attributes.
    A style="" attribute is governed by style-src, and Tauri stamps a nonce on
@@ -631,7 +632,7 @@ body.studio .inner.studio-wrap{max-width:52rem}
             <div class="tf">
               <label for="tDataset">Dataset</label>
               <input id="tDataset" name="dataset" required value="yahma/alpaca-cleaned"/>
-              <span class="hint">A Hugging Face dataset id.</span>
+              <span class="hint">A Hugging Face dataset ID or the full path to a local dataset.</span>
             </div>
             <div class="tf">
               <label for="tSplit">Split</label>
@@ -3443,8 +3444,10 @@ function resetTrainDisplay(){
   tElapsed.textContent='—'; drawLoss();
 }
 
+let trainPreflightSeen=null;   // the config whose preflight problems were shown
 trainForm.addEventListener('submit',async e=>{
   e.preventDefault();
+  if(tStart.disabled) return;
   tError.textContent='';
   const model=document.getElementById('tModel').value.trim();
   const dataset=document.getElementById('tDataset').value.trim();
@@ -3455,9 +3458,29 @@ trainForm.addEventListener('submit',async e=>{
   }
   tStart.disabled=true;
   try{
+    const config=trainConfig(), key=JSON.stringify(config);
+    if(trainPreflightSeen?.key===key){
+      tError.textContent=trainPreflightSeen.warnings.join('\n');
+    }else{
+      let pre=null;
+      try{
+        const r=await fetch(`http://127.0.0.1:${PORT}/train/preflight`,{
+          method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({config})});
+        if(r.ok) pre=await r.json();
+      }catch(_){ /* an older engine without the route: start as before */ }
+      const problems=(pre&&pre.problems)||[], warnings=(pre&&pre.warnings)||[];
+      tError.textContent=problems.concat(warnings).join('\n');
+      if(problems.length){
+        trainPreflightSeen={key,warnings};
+        tError.textContent+='\nFix the above, or press Start again to run anyway.';
+        tStart.disabled=false;
+        return;
+      }
+    }
+    trainPreflightSeen=null;
     const res=await fetch(`http://127.0.0.1:${PORT}/train/start`,{
       method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({config:trainConfig()})});
+      body:JSON.stringify({config})});
     const body=await res.json();
     if(!res.ok){
       // The engine's message names the run that is already going; showing our

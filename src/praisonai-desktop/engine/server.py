@@ -2528,6 +2528,15 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": True, "gateway": status})
             return
 
+        if route == "/train/preflight":
+            config = self._body().get("config")
+            if not isinstance(config, dict):
+                self._json({"ok": False, "error": "config must be an object"}, 400)
+                return
+            from training import preflight
+            self._json({"ok": True, **preflight(config)})
+            return
+
         if self.path == "/train/start":
             payload = self._body()
             config = payload.get("config") or {}
