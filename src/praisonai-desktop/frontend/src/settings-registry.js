@@ -27,8 +27,8 @@ const SETTINGS = [
     description: "Any OpenAI-compatible model id. New chats use this. A provider-prefixed id (anthropic/…, gemini/…, ollama/…) routes through litellm to that provider — set its API key in the environment, or run Ollama locally. For an OpenAI-compatible endpoint instead, set a Base URL and use that endpoint’s bare model id.",
     keywords: ["llm", "gpt", "claude", "provider"],
     control: { kind: "combobox", suggestions: [
-      "gpt-6-luna", "gpt-4o-mini", "gpt-4o", "gpt-4.1-mini", "o4-mini",
-        "anthropic/claude-sonnet-4-20250514", "gemini/gemini-2.0-flash",
+      "gpt-6-luna", "gpt-4o-mini", "gpt-4o", "gpt-4.1-mini", "gpt-6.1-terra",
+        "anthropic/claude-sonnet-5-5", "gemini/gemini-3.8-flash",
         "ollama/llama3.2",
         "lm_studio/qwen2.5-7b-instruct", "hosted_vllm/meta-llama/Llama-3.1-8B-Instruct",
         "huggingface/meta-llama/Llama-3.1-8B-Instruct", "openrouter/qwen/qwen-2.5-72b-instruct",
