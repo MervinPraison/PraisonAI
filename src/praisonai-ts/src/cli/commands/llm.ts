@@ -200,8 +200,8 @@ async function testCommand(args: string[], options: LLMOptions, outputFormat: st
     // Determine test model based on provider
     const testModels: Record<string, string> = {
       openai: 'gpt-4o-mini',
-      anthropic: 'claude-3-haiku-20240307',
-      google: 'gemini-1.5-flash',
+      anthropic: 'claude-haiku-4-5-20251001',
+      google: 'gemini-3.5-flash-lite',
       groq: 'llama-3.1-8b-instant',
       mistral: 'mistral-small-latest',
       cohere: 'command-light',
@@ -468,8 +468,8 @@ async function modelsCommand(args: string[], options: LLMOptions, outputFormat: 
     // Common models per provider (not exhaustive)
     const commonModels: Record<string, string[]> = {
       openai: ['gpt-4o', 'gpt-4o-mini', 'gpt-4-turbo', 'gpt-3.5-turbo', 'o1', 'o1-mini'],
-      anthropic: ['claude-3-5-sonnet-latest', 'claude-3-5-haiku-latest', 'claude-3-opus-latest'],
-      google: ['gemini-2.0-flash', 'gemini-1.5-pro', 'gemini-1.5-flash'],
+      anthropic: ['claude-sonnet-5-5', 'claude-haiku-4-5-20251001', 'claude-opus-5-5'],
+      google: ['gemini-3.8-flash', 'gemini-3.5-flash-lite'],
       groq: ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant', 'mixtral-8x7b-32768'],
       mistral: ['mistral-large-latest', 'mistral-small-latest', 'codestral-latest'],
       cohere: ['command-r-plus', 'command-r', 'command-light'],

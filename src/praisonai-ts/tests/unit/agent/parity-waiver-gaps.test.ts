@@ -120,8 +120,17 @@ describe('default model follows the available credential (Python: _resolve_defau
   it('an Anthropic-only environment gets an Anthropic model, not gpt-4o-mini', () => {
     process.env.ANTHROPIC_API_KEY = 'sk-ant-test';
 
-    expect(resolveDefaultModel()).toBe('anthropic/claude-3-5-sonnet-latest');
-    expect((new Agent({ instructions: 'x', ...quiet }) as any).llm).toBe('anthropic/claude-3-5-sonnet-latest');
+    expect(resolveDefaultModel()).toBe('anthropic/claude-sonnet-5-5');
+    expect((new Agent({ instructions: 'x', ...quiet }) as any).llm).toBe('anthropic/claude-sonnet-5-5');
+  });
+
+  it('a Gemini or Google-only environment gets an active Gemini model', () => {
+    process.env.GEMINI_API_KEY = 'gm-test';
+    expect(resolveDefaultModel()).toBe('gemini/gemini-3.8-flash');
+    delete process.env.GEMINI_API_KEY;
+
+    process.env.GOOGLE_API_KEY = 'g-test';
+    expect(resolveDefaultModel()).toBe('google/gemini-3.8-flash');
   });
 
   it('control: an OpenAI-only environment is unchanged', () => {
