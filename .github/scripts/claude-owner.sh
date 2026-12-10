@@ -92,11 +92,15 @@ PROMPT
 
 Assess SDK value and package ownership. If an in-scope fix is justified, implement
 the smallest fix and include focused regression coverage where appropriate.
+If the issue requests both in-repo code changes and out-of-repo documentation updates,
+implement the in-repo code fix rather than returning NO_CHANGE. For larger in-scope
+enhancements, implement the smallest clean, backward-compatible vertical slice when
+justified rather than returning NO_CHANGE.
 Summarize the change, affected packages and exact recommended test commands.
 Keep GitHub and agent instructions outside the patch. Route security reports
-through SECURITY.md. If the issue needs redirection or human intervention,
-explain why. Start with exactly Status: PATCH_READY or Status: NO_CHANGE.
-Workflow jobs handle test execution and draft PR publication.
+through SECURITY.md. If no in-repo change is justified or human intervention is
+required, explain why. Start with exactly Status: PATCH_READY or Status: NO_CHANGE.
+Workflow jobs handle test execution and PR publication.
 
 --- Issue context ---
 PROMPT
@@ -264,7 +268,11 @@ stage_result() {
     local status
     status=$(head -n 1 "$handoff/result")
     if [[ "$status" == 'Status: NO_CHANGE' ]]; then
-      cat "$handoff/result" >> "$GITHUB_STEP_SUMMARY"
+      {
+        printf "## Claude %s for #%s (no changes)\n\nAGENTS.md from main at \`%s\`.\n\n" "$mode" "$number" "$base"
+        sed 's/^/    /' "$handoff/result"
+      } >> "$GITHUB_STEP_SUMMARY"
+      echo 'triaged=true' >> "$GITHUB_OUTPUT"
       return
     fi
     [[ "$status" == 'Status: PATCH_READY' ]] ||
@@ -289,14 +297,23 @@ stage_result() {
 
 publish_triage() {
   local endpoint="repos/$repo/issues/$number/comments" marker comments body
-  marker="<!-- claude-triage:$GITHUB_RUN_ID -->"
+  if [[ "$mode" == triage-issue ]]; then
+    marker="<!-- claude-triage:$GITHUB_RUN_ID -->"
+  else
+    marker="<!-- claude-no-change:$GITHUB_RUN_ID -->"
+  fi
   comments=$(gh api --paginate "$endpoint?per_page=100" \
     --jq '.[] | select(.user.login == "github-actions[bot]") | .body')
   if grep -Fx "$marker" <<< "$comments" > /dev/null; then
     return
   fi
-  printf -v body 'Claude completed issue triage. [Read the triage summary](%s/%s/actions/runs/%s#summary).\n\n%s' \
-    "$GITHUB_SERVER_URL" "$repo" "$GITHUB_RUN_ID" "$marker"
+  if [[ "$mode" == triage-issue ]]; then
+    printf -v body 'Claude completed issue triage. [Read the triage summary](%s/%s/actions/runs/%s#summary).\n\n%s' \
+      "$GITHUB_SERVER_URL" "$repo" "$GITHUB_RUN_ID" "$marker"
+  else
+    printf -v body 'Claude evaluated #%s and made no code changes. [Read the run summary](%s/%s/actions/runs/%s#summary).\n\n%s' \
+      "$number" "$GITHUB_SERVER_URL" "$repo" "$GITHUB_RUN_ID" "$marker"
+  fi
   gh api --method POST "$endpoint" -f "body=$body" --jq .html_url
 }
 
