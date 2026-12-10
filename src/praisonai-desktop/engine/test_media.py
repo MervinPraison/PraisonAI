@@ -19,6 +19,12 @@ class MediaSupervisorTests(unittest.TestCase):
         self.home = Path(tempfile.mkdtemp(prefix="desktop-media-"))
         self.sup = media.MediaSupervisor(self.home)
 
+    def test_app_csp_allows_local_video_data_urls(self):
+        conf_path = Path(media.__file__).parent.parent / "src-tauri" / "tauri.conf.json"
+        csp = json.loads(conf_path.read_text(encoding="utf-8"))["app"]["security"]["csp"]
+        media_policy = next(part.strip() for part in csp.split(";") if part.strip().startswith("media-src "))
+        self.assertEqual(media_policy, "media-src 'self' data:")
+
     def test_capabilities(self):
         caps = self.sup.capabilities()
         self.assertTrue(caps["image"])
