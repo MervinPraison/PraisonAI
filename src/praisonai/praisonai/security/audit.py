@@ -68,16 +68,18 @@ def _default_redactor(
     try:
         if isinstance(obj, dict):
             redacted = {}
+            next_suffix = {}
             for key, value in obj.items():
                 cleaned_key = key
                 if redact_text is not None and isinstance(key, str):
                     cleaned_key = redact_text(key)
                     if cleaned_key != key:
-                        suffix = 2
+                        suffix = next_suffix.get(cleaned_key, 2)
                         candidate = cleaned_key
                         while candidate in obj or candidate in redacted:
                             candidate = f"{cleaned_key}_{suffix}"
                             suffix += 1
+                        next_suffix[cleaned_key] = suffix
                         cleaned_key = candidate
                 redacted[cleaned_key] = (
                     _REDACTED if isinstance(key, str) and key.lower() in sensitive
