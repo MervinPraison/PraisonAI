@@ -445,26 +445,28 @@ def _print_resolved_config(config_path, overrides, remote_overrides=None):
 
 
 def _task_import_problems(resolved):
-    """Why the task's declared libraries cannot import here, if they cannot.
+    """Check the trainer's imports without loading models or running training."""
+    if resolved.get("remote"):
+        return []
 
-    An installed library can still fail to import (a torch the rest of the
-    environment pins, issue #7342); the preview says so before any GPU time.
-    """
     import importlib
+    import sys
+    from contextlib import redirect_stdout
 
     from praisonai_train.train import tasks
     from praisonai_train.train._st_common import missing_dependency
 
-    if resolved.get("remote"):
-        return []  # the libraries that matter are on the remote host
     spec = tasks.spec_for(resolved.get("task"))
     problems = []
-    for module in (spec.imports if spec else ()):
+    for target in spec.imports if spec else ():
+        module, _, symbol = target.rpartition(".")
         try:
-            importlib.import_module(module)
-        except (ImportError, AttributeError, RuntimeError) as exc:
+            # ML libraries can print while importing. Keep stdout parseable.
+            with redirect_stdout(sys.stderr):
+                getattr(importlib.import_module(module), symbol)
+        except (ImportError, AttributeError, OSError, RuntimeError) as exc:
             hint = f"pip install 'praisonai-train[{spec.extra}]'"
-            problems.append(str(missing_dependency(module, hint, exc)))
+            problems.append(str(missing_dependency(module.split(".", 1)[0], hint, exc)))
     return problems
 
 

@@ -59,7 +59,7 @@ class TaskSpec:
     needs_unsloth: bool = True
     extra: str = "llm"
     summary: str = ""
-    # Modules the trainer imports; `llm --dry-run` tries them (issue #7342).
+    # Fully qualified trainer imports checked by `llm --dry-run`.
     imports: Tuple[str, ...] = ()
 
 

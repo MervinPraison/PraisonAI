@@ -1,6 +1,7 @@
 """`llm --dry-run` on a task config warns when the task's libraries are
 installed but cannot import (torch skew, issue #7342), before any GPU time."""
 import importlib.util
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -10,52 +11,66 @@ from praisonai_train.cli import app as app_mod
 from praisonai_train.train import tasks
 
 runner = CliRunner()
-DECLARED = {"sentence_transformers", "transformers"}
+TRAINER_IMPORTS = {
+    "embedding": "sentence_transformers.SentenceTransformerTrainer",
+    "reranker": "sentence_transformers.cross_encoder.CrossEncoderTrainer",
+    "classification": "transformers.Trainer",
+}
 SKEW = "module 'torch.utils._pytree' has no attribute 'register_constant'"
 
 
-def _run(tmp_path, monkeypatch, task, broken):
+def _run(tmp_path, monkeypatch, task, *, broken=False, remote=False):
     cfg = tmp_path / "config.yaml"
-    cfg.write_text(yaml.safe_dump({"task": task, "model_name": "m", "dataset": "d"}))
-    real = importlib.import_module
+    data = {"task": task, "model_name": "m", "dataset": "d"}
+    if remote:
+        data["remote"] = {"host": "tester@example.invalid"}
+    cfg.write_text(yaml.safe_dump(data))
+    module, _, symbol = TRAINER_IMPORTS[task].rpartition(".")
+    real_import = importlib.import_module
+    real_find_spec = importlib.util.find_spec
 
-    def fake(name, *a, **k):
-        if name.split(".")[0] == broken:
+    class BrokenModule:
+        def __getattr__(self, name):
             raise AttributeError(SKEW)
-        if name in DECLARED:
-            return object()  # no real ML import in a unit test
-        return real(name, *a, **k)
 
-    monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())
+    def fake(name, *args, **kwargs):
+        if name == module:
+            print("training import noise")
+            return BrokenModule() if broken else SimpleNamespace(**{symbol: object()})
+        return real_import(name, *args, **kwargs)
+
+    def find_spec(name, *args, **kwargs):
+        if name == module.split(".", 1)[0]:
+            return object()
+        return real_find_spec(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib.util, "find_spec", find_spec)
     monkeypatch.setattr(importlib, "import_module", fake)
     return runner.invoke(app_mod.app, ["llm", "-c", str(cfg), "--dry-run"])
 
 
-@pytest.mark.parametrize(("task", "module"), [
-    ("embedding", "sentence_transformers"),
-    ("reranker", "sentence_transformers"),
-    ("classification", "transformers"),
-])
-def test_dry_run_warns_on_a_broken_task_dependency(tmp_path, monkeypatch, task, module):
-    assert module in tasks.spec_for(task).imports
-    result = _run(tmp_path, monkeypatch, task, module)
+@pytest.mark.parametrize("task", TRAINER_IMPORTS)
+def test_dry_run_warns_when_a_trainer_symbol_cannot_import(tmp_path, monkeypatch, task):
+    assert TRAINER_IMPORTS[task] in tasks.spec_for(task).imports
+    result = _run(tmp_path, monkeypatch, task, broken=True)
     assert result.exit_code == 0, result.output
     assert "installed but failed to import" in result.stderr
     assert "register_constant" in result.stderr
-    yaml.safe_load(result.stdout)  # the preview itself stays pure YAML
-    assert "failed to import" not in result.stdout
+    assert "training import noise" in result.stderr
+    assert yaml.safe_load(result.stdout)["task"] == task
 
 
-def test_dry_run_is_quiet_when_the_task_imports(tmp_path, monkeypatch):
-    import dataclasses
-    spec = dataclasses.replace(tasks.spec_for("embedding"), imports=("json",))
-    monkeypatch.setattr(tasks, "spec_for", lambda task: spec)
-    result = _run(tmp_path, monkeypatch, "embedding", None)
+def test_dry_run_leaves_import_logging_on_stderr(tmp_path, monkeypatch):
+    result = _run(tmp_path, monkeypatch, "embedding")
     assert result.exit_code == 0, result.output
-    assert "failed to import" not in result.output
+    assert "training import noise" in result.stderr
+    assert "failed to import" not in result.stderr
+    assert yaml.safe_load(result.stdout)["task"] == "embedding"
 
 
-def test_every_declared_import_is_a_module_name():
-    for spec in tasks.registry().values():
-        for name in spec.imports:
-            assert all(part.isidentifier() for part in name.split(".")), (spec.name, name)
+def test_dry_run_skips_local_trainer_imports_for_remote_config(tmp_path, monkeypatch):
+    result = _run(tmp_path, monkeypatch, "embedding", broken=True, remote=True)
+    assert result.exit_code == 0, result.output
+    assert "training import noise" not in result.stderr
+    assert "failed to import" not in result.stderr
+    assert yaml.safe_load(result.stdout)["task"] == "embedding"
