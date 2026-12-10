@@ -8,7 +8,7 @@ Provides two types of training:
 
 import json
 import subprocess
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Optional
 
 import typer
@@ -89,6 +89,9 @@ def train_llm(
     dry_run: bool = typer.Option(
         False, "--dry-run",
         help="Print the resolved config and exit, without training."),
+    preview_tokens: bool = typer.Option(
+        False, "--preview-tokens",
+        help="Print a decoded SFT sample with masked (-100) spans marked during training."),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Verbose output"),
 ):
     """
@@ -134,6 +137,7 @@ def train_llm(
     remote_workdir = _v(remote_workdir)
     remote_gpus = _v(remote_gpus)
     dry_run = _v(dry_run) or False
+    preview_tokens = _v(preview_tokens) or False
     verbose = _v(verbose) or False
 
     from ..output.console import get_output_controller
@@ -149,6 +153,8 @@ def train_llm(
         overrides["model_name"] = model
     if dataset:
         overrides["dataset"] = dataset
+    if preview_tokens:
+        overrides["preview_tokens"] = True
 
     # Where the run executes, not what it trains. Kept out of `overrides` so it
     # never lands in the trainer's own settings.
@@ -229,7 +235,7 @@ def _dispatch_remote(resolved, remote_overrides, config_path, dataset):
     if not block:
         return False
 
-    from praisonai_train.remote.runner import RemoteError, RemoteRunner
+    from praisonai_train.remote.runner import RemoteError, RemoteRunner, validate_remote_rel
 
     output = get_output_controller()
     runner = RemoteRunner(alias=block["host"], python=block["python"],
@@ -268,6 +274,24 @@ def _dispatch_remote(resolved, remote_overrides, config_path, dataset):
     # run that did not complete.
     if state.startswith("failed"):
         raise typer.Exit(1)
+    if state != "completed":
+        return True
+
+    configured_dir = resolved.get("final_model_dir")
+    if configured_dir:
+        try:
+            candidates = [validate_remote_rel(str(configured_dir))]
+        except RemoteError as exc:
+            typer.echo(f"Fetch hint unavailable. {exc}")
+            return True
+    else:
+        # The text, vision and task trainers use different default directories.
+        task_dir = PurePosixPath(str(resolved.get("output_dir") or "outputs")) / "final"
+        candidates = ["lora_model", "lora_vision_model", str(task_dir)]
+    artifact = runner._find_saved_model(run, candidates)
+    if artifact:
+        typer.echo("fetch: " + remote_settings.fetch_hint(
+            block["host"], run.run_id, artifact, block["python"], block["workdir"]))
     return True
 
 
@@ -405,10 +429,75 @@ def _print_resolved_config(config_path, overrides, remote_overrides=None):
     if block:
         resolved["remote"] = remote_settings.redact(block)
 
+    try:
+        _check_reward_funcs(resolved)
+    except ValueError as exc:
+        get_output_controller().print_error("Bad reward_funcs", remediation=str(exc))
+        raise typer.Exit(1) from exc
+
+    if not block:
+        for problem in _task_import_problems(resolved.get("task")):
+            typer.echo(f"Warning: {problem}", err=True)
+
     typer.echo(yaml.safe_dump(resolved, sort_keys=True, default_flow_style=False).rstrip())
     if overrides:
         typer.echo(f"\n# {len(overrides)} value(s) came from flags: "
                    f"{', '.join(sorted(overrides))}")
+
+
+def _task_import_problems(task):
+    """Check the trainer's imports without loading models or running training."""
+    import importlib
+    import sys
+    from contextlib import redirect_stdout
+
+    from praisonai_train.train import tasks
+    from praisonai_train.train._st_common import missing_dependency
+
+    spec = tasks.spec_for(task)
+    problems = []
+    for target in spec.imports if spec else ():
+        module, _, symbol = target.rpartition(".")
+        try:
+            # ML libraries can print while importing. Keep stdout parseable.
+            with redirect_stdout(sys.stderr):
+                getattr(importlib.import_module(module), symbol)
+        except Exception as exc:
+            # Third-party import failures are advisory in a config preview.
+            hint = f"pip install 'praisonai-train[{spec.extra}]'"
+            problems.append(str(missing_dependency(module.split(".", 1)[0], hint, exc)))
+    return problems
+
+
+def _check_reward_funcs(resolved):
+    """Check reward config without importing user modules during a preview."""
+    from praisonai_train.rewards import RewardError, require, resolve
+    from praisonai_train.train.llm.methods import TRAINING_METHODS
+    from praisonai_train.train.tasks import DEFAULT_TASKS, normalise
+
+    method = str(resolved.get("method", "sft")).lower()
+    if (normalise(resolved.get("task")) not in DEFAULT_TASKS
+            or not TRAINING_METHODS.get(method, {}).get("needs_rewards")):
+        return
+    specs = require(method, resolved.get("reward_funcs"))
+    if isinstance(specs, str):
+        specs = [specs]
+    if not isinstance(specs, list):
+        raise RewardError("reward_funcs must be a string or list of reward paths")
+
+    problems = []
+    for spec in specs:
+        if isinstance(spec, str) and spec.startswith("builtin:"):
+            try:
+                resolve(spec)
+            except RewardError as exc:
+                problems.append(str(exc))
+            continue
+        module, _, name = spec.partition(":") if isinstance(spec, str) else ("", "", "")
+        if not name.isidentifier() or not all(part.isidentifier() for part in module.split(".")):
+            problems.append(f"{spec!r} is not a 'module:function' path")
+    if problems:
+        raise RewardError("\n".join(problems))
 
 
 def _materialize_config(resolved):
@@ -657,11 +746,25 @@ def train_agents(
 
 @app.command("export")
 def train_export(
-    target: str = typer.Argument(..., help="Export target: ollama | gguf | hf"),
-    model_dir: str = typer.Option(
-        ..., "--model-dir", "-d", help="Directory of the already-trained model"),
+    target: str = typer.Argument(..., help="Export target: ollama | gguf | hf | torchao | lmstudio"),
+    model_dir: Optional[str] = typer.Option(
+        None, "--model-dir", "-d", help="Directory of the already-trained model"),
     config: Optional[str] = typer.Option(
         None, "--config", "-c", help="Optional config.yaml (for extra export knobs)"),
+    qat_scheme: Optional[str] = typer.Option(
+        None, "--qat-scheme", help="torchao: the scheme the model was trained with, e.g. int4"),
+    torchao_out: Optional[str] = typer.Option(
+        None, "--out", help="torchao: output folder (default <model-dir>/torchao)"),
+    gguf_file: Optional[str] = typer.Option(
+        None, "--gguf", help="lmstudio: the .gguf file (default: newest .gguf under --model-dir)"),
+    publisher: str = typer.Option(
+        "praisonai", "--publisher", help="lmstudio: publisher folder name"),
+    name: Optional[str] = typer.Option(
+        None, "--name", help="lmstudio: model folder name (default: the file name)"),
+    models_dir: Optional[str] = typer.Option(
+        None, "--models-dir", help="lmstudio: models folder (default ~/.lmstudio/models)"),
+    force: bool = typer.Option(
+        False, "--force", help="lmstudio: replace a file that is already there"),
     ollama: Optional[str] = typer.Option(
         None, "--ollama", help="Ollama model name, e.g. myuser/mymodel"),
     hf: Optional[str] = typer.Option(
@@ -687,20 +790,36 @@ def train_export(
         praisonai-train export gguf   --model-dir lora_model --hf   me/my-model        # local + push
         praisonai-train export ollama --model-dir lora_model --ollama me/my-model --quant q4_k_m
         praisonai-train export ollama --model-dir lora_model --ollama my-model --no-push  # local only
+        praisonai-train export torchao --model-dir lora_model --qat-scheme int4        # QAT-trained model
+        praisonai-train export lmstudio --gguf lora_model/gguf/model-Q4_K_M.gguf      # ~/.lmstudio/models
     """
     from ..output.console import get_output_controller
 
     output = get_output_controller()
 
     target = target.lower()
-    if target not in ("ollama", "gguf", "hf"):
+    if target not in ("ollama", "gguf", "hf", "torchao", "lmstudio"):
         output.print_error(
             f"Unknown export target: {target}",
-            remediation="Use one of: ollama, gguf, hf",
+            remediation="Use one of: ollama, gguf, hf, torchao, lmstudio",
         )
         raise typer.Exit(1)
 
-    if not Path(model_dir).is_dir():
+    if target == "lmstudio":
+        _export_lmstudio(output, model_dir, gguf_file, publisher, name, models_dir, force)
+        return
+
+    if target == "torchao":
+        from praisonai_train.train.llm.qat import validate_qat_scheme
+        try:
+            if not qat_scheme:
+                raise ValueError("--qat-scheme is required (the scheme the model was trained with).")
+            validate_qat_scheme(qat_scheme)
+        except ValueError as exc:
+            output.print_error(str(exc))
+            raise typer.Exit(1)
+
+    if not model_dir or not Path(model_dir).is_dir():
         output.print_error(
             f"Model directory not found: {model_dir}",
             remediation="Pass --model-dir pointing at your trained model (e.g. lora_model).",
@@ -720,6 +839,10 @@ def train_export(
             raise typer.Exit(1)
     cfg["final_model_dir"] = model_dir
     cfg.setdefault("model_parameters", "latest")
+    if target == "torchao":
+        cfg["qat_scheme"] = qat_scheme
+        cfg.setdefault("load_in_4bit", False)  # QAT fake-quantizes 16-bit weights
+        cfg["torchao_save_dir"] = torchao_out or str(Path(model_dir) / "torchao")
     if quant:
         cfg["quantization_method"] = quant
     if hf:
@@ -782,6 +905,11 @@ def train_export(
         trainer.attach_loaded(*trainer.load_model())
         if target == "hf":
             trainer.save_model_merged()
+        elif target == "torchao":
+            from praisonai_train.train.llm.qat import save_torchao
+            trainer.apply_qat_to_loaded()
+            out = save_torchao(trainer.model, trainer._saver(), cfg["torchao_save_dir"])
+            output.print_success(f"torchao model written to {out}")
         elif target == "gguf":
             # Always produce a LOCAL .gguf so it can be served (and paired with an
             # MTP drafter). Push to the Hub additionally only when --hf is set.
@@ -793,7 +921,7 @@ def train_export(
                     trainer.push_model_gguf()
         else:
             trainer.create_and_push_ollama_model()
-    except (ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
+    except (ValueError, RuntimeError, FileExistsError, subprocess.CalledProcessError) as exc:
         output.print_error(str(exc))
         raise typer.Exit(1)
 
@@ -807,6 +935,29 @@ def train_export(
             output.print_warning(f"Skipped MTP drafter: {exc}")
 
     output.print_success(f"Exported model to {target}.")
+
+
+def _export_lmstudio(output, model_dir, gguf_file, publisher, name, models_dir, force):
+    """`export lmstudio`: copy a GGUF into LM Studio's models folder."""
+    from praisonai_train.train._lmstudio import export_to_lmstudio
+
+    path = gguf_file
+    if not path and model_dir:
+        found = sorted(Path(model_dir).rglob("*.gguf"), key=lambda p: p.stat().st_mtime)
+        found = [p for p in found if "intermediate" not in p.name.lower()]
+        path = str(found[-1]) if found else None
+    if not path:
+        output.print_error("No GGUF file given or found",
+                           remediation="Pass --gguf FILE, or --model-dir with a .gguf under it "
+                                       "(run `praisonai-train export gguf` first).")
+        raise typer.Exit(1)
+    try:
+        dest = export_to_lmstudio(path, publisher=publisher, name=name,
+                                  models_dir=models_dir, force=force)
+    except (ValueError, FileNotFoundError, FileExistsError, OSError) as exc:
+        output.print_error(str(exc))
+        raise typer.Exit(1)
+    output.print_success(f"LM Studio model ready: {dest}")
 
 
 @app.command("list")

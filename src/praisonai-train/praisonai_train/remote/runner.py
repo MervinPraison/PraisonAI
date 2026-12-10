@@ -20,6 +20,7 @@ import pathlib
 import re
 import shlex
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -214,6 +215,17 @@ def _new_run_id() -> str:
 # --------------------------------------------------------------------------- #
 # The runner
 # --------------------------------------------------------------------------- #
+def _remote_path(path: str) -> str:
+    """Quote `path` for the remote shell but let a leading `~/` expand there.
+
+    `--remote-python ~/venv/bin/python` is the natural spelling; plain
+    shlex.quote made the shell look for a directory literally named `~`.
+    """
+    if path.startswith("~/"):
+        return "~/" + shlex.quote(path[2:])
+    return shlex.quote(path)
+
+
 class RemoteRunner:
     """Drive a training run on a remote GPU host over SSH.
 
@@ -246,7 +258,7 @@ class RemoteRunner:
             # Nothing else is meaningful if we can't even connect.
             return RemotePreflight(ok=False, reasons=reasons)
 
-        py = self.host.run(f"{shlex.quote(self.host.python)} --version")
+        py = self.host.run(f"{_remote_path(self.host.python)} --version")
         if not py.ok:
             reasons.append(
                 f"{self.host.python} not usable on {self.host.alias}"
@@ -286,20 +298,30 @@ class RemoteRunner:
         if not config_path.exists():
             raise RemoteError(f"config not found: {config_path}")
 
-        ready = self.preflight(expect_gpus=expect_gpus)
-        if not ready.ok:
-            raise RemoteError(f"{self.host.alias}: {ready.why_not()}")
+        from praisonai_train.train.llm.env_flags import config_env
 
-        rid = validate_run_id(run_id) if run_id else _new_run_id()
-        base = self.host.resolve_workdir()
-        remote_dir = f"{base}/{rid}"
-        run = RemoteRun(
-            host=self.host.alias, run_id=rid, remote_dir=remote_dir,
-            log_path=f"{remote_dir}/train.log",
-        )
+        with tempfile.TemporaryDirectory(prefix="praisonai-train-config-") as staging:
+            snapshot = Path(staging) / config_path.name
+            try:
+                snapshot.write_bytes(config_path.read_bytes())
+                env = {**config_env(snapshot), **(env or {})}
+            except (OSError, ValueError) as exc:
+                raise RemoteError(f"Invalid training config {config_path}: {exc}") from exc
 
-        self.host.check(f"mkdir -p {shlex.quote(remote_dir)}")
-        self._ship(config_path, f"{remote_dir}/config.yaml")
+            ready = self.preflight(expect_gpus=expect_gpus)
+            if not ready.ok:
+                raise RemoteError(f"{self.host.alias}: {ready.why_not()}")
+
+            rid = validate_run_id(run_id) if run_id else _new_run_id()
+            base = self.host.resolve_workdir()
+            remote_dir = f"{base}/{rid}"
+            run = RemoteRun(
+                host=self.host.alias, run_id=rid, remote_dir=remote_dir,
+                log_path=f"{remote_dir}/train.log",
+            )
+
+            self.host.check(f"mkdir -p {shlex.quote(remote_dir)}")
+            self._ship(snapshot, f"{remote_dir}/config.yaml")
         dataset_arg = ""
         if dataset_path is not None:
             dataset_path = Path(dataset_path)
@@ -308,8 +330,6 @@ class RemoteRunner:
             self._ship(dataset_path, f"{remote_dir}/{dataset_path.name}")
             dataset_arg = f" {shlex.quote(dataset_path.name)}"
 
-        from praisonai_train.train.llm.env_flags import remote_env
-        env = {**remote_env(config_path), **(env or {})}  # `env:` / vllm_standby
         launched = self.host.run(self._launch_script(run, dataset_arg, env))
         if not launched.ok:
             detail = (launched.stderr or launched.stdout or "").strip()
@@ -325,7 +345,7 @@ class RemoteRunner:
             )
         cd = f"cd {shlex.quote(run.remote_dir)}"
         train = (
-            f"{shlex.quote(self.host.python)} -m praisonai_train "
+            f"{_remote_path(self.host.python)} -m praisonai_train "
             f"llm{dataset_arg} --config config.yaml"
         )
         # Record status so `status` can tell how it ended; write the pid so
@@ -339,9 +359,9 @@ class RemoteRunner:
         # holding the connection open for the run's duration. The inner program
         # is quoted as one argument so a run dir with whitespace or shell
         # metacharacters can't break the command apart.
+        train_script = f"{train} > train.log 2>&1; echo $? > status"
         inner = (
-            f"nohup sh -c '{train} > train.log 2>&1; "
-            f"echo $? > status' </dev/null >/dev/null 2>&1 & "
+            f"nohup sh -c {shlex.quote(train_script)} </dev/null >/dev/null 2>&1 & "
             f"echo $! > {shlex.quote(run.pid_path)}"
         )
         body = (
@@ -402,6 +422,28 @@ class RemoteRunner:
         return probe.stdout.strip() or "unknown"
 
     # -- fetch ------------------------------------------------------------ #
+    def _find_saved_model(self, run: RemoteRun, candidates: List[str]) -> Optional[str]:
+        """Find an existing model directory that the fetch command can accept."""
+        paths = []
+        for candidate in candidates:
+            try:
+                paths.append(validate_remote_rel(candidate))
+            except RemoteError:
+                continue
+        if not paths:
+            return None
+        try:
+            probe = self.host.run(
+                f"cd {shlex.quote(run.remote_dir)} && for path in {shlex.join(paths)}; do "
+                'if test -d "$path"; then printf "%s\\n" "$path"; fi; done',
+                timeout=10,
+            )
+        except RemoteError:
+            # A missing hint must not turn successful training into a CLI error.
+            return None
+        found = probe.stdout.splitlines()
+        return found[0] if probe.ok and len(found) == 1 and found[0] in paths else None
+
     def fetch(self, run: RemoteRun, remote_rel: str, dest: Path) -> Path:
         """Bring an artifact back from the run directory to ``dest`` locally."""
         dest = Path(dest)

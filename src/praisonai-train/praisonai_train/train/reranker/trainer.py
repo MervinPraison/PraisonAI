@@ -177,8 +177,8 @@ def retrieved_samples(cfg: Mapping) -> List[Dict]:
         raise ValueError(f"eval_top_k must be 1 or more (got {top_k}).")
     try:
         from sentence_transformers import SentenceTransformer, util
-    except ImportError as exc:
-        raise RuntimeError(f"sentence-transformers is needed: {INSTALL_HINT}") from exc
+    except (ImportError, AttributeError, RuntimeError) as exc:
+        raise common.missing_dependency("sentence_transformers", INSTALL_HINT, exc) from exc
     retriever = SentenceTransformer(cfg["eval_retriever"])
     ids, qids = list(corpus), list(queries)
     hits = util.semantic_search(
@@ -217,8 +217,8 @@ class RerankerTrainer:
         cfg = self.config
         try:
             from sentence_transformers import CrossEncoder
-        except ImportError as exc:
-            raise RuntimeError(f"sentence-transformers is needed: {INSTALL_HINT}") from exc
+        except (ImportError, AttributeError, RuntimeError) as exc:
+            raise common.missing_dependency("sentence_transformers", INSTALL_HINT, exc) from exc
         model = CrossEncoder(cfg["model_name"], num_labels=1,
                              max_length=int(cfg["max_seq_length"]),
                              **dict(cfg.get("model_kwargs") or {}))
@@ -316,8 +316,9 @@ class RerankerTrainer:
         try:
             from sentence_transformers.cross_encoder import (CrossEncoderTrainer,
                                                              CrossEncoderTrainingArguments)
-        except ImportError as exc:
-            raise RuntimeError(f"sentence-transformers is needed: {INSTALL_HINT}") from exc
+            from transformers.training_args import ParallelMode
+        except (ImportError, AttributeError, RuntimeError) as exc:
+            raise common.missing_dependency("sentence_transformers", INSTALL_HINT, exc) from exc
         cfg = self.config
         tl = common.open_timeline(cfg)
         if tl.finished:
@@ -339,6 +340,12 @@ class RerankerTrainer:
             logging_steps=int(cfg.get("logging_steps") or 10),
             **{**common.checkpoint_args(tl, cfg), **dict(cfg.get("training_kwargs") or {})},
         )
+        if args.parallel_mode == ParallelMode.NOT_DISTRIBUTED and args.device.type == "cuda":
+            # DataParallel hides CrossEncoder.device, which the losses need. Transformers
+            # also sets _n_gpu on individual arguments to bypass implicit DataParallel.
+            args._n_gpu = 1
+            logger.warning("Reranker training will use one CUDA device because its losses "
+                           "require access to the unwrapped cross-encoder.")
         trainer = CrossEncoderTrainer(model=model, args=args, train_dataset=train_ds,
                                       loss=self.build_loss(model))
         return common.run_stages(

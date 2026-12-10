@@ -50,6 +50,9 @@ class FakeRunner:
     def status(self, run):
         return self.state
 
+    def _find_saved_model(self, run, candidates):
+        return candidates[0]
+
 
 @pytest.fixture(autouse=True)
 def _fake_runner(monkeypatch):
@@ -207,6 +210,29 @@ class TestTheStatusVocabulary:
         import praisonai_train.remote.runner as runner_mod
         monkeypatch.setattr(runner_mod, "RemoteRunner", Completed)
         assert _dispatch({"remote": {"host": "gpubox"}}) is True
+
+    @pytest.mark.parametrize("state", ["running", "unknown", "completed"])
+    def test_fetch_hint_requires_confirmed_completion(self, state, monkeypatch, capsys):
+        monkeypatch.setattr(FakeRunner, "status", lambda *_: state)
+        assert _dispatch({"remote": {"host": "gpubox"}}) is True
+        output = capsys.readouterr().out
+        assert f"status: {state}" in output
+        assert ("fetch: " in output) == (state == "completed")
+
+    def test_outside_model_directory_does_not_print_a_broken_command(self, capsys):
+        assert _dispatch({"remote": {"host": "gpubox"}, "final_model_dir": "/mnt/adapter"}) is True
+        output = capsys.readouterr().out
+        assert "fetch: " not in output
+        assert "outside the run directory" in output
+
+    def test_task_output_directory_reaches_the_fetch_hint(self, monkeypatch, capsys):
+        def find_model(_runner, _run, candidates):
+            assert "artifacts/final" in candidates
+            return "artifacts/final"
+
+        monkeypatch.setattr(FakeRunner, "_find_saved_model", find_model)
+        assert _dispatch({"remote": {"host": "gpubox"}, "task": "embedding", "output_dir": "artifacts"}) is True
+        assert "fetch: praisonai-train remote fetch gpubox run-fake artifacts/final" in capsys.readouterr().out
 
 
 class TestFailure:

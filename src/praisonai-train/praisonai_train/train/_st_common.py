@@ -24,6 +24,28 @@ LOCAL_DATA_EXTENSIONS = (".json", ".jsonl", ".csv", ".parquet")
 HEAD_NAMES = frozenset({"lm_head", "score", "classifier", "proj_out"})
 
 
+def missing_dependency(module: str, hint: str, exc: BaseException) -> RuntimeError:
+    """Report a missing dependency or the actual failure of an installed one."""
+    import importlib.util
+    from importlib import metadata
+
+    name = module.replace("_", "-")
+    try:
+        installed = importlib.util.find_spec(module) is not None
+    except (ImportError, ValueError):
+        installed = False
+    if not installed:
+        return RuntimeError(f"{name} is needed: {hint}")
+    try:
+        torch = metadata.version("torch")
+    except metadata.PackageNotFoundError:
+        torch = "not installed"
+    return RuntimeError(
+        f"{name} is installed but failed to import ({type(exc).__name__}: {exc}). "
+        f"Installed torch: {torch}. If this environment pins dependencies for LLM "
+        f"training, activate a separate virtual environment and run: {hint}")
+
+
 def read_config(config_path: str, config: Optional[Mapping], defaults: Mapping,
                 what: str) -> dict:
     """The trainer's config: ``defaults`` under the file (or given mapping).

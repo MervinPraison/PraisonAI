@@ -71,3 +71,13 @@ def test_upload_vision_pushes_the_card_after_the_model(monkeypatch, tmp_path):
     monkeypatch.setattr(upload_vision, "push_card", lambda folder, repo: calls.append((folder, repo)))
     up.upload("huggingface")
     assert calls == ["merged", (str(tmp_path), "me/vlm")]
+
+
+def test_llm_card_has_no_question_marks_for_unknown_row_counts(monkeypatch, tmp_path):
+    """The text LLM trainer passes an empty report; the card must not say '? training rows'."""
+    tm, _, _ = _trainer({"dataset": [{"name": "org/rows"}]}, LLAMA_CFG, monkeypatch)
+    tm.hf_tokenizer, tm.model = _ChatMLTok(), _Model()
+    tm.save_final(str(tmp_path))
+    card = (tmp_path / "README.md").read_text()
+    assert "?" not in card.split("## Data")[1].split("##")[0]
+    assert "`org/rows`." in card

@@ -153,6 +153,20 @@ def test_q_galore_mapping_becomes_a_qgaloreconfig(monkeypatch, tmp_path):
     assert isinstance(q, FakeQGaloreConfig) and q.rank == 64 and q.update_proj_gap == 200
 
 
+@pytest.mark.parametrize("config,expect_note", [
+    ({}, True),
+    ({"full_finetuning": "false"}, True),
+    ({"full_finetuning": True}, False),
+    ({"full_finetuning": "true"}, False),
+    ({"modules_to_save": ["embed_tokens"]}, False),
+])
+def test_cpt_warns_about_frozen_embeddings_only_when_relevant(
+    monkeypatch, tmp_path, capsys, config, expect_note,
+):
+    _run(monkeypatch, tmp_path, config, method="cpt")
+    assert ("trains no embeddings" in capsys.readouterr().out) is expect_note
+
+
 def test_q_galore_true_means_the_defaults(monkeypatch, tmp_path):
     _fake_unsloth(monkeypatch, QGaloreConfig=FakeQGaloreConfig)
     _run(monkeypatch, tmp_path, {"q_galore_config": True})
