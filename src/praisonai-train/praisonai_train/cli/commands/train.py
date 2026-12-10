@@ -429,10 +429,75 @@ def _print_resolved_config(config_path, overrides, remote_overrides=None):
     if block:
         resolved["remote"] = remote_settings.redact(block)
 
+    try:
+        _check_reward_funcs(resolved)
+    except ValueError as exc:
+        get_output_controller().print_error("Bad reward_funcs", remediation=str(exc))
+        raise typer.Exit(1) from exc
+
+    if not block:
+        for problem in _task_import_problems(resolved.get("task")):
+            typer.echo(f"Warning: {problem}", err=True)
+
     typer.echo(yaml.safe_dump(resolved, sort_keys=True, default_flow_style=False).rstrip())
     if overrides:
         typer.echo(f"\n# {len(overrides)} value(s) came from flags: "
                    f"{', '.join(sorted(overrides))}")
+
+
+def _task_import_problems(task):
+    """Check the trainer's imports without loading models or running training."""
+    import importlib
+    import sys
+    from contextlib import redirect_stdout
+
+    from praisonai_train.train import tasks
+    from praisonai_train.train._st_common import missing_dependency
+
+    spec = tasks.spec_for(task)
+    problems = []
+    for target in spec.imports if spec else ():
+        module, _, symbol = target.rpartition(".")
+        try:
+            # ML libraries can print while importing. Keep stdout parseable.
+            with redirect_stdout(sys.stderr):
+                getattr(importlib.import_module(module), symbol)
+        except Exception as exc:
+            # Third-party import failures are advisory in a config preview.
+            hint = f"pip install 'praisonai-train[{spec.extra}]'"
+            problems.append(str(missing_dependency(module.split(".", 1)[0], hint, exc)))
+    return problems
+
+
+def _check_reward_funcs(resolved):
+    """Check reward config without importing user modules during a preview."""
+    from praisonai_train.rewards import RewardError, require, resolve
+    from praisonai_train.train.llm.methods import TRAINING_METHODS
+    from praisonai_train.train.tasks import DEFAULT_TASKS, normalise
+
+    method = str(resolved.get("method", "sft")).lower()
+    if (normalise(resolved.get("task")) not in DEFAULT_TASKS
+            or not TRAINING_METHODS.get(method, {}).get("needs_rewards")):
+        return
+    specs = require(method, resolved.get("reward_funcs"))
+    if isinstance(specs, str):
+        specs = [specs]
+    if not isinstance(specs, list):
+        raise RewardError("reward_funcs must be a string or list of reward paths")
+
+    problems = []
+    for spec in specs:
+        if isinstance(spec, str) and spec.startswith("builtin:"):
+            try:
+                resolve(spec)
+            except RewardError as exc:
+                problems.append(str(exc))
+            continue
+        module, _, name = spec.partition(":") if isinstance(spec, str) else ("", "", "")
+        if not name.isidentifier() or not all(part.isidentifier() for part in module.split(".")):
+            problems.append(f"{spec!r} is not a 'module:function' path")
+    if problems:
+        raise RewardError("\n".join(problems))
 
 
 def _materialize_config(resolved):
