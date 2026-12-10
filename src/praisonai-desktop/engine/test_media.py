@@ -352,7 +352,6 @@ class YirMediaTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="desktop-yir-")
         self.addCleanup(self.tmp.cleanup)
-        self.sup = media.MediaSupervisor(Path(self.tmp.name))
         self.url_safety = SimpleNamespace(safe_stream=Mock(), UnsafeURLError=ValueError)
         optional_modules = {
             "httpx": SimpleNamespace(HTTPError=type("HTTPError", (Exception,), {})),
@@ -366,6 +365,7 @@ class YirMediaTests(unittest.TestCase):
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
+        self.sup = media.MediaSupervisor(Path(self.tmp.name))
 
     def test_image_job_is_submitted_polled_and_saved(self):
         image = b"generated-png"
@@ -424,13 +424,39 @@ class YirMediaTests(unittest.TestCase):
         env_dir.mkdir()
         (env_dir / ".env").write_text("OPENAI_API_KEY=\nYIR_API_KEY=from-dotenv\n", encoding="utf-8")
         with patch.dict(os.environ, {"OPENAI_API_KEY": "live-key"}, clear=True):
-            by_id = {m["id"]: m for m in self.sup.list_video_models()}
+            sup = media.MediaSupervisor(Path(self.tmp.name))
+            by_id = {m["id"]: m for m in sup.list_video_models()}
             self.assertTrue(by_id["yir/bytedance/seedance-2.0-mini"]["configured"])
             self.assertEqual(os.environ["OPENAI_API_KEY"], "live-key")
             self.assertNotIn("YIR_API_KEY", os.environ)
             (env_dir / ".env").unlink()
-            by_id = {m["id"]: m for m in self.sup.list_video_models()}
+            by_id = {m["id"]: m for m in sup.list_video_models()}
             self.assertFalse(by_id["yir/bytedance/seedance-2.0-mini"]["configured"])
+
+    def test_dotenv_rotation_ignores_the_copy_loaded_by_channels(self):
+        import bots
+
+        env_file = Path(self.tmp.name) / ".praisonai" / ".env"
+        env_file.parent.mkdir()
+        env_file.write_text("YIR_API_KEY=previous-value\n", encoding="utf-8")
+        with patch.dict(os.environ, {}, clear=True):
+            bots.load_dotenv_file(env_file)
+            sup = media.MediaSupervisor(Path(self.tmp.name), inherited_yir_key="")
+            self.assertEqual(os.environ["YIR_API_KEY"], "previous-value")
+            self.assertEqual(sup._yir_key(), "previous-value")
+            env_file.write_text("YIR_API_KEY=current-value\n", encoding="utf-8")
+            done = {"id": "job", "status": "succeeded",
+                    "result": {"files": [{"url": "https://files.example/a.png"}]}}
+            with patch("media.urllib.request.urlopen", return_value=_json_response(done)) as request, \
+                    patch.object(self.url_safety, "safe_stream", return_value=_artifact(b"png")):
+                sup.generate_image("a lighthouse", settings={}, model="yir/openai/gpt-image-2")
+            self.assertEqual(request.call_args.args[0].get_header("Authorization"), "Bearer current-value")
+
+            env_file.unlink()
+            with patch("media.urllib.request.urlopen") as request, \
+                    self.assertRaisesRegex(ValueError, "YIR_API_KEY"):
+                sup.generate_image("a lighthouse", settings={}, model="yir/openai/gpt-image-2")
+            request.assert_not_called()
 
     def test_older_sdk_stops_image_and_video_before_submission(self):
         old_sdk = SimpleNamespace(UnsafeURLError=ValueError)
@@ -554,8 +580,9 @@ class YirMediaTests(unittest.TestCase):
                 self.sup.generate_image("a lighthouse", settings={}, model="yir/unknown")
             with self.assertRaisesRegex(ValueError, "size must be one of"):
                 self.sup.generate_image("a lighthouse", settings={}, model="yir/openai/gpt-image-2", size="512x512")
-            with patch.dict(os.environ, {}, clear=True), self.assertRaisesRegex(ValueError, "YIR_API_KEY"):
-                self.sup.generate_image("a lighthouse", settings={}, model="yir/openai/gpt-image-2")
+            unconfigured = media.MediaSupervisor(Path(self.tmp.name), inherited_yir_key="")
+            with self.assertRaisesRegex(ValueError, "YIR_API_KEY"):
+                unconfigured.generate_image("a lighthouse", settings={}, model="yir/openai/gpt-image-2")
             request.assert_not_called()
 
 

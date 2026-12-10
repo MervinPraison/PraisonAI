@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import http.client
 import json
+import os
 import pathlib
 import time
 import urllib.parse
@@ -72,8 +73,11 @@ VIDEO_MODELS = [
 class MediaSupervisor:
     """Generate images and optional video from settings/env keys."""
 
-    def __init__(self, home: pathlib.Path):
+    def __init__(self, home: pathlib.Path, *, inherited_yir_key: str | None = None):
         self.home = home
+        if inherited_yir_key is None:
+            inherited_yir_key = os.environ.get("YIR_API_KEY", "")
+        self._inherited_yir_key = inherited_yir_key.strip()
         self.out = home / OUTPUT_ROOT
         self.out.mkdir(parents=True, exist_ok=True)
         (self.out / "images").mkdir(exist_ok=True)
@@ -91,7 +95,7 @@ class MediaSupervisor:
                     "display_name": m["display_name"],
                     "provider": m["provider"],
                     "configured": (
-                        bool(_env_key("YIR_API_KEY")) if m["provider"] == "yir"
+                        bool(self._yir_key()) if m["provider"] == "yir"
                         else any(os.environ.get(k) for k in m["env"])
                     ),
                 }
@@ -120,6 +124,9 @@ class MediaSupervisor:
         import os
 
         return str(os.environ.get("OPENAI_API_KEY") or "").strip()
+
+    def _yir_key(self) -> str:
+        return self._inherited_yir_key or _dotenv_key("YIR_API_KEY")
 
     def generate_image(
         self,
@@ -332,7 +339,7 @@ class MediaSupervisor:
         """Submit and poll a Yir job. Return the job ID with its first result URL."""
         import os
 
-        api_key = _env_key("YIR_API_KEY")
+        api_key = self._yir_key()
         if not api_key:
             raise ValueError("Yir API key required (YIR_API_KEY)")
         # Lets Yir identify which integration a request comes from; carries no user data.
@@ -530,20 +537,17 @@ class MediaSupervisor:
         return out
 
 
-def _env_key(name: str) -> str:
-    """Read the environment or the Desktop dotenv file without modifying either."""
-    import os
-
-    key = str(os.environ.get(name) or "").strip()
-    if not key:
-        try:
-            lines = (pathlib.Path.home() / ".praisonai" / ".env").read_text(encoding="utf-8").splitlines()
-        except (OSError, ValueError, RuntimeError):  # RuntimeError: no home directory
-            lines = []
-        for line in lines:
-            k, sep, value = line.strip().partition("=")
-            if sep and k.strip() == name:
-                key = value.strip().strip('"').strip("'")
+def _dotenv_key(name: str) -> str:
+    """Read the current Desktop dotenv value without changing process state."""
+    try:
+        lines = (pathlib.Path.home() / ".praisonai" / ".env").read_text(encoding="utf-8").splitlines()
+    except (OSError, ValueError, RuntimeError):  # RuntimeError: no home directory
+        return ""
+    key = ""
+    for line in lines:
+        k, sep, value = line.strip().partition("=")
+        if sep and k.strip() == name:
+            key = value.strip().strip('"').strip("'")
     return key
 
 

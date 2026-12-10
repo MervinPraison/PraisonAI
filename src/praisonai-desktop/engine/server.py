@@ -122,6 +122,8 @@ _BOTS = None
 _KNOWLEDGE = None
 _MEDIA = None
 _STUDIO = None
+# The Channels supervisor can load dotenv credentials into os.environ later.
+_INHERITED_YIR_KEY = os.environ.get("YIR_API_KEY", "")
 LOCK_FORMAT_VERSION = 2
 
 
@@ -1964,7 +1966,7 @@ class Handler(BaseHTTPRequestHandler):
         global _MEDIA
         if _MEDIA is None:
             from media import MediaSupervisor
-            _MEDIA = MediaSupervisor(DATA_DIR)
+            _MEDIA = MediaSupervisor(DATA_DIR, inherited_yir_key=_INHERITED_YIR_KEY)
         return _MEDIA
 
     def _studio(self):
