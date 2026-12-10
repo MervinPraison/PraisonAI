@@ -8254,8 +8254,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             params["base_url"] = self.base_url
         if self.api_key:
             params["api_key"] = self.api_key
-        if self.api_version:
-            params["api_version"] = self.api_version
+        api_version = getattr(self, "api_version", None)
+        if api_version:
+            params["api_version"] = api_version
         if self.timeout:
             params["timeout"] = self.timeout
 
