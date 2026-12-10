@@ -590,6 +590,8 @@ class LLM:
     # Default window sizes for different models (75% of actual to be safe)
     MODEL_WINDOWS = {
         # OpenAI
+        "gpt-6-luna": 750000,             # 1,000,000 actual
+        "gpt-6": 300000,                  # 400,000 actual
         "gpt-4": 6144,                    # 8,192 actual
         "gpt-4o": 96000,                       # 128,000 actual
         "gpt-4o-mini": 96000,            # 128,000 actual
@@ -7868,20 +7870,45 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 if key not in extra_body:
                     params.setdefault(key, value)
 
-        # Reasoning models (o1/o3/gpt-5.x) require max_completion_tokens and
+        # Reasoning models (o1/o3/gpt-5.x/gpt-6.x) require max_completion_tokens and
         # reject the legacy max_tokens parameter plus several sampling params.
         # Normalize here (after override_params merge) so per-call overrides
         # like max_tokens/temperature cannot reintroduce rejected params.
-        from .model_capabilities import is_reasoning_model
-        if is_reasoning_model(params['model']):
+        from .model_capabilities import is_gpt6_luna_model, is_reasoning_model
+        effective_model = params.get('model') or self.model or ''
+        is_luna = is_gpt6_luna_model(effective_model)
+        if is_luna:
+            extra_body = params.get('extra_body') or {}
+            current_effort = params.get('reasoning_effort', extra_body.get('reasoning_effort'))
+            has_non_default_sampling = (
+                ('temperature' in params and params['temperature'] != 1.0)
+                or ('top_p' in params and params['top_p'] is not None and params['top_p'] != 1.0)
+                or bool(params.get('logprobs'))
+            )
+            if (params.get('tools') or has_non_default_sampling) and (
+                current_effort is None or current_effort == 'none'
+            ):
+                params['reasoning_effort'] = 'none'
+        if is_reasoning_model(effective_model):
             # Map max_tokens -> max_completion_tokens unless the caller already
             # provided max_completion_tokens explicitly (which takes precedence).
             if 'max_tokens' in params:
                 params.setdefault('max_completion_tokens', params['max_tokens'])
                 params.pop('max_tokens', None)
+            keep_sampling = (
+                {'temperature', 'top_p', 'logprobs', 'top_logprobs'}
+                if (is_luna and params.get('reasoning_effort') == 'none')
+                else ()
+            )
             for param in ('temperature', 'top_p', 'presence_penalty',
-                          'frequency_penalty', 'logit_bias'):
-                params.pop(param, None)
+                          'frequency_penalty', 'logit_bias', 'logprobs', 'top_logprobs'):
+                if param not in keep_sampling:
+                    params.pop(param, None)
+        if 'reasoning_effort' in params and str(effective_model).split('/')[-1].lower().startswith('gpt-6'):
+            allowed = list(params.get('allowed_openai_params') or [])
+            if 'reasoning_effort' not in allowed:
+                allowed.append('reasoning_effort')
+            params['allowed_openai_params'] = allowed
 
         if output_json or output_pydantic:
             from .model_capabilities import supports_structured_outputs
@@ -8062,9 +8089,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # normalises them to "azure/<model>" – the prefixes below handle both.
         _openai_prefixes = (
             "gpt-4o", "gpt-4-turbo", "gpt-4.1", "gpt-4.5",
+            "gpt-5", "gpt-6",
             "o1", "o3", "o4",
             "chatgpt-4o",
             "azure/gpt-4o", "azure/gpt-4-turbo", "azure/gpt-4.1",
+            "azure/gpt-5", "azure/gpt-6",
             "azure/o1", "azure/o3", "azure/o4",
         )
         # Match on prefix (gpt-4o, gpt-4o-mini, gpt-4o-2024-08-06, etc.)
@@ -8210,14 +8239,24 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             temperature = self.temperature
         if temperature is not None:
             params["temperature"] = temperature
-        if self.max_tokens:
-            params["max_output_tokens"] = self.max_tokens
+        max_output_tokens = kwargs.get("max_output_tokens")
+        if max_output_tokens is None:
+            max_output_tokens = kwargs.get("max_completion_tokens")
+        if max_output_tokens is None:
+            max_output_tokens = kwargs.get("max_tokens")
+        if max_output_tokens is None and self.max_tokens:
+            max_output_tokens = self.max_tokens
+        if max_output_tokens is not None:
+            params["max_output_tokens"] = max_output_tokens
         if self.top_p is not None:
             params["top_p"] = self.top_p
         if self.base_url:
             params["base_url"] = self.base_url
         if self.api_key:
             params["api_key"] = self.api_key
+        api_version = getattr(self, "api_version", None)
+        if api_version:
+            params["api_version"] = api_version
         if self.timeout:
             params["timeout"] = self.timeout
 
@@ -8237,6 +8276,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # ── Structured output ───────────────────────────────────────────
         output_json = kwargs.pop("output_json", None)
         output_pydantic = kwargs.pop("output_pydantic", None)
+        response_format = kwargs.pop("response_format", None)
+        if response_format is None:
+            response_format = getattr(self, "response_format", None)
         schema_model = output_json or output_pydantic
         if schema_model:
             from .model_capabilities import supports_structured_outputs
@@ -8252,11 +8294,17 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             "strict": True,
                         }
                     }
+        elif response_format and "text" not in kwargs:
+            from .openai_client import OpenAIClient
+            text_format = OpenAIClient._responses_text_format(response_format)
+            if text_format:
+                params["text"] = {"format": text_format}
 
         # ── Pass through remaining kwargs (stream, etc.) ────────────────
         # Filter out internal PraisonAI params that are not Responses API params
         _internal = {
             'output_json', 'output_pydantic',
+            'max_tokens', 'max_completion_tokens', 'response_format',
             'reflection', 'self_reflect', 'max_reflect', 'min_reflect', 'reflect_llm',
             'verbose', 'markdown',
             'agent_name', 'agent_role', 'agent_tools',
