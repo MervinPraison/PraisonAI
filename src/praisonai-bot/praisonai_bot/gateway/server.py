@@ -12428,10 +12428,13 @@ class WebSocketGateway:
     @staticmethod
     def _rate_policy_from_config(cfg: Any) -> Any:
         """Build the ``gateway.per_user_per_minute`` policy (#6215); may raise."""
-        from ..bots._admission import build_rate_limit_policy
+        from ..bots._admission import build_admission_store, build_rate_limit_policy
 
         gw_cfg = (cfg or {}).get("gateway") or {}
-        return build_rate_limit_policy(gw_cfg.get("per_user_per_minute", 0))
+        return build_rate_limit_policy(
+            gw_cfg.get("per_user_per_minute", 0),
+            store=build_admission_store(gw_cfg.get("admission")),
+        )
 
     def _apply_rate_policy(self, policy: Any) -> None:
         """Install a reloaded per-user budget on the live admission gate (#6215).
@@ -13398,7 +13401,13 @@ class WebSocketGateway:
             # silently degrade robustness.
             raise ValueError(f"Invalid gateway reliability config: {e}") from e
 
-        from ..bots._admission import build_admission_gate
+        from ..bots._admission import build_admission_gate, build_admission_store
+        try:
+            # Issue #7061: optional shared store so the per-user budget holds
+            # across replicas; omitted -> in-process (unchanged).
+            _admission_store = build_admission_store(gw_cfg.get("admission"))
+        except ValueError as e:
+            raise ValueError(f"Invalid gateway admission config: {e}") from e
         self._admission_gate = build_admission_gate(
             max_concurrent_runs=_max_runs,
             queue_depth=_queue_depth,
@@ -13406,6 +13415,7 @@ class WebSocketGateway:
             max_concurrent_runs_per_scope=_max_runs_per_scope,
             # Issue #6215: per-user inbound request budget (0 = unlimited).
             per_user_per_minute=gw_cfg.get("per_user_per_minute", 0),
+            admission_store=_admission_store,
         )
         if self._admission_gate is not None:
             logger.info(

@@ -1835,6 +1835,19 @@
           "default": null,
           "title": "Per User Per Minute"
         },
+        "admission": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Admission"
+        },
         "preauth_max_connections_per_ip": {
           "anyOf": [
             {
