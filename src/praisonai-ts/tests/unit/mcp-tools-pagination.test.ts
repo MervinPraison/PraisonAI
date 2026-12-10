@@ -100,6 +100,33 @@ describe('MCP tools/list pagination', () => {
     await client.disconnect();
   });
 
+  it('stays disconnected when an in-flight discovery page completes', async () => {
+    const client = new MCPClient({ serverUrl: 'http://localhost:1234' });
+    let markPageStarted!: () => void;
+    let finishPage!: () => void;
+    const pageStarted = new Promise<void>(resolve => { markPageStarted = resolve; });
+    const pendingPage = new Promise<void>(resolve => { finishPage = resolve; });
+    jest.spyOn(globalThis, 'fetch').mockImplementation(async (_url, options) => {
+      const message = JSON.parse(String(options?.body)) as Request;
+      if (message.method === 'initialize') {
+        return Response.json({ result: { serverInfo: { name: 'test' } } });
+      }
+      if (message.params?.cursor) {
+        markPageStarted();
+        await pendingPage;
+        return Response.json({ result: { tools: [] } });
+      }
+      return Response.json({ result: readPage(message) });
+    });
+
+    const rejected = expect(client.listTools()).rejects.toThrow('disconnected during initialization');
+    await pageStarted;
+    await client.disconnect();
+    finishPage();
+    await rejected;
+    expect(client.isConnected()).toBe(false);
+  });
+
   it('stops when the server repeats a cursor', async () => {
     const request = jest.spyOn(Client.prototype, 'request')
       .mockResolvedValue({ tools: [], nextCursor: 'same' });
