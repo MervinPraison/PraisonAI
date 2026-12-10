@@ -161,22 +161,19 @@ The `[llm]` floors are unsloth 2026.12.5's own minimums, and `praisonai-train ll
 environment built with `--no-deps` or by hand fails with a message naming what to upgrade. There are no upper bounds:
 a newer transformers installed on purpose (Qwen 4 needs `>=5.26`) is not refused.
 
-**Upgrading on a CUDA 12.x driver.** `pip install -U "praisonai-train[llm]"` may replace a PyTorch you installed from
-a CUDA 12 index (e.g. `2.6.0+cu124`) with the newest PyPI build, which can target CUDA 13. On a CUDA 12.x driver,
-`torch.cuda.is_available()` then returns `False`. To keep your PyTorch build, pass its current versions to the upgrade as
-constraints:
+**Upgrading on a CUDA 12.x driver.** Inside the existing training environment, save the installed
+PyTorch package versions as pip constraints. This keeps the local CUDA version suffix (such as
+`+cu124`) even if the wheel was installed from a direct URL:
 
 ```bash
-pip freeze | grep -E '^(torch|torchvision|torchaudio)==' > torch-pin.txt
-pip install -U "praisonai-train[llm]" -c torch-pin.txt
+python -m pip list --format=freeze | grep -Ei '^(torch|torchvision|torchaudio)==' > torch-pin.txt
+grep -qi '^torch==' torch-pin.txt && python -m pip install -U "praisonai-train[llm]" -c torch-pin.txt
 python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
 ```
 
-If the new release needs a newer PyTorch, pip stops with a conflict and does not replace the build. In that case,
-reinstall PyTorch from the index that matches your driver, for example
-`pip install --force-reinstall torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cu124`,
-or run `setup-conda-env` again. When Unsloth cannot load because PyTorch cannot see the GPU, `llm`, `infer` and
-`export` report a mismatch between PyTorch's CUDA version and the driver's.
+If the new release needs a newer PyTorch build, pip reports a dependency conflict. Keep a
+compatible training release, or update the NVIDIA driver and rebuild the training environment
+with `setup-conda-env`.
 
 ## Fine-tune a model in five steps
 
