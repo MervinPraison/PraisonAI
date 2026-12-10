@@ -5,6 +5,7 @@
 import OpenAI from 'openai';
 import type { ChatCompletionMessageParam, ChatCompletionTool } from 'openai/resources/chat/completions';
 import { buildOpenAIClientOptions, resolveOpenAIApiKey } from '../openaiClientOptions';
+import { openaiSamplingParams, openaiTokenLimitParam } from '../openai';
 import { BaseProvider } from './base';
 import type {
   ProviderConfig,
@@ -38,17 +39,36 @@ export class OpenAIProvider extends BaseProvider {
 
   async generateText(options: GenerateTextOptions): Promise<GenerateTextResult> {
     return this.withRetry(async () => {
+      const tools = options.tools ? this.formatTools(options.tools) : undefined;
+      const hasCustomSampling =
+        options.topP !== undefined ||
+        options.frequencyPenalty !== undefined ||
+        options.presencePenalty !== undefined;
+      const sampling = openaiSamplingParams(
+        this.modelId,
+        options.temperature ?? 0.7,
+        Boolean(tools?.length),
+        hasCustomSampling
+      );
+      const tokenLimit = openaiTokenLimitParam(this.modelId, options.maxTokens);
+      const reasoningActive =
+        'max_completion_tokens' in openaiTokenLimitParam(this.modelId, 1) &&
+        (sampling.reasoning_effort as string | undefined) !== 'none';
       const response = await this.client.chat.completions.create({
         model: this.modelId,
         messages: this.formatMessages(options.messages),
-        temperature: options.temperature ?? 0.7,
-        max_tokens: options.maxTokens,
-        tools: options.tools ? this.formatTools(options.tools) : undefined,
+        ...sampling,
+        ...tokenLimit,
+        tools,
         tool_choice: options.toolChoice as any,
         stop: options.stop,
-        top_p: options.topP,
-        frequency_penalty: options.frequencyPenalty,
-        presence_penalty: options.presencePenalty,
+        ...(!reasoningActive
+          ? {
+              top_p: options.topP,
+              frequency_penalty: options.frequencyPenalty,
+              presence_penalty: options.presencePenalty,
+            }
+          : {}),
       }, { signal: options.signal });
 
       const choice = response.choices[0];
@@ -80,12 +100,13 @@ export class OpenAIProvider extends BaseProvider {
     
     return {
       async *[Symbol.asyncIterator]() {
+        const tools = options.tools ? self.formatTools(options.tools) : undefined;
         const stream = await self.client.chat.completions.create({
           model: self.modelId,
           messages: self.formatMessages(options.messages),
-          temperature: options.temperature ?? 0.7,
-          max_tokens: options.maxTokens,
-          tools: options.tools ? self.formatTools(options.tools) : undefined,
+          ...openaiSamplingParams(self.modelId, options.temperature ?? 0.7, Boolean(tools?.length)),
+          ...openaiTokenLimitParam(self.modelId, options.maxTokens),
+          tools,
           tool_choice: options.toolChoice as any,
           stop: options.stop,
           stream: true,
@@ -178,8 +199,8 @@ export class OpenAIProvider extends BaseProvider {
       const response = await this.client.chat.completions.create({
         model: this.modelId,
         messages: this.formatMessages(options.messages),
-        temperature: options.temperature ?? 0.7,
-        max_tokens: options.maxTokens,
+        ...openaiSamplingParams(this.modelId, options.temperature ?? 0.7),
+        ...openaiTokenLimitParam(this.modelId, options.maxTokens),
         response_format: {
           type: 'json_schema',
           json_schema: {
