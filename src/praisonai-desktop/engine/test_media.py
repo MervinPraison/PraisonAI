@@ -32,7 +32,7 @@ class MediaSupervisorTests(unittest.TestCase):
     def test_capabilities(self):
         caps = self.sup.capabilities()
         self.assertTrue(caps["image"])
-        self.assertIn("dall-e-3", caps["image_models"])
+        self.assertEqual(caps["image_models"][0], "gpt-image-2.5-flare")
         self.assertIn("video_models", caps)
 
     def test_video_models_include_multiple_providers(self):
