@@ -14,8 +14,8 @@ def test_workflow_reuses_agent_after_another_step(monkeypatch, tmp_path):
         return f"{self.name}: {prompt}"
 
     monkeypatch.setattr(Agent, "chat", chat)
-    writer = Agent(name="writer", instructions="Write")
-    editor = Agent(name="editor", instructions="Review")
+    writer = Agent(name="writer", instructions="Write", llm="gpt-4o-mini")
+    editor = Agent(name="editor", instructions="Review", llm="gpt-4o-mini")
     result = Workflow(steps=[writer, editor, writer]).start("bees")
     assert result["status"] == "completed"
     assert calls == ["writer", "editor", "writer"]
