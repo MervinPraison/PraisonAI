@@ -132,6 +132,16 @@ if TYPE_CHECKING:
 _OutputT = TypeVar("_OutputT", bound="BaseModel")
 
 
+def _warn_abandoned_turn_persistence(done):
+    """Log a persistence error the cancelled caller will not see."""
+    if done.cancelled():
+        return
+    error = done.exception()
+    if error is not None:
+        # The caller already returned. A warning keeps the write failure visible.
+        logger.warning("async turn persistence failed: %s", error)
+
+
 def _retain_turn_owner(agent, task):
     """Keep a strong reference until the persist owner finishes.
 
@@ -146,13 +156,6 @@ def _retain_turn_owner(agent, task):
 
     def _finished(done):
         owners.discard(done)
-        if done.cancelled():
-            return
-        error = done.exception()
-        if error is not None:
-            # The caller already returned if it was cancelled, so this no
-            # longer surfaces there. A warning keeps the write failure visible.
-            logger.warning("async turn persistence failed: %s", error)
 
     task.add_done_callback(_finished)
 
@@ -392,6 +395,10 @@ class ExecutionMixin:
         except asyncio.CancelledError:
             if not started:
                 owner.cancel()
+            else:
+                # The caller has left. A model error, or a write error the
+                # shield still delivers, must not be logged as persistence.
+                owner.add_done_callback(_warn_abandoned_turn_persistence)
             raise
 
     @serial_aturn

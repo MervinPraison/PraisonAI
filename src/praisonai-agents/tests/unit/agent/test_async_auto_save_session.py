@@ -1,6 +1,7 @@
 """arun()/astart() must auto-save the session and output_file like run()/start()."""
 
 import asyncio
+import logging
 import threading
 
 import pytest
@@ -304,3 +305,53 @@ async def test_shutdown_cancel_keeps_the_turn_lock_until_the_write_returns(
     assert [message["content"] for message in history] == [
         "first", "reply to first", "second", "reply to second",
     ]
+
+
+def test_llm_error_with_auto_save_is_not_a_persistence_warning(monkeypatch, caplog):
+    agent, saves = _agent(monkeypatch)
+
+    async def fail(prompt, **kwargs):
+        raise RuntimeError("llm down")
+
+    monkeypatch.setattr(agent, "achat", fail)
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(RuntimeError, match="llm down"):
+            asyncio.run(agent.arun("hi"))
+
+    assert saves == []
+    assert "async turn persistence failed" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_write_error_after_the_caller_leaves_is_logged(monkeypatch, caplog):
+    agent, _ = _agent(monkeypatch)
+    paused = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def fail_write():
+        loop.call_soon_threadsafe(paused.set)
+        assert release.wait(timeout=5)
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(agent, "_auto_save_session", fail_write)
+    task = asyncio.create_task(agent.arun("hi"))
+    try:
+        await asyncio.wait_for(paused.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=0.5)
+        owners = [
+            item for item in asyncio.all_tasks()
+            if item.get_name() == _TURN_PERSIST_OWNER
+        ]
+        assert owners, "same-loop persist owner was not running"
+        release.set()
+        with caplog.at_level(logging.WARNING):
+            _done, pending = await asyncio.wait(owners, timeout=5)
+        assert not pending
+    finally:
+        release.set()
+
+    assert "async turn persistence failed" in caplog.text
+    assert "disk full" in caplog.text
