@@ -273,7 +273,7 @@ def _lora_call(fn, *args):
 
 @lora_app.command("load")
 def lora_load_cmd(
-    url: str = typer.Option("http://localhost:8000", "--url", help="Running server base URL"),
+    url: str = typer.Option("http://127.0.0.1:8000", "--url", help="Running server base URL"),
     name: str = typer.Option(..., "--name", help="Adapter name clients will request"),
     path: str = typer.Option(..., "--path", help="Adapter folder (as the server sees it)"),
     engine: str = typer.Option("vllm", "--engine", help="vllm or sglang"),
@@ -285,7 +285,7 @@ def lora_load_cmd(
 
 @lora_app.command("unload")
 def lora_unload_cmd(
-    url: str = typer.Option("http://localhost:8000", "--url", help="Running server base URL"),
+    url: str = typer.Option("http://127.0.0.1:8000", "--url", help="Running server base URL"),
     name: str = typer.Option(..., "--name", help="Adapter name to remove"),
     engine: str = typer.Option("vllm", "--engine", help="vllm or sglang"),
 ):
