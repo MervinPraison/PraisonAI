@@ -160,9 +160,9 @@ print(report)
     'routing_strategy': 'auto',
     'model_usage': {
         'gpt-6-luna': {'calls': 5, 'tokens': 1500, 'cost': 0.0011},
-        'claude-3-5-sonnet-20241022': {'calls': 2, 'tokens': 3000, 'cost': 0.0225}
+        'claude-3-5-sonnet-20241022': {'calls': 2, 'tokens': 3000, 'cost': 0.027}
     },
-    'total_cost_estimate': 0.0236,
+    'total_cost_estimate': 0.0281,
     'total_calls': 7
 }
 ```
