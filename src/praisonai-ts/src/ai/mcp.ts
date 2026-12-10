@@ -4,7 +4,7 @@
  * Provides MCP client utilities for connecting to MCP servers and using their tools.
  */
 
-import { listAllTools } from '../utils/mcp-pagination';
+import { createToolDiscoveryClient } from '../utils/mcp-pagination';
 
 export interface MCPConfig {
   /** Transport configuration */
@@ -159,7 +159,7 @@ async function createNativeMCPClient(config: MCPConfig): Promise<MCPClient> {
   const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
   const transport = await createNativeTransport(config.transport);
 
-  const client = new Client({
+  const client = createToolDiscoveryClient(Client, {
     name: config.name ?? 'praisonai-ts-mcp',
     version: config.version ?? '1.0.0',
   });
@@ -176,9 +176,9 @@ async function createNativeMCPClient(config: MCPConfig): Promise<MCPClient> {
 
   return {
     tools: async () => {
-      const list = await listAllTools<any>(params => client.listTools(params));
+      const { tools: list } = await client.listTools();
       const out: Record<string, MCPTool> = {};
-      for (const tool of list) {
+      for (const tool of list ?? []) {
         out[tool.name] = wrapTool(tool);
       }
       return out;

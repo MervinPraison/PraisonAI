@@ -196,15 +196,10 @@ export class MCPClient {
                 const stdioClient = this.transport.client;
                 // The SDK negotiates and sends notifications/initialized itself.
                 try {
-                    await this.discoverTools();
+                    await this.discoverTools(true);
                 } catch (error) {
-                    this.session.tools = [];
-                    const { ErrorCode } = await import('@modelcontextprotocol/sdk/types.js');
-                    if ((error as { code?: number })?.code === ErrorCode.RequestTimeout) {
-                        await stdioClient.close();
-                        throw error;
-                    }
-                    // Servers without tool support may still provide resources/prompts.
+                    await stdioClient.close();
+                    throw error;
                 }
                 if (!stdioClient.transport) {
                     throw new Error('MCP stdio connection closed during initialization');
@@ -403,20 +398,23 @@ export class MCPClient {
         return this.transport.send(method, params);
     }
 
-    private async discoverTools(): Promise<void> {
-        this.session.tools = await listAllTools<MCPTool>(params => this.rpc('tools/list', params ?? {}));
+    private async discoverTools(throwOnInitialTimeout = false): Promise<void> {
+        const page = await this.rpc('tools/list', {}).catch(async error => {
+            if (throwOnInitialTimeout) {
+                const { ErrorCode } = await import('@modelcontextprotocol/sdk/types.js');
+                if (error?.code === ErrorCode.RequestTimeout) throw error;
+            }
+            // A server without tools may still provide resources or prompts.
+            return { tools: [] };
+        });
+        this.session.tools = await listAllTools<MCPTool>(page, cursor => this.rpc('tools/list', { cursor }));
     }
 
     /**
      * Refresh tools list from server
      */
     async refreshTools(): Promise<void> {
-        try {
-            await this.discoverTools();
-        } catch {
-            // Server may not support tools
-            this.session.tools = [];
-        }
+        await this.discoverTools();
     }
 
     /**

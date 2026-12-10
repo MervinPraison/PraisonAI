@@ -2,7 +2,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 import { MCPTool, MCPToolInfo, MCP as SSEMCP } from './mcpSse';
 import { HTTPStreamingTransport, MCPHttpStreaming } from './mcpHttpStreaming';
-import { listAllTools } from '../utils/mcp-pagination';
+import { createToolDiscoveryClient } from '../utils/mcp-pagination';
 
 export type TransportType = 'auto' | 'sse' | 'http-streaming';
 
@@ -40,7 +40,7 @@ export class MCP implements Iterable<MCPTool> {
     }
     
     try {
-      this.client = new Client({ name: 'praisonai-ts-mcp', version: '1.0.0' });
+      this.client = createToolDiscoveryClient(Client, { name: 'praisonai-ts-mcp', version: '1.0.0' });
       
       // Create transport based on selection
       let transport;
@@ -53,8 +53,7 @@ export class MCP implements Iterable<MCPTool> {
       }
       
       await this.client.connect(transport);
-      const client = this.client;
-      const tools = await listAllTools<any>(params => client.listTools(params));
+      const { tools } = await this.client.listTools();
       this.tools = tools.map((t: any) => new MCPTool({
         name: t.name,
         description: t.description,
