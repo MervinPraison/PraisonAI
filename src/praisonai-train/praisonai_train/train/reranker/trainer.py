@@ -177,7 +177,7 @@ def retrieved_samples(cfg: Mapping) -> List[Dict]:
         raise ValueError(f"eval_top_k must be 1 or more (got {top_k}).")
     try:
         from sentence_transformers import SentenceTransformer, util
-    except (ImportError, AttributeError) as exc:  # AttributeError: torch skew
+    except (ImportError, AttributeError, RuntimeError) as exc:
         raise common.missing_dependency("sentence_transformers", INSTALL_HINT, exc) from exc
     retriever = SentenceTransformer(cfg["eval_retriever"])
     ids, qids = list(corpus), list(queries)
@@ -217,7 +217,7 @@ class RerankerTrainer:
         cfg = self.config
         try:
             from sentence_transformers import CrossEncoder
-        except (ImportError, AttributeError) as exc:  # AttributeError: torch skew
+        except (ImportError, AttributeError, RuntimeError) as exc:
             raise common.missing_dependency("sentence_transformers", INSTALL_HINT, exc) from exc
         model = CrossEncoder(cfg["model_name"], num_labels=1,
                              max_length=int(cfg["max_seq_length"]),
@@ -316,7 +316,7 @@ class RerankerTrainer:
         try:
             from sentence_transformers.cross_encoder import (CrossEncoderTrainer,
                                                              CrossEncoderTrainingArguments)
-        except (ImportError, AttributeError) as exc:  # AttributeError: torch skew
+        except (ImportError, AttributeError, RuntimeError) as exc:
             raise common.missing_dependency("sentence_transformers", INSTALL_HINT, exc) from exc
         cfg = self.config
         tl = common.open_timeline(cfg)

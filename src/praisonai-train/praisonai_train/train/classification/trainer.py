@@ -214,8 +214,8 @@ class ClassificationTrainer:
                 raise ValueError("The classes are unknown: call load_dataset first or set labels.")
             self.labels = [str(n) for n in cfg["labels"]]
         try:
-            from transformers import set_seed, Trainer  # noqa: F401  (fail early on torch skew)
-        except (ImportError, AttributeError) as exc:  # AttributeError: torch skew
+            from transformers import set_seed
+        except (ImportError, AttributeError, RuntimeError) as exc:
             raise common.missing_dependency("transformers", INSTALL_HINT, exc) from exc
         task = {"num_labels": len(self.labels),
                 "id2label": dict(enumerate(self.labels)),
@@ -233,7 +233,10 @@ class ClassificationTrainer:
             kw.update(passthrough_kwargs(cfg, FastModel.from_pretrained, "model_kwargs", kw))
             model, tok = FastModel.from_pretrained(**kw)
         else:
-            from transformers import AutoModelForSequenceClassification, AutoTokenizer
+            try:
+                from transformers import AutoModelForSequenceClassification, AutoTokenizer
+            except (ImportError, AttributeError, RuntimeError) as exc:
+                raise common.missing_dependency("transformers", INSTALL_HINT, exc) from exc
             tok = AutoTokenizer.from_pretrained(cfg["model_name"])
             model = AutoModelForSequenceClassification.from_pretrained(
                 cfg["model_name"], **task, **dict(cfg.get("model_kwargs") or {}))
@@ -299,7 +302,10 @@ class ClassificationTrainer:
     def train(self):
         """Run the timeline (see ``timeline.py``): a rerun of the same config
         continues where it stopped, training from its last checkpoint."""
-        from transformers import DataCollatorWithPadding, Trainer, TrainingArguments
+        try:
+            from transformers import DataCollatorWithPadding, Trainer, TrainingArguments
+        except (ImportError, AttributeError, RuntimeError) as exc:
+            raise common.missing_dependency("transformers", INSTALL_HINT, exc) from exc
         from praisonai_train.train.llm.model_compat import accepted_params, warmup_kwargs
         cfg = self.config
         tl = common.open_timeline(cfg)

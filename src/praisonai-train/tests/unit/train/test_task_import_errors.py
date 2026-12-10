@@ -24,7 +24,9 @@ def test_installed_but_broken_names_the_cause_and_torch(monkeypatch):
     assert "installed but failed to import" in msg
     assert "register_constant" in msg
     assert "2.6.0+cu124" in msg
-    assert "venv-tasks/bin/pip install 'x[classification]'" in msg
+    assert "separate virtual environment" in msg
+    assert "pip install 'x[classification]'" in msg
+    assert "usual cause" not in msg
     assert "is needed" not in msg
 
 
@@ -43,3 +45,30 @@ def test_reranker_load_model_reports_skew(monkeypatch):
     t = rr.RerankerTrainer(config={"model_name": "m", "dataset": "d"})
     with pytest.raises(RuntimeError, match="installed but failed to import"):
         t.load_model()
+
+
+@pytest.mark.parametrize(("package", "trainer_name", "dependency"), [
+    ("classification", "ClassificationTrainer", "transformers"),
+    ("embedding", "EmbeddingTrainer", "sentence_transformers"),
+    ("reranker", "RerankerTrainer", "sentence_transformers"),
+])
+def test_task_training_reports_dependency_import_failures(
+    monkeypatch, package, trainer_name, dependency
+):
+    trainer_module = __import__(
+        f"praisonai_train.train.{package}.trainer", fromlist=[trainer_name]
+    )
+    trainer = getattr(trainer_module, trainer_name)(
+        config={"model_name": "m", "dataset": "d"}
+    )
+    real_import = builtins.__import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == dependency or name.startswith(f"{dependency}."):
+            raise RuntimeError("dependency initialization failed")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    with pytest.raises(RuntimeError, match="installed but failed to import"):
+        trainer.train()

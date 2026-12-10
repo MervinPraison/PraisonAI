@@ -25,8 +25,7 @@ HEAD_NAMES = frozenset({"lm_head", "score", "classifier", "proj_out"})
 
 
 def missing_dependency(module: str, hint: str, exc: BaseException) -> RuntimeError:
-    """The error for a failed import of ``module``: missing, or installed but
-    broken (usually transformers/torchao needing a newer torch than a pinned one)."""
+    """Report a missing dependency or the actual failure of an installed one."""
     import importlib.util
     from importlib import metadata
 
@@ -43,9 +42,8 @@ def missing_dependency(module: str, hint: str, exc: BaseException) -> RuntimeErr
         torch = "not installed"
     return RuntimeError(
         f"{name} is installed but failed to import ({type(exc).__name__}: {exc}). "
-        f"Its dependencies do not match the installed torch ({torch}); a torch pin for "
-        f"LLM training is the usual cause. Use a separate virtualenv without the pin: "
-        f"python -m venv venv-tasks && venv-tasks/bin/{hint}")
+        f"Installed torch: {torch}. If this environment pins dependencies for LLM "
+        f"training, activate a separate virtual environment and run: {hint}")
 
 
 def read_config(config_path: str, config: Optional[Mapping], defaults: Mapping,
