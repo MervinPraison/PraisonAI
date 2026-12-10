@@ -24,15 +24,62 @@ describe('gpt-6-luna metadata', () => {
     expect(getOutputReserve('gpt-4o-mini')).toBe(16384);
   });
 
-  it('registers gpt-6-luna pricing in USD per 1K tokens in cost-tracker.ts', () => {
+  it('registers active Anthropic and Gemini limits and output reserves in context/policy.ts', () => {
+    expect(MODEL_LIMITS['claude-sonnet-5-5']).toBe(1000000);
+    expect(MODEL_LIMITS['claude-opus-5-5']).toBe(1000000);
+    expect(MODEL_LIMITS['claude-haiku-4-5']).toBe(200000);
+    expect(MODEL_LIMITS['gemini-3.8-flash']).toBe(1048576);
+    expect(MODEL_LIMITS['gemini-3.5-flash-lite']).toBe(1048576);
+
+    expect(getModelLimit('claude-sonnet-5-5')).toBe(1000000);
+    expect(getModelLimit('anthropic/claude-opus-5-5')).toBe(1000000);
+    expect(getModelLimit('claude-haiku-4-5')).toBe(200000);
+    expect(getModelLimit('gemini-3.8-flash')).toBe(1048576);
+    expect(getModelLimit('google/gemini-3.5-flash-lite')).toBe(1048576);
+
+    expect(OUTPUT_RESERVES['claude-sonnet-5']).toBe(32768);
+    expect(OUTPUT_RESERVES['claude-opus-5']).toBe(32768);
+    expect(OUTPUT_RESERVES['claude-haiku-4-5']).toBe(16384);
+    expect(getOutputReserve('claude-sonnet-5-5')).toBe(32768);
+    expect(getOutputReserve('claude-opus-5-5')).toBe(32768);
+    expect(getOutputReserve('claude-haiku-4-5')).toBe(16384);
+    expect(getOutputReserve('claude-3-5-sonnet')).toBe(8192);
+  });
+
+  it('registers gpt-6-luna, Anthropic, and Gemini pricing in USD per 1K tokens in cost-tracker.ts', () => {
     expect(MODEL_PRICING['gpt-6-luna']).toEqual({
       inputCostPer1k: 0.0001,
       outputCostPer1k: 0.0005,
+    });
+    expect(MODEL_PRICING['claude-sonnet-5-5']).toEqual({
+      inputCostPer1k: 0.002,
+      outputCostPer1k: 0.01,
+    });
+    expect(MODEL_PRICING['claude-opus-5-5']).toEqual({
+      inputCostPer1k: 0.004,
+      outputCostPer1k: 0.02,
+    });
+    expect(MODEL_PRICING['claude-haiku-4-5']).toEqual({
+      inputCostPer1k: 0.001,
+      outputCostPer1k: 0.005,
+    });
+    expect(MODEL_PRICING['gemini-3.8-flash']).toEqual({
+      inputCostPer1k: 0.00075,
+      outputCostPer1k: 0.00375,
+    });
+    expect(MODEL_PRICING['gemini-3.5-flash-lite']).toEqual({
+      inputCostPer1k: 0.0003,
+      outputCostPer1k: 0.0025,
     });
     const tracker = new CostTracker();
     // $0.10 per 1M input + $0.50 per 1M output = $0.60
     expect(tracker.calculateCost('gpt-6-luna', 1_000_000, 1_000_000)).toBeCloseTo(0.6, 8);
     expect(tracker.calculateCost('openai/gpt-6-luna', 1_000_000, 1_000_000)).toBeCloseTo(0.6, 8);
+    expect(tracker.calculateCost('claude-sonnet-5-5', 1_000_000, 1_000_000)).toBeCloseTo(12, 8);
+    expect(tracker.calculateCost('claude-opus-5-5', 1_000_000, 1_000_000)).toBeCloseTo(24, 8);
+    expect(tracker.calculateCost('claude-haiku-4-5', 1_000_000, 1_000_000)).toBeCloseTo(6, 8);
+    expect(tracker.calculateCost('gemini-3.8-flash', 1_000_000, 1_000_000)).toBeCloseTo(4.5, 8);
+    expect(tracker.calculateCost('gemini-3.5-flash-lite', 1_000_000, 1_000_000)).toBeCloseTo(2.8, 8);
   });
 
   it('includes gpt-6-luna in OpenAI provider models while preserving gpt-4o at index 0', async () => {

@@ -48,6 +48,9 @@ export const MODEL_PRICING: Record<string, ModelPricing> = {
   'o1-preview': { inputCostPer1k: 0.015, outputCostPer1k: 0.06 },
   
   // Anthropic
+  'claude-sonnet-5-5': { inputCostPer1k: 0.002, outputCostPer1k: 0.01 },
+  'claude-opus-5-5': { inputCostPer1k: 0.004, outputCostPer1k: 0.02 },
+  'claude-haiku-4-5': { inputCostPer1k: 0.001, outputCostPer1k: 0.005 },
   'claude-3-5-sonnet-20241022': { inputCostPer1k: 0.003, outputCostPer1k: 0.015 },
   'claude-3-5-haiku-20241022': { inputCostPer1k: 0.001, outputCostPer1k: 0.005 },
   'claude-3-opus-20240229': { inputCostPer1k: 0.015, outputCostPer1k: 0.075 },
@@ -55,6 +58,8 @@ export const MODEL_PRICING: Record<string, ModelPricing> = {
   'claude-3-haiku-20240307': { inputCostPer1k: 0.00025, outputCostPer1k: 0.00125 },
   
   // Google
+  'gemini-3.8-flash': { inputCostPer1k: 0.00075, outputCostPer1k: 0.00375 },
+  'gemini-3.5-flash-lite': { inputCostPer1k: 0.0003, outputCostPer1k: 0.0025 },
   'gemini-2.0-flash': { inputCostPer1k: 0.0001, outputCostPer1k: 0.0004 },
   'gemini-1.5-pro': { inputCostPer1k: 0.00125, outputCostPer1k: 0.005 },
   'gemini-1.5-flash': { inputCostPer1k: 0.000075, outputCostPer1k: 0.0003 },
