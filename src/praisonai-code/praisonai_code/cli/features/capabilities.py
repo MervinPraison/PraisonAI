@@ -141,7 +141,7 @@ class CapabilitiesHandler:
         """Handle: praisonai images generate <prompt> [options]"""
         parser = argparse.ArgumentParser(prog="praisonai images generate")
         parser.add_argument("prompt", help="Text description of the image")
-        parser.add_argument("--model", "-m", default="dall-e-3", help="Model to use")
+        parser.add_argument("--model", "-m", default="gpt-image-2.5-flare", help="Model to use")
         parser.add_argument("--size", "-s", default="1024x1024", help="Image size")
         parser.add_argument("--quality", "-q", default="standard", choices=["standard", "hd"])
         parser.add_argument("--output", "-o", default="output.png", help="Output file path")
@@ -979,7 +979,7 @@ class CapabilitiesHandler:
         """Handle realtime subcommands."""
         parser = argparse.ArgumentParser(prog="praisonai realtime")
         parser.add_argument("action", choices=["connect", "info"], help="Action")
-        parser.add_argument("--model", "-m", default="gpt-realtime", help="Model")
+        parser.add_argument("--model", "-m", default="gpt-realtime-2.1", help="Model")
         
         try:
             parsed = parser.parse_args(unknown_args)

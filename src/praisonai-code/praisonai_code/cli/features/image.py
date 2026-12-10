@@ -24,9 +24,10 @@ SUPPORTED_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.svg'
 DEFAULT_VISION_MODEL = "gpt-4o"
 
 # Default image generation models
-DEFAULT_IMAGE_GEN_MODEL = "dall-e-3"
+DEFAULT_IMAGE_GEN_MODEL = "gpt-image-2.5-flare"
 SUPPORTED_IMAGE_GEN_MODELS = [
-    'gpt-image-1', 'gpt-image-1-mini', 'gpt-image-1.5', 
+    'gpt-image-2.5-flare', 'gpt-image-2.6-flare', 'gpt-image-2.6-sunburst',
+    'gpt-image-1', 'gpt-image-1-mini', 'gpt-image-1.5',
     'chatgpt-image-latest', 'dall-e-2', 'dall-e-3'
 ]
 
