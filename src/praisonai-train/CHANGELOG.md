@@ -6,6 +6,9 @@
 - QAT: `qat_scheme` (`int4`, `int8`, `int8-int4`, `phone-deployment`, `cactus`, `fp8-int4`, `fp8-fp8`, `nvfp4`, `mxfp8`) is checked when the config loads, and with LoRA it now goes to `get_peft_model` (Unsloth refuses it on `from_pretrained` unless `full_finetuning` is on). `torchao_save_dir: DIR` writes the torchao checkpoint after training (`DIR-torchao` for LoRA models); `praisonai-train export torchao --model-dir D --qat-scheme S` does it for an already-trained adapter.
 - `praisonai-train export lmstudio --gguf FILE [--publisher praisonai] [--name N] [--models-dir D] [--force]` places a GGUF at `~/.lmstudio/models/<publisher>/<name>/<file>.gguf` (uses `lms import --copy` when `lms` is installed). It will not overwrite without `--force`.
 
+### Changes
+- A compressed `save_method` (`fp8`, `mxfp4`, `nvfp4`, `mxfp8`) checks that `llmcompressor` imports before training starts. Before, unsloth installed it after training, and on transformers > 5.10.1 or torch > 2.12 it picked an old build that failed on import, so the merge failed after the whole run.
+
 ## 0.2.16 (10 Dec 2026)
 
 ### Changes
