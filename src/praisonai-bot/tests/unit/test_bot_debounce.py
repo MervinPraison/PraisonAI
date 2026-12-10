@@ -126,7 +126,7 @@ class TestInboundDebouncer:
             assert all(not task.done() for task in tasks)
             now += delay
             flush(key)
-            results = await asyncio.gather(*tasks)
+            results = await asyncio.wait_for(asyncio.gather(*tasks), timeout=1.0)
             assert results[:-1] == [None] * 5
             assert results[-1].final == "m0\nm1\nm2\nm3\nm4\nm5"
         finally:
