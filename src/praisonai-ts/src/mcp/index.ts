@@ -195,12 +195,7 @@ export class MCPClient {
             if (this.transport.type === 'stdio') {
                 const stdioClient = this.transport.client;
                 // The SDK negotiates and sends notifications/initialized itself.
-                try {
-                    await this.discoverTools(true);
-                } catch (error) {
-                    await stdioClient.close();
-                    throw error;
-                }
+                await this.discoverTools(true);
                 if (!stdioClient.transport) {
                     throw new Error('MCP stdio connection closed during initialization');
                 }
@@ -213,7 +208,7 @@ export class MCPClient {
                 console.log(`[MCP] Connected to ${this.session.serverInfo?.name ?? 'server'}`);
             }
         } catch (error) {
-            this.session.connected = false;
+            if (generation === this.disconnectGeneration) await this.disconnect();
             throw error;
         }
     }

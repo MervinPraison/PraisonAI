@@ -67,6 +67,24 @@ describe('MCP tools/list pagination', () => {
     expect(client.getSession().tools.map(tool => tool.name)).toEqual(['a', 'b', 'c']);
   });
 
+  it('closes the transport when initial pagination fails', async () => {
+    const client = new MCPClient({ transport: 'websocket' });
+    const close = jest.fn();
+    Object.assign(client, {
+      connectWebSocket: async () => {
+        const send = async (method: string, params?: Request['params']) => {
+          if (method === 'initialize') return { serverInfo: { name: 'test' } };
+          if (params?.cursor) throw new Error('page fetch failed');
+          return readPage({ method, params });
+        };
+        Object.assign(client, { transport: { type: 'websocket', ws: { close }, send } });
+      },
+    });
+    await expect(client.connect()).rejects.toThrow('page fetch failed');
+    expect(client.isConnected()).toBe(false);
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
   it('stops when the server repeats a cursor', async () => {
     const request = jest.spyOn(Client.prototype, 'request')
       .mockResolvedValue({ tools: [], nextCursor: 'same' });
