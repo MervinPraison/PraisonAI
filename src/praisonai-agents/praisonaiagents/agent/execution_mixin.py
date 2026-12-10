@@ -353,8 +353,9 @@ class ExecutionMixin:
             result = await self._astart_with_planning(prompt, **kwargs)
         else:
             result = await self.achat(prompt, **kwargs)
-        # Same as run()/start(): auto-save, off the event loop
-        await asyncio.to_thread(self._auto_save_session)
+        # Managed backends save inside their delegation path.
+        if self.auto_save and getattr(self, "backend", None) is None and not self._is_ephemeral():
+            await asyncio.to_thread(self._auto_save_session)
         return result
 
     @staticmethod
