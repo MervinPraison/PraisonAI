@@ -321,3 +321,113 @@ def test_normalize_litellm_params_matches_chat_params_for_luna():
         comparable = {k: v for k, v in litellm_out.items() if k != "allowed_openai_params"}
         assert comparable == chat_out
 
+
+def test_model_router_includes_gpt6_luna_and_router_agent_initializes_fallback(monkeypatch):
+    import types
+
+    from praisonaiagents.agent.router_agent import RouterAgent
+    from praisonaiagents.llm import TokenUsage
+
+    monkeypatch.delenv("OPENAI_MODEL_NAME", raising=False)
+
+    router = ModelRouter()
+    luna_profile = router.get_model_info(DEFAULT_MODEL)
+    assert luna_profile is not None
+    assert luna_profile.name == "gpt-6-luna"
+    assert luna_profile.cost_per_1k_tokens == 0.0003
+    assert {"text", "vision", "function-calling"}.issubset(set(luna_profile.capabilities))
+
+    # Even when models omits the fallback model, RouterAgent initializes both its
+    # LLM instance and usage stats entry so fallback retries succeed.
+    agent = RouterAgent(instructions="route", models=["claude-sonnet-5-5"])
+    assert agent.fallback_model == DEFAULT_MODEL
+    assert DEFAULT_MODEL in agent._llm_instances
+    assert DEFAULT_MODEL in agent.model_usage_stats
+
+    def _failing_response(**kwargs):
+        raise RuntimeError("primary failed")
+
+    def _fallback_response(**kwargs):
+        return ("fallback ok", TokenUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15))
+
+    agent._llm_instances["claude-sonnet-5-5"] = types.SimpleNamespace(get_response=_failing_response)
+    agent._llm_instances[DEFAULT_MODEL] = types.SimpleNamespace(get_response=_fallback_response)
+
+    result = agent._execute_with_model("claude-sonnet-5-5", "hello")
+    assert result == "fallback ok"
+    assert agent.model_usage_stats[DEFAULT_MODEL]["calls"] == 1
+    assert agent.model_usage_stats[DEFAULT_MODEL]["tokens"] == 15
+
+
+def test_code_agent_normalizes_completion_kwargs_for_gpt6_luna(monkeypatch):
+    import asyncio
+    import sys
+    import types
+
+    from praisonaiagents.agent.code_agent import CodeAgent
+
+    calls = []
+
+    def _fake_completion(**kwargs):
+        calls.append(kwargs)
+        msg = types.SimpleNamespace(content="def f(): return 1")
+        return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg)])
+
+    async def _fake_acompletion(**kwargs):
+        calls.append(kwargs)
+        msg = types.SimpleNamespace(content="def af(): return 2")
+        return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg)])
+
+    monkeypatch.setitem(
+        sys.modules,
+        "litellm",
+        types.SimpleNamespace(completion=_fake_completion, acompletion=_fake_acompletion),
+    )
+
+    agent = CodeAgent(verbose=False)
+    assert agent.llm == "gpt-6-luna"
+
+    assert agent.generate("write f", temperature=0.3, max_tokens=256) == "def f(): return 1"
+    assert agent.review("x = 1", temperature=0.3, max_tokens=128) == "def f(): return 1"
+    assert asyncio.run(agent.agenerate("write af", temperature=0.3, max_tokens=256)) == "def af(): return 2"
+
+    assert len(calls) == 3
+    for idx, captured in enumerate(calls):
+        assert captured["model"] == "gpt-6-luna"
+        assert captured["temperature"] == 0.3
+        assert captured["reasoning_effort"] == "none"
+        assert "reasoning_effort" in captured["allowed_openai_params"]
+        assert "max_tokens" not in captured
+        assert captured["max_completion_tokens"] == (128 if idx == 1 else 256)
+
+
+def test_media_evaluator_evaluate_image_uses_multimodal_default_when_env_is_text_only(monkeypatch):
+    import sys
+    import types
+
+    from praisonaiagents.eval.media import MediaEvaluator
+
+    calls = []
+
+    def _fake_completion(**kwargs):
+        calls.append(kwargs)
+        msg = types.SimpleNamespace(content="SCORE: 9\nREASONING: crisp image")
+        return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg)])
+
+    monkeypatch.setenv("OPENAI_MODEL_NAME", "llama3.2")
+    monkeypatch.setitem(sys.modules, "litellm", types.SimpleNamespace(completion=_fake_completion))
+
+    evaluator = MediaEvaluator(criteria="clear image")
+    assert evaluator.model == "llama3.2"
+    res = evaluator._evaluate_image("https://example.com/img.png")
+    assert res.passed is True
+    assert calls[0]["model"] == DEFAULT_MODEL
+    assert calls[0]["max_completion_tokens"] == 200
+    assert "max_tokens" not in calls[0]
+
+    # Explicit multimodal model argument is still honored
+    explicit = MediaEvaluator(model="gemini/gemini-3.8-flash", criteria="clear image")
+    explicit._evaluate_image("https://example.com/img.png")
+    assert calls[1]["model"] == "gemini/gemini-3.8-flash"
+
+

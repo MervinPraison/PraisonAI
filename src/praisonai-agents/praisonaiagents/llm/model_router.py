@@ -49,6 +49,15 @@ class ModelRouter:
     DEFAULT_MODELS = [
         # Lightweight/cheap models for simple tasks
         ModelProfile(
+            name="gpt-6-luna",
+            provider="openai",
+            complexity_range=(TaskComplexity.SIMPLE, TaskComplexity.MODERATE),
+            cost_per_1k_tokens=0.0003,  # Average of $0.0001 input, $0.0005 output ($0.10/$0.50 per 1M)
+            strengths=["speed", "cost-effective", "multimodal", "basic-reasoning"],
+            capabilities=["text", "vision", "function-calling"],
+            context_window=1000000
+        ),
+        ModelProfile(
             name="gpt-4o-mini",
             provider="openai",
             complexity_range=(TaskComplexity.SIMPLE, TaskComplexity.MODERATE),

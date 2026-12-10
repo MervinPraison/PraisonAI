@@ -132,6 +132,21 @@ class CodeAgent:
         """Log message if verbose."""
         if self.verbose and self.console:
             self.console.print(f"[{style}]{message}[/{style}]" if style else message)
+
+    def _prepare_completion_params(
+        self,
+        messages: List[Dict[str, str]],
+        kwargs: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Build and normalize litellm completion kwargs for the target model."""
+        from ..eval.grader import _normalize_litellm_params
+
+        params: Dict[str, Any] = {
+            "model": kwargs.get("model") or self.llm,
+            "messages": messages,
+            **{k: v for k, v in kwargs.items() if k != "model"},
+        }
+        return _normalize_litellm_params(params)
     
     # =========================================================================
     # Code Generation Methods
@@ -164,9 +179,7 @@ Follow best practices and coding standards."""
         ]
         
         response = self.litellm.completion(
-            model=kwargs.get("model", self.llm),
-            messages=messages,
-            **{k: v for k, v in kwargs.items() if k != "model"}
+            **self._prepare_completion_params(messages, kwargs)
         )
         if not response.choices or response.choices[0].message is None:
             raise ValueError("LLM returned empty or filtered response")
@@ -205,9 +218,7 @@ Follow best practices and coding standards."""
         ]
         
         response = await self.litellm.acompletion(
-            model=kwargs.get("model", self.llm),
-            messages=messages,
-            **{k: v for k, v in kwargs.items() if k != "model"}
+            **self._prepare_completion_params(messages, kwargs)
         )
         if not response.choices or response.choices[0].message is None:
             raise ValueError("LLM returned empty or filtered response")
@@ -327,9 +338,7 @@ Provide clear, actionable feedback."""
         ]
         
         response = self.litellm.completion(
-            model=kwargs.get("model", self.llm),
-            messages=messages,
-            **{k: v for k, v in kwargs.items() if k != "model"}
+            **self._prepare_completion_params(messages, kwargs)
         )
         
         if not response.choices or response.choices[0].message is None:
@@ -369,9 +378,7 @@ Include:
         ]
         
         response = self.litellm.completion(
-            model=kwargs.get("model", self.llm),
-            messages=messages,
-            **{k: v for k, v in kwargs.items() if k != "model"}
+            **self._prepare_completion_params(messages, kwargs)
         )
         
         if not response.choices or response.choices[0].message is None:
@@ -417,9 +424,7 @@ Only output the refactored code."""
         ]
         
         response = self.litellm.completion(
-            model=kwargs.get("model", self.llm),
-            messages=messages,
-            **{k: v for k, v in kwargs.items() if k != "model"}
+            **self._prepare_completion_params(messages, kwargs)
         )
         
         if not response.choices or response.choices[0].message is None:
@@ -463,9 +468,7 @@ Ensure the fix:
         ]
         
         response = self.litellm.completion(
-            model=kwargs.get("model", self.llm),
-            messages=messages,
-            **{k: v for k, v in kwargs.items() if k != "model"}
+            **self._prepare_completion_params(messages, kwargs)
         )
         
         if not response.choices or response.choices[0].message is None:

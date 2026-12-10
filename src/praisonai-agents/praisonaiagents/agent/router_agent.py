@@ -72,13 +72,15 @@ class RouterAgent(Agent):
         # Initialize parent Agent class
         super().__init__(**kwargs)
         
-        # Initialize LLM instances for each model
+        # Track usage statistics
+        self.model_usage_stats = {
+            model: {'calls': 0, 'tokens': 0, 'cost': 0.0}
+            for model in self.available_models
+        }
+
+        # Initialize LLM instances for each model (including fallback_model)
         self._llm_instances: Dict[str, LLM] = {}
         self._initialize_llm_instances()
-        
-        # Track usage statistics
-        self.model_usage_stats = {model: {'calls': 0, 'tokens': 0, 'cost': 0.0} 
-                                  for model in self.available_models}
     
     def _process_models_config(self, models: Optional[Union[List[str], Dict[str, Any]]]) -> Dict[str, Any]:
         """Process the models configuration into a standardized format."""
@@ -94,11 +96,21 @@ class RouterAgent(Agent):
         return models
     
     def _initialize_llm_instances(self):
-        """Initialize LLM instances for each available model."""
+        """Initialize LLM instances for each available model and fallback model."""
         base_url = self._base_url
         api_key = self._api_key
-        
-        for model_name, config in self.available_models.items():
+
+        models_to_init = list(self.available_models.items())
+        if self.fallback_model and self.fallback_model not in self.available_models:
+            models_to_init.append((self.fallback_model, {}))
+
+        for model_name, config in models_to_init:
+            if hasattr(self, 'model_usage_stats'):
+                self.model_usage_stats.setdefault(
+                    model_name, {'calls': 0, 'tokens': 0, 'cost': 0.0}
+                )
+            if model_name in self._llm_instances:
+                continue
             try:
                 # Merge base configuration with model-specific config
                 llm_config = {
@@ -239,14 +251,17 @@ class RouterAgent(Agent):
                 token_usage = TokenUsage()
             
             # Update usage statistics
-            self.model_usage_stats[model_name]['calls'] += 1
-            self.model_usage_stats[model_name]['tokens'] += token_usage.total_tokens
+            stats = self.model_usage_stats.setdefault(
+                model_name, {'calls': 0, 'tokens': 0, 'cost': 0.0}
+            )
+            stats['calls'] += 1
+            stats['tokens'] += token_usage.total_tokens
             
             # Calculate and store cost estimate
             model_info = self.model_router.get_model_info(model_name)
             if model_info and token_usage.total_tokens > 0:
                 cost = self.model_router.estimate_cost(model_name, token_usage.total_tokens)
-                self.model_usage_stats[model_name]['cost'] += cost
+                stats['cost'] += cost
             
             # Emit token usage via trace system for observability
             try:

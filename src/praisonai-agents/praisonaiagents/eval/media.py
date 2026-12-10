@@ -81,6 +81,7 @@ class MediaEvaluator(BaseEvaluator):
         self.expected_text = expected_text
         self.expected_content = expected_content
         self.min_file_size = min_file_size
+        self._explicit_model = model
         self.model = model or os.getenv("OPENAI_MODEL_NAME", DEFAULT_MODEL)
     
     def _detect_media_type(self, output: Any) -> str:
@@ -230,7 +231,7 @@ class MediaEvaluator(BaseEvaluator):
                 
                 response = litellm.completion(
                     **_normalize_litellm_params({
-                        "model": self.model,  # Multimodal model
+                        "model": getattr(self, "_explicit_model", None) or DEFAULT_MODEL,  # Multimodal model
                         "messages": [
                             {
                                 "role": "user",
