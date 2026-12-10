@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import contextlib
 import ipaddress
+import logging
 import os
 import socket
 import urllib.parse
 from typing import FrozenSet, Optional, Set
 
 from ..errors import PraisonAIError
+
+logger = logging.getLogger(__name__)
 
 
 def _env_allowlist() -> Set[str]:
@@ -114,6 +117,25 @@ def _pin(url: str, allowlist: FrozenSet[str], allow_local: Optional[bool]):
     return target, parts.netloc.rpartition("@")[2], host
 
 
+def _release_secrets(text, host: str):
+    """Swap credential sentinels in *text* for real secrets, only for an allowed *host*.
+
+    Fails closed: with no egress guard installed, or when the guard refuses,
+    the request is not sent. Text without a sentinel is returned unchanged.
+    """
+    from ..secrets import _SENTINEL_PREFIX, _sentinel_refs_in, desentinelize, get_egress_guard
+
+    refs = _sentinel_refs_in(text)
+    if not refs:
+        return text
+    guard = get_egress_guard()
+    if guard is None or _SENTINEL_PREFIX in (host or "") or not all(
+            guard.allow_egress(host, ref) for ref in refs.values()):
+        logger.warning("Credential egress refused: host %r is not allowlisted", host)
+        raise UnsafeURLError(f"Credential egress to {host!r} refused: host not allowlisted")
+    return desentinelize(text)
+
+
 @contextlib.contextmanager
 def safe_stream(url: str, *, method: str = "GET", headers: Optional[dict] = None, allowlist: FrozenSet[str] = frozenset(),
                 allow_local: Optional[bool] = None, max_redirects: int = 5, **kwargs):
@@ -129,10 +151,16 @@ def safe_stream(url: str, *, method: str = "GET", headers: Optional[dict] = None
     headers = dict(headers or {})
     for _ in range(max_redirects + 1):
         target, authority, host = _pin(url, allowlist, allow_local)
+        # Secrets go on the wire only here, per hop, after the host check.
+        target = _release_secrets(target, host)
+        wire = {k: _release_secrets(v, host) if isinstance(v, str) else v for k, v in headers.items()}
         with httpx.Client(follow_redirects=False, **client_kw) as client:
-            request = client.build_request(method, target, headers={**headers, "Host": authority},
+            request = client.build_request(method, target, headers={**wire, "Host": authority},
                                            extensions={"sni_hostname": host}, **kwargs)
             response = client.send(request, stream=True)
+            for k, v in headers.items():  # keep plaintext out of response.request
+                if wire[k] is not v:
+                    request.headers[k] = v
             try:
                 location = response.headers.get("location")
                 if not (response.is_redirect and location and method in ("GET", "HEAD")):

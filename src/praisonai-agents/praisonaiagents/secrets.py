@@ -49,6 +49,9 @@ __all__ = [
     "desentinelize",
     "has_sentinel",
     "EgressGuardProtocol",
+    "HostAllowlistEgressGuard",
+    "set_egress_guard",
+    "get_egress_guard",
 ]
 
 logger = logging.getLogger(__name__)
@@ -407,6 +410,7 @@ class OutboundRedactor(Protocol):
 _SENTINEL_PREFIX = "oc-sent-"
 _sentinel_to_secret: Dict[str, str] = {}
 _secret_to_sentinel: Dict[str, str] = {}
+_sentinel_refs: Dict[str, "SecretRef"] = {}
 _sentinel_lock = threading.Lock()
 _sentinel_re = None
 
@@ -426,8 +430,11 @@ def _get_sentinel_re():
     return _sentinel_re
 
 
-def sentinelize(secret: str) -> str:
+def sentinelize(secret: str, ref: Optional[SecretRef] = None) -> str:
     """Return an opaque sentinel token standing in for ``secret``.
+
+    ``ref`` (optional) records which :class:`SecretRef` the token stands for,
+    so the egress guard can make a per-credential decision.
 
     The model only ever sees the returned token; the plaintext is held in a
     per-process map and never placed in prompts, tool arguments, transcripts or
@@ -443,16 +450,26 @@ def sentinelize(secret: str) -> str:
     if not secret or not isinstance(secret, str):
         return secret
     with _sentinel_lock:
-        existing = _secret_to_sentinel.get(secret)
-        if existing is not None:
-            return existing
-        import secrets as _stdlib_secrets
+        token = _secret_to_sentinel.get(secret)
+        if token is None:
+            import secrets as _stdlib_secrets
 
-        token = f"{_SENTINEL_PREFIX}{_stdlib_secrets.token_hex(16)}"
-        _sentinel_to_secret[token] = secret
-        _secret_to_sentinel[secret] = token
+            token = f"{_SENTINEL_PREFIX}{_stdlib_secrets.token_hex(16)}"
+            _sentinel_to_secret[token] = secret
+            _secret_to_sentinel[secret] = token
+        if ref is not None:
+            _sentinel_refs.setdefault(token, ref)
     register_secret_for_redaction(secret)
     return token
+
+
+def _sentinel_refs_in(text: str) -> Dict[str, Optional[SecretRef]]:
+    """Map each minted sentinel in ``text`` to its :class:`SecretRef` (or None)."""
+    if not text or not isinstance(text, str) or _SENTINEL_PREFIX not in text:
+        return {}
+    tokens = set(_get_sentinel_re().findall(text))
+    with _sentinel_lock:
+        return {t: _sentinel_refs.get(t) for t in tokens if t in _sentinel_to_secret}
 
 
 def desentinelize(text: str) -> str:
@@ -503,7 +520,57 @@ class EgressGuardProtocol(Protocol):
 
     def sentinel_for(self, ref: "SecretRef") -> str: ...
 
+    # ``ref`` is None for a sentinel minted without a ``SecretRef``.
     def allow_egress(self, host: str, ref: "SecretRef") -> bool: ...
+
+
+class HostAllowlistEgressGuard:
+    """Default :class:`EgressGuardProtocol`: release a credential only to listed hosts.
+
+    ``allowed_hosts`` takes exact hosts or fnmatch patterns (``*.example.com``).
+    An empty list releases nothing. When ``policy`` (a ``PolicyEngine``) is
+    given, ``policy.check_network(host)`` must also allow the host.
+    """
+
+    def __init__(self, allowed_hosts=(), policy=None) -> None:
+        self._allowed = tuple(_norm_host(h) for h in allowed_hosts if h)
+        self._policy = policy
+
+    def sentinel_for(self, ref: SecretRef) -> str:
+        result = resolve_secret(ref)
+        if not result.available or not result.value:
+            raise ValueError(f"Secret {ref!r} is {result.status}: {result.detail}")
+        return sentinelize(result.value, ref=ref)
+
+    def allow_egress(self, host: str, ref: Optional[SecretRef]) -> bool:
+        import fnmatch
+
+        host = _norm_host(host)
+        if not host or _SENTINEL_PREFIX in host:
+            return False
+        if not any(fnmatch.fnmatchcase(host, p) for p in self._allowed):
+            return False
+        return self._policy is None or bool(self._policy.check_network(host).allowed)
+
+
+def _norm_host(host: str) -> str:
+    return (host or "").strip().lower().rstrip(".")
+
+
+# Process-wide guard consulted by ``tools.url_safety.safe_stream``. With no
+# guard set, a request carrying a sentinel is refused (fail closed).
+_egress_guard: Optional[EgressGuardProtocol] = None
+
+
+def set_egress_guard(guard: Optional[EgressGuardProtocol]) -> None:
+    """Install the egress guard for outbound requests (``None`` refuses all)."""
+    global _egress_guard
+    _egress_guard = guard
+
+
+def get_egress_guard() -> Optional[EgressGuardProtocol]:
+    """Return the installed egress guard, or ``None``."""
+    return _egress_guard
 
 
 # ``Protocol``-suffixed names (G-26, the project naming rule). The original
