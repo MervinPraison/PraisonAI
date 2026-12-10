@@ -177,6 +177,7 @@ def _get_display_tool_call():
 _REASONING_UNSUPPORTED_PARAMS = (
     "temperature", "top_p", "presence_penalty", "frequency_penalty", "logit_bias",
 )
+_LUNA_NONE_EFFORT_ALLOWED_PARAMS = frozenset({"temperature", "top_p", "logprobs"})
 
 def _normalize_chat_params(params: Dict[str, Any]) -> Dict[str, Any]:
     """Make Chat Completions params acceptable to reasoning models (#5909).
@@ -189,9 +190,30 @@ def _normalize_chat_params(params: Dict[str, Any]) -> Dict[str, Any]:
     for key in ("temperature", "max_tokens"):
         if key in params and params[key] is None:
             del params[key]
-    if any(key in params for key in ("max_tokens",) + _REASONING_UNSUPPORTED_PARAMS):
-        from .model_capabilities import is_reasoning_model
-        if is_reasoning_model(params.get("model") or ""):
+    model = params.get("model") or ""
+    has_reasoning_params = any(
+        key in params for key in ("max_tokens",) + _REASONING_UNSUPPORTED_PARAMS
+    )
+    if has_reasoning_params or bool(params.get("tools")) or bool(params.get("logprobs")):
+        from .model_capabilities import is_gpt6_luna_model, is_reasoning_model
+        if is_gpt6_luna_model(model):
+            has_non_default_sampling = (
+                ("temperature" in params and params["temperature"] != 1.0)
+                or ("top_p" in params and params["top_p"] is not None and params["top_p"] != 1.0)
+                or bool(params.get("logprobs"))
+            )
+            effort = params.get("reasoning_effort")
+            if (bool(params.get("tools")) or has_non_default_sampling) and (
+                effort is None or effort == "none"
+            ):
+                params["reasoning_effort"] = "none"
+            if "max_tokens" in params:
+                params.setdefault("max_completion_tokens", params.pop("max_tokens"))
+            keep = _LUNA_NONE_EFFORT_ALLOWED_PARAMS if params.get("reasoning_effort") == "none" else ()
+            for key in _REASONING_UNSUPPORTED_PARAMS:
+                if key not in keep:
+                    params.pop(key, None)
+        elif has_reasoning_params and is_reasoning_model(model):
             if "max_tokens" in params:
                 params.setdefault("max_completion_tokens", params.pop("max_tokens"))
             for key in _REASONING_UNSUPPORTED_PARAMS:
@@ -852,11 +874,11 @@ class OpenAIClient:
 
         _openai_prefixes = (
             "gpt-4o", "gpt-4-turbo", "gpt-4.1", "gpt-4.5",
-            "gpt-5",
+            "gpt-5", "gpt-6",
             "o1", "o3", "o4",
             "chatgpt-4o",
             "azure/gpt-4o", "azure/gpt-4-turbo", "azure/gpt-4.1",
-            "azure/gpt-5",
+            "azure/gpt-5", "azure/gpt-6",
             "azure/o1", "azure/o3", "azure/o4",
         )
         for prefix in _openai_prefixes:
@@ -1009,6 +1031,14 @@ class OpenAIClient:
             # Reasoning models reject sampling params (#6128).
             if not is_reasoning_model(model):
                 params["temperature"] = temperature
+
+        max_output_tokens = kwargs.get("max_output_tokens")
+        if max_output_tokens is None:
+            max_output_tokens = kwargs.get("max_completion_tokens")
+        if max_output_tokens is None:
+            max_output_tokens = kwargs.get("max_tokens")
+        if max_output_tokens is not None:
+            params["max_output_tokens"] = max_output_tokens
 
         # Chat Completions takes ``reasoning_effort``; the Responses API takes
         # the same level as ``reasoning: {"effort": ...}``.
@@ -2843,13 +2873,14 @@ class OpenAIClient:
             Parsed response according to the response_format
         """
         try:
-            response = self.sync_client.beta.chat.completions.parse(
-                model=model,
-                messages=messages,
-                temperature=temperature,
-                response_format=response_format,
-                **kwargs
-            )
+            params = _normalize_chat_params({
+                "model": model,
+                "messages": messages,
+                "temperature": temperature,
+                "response_format": response_format,
+                **kwargs,
+            })
+            response = self.sync_client.beta.chat.completions.parse(**params)
             return response.choices[0].message.parsed
         except Exception as e:
             self.logger.error(f"Error parsing structured output: {e}")
@@ -2877,13 +2908,14 @@ class OpenAIClient:
             Parsed response according to the response_format
         """
         try:
-            response = await self.async_client.beta.chat.completions.parse(
-                model=model,
-                messages=messages,
-                temperature=temperature,
-                response_format=response_format,
-                **kwargs
-            )
+            params = _normalize_chat_params({
+                "model": model,
+                "messages": messages,
+                "temperature": temperature,
+                "response_format": response_format,
+                **kwargs,
+            })
+            response = await self.async_client.beta.chat.completions.parse(**params)
             return response.choices[0].message.parsed
         except Exception as e:
             self.logger.error(f"Error parsing async structured output: {e}")

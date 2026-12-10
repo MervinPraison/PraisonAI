@@ -293,6 +293,16 @@ class ChatMixin:
     # None at the start of every chat()/achat() turn.
     _last_error = None
 
+    @staticmethod
+    def _reflection_parse_kwargs(model: Any, temperature: Optional[float]) -> Dict[str, Any]:
+        """Build extra kwargs for self-reflection structured-output calls."""
+        if temperature is None:
+            return {}
+        from ..llm.model_capabilities import is_reasoning_model
+        if isinstance(model, str) and is_reasoning_model(model):
+            return {}
+        return {'temperature': temperature}
+
     def _none_after_failed_turn(self, exc):
         """Return None for a failed turn (1.x contract), but say so and keep the error.
 
@@ -4938,11 +4948,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 reflection_output = _get_display_functions()['ReflectionOutput'](**reflection_data)
                             else:
                                 # Use OpenAI's structured output for OpenAI models
-                                _reflection_kwargs = {}
-                                if temperature is not None:
-                                    _reflection_kwargs['temperature'] = temperature
+                                _reflect_model = self.reflect_llm if self.reflect_llm else self.llm
+                                _reflection_kwargs = self._reflection_parse_kwargs(_reflect_model, temperature)
                                 reflection_response = self._openai_client.sync_client.beta.chat.completions.parse(
-                                    model=self.reflect_llm if self.reflect_llm else self.llm,
+                                    model=_reflect_model,
                                     messages=messages,
                                     response_format=_get_display_functions()['ReflectionOutput'],
                                     **_reflection_kwargs
@@ -5776,11 +5785,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                             self._rollback_chat_history_to(chat_history_length)
                                             return self._guardrail_blocked_message(e)
                                     
-                                    _areflection_kwargs = {}
-                                    if temperature is not None:
-                                        _areflection_kwargs['temperature'] = temperature
+                                    _reflect_model = self.reflect_llm if self.reflect_llm else self.llm
+                                    _areflection_kwargs = self._reflection_parse_kwargs(_reflect_model, temperature)
                                     reflection_response = await self._openai_client.async_client.beta.chat.completions.parse(
-                                        model=self.reflect_llm if self.reflect_llm else self.llm,
+                                        model=_reflect_model,
                                         messages=reflection_messages,
                                         response_format=_get_display_functions()['ReflectionOutput'],
                                         **_areflection_kwargs
@@ -5974,11 +5982,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                             logger.debug(f"Agent.achat completed in {total_time:.2f} seconds")
                                         return await self._atrigger_after_agent_hook(original_prompt, response_text, start_time)
                                     
-                                    _areflection_kwargs = {}
-                                    if temperature is not None:
-                                        _areflection_kwargs['temperature'] = temperature
+                                    _reflect_model = self.reflect_llm if self.reflect_llm else self.llm
+                                    _areflection_kwargs = self._reflection_parse_kwargs(_reflect_model, temperature)
                                     reflection_response = await self._openai_client.async_client.beta.chat.completions.parse(
-                                        model=self.reflect_llm if self.reflect_llm else self.llm,
+                                        model=_reflect_model,
                                         messages=reflection_messages,
                                         response_format=_get_display_functions()['ReflectionOutput'],
                                         **_areflection_kwargs

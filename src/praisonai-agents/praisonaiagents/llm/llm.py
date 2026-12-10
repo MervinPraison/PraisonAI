@@ -590,6 +590,8 @@ class LLM:
     # Default window sizes for different models (75% of actual to be safe)
     MODEL_WINDOWS = {
         # OpenAI
+        "gpt-6-luna": 750000,             # 1,000,000 actual
+        "gpt-6": 300000,                  # 400,000 actual
         "gpt-4": 6144,                    # 8,192 actual
         "gpt-4o": 96000,                       # 128,000 actual
         "gpt-4o-mini": 96000,            # 128,000 actual
@@ -7868,20 +7870,34 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 if key not in extra_body:
                     params.setdefault(key, value)
 
-        # Reasoning models (o1/o3/gpt-5.x) require max_completion_tokens and
+        # Reasoning models (o1/o3/gpt-5.x/gpt-6.x) require max_completion_tokens and
         # reject the legacy max_tokens parameter plus several sampling params.
         # Normalize here (after override_params merge) so per-call overrides
         # like max_tokens/temperature cannot reintroduce rejected params.
-        from .model_capabilities import is_reasoning_model
-        if is_reasoning_model(params['model']):
+        from .model_capabilities import is_gpt6_luna_model, is_reasoning_model
+        effective_model = params.get('model') or self.model or ''
+        is_luna = is_gpt6_luna_model(effective_model)
+        if is_luna:
+            extra_body = params.get('extra_body') or {}
+            current_effort = params.get('reasoning_effort', extra_body.get('reasoning_effort'))
+            if params.get('tools') and (current_effort is None or current_effort == 'none'):
+                params['reasoning_effort'] = 'none'
+        if is_reasoning_model(effective_model):
             # Map max_tokens -> max_completion_tokens unless the caller already
             # provided max_completion_tokens explicitly (which takes precedence).
             if 'max_tokens' in params:
                 params.setdefault('max_completion_tokens', params['max_tokens'])
                 params.pop('max_tokens', None)
+            keep_sampling = {'temperature', 'top_p'} if (is_luna and params.get('reasoning_effort') == 'none') else ()
             for param in ('temperature', 'top_p', 'presence_penalty',
                           'frequency_penalty', 'logit_bias'):
-                params.pop(param, None)
+                if param not in keep_sampling:
+                    params.pop(param, None)
+        if 'reasoning_effort' in params and str(effective_model).split('/')[-1].lower().startswith('gpt-6'):
+            allowed = list(params.get('allowed_openai_params') or [])
+            if 'reasoning_effort' not in allowed:
+                allowed.append('reasoning_effort')
+            params['allowed_openai_params'] = allowed
 
         if output_json or output_pydantic:
             from .model_capabilities import supports_structured_outputs
@@ -8062,9 +8078,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # normalises them to "azure/<model>" – the prefixes below handle both.
         _openai_prefixes = (
             "gpt-4o", "gpt-4-turbo", "gpt-4.1", "gpt-4.5",
+            "gpt-5", "gpt-6",
             "o1", "o3", "o4",
             "chatgpt-4o",
             "azure/gpt-4o", "azure/gpt-4-turbo", "azure/gpt-4.1",
+            "azure/gpt-5", "azure/gpt-6",
             "azure/o1", "azure/o3", "azure/o4",
         )
         # Match on prefix (gpt-4o, gpt-4o-mini, gpt-4o-2024-08-06, etc.)
