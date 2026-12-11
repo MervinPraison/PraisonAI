@@ -17,6 +17,7 @@ from praisonaiagents._logging import get_logger
 from typing import Any, Optional
 
 from .protocols import ApprovalDecision, ApprovalRequest
+from ..llm.model_providers import DEFAULT_MODEL
 
 logger = get_logger(__name__)
 
@@ -348,7 +349,7 @@ class AgentApproval:
         approver_agent: An Agent instance that will evaluate approval requests.
             If ``None``, a default approver agent is created with sensible
             instructions.
-        llm: LLM model to use for the default approver agent (default ``gpt-4o-mini``).
+        llm: LLM model to use for the default approver agent (default ``gpt-6-luna``).
 
     Example::
 
@@ -369,7 +370,7 @@ class AgentApproval:
     def __init__(
         self,
         approver_agent: Any = None,
-        llm: str = "gpt-4o-mini",
+        llm: str = DEFAULT_MODEL,
     ):
         self._approver_agent = approver_agent
         self._llm = llm

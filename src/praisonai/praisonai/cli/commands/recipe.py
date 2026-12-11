@@ -9,6 +9,24 @@ import typer
 app = typer.Typer(help="Recipe management")
 
 
+def _run_recipe_handler(args: list) -> None:
+    """Dispatch to the recipe feature handler with already-parsed values.
+
+    Calling the handler directly (instead of rebuilding ``sys.argv`` and
+    re-entering the legacy ``PraisonAI().main()``) keeps the legacy global
+    parser from consuming recipe flags such as ``--tools``/``--output``, and
+    surfaces the handler's exit code instead of always exiting 0.
+    """
+    from praisonai_code.cli.legacy.env_security import _load_env_once
+
+    from praisonai.cli.features.recipe import handle_recipe_command
+
+    _load_env_once()
+    exit_code = handle_recipe_command(args)
+    if exit_code:
+        raise typer.Exit(exit_code)
+
+
 @app.command("create")
 def recipe_create(
     goal: str = typer.Argument(..., help="Natural language goal for the recipe"),
@@ -28,55 +46,29 @@ def recipe_create(
         praisonai recipe create "Research AI" --agents "researcher:role=AI Researcher,goal=Find papers"
         praisonai recipe create "Research AI" --tools "researcher:internet_search,arxiv"
     """
-    from praisonai_code.cli.main import PraisonAI
-    import sys
-    
-    argv = ['recipe', 'create', goal]
+    args = ['create', goal]
     if output != ".":
-        argv.extend(['--output', output])
+        args.extend(['--output', output])
     if no_optimize:
-        argv.append('--no-optimize')
+        args.append('--no-optimize')
     if iterations != 3:
-        argv.extend(['--iterations', str(iterations)])
+        args.extend(['--iterations', str(iterations)])
     if threshold != 8.0:
-        argv.extend(['--threshold', str(threshold)])
+        args.extend(['--threshold', str(threshold)])
     if agents:
-        argv.extend(['--agents', agents])
+        args.extend(['--agents', agents])
     if tools:
-        argv.extend(['--tools', tools])
+        args.extend(['--tools', tools])
     if agent_types:
-        argv.extend(['--agent-types', agent_types])
-    
-    original_argv = sys.argv
-    sys.argv = ['praisonai'] + argv
-    
-    try:
-        praison = PraisonAI()
-        praison.main()
-    except SystemExit:
-        pass
-    finally:
-        sys.argv = original_argv
+        args.extend(['--agent-types', agent_types])
+
+    _run_recipe_handler(args)
 
 
 @app.command("list")
 def recipe_list():
     """List available recipes."""
-    from praisonai_code.cli.main import PraisonAI
-    import sys
-    
-    argv = ['recipe', 'list']
-    
-    original_argv = sys.argv
-    sys.argv = ['praisonai'] + argv
-    
-    try:
-        praison = PraisonAI()
-        praison.main()
-    except SystemExit:
-        pass
-    finally:
-        sys.argv = original_argv
+    _run_recipe_handler(['list'])
 
 
 @app.command("run")

@@ -41,11 +41,11 @@ function sseReader(frames) {
 }
 
 async function boot(cfg = {}, { confirmAnswer = true, sse = [], prefersReducedMotion = false,
-                                failSettingsWrite = false } = {}) {
+                                failSettingsWrite = false, connectClients, connectors = [] } = {}) {
   const calls = [];
   const bodies = [];
   const settings = {
-    model: 'gpt-4o-mini', theme: 'system', temperature: 0.7,
+    model: 'gpt-6-luna', theme: 'system', temperature: 0.7,
     approval_mode: 'ask', approval_timeout: 300, ...cfg,
   };
   const fetchStub = async (url, opts = {}) => {
@@ -67,6 +67,9 @@ async function boot(cfg = {}, { confirmAnswer = true, sse = [], prefersReducedMo
       u.includes('/settings') ? settings
       : u.includes('/chats/') ? { id: 'c1', title: 'Hi', messages: [] }
       : u.includes('/chats')  ? { chats: [{ id: 'c1', title: 'Hi', updated: 1, count: 2, project: '' }] }
+      : u.includes('/connect/clients') ? connectClients
+      : u.includes('/connectors/status') ? { ok: true, connectors }
+      : u.includes('/connectors/catalog') ? { ok: true, connectors: [] }
       : u.includes('/update') ? { current: '1.0.0', latest: '2.0.0', checked: true,
                                   update_available: true, message: 'newer' }
       : { ok: true };
@@ -401,4 +404,48 @@ test('collapse_reasoning=true starts it collapsed', async () => {
   const el = await streamOnce({ collapse_reasoning: true });
   assert.ok(el, 'no reasoning block was rendered at all');
   assert.equal(el.classList.contains('open'), false, 'the setting did nothing');
+});
+
+
+test('Connect lists clients and copies a snippet without writing config', async () => {
+  const b = await boot({}, { connectClients: { ok: true, clients: [
+    { id: 'cursor', label: 'Cursor', status: 'installed', snippet: '{"mcpServers":{}}',
+      config_path: '/editors/.cursor/mcp.json' },
+  ] } });
+  try {
+    await openSettings(b, 'Integrations');
+    const row = [...b.doc.querySelectorAll('#setbody .srow')]
+      .find((element) => element.textContent.includes('Connect editors'));
+    const button = row.querySelector('button');
+    click(button);
+    for (let i = 0; i < 40 && !b.doc.querySelector('#clist .srow'); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.match(b.doc.querySelector('#clist .srow').textContent, /Cursor/);
+    assert.equal(b.doc.querySelector('#c-docs')?.getAttribute('href'),
+      'https://praison.ai/docs/features/praisonai-connect/');
+    let copied;
+    b.window.navigator.clipboard.writeText = async (text) => { copied = text; };
+    click(b.doc.querySelector('#clist button'));
+    assert.equal(copied, '{"mcpServers":{}}');
+    assert.deepEqual(b.calls.filter((call) => call.includes('/connect/')), ['GET /connect/clients']);
+  } finally {
+    b.window.close();
+  }
+});
+
+test('MCP settings distinguish connector verification from Desktop chat tools', async (t) => {
+  const b = await boot({}, { connectors: [
+    { name: 'example', label: 'Example', state: 'connected', tools: 3, oauth: false },
+  ] });
+  t.after(() => b.window.close());
+  await openSettings(b, 'Integrations');
+  const row = [...b.doc.querySelectorAll('#setbody .srow')]
+    .find((element) => element.textContent.includes('MCP servers'));
+  click(row.querySelector('button'));
+  for (let i = 0; i < 40 && !b.doc.querySelector('#connlist .srow'); i++) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.match(b.doc.querySelector('#connlist .srow').textContent, /Connection verified · 3 tool/);
+  assert.match(b.doc.getElementById('panel').textContent, /Desktop chat uses its built-in tools/);
 });

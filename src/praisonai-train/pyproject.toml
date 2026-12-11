@@ -1,6 +1,6 @@
 [project]
 name = "praisonai-train"
-version = "0.2.16"
+version = "0.3.0"
 description = "Training for PraisonAI — LLM fine-tuning (Unsloth) and iterative agent training extracted from the praisonai wrapper."
 readme = "README.md"
 license = "MIT"
@@ -10,9 +10,10 @@ authors = [
 ]
 dependencies = [
     "praisonaiagents>=1.6.126",
+    "httpx>=0.27.0",
     # Required at runtime for agent training (LLM-as-judge grading via
     # praisonaiagents BaseLLMGrader -> litellm.completion()).
-    "litellm>=1.0",
+    "litellm>=1.101.0,<1.106",  # 1.106+ imports mcp>=2.2 types; we pin mcp<2
     "rich>=13.7",
     "typer>=0.12.0",
     "click>=8.4.2",
@@ -64,6 +65,9 @@ mlx = [
     "sentencepiece>=0.2.0",
     "huggingface_hub>=0.34.0",
 ]
+# `praisonai-train serve --engine vllm|sglang` (Linux + CUDA GPU).
+vllm = ["vllm"]
+sglang = ["sglang[all]"]
 # `task: embedding`: sentence-transformers trains it; unsloth (from [llm]) is
 # used when present for FastSentenceTransformer, otherwise plain PyTorch.
 embedding = [
@@ -82,9 +86,12 @@ audio = [
     "soundfile>=0.12.1",
     "scipy>=1.10",
 ]
-# `task: reranker`: CrossEncoder + CrossEncoderTrainer from sentence-transformers.
+# `task: reranker`: 6.3 fixes one-result evaluations and counts missed positives.
 reranker = [
-    "praisonai-train[embedding]",
+    "sentence-transformers>=6.3.0",
+    "datasets>=3.4.1",
+    # Transformers 5.17 (Unsloth's supported version) requires this for adapters.
+    "peft>=0.19.1",
 ]
 # `task: image`: LoRA for text-to-image diffusion models (diffusers + peft;
 # unsloth has no image generation, so this extra does not pull [llm]).
@@ -101,7 +108,7 @@ image = [
 # unsloth (from [llm]) is used when present for FastModel, otherwise plain PyTorch.
 classification = [
     "torch>=2.6.0",
-    "transformers>=4.52.4",
+    "transformers[sentencepiece]>=4.52.4",
     "datasets>=3.4.1",
     "peft>=0.18.0",
     "accelerate>=0.34.1",
@@ -118,8 +125,12 @@ tts = [
     "soundfile>=0.12.1",
     "scipy>=1.10",
 ]
+# `from-docs`: reading PDFs (text, Markdown and HTML need nothing extra).
+docs = [
+    "pypdf>=4.0",
+]
 all = [
-    "praisonai-train[llm,vision,embedding,reranker,classification,image,audio,tts]",
+    "praisonai-train[llm,vision,embedding,reranker,classification,image,audio,tts,docs]",
 ]
 
 [project.urls]

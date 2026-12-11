@@ -192,11 +192,11 @@ fn main() {
     println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
 
     let guardrail = LLMGuardrail::new("content_safety", "Ensures content is safe and appropriate")
-        .with_model("gpt-4o-mini")
+        .with_model("gpt-6-luna")
         .with_prompt("Check if the following content is safe: {content}")
         .block_on_failure(true);
 
-    if guardrail.name == "content_safety" && guardrail.model == "gpt-4o-mini" && guardrail.block_on_failure {
+    if guardrail.name == "content_safety" && guardrail.model == "gpt-6-luna" && guardrail.block_on_failure {
         println!("  ✅ LLMGuardrail: Created successfully");
         println!("     - Name: {}", guardrail.name);
         println!("     - Model: {}", guardrail.model);

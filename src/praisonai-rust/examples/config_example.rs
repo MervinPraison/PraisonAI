@@ -49,7 +49,7 @@ async fn main() -> anyhow::Result<()> {
     let agent = Agent::new()
         .name("configured-agent")
         .instructions("You are a configured assistant.")
-        .model("gpt-4o-mini")
+        .model("gpt-6-luna")
         .temperature(0.5)
         .max_tokens(1000)
         .max_iterations(3)

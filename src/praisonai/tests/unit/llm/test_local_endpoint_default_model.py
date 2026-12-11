@@ -56,7 +56,7 @@ def test_warns_when_local_endpoint_has_no_model(monkeypatch, caplog, env_var):
     assert "OPENAI_MODEL_NAME" in joined, (
         f"no actionable warning was emitted; got: {joined!r}"
     )
-    assert "gpt-4o-mini" in joined
+    assert "gpt-6-luna" in joined
 
 
 def test_warning_fires_only_once(monkeypatch, caplog):
@@ -145,5 +145,5 @@ def test_warning_does_not_change_routing(monkeypatch):
 
     agent = Agent(instructions="test")
 
-    assert agent.llm == "gpt-4o-mini"
+    assert agent.llm == "gpt-6-luna"
     assert agent._using_custom_llm is False

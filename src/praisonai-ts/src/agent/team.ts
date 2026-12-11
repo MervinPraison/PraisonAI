@@ -106,7 +106,7 @@ export interface AgentTeamConfig {
    * Python parity: manager_llm. Model for the hierarchical manager: with
    * `process: 'hierarchical'` a Manager agent on this model decides which task
    * runs next and which member runs it. Defaults to `OPENAI_MODEL_NAME`, then
-   * `gpt-4o-mini`.
+   * `gpt-6-luna`.
    */
   managerLlm?: string;
   /** Python parity: name (Optional[str]). */
@@ -130,7 +130,7 @@ export interface AgentTeamConfig {
   /**
    * Python parity: planning (Optional[Any], default false). Plan first: the
    * task descriptions become one request, a planner turns it into steps, and
-   * the steps are what run. `true` uses gpt-4o-mini; a string names the
+   * the steps are what run. `true` uses gpt-6-luna; a string names the
    * planner's model.
    */
   planning?: TeamPlanningInput;
@@ -1029,7 +1029,7 @@ export class AgentTeam {
    * a task it never reaches keeps an empty result.
    */
   private async executeHierarchical(content?: string): Promise<string[]> {
-    const managerLlm = this.managerLlm ?? getEnv('OPENAI_MODEL_NAME') ?? 'gpt-4o-mini';
+    const managerLlm = this.managerLlm ?? getEnv('OPENAI_MODEL_NAME') ?? 'gpt-6-luna';
     const agentNames = this.agents.map((agent) => agent.name);
 
     const outcome = await runHierarchical({

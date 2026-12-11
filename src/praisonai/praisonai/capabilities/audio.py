@@ -37,7 +37,7 @@ class SpeechResult:
 
 def transcribe(
     audio: Union[str, bytes, BinaryIO],
-    model: str = "whisper-1",
+    model: str = "gpt-transcribe",
     language: Optional[str] = None,
     prompt: Optional[str] = None,
     response_format: str = "json",
@@ -54,7 +54,7 @@ def transcribe(
     
     Args:
         audio: File path, bytes, or file-like object
-        model: Model name (e.g., "whisper-1", "deepgram/nova-2")
+        model: Model name (e.g., "gpt-transcribe", "deepgram/nova-2")
         language: ISO language code (e.g., "en", "es")
         prompt: Optional prompt to guide transcription
         response_format: "json", "text", "srt", "verbose_json", "vtt"
@@ -131,7 +131,7 @@ def transcribe(
 
 async def atranscribe(
     audio: Union[str, bytes, BinaryIO],
-    model: str = "whisper-1",
+    model: str = "gpt-transcribe",
     language: Optional[str] = None,
     prompt: Optional[str] = None,
     response_format: str = "json",

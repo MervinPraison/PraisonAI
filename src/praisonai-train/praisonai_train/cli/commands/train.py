@@ -16,8 +16,21 @@ import typer
 app = typer.Typer(help="Training commands for models and agents")
 
 
+def _show_version(value: bool) -> None:
+    if value:
+        from praisonai_train._version import __version__
+
+        typer.echo(f"praisonai-train {__version__}")
+        raise typer.Exit()
+
+
 @app.callback()
-def train_callback():
+def train_callback(
+    version: bool = typer.Option(
+        False, "--version", "-V", callback=_show_version, is_eager=True,
+        help="Show the installed training package version and exit.",
+    ),
+):
     """
     Training commands for models and agents.
     
@@ -418,6 +431,7 @@ def _print_resolved_config(config_path, overrides, remote_overrides=None):
 
     from ..output.console import get_output_controller
     from praisonai_train.remote import settings as remote_settings
+    from praisonai_train.train import tasks
 
     resolved = _resolve_config(config_path, overrides)
 
@@ -428,6 +442,13 @@ def _print_resolved_config(config_path, overrides, remote_overrides=None):
         raise typer.Exit(1) from exc
     if block:
         resolved["remote"] = remote_settings.redact(block)
+    else:
+        # Remote runs use the task registry installed on the remote host.
+        try:
+            tasks.require(resolved.get("task"))
+        except ValueError as exc:
+            get_output_controller().print_error("Cannot start training", remediation=str(exc))
+            raise typer.Exit(1) from exc
 
     try:
         _check_reward_funcs(resolved)
@@ -435,10 +456,38 @@ def _print_resolved_config(config_path, overrides, remote_overrides=None):
         get_output_controller().print_error("Bad reward_funcs", remediation=str(exc))
         raise typer.Exit(1) from exc
 
+    if not block:
+        for problem in _task_import_problems(resolved.get("task")):
+            typer.echo(f"Warning: {problem}", err=True)
+
     typer.echo(yaml.safe_dump(resolved, sort_keys=True, default_flow_style=False).rstrip())
     if overrides:
         typer.echo(f"\n# {len(overrides)} value(s) came from flags: "
                    f"{', '.join(sorted(overrides))}")
+
+
+def _task_import_problems(task):
+    """Check the trainer's imports without loading models or running training."""
+    import importlib
+    import sys
+    from contextlib import redirect_stdout
+
+    from praisonai_train.train import tasks
+    from praisonai_train.train._st_common import missing_dependency
+
+    spec = tasks.spec_for(task)
+    problems = []
+    for target in spec.imports if spec else ():
+        module, _, symbol = target.rpartition(".")
+        try:
+            # ML libraries can print while importing. Keep stdout parseable.
+            with redirect_stdout(sys.stderr):
+                getattr(importlib.import_module(module), symbol)
+        except Exception as exc:
+            # Third-party import failures are advisory in a config preview.
+            hint = f"pip install 'praisonai-train[{spec.extra}]'"
+            problems.append(str(missing_dependency(module.split(".", 1)[0], hint, exc)))
+    return problems
 
 
 def _check_reward_funcs(resolved):
@@ -545,7 +594,7 @@ def train_agents(
     model: Optional[str] = typer.Option(
         None,
         "--model", "-m",
-        help="LLM model for grading (default: gpt-4o-mini)"
+        help="LLM model for grading (default: gpt-6-luna)"
     ),
     verbose: bool = typer.Option(
         True,

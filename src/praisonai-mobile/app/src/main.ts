@@ -161,7 +161,7 @@ async function createInProcessEngine(
       const apiKey = await apiKeyFor(secrets, settings.defs());
       return new Agent({
         instructions: "You are a helpful assistant.",
-        llm: settingString("model", "gpt-4o-mini"),
+        llm: settingString("model", "gpt-6-luna"),
         // Omitted rather than passed as "" or null when unset: upstream treats
         // a falsy apiKey as "fall back to the environment", and on a phone
         // there is no environment -- so the honest shape for "no key" is an

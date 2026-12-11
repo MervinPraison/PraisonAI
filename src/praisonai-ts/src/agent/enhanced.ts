@@ -4,6 +4,7 @@
 
 import { type LLMProvider, type Message, type ToolCall, type GenerateTextResult } from '../llm/providers';
 import { resolveBackend } from '../llm/backend-resolver';
+import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
 import { Session, Run, Trace, getSessionManager } from '../session';
 import { FunctionTool, ToolRegistry, tool } from '../tools/decorator';
 import { Logger } from '../utils/logger';
@@ -75,7 +76,7 @@ export class EnhancedAgent {
     this.outputSchema = config.outputSchema;
 
     // Store model string for lazy provider initialization
-    this.llmModel = config.llm || 'openai/gpt-4o-mini';
+    this.llmModel = config.llm || `openai/${FALLBACK_DEFAULT_MODEL}`;
 
     // Initialize session
     if (config.session) {

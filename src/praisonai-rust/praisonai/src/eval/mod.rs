@@ -712,7 +712,7 @@ pub struct JudgeConfig {
 impl Default for JudgeConfig {
     fn default() -> Self {
         Self {
-            model: "gpt-4o-mini".to_string(),
+            model: "gpt-6-luna".to_string(),
             temperature: 0.0,
             system_prompt: None,
         }
@@ -928,5 +928,10 @@ mod tests {
     fn test_criteria_score() {
         let score = CriteriaScore::new("accuracy", 0.8).with_weight(2.0);
         assert!((score.weighted_score() - 1.6).abs() < 0.001);
+    }
+
+    #[test]
+    fn test_judge_config_default_model() {
+        assert_eq!(JudgeConfig::default().model, "gpt-6-luna");
     }
 }

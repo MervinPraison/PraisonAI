@@ -22,6 +22,7 @@ from ..errors import BudgetExceededError, ToolExecutionError
 from ..llm._helpers import (
     _RequestLimitCancelled, _StreamToolCalls, _capture_tool_turns, _tool_turns_for_response,
 )
+from ..llm.model_providers import DEFAULT_MODEL
 from .tool_execution import _active_turn_cancel
 from .interrupt import protect_turn
 from .turn_lock import serial_aturn, serial_stream_turn, serial_turn
@@ -293,7 +294,39 @@ class ChatMixin:
     # None at the start of every chat()/achat() turn.
     _last_error = None
 
+    @staticmethod
+    def _reflection_parse_kwargs(model: Any, temperature: Optional[float]) -> Dict[str, Any]:
+        """Build extra kwargs for self-reflection structured-output calls."""
+        if temperature is None:
+            return {}
+        from ..llm.model_capabilities import is_reasoning_model
+        if isinstance(model, str) and is_reasoning_model(model):
+            return {}
+        return {'temperature': temperature}
+
     def _none_after_failed_turn(self, exc):
+        if not self._remember_failed_turn(exc):
+            return None
+        try:
+            data = self._on_error_input(exc)
+            if data is not None:
+                self._hook_runner.execute_sync(data.event_name, data)
+        except Exception:
+            logger.debug("ON_ERROR hook dispatch failed", exc_info=True)
+        return None
+
+    async def _anone_after_failed_turn(self, exc):
+        if not self._remember_failed_turn(exc):
+            return None
+        try:
+            data = self._on_error_input(exc)
+            if data is not None:
+                await self._hook_runner.execute_async(data.event_name, data)
+        except Exception:
+            logger.debug("ON_ERROR hook dispatch failed", exc_info=True)
+        return None
+
+    def _remember_failed_turn(self, exc):
         """Return None for a failed turn (1.x contract), but say so and keep the error.
 
         ``chat()``/``achat()``/``start()`` return None when the LLM call fails;
@@ -304,7 +337,7 @@ class ChatMixin:
         self._last_error = exc
         from ..llm.error_classifier import is_shutdown_error
         if is_shutdown_error(exc):  # cut off by Ctrl-C/exit: nobody is waiting for this turn
-            return None
+            return False
         # Stable text (no str(exc): request IDs/timestamps would defeat the
         # default once-per-location filter). Under ``-W error`` the warning
         # must not escape or replace the saved error: the contract is None.
@@ -318,7 +351,36 @@ class ChatMixin:
             )
         except FutureWarning:
             pass
-        return None
+        return True
+
+    def _on_error_input(self, exc):
+        """Build the terminal event for a failed turn with ON_ERROR observers."""
+        runner = getattr(self, "_hook_runner", None)
+        from ..hooks import HookEvent, OnErrorInput
+        if runner is None or not runner.registry.has_hooks(HookEvent.ON_ERROR):
+            return
+        return OnErrorInput(
+            session_id=getattr(self, "_session_id", "default"), cwd=os.getcwd(),
+            event_name=HookEvent.ON_ERROR, timestamp=str(time.time()),
+            agent_name=getattr(self, "name", None),
+            error_type=type(exc).__name__, error_message=str(exc),
+            context={"stop_reason": getattr(self, "_last_stop_reason", None)},
+        )
+
+    def _finish_stream_turn(self, prompt, response_text, start_time):
+        """Run the after-turn pipeline for a completed streamed turn.
+
+        Same finaliser as chat(): AFTER_AGENT, memory persistence,
+        auto-memory, auto-learning, nudge and skill review. Text already
+        yielded cannot be rewritten, so an AFTER_AGENT rewrite only updates
+        in-memory history and memory.
+        """
+        final = self._trigger_after_agent_hook(prompt, response_text, start_time)
+        if final != response_text:
+            logger.warning(
+                f"Agent {getattr(self, 'name', '')}: AFTER_AGENT modified a streamed "
+                "response; the text already yielded to the caller is unchanged."
+            )
 
     @property
     def last_durable_run_id(self) -> Optional[str]:
@@ -1915,7 +1977,7 @@ Your Role: {self.role}"""
             return None, None
         
         # Get model name for context window lookup
-        model_name = self.llm if isinstance(self.llm, str) else "gpt-4o-mini"
+        model_name = self.llm if isinstance(self.llm, str) else DEFAULT_MODEL
         
         # Compute budget using the policy
         budget_result = policy.compute_context_budget(
@@ -2012,6 +2074,17 @@ Your Role: {self.role}"""
             extra=compaction_context_payload(tokens, model, len(msgs)),
         )
 
+    def _after_compaction_hook_payload(self, result):
+        """Expose compaction results through the common hook input contract."""
+        from ..compaction.result import CompactionHookInput
+        return CompactionHookInput(
+            result,
+            session_id=str(getattr(self, "_session_id", None) or ""),
+            cwd=os.getcwd(),
+            timestamp=str(time.time()),
+            agent_name=getattr(self, "name", None),
+        )
+
     def _apply_compaction(self, messages, compactor, policy):
         """Apply standard context compaction."""
         from ..compaction.strategy import CompactionStrategy as LegacyStrategy
@@ -2050,7 +2123,7 @@ Your Role: {self.role}"""
         self._persist_compaction_checkpoint(result, messages, compacted_msgs, captured, compactor)
         
         try:
-            self._hook_runner.execute_sync(_HookEvent.AFTER_COMPACTION, result)
+            self._hook_runner.execute_sync(_HookEvent.AFTER_COMPACTION, self._after_compaction_hook_payload(result))
         except Exception as e:
             logger.warning(f"AFTER_COMPACTION hook failed: {e}")
             if getattr(self, '_strict_hooks', False):
@@ -2293,7 +2366,7 @@ Your Role: {self.role}"""
             logger.debug(f"Failed to persist compaction checkpoint (async): {e}")
 
         try:
-            await self._hook_runner.execute(_HookEvent.AFTER_COMPACTION, result)
+            await self._hook_runner.execute(_HookEvent.AFTER_COMPACTION, self._after_compaction_hook_payload(result))
         except Exception as e:
             logger.warning(f"AFTER_COMPACTION hook failed: {e}")
             if getattr(self, '_strict_hooks', False):
@@ -4018,7 +4091,7 @@ Your Role: {self.role}"""
                 from ..context.budgeter import get_model_limit
                 from ..context.tokens import estimate_messages_tokens
                 
-                model_name = self.llm if isinstance(self.llm, str) else "gpt-4o-mini"
+                model_name = self.llm if isinstance(self.llm, str) else DEFAULT_MODEL
                 model_limit = get_model_limit(model_name)
                 # Count the whole request (history + system prompt + tool schemas),
                 # otherwise a large prompt/tool block can push the call over the
@@ -4053,7 +4126,7 @@ Your Role: {self.role}"""
                 from ..context.budgeter import get_model_limit
                 from ..context.tokens import estimate_messages_tokens
 
-                model_name = self.llm if isinstance(self.llm, str) else "gpt-4o-mini"
+                model_name = self.llm if isinstance(self.llm, str) else DEFAULT_MODEL
                 model_limit = get_model_limit(model_name)
                 # Include the system prompt and tool schemas in the budget: the
                 # request can exceed the window on those alone even when the
@@ -4927,11 +5000,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 reflection_output = _get_display_functions()['ReflectionOutput'](**reflection_data)
                             else:
                                 # Use OpenAI's structured output for OpenAI models
-                                _reflection_kwargs = {}
-                                if temperature is not None:
-                                    _reflection_kwargs['temperature'] = temperature
+                                _reflect_model = self.reflect_llm if self.reflect_llm else self.llm
+                                _reflection_kwargs = self._reflection_parse_kwargs(_reflect_model, temperature)
                                 reflection_response = self._openai_client.sync_client.beta.chat.completions.parse(
-                                    model=self.reflect_llm if self.reflect_llm else self.llm,
+                                    model=_reflect_model,
                                     messages=messages,
                                     response_format=_get_display_functions()['ReflectionOutput'],
                                     **_reflection_kwargs
@@ -5549,7 +5621,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         logger.debug(f"Agent.achat failed in {total_time:.2f} seconds: {str(e)}")
                     if _is_fatal_model_error(e):
                         raise
-                    return self._none_after_failed_turn(e)
+                    return await self._anone_after_failed_turn(e)
 
             # For OpenAI client
             # Use the new _build_messages helper method
@@ -5765,11 +5837,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                             self._rollback_chat_history_to(chat_history_length)
                                             return self._guardrail_blocked_message(e)
                                     
-                                    _areflection_kwargs = {}
-                                    if temperature is not None:
-                                        _areflection_kwargs['temperature'] = temperature
+                                    _reflect_model = self.reflect_llm if self.reflect_llm else self.llm
+                                    _areflection_kwargs = self._reflection_parse_kwargs(_reflect_model, temperature)
                                     reflection_response = await self._openai_client.async_client.beta.chat.completions.parse(
-                                        model=self.reflect_llm if self.reflect_llm else self.llm,
+                                        model=_reflect_model,
                                         messages=reflection_messages,
                                         response_format=_get_display_functions()['ReflectionOutput'],
                                         **_areflection_kwargs
@@ -5963,11 +6034,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                             logger.debug(f"Agent.achat completed in {total_time:.2f} seconds")
                                         return await self._atrigger_after_agent_hook(original_prompt, response_text, start_time)
                                     
-                                    _areflection_kwargs = {}
-                                    if temperature is not None:
-                                        _areflection_kwargs['temperature'] = temperature
+                                    _reflect_model = self.reflect_llm if self.reflect_llm else self.llm
+                                    _areflection_kwargs = self._reflection_parse_kwargs(_reflect_model, temperature)
                                     reflection_response = await self._openai_client.async_client.beta.chat.completions.parse(
-                                        model=self.reflect_llm if self.reflect_llm else self.llm,
+                                        model=_reflect_model,
                                         messages=reflection_messages,
                                         response_format=_get_display_functions()['ReflectionOutput'],
                                         **_areflection_kwargs
@@ -6045,7 +6115,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     self._rollback_chat_history_to(chat_history_length)
                     if _is_fatal_model_error(e):
                         raise
-                    return self._none_after_failed_turn(e)
+                    return await self._anone_after_failed_turn(e)
         except (InterruptedError, _RequestLimitCancelled):
             if chat_history_length is not None:
                 self._rollback_chat_history_to(chat_history_length)
@@ -6067,7 +6137,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 self._rollback_chat_history_to(chat_history_length)
             if _is_fatal_model_error(e):
                 raise
-            return self._none_after_failed_turn(e)
+            return await self._anone_after_failed_turn(e)
         finally:
             # Unregister this turn's ownership list from the process-wide
             # live-turn registry once the turn finishes (success or failure).
@@ -6398,6 +6468,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # Once the caller sees text or a local tool starts, replay is unsafe.
         _yielded_text = False
         _tools_ran = False
+        # Final text of a completed stream; the after-turn pipeline runs once,
+        # outside the try below, so its failure never triggers the fallback.
+        _turn_started = time.time()
+        _finished_text = None
         try:
             # Reset the final display flag for each new conversation
             self._final_display_shown = False
@@ -6568,6 +6642,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # Finalize the streamed turn (promotes the partial record or
                     # falls back to a single terminal write).
                     self._finalize_assistant_turn(response_content)
+                    _finished_text = response_content
 
                 except GeneratorExit:
                     # Consumer stopped iterating (e.g. Ctrl-C). Keep whatever
@@ -7119,6 +7194,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 # completed turn, not a dangling partial (Issue
                                 # #5407).
                                 self._finalize_assistant_turn(followup_text)
+                                _finished_text = followup_text
                             else:
                                 # Tools ran and the model then said nothing. Simply
                                 # returning here is indistinguishable from a model
@@ -7137,6 +7213,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             self._append_to_chat_history({"role": "assistant", "content": response_text})
                         # Finalize the streamed turn in the store (Issue #5407).
                         self._finalize_assistant_turn(response_text)
+                        _finished_text = response_text
 
                 except GeneratorExit:
                     # Consumer stopped iterating (e.g. Ctrl-C). Keep whatever
@@ -7196,6 +7273,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             response = self._stream_fallback_chat(prompt, kwargs, e)
             if response:
                 yield response
+        # The fallback path above goes through chat(), which runs its own
+        # after-turn pipeline; only a completed stream sets _finished_text.
+        if _finished_text is not None:
+            self._finish_stream_turn(prompt, _finished_text, _turn_started)
 
     def _stream_fallback_chat(self, prompt: str, kwargs: Dict[str, Any], streaming_error: BaseException) -> Optional[str]:
         """Run the non-streaming ``chat()`` after a streaming attempt failed.
@@ -7354,7 +7435,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             return _explicit
         try:
             from ..context.budgeter import get_model_limit, get_output_reserve
-            model_name = self.llm if isinstance(self.llm, str) else "gpt-4o-mini"
+            model_name = self.llm if isinstance(self.llm, str) else DEFAULT_MODEL
             limit = get_model_limit(model_name)
             reserve = get_output_reserve(model_name)
             return max(1, int(limit * 0.8) - reserve)
@@ -7440,7 +7521,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             
             # Execute AFTER_COMPACTION hook  
             try:
-                self._hook_runner.execute_sync(hook_event_class.AFTER_COMPACTION, None)
+                self._hook_runner.execute_sync(hook_event_class.AFTER_COMPACTION, self._after_compaction_hook_payload(_cr))
             except Exception as e:
                 logger.warning(f"AFTER_COMPACTION hook failed: {e}")
                 if getattr(self, '_strict_hooks', False):
@@ -7525,7 +7606,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             
             # Execute AFTER_COMPACTION hook  
             try:
-                await self._hook_runner.execute(hook_event_class.AFTER_COMPACTION, None)
+                await self._hook_runner.execute(hook_event_class.AFTER_COMPACTION, self._after_compaction_hook_payload(_cr))
             except Exception as e:
                 logger.warning(f"AFTER_COMPACTION hook failed: {e}")
                 if getattr(self, '_strict_hooks', False):
