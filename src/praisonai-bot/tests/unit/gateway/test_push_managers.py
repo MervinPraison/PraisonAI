@@ -657,6 +657,17 @@ class TestSqlitePushStore:
 # ---------------------------------------------------------------------------
 
 class TestPollManagerDurability:
+    def test_deregistering_old_poll_token_preserves_new_queue(self, poll_mgr):
+        old = poll_mgr.register_client(client_id="c1")
+        new = poll_mgr.register_client(client_id="c1")
+
+        assert poll_mgr.deregister_client(old["poll_token"]) is True
+        assert poll_mgr.enqueue_for_client("c1", {"sequence": 1}) is True
+        state = poll_mgr.get_client_state(new["poll_token"])
+        assert state.queue.get_nowait() == {"sequence": 1}
+        assert poll_mgr.deregister_client(new["poll_token"]) is True
+        assert poll_mgr.enqueue_for_client("c1", {"sequence": 2}) is False
+
     @pytest.fixture
     def gateway(self):
         return MockGateway()

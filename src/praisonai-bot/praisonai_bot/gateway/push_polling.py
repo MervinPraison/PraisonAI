@@ -103,7 +103,8 @@ class PollManager:
         """Remove a polling client."""
         state = self._poll_clients.pop(poll_token, None)
         if state:
-            self._client_tokens.pop(state.client_id, None)
+            if self._client_tokens.get(state.client_id) == poll_token:
+                self._client_tokens.pop(state.client_id, None)
             return True
         return False
 
