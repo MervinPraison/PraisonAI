@@ -111,7 +111,7 @@ class DoctorEngine:
                         status=CheckStatus.ERROR,
                         message=f"Check timed out after {timeout}s",
                         remediation=(
-                            "Re-run with a longer per-check timeout, e.g. "
+                            "Re-run the full report with a longer per-check timeout, e.g. "
                             "'praisonai doctor --timeout 60', or check for hanging operations"
                         ),
                         duration_ms=(time.time() - start_time) * 1000,

@@ -2,12 +2,13 @@
 from threading import Event
 
 import pytest
+from typer import BadParameter
 from typer.testing import CliRunner
 
 from praisonai.cli.commands import doctor as doctor_cmd
-from praisonai.cli.features.doctor.engine import DoctorEngine
-from praisonai.cli.features.doctor.handler import DoctorHandler
-from praisonai.cli.features.doctor.models import (
+from praisonai_code.cli.features.doctor.engine import DoctorEngine
+from praisonai_code.cli.features.doctor.handler import DoctorHandler
+from praisonai_code.cli.features.doctor.models import (
     CheckCategory,
     CheckResult,
     CheckStatus,
@@ -21,8 +22,10 @@ from praisonai.cli.features.doctor.models import (
     [([], 10.0), (["--timeout", "60"], 60.0), (["--quick", "--timeout", "25"], 25.0)],
 )
 def test_doctor_applies_timeout_to_engine(monkeypatch, flags, timeout):
+    seen = []
+
     def run(engine, categories):
-        assert engine.config.timeout == timeout
+        seen.append(engine.config.timeout)
         return DoctorReport()
 
     monkeypatch.setattr(DoctorHandler, "_register_checks", lambda self: None)
@@ -31,21 +34,25 @@ def test_doctor_applies_timeout_to_engine(monkeypatch, flags, timeout):
     result = CliRunner().invoke(doctor_cmd.app, flags)
 
     assert result.exit_code == 0, result.output
+    assert seen == [timeout]
 
 
-@pytest.mark.parametrize("value", ["0", "-1", "inf", "nan"])
-def test_doctor_rejects_invalid_timeout(value):
-    result = CliRunner().invoke(doctor_cmd.app, ["--timeout", value])
+@pytest.mark.parametrize(
+    ("flags", "message"),
+    [
+        (["--timeout", "0"], "must be a positive finite number"),
+        (["--timeout", "-1"], "must be a positive finite number"),
+        (["--timeout", "inf"], "must be a positive finite number"),
+        (["--timeout", "nan"], "must be a positive finite number"),
+        (["--timeout", "60", "env"], "use with the full report or --quick"),
+    ],
+)
+def test_doctor_rejects_invalid_timeout(flags, message):
+    result = CliRunner().invoke(doctor_cmd.app, flags, standalone_mode=False)
 
-    assert result.exit_code == 2
-    assert "positive finite number" in result.output
-
-
-def test_doctor_rejects_timeout_with_a_subcommand():
-    result = CliRunner().invoke(doctor_cmd.app, ["--timeout", "60", "env"])
-
-    assert result.exit_code == 2
-    assert "use with the full report or --quick" in result.output
+    assert isinstance(result.exception, BadParameter)
+    assert result.exception.exit_code == 2
+    assert str(result.exception) == message
 
 
 def test_timeout_remediation_cites_real_option():
