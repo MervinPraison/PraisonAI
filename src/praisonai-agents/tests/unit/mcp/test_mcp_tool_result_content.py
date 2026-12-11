@@ -103,6 +103,12 @@ def test_is_error_without_text_keeps_the_structured_diagnostic(content):
     assert tool_result_output("t", failed) == {"error": '{"error": "rate limit exceeded"}', "mcp_error": True}
 
 
+def test_is_error_keeps_embedded_resource_text_over_structured_content():
+    block = SimpleNamespace(type="resource", resource=SimpleNamespace(uri="file:///e.log", text="quota exhausted"))
+    failed = SimpleNamespace(isError=True, content=[block], structuredContent={})
+    assert tool_result_output("t", failed) == {"error": "quota exhausted", "mcp_error": True}
+
+
 @pytest.mark.parametrize("module_name, class_name", REMOTE_TOOLS)
 def test_remote_tool_returns_every_block(module_name, class_name, loop):
     result = SimpleNamespace(isError=False, content=[_text("first"), _text("second")])

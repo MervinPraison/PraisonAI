@@ -290,7 +290,10 @@ def tool_result_output(tool_name: str, result: Any) -> Any:
         content = getattr(result, "content", None) or []
         text = tool_result_text(result) if content else ""
         structured = getattr(result, "structuredContent", None)
-        has_text = any((getattr(block, "text", None) or "").strip() for block in content)
+        has_text = any(
+            (getattr(block, "text", None) or getattr(getattr(block, "resource", None), "text", None) or "").strip()
+            for block in content
+        )
         if not has_text and structured is not None:
             # Diagnostics only in structuredContent still reach the error classifier (rate limit, timeout, ...).
             text = json.dumps(structured, default=str)
