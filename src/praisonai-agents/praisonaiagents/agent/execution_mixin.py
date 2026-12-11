@@ -20,7 +20,7 @@ from dataclasses import dataclass
 
 # Shared lazy display helpers (cached, thread-safe; avoid circular imports)
 from ._lazy_display import _get_console, _get_live, _get_display_functions
-from .turn_lock import serial_aturn
+from .turn_lock import _loop_lock, serial_aturn
 from ..llm.model_providers import DEFAULT_MODEL
 
 logger = logging.getLogger(__name__)
@@ -334,7 +334,67 @@ class ExecutionMixin:
                 stream_requested = sys.stdout.isatty()
         
         kwargs['stream'] = stream_requested
+        if (
+            getattr(self, '_output_file', None)
+            and not stream_requested
+            and getattr(self, 'backend', None) is None
+            and getattr(self, '_cli_backend', None) is None
+        ):
+            return await self._astart_with_output(prompt, **kwargs)
         return await self._aexecute_run_prompt(prompt, **kwargs)
+
+    @serial_aturn
+    async def _astart_with_output(self, prompt, **kwargs):
+        async def finish_cancelled(work):
+            done = asyncio.gather(work, return_exceptions=True)
+            while not done.done():
+                try:
+                    await asyncio.shield(done)
+                except asyncio.CancelledError:
+                    continue
+            (error,) = done.result()
+            if isinstance(error, Exception):
+                logger.warning("Async output turn failed after cancellation", exc_info=error)
+
+        # Keep observing caller cancellation even if the provider suppresses it.
+        model = asyncio.create_task(self._aexecute_run_prompt(prompt, **kwargs))
+        try:
+            result = await asyncio.shield(model)
+        except asyncio.CancelledError:
+            model.cancel()
+            await finish_cancelled(model)
+            raise
+        if not result:
+            return result
+
+        # A nested hard timeout can release its turn during a write. Wait for
+        # that write before submitting another worker to the executor.
+        async with _loop_lock(self, "_output_write_loop_locks"):
+            gate = threading.Lock()
+            cancelled = started = False
+
+            def write_output():
+                nonlocal started
+                with gate:
+                    if cancelled:
+                        return
+                    started = True
+                self._save_output_to_file(str(result))
+
+            loop = asyncio.get_running_loop()
+            write = loop.run_in_executor(None, contextvars.copy_context().run, write_output)
+            try:
+                await asyncio.shield(write)
+            except asyncio.CancelledError:
+                with gate:
+                    cancelled = True
+                    in_flight = started
+                if in_flight:
+                    await finish_cancelled(write)
+                else:
+                    write.cancel()
+                raise
+        return result
 
     async def _aexecute_run_prompt(self, prompt, **kwargs):
         # Initial async parity covers planning with the Agent's native model.

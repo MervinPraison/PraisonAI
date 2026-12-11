@@ -27,13 +27,13 @@ def _thread_lock(agent) -> threading.Lock:
     return lock
 
 
-def _loop_lock(agent) -> asyncio.Lock:
+def _loop_lock(agent, attribute="_turn_loop_locks") -> asyncio.Lock:
     loop = asyncio.get_running_loop()
     with _create_guard:
-        locks = agent.__dict__.get("_turn_loop_locks")
+        locks = agent.__dict__.get(attribute)
         if locks is None:
             locks = weakref.WeakKeyDictionary()
-            object.__setattr__(agent, "_turn_loop_locks", locks)
+            object.__setattr__(agent, attribute, locks)
         if loop not in locks:
             locks[loop] = asyncio.Lock()
         return locks[loop]
