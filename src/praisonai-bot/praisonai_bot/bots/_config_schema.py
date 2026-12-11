@@ -252,7 +252,11 @@ class StreamingConfigSchema(BaseModel):
         default=False,
         description="Show transient task text for Telegram, Discord, or Slack bot start.",
     )
-    
+    # Draft mode: hold the first post until this many answer chars exist (0 = off).
+    stream_min_initial_chars: int = Field(default=0, ge=0)
+    # Keep a posted preview visible at least this long before the final edit (0 = off).
+    stream_min_preview_dwell_ms: int = Field(default=0, ge=0)
+
     @field_validator("mode")
     @classmethod
     def validate_streaming_mode(cls, v: str) -> str:

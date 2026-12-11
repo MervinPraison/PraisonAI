@@ -1,0 +1,134 @@
+"""DraftStreamer first-post debounce and preview dwell (issue #7483).
+
+``stream_min_initial_chars`` holds back the first draft post so fast turns
+send one final message and never an empty "thinking" placeholder.
+``stream_min_preview_dwell_ms`` keeps a posted preview visible before the
+final edit replaces it. Both default to 0 (unchanged behaviour).
+"""
+
+from unittest.mock import AsyncMock
+
+import pytest
+
+from praisonaiagents.streaming.events import StreamEvent, StreamEventType
+from praisonai_bot.bots import _streaming
+from praisonai_bot.bots._config_schema import StreamingConfigSchema
+from praisonai_bot.bots._streaming import DraftStreamer, StreamingConfig, StreamingMode
+
+
+def _adapter():
+    adapter = AsyncMock()
+    adapter.capabilities = {}
+    adapter.send_message = AsyncMock(return_value={"message_id": "m1"})
+    adapter.edit_message = AsyncMock(return_value=None)
+    adapter.delete_message = AsyncMock(return_value=True)
+    return adapter
+
+
+def _delta(text):
+    return StreamEvent(type=StreamEventType.DELTA_TEXT, content=text)
+
+
+@pytest.mark.asyncio
+async def test_default_posts_placeholder_immediately():
+    adapter = _adapter()
+    streamer = DraftStreamer(adapter, "c", StreamingConfig(mode=StreamingMode.DRAFT))
+    assert await streamer.start() == "m1"
+    adapter.send_message.assert_awaited_once_with("c", "🤔 Thinking...")
+
+
+@pytest.mark.asyncio
+async def test_fast_turn_sends_single_final_message():
+    adapter = _adapter()
+    cfg = StreamingConfig(mode=StreamingMode.DRAFT, stream_min_initial_chars=30)
+    streamer = DraftStreamer(adapter, "c", cfg)
+
+    assert await streamer.start() == ""
+    await streamer.on_event(_delta("Hi"))
+    assert adapter.send_message.await_count == 0
+
+    assert await streamer.finalize("Hi there") is True
+    adapter.send_message.assert_awaited_once_with("c", "Hi there")
+    adapter.edit_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_threshold_posts_content_then_final_edits_it():
+    adapter = _adapter()
+    cfg = StreamingConfig(mode=StreamingMode.DRAFT, stream_min_initial_chars=10)
+    streamer = DraftStreamer(adapter, "c", cfg)
+    await streamer.start()
+
+    await streamer.on_event(_delta("Hello wonderful world"))
+    await streamer._update_task
+
+    adapter.send_message.assert_awaited_once_with("c", "Hello wonderful world")
+    assert await streamer.finalize("Hello wonderful world!") is True
+    adapter.edit_message.assert_awaited_with("c", "m1", "Hello wonderful world!")
+    assert adapter.send_message.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_abort_before_first_post_deletes_nothing():
+    adapter = _adapter()
+    cfg = StreamingConfig(mode=StreamingMode.DRAFT, stream_min_initial_chars=30)
+    streamer = DraftStreamer(adapter, "c", cfg)
+    await streamer.start()
+    await streamer.abort()
+    adapter.send_message.assert_not_awaited()
+    adapter.delete_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_abort_after_deferred_post_deletes_posted_draft():
+    adapter = _adapter()
+    cfg = StreamingConfig(mode=StreamingMode.DRAFT, stream_min_initial_chars=5)
+    streamer = DraftStreamer(adapter, "c", cfg)
+    await streamer.start()
+    await streamer.on_event(_delta("enough text"))
+    await streamer.abort()  # waits for the in-flight first post
+    adapter.delete_message.assert_awaited_once_with("c", "m1")
+
+
+@pytest.mark.asyncio
+async def test_preview_dwell_delays_final_edit(monkeypatch):
+    slept = []
+
+    async def _fake_sleep(seconds):
+        slept.append(seconds)
+
+    adapter = _adapter()
+    cfg = StreamingConfig(mode=StreamingMode.DRAFT, stream_min_preview_dwell_ms=1200)
+    streamer = DraftStreamer(adapter, "c", cfg)
+    await streamer.start()
+    monkeypatch.setattr(_streaming.asyncio, "sleep", _fake_sleep)
+    await streamer.finalize("done")
+
+    assert slept and 0 < slept[0] <= 1.2
+    adapter.edit_message.assert_awaited_with("c", "m1", "done")
+
+
+@pytest.mark.asyncio
+async def test_no_dwell_by_default(monkeypatch):
+    slept = []
+
+    async def _fake_sleep(seconds):
+        slept.append(seconds)
+
+    adapter = _adapter()
+    streamer = DraftStreamer(adapter, "c", StreamingConfig(mode=StreamingMode.DRAFT))
+    await streamer.start()
+    monkeypatch.setattr(_streaming.asyncio, "sleep", _fake_sleep)
+    await streamer.finalize("done")
+    assert slept == []
+
+
+def test_yaml_parsing_through_schema():
+    raw = {"mode": "draft", "stream_min_initial_chars": 30, "stream_min_preview_dwell_ms": 1200}
+    cfg = StreamingConfig.from_dict(StreamingConfigSchema(**raw).model_dump())
+    assert cfg.stream_min_initial_chars == 30
+    assert cfg.stream_min_preview_dwell_ms == 1200
+
+    defaults = StreamingConfig.from_dict({"mode": "draft"})
+    assert defaults.stream_min_initial_chars == 0
+    assert defaults.stream_min_preview_dwell_ms == 0
