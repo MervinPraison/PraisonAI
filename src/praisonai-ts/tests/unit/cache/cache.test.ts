@@ -120,6 +120,37 @@ describe('MemoryCache', () => {
   });
 });
 
+describe('MemoryCache expired capacity', () => {
+  afterEach(() => jest.useRealTimers());
+
+  it('reclaims expired entries before evicting the oldest live entry', async () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(1_000);
+    const cache = new MemoryCache({ maxSize: 2 });
+    await cache.set('oldest-live', 'keep');
+    await cache.set('expires-first', 'discard', 50);
+    jest.setSystemTime(1_051);
+    await cache.set('new', 'new');
+
+    expect(await cache.keys()).toEqual(['oldest-live', 'new']);
+    expect(await cache.get('oldest-live')).toBe('keep');
+  });
+
+  it.each([
+    ['size', 1],
+    ['keys', ['live']],
+  ] as const)('%s excludes expired values without requiring a read first', async (method, expected) => {
+    jest.useFakeTimers();
+    jest.setSystemTime(1_000);
+    const cache = new MemoryCache();
+    await cache.set('expired', 'discard', 10);
+    await cache.set('live', 'keep');
+    jest.setSystemTime(1_011);
+
+    expect(await cache[method]()).toEqual(expected);
+  });
+});
+
 describe('FileCache', () => {
   let cache: FileCache;
   const testDir = '/tmp/praisonai-test-cache-' + Date.now();
