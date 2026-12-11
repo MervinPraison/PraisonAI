@@ -5548,11 +5548,19 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         tools,
                         memory_prefetch_context=memory_prefetch_context,
                     )
-                    # C1 - per-call seed forwarding (async path)  
+                    request_history = effective_history
+                    if self.context_manager:
+                        request_history, _ = await asyncio.to_thread(
+                            self._apply_context_management,
+                            list(effective_history),
+                            _custom_system_prompt,
+                            tools,
+                        )
+                    # C1 - per-call seed forwarding (async path)
                     llm_kwargs = {
                         'prompt': prompt,
                         'system_prompt': _custom_system_prompt,
-                        'chat_history': self._history_before_turn(effective_history, normalized_content),
+                        'chat_history': self._history_before_turn(request_history, normalized_content),
                         'temperature': temperature,
                         'tools': tools,
                         'output_json': output_json,
@@ -5612,7 +5620,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     
                     # Apply guardrail validation for custom LLM response
                     try:
-                        validated_response = await self._aapply_guardrail_with_retry(response_text, prompt, temperature, tools, task_name, task_description, task_id, messages=[{"role": "system", "content": _custom_system_prompt}] + list(effective_history) if _custom_system_prompt else effective_history)
+                        validated_response = await self._aapply_guardrail_with_retry(response_text, prompt, temperature, tools, task_name, task_description, task_id, messages=[{"role": "system", "content": _custom_system_prompt}] + list(request_history) if _custom_system_prompt else request_history)
                         # Commit + persist only the approved reply (matches sync chat()).
                         await self._acommit_assistant_reply(validated_response, tool_turns=replayed_turns)
                         # Coerce into the requested Pydantic model so callers
@@ -5700,6 +5708,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             # --- Context compaction (async standard OpenAI path) ---
             from ..hooks import HookEvent as _HE2
             await self._apply_context_compaction_async(messages, _HE2)
+            if self.context_manager:
+                # These messages already include the system prompt.
+                messages, _ = await asyncio.to_thread(
+                    self._apply_context_management, messages, tools=tools,
+                )
 
             reflection_count = 0
             start_time = time.time()
