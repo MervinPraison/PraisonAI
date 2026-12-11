@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Changes
+- `praisonai-train --version` (or `-V`) prints the installed version.
+
+## 0.3.0
+
+Released with `praisonai` 4.9.0, which requires `praisonai-train>=0.3.0`. Train 0.3.0 succeeds 0.2.18 and retains the single-device reranker fix for multi-GPU hosts (#7379) and SentencePiece support in the `[classification]` extra (#7380).
+
+Install the CLI with LLM fine-tuning using `pip install "praisonai[train]"`. Add any task extras you need, for example `pip install "praisonai-train[reranker,classification]>=0.3.0"`.
+
 ## 0.2.17 (10 Dec 2026)
 
 ### New

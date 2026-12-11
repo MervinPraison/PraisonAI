@@ -6,7 +6,10 @@ TDD: Tests for file change tracking with shadow git repository.
 
 import os
 import shutil
+import subprocess
 import tempfile
+
+import pytest
 
 from praisonaiagents.snapshot import FileSnapshot, SnapshotInfo, FileDiff
 
@@ -218,6 +221,44 @@ class TestFileSnapshot:
         # The later-added tracked file is correctly pruned.
         assert not os.path.exists(os.path.join(self.project_dir, "extra.py"))
 
+    def test_restore_keeps_gitignored_and_non_ascii_files(self):
+        """Restore-all must use git's ignore rules and unquoted paths."""
+        def write(rel, text):
+            path = os.path.join(self.project_dir, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+
+        write(".gitignore", "build/\nlogs/*.log\n/secrets.json\n")
+        write("build/artifact.bin", "x")
+        write("logs/run.log", "x")
+        write("secrets.json", "{}")
+        write(os.path.join("docs", "café.md"), "notes v1\n")
+
+        snapshot = FileSnapshot(self.project_dir, snapshot_dir=self.snapshot_dir)
+        info = snapshot.track(message="before edit")
+
+        write("README.md", "edited\n")
+        write("created_later.py", "x = 1\n")
+        write(os.path.join("docs", "café.md"), "notes v2\n")
+
+        assert snapshot.restore(info.commit_hash) is True
+
+        for rel in ("build/artifact.bin", "logs/run.log", "secrets.json"):
+            assert os.path.exists(os.path.join(self.project_dir, rel)), rel
+        with open(os.path.join(self.project_dir, "docs", "café.md"), encoding="utf-8") as f:
+            assert f.read() == "notes v1\n"
+        with open(os.path.join(self.project_dir, "README.md")) as f:
+            assert f.read() == "# Test Project\n"
+        assert not os.path.exists(os.path.join(self.project_dir, "created_later.py"))
+
+    def test_restore_unknown_commit_deletes_nothing(self):
+        snapshot = FileSnapshot(self.project_dir, snapshot_dir=self.snapshot_dir)
+        snapshot.track(message="Initial")
+        assert snapshot.restore("0" * 40) is False
+        assert os.path.exists(os.path.join(self.project_dir, "README.md"))
+        assert os.path.exists(os.path.join(self.project_dir, "src", "main.py"))
+
     def test_restore_specific_files(self):
         """Test restoring specific files."""
         snapshot = FileSnapshot(
@@ -371,3 +412,122 @@ class TestFileSnapshot:
         # Verify reverted
         with open(os.path.join(self.project_dir, "README.md"), "r") as f:
             assert f.read() == original
+
+
+@pytest.mark.parametrize("excluded_at", ["target", "current"])
+@pytest.mark.parametrize("subdir", ["", "nested"])
+def test_restore_preserves_file_when_ignore_rules_change(tmp_path, excluded_at, subdir):
+    project = tmp_path / "project"
+    project.mkdir()
+    data = project / subdir
+    data.mkdir(exist_ok=True)
+    ignore = data / ".gitignore"
+    ignore.write_text("/artifact.bin\n" if excluded_at == "target" else "# managed\n")
+    artifact = data / "artifact.bin"
+    artifact.write_text("original contents")
+    visible = project / "visible.txt"
+    visible.write_text("original visible contents")
+    snapshot = FileSnapshot(str(project), snapshot_dir=str(tmp_path / "snapshots"))
+    target = snapshot.track().commit_hash
+
+    ignore.write_text("/artifact.bin\n" if excluded_at == "current" else "# managed\n")
+    artifact.write_text("local contents")
+    visible.write_text("updated visible contents")
+    snapshot.track()
+
+    assert snapshot.restore(target)
+    assert artifact.read_text() == "local contents"
+    assert visible.read_text() == "original visible contents"
+    assert ignore.read_text() == ("/artifact.bin\n" if excluded_at == "target" else "# managed\n")
+
+
+def test_agent_undo_preserves_excluded_files_and_restores_unicode_paths(tmp_path, tmp_path_factory, monkeypatch):
+    from praisonaiagents import Agent
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".gitignore").write_text("/build/\n")
+    artifact = tmp_path / "build" / "generated.bin"
+    artifact.parent.mkdir()
+    artifact.write_text("original local data")
+    source = tmp_path / "café.py"
+    source.write_text("before", encoding="utf-8")
+    agent = Agent(
+        name="restore",
+        autonomy={
+            "enabled": True,
+            "snapshot": True,
+            "track_changes": True,
+            "snapshot_dir": str(tmp_path_factory.mktemp("snapshots")),
+        },
+    )
+
+    async def edit(*args, **kwargs):
+        source.write_text("after", encoding="utf-8")
+        artifact.write_text("new local data")
+        return "<promise>DONE</promise>"
+
+    monkeypatch.setattr(agent, "achat", edit)
+    agent.run_autonomous("edit files", max_iterations=1, completion_promise="DONE")
+
+    assert agent.undo()
+    assert artifact.read_text() == "new local data"
+    assert source.read_text(encoding="utf-8") == "before"
+
+
+def test_restore_uses_literal_filename_with_symlinked_sibling(tmp_path, monkeypatch):
+    monkeypatch.setenv("SNAPSHOT_FILENAME", "other.txt")
+    project = tmp_path / "project"
+    project.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    sibling = project / "linked"
+    try:
+        sibling.symlink_to(outside, target_is_directory=True)
+    except (NotImplementedError, OSError) as exc:
+        pytest.skip(f"Directory links unavailable: {exc}")
+    local = outside / "local.txt"
+    local.write_text("outside contents")
+    literal = project / "$SNAPSHOT_FILENAME"
+    destination = project / "other.txt"
+    literal.write_text("literal contents")
+    destination.write_text("other contents")
+    snapshot = FileSnapshot(str(project), snapshot_dir=str(tmp_path / "snapshots"))
+    target = snapshot.track().commit_hash
+    literal.write_text("edited")
+    snapshot.track()
+
+    assert snapshot.restore(target)
+    assert literal.read_text() == "literal contents"
+    assert destination.read_text() == "other contents"
+    assert local.read_text() == "outside contents"
+    assert sibling.is_symlink()
+
+
+def test_restore_replays_committed_ignored_file_tracked_by_project_git(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+
+    def git(*args):
+        subprocess.run(["git", *args], cwd=project, check=True, capture_output=True)
+
+    git("init", "-q")
+    tracked = project / "generated-config.json"
+    tracked.write_text("saved baseline")
+    git("add", "--", tracked.name)
+    snapshot = FileSnapshot(str(project), snapshot_dir=str(tmp_path / "snapshots"))
+    snapshot.track()
+
+    ignore = project / ".gitignore"
+    ignore.write_text("/generated-config.json\n")
+    target = snapshot.track()
+    tracked.write_text("edited")
+
+    extra = project / "local-config.json"
+    extra.write_text("local contents")
+    git("add", "--", extra.name)
+    ignore.write_text("/generated-config.json\n/local-config.json\n")
+    snapshot.track()
+
+    assert snapshot.restore(target.commit_hash)
+    assert tracked.read_text() == "saved baseline"
+    assert extra.read_text() == "local contents"

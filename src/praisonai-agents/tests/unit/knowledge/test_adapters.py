@@ -26,6 +26,59 @@ def sqlite_knowledge(tmp_path, monkeypatch):
     adapter._get_conn().close()
 
 
+def test_sqlite_knowledge_honors_configured_db_path(tmp_path, monkeypatch):
+    from praisonaiagents.knowledge import Knowledge
+    from praisonaiagents.knowledge.adapters.factories import SQLiteKnowledgeAdapter
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setenv("ANONYMIZED_TELEMETRY", "False")
+    db_path = tmp_path / "custom-knowledge.db"
+    config = {
+        "vector_store": {"provider": "sqlite", "config": {"db_path": str(db_path)}}
+    }
+    scope = {"user_id": "test-user"}
+    text = "The pilot project uses a blue notebook."
+    writer = Knowledge(config=config, verbose=True)
+    assert isinstance(writer.memory, SQLiteKnowledgeAdapter)
+    try:
+        assert writer.store(text, **scope).success
+    finally:
+        writer.memory._get_conn().close()
+
+    assert db_path.is_file()
+    assert not (tmp_path / "knowledge.db").exists()
+
+    reader = Knowledge(config=config, verbose=True)
+    try:
+        assert [item.text for item in reader.search("blue notebook", **scope).results] == [text]
+    finally:
+        reader.memory._get_conn().close()
+
+
+def test_sqlite_knowledge_db_path_precedence_and_fallback(tmp_path, monkeypatch):
+    from praisonaiagents.knowledge.adapters.factories import SQLiteKnowledgeAdapter
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    explicit = tmp_path / "explicit.db"
+    config_path = tmp_path / "configured.db"
+    config = {
+        "vector_store": {"provider": "sqlite", "config": {"db_path": str(config_path)}}
+    }
+    adapter = SQLiteKnowledgeAdapter(config=config, db_path=explicit)
+    adapter._get_conn().close()
+    assert explicit.is_file()
+    assert not config_path.exists()
+
+    # Do not reinterpret a different provider's configuration during fallback.
+    config["vector_store"]["provider"] = "chroma"
+    adapter = SQLiteKnowledgeAdapter(config=config)
+    adapter._get_conn().close()
+    assert (tmp_path / "knowledge.db").is_file()
+    assert not config_path.exists()
+
+
 def test_sqlite_knowledge_search_matches_natural_language(sqlite_knowledge):
     scope = {"user_id": "customer", "agent_id": "support", "run_id": "current"}
     refund = "Refunds are accepted within 30 days of purchase with a receipt."
