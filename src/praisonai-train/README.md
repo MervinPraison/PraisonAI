@@ -146,6 +146,9 @@ Each kind of model has its own extra, so you install only what you train:
 | `[image]` | diffusers, peft, pillow | `image` |
 | `[all]` | everything above | all of them |
 
+For embedding training, an automatic `eval_size` split holds out complete anchors. Rows sharing
+an anchor stay together, and retrieval evaluation counts all of their positive passages for that query.
+
 Keep `[embedding]`, `[reranker]` and `[classification]` in their own virtual environment when the LLM environment pins
 an older torch (such as `2.6.0+cu124` for a CUDA 12.4 driver): their newer transformers and sentence-transformers need
 a newer torch. `praisonai-train llm -c config.yaml --dry-run` warns when a task's libraries are installed but fail to
