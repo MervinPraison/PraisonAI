@@ -147,17 +147,51 @@ export class FileSessionStore implements ISessionStore {
         }
     }
 
+    private async snapshotTarget(
+        fs: typeof import('fs/promises'),
+        path: typeof import('path'),
+    ): Promise<string> {
+        let candidate = this.filePath;
+        for (let links = 0; links <= 40; links++) {
+            // Resolve the directory first so the filesystem handles symlinks and '..' in order.
+            const parent = await fs.realpath(path.dirname(candidate));
+            const trailingSeparator = candidate.endsWith('/') || candidate.endsWith(path.sep);
+            const target = path.join(parent, path.basename(candidate)) + (trailingSeparator ? path.sep : '');
+            const entry = await fs.lstat(target).catch((error: NodeJS.ErrnoException) => {
+                if (error.code !== 'ENOENT') throw error;
+                return undefined;
+            });
+            if (!entry?.isSymbolicLink()) return target;
+
+            const link = await fs.readlink(target);
+            // A relative link is relative to its own parent, and must retain any '..'.
+            candidate = path.isAbsolute(link) ? link : `${parent}${path.sep}${link}`;
+        }
+        throw Object.assign(new Error(`Too many symbolic links for session file: ${this.filePath}`), { code: 'ELOOP' });
+    }
+
     async save(): Promise<void> {
         this.pendingSaves++;
         const saving = this.saveQueue.then(async () => {
             const fs = await import('fs').then(m => m.promises);
+            const path = await import('path');
             const data = JSON.stringify(Array.from(this.sessions.values()), null, 2);
             // Only this snapshot is clean; mutations during the write stay dirty.
             this.dirty = false;
+            let tempPath: string | undefined;
+            let written = false;
             try {
-                await fs.writeFile(this.filePath, data);
+                const targetPath = await this.snapshotTarget(fs, path);
+                tempPath = path.join(path.dirname(targetPath), `.praison-session-${randomUUID()}.tmp`);
+                await fs.writeFile(tempPath, data, { flag: 'wx', mode: 0o600 });
+                written = true;
+                await fs.rename(tempPath, targetPath);
             } catch (error) {
                 this.dirty = true;
+                // A failed exclusive open may have found a file owned by another save.
+                if (tempPath && (written || (error as NodeJS.ErrnoException).code !== 'EEXIST')) {
+                    await fs.rm(tempPath, { force: true }).catch(() => {});
+                }
                 throw error;
             }
         });
