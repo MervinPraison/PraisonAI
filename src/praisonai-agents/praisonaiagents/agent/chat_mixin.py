@@ -305,6 +305,28 @@ class ChatMixin:
         return {'temperature': temperature}
 
     def _none_after_failed_turn(self, exc):
+        if not self._remember_failed_turn(exc):
+            return None
+        try:
+            data = self._on_error_input(exc)
+            if data is not None:
+                self._hook_runner.execute_sync(data.event_name, data)
+        except Exception:
+            logger.debug("ON_ERROR hook dispatch failed", exc_info=True)
+        return None
+
+    async def _anone_after_failed_turn(self, exc):
+        if not self._remember_failed_turn(exc):
+            return None
+        try:
+            data = self._on_error_input(exc)
+            if data is not None:
+                await self._hook_runner.execute_async(data.event_name, data)
+        except Exception:
+            logger.debug("ON_ERROR hook dispatch failed", exc_info=True)
+        return None
+
+    def _remember_failed_turn(self, exc):
         """Return None for a failed turn (1.x contract), but say so and keep the error.
 
         ``chat()``/``achat()``/``start()`` return None when the LLM call fails;
@@ -315,8 +337,7 @@ class ChatMixin:
         self._last_error = exc
         from ..llm.error_classifier import is_shutdown_error
         if is_shutdown_error(exc):  # cut off by Ctrl-C/exit: nobody is waiting for this turn
-            return None
-        self._emit_on_error(exc)
+            return False
         # Stable text (no str(exc): request IDs/timestamps would defeat the
         # default once-per-location filter). Under ``-W error`` the warning
         # must not escape or replace the saved error: the contract is None.
@@ -330,29 +351,21 @@ class ChatMixin:
             )
         except FutureWarning:
             pass
-        return None
+        return True
 
-    def _emit_on_error(self, exc):
-        """Fire ``ON_ERROR`` (and so ``Plugin.on_error``) for a failed turn.
-
-        ``ON_ERROR`` is the terminal event of a failed turn: ``AFTER_AGENT``
-        follows only a turn that produced a response. Best-effort: an observer
-        must never mask or replace the original error.
-        """
+    def _on_error_input(self, exc):
+        """Build the terminal event for a failed turn with ON_ERROR observers."""
         runner = getattr(self, "_hook_runner", None)
         from ..hooks import HookEvent, OnErrorInput
         if runner is None or not runner.registry.has_hooks(HookEvent.ON_ERROR):
             return
-        try:
-            runner.execute_sync(HookEvent.ON_ERROR, OnErrorInput(
-                session_id=getattr(self, '_session_id', 'default'), cwd=os.getcwd(),
-                event_name=HookEvent.ON_ERROR, timestamp=str(time.time()),
-                agent_name=getattr(self, 'name', None),
-                error_type=type(exc).__name__, error_message=str(exc),
-                context={"stop_reason": getattr(self, "_last_stop_reason", None)},
-            ))
-        except Exception:
-            logger.debug("ON_ERROR hook dispatch failed", exc_info=True)
+        return OnErrorInput(
+            session_id=getattr(self, "_session_id", "default"), cwd=os.getcwd(),
+            event_name=HookEvent.ON_ERROR, timestamp=str(time.time()),
+            agent_name=getattr(self, "name", None),
+            error_type=type(exc).__name__, error_message=str(exc),
+            context={"stop_reason": getattr(self, "_last_stop_reason", None)},
+        )
 
     def _finish_stream_turn(self, prompt, response_text, start_time):
         """Run the after-turn pipeline for a completed streamed turn.
@@ -360,7 +373,7 @@ class ChatMixin:
         Same finaliser as chat(): AFTER_AGENT, memory persistence,
         auto-memory, auto-learning, nudge and skill review. Text already
         yielded cannot be rewritten, so an AFTER_AGENT rewrite only updates
-        the stored history and memory.
+        in-memory history and memory.
         """
         final = self._trigger_after_agent_hook(prompt, response_text, start_time)
         if final != response_text:
@@ -368,6 +381,8 @@ class ChatMixin:
                 f"Agent {getattr(self, 'name', '')}: AFTER_AGENT modified a streamed "
                 "response; the text already yielded to the caller is unchanged."
             )
+
+    @property
     def last_durable_run_id(self) -> Optional[str]:
         """Identifier of the most recently started durable turn, if any."""
         return getattr(self, "_last_durable_run_id", None)
@@ -5606,7 +5621,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         logger.debug(f"Agent.achat failed in {total_time:.2f} seconds: {str(e)}")
                     if _is_fatal_model_error(e):
                         raise
-                    return self._none_after_failed_turn(e)
+                    return await self._anone_after_failed_turn(e)
 
             # For OpenAI client
             # Use the new _build_messages helper method
@@ -6100,7 +6115,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     self._rollback_chat_history_to(chat_history_length)
                     if _is_fatal_model_error(e):
                         raise
-                    return self._none_after_failed_turn(e)
+                    return await self._anone_after_failed_turn(e)
         except (InterruptedError, _RequestLimitCancelled):
             if chat_history_length is not None:
                 self._rollback_chat_history_to(chat_history_length)
@@ -6122,7 +6137,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 self._rollback_chat_history_to(chat_history_length)
             if _is_fatal_model_error(e):
                 raise
-            return self._none_after_failed_turn(e)
+            return await self._anone_after_failed_turn(e)
         finally:
             # Unregister this turn's ownership list from the process-wide
             # live-turn registry once the turn finishes (success or failure).

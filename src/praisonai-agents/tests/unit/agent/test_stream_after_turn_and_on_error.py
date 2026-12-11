@@ -1,5 +1,7 @@
 """Streamed turns run the after-turn pipeline; failed turns emit ON_ERROR (#7479)."""
 
+import asyncio
+
 import pytest
 
 from praisonaiagents import Agent
@@ -99,6 +101,29 @@ def test_failed_turn_emits_on_error(agent):
         agent._hook_runner.registry.unregister(hook_id)
     assert [(d.error_type, d.error_message) for d in seen] == [("ValueError", "boom")]
     assert seen[0].agent_name == "s"
+
+
+async def test_failed_async_chat_emits_on_error_on_the_callers_loop(agent, monkeypatch):
+    seen = []
+    error = ValueError("boom")
+
+    async def model_failure(*args, **kwargs):
+        raise error
+
+    async def on_error(data):
+        seen.append((asyncio.get_running_loop(), data.error_message))
+        return HookResult.allow()
+
+    monkeypatch.setattr(agent, "_achat_completion_with_retry", model_failure)
+    hook_id = agent._hook_runner.registry.register_function(HookEvent.ON_ERROR, on_error)
+    try:
+        with pytest.warns(FutureWarning):
+            assert await agent.achat("hi") is None
+    finally:
+        agent._hook_runner.registry.unregister(hook_id)
+
+    assert agent._last_error is error
+    assert seen == [(asyncio.get_running_loop(), "boom")]
 
 
 def test_failing_on_error_hook_does_not_mask_original_error(agent):
