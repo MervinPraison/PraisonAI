@@ -134,13 +134,13 @@ class GatewayApprovalBackend:
 
     def _pending_key(self, request: ApprovalRequest) -> Optional[tuple[int, str]]:
         try:
-            from praisonaiagents.agent.tool_execution import _active_turn_cancel
+            from praisonaiagents.approval.utils import get_active_approval_turn
         except ImportError:
             # Older supported core SDKs do not expose the per-turn context.
             return None
 
-        turn = _active_turn_cancel.get()
-        if turn is None or getattr(turn[0], "_approval_backend", None) is not self:
+        turn = get_active_approval_turn(self)
+        if turn is None:
             return None
         try:
             identity = json.dumps(
@@ -153,8 +153,7 @@ class GatewayApprovalBackend:
             )
         except (TypeError, ValueError, RecursionError):
             return None
-        # The Agent binds a new tuple for each turn, even without a cancel token.
-        return id(turn), identity
+        return turn, identity
 
     async def _request_approval(self, request: ApprovalRequest) -> ApprovalDecision:
         # Bind this pending approval to the originating turn's liveness when the

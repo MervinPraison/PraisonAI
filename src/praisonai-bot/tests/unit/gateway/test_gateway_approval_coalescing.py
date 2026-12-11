@@ -94,9 +94,9 @@ async def test_gateway_approval_coalesces_only_pending_calls_in_one_turn(
 @pytest.mark.parametrize("older_core", [False, True])
 async def test_unbound_gateway_requests_keep_separate_prompts(older_core, monkeypatch):
     if older_core:
-        from praisonaiagents.agent import tool_execution
+        from praisonaiagents.approval import utils
 
-        monkeypatch.delattr(tool_execution, "_active_turn_cancel")
+        monkeypatch.delattr(utils, "get_active_approval_turn")
     manager = SignallingManager()
     backend = GatewayApprovalBackend(manager=manager, timeout=2)
     requests = [ApprovalRequest("remember", {"value": "sample"}, "low") for _ in range(2)]
