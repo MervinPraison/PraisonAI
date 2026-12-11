@@ -287,10 +287,12 @@ def tool_result_text(result: Any) -> str:
 def tool_result_output(tool_name: str, result: Any) -> Any:
     """What a tool call hands the agent: the result text, or the structured error dict when ``isError`` is set."""
     if getattr(result, "isError", False):
-        text = tool_result_text(result) if getattr(result, "content", None) else ""
+        content = getattr(result, "content", None) or []
+        text = tool_result_text(result) if content else ""
         structured = getattr(result, "structuredContent", None)
-        if not text and structured is not None:
+        has_text = any((getattr(block, "text", None) or "").strip() for block in content)
+        if not has_text and structured is not None:
             # Diagnostics only in structuredContent still reach the error classifier (rate limit, timeout, ...).
             text = json.dumps(structured, default=str)
-        return {"error": text or f"MCP tool '{tool_name}' reported an error (isError=True)", "mcp_error": True}
+        return {"error": text.strip() or f"MCP tool '{tool_name}' reported an error (isError=True)", "mcp_error": True}
     return tool_result_text(result)

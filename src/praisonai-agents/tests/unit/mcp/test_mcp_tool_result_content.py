@@ -68,7 +68,8 @@ def test_binary_blocks_become_markers():
     )
 
 
-def test_stdio_runner_returns_every_block_and_structured_is_error():
+def test_stdio_runner_returns_every_block_and_structured_is_error(monkeypatch):
+    monkeypatch.setattr("praisonaiagents.telemetry.telemetry.get_telemetry", lambda: None)
     from praisonaiagents.mcp.mcp import MCPToolRunner
 
     with patch.object(MCPToolRunner, "start", lambda self: None):
@@ -96,8 +97,9 @@ def test_is_error_joins_blocks_and_never_returns_an_empty_error():
     assert tool_result_output("t", empty) == {"error": "MCP tool 't' reported an error (isError=True)", "mcp_error": True}
 
 
-def test_is_error_with_only_structured_content_keeps_the_diagnostic():
-    failed = SimpleNamespace(isError=True, content=[], structuredContent={"error": "rate limit exceeded"})
+@pytest.mark.parametrize("content", [[], [_text("  ")], [SimpleNamespace(type="image", data="AAAA", mimeType="image/png")]])
+def test_is_error_without_text_keeps_the_structured_diagnostic(content):
+    failed = SimpleNamespace(isError=True, content=content, structuredContent={"error": "rate limit exceeded"})
     assert tool_result_output("t", failed) == {"error": '{"error": "rate limit exceeded"}', "mcp_error": True}
 
 
