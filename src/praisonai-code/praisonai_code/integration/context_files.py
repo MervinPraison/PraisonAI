@@ -669,6 +669,8 @@ def file_tool_matcher() -> str:
 # (date, working directory, platform), the second adds Git branch/dirty state.
 # Both are read from an explicit CLI flag or the environment, and both default
 # off so a plain ``run``/``chat``/``code`` prompt is byte-identical to today.
+# The append-prompt variable the core Agent reads when it assembles its system prompt.
+APPEND_SYSTEM_PROMPT_ENV = "PRAISONAI_APPEND_SYSTEM_PROMPT"
 WORKSPACE_INSTRUCTIONS_ENV = "PRAISON_WORKSPACE_INSTRUCTIONS"
 GIT_STATUS_ENV = "PRAISON_GIT_STATUS"
 
@@ -820,125 +822,89 @@ def build_workspace_instructions_block(
     return "\n".join(lines)
 
 
-def _workspace_text_field(agent_config: Dict[str, Any]) -> str:
-    """The existing prompt field to extend: backstory, else instructions."""
-    if "backstory" in agent_config:
-        return "backstory"
-    if "instructions" in agent_config:
-        return "instructions"
-    return "backstory"
-
-
-def wire_workspace_instructions(
-    agent_config: Dict[str, Any],
+def workspace_instructions_block(
+    workspace_instructions: bool = False,
+    git_status: bool = False,
     *,
-    workspace: Optional[str] = None,
-    enabled: bool = False,
-    include_git: bool = False,
+    cwd: Optional[str] = None,
     now: Optional[datetime] = None,
     system: Optional[str] = None,
     machine: Optional[str] = None,
 ) -> str:
-    """Attach opt-in workspace facts to an Agent config's prompt text.
+    """Return the opt-in workspace block for this invocation, or ``""``.
 
-    The block is appended to the same ``backstory``/``instructions`` field the
-    caller already populates, so no core Agent keyword is added and the SDK's
-    default prompt is untouched. A refresh hook is registered on the existing
-    ``AFTER_TOOL`` channel only when a block is actually emitted.
-
-    Returns the block that was attached (``""`` when both switches are off).
+    The block is appended to ``--append-system-prompt``, the invocation-scoped
+    channel every agent-construction path already reads. Nothing here touches
+    agent kwargs, tool selection or the execution branch.
     """
-    if not enabled and not include_git:
+    enabled, include_git = resolve_workspace_instruction_flags(
+        workspace_instructions, git_status
+    )
+    if not enabled:
         return ""
-    block = build_workspace_instructions_block(
-        cwd=workspace,
+    return build_workspace_instructions_block(
+        cwd=cwd,
         now=now,
         system=system,
         machine=machine,
         include_git=include_git,
     )
-    field = _workspace_text_field(agent_config)
-    existing = agent_config.get(field) or ""
-    agent_config[field] = (
-        f"{existing}\n\n{block}" if existing else block
-    )
-
-    hook = build_workspace_instructions_hook(
-        block,
-        cwd=workspace,
-        include_git=include_git,
-        now=now,
-        system=system,
-        machine=machine,
-    )
-    _register_workspace_instructions_hook(agent_config, hook)
-    return block
 
 
-def build_workspace_instructions_hook(
-    initial_block: str,
+def append_workspace_instructions(
+    prompt: Optional[str],
+    workspace_instructions: bool = False,
+    git_status: bool = False,
     *,
     cwd: Optional[str] = None,
-    include_git: bool = False,
     now: Optional[datetime] = None,
     system: Optional[str] = None,
     machine: Optional[str] = None,
-) -> Callable[[Any], Any]:
-    """Build an ``AFTER_TOOL`` hook that re-attaches changed workspace facts.
+) -> Optional[str]:
+    """``prompt`` with the opt-in workspace block appended, or ``prompt`` as is.
 
-    The initial block is already in the prompt. This hook reuses the existing
-    ``AFTER_TOOL`` additional-context channel only when the facts changed (a
-    file made the tree dirty, a checkout switched branch, the date rolled
-    over), so it never repeats the same block on every tool result.
+    ``prompt`` is the resolved ``--append-system-prompt`` value. Keeping the
+    merge here means the command only sets the environment variable the core
+    Agent already reads; no constructor, tool or branch is touched.
     """
-    state = {"last": initial_block}
-
-    def _hook(_hook_input: Any):
-        try:
-            block = build_workspace_instructions_block(
-                cwd=cwd,
-                now=now,
-                system=system,
-                machine=machine,
-                include_git=include_git,
-            )
-        except Exception:  # pragma: no cover - defensive: a hook never fails a turn
-            return None
-        if block == state["last"]:
-            return None
-        state["last"] = block
-        try:
-            from praisonaiagents.hooks import HookResult
-        except ImportError:
-            return None
-        return HookResult(decision="allow", additional_context=block)
-
-    _hook.__name__ = "workspace_instructions_refresh"
-    return _hook
+    block = workspace_instructions_block(
+        workspace_instructions,
+        git_status,
+        cwd=cwd,
+        now=now,
+        system=system,
+        machine=machine,
+    )
+    if not block:
+        return prompt
+    return f"{prompt}\n\n{block}" if prompt else block
 
 
-def _register_workspace_instructions_hook(
-    agent_config: Dict[str, Any], hook: Callable[[Any], Any]
-) -> None:
-    """Register ``hook`` on the config's registry, preserving existing hooks."""
-    try:
-        from praisonaiagents.hooks import HookEvent, HookRegistry
+def export_workspace_instructions(
+    prompt: Optional[str],
+    workspace_instructions: bool = False,
+    git_status: bool = False,
+    *,
+    cwd: Optional[str] = None,
+    now: Optional[datetime] = None,
+    system: Optional[str] = None,
+    machine: Optional[str] = None,
+) -> Optional[str]:
+    """Append the opt-in block to ``prompt`` and export it to the Agent.
 
-        registry = agent_config.get("hooks")
-        if isinstance(registry, HookRegistry):
-            registry.register_function(
-                event=HookEvent.AFTER_TOOL,
-                func=hook,
-                name="workspace_instructions_refresh",
-            )
-        elif registry is None:
-            registry = HookRegistry()
-            registry.register_function(
-                event=HookEvent.AFTER_TOOL,
-                func=hook,
-                name="workspace_instructions_refresh",
-            )
-            agent_config["hooks"] = registry
-    except Exception:
-        # The initial block still succeeded; the refresh is best-effort.
-        pass
+    Returns the merged prompt (or ``prompt`` unchanged when both switches are
+    off). Only :data:`APPEND_SYSTEM_PROMPT_ENV` is written, the same variable
+    ``--append-system-prompt`` uses, so every construction path picks it up.
+    """
+    merged = append_workspace_instructions(
+        prompt,
+        workspace_instructions,
+        git_status,
+        cwd=cwd,
+        now=now,
+        system=system,
+        machine=machine,
+    )
+    if merged:
+        os.environ[APPEND_SYSTEM_PROMPT_ENV] = merged
+    return merged

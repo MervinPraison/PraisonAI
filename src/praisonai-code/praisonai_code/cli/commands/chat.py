@@ -189,18 +189,18 @@ def chat_main(
     # Resolve --append-system-prompt (literal text or @file) and export it so
     # every downstream agent-construction path appends it to the system prompt.
     from praisonai_code.cli.utils.append_prompt import apply_append_system_prompt
-    apply_append_system_prompt(append_system_prompt)
+    resolved_append_prompt = apply_append_system_prompt(append_system_prompt)
+
+    # Opt-in workspace facts ride the same invocation-scoped append channel the
+    # core Agent already reads, so no execution branch or tool selection moves.
+    from ...integration.context_files import export_workspace_instructions
+    resolved_append_prompt = export_workspace_instructions(
+        resolved_append_prompt, workspace_instructions, git_status
+    )
 
     # Set workspace if provided
     if workspace:
         os.environ["PRAISONAI_WORKSPACE"] = workspace
-
-    # Workspace instructions are opt-in (CLI flag or env). Resolve once so the
-    # profiled single-prompt path and the resident TUI use the same booleans.
-    from ...integration.context_files import resolve_workspace_instruction_flags
-    workspace_instructions, git_status = resolve_workspace_instruction_flags(
-        workspace_instructions, git_status
-    )
 
     # First-run credential gate (issue #4024): route a keyless newcomer to the
     # `setup` wizard (or a detected keyless local endpoint) instead of dead-
@@ -246,9 +246,6 @@ def chat_main(
             # (#5140). Resolved through the same ToolResolver path as the TUI.
             tools=tools,
             toolset=toolset,
-            workspace=workspace,
-            workspace_instructions=workspace_instructions,
-            git_status=git_status,
         )
         return
     
@@ -370,9 +367,6 @@ def _run_profiled_chat(
     profile_deep: bool = False,
     tools: Optional[str] = None,
     toolset: Optional[str] = None,
-    workspace: Optional[str] = None,
-    workspace_instructions: bool = False,
-    git_status: bool = False,
 ):
     """Run chat with profiling enabled."""
     from praisonai_code.cli.features.cli_profiler import (
@@ -421,16 +415,6 @@ def _run_profiled_chat(
         )
         if restricted is not None:
             agent_config["tools"] = restricted
-
-    if workspace_instructions or git_status:
-        from ...integration.context_files import wire_workspace_instructions
-
-        wire_workspace_instructions(
-            agent_config,
-            workspace=workspace,
-            enabled=workspace_instructions or git_status,
-            include_git=git_status,
-        )
 
     agent = Agent(**agent_config)
     profiler.mark_init_end()

@@ -1,7 +1,8 @@
-"""Workspace instructions are opt-in and never change the default prompt."""
+"""Workspace instructions are opt-in and ride the existing append channel."""
 
 from __future__ import annotations
 
+import os
 from datetime import datetime
 
 import pytest
@@ -10,7 +11,7 @@ from praisonai_code.integration import context_files
 from praisonai_code.integration.context_files import (
     build_workspace_instructions_block,
     resolve_workspace_instruction_flags,
-    wire_workspace_instructions,
+    workspace_instructions_block,
 )
 
 WHEN = datetime(2026, 12, 9, 10, 30)
@@ -22,10 +23,8 @@ def _clear_env(monkeypatch):
     monkeypatch.delenv(context_files.GIT_STATUS_ENV, raising=False)
 
 
-def test_default_prompt_is_unchanged():
-    config = {"backstory": "You are helpful."}
-    assert wire_workspace_instructions(config) == ""
-    assert config == {"backstory": "You are helpful."}
+def test_default_is_empty_so_the_prompt_is_unchanged():
+    assert workspace_instructions_block() == ""
 
 
 def test_workspace_block_reports_the_directory_and_never_runs_git(monkeypatch):
@@ -33,10 +32,9 @@ def test_workspace_block_reports_the_directory_and_never_runs_git(monkeypatch):
         raise AssertionError("git must not run unless --git-status is set")
 
     monkeypatch.setattr(context_files, "_git_summary", fail)
-    config = {"backstory": "You are helpful."}
 
-    block = wire_workspace_instructions(
-        config, workspace="/work/project", enabled=True, now=WHEN, system="Darwin", machine="arm64"
+    block = workspace_instructions_block(
+        True, False, cwd="/work/project", now=WHEN, system="Darwin", machine="arm64"
     )
 
     assert "<workspace>" in block and "</workspace>" in block
@@ -44,24 +42,22 @@ def test_workspace_block_reports_the_directory_and_never_runs_git(monkeypatch):
     assert "Working directory: /work/project" in block
     assert "Platform: Darwin (arm64)" in block
     assert "Git:" not in block
-    assert config["backstory"].startswith("You are helpful.\n\n<workspace>")
 
 
 def test_git_status_is_a_separate_opt_in(monkeypatch):
     monkeypatch.setattr(context_files, "_git_summary", lambda cwd: "main (1 changed file)")
-    config: dict = {}
 
-    block = wire_workspace_instructions(
-        config, workspace="/work/project", enabled=True, include_git=True, now=WHEN
+    block = workspace_instructions_block(
+        True, True, cwd="/work/project", now=WHEN, system="Linux", machine="x86_64"
     )
 
     assert "Git: main (1 changed file)" in block
-    assert config["backstory"].startswith("<workspace>")
+    assert "Working directory: /work/project" in block
 
 
 def test_git_status_alone_still_produces_a_block():
-    block = build_workspace_instructions_block(
-        cwd="/work/project", now=WHEN, system="Linux", machine="x86_64", include_git=False
+    block = workspace_instructions_block(
+        False, True, cwd="/work/project", now=WHEN, system="Linux", machine="x86_64"
     )
     assert "Working directory: /work/project" in block
 
@@ -71,6 +67,7 @@ def test_flags_default_off_and_env_opt_ins(monkeypatch):
 
     monkeypatch.setenv(context_files.WORKSPACE_INSTRUCTIONS_ENV, "1")
     assert resolve_workspace_instruction_flags() == (True, False)
+    assert "Working directory:" in workspace_instructions_block()
 
     monkeypatch.setenv(context_files.GIT_STATUS_ENV, "true")
     assert resolve_workspace_instruction_flags() == (True, True)
@@ -85,3 +82,33 @@ def test_directory_text_is_escaped():
         cwd="/work/<script>&", now=WHEN, system="Darwin", machine="arm64"
     )
     assert "&lt;script&gt;&amp;" in block
+
+
+def test_appends_to_the_existing_append_prompt(monkeypatch):
+    from praisonai_code.integration.context_files import append_workspace_instructions
+
+    def fail(*args, **kwargs):
+        raise AssertionError("git must not run for the workspace-only block")
+
+    monkeypatch.setattr(context_files, "_git_summary", fail)
+
+    assert append_workspace_instructions("existing", cwd="/work", now=WHEN) == "existing"
+    merged = append_workspace_instructions(
+        "existing", True, False, cwd="/work/project", now=WHEN, system="Linux", machine="x86_64"
+    )
+    assert merged.startswith("existing\n\n<workspace>")
+    assert append_workspace_instructions(None, True, False, cwd="/work", now=WHEN).startswith("<workspace>")
+
+
+def test_export_uses_the_append_prompt_variable(monkeypatch):
+    from praisonai_code.integration.context_files import export_workspace_instructions
+
+    monkeypatch.setenv(context_files.APPEND_SYSTEM_PROMPT_ENV, "existing")
+    assert export_workspace_instructions("existing") == "existing"
+    assert os.environ[context_files.APPEND_SYSTEM_PROMPT_ENV] == "existing"
+
+    merged = export_workspace_instructions(
+        "existing", True, False, cwd="/work", now=WHEN, system="Linux", machine="x86_64"
+    )
+    assert merged.startswith("existing\n\n<workspace>")
+    assert os.environ[context_files.APPEND_SYSTEM_PROMPT_ENV] == merged
