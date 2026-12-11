@@ -216,16 +216,61 @@ class FileSnapshot:
 
         return ignore_patterns | _ALWAYS_IGNORED
 
-    def _project_files(self, ignore_patterns: set[str]) -> set[str]:
-        paths = set()
-        onerror = self._raise_walk_error if self._history_excluded is not None else None
-        for root, dirs, files in os.walk(self.project_path, onerror=onerror):
+    def _sync_files(self):
+        """Sync project files to shadow repository."""
+        self._ensure_initialized()
+        
+        # Get list of files to track (respecting .gitignore if exists)
+        files_to_track = []
+        ignore_patterns = self._build_ignore_patterns()
+        
+        # Walk project and copy files
+        for root, dirs, files in os.walk(self.project_path):
+            # Skip ignored directories
             dirs[:] = [d for d in dirs if not self._should_ignore(d, ignore_patterns)]
+            
+            rel_root = os.path.relpath(root, self.project_path)
+            
             for file in files:
-                if not self._should_ignore(file, ignore_patterns):
-                    paths.add(os.path.relpath(os.path.join(root, file), self.project_path))
-        return paths
-
+                if self._should_ignore(file, ignore_patterns):
+                    continue
+                
+                src_path = os.path.join(root, file)
+                if rel_root == ".":
+                    rel_path = file
+                else:
+                    rel_path = os.path.join(rel_root, file)
+                
+                dst_path = os.path.join(self.shadow_path, rel_path)
+                
+                # Create directory if needed
+                os.makedirs(os.path.dirname(dst_path), exist_ok=True)
+                
+                # Copy file
+                try:
+                    shutil.copy2(src_path, dst_path)
+                    files_to_track.append(rel_path)
+                except (IOError, OSError) as e:
+                    logger.warning(f"Failed to copy {src_path}: {e}")
+        
+        # Prune shadow files whose source has been removed from the project,
+        # so a later commit can record the deletion (the shadow tree must
+        # mirror the project, not be append-only).
+        tracked_now = set(files_to_track)
+        for root, dirs, files in os.walk(self.shadow_path):
+            if ".git" in root.split(os.sep):
+                continue
+            rel_root = os.path.relpath(root, self.shadow_path)
+            for file in files:
+                rel_path = file if rel_root == "." else os.path.join(rel_root, file)
+                if rel_path not in tracked_now:
+                    try:
+                        os.remove(os.path.join(root, file))
+                    except OSError:
+                        pass
+        
+        return files_to_track
+    
     @staticmethod
     def _raise_walk_error(error: OSError) -> None:
         raise error
@@ -233,23 +278,22 @@ class FileSnapshot:
     def _enable_history(self) -> None:
         self._history_excluded = set()
 
-    def _history_files(self) -> set[str]:
-        paths = self._project_files(_ALWAYS_IGNORED)
+    def _sync_history_files(self) -> None:
+        paths = set()
+        for root, dirs, files in os.walk(self.project_path, onerror=self._raise_walk_error):
+            dirs[:] = [d for d in dirs if not self._should_ignore(d, _ALWAYS_IGNORED)]
+            for file in files:
+                source = os.path.join(root, file)
+                if not self._should_ignore(file, _ALWAYS_IGNORED) and not os.path.islink(source):
+                    paths.add(os.path.relpath(source, self.project_path))
+
         ignored = self._git_ignored_paths(paths, self.project_path, respect_index=True)
         # Keep existing local files out of history while rewinding ignore rules.
         self._history_excluded = (self._history_excluded & paths) | ignored
-        return paths - self._history_excluded
-
-    def _sync_files(self):
-        """Sync project files to shadow repository."""
-        self._ensure_initialized()
-        history = self._history_excluded is not None
-        paths = self._history_files() if history else self._project_files(self._build_ignore_patterns())
-        if history:
-            paths = {path for path in paths if not os.path.islink(os.path.join(self.project_path, path))}
+        paths -= self._history_excluded
 
         # Prune first so a file and a directory can take each other's place.
-        for root, dirs, files in os.walk(self.shadow_path):
+        for root, dirs, files in os.walk(self.shadow_path, onerror=self._raise_walk_error):
             dirs[:] = [d for d in dirs if d != ".git"]
             for file in files:
                 dst_path = os.path.join(root, file)
@@ -262,12 +306,7 @@ class FileSnapshot:
             if os.path.isdir(dst_path):
                 shutil.rmtree(dst_path)
             os.makedirs(os.path.dirname(dst_path), exist_ok=True)
-            try:
-                shutil.copy2(src_path, dst_path)
-            except OSError as e:
-                if history:
-                    raise
-                logger.warning(f"Failed to copy {src_path}: {e}")
+            shutil.copy2(src_path, dst_path)
 
     @staticmethod
     def _git_paths(output: bytes) -> set[str]:
@@ -318,11 +357,11 @@ class FileSnapshot:
         """
         self._ensure_initialized()
         
-        self._sync_files()
-
         if self._history_excluded is None:
+            self._sync_files()
             self._run_git("add", "-A")
         else:
+            self._sync_history_files()
             # The workspace's ignore rules and index already selected these paths.
             self._run_git("add", "-A", "-f")
         
@@ -558,10 +597,26 @@ class FileSnapshot:
                 # Restore all files: only those actually part of the target
                 # commit's tree, and remove project files that aren't, so undo
                 # cannot resurrect or leak files from a later snapshot.
-                committed = self._tree_paths(commit_hash)
+                tree = self._run_git("ls-tree", "-rz", "--name-only", commit_hash, binary=True)
+                committed = self._git_paths(tree.stdout)
                 self._run_git("read-tree", "--reset", "-u", commit_hash)
 
-                extra = self._project_files(self._build_ignore_patterns()) - committed
+                extra = set()
+                ignore_patterns = self._build_ignore_patterns()
+                for root, dirs, files_list in os.walk(self.project_path):
+                    if ".git" in root.split(os.sep):
+                        continue
+                    dirs[:] = [
+                        d for d in dirs
+                        if not self._should_ignore(d, ignore_patterns)
+                    ]
+                    rel_root = os.path.relpath(root, self.project_path)
+                    for file in files_list:
+                        if self._should_ignore(file, ignore_patterns):
+                            continue
+                        rel_path = file if rel_root == "." else os.path.join(rel_root, file)
+                        if rel_path not in committed:
+                            extra.add(rel_path)
 
                 # Preserve files outside the current or restored snapshot rules.
                 candidates = extra | committed
@@ -650,5 +705,3 @@ class FileSnapshot:
         if os.path.exists(self.shadow_path):
             shutil.rmtree(self.shadow_path)
             self._initialized = False
-        self._history_excluded: Optional[set[str]] = None
-        self._history_recovery: Optional[tuple[str, str, Optional[str]]] = None
