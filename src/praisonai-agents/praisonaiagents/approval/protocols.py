@@ -207,6 +207,42 @@ class ApprovalProtocol(Protocol):
     # supported; the caller falls back to a no-argument call on ``TypeError``.
 
 
+@dataclass
+class ApprovalAudience:
+    """Bounded set of reviewers derived from a session's lineage.
+
+    Attributes:
+        reviewers: Reviewer identities (same form as the resolver identity a
+                   channel reports, e.g. ``"operator:alice"``), originating
+                   session's owners first. Empty means no audience was found.
+        primary:   The originating session's owner, or ``None`` when unknown.
+    """
+
+    reviewers: List[str] = field(default_factory=list)
+    primary: Optional[str] = None
+
+
+@runtime_checkable
+class ApprovalAudienceProtocol(Protocol):
+    """Derive who may approve a request from the session lineage.
+
+    A sub-agent (team member, handoff target, background run) usually does
+    not know which operator owns the session that spawned it. A resolver walks
+    the lineage of ``session_id`` to the originating session and returns its
+    owners as the approval audience. ``is_custody_current`` is consulted again
+    at decision time, so an approver whose ownership has since changed is
+    rejected.
+    """
+
+    def resolve_audience(self, session_id: str, *, max_reviewers: int = 8) -> ApprovalAudience:
+        """Return the bounded audience for a request raised in ``session_id``."""
+        ...
+
+    def is_custody_current(self, session_id: str, reviewer: str) -> bool:
+        """Return ``True`` if ``reviewer`` may still approve for ``session_id`` now."""
+        ...
+
+
 @runtime_checkable
 class ApprovalStoreProtocol(Protocol):
     """Protocol for durable persistence of pending approvals.

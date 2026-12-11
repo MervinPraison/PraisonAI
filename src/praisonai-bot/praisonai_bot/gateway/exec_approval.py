@@ -43,7 +43,7 @@ import threading
 from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Set, TYPE_CHECKING, Union
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, TYPE_CHECKING, Union
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from praisonaiagents.approval import ApprovalStoreProtocol
@@ -113,10 +113,25 @@ class PendingRequest:
     # where an approval is unbound and always considered live.
     session_id: Optional[str] = None
     run_generation: Optional[int] = None
+    # Optional live custody re-check called with the resolver identity at
+    # decision time. ``None`` (default) skips it. Not persisted: a rehydrated
+    # request keeps only its static ``authorized_reviewers``.
+    custody_check: Optional[Callable[[Optional[str]], bool]] = field(default=None, repr=False)
     # Resolved via the asyncio Future
     _future: Optional[asyncio.Future] = field(default=None, repr=False)
     # Store the event loop at registration time for thread-safe resolution
     _loop: Optional[asyncio.AbstractEventLoop] = field(default=None, repr=False)
+
+
+def _custody_current(req: PendingRequest, resolver: Optional[str]) -> bool:
+    """Run the request's live custody re-check; fail closed on error."""
+    if req.custody_check is None:
+        return True
+    try:
+        return bool(req.custody_check(resolver))
+    except Exception as exc:
+        logger.warning("Custody check failed for %s: %s", req.request_id, exc)
+        return False
 
 
 @dataclass
@@ -704,6 +719,7 @@ class ExecApprovalManager:
         authorized_reviewers: Optional[Iterable[str]] = None,
         session_id: Optional[str] = None,
         run_generation: Optional[int] = None,
+        custody_check: Optional[Callable[[Optional[str]], bool]] = None,
     ) -> tuple:
         """Create a pending request and return ``(request_id, future)``.
 
@@ -720,6 +736,10 @@ class ExecApprovalManager:
         resolution that arrives after the turn was superseded/stopped, and
         :meth:`cancel_for_generation` can fail-close the pending future when the
         turn is interrupted. Both ``None`` (default) preserve today's behaviour.
+
+        ``custody_check`` optionally re-verifies the resolver at decision time
+        (e.g. that they still own the originating session). It must return
+        ``True`` for :meth:`resolve` to accept; an error counts as ``False``.
         """
         # Fast path: already permanently allowed (scoped to this agent, its
         # argument signature, or a legacy global grant).
@@ -765,6 +785,7 @@ class ExecApprovalManager:
             authorized_reviewers=reviewers,
             session_id=session_id,
             run_generation=run_generation,
+            custody_check=custody_check,
             _future=future,
             _loop=loop,  # capture loop at registration for thread-safe resolve
         )
@@ -841,7 +862,9 @@ class ExecApprovalManager:
         # rejection so an authorised reviewer can still resolve it later (the
         # atomic pop above preserves first-answer-wins between authorised
         # reviewers).
-        if req.authorized_reviewers and resolution.resolver not in req.authorized_reviewers:
+        if (
+            req.authorized_reviewers and resolution.resolver not in req.authorized_reviewers
+        ) or not _custody_current(req, resolution.resolver):
             with self._lock:
                 self._pending.setdefault(request_id, req)
             logger.warning(
