@@ -30,7 +30,8 @@ export abstract class PubSub {
  */
 export class EventEmitterPubSub extends PubSub {
   private emitter: EventEmitter;
-  private handlers: Map<string, Set<EventHandler>> = new Map();
+  private handlers = new Map<string, Map<EventHandler, EventHandler>>();
+  private pendingWaits = new Set<() => void>();
 
   constructor(existingEmitter?: EventEmitter) {
     super();
@@ -50,21 +51,32 @@ export class EventEmitterPubSub extends PubSub {
   }
 
   async subscribe(topic: string, handler: EventHandler): Promise<void> {
-    if (!this.handlers.has(topic)) {
-      this.handlers.set(topic, new Set());
+    let handlers = this.handlers.get(topic);
+    if (!handlers) {
+      handlers = new Map();
+      this.handlers.set(topic, handlers);
     }
-    this.handlers.get(topic)!.add(handler);
-    this.emitter.on(topic, handler);
+    if (handlers.has(handler)) return;
+    const listener: EventHandler = event => handler(event);
+    handlers.set(handler, listener);
+    this.emitter.on(topic, listener);
   }
 
   async unsubscribe(topic: string, handler: EventHandler): Promise<void> {
-    this.handlers.get(topic)?.delete(handler);
-    this.emitter.off(topic, handler);
+    const handlers = this.handlers.get(topic);
+    const listener = handlers?.get(handler);
+    if (!handlers || !listener) return;
+    this.emitter.off(topic, listener);
+    handlers.delete(handler);
+    if (handlers.size === 0) this.handlers.delete(topic);
   }
 
   async close(): Promise<void> {
-    this.emitter.removeAllListeners();
+    for (const [topic, handlers] of this.handlers) {
+      for (const listener of handlers.values()) this.emitter.off(topic, listener);
+    }
     this.handlers.clear();
+    for (const cancel of this.pendingWaits) cancel();
   }
 
   /**
@@ -72,18 +84,29 @@ export class EventEmitterPubSub extends PubSub {
    */
   async waitFor(topic: string, timeout?: number): Promise<Event> {
     return new Promise((resolve, reject) => {
-      const timer = timeout ? setTimeout(() => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const cleanup = () => {
+        if (timer !== undefined) clearTimeout(timer);
         this.emitter.off(topic, handler);
-        reject(new Error(`Timeout waiting for event: ${topic}`));
-      }, timeout) : null;
-
+        this.pendingWaits.delete(cancel);
+      };
       const handler = (event: Event) => {
-        if (timer) clearTimeout(timer);
-        this.emitter.off(topic, handler);
+        cleanup();
         resolve(event);
       };
+      const cancel = () => {
+        cleanup();
+        reject(new Error(`PubSub closed while waiting for event: ${topic}`));
+      };
 
+      this.pendingWaits.add(cancel);
       this.emitter.once(topic, handler);
+      if (timeout) {
+        timer = setTimeout(() => {
+          cleanup();
+          reject(new Error(`Timeout waiting for event: ${topic}`));
+        }, timeout);
+      }
     });
   }
 
