@@ -5,6 +5,12 @@ import pytest
 from praisonaiagents.workflows import Discussion, StepResult, Task, Workflow, include, loop, parallel, repeat, route, when
 
 
+@pytest.fixture(autouse=True)
+def _isolated_workflow_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+
 def _pattern_events(monkeypatch, pattern):
     import praisonaiagents.workflows.workflows as workflows
 
