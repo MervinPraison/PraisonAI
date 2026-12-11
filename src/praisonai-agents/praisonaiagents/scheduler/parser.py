@@ -244,9 +244,12 @@ def parse_schedule(expr: str, tz: str | None = None) -> Schedule:
         if not at_str:
             raise ValueError("Empty timestamp after 'at:' prefix")
         # Python 3.10's fromisoformat() does not accept the UTC designator.
-        iso_value = at_str[:-1] + "+00:00" if at_str.endswith("Z") else at_str
+        utc_designator = at_str.endswith("Z")
+        iso_value = at_str[:-1] + "+00:00" if utc_designator else at_str
         try:
             parsed = datetime.fromisoformat(iso_value)
+            if utc_designator and parsed.tzinfo is None:
+                raise ValueError("UTC designator requires a time")
         except ValueError as exc:
             raise ValueError(f"Invalid ISO timestamp after 'at:' prefix: {at_str!r}") from exc
         from .due import localize_wall_clock

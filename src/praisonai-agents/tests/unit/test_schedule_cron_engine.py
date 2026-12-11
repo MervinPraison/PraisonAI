@@ -74,10 +74,11 @@ def test_cron_schedule_is_refused_when_the_engine_is_missing(monkeypatch):
     ("cron:weekday", "Invalid cron expression"),
     ("at:tomorrow morning", "Invalid ISO timestamp"),
     ("at:2026-02-30T09:00:00", "Invalid ISO timestamp"),
+    ("at:2026-03-01Z", "Invalid ISO timestamp"),
 ])
 def test_reject_schedules_that_can_never_be_evaluated(expr, message):
     with pytest.raises(ValueError, match=message):
-        parse_schedule(expr)
+        parse_schedule(expr, tz="America/New_York")
 
 
 def test_accept_iso_timestamp_with_utc_designator():
