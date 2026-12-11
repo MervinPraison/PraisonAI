@@ -418,6 +418,7 @@ def _print_resolved_config(config_path, overrides, remote_overrides=None):
 
     from ..output.console import get_output_controller
     from praisonai_train.remote import settings as remote_settings
+    from praisonai_train.train import tasks
 
     resolved = _resolve_config(config_path, overrides)
 
@@ -428,6 +429,13 @@ def _print_resolved_config(config_path, overrides, remote_overrides=None):
         raise typer.Exit(1) from exc
     if block:
         resolved["remote"] = remote_settings.redact(block)
+    else:
+        # Remote runs use the task registry installed on the remote host.
+        try:
+            tasks.require(resolved.get("task"))
+        except ValueError as exc:
+            get_output_controller().print_error("Cannot start training", remediation=str(exc))
+            raise typer.Exit(1) from exc
 
     try:
         _check_reward_funcs(resolved)
