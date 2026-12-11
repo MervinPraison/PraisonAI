@@ -498,10 +498,19 @@ class FileSnapshot:
                 candidates = extra | committed
                 ignored = self._git_ignored_paths(candidates, self.project_path)
                 ignored |= self._git_ignored_paths(candidates, self.shadow_path)
+                restore_files = committed - ignored
+                if committed & ignored:
+                    # Git ignore rules only apply to untracked project files.
+                    tracked = self._run_git(
+                        "ls-files", "--cached", "-z", cwd=self.project_path, check=False, binary=True,
+                    )
+                    if tracked.returncode == 0:
+                        restore_files |= committed & self._git_paths(tracked.stdout)
+
                 for rel_path in extra - ignored:
                     os.remove(os.path.join(self.project_path, rel_path))
 
-                for rel_path in committed - ignored:
+                for rel_path in restore_files:
                     src = os.path.join(self.shadow_path, rel_path)
                     if os.path.exists(src):
                         dst = os.path.join(self.project_path, rel_path)

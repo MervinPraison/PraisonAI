@@ -6,6 +6,7 @@ TDD: Tests for file change tracking with shadow git repository.
 
 import os
 import shutil
+import subprocess
 import tempfile
 
 import pytest
@@ -500,3 +501,33 @@ def test_restore_uses_literal_filename_with_symlinked_sibling(tmp_path, monkeypa
     assert destination.read_text() == "other contents"
     assert local.read_text() == "outside contents"
     assert sibling.is_symlink()
+
+
+def test_restore_replays_committed_ignored_file_tracked_by_project_git(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+
+    def git(*args):
+        subprocess.run(["git", *args], cwd=project, check=True, capture_output=True)
+
+    git("init", "-q")
+    tracked = project / "generated-config.json"
+    tracked.write_text("saved baseline")
+    git("add", "--", tracked.name)
+    snapshot = FileSnapshot(str(project), snapshot_dir=str(tmp_path / "snapshots"))
+    snapshot.track()
+
+    ignore = project / ".gitignore"
+    ignore.write_text("/generated-config.json\n")
+    target = snapshot.track()
+    tracked.write_text("edited")
+
+    extra = project / "local-config.json"
+    extra.write_text("local contents")
+    git("add", "--", extra.name)
+    ignore.write_text("/generated-config.json\n/local-config.json\n")
+    snapshot.track()
+
+    assert snapshot.restore(target.commit_hash)
+    assert tracked.read_text() == "saved baseline"
+    assert extra.read_text() == "local contents"
