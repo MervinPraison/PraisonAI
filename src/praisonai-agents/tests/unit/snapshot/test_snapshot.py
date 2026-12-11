@@ -414,12 +414,15 @@ class TestFileSnapshot:
 
 
 @pytest.mark.parametrize("excluded_at", ["target", "current"])
-def test_restore_preserves_file_when_ignore_rules_change(tmp_path, excluded_at):
+@pytest.mark.parametrize("subdir", ["", "nested"])
+def test_restore_preserves_file_when_ignore_rules_change(tmp_path, excluded_at, subdir):
     project = tmp_path / "project"
     project.mkdir()
-    ignore = project / ".gitignore"
+    data = project / subdir
+    data.mkdir(exist_ok=True)
+    ignore = data / ".gitignore"
     ignore.write_text("/artifact.bin\n" if excluded_at == "target" else "# managed\n")
-    artifact = project / "artifact.bin"
+    artifact = data / "artifact.bin"
     artifact.write_text("original contents")
     visible = project / "visible.txt"
     visible.write_text("original visible contents")
@@ -468,3 +471,32 @@ def test_agent_undo_preserves_excluded_files_and_restores_unicode_paths(tmp_path
     assert agent.undo()
     assert artifact.read_text() == "new local data"
     assert source.read_text(encoding="utf-8") == "before"
+
+
+def test_restore_uses_literal_filename_with_symlinked_sibling(tmp_path, monkeypatch):
+    monkeypatch.setenv("SNAPSHOT_FILENAME", "other.txt")
+    project = tmp_path / "project"
+    project.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    sibling = project / "linked"
+    try:
+        sibling.symlink_to(outside, target_is_directory=True)
+    except (NotImplementedError, OSError) as exc:
+        pytest.skip(f"Directory links unavailable: {exc}")
+    local = outside / "local.txt"
+    local.write_text("outside contents")
+    literal = project / "$SNAPSHOT_FILENAME"
+    destination = project / "other.txt"
+    literal.write_text("literal contents")
+    destination.write_text("other contents")
+    snapshot = FileSnapshot(str(project), snapshot_dir=str(tmp_path / "snapshots"))
+    target = snapshot.track().commit_hash
+    literal.write_text("edited")
+    snapshot.track()
+
+    assert snapshot.restore(target)
+    assert literal.read_text() == "literal contents"
+    assert destination.read_text() == "other contents"
+    assert local.read_text() == "outside contents"
+    assert sibling.is_symlink()

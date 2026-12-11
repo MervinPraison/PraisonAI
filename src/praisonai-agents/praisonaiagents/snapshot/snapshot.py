@@ -15,7 +15,6 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from ..paths import get_snapshots_dir
-from ..tools.path_safety import resolve_inside
 
 logger = get_logger(__name__)
 
@@ -197,7 +196,9 @@ class FileSnapshot:
     def _build_ignore_patterns(self) -> set:
         """Build the set of ignore patterns (.gitignore + built-in defaults).
 
-        Preserve snapshot exclusions independently of Git ignore rules.
+        Shared by :meth:`_sync_files` and :meth:`restore` so both apply the
+        exact same exclusion rules — a file the sync never tracks (e.g. an
+        ignored ``.env``) must also never be pruned on restore.
         """
         gitignore_path = os.path.join(self.project_path, ".gitignore")
         ignore_patterns = set()
@@ -291,18 +292,9 @@ class FileSnapshot:
             cwd=worktree, check=False, binary=True,
             stdin=b"".join(os.fsencode(path.replace(os.sep, "/")) + b"\0" for path in paths),
         )
-        # Git exits with 1 when it found no matching paths.
-        if result.returncode != 1:
+        if result.returncode != 1:  # No matches is a normal result.
             result.check_returncode()
         return self._git_paths(result.stdout)
-
-    @staticmethod
-    def _restore_path(root: str, relative_path: str) -> str:
-        path = os.path.join(os.path.realpath(root), relative_path)
-        resolved = resolve_inside(root, path, expand=False)
-        if os.path.normcase(resolved) != os.path.normcase(os.path.abspath(path)):
-            raise ValueError(f"Snapshot path is a link: {relative_path}")
-        return resolved
 
     def _should_ignore(self, name: str, patterns: set) -> bool:
         """Check if a file/directory should be ignored."""
@@ -453,59 +445,74 @@ class FileSnapshot:
     def restore(self, commit_hash: str, files: Optional[List[str]] = None) -> bool:
         """
         Restore files from a snapshot.
-        
+
         Args:
             commit_hash: The commit hash to restore from
             files: Optional list of specific files to restore
-            
+
         Returns:
             True if successful
         """
         self._ensure_initialized()
-        
+
         try:
             if files:
-                self._run_git("--literal-pathspecs", "checkout", commit_hash, "--", *files)
-                restore_files = files
-                remove_files = set()
+                # Restore specific files
+                for file_path in files:
+                    # Checkout file from shadow repo
+                    self._run_git("checkout", commit_hash, "--", file_path)
+
+                    # Copy to project
+                    src = os.path.join(self.shadow_path, file_path)
+                    dst = os.path.join(self.project_path, file_path)
+
+                    if os.path.exists(src):
+                        os.makedirs(os.path.dirname(dst), exist_ok=True)
+                        shutil.copy2(src, dst)
             else:
+                # Restore all files: only those actually part of the target
+                # commit's tree, and remove project files that aren't, so undo
+                # cannot resurrect or leak files from a later snapshot.
                 tree = self._run_git("ls-tree", "-rz", "--name-only", commit_hash, binary=True)
                 committed = self._git_paths(tree.stdout)
                 self._run_git("read-tree", "--reset", "-u", commit_hash)
 
-                current = set()
+                extra = set()
                 ignore_patterns = self._build_ignore_patterns()
-                for root, dirs, names in os.walk(self.project_path):
-                    dirs[:] = [name for name in dirs if not self._should_ignore(name, ignore_patterns)]
-                    for name in names:
-                        if not self._should_ignore(name, ignore_patterns):
-                            current.add(os.path.relpath(os.path.join(root, name), self.project_path))
+                for root, dirs, files_list in os.walk(self.project_path):
+                    if ".git" in root.split(os.sep):
+                        continue
+                    dirs[:] = [
+                        d for d in dirs
+                        if not self._should_ignore(d, ignore_patterns)
+                    ]
+                    rel_root = os.path.relpath(root, self.project_path)
+                    for file in files_list:
+                        if self._should_ignore(file, ignore_patterns):
+                            continue
+                        rel_path = file if rel_root == "." else os.path.join(rel_root, file)
+                        if rel_path not in committed:
+                            extra.add(rel_path)
 
-                # A path excluded before or after restoring the ignore rules
-                # is outside the snapshot. Neither delete nor overwrite it.
-                candidates = current | committed
+                # Preserve files outside the current or restored snapshot rules.
+                candidates = extra | committed
                 ignored = self._git_ignored_paths(candidates, self.project_path)
                 ignored |= self._git_ignored_paths(candidates, self.shadow_path)
-                restore_files = committed - ignored
-                remove_files = current - committed - ignored
+                for rel_path in extra - ignored:
+                    os.remove(os.path.join(self.project_path, rel_path))
 
-            copies = [
-                (self._restore_path(self.shadow_path, path), self._restore_path(self.project_path, path))
-                for path in restore_files
-            ]
-            for src, dst in copies:
-                if not os.path.isfile(src) or os.path.isdir(dst):
-                    raise OSError(f"Cannot restore file to {dst}")
-            for path in remove_files:
-                os.remove(os.path.join(self.project_path, path))
-            for src, dst in copies:
-                os.makedirs(os.path.dirname(dst), exist_ok=True)
-                shutil.copy2(src, dst)
+                for rel_path in committed - ignored:
+                    src = os.path.join(self.shadow_path, rel_path)
+                    if os.path.exists(src):
+                        dst = os.path.join(self.project_path, rel_path)
+                        os.makedirs(os.path.dirname(dst), exist_ok=True)
+                        shutil.copy2(src, dst)
+
             return True
         except Exception as e:
             logger.error(f"Failed to restore: {e}")
             return False
-    
+
     def revert(self, file_path: str) -> bool:
         """
         Revert a single file to its last tracked state.
