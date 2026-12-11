@@ -11,6 +11,13 @@ from praisonai.integrations.hosted_agent import HostedAgent
 _BRIDGE = "praisonaiagents.managed._compute_bridge.available_providers"
 
 
+def test_ssh_hint_supplies_connection_details():
+    msg = HostedAgent._unavailable_provider_message("ssh")
+    assert "SSHSandbox(host=" in msg
+    assert "tools_run_on" in msg
+    assert "tools_run_on='ssh'" not in msg
+
+
 def test_registered_compute_plugin_gets_tools_run_on_hint():
     with patch(_BRIDGE, return_value=["acme-cloud"]):
         msg = HostedAgent._unavailable_provider_message("acme-cloud")

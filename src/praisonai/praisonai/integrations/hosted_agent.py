@@ -40,20 +40,25 @@ from .managed_agents import AnthropicManagedAgent, ManagedConfig
 logger = logging.getLogger(__name__)
 
 
-def _compute_provider_names() -> set:
-    """Every compute place ``tools_run_on=`` accepts, from the shared registry.
-
-    Asks the core compute bridge (the same source ``ManagedBackendRegistry``
-    uses) instead of a hand-maintained list, so a newly registered compute
-    plugin gets the right hint with no edit here.
-    """
+def _compute_provider_hint(provider: str) -> Optional[str]:
+    """Point users to local execution using the shared compute registry."""
     try:
         from praisonaiagents.managed._compute_bridge import available_providers
-
-        return {name.lower() for name in available_providers()}
+        from praisonaiagents.managed._sandbox_adapter import NEEDS_INSTANCE
+        providers = available_providers()
     except Exception:
         logger.debug("compute provider discovery failed for hint", exc_info=True)
-        return set()
+        return None
+
+    name = provider.strip().lower()
+    if name in NEEDS_INSTANCE:
+        return f"Use LocalAgent(tools_run_on=...) to {NEEDS_INSTANCE[name]}."
+    if name in providers:
+        return (
+            "For local execution with cloud compute, use: "
+            f"LocalAgent(tools_run_on={name!r}, config=LocalAgentConfig(...))"
+        )
+    return None
 
 
 # Use the existing ManagedConfig as HostedAgentConfig for now
@@ -145,13 +150,8 @@ class HostedAgent(AnthropicManagedAgent):
                 "LocalAgent(config=LocalAgentConfig(model='...')) "
                 "(e.g. 'gpt-4o-mini', 'gemini/gemini-2.0-flash', 'ollama/llama3')."
             )
-        elif provider.lower() in _compute_provider_names():
-            hint = (
-                f"For local execution with cloud compute, use: "
-                f"LocalAgent(tools_run_on='{provider}', config=LocalAgentConfig(...))"
-            )
         else:
-            hint = (
+            hint = _compute_provider_hint(provider) or (
                 "Use LocalAgent(config=LocalAgentConfig(model='...')) for local loops, "
                 "or LocalAgent(tools_run_on='e2b'|'modal'|'docker'|...) for "
                 "cloud-sandboxed tools."
