@@ -2058,7 +2058,7 @@ OPENAI_API_KEY=your-api-key
             print(f"   🏷️  Agent types: {', '.join(f'{k}={v}' for k, v in agent_types.items())}")
         
         try:
-            from praisonai_code.cli.features.recipe_creator import RecipeCreator
+            from .recipe_creator import RecipeCreator
             
             creator = RecipeCreator()
             recipe_path = creator.create(

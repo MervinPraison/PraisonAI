@@ -1,5 +1,6 @@
 """Cover the real Typer-to-recipe dispatch without model requests."""
 
+import importlib
 import os
 from pathlib import Path
 from unittest.mock import Mock
@@ -10,9 +11,9 @@ from praisonai.cli.commands.recipe import app
 
 
 def test_create_keeps_project_environment_output_and_tools(monkeypatch, tmp_path):
-    from praisonai_code.cli.features import recipe_creator
     from praisonai_code.cli.legacy import env_security
 
+    recipe_creator = importlib.import_module("praisonai.cli.features.recipe_creator")
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(env_security, "_env_loaded", False)
     monkeypatch.setenv("RECIPE_TEST_MODEL", "")
