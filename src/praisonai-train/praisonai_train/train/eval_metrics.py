@@ -15,7 +15,8 @@ Metrics (``compute_metrics``):
 * ``token_f1``: SQuAD-style overlap of normalised words, averaged per sample.
 * JSON targets (every reference parses as a JSON object or array):
   ``json_valid`` (share of predictions that parse), ``json_exact`` (parsed
-  value equals the reference value) and ``field_accuracy`` / ``per_field``
+  value equals the reference value, distinguishing booleans from numbers) and
+  ``field_accuracy`` / ``per_field``
   (each leaf field of the reference, by dotted path, compared exactly).
 
 Options where callers differ (defaults keep the vision trainer's behaviour):
@@ -210,6 +211,14 @@ def _same(a: Any, b: Any) -> bool:
     # 1 == 1.0 is fine; True == 1 is not (bool is an int subclass).
     if isinstance(a, bool) or isinstance(b, bool):
         return type(a) is type(b) and a == b
+    if isinstance(a, dict):
+        return isinstance(b, dict) and a.keys() == b.keys() and all(
+            _same(value, b[key]) for key, value in a.items()
+        )
+    if isinstance(a, list):
+        return isinstance(b, list) and len(a) == len(b) and all(
+            _same(left, right) for left, right in zip(a, b)
+        )
     return a == b
 
 
@@ -262,7 +271,7 @@ def compute_metrics(predictions: Sequence[Any], references: Sequence[Any], *,
             ref_v = refs_json[i][1]
             ok, pred_v = parse_json(predictions[i], allow_fence=allow_fence)
             valid += ok
-            exact += ok and pred_v == ref_v
+            exact += ok and _same(pred_v, ref_v)
             names = _grouped_paths(ref_v) if group_list_items else {}
             for path, hit in field_matches(pred_v if ok else None, ref_v).items():
                 key = names.get(path, path)

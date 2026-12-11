@@ -111,6 +111,19 @@ class TestCompute:
                                     "vendor": pytest.approx(2 / 3, abs=1e-6)}
         assert out["field_accuracy"] == pytest.approx(3 / 6, abs=1e-6)
 
+    @pytest.mark.parametrize(("prediction", "reference", "expected"), [
+        ('{"flag": 1}', '{"flag": true}', 0.0),
+        ('[{"flag": false}]', '[{"flag": 0}]', 0.0),
+        ('{"values": [1.0, true]}', '{"values": [1, true]}', 1.0),
+        ('{"a": 1, "b": []}', '{"b": [], "a": 1}', 1.0),
+        ('[1, 2]', '[2, 1]', 0.0),
+        ('{"a": 1, "b": 2}', '{"a": 1}', 0.0),
+    ])
+    def test_json_exact_uses_json_value_equality(self, prediction, reference, expected):
+        out = m.compute_metrics([prediction], [reference])
+        assert out["json_valid"] == 1.0
+        assert out["json_exact"] == expected
+
     def test_mixed_targets_are_not_json(self):
         out = m.compute_metrics(["{}", "x"], ['{"a": 1}', "plain"])
         assert "json_valid" not in out
