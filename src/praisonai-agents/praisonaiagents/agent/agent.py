@@ -2444,8 +2444,8 @@ Your Role: {self.role}
             elif k == "_tool_executor":
                 # Thread pools can't be copied; the clone lazily builds its own.
                 continue
-            elif k in ("_turn_lock", "_turn_loop_locks", "_turn_persist_owners"):
-                # Active turn state belongs to the source agent.
+            elif k in ("_turn_lock", "_turn_loop_locks"):
+                # Per-agent turn locks (turn_lock.py); the clone builds its own.
                 continue
             elif k == "_Agent__hook_runner":
                 # Holds locks; rebuilt lazily on first use.

@@ -5,7 +5,6 @@ Contains all methods for run/start/launch lifecycle, planning,
 and server endpoints. Extracted from agent.py for maintainability.
 """
 
-import functools
 import time
 import json
 import logging
@@ -21,13 +20,11 @@ from dataclasses import dataclass
 
 # Shared lazy display helpers (cached, thread-safe; avoid circular imports)
 from ._lazy_display import _get_console, _get_live, _get_display_functions
-from .turn_lock import _aturn_persistence_gate, _keep_aturn_until, serial_aturn
+from .turn_lock import serial_aturn
 from ..llm.model_providers import DEFAULT_MODEL
 
 logger = logging.getLogger(__name__)
 _PLANNING_FAILED = "planning_failed"
-# Same-loop task that holds the turn lock across a persistence write.
-_TURN_PERSIST_OWNER = "praisonai-agent-turn-persist"
 _planned_turn_block = contextvars.ContextVar("praisonai_planned_turn_block", default=None)
 
 
@@ -132,34 +129,6 @@ if TYPE_CHECKING:
     from pydantic import BaseModel  # return annotations only
 
 _OutputT = TypeVar("_OutputT", bound="BaseModel")
-
-
-def _warn_abandoned_turn_persistence(done):
-    """Log a persistence error the cancelled caller will not see."""
-    if done.cancelled():
-        return
-    error = done.exception()
-    if error is not None:
-        # The caller already returned. A warning keeps the write failure visible.
-        logger.warning("async turn persistence failed: %s", error)
-
-
-def _retain_turn_owner(agent, task):
-    """Keep a strong reference until the persist owner finishes.
-
-    The event loop only holds tasks weakly. After the caller is cancelled the
-    owner must stay alive, still holding the turn lock, until the worker returns.
-    """
-    owners = agent.__dict__.get("_turn_persist_owners")
-    if owners is None:
-        owners = set()
-        object.__setattr__(agent, "_turn_persist_owners", owners)
-    owners.add(task)
-
-    def _finished(done):
-        owners.discard(done)
-
-    task.add_done_callback(_finished)
 
 
 class ExecutionMixin:
@@ -365,84 +334,66 @@ class ExecutionMixin:
                 stream_requested = sys.stdout.isatty()
         
         kwargs['stream'] = stream_requested
-        save_output = bool(getattr(self, "_output_file", None))
-        return await self._aexecute_run_prompt(prompt, save_output, **kwargs)
-
-    async def _aexecute_run_prompt(self, prompt, save_output=False, /, **kwargs):
-        save_session = self._async_saves_session()
-        if save_session or save_output:
-            return await self._aexecute_run_with_saves(prompt, save_session, save_output, **kwargs)
-        return await self._aexecute_chat_or_plan(prompt, **kwargs)
-
-    def _async_saves_session(self):
-        # Managed backends save inside their delegation path.
-        return (
-            bool(getattr(self, "auto_save", None))
-            and getattr(self, "backend", None) is None
-            and not self._is_ephemeral()
-        )
-
-    async def _aexecute_run_with_saves(self, prompt, save_session, save_output, /, **kwargs):
-        # After a write starts, cancellation can leave the caller while the
-        # owner keeps the turn lock on this loop until the worker returns.
-        started = []
-
-        async def _owner():
-            return await self._aexecute_run_with_saves_locked(
-                prompt, save_session, save_output, started, **kwargs
-            )
-
-        owner = asyncio.create_task(_owner(), name=_TURN_PERSIST_OWNER)
-        _retain_turn_owner(self, owner)
-        _keep_aturn_until(self, owner)
-        try:
-            return await asyncio.shield(owner)
-        except asyncio.CancelledError:
-            if not started:
-                owner.cancel()
-            else:
-                # The caller has left. A model error, or a write error the
-                # shield still delivers, must not be logged as persistence.
-                owner.add_done_callback(_warn_abandoned_turn_persistence)
-            raise
+        if (
+            getattr(self, '_output_file', None)
+            and not stream_requested
+            and getattr(self, 'backend', None) is None
+            and getattr(self, '_cli_backend', None) is None
+        ):
+            return await self._astart_with_output(prompt, **kwargs)
+        return await self._aexecute_run_prompt(prompt, **kwargs)
 
     @serial_aturn
-    async def _aexecute_run_with_saves_locked(
-        self, prompt, save_session, save_output, started, /, **kwargs
-    ):
-        result = await self._aexecute_chat_or_plan(prompt, **kwargs)
-        output = str(result) if save_output and result else None
-        if not save_session and output is None:
+    async def _astart_with_output(self, prompt, **kwargs):
+        async def finish_cancelled(work):
+            done = asyncio.gather(work, return_exceptions=True)
+            while not done.done():
+                try:
+                    await asyncio.shield(done)
+                except asyncio.CancelledError:
+                    continue
+            (error,) = done.result()
+            if isinstance(error, Exception):
+                logger.warning("Async output turn failed after cancellation", exc_info=error)
+
+        # Keep observing caller cancellation even if the provider suppresses it.
+        model = asyncio.create_task(self._aexecute_run_prompt(prompt, **kwargs))
+        try:
+            result = await asyncio.shield(model)
+        except asyncio.CancelledError:
+            model.cancel()
+            await finish_cancelled(model)
+            raise
+        if not result:
             return result
 
-        def persist():
-            if save_session:
-                self._auto_save_session()
-            if output is not None:
-                self._save_output_to_file(output)
+        gate = threading.Lock()
+        cancelled = started = False
 
-        # A nested writer can outlive its caller while the same turn continues.
-        async with _aturn_persistence_gate(self):
-            # Loop shutdown cancels Tasks. Keep the executor future shielded and
-            # copy context explicitly to match asyncio.to_thread().
-            loop = asyncio.get_running_loop()
-            pending = loop.run_in_executor(
-                None, functools.partial(contextvars.copy_context().run, persist),
-            )
-            started.append(True)
-            # Drain the worker under the lock even if shutdown cancels the owner.
-            cancelled = False
-            while not pending.done():
-                try:
-                    await asyncio.shield(pending)
-                except asyncio.CancelledError:
-                    cancelled = True
-            pending.result()
-            if cancelled:
-                raise asyncio.CancelledError()
+        def write_output():
+            nonlocal started
+            with gate:
+                if cancelled:
+                    return
+                started = True
+            self._save_output_to_file(str(result))
+
+        loop = asyncio.get_running_loop()
+        write = loop.run_in_executor(None, contextvars.copy_context().run, write_output)
+        try:
+            await asyncio.shield(write)
+        except asyncio.CancelledError:
+            with gate:
+                cancelled = True
+                in_flight = started
+            # An active thread cannot be interrupted. Keep the turn lock until
+            # it exits, including when this call reuses an enclosing turn.
+            if in_flight:
+                await finish_cancelled(write)
+            raise
         return result
 
-    async def _aexecute_chat_or_plan(self, prompt, **kwargs):
+    async def _aexecute_run_prompt(self, prompt, **kwargs):
         # Initial async parity covers planning with the Agent's native model.
         if (
             self.planning
@@ -475,8 +426,8 @@ class ExecutionMixin:
         """Run astart() and normalise its result/exception into a RunOutcome.
 
         Optionally enforces a hard run-level timeout budget. The budget is the
-        *authoritative* source of ``hard_timeout``: when the run budget
-        expires we return ``hard_timeout`` directly, so a
+        *authoritative* source of ``hard_timeout``: when our own
+        ``asyncio.wait_for`` fires we return ``hard_timeout`` directly, so a
         nested operation timeout (which surfaces as a generic
         ``asyncio.TimeoutError`` from inside the run) is never misreported as a
         run-budget timeout — it falls through to ``failed`` via
@@ -486,40 +437,41 @@ class ExecutionMixin:
         cancelled during host shutdown) is re-raised, not swallowed, so
         cooperative cancellation semantics are honoured.
         """
+        import asyncio
         from .run_outcome import RunOutcome
 
-        async def run_and_classify(agent):
-            try:
-                result = await agent.astart(prompt, **kwargs)
-            except Exception as exc:  # noqa: BLE001 - normalised into outcome
-                return RunOutcome.from_exception(exc)
-            return agent._outcome_for_result(result)
-
-        if not getattr(self, "autonomy_enabled", False) and (
-            self._async_saves_session() or getattr(self, "_output_file", None)
-        ):
-            # Read the stop reason before another turn can replace it.
-            run_and_classify = serial_aturn(run_and_classify)
-
         enforce_budget = timeout is not None and timeout > 0
-        if not enforce_budget:
-            return await run_and_classify(self)
 
         # Enforce the run budget with an explicit deadline on a task we own, so
         # that only *our* budget expiry maps to hard_timeout. This deliberately
         # avoids ``asyncio.wait_for`` catching a bare inner ``TimeoutError``:
         # a nested operation timeout raised inside the run must fall through to
         # ``failed`` rather than be misreported as a run-budget ``hard_timeout``.
-        task = asyncio.create_task(run_and_classify(self))
         try:
-            done, _ = await asyncio.wait({task}, timeout=timeout)
+            if enforce_budget:
+                task = asyncio.ensure_future(self.astart(prompt, **kwargs))
+                try:
+                    done, _ = await asyncio.wait({task}, timeout=timeout)
+                except asyncio.CancelledError:
+                    # Enclosing task cancelled (e.g. host shutdown): cancel the
+                    # child and propagate so cooperative cancellation is honoured.
+                    task.cancel()
+                    raise
+                if task not in done:
+                    # Our budget expired first: authoritative, sticky hard_timeout.
+                    task.cancel()
+                    return RunOutcome(reason="hard_timeout")
+                result = task.result()
+            else:
+                result = await self.astart(prompt, **kwargs)
         except asyncio.CancelledError:
-            task.cancel()
+            # External cancellation of the awaiting task: honour asyncio
+            # cancellation / host shutdown by propagating instead of converting
+            # it into a benign RunOutcome.
             raise
-        if task not in done:
-            task.cancel()
-            return RunOutcome(reason="hard_timeout")
-        return task.result()
+        except Exception as exc:  # noqa: BLE001 - normalised into outcome
+            return RunOutcome.from_exception(exc)
+        return self._outcome_for_result(result)
 
     def _outcome_for_result(self, result):
         """Map a normally-returned run result into a canonical RunOutcome.
