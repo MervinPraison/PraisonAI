@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 
 from praisonaiagents import Agent, MCP
 
@@ -48,8 +49,20 @@ def build_agent(client: MCP) -> Agent:
     )
 
 
-async def live_smoke() -> None:
-    """Dispatch three bounded public reads without any LLM invocation."""
+def validate_result(result: object) -> None:
+    """Reject transport errors, malformed results and empty responses."""
+    try:
+        data = json.loads(result) if isinstance(result, str) else result
+    except ValueError:
+        raise RuntimeError("Malformed public JSON response") from None
+    if not isinstance(data, (dict, list)) or not data:
+        raise RuntimeError("Empty or invalid public response")
+    if isinstance(data, dict) and any(data.get(k) for k in ("error", "mcp_error", "isError")):
+        raise RuntimeError("Public MCP read failed")
+
+
+async def live_smoke(full_ladder: bool = False, match_id: str | None = None) -> None:
+    """Dispatch bounded public reads without any LLM invocation."""
     client = build_public_client()
     try:
         exposed = {tool.name for tool in client.get_tools()}
@@ -57,14 +70,18 @@ async def live_smoke() -> None:
             raise RuntimeError(f"Unexpected public tool set: {sorted(exposed)}")
 
         agent = build_agent(client)
-        for name, args in (
+        calls = [
             ("list_ladders", {}),
             ("get_live", {}),
             ("get_bot", {"name": "house-starter"}),
-        ):
+        ]
+        if full_ladder:
+            calls.append(("get_ladder", {}))
+        if match_id:
+            calls.append(("get_match", {"id": match_id}))
+        for name, args in calls:
             result = await agent.execute_tool_async(name, args)
-            if result is None or (isinstance(result, dict) and result.get("error")):
-                raise RuntimeError(f"Public read failed: {name}")
+            validate_result(result)
             # Do not print forum-like data, usernames, or untrusted tool text.
             print(f"{name}: anonymous read OK; {len(str(result).encode())} bytes")
     finally:
@@ -73,9 +90,11 @@ async def live_smoke() -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--live-smoke", action="store_true", help="Run three public reads without an LLM")
+    parser.add_argument("--live-smoke", action="store_true", help="Run public reads without an LLM")
+    parser.add_argument("--full-ladder", action="store_true", help="Include the larger, unpaginated ladder")
+    parser.add_argument("--match-id", help="Include a match identified by its public ID")
     args = parser.parse_args()
     if args.live_smoke:
-        asyncio.run(live_smoke())
+        asyncio.run(live_smoke(args.full_ladder, args.match_id))
     else:
         parser.print_help()

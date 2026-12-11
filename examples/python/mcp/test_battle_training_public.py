@@ -98,6 +98,33 @@ class BattleTrainingPublicTests(unittest.TestCase):
                     runpy.run_path(str(PATH), run_name="__main__")
         self.assertIn("--live-smoke", stdout.getvalue())
 
+    def test_result_validation_rejects_transport_errors_and_malformed_payloads(self):
+        for result in (None, "", "not JSON", "null", {}, [], {"error": "timeout"},
+                       '{"isError": true}', '{"mcp_error": true}'):
+            with self.subTest(result=result), self.assertRaises(RuntimeError):
+                MODULE.validate_result(result)
+        for result in ('{"entries": []}', '[{"name": "public"}]', {"id": "m_public"}):
+            MODULE.validate_result(result)
+
+    def test_smoke_optional_reads_and_shutdown_on_failure(self):
+        from unittest.mock import AsyncMock, Mock
+        agent = Mock()
+        agent.execute_tool_async = AsyncMock(return_value='{"result": true}')
+        with patch.object(MODULE, "build_public_client", return_value=self.client), \
+             patch.object(MODULE, "build_agent", return_value=agent), \
+             contextlib.redirect_stdout(io.StringIO()):
+            asyncio.run(MODULE.live_smoke(True, "m_public"))
+        self.assertEqual(agent.execute_tool_async.await_count, 5)
+        agent.execute_tool_async.assert_any_await("get_ladder", {})
+        agent.execute_tool_async.assert_any_await("get_match", {"id": "m_public"})
+        self.assertTrue(self.client.http_stream_client.closed)
+        agent.execute_tool_async = AsyncMock(return_value={"error": "timeout"})
+        self.client.http_stream_client.closed = False
+        with patch.object(MODULE, "build_public_client", return_value=self.client), \
+             patch.object(MODULE, "build_agent", return_value=agent), self.assertRaises(RuntimeError):
+            asyncio.run(MODULE.live_smoke())
+        self.assertTrue(self.client.http_stream_client.closed)
+
 
 if __name__ == "__main__":
     unittest.main()

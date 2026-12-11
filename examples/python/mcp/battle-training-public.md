@@ -26,12 +26,14 @@ through the real
 `Agent.execute_tool_async` method. **No API key, account, bot, model request,
 or paid service is needed.** Output is limited to tool names and response byte
 counts. There is a finite timeout, 512 KiB response byte cap, and explicit client
-shutdown. The `get_ladder` tool is available to agents but omitted from the
-smoke, since its full response is much larger than the individual reads.
+shutdown. The default smoke omits the larger, unpaginated `get_ladder` response.
+Use `--live-smoke --full-ladder --match-id <public-match-id>` to exercise all five
+reads. The server currently offers no ladder pagination parameters; if a response
+exceeds the finite cap, the smoke fails instead of reporting a successful read.
 Access to the remote service still depends on availability and rate
 limits; a future remote schema change may require updating this example.
 
-The remaining two allowed tools accept `{"name": "<public-bot-name>"}`
+The `get_bot` and `get_match` tools accept `{"name": "<public-bot-name>"}`
 and `{"id": "<public-match-id>"}`, respectively. Supply actual public
 identifiers from the arena; never insert an account key.
 
