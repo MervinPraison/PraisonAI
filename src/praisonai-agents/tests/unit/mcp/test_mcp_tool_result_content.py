@@ -97,10 +97,14 @@ def test_is_error_joins_blocks_and_never_returns_an_empty_error():
     assert tool_result_output("t", empty) == {"error": "MCP tool 't' reported an error (isError=True)", "mcp_error": True}
 
 
-@pytest.mark.parametrize("content", [[], [_text("  ")], [SimpleNamespace(type="image", data="AAAA", mimeType="image/png")]])
-def test_is_error_without_text_keeps_the_structured_diagnostic(content):
+@pytest.mark.parametrize("content, prefix", [
+    ([], ""),
+    ([_text("  ")], ""),
+    ([SimpleNamespace(type="image", data="AAAA", mimeType="image/png")], "[image: image/png]\n"),
+])
+def test_is_error_without_text_keeps_the_structured_diagnostic(content, prefix):
     failed = SimpleNamespace(isError=True, content=content, structuredContent={"error": "rate limit exceeded"})
-    assert tool_result_output("t", failed) == {"error": '{"error": "rate limit exceeded"}', "mcp_error": True}
+    assert tool_result_output("t", failed) == {"error": prefix + '{"error": "rate limit exceeded"}', "mcp_error": True}
 
 
 def test_is_error_keeps_embedded_resource_text_over_structured_content():

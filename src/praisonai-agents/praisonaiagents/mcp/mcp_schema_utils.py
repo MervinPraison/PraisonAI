@@ -296,6 +296,6 @@ def tool_result_output(tool_name: str, result: Any) -> Any:
         )
         if not has_text and structured is not None:
             # Diagnostics only in structuredContent still reach the error classifier (rate limit, timeout, ...).
-            text = json.dumps(structured, default=str)
+            text = "\n".join(part for part in (text.strip(), json.dumps(structured, default=str)) if part)
         return {"error": text.strip() or f"MCP tool '{tool_name}' reported an error (isError=True)", "mcp_error": True}
     return tool_result_text(result)
