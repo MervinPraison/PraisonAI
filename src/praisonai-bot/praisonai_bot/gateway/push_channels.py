@@ -168,8 +168,8 @@ class ChannelManager:
         for cid in targets:
             if cid in exclude_set:
                 continue
-            await self._gateway._send_to_client(cid, event_dict)
-            sent += 1
+            if await self._gateway._send_to_client(cid, event_dict):
+                sent += 1
 
         # Publish to Redis if adapter is available
         redis_adapter = getattr(self._gateway, "_redis_pubsub", None)

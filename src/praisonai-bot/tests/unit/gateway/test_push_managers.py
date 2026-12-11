@@ -127,6 +127,25 @@ class TestChannelManager:
         assert "c1" in mgr.get_subscribers("ch")
 
     @pytest.mark.asyncio
+    async def test_publish_receipt_counts_only_accepted_frames(self, mgr, gateway):
+        mgr.add_channel("updates")
+        for client_id in ("publisher", "connected", "disconnected"):
+            mgr.subscribe_client(client_id, "updates")
+
+        async def send(client_id, data):
+            return client_id == "connected"
+
+        gateway._send_to_client = AsyncMock(side_effect=send)
+        result = await mgr.handle_message(
+            "publisher", "channel.publish", {"channel": "updates", "data": {"text": "hi"}},
+        )
+
+        assert result == {"type": "channel.published", "channel": "updates", "delivered": 1}
+        assert {call.args[0] for call in gateway._send_to_client.await_args_list} == {
+            "connected", "disconnected",
+        }
+
+    @pytest.mark.asyncio
     async def test_handle_message_list(self, mgr, gateway):
         mgr.add_channel("a")
         mgr.add_channel("b")
@@ -276,6 +295,15 @@ class TestDeliveryGuaranteeManager:
         assert count == 1
         assert len(gateway._sent) == 1
         assert gateway._sent[0][1]["_redelivered"] is True
+
+    @pytest.mark.asyncio
+    async def test_retry_does_not_count_a_refused_frame(self, mgr, gateway):
+        event = GatewayEvent(type=EventType.CHANNEL_MESSAGE, data={})
+        await mgr.track_delivery("c1", event)
+        gateway._send_to_client = AsyncMock(return_value=False)
+
+        assert await mgr.retry_unacknowledged("c1") == 0
+        assert await mgr.get_unacknowledged("c1") == [event]
 
     @pytest.mark.asyncio
     async def test_purge_acknowledged(self, mgr):

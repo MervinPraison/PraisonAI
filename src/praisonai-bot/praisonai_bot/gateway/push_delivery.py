@@ -385,14 +385,14 @@ class DeliveryGuaranteeManager:
             return [p.event for p in entries]
 
     async def retry_unacknowledged(self, client_id: str) -> int:
-        """Redeliver all unacknowledged messages to a client."""
+        """Redeliver unacknowledged messages and count accepted frames."""
         events = await self.get_unacknowledged(client_id)
         count = 0
         for event in events:
             event_dict = event.to_dict()
             event_dict["_redelivered"] = True
-            await self._gateway._send_to_client(client_id, event_dict)
-            count += 1
+            if await self._gateway._send_to_client(client_id, event_dict):
+                count += 1
         return count
 
     async def purge_acknowledged(self, max_age_seconds: int = 86400) -> int:
