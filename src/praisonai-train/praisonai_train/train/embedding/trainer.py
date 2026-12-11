@@ -125,7 +125,10 @@ def load_eval_corpus(path: str) -> Dict[str, str]:
         text = str(_pick(row, _CORPUS_TEXT, "text", path))
         if row.get("title"):
             text = f"{row['title']}. {text}"
-        corpus[str(_pick(row, _CORPUS_ID, "id", path))] = text
+        doc_id = str(_pick(row, _CORPUS_ID, "id", path))
+        if doc_id in corpus:
+            raise ValueError(f"eval_corpus {path}: duplicate document id {doc_id!r}.")
+        corpus[doc_id] = text
     if not corpus:
         raise ValueError(f"eval_corpus {path} has no rows.")
     return corpus
@@ -139,8 +142,20 @@ def load_eval_queries(path: str, corpus: Mapping[str, str]):
     """
     queries: Dict[str, str] = {}
     relevant: Dict[str, set] = {}
+    rows = _read_rows(path)
+    explicit_ids: Dict[int, str] = {}
+    used_ids: set[str] = set()
+    for i, row in enumerate(rows):
+        raw_id = next((row[n] for n in _QUERY_ID if row.get(n) is not None), None)
+        if raw_id is not None:
+            qid = str(raw_id)
+            if qid in used_ids:
+                raise ValueError(f"eval_queries {path}: duplicate query id {qid!r}.")
+            explicit_ids[i] = qid
+            used_ids.add(qid)
+
     missing = skipped = 0
-    for i, row in enumerate(_read_rows(path)):
+    for i, row in enumerate(rows):
         ids = _pick(row, _QUERY_RELEVANT, "relevant ids", path)
         ids = [ids] if isinstance(ids, (str, int)) else list(ids)
         found = {str(x) for x in ids if str(x) in corpus}
@@ -148,7 +163,12 @@ def load_eval_queries(path: str, corpus: Mapping[str, str]):
         if not found:
             skipped += 1
             continue
-        qid = str(next((row[n] for n in _QUERY_ID if row.get(n) is not None), f"q{i}"))
+        qid = explicit_ids.get(i)
+        if qid is None:
+            qid = f"q{i}"
+            while qid in used_ids:
+                qid += "_"
+            used_ids.add(qid)
         queries[qid] = str(_pick(row, _QUERY_TEXT, "query text", path))
         relevant[qid] = found
     if missing or skipped:
