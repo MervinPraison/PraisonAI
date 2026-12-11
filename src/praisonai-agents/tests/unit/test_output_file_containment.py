@@ -130,7 +130,8 @@ async def test_agent_astart_cancelled_before_worker_starts_skips_write(root, out
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(task, timeout=2)
     ((worker, args),) = submissions
-    pending.set_result(worker(*args))
+    assert pending.cancelled()
+    worker(*args)
     assert not (root / "report.txt").exists()
 
 
@@ -184,11 +185,16 @@ async def test_agent_astart_nested_hard_timeout_keeps_write_order(root, output_a
     agent = output_agent
     loop = asyncio.get_running_loop()
     first_writing = asyncio.Event()
-    second_written = asyncio.Event()
+    extra_submission = asyncio.Event()
+    waiting_answer = asyncio.Event()
     release = threading.Event()
     write = agent._save_output_to_file
+    submit = loop.run_in_executor
+    submissions = []
 
     async def respond(self, prompt, **kwargs):
+        if prompt == "discarded":
+            waiting_answer.set()
         return prompt
 
     async def expire_after_write(tasks, *, timeout):
@@ -199,14 +205,18 @@ async def test_agent_astart_nested_hard_timeout_keeps_write_order(root, output_a
         if text == "first":
             loop.call_soon_threadsafe(first_writing.set)
             assert release.wait(timeout=5)
-        result = write(text)
-        if text == "second":
-            loop.call_soon_threadsafe(second_written.set)
-        return result
+        return write(text)
+
+    def record_submit(executor, worker, *args):
+        submissions.append(worker)
+        if len(submissions) > 1:
+            extra_submission.set()
+        return submit(executor, worker, *args)
 
     monkeypatch.setattr(Agent, "achat", respond)
     monkeypatch.setattr(asyncio, "wait", expire_after_write)
     monkeypatch.setattr(agent, "_save_output_to_file", pause_first_write)
+    monkeypatch.setattr(loop, "run_in_executor", record_submit)
 
     @serial_aturn
     async def enclosing_turn(agent):
@@ -215,12 +225,21 @@ async def test_agent_astart_nested_hard_timeout_keeps_write_order(root, output_a
     try:
         outcome = await asyncio.wait_for(enclosing_turn(agent), timeout=2)
         assert outcome.reason == "hard_timeout"
+        waiting = asyncio.create_task(agent.astart("discarded", stream=False))
+        try:
+            await asyncio.wait_for(waiting_answer.wait(), timeout=2)
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(extra_submission.wait(), timeout=0.1)
+        finally:
+            waiting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(waiting, timeout=2)
+
         second = asyncio.create_task(agent.astart("second", stream=False))
-        with pytest.raises(asyncio.TimeoutError):
-            await asyncio.wait_for(second_written.wait(), timeout=0.1)
     finally:
         release.set()
     assert await second == "second"
+    assert len(submissions) == 2
     assert (root / "report.txt").read_text(encoding="utf-8") == "second"
 
 

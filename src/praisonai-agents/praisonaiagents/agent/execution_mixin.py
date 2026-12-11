@@ -20,7 +20,7 @@ from dataclasses import dataclass
 
 # Shared lazy display helpers (cached, thread-safe; avoid circular imports)
 from ._lazy_display import _get_console, _get_live, _get_display_functions
-from .turn_lock import serial_aturn
+from .turn_lock import _loop_lock, serial_aturn
 from ..llm.model_providers import DEFAULT_MODEL
 
 logger = logging.getLogger(__name__)
@@ -367,34 +367,33 @@ class ExecutionMixin:
         if not result:
             return result
 
-        # A nested hard timeout can release its turn while the executor keeps
-        # writing. Serialize file writes even when that turn lock is released.
-        write_lock = self.__dict__.setdefault("_async_output_write_lock", threading.Lock())
-        gate = threading.Lock()
-        cancelled = started = False
+        # A nested hard timeout can release its turn during a write. Wait for
+        # that write before submitting another worker to the executor.
+        async with _loop_lock(self, "_output_write_loop_locks"):
+            gate = threading.Lock()
+            cancelled = started = False
 
-        def write_output():
-            nonlocal started
-            with write_lock:
+            def write_output():
+                nonlocal started
                 with gate:
                     if cancelled:
                         return
                     started = True
                 self._save_output_to_file(str(result))
 
-        loop = asyncio.get_running_loop()
-        write = loop.run_in_executor(None, contextvars.copy_context().run, write_output)
-        try:
-            await asyncio.shield(write)
-        except asyncio.CancelledError:
-            with gate:
-                cancelled = True
-                in_flight = started
-            # An active thread cannot be interrupted. Keep the turn lock until
-            # it exits, including when this call reuses an enclosing turn.
-            if in_flight:
-                await finish_cancelled(write)
-            raise
+            loop = asyncio.get_running_loop()
+            write = loop.run_in_executor(None, contextvars.copy_context().run, write_output)
+            try:
+                await asyncio.shield(write)
+            except asyncio.CancelledError:
+                with gate:
+                    cancelled = True
+                    in_flight = started
+                if in_flight:
+                    await finish_cancelled(write)
+                else:
+                    write.cancel()
+                raise
         return result
 
     async def _aexecute_run_prompt(self, prompt, **kwargs):
