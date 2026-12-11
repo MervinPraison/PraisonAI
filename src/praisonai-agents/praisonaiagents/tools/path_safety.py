@@ -6,7 +6,7 @@ import os
 from typing import Optional
 
 
-def resolve_path(path: str, root: Optional[str] = None) -> str:
+def resolve_path(path: str, root: Optional[str] = None, *, expand: bool = True) -> str:
     """Fully resolve *path* against *root* (real, absolute, ``..``-collapsed).
 
     Expands ``~`` and environment variables, joins relative paths onto the
@@ -15,7 +15,7 @@ def resolve_path(path: str, root: Optional[str] = None) -> str:
     workspace-containment checks so boundary logic can never silently diverge.
     """
     base = os.path.realpath(root or os.getcwd())
-    expanded = os.path.expanduser(os.path.expandvars(path))
+    expanded = os.path.expanduser(os.path.expandvars(path)) if expand else path
     candidate = (
         expanded if os.path.isabs(expanded) else os.path.join(base, expanded)
     )
@@ -24,10 +24,10 @@ def resolve_path(path: str, root: Optional[str] = None) -> str:
     return os.path.realpath(candidate)
 
 
-def resolve_within_root(path: str, root: Optional[str] = None) -> Optional[str]:
+def resolve_within_root(path: str, root: Optional[str] = None, *, expand: bool = True) -> Optional[str]:
     """Resolve *path* under *root*, returning ``None`` if it escapes the root."""
     base = os.path.realpath(root or os.getcwd())
-    resolved = resolve_path(path, base)
+    resolved = resolve_path(path, base, expand=expand)
     try:
         if os.path.commonpath([resolved, base]) != base:
             return None
@@ -36,14 +36,16 @@ def resolve_within_root(path: str, root: Optional[str] = None) -> Optional[str]:
     return resolved
 
 
-def resolve_inside(root: Optional[str], path: str) -> str:
+def resolve_inside(root: Optional[str], path: str, *, expand: bool = True) -> str:
     """Resolve *path* under *root*, raising ``ValueError`` if it escapes.
 
     The raising form of :func:`resolve_within_root` for file tools: rejects
     absolute paths outside *root*, ``..``, ``~`` outside *root*, sibling
     directories that share *root*'s prefix and symlinks that leave *root*.
+
+    Pass ``expand=False`` for literal paths supplied by the filesystem.
     """
-    resolved = resolve_within_root(os.fspath(path), os.fspath(root) if root else None)
+    resolved = resolve_within_root(os.fspath(path), os.fspath(root) if root else None, expand=expand)
     if resolved is None:
         raise ValueError(f"Path is outside the workspace: {path}")
     return resolved

@@ -7,6 +7,7 @@ TDD: Tests for file change tracking with shadow git repository.
 import os
 import shutil
 import tempfile
+from pathlib import Path
 
 from praisonaiagents.snapshot import FileSnapshot, SnapshotInfo, FileDiff
 
@@ -217,6 +218,32 @@ class TestFileSnapshot:
 
         # The later-added tracked file is correctly pruned.
         assert not os.path.exists(os.path.join(self.project_dir, "extra.py"))
+
+    def test_restore_preserves_newly_ignored_files(self):
+        project = Path(self.project_dir)
+        build = project / "build"
+        build.mkdir()
+        earlier = build / "café.txt"
+        earlier.write_text("before snapshot", encoding="utf-8")
+        snapshot = FileSnapshot(self.project_dir, snapshot_dir=self.snapshot_dir)
+        target = snapshot.track().commit_hash
+
+        later = build / "tracked-later.txt"
+        later.write_text("added after snapshot", encoding="utf-8")
+        snapshot.track()
+
+        (project / ".gitignore").write_text("/build/*\n!/build/keep.txt\n", encoding="utf-8")
+        earlier.write_text("ignored local changes", encoding="utf-8")
+        untracked = build / "local-only.txt"
+        untracked.write_text("never tracked", encoding="utf-8")
+        negated = build / "keep.txt"
+        negated.write_text("not ignored", encoding="utf-8")
+
+        assert snapshot.restore(target)
+        assert earlier.read_text(encoding="utf-8") == "ignored local changes"
+        assert later.read_text(encoding="utf-8") == "added after snapshot"
+        assert untracked.read_text(encoding="utf-8") == "never tracked"
+        assert not negated.exists()
 
     def test_restore_specific_files(self):
         """Test restoring specific files."""

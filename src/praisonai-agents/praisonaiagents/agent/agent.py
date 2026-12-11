@@ -3737,14 +3737,22 @@ Summary:"""
                 pending = self._pending_snapshot_restore
                 if pending is None:
                     current_hash = self._file_snapshot.track(message=f"pre-{operation}").commit_hash
-                    self._pending_snapshot_restore = (operation, target_hash, current_hash)
-                elif pending[:2] != (operation, target_hash):
-                    return False
                 else:
-                    # A partial restore must not replace the original backup
-                    # with a snapshot of the partly changed project on retry.
-                    current_hash = pending[2]
+                    saved_operation, saved_target, current_hash, failed_tree = pending
+                    if (saved_operation, saved_target) != (operation, target_hash):
+                        return False
+                    if failed_tree is None or self._file_snapshot._project_tree() != failed_tree:
+                        logger.warning("Cannot retry %s because the project state changed or could not be verified", operation)
+                        return False
+                self._pending_snapshot_restore = (operation, target_hash, current_hash, None)
                 if not self._file_snapshot.restore(target_hash):
+                    failed_tree = self._file_snapshot._project_tree()
+                    original_tree = self._file_snapshot._snapshot_tree(current_hash)
+                    if failed_tree == original_tree:
+                        # An unchanged project can take a fresh backup on retry.
+                        self._pending_snapshot_restore = None
+                    elif self._file_snapshot._same_ignore_rules(original_tree, failed_tree):
+                        self._pending_snapshot_restore = (operation, target_hash, current_hash, failed_tree)
                     return False
                 source.pop()
                 destination.append(current_hash)
@@ -4036,14 +4044,17 @@ Summary:"""
         Enable with AutonomyConfig(snapshot=True) / autonomy={"snapshot": True}
         """
         if self._file_snapshot is not None and self.autonomy_config.get("snapshot", False):
-            try:
-                with self._snapshot_lock:
+            with self._snapshot_lock:
+                try:
                     snap_info = self._file_snapshot.track(message="pre-autonomous")
+                except Exception as e:
+                    # Continuing without a checkpoint must not let undo cross the gap.
+                    self._snapshot_stack.clear()
+                    logger.warning("Pre-autonomous snapshot failed: %s", e)
+                else:
                     self._snapshot_stack.append(snap_info.commit_hash)
-                    self._redo_stack.clear()
-                    self._pending_snapshot_restore = None
-            except Exception as e:
-                logger.debug(f"Pre-autonomous snapshot failed: {e}")
+                self._redo_stack.clear()
+                self._pending_snapshot_restore = None
 
     async def run_autonomous_async(
         self,
