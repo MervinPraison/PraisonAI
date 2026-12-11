@@ -82,6 +82,58 @@ describe('EventEmitterPubSub', () => {
     expect(listener).toHaveBeenCalledTimes(1);
   });
 
+  it('can retry a subscription after newListener throws', async () => {
+    const emitter = new EventEmitter();
+    const owner = new EventEmitterPubSub(emitter);
+    const handler = jest.fn();
+    emitter.once('newListener', () => { throw new Error('registration failed'); });
+
+    await expect(owner.subscribe('topic', handler)).rejects.toThrow('registration failed');
+    await owner.subscribe('topic', handler);
+    await owner.publish('topic', {});
+
+    expect(handler).toHaveBeenCalledTimes(1);
+    await owner.close();
+  });
+
+  it('keeps a replacement subscribed by a removeListener hook', async () => {
+    const emitter = new EventEmitter();
+    const owner = new EventEmitterPubSub(emitter);
+    const handler = jest.fn();
+    await owner.subscribe('topic', handler);
+    emitter.once('removeListener', () => { void owner.subscribe('topic', handler); });
+
+    await owner.unsubscribe('topic', handler);
+    await owner.publish('topic', {});
+
+    expect(handler).toHaveBeenCalledTimes(1);
+    await owner.close();
+  });
+
+  it('cleans up a subscription closed by newListener during registration', async () => {
+    const emitter = new EventEmitter();
+    const owner = new EventEmitterPubSub(emitter);
+    emitter.once('newListener', () => { void owner.close(); });
+
+    await owner.subscribe('topic', jest.fn());
+
+    expect(emitter.listenerCount('topic')).toBe(0);
+  });
+
+  it('cleans up a wait closed by newListener without scheduling a timer', async () => {
+    const emitter = new EventEmitter();
+    const owner = new EventEmitterPubSub(emitter);
+    emitter.once('newListener', () => { void owner.close(); });
+    jest.useFakeTimers();
+    try {
+      await expect(owner.waitFor('topic', 1_000)).rejects.toThrow('closed');
+      expect(emitter.listenerCount('topic')).toBe(0);
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('preserves the emitter receiver and acknowledgement callback', async () => {
     const emitter = new EventEmitter();
     const owner = new EventEmitterPubSub(emitter);

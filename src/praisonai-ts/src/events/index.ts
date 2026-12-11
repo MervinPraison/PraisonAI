@@ -59,16 +59,28 @@ export class EventEmitterPubSub extends PubSub {
     if (handlers.has(handler)) return;
     const listener = handler.bind(this.emitter);
     handlers.set(handler, listener);
-    this.emitter.on(topic, listener);
+    try {
+      this.emitter.on(topic, listener);
+    } catch (error) {
+      if (this.handlers.get(topic)?.get(handler) === listener) {
+        handlers.delete(handler);
+        if (handlers.size === 0) this.handlers.delete(topic);
+      }
+      throw error;
+    }
+    // newListener can close or unsubscribe before the emitter inserts the listener.
+    if (this.handlers.get(topic)?.get(handler) !== listener) {
+      this.emitter.off(topic, listener);
+    }
   }
 
   async unsubscribe(topic: string, handler: EventHandler): Promise<void> {
     const handlers = this.handlers.get(topic);
     const listener = handlers?.get(handler);
     if (!handlers || !listener) return;
-    this.emitter.off(topic, listener);
     handlers.delete(handler);
     if (handlers.size === 0) this.handlers.delete(topic);
+    this.emitter.off(topic, listener);
   }
 
   async close(): Promise<void> {
@@ -85,27 +97,35 @@ export class EventEmitterPubSub extends PubSub {
   async waitFor(topic: string, timeout?: number): Promise<Event> {
     return new Promise((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
-      const cleanup = () => {
+      let settled = false;
+      const finish = (complete: () => void) => {
+        if (settled) return;
+        settled = true;
         if (timer !== undefined) clearTimeout(timer);
-        this.emitter.off(topic, handler);
         this.pendingWaits.delete(cancel);
+        complete();
+        this.emitter.off(topic, handler);
       };
-      const handler = (event: Event) => {
-        cleanup();
-        resolve(event);
-      };
-      const cancel = () => {
-        cleanup();
-        reject(new Error(`PubSub closed while waiting for event: ${topic}`));
-      };
+      const handler = (event: Event) => finish(() => resolve(event));
+      const cancel = () => finish(() => reject(new Error(`PubSub closed while waiting for event: ${topic}`)));
 
       this.pendingWaits.add(cancel);
-      this.emitter.once(topic, handler);
+      try {
+        this.emitter.once(topic, handler);
+      } catch (error) {
+        finish(() => reject(error));
+        return;
+      }
+      if (settled) {
+        // A synchronous newListener hook can cancel before once registers.
+        this.emitter.off(topic, handler);
+        return;
+      }
       if (timeout) {
-        timer = setTimeout(() => {
-          cleanup();
-          reject(new Error(`Timeout waiting for event: ${topic}`));
-        }, timeout);
+        timer = setTimeout(
+          () => finish(() => reject(new Error(`Timeout waiting for event: ${topic}`))),
+          timeout,
+        );
       }
     });
   }
