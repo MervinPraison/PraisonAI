@@ -32,4 +32,8 @@ describe('ExpressionCondition', () => {
       status: 'waiting && queued || paused',
     })).toBe(true);
   });
+
+  it('fails closed on an incomplete quoted literal', () => {
+    expect(evaluateCondition('status != "blocked', { status: 'blocked' })).toBe(false);
+  });
 });

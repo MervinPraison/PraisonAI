@@ -91,13 +91,26 @@ export class ExpressionCondition implements ConditionProtocol {
   }
 
   private compileExpression(expr: string): (context: Record<string, any>) => boolean {
+    const expression = expr.trim();
+    // Only a single comparison is supported. Scan once for unquoted operators
+    // and reject incomplete string literals before the expression is evaluated.
+    let quote: string | undefined;
+    for (let index = 0; index < expression.length; index += 1) {
+      const character = expression[index];
+      if (quote) {
+        if (character === '\\') index += 1;
+        else if (character === quote) quote = undefined;
+      } else if (character === '"' || character === "'") {
+        quote = character;
+      } else if ((character === '&' || character === '|') && expression[index + 1] === character) {
+        return () => false;
+      }
+    }
+    if (quote) return () => false;
+
     return (context: Record<string, any>) => {
       try {
-        // This evaluator supports one comparison. Quoted values can contain
-        // operator characters, but a compound expression must fail closed.
-        const outsideQuotes = expr.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '');
-        if (/&&|\|\|/.test(outsideQuotes)) return false;
-        return this.evaluateSimple(expr.trim(), context);
+        return this.evaluateSimple(expression, context);
       } catch {
         return false;
       }
