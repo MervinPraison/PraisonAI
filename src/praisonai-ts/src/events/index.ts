@@ -57,7 +57,7 @@ export class EventEmitterPubSub extends PubSub {
       this.handlers.set(topic, handlers);
     }
     if (handlers.has(handler)) return;
-    const listener: EventHandler = event => handler(event);
+    const listener = handler.bind(this.emitter);
     handlers.set(handler, listener);
     this.emitter.on(topic, listener);
   }

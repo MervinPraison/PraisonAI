@@ -3,7 +3,7 @@
  */
 
 import { EventEmitter } from 'events';
-import { EventEmitterPubSub, AgentEventBus, AgentEvents, createEventBus, createPubSub } from '../../../src/events';
+import { EventEmitterPubSub, AgentEventBus, AgentEvents, createEventBus, createPubSub, type Event } from '../../../src/events';
 
 describe('EventEmitterPubSub', () => {
   let pubsub: EventEmitterPubSub;
@@ -82,10 +82,36 @@ describe('EventEmitterPubSub', () => {
     expect(listener).toHaveBeenCalledTimes(1);
   });
 
-  it('settles its pending waiters when it closes', async () => {
-    const result = pubsub.waitFor('next', 100).catch((error: Error) => error.message);
-    await pubsub.close();
-    await expect(result).resolves.toMatch('closed');
+  it('preserves the emitter receiver and acknowledgement callback', async () => {
+    const emitter = new EventEmitter();
+    const owner = new EventEmitterPubSub(emitter);
+    const ack = jest.fn(async () => {});
+    const subscriber = jest.fn(function (this: EventEmitter, event: Event, acknowledge?: () => Promise<void>) {
+      return acknowledge?.();
+    });
+    const event = { id: 'event-1', topic: 'next', data: {}, createdAt: new Date() };
+    await owner.subscribe('next', subscriber);
+
+    emitter.emit('next', event, ack);
+
+    expect(subscriber.mock.contexts).toEqual([emitter]);
+    expect(subscriber).toHaveBeenCalledWith(event, ack);
+    expect(ack).toHaveBeenCalledTimes(1);
+  });
+
+  it('settles only its own waiters when closing a shared emitter', async () => {
+    const emitter = new EventEmitter();
+    const owner = new EventEmitterPubSub(emitter);
+    const sibling = new EventEmitterPubSub(emitter);
+    const abandoned = owner.waitFor('next', 1_000).catch((error: Error) => error.message);
+    const pending = sibling.waitFor('next', 1_000);
+
+    await owner.close();
+    await expect(abandoned).resolves.toMatch('closed');
+
+    await sibling.publish('next', 'ready');
+    await expect(pending).resolves.toMatchObject({ data: 'ready' });
+    expect(emitter.listenerCount('next')).toBe(0);
   });
 
   it('should include metadata in events', async () => {
