@@ -154,10 +154,13 @@ export class FileSessionStore implements ISessionStore {
             const data = JSON.stringify(Array.from(this.sessions.values()), null, 2);
             // Only this snapshot is clean; mutations during the write stay dirty.
             this.dirty = false;
+            const tempPath = `${this.filePath}.${randomUUID()}.tmp`;
             try {
-                await fs.writeFile(this.filePath, data);
+                await fs.writeFile(tempPath, data, { flag: 'wx', mode: 0o600 });
+                await fs.rename(tempPath, this.filePath);
             } catch (error) {
                 this.dirty = true;
+                await fs.rm(tempPath, { force: true }).catch(() => {});
                 throw error;
             }
         });

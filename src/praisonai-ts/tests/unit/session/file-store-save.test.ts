@@ -124,6 +124,29 @@ describe('FileSessionStore save ordering', () => {
         expect((await reloaded.list()).map(session => session.id)).toEqual([first.id, second.id]);
     });
 
+    it('keeps the last complete snapshot when a write stops after writing a prefix', async () => {
+        const store = new FileSessionStore(filePath);
+        const session = createStoredSession({ turn: 1 });
+        await store.set(session);
+        await store.save();
+
+        await store.set({ ...session, data: { turn: 2 } });
+        const writeFile = fs.writeFile.bind(fs);
+        jest.spyOn(fs, 'writeFile').mockImplementationOnce(async path => {
+            await writeFile(path, '[{"id":');
+            throw new Error('disk full');
+        });
+        await expect(store.save()).rejects.toThrow('disk full');
+        expect(await fs.readdir(directory)).toEqual(['sessions.json']);
+
+        const reloaded = new FileSessionStore(filePath);
+        await reloaded.load();
+        expect((await reloaded.get(session.id))?.data).toEqual({ turn: 1 });
+        await store.close();
+        await reloaded.load();
+        expect((await reloaded.get(session.id))?.data).toEqual({ turn: 2 });
+    });
+
     it('retries a failed save on close without poisoning later saves', async () => {
         const store = new FileSessionStore(filePath);
         const session = createStoredSession({ turn: 1 });
