@@ -34,7 +34,7 @@ from .models import (
 from .tokens import estimate_tokens_heuristic, estimate_messages_tokens, estimate_message_tokens
 from .budgeter import ContextBudgeter
 from .ledger import ContextLedgerManager, MultiAgentLedger
-from .optimizer import get_optimizer
+from .optimizer import get_optimizer, _skip_leading_tool_messages
 from .monitor import ContextMonitor, MultiAgentMonitor
 
 class SessionDeduplicationCache:
@@ -884,7 +884,8 @@ class ContextManager:
                         kept_msgs.insert(0, truncated_msg)
                 break
         
-        result.extend(kept_msgs)
+        # The budget cut can leave a tool result without its tool_calls message.
+        result.extend(_skip_leading_tool_messages(kept_msgs))
         
         # Log the emergency truncation
         self._add_history_event(
