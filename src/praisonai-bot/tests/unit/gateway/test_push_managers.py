@@ -404,6 +404,26 @@ class TestSqlitePushStore:
         assert gw2._sent[0][0] == "c1"
 
     @pytest.mark.asyncio
+    async def test_fanout_keeps_each_recipient_pending_across_restarts(self, tmp_path):
+        from praisonai_bot.gateway.push_delivery import DeliveryGuaranteeManager
+
+        db = tmp_path / "push.sqlite"
+        config = DeliveryConfig(store_backend="sqlite")
+        manager = DeliveryGuaranteeManager(MockGateway(), config, sqlite_path=db)
+        event = GatewayEvent(type=EventType.CHANNEL_MESSAGE, data={"status": "ready"})
+        for client_id in ("c1", "c2"):
+            await manager.track_delivery(client_id, event)
+
+        restarted = DeliveryGuaranteeManager(MockGateway(), config, sqlite_path=db)
+        assert await restarted.get_unacknowledged("c1") == [event]
+        assert await restarted.get_unacknowledged("c2") == [event]
+        assert await restarted.acknowledge("c2", event.event_id)
+
+        after_ack = DeliveryGuaranteeManager(MockGateway(), config, sqlite_path=db)
+        assert await after_ack.get_unacknowledged("c1") == [event]
+        assert await after_ack.get_unacknowledged("c2") == []
+
+    @pytest.mark.asyncio
     async def test_dead_letter_does_not_replay_after_restart(self, tmp_path):
         from praisonai_bot.gateway.push_delivery import DeliveryGuaranteeManager
 
@@ -552,6 +572,36 @@ class TestSqlitePushStore:
         store = SqlitePushStore(db)
 
         assert [(client_id, saved.event_id) for client_id, saved in store.load_all()] == [("c1", event.event_id)]
+
+    def test_migration_preserves_retry_and_terminal_state(self, tmp_path):
+        from praisonai_bot.gateway.push_delivery import SqlitePushStore
+
+        db = tmp_path / "push.sqlite"
+        pending = GatewayEvent(type=EventType.CHANNEL_MESSAGE, data={})
+        terminal = GatewayEvent(type=EventType.CHANNEL_MESSAGE, data={})
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute(
+                "CREATE TABLE push_delivery (event_id TEXT PRIMARY KEY, ts REAL NOT NULL, "
+                "payload TEXT NOT NULL, client_id TEXT, dead_lettered_at REAL, "
+                "retry_count INTEGER NOT NULL DEFAULT 0)"
+            )
+            conn.executemany(
+                "INSERT INTO push_delivery VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    (pending.event_id, pending.timestamp, json.dumps(pending.to_dict()), "c1", None, 2),
+                    (terminal.event_id, terminal.timestamp, json.dumps(terminal.to_dict()), "c2", 42.0, 3),
+                ],
+            )
+
+        store = SqlitePushStore(db)
+        assert [(client, event.event_id, retries) for client, event, retries in store.load_pending()] == [
+            ("c1", pending.event_id, 2),
+        ]
+        with closing(sqlite3.connect(db)) as conn:
+            assert conn.execute(
+                "SELECT client_id, dead_lettered_at, retry_count FROM push_delivery WHERE event_id = ?",
+                (terminal.event_id,),
+            ).fetchone() == ("c2", 42.0, 3)
 
     @pytest.mark.asyncio
     async def test_ack_evicts_from_sqlite(self, tmp_path):
