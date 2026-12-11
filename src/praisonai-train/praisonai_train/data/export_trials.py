@@ -326,7 +326,7 @@ def export_trials(
 
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(out_path, "w") as fh:
+    with out_path.open("w", encoding="utf-8") as fh:
         for ln in lines:
             fh.write(json.dumps(ln.row, ensure_ascii=False) + "\n")
     summary.written = len(lines)
@@ -347,7 +347,7 @@ def export_trials(
         ],
     }
     Path(f"{out_path}.meta.json").write_text(
-        json.dumps(meta, ensure_ascii=False, indent=2)
+        json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     return summary
 
