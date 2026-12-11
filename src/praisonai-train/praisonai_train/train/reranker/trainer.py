@@ -329,7 +329,7 @@ class RerankerTrainer:
         report = {"model": cfg["model_name"], "loss": cfg["loss"],
                   "train_rows": len(train_ds),
                   "eval_queries": len(samples) if samples else 0}
-        args = CrossEncoderTrainingArguments(
+        arg_values = dict(
             num_train_epochs=float(cfg["num_train_epochs"]),
             max_steps=int(cfg.get("max_steps") or -1),
             per_device_train_batch_size=int(cfg["per_device_train_batch_size"]),
@@ -338,8 +338,10 @@ class RerankerTrainer:
             seed=int(cfg["seed"]),
             report_to="none",
             logging_steps=int(cfg.get("logging_steps") or 10),
-            **{**common.checkpoint_args(tl, cfg), **dict(cfg.get("training_kwargs") or {})},
+            **common.checkpoint_args(tl, cfg),
         )
+        arg_values.update(cfg.get("training_kwargs") or {})
+        args = CrossEncoderTrainingArguments(**arg_values)
         if args.parallel_mode == ParallelMode.NOT_DISTRIBUTED and args.device.type == "cuda":
             # DataParallel hides CrossEncoder.device, which the losses need. Transformers
             # also sets _n_gpu on individual arguments to bypass implicit DataParallel.

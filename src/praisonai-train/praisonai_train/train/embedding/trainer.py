@@ -373,7 +373,7 @@ class EmbeddingTrainer:
         extra.pop("prompts", None)
         if prompts:
             extra["prompts"] = prompts
-        args = SentenceTransformerTrainingArguments(
+        arg_values = dict(
             num_train_epochs=float(cfg["num_train_epochs"]),
             max_steps=int(cfg.get("max_steps") or -1),
             per_device_train_batch_size=int(cfg["per_device_train_batch_size"]),
@@ -383,8 +383,10 @@ class EmbeddingTrainer:
             batch_sampler=BatchSamplers.NO_DUPLICATES,
             report_to="none",
             logging_steps=int(cfg.get("logging_steps") or 10),
-            **{**common.checkpoint_args(tl, cfg), **extra},
+            **common.checkpoint_args(tl, cfg),
         )
+        arg_values.update(extra)
+        args = SentenceTransformerTrainingArguments(**arg_values)
         trainer = SentenceTransformerTrainer(model=model, args=args,
                                              train_dataset=train_ds,
                                              loss=self.build_loss(model))
