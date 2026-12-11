@@ -281,8 +281,8 @@ def from_trials(
     existing trainer consumes directly. A ``{out}.meta.json`` sidecar traces every
     line to its case id, attempt index and score.
 
-    Example: praisonai-train data from-trials trials.json -o data/train.jsonl
-             praisonai-train llm --dataset data/train.jsonl
+    Example: praisonai-train from-trials trials.json -o data/train.jsonl
+             praisonai-train llm data/train.jsonl
     """
     from praisonai_train.data import export_trials
 

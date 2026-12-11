@@ -549,7 +549,8 @@ Add a language/domain by registering a `Recipe`, or a new QC rule by registering
 
 Verify → export → train → re-verify. Given a trials report (K scored attempts per case with captured trajectories),
 `from-trials` keeps the passing attempts and writes a trainer-ready dataset, closing the loop from verification to
-data generation.
+data generation. Use `TrialReport.save("trials.json")` to create the input file for the CLI. Run trials with
+`capture_record=True` (the default) so the report includes the prompts and tool calls needed for export.
 
 ```bash
 # 1) export the passing attempts as a ShareGPT dataset (+ provenance sidecar)
