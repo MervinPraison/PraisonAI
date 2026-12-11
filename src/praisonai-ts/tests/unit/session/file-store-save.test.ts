@@ -185,6 +185,53 @@ describe('FileSessionStore save ordering', () => {
         expect((await reloaded.get(session.id))?.data).toEqual({ turn: 1 });
     });
 
+    testSymlink('creates a missing snapshot behind relative symlinks', async () => {
+        const targetPath = join(directory, 'actual.json');
+        const aliases = join(directory, 'aliases');
+        const secondAlias = join(aliases, 'pending.json');
+        await fs.mkdir(aliases);
+        await fs.symlink('aliases/pending.json', filePath);
+        await fs.symlink('../actual.json', secondAlias);
+        const store = new FileSessionStore(filePath);
+        const session = createStoredSession({ turn: 1 });
+        await store.set(session);
+
+        await store.save();
+
+        expect(await fs.readlink(filePath)).toBe('aliases/pending.json');
+        expect(await fs.readlink(secondAlias)).toBe('../actual.json');
+        const reloaded = new FileSessionStore(targetPath);
+        await reloaded.load();
+        expect((await reloaded.get(session.id))?.data).toEqual({ turn: 1 });
+    });
+
+    testSymlink('resolves parent traversal after following a directory symlink', async () => {
+        const outer = join(directory, 'outer');
+        await fs.mkdir(join(outer, 'inner'), { recursive: true });
+        await fs.symlink('outer/inner', join(directory, 'link'));
+        const store = new FileSessionStore(`${directory}/link/../sessions.json`);
+        const session = createStoredSession({ turn: 1 });
+        await store.set(session);
+
+        await store.save();
+
+        const reloaded = new FileSessionStore(join(outer, 'sessions.json'));
+        await reloaded.load();
+        expect((await reloaded.get(session.id))?.data).toEqual({ turn: 1 });
+        await expect(fs.stat(filePath)).rejects.toMatchObject({ code: 'ENOENT' });
+    });
+
+    testSymlink('reports a symlink cycle without changing either link', async () => {
+        await fs.symlink('other.json', filePath);
+        await fs.symlink('sessions.json', join(directory, 'other.json'));
+        const store = new FileSessionStore(filePath);
+        await store.set(createStoredSession());
+
+        await expect(store.save()).rejects.toMatchObject({ code: 'ELOOP' });
+        expect(await fs.readlink(filePath)).toBe('other.json');
+        expect(await fs.readlink(join(directory, 'other.json'))).toBe('sessions.json');
+    });
+
     testSymlink('preserves a configured symlink if its target cannot be resolved', async () => {
         await fs.symlink('missing/actual.json', filePath);
         const store = new FileSessionStore(filePath);
