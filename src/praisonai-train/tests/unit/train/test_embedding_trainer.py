@@ -198,11 +198,18 @@ def test_load_dataset_holds_out_complete_anchors(monkeypatch):
     assert trainer.load_dataset()[1]["anchor"][:] == evaluation["anchor"][:]
 
 
-def test_load_dataset_leaves_single_distinct_anchor_unsplit(monkeypatch):
+@pytest.mark.parametrize(("anchors", "eval_size"), [
+    (["q", "q"], 0.5),
+    (["q", "q", "r"], 2),
+    (["q", "q", "r"], 0.9),
+])
+def test_load_dataset_leaves_no_viable_anchor_split_unsplit(tmp_path, monkeypatch, anchors, eval_size):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
     Dataset = pytest.importorskip("datasets").Dataset
-    rows = [{"anchor": "q", "positive": "x"}, {"anchor": "q", "positive": "y"}]
+    rows = [{"anchor": anchor, "positive": str(i)} for i, anchor in enumerate(anchors)]
     monkeypatch.setattr(emb.common, "load_raw_dataset", lambda config: Dataset.from_list(rows))
-    trainer = emb.EmbeddingTrainer(config={"model_name": "m", "dataset": "d", "eval_size": 0.5})
+    trainer = emb.EmbeddingTrainer(config={"model_name": "m", "dataset": "d", "eval_size": eval_size})
 
     train, evaluation = trainer.load_dataset()
 

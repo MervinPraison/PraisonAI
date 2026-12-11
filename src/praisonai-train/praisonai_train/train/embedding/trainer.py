@@ -19,6 +19,7 @@ Heavy imports happen inside functions: importing this module needs only yaml.
 from __future__ import annotations
 
 import logging
+from math import ceil
 from typing import Dict, List, Mapping, Optional, Sequence
 
 from praisonai_train.train import _st_common as common, backend
@@ -291,12 +292,21 @@ class EmbeddingTrainer:
         keep = [roles[r] for r in ("anchor", "positive", "negative") if r in roles]
         ds = ds.select_columns(keep).rename_columns(
             {roles[r]: r for r in roles if roles[r] != r})
-        if cfg.get("eval_queries") or not cfg.get("eval_size"):
+        eval_size = cfg.get("eval_size")
+        if cfg.get("eval_queries") or not eval_size:
             return ds, None
         anchors = list(ds["anchor"])
         distinct = list(dict.fromkeys(anchors))
         if len(distinct) == len(anchors):
             return common.split_eval(ds, cfg)
+
+        # Fractional test_size is rounded up by Dataset.train_test_split.
+        if isinstance(eval_size, float) and 0 < eval_size < 1:
+            held_out_count = ceil(eval_size * len(distinct))
+        else:
+            held_out_count = eval_size
+        if isinstance(held_out_count, int) and held_out_count >= len(distinct):
+            return ds, None
 
         from datasets import Dataset
 

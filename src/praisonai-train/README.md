@@ -148,6 +148,8 @@ Each kind of model has its own extra, so you install only what you train:
 
 For embedding training, an automatic `eval_size` split holds out complete anchors. Rows sharing
 an anchor stay together, and retrieval evaluation counts all of their positive passages for that query.
+Automatic evaluation is skipped when the requested holdout leaves too few distinct anchors
+for both splits. Supply a separate `eval_queries` and `eval_corpus` to evaluate in that case.
 
 Keep `[embedding]`, `[reranker]` and `[classification]` in their own virtual environment when the LLM environment pins
 an older torch (such as `2.6.0+cu124` for a CUDA 12.4 driver): their newer transformers and sentence-transformers need
