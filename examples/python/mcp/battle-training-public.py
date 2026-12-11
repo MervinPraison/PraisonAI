@@ -85,7 +85,7 @@ async def live_smoke(full_ladder: bool = False, match_id: str | None = None) -> 
             # Do not print forum-like data, usernames, or untrusted tool text.
             print(f"{name}: anonymous read OK; {len(str(result).encode())} bytes")
     finally:
-        client.shutdown()
+        await asyncio.to_thread(client.shutdown)
 
 
 if __name__ == "__main__":
