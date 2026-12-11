@@ -271,3 +271,22 @@ def test_on_time_cron_occurrence_is_claimed_with_grace(tmp_path, poll_offset):
     assert scheduled_instant(job, tick + poll_offset) == tick
     assert [claimed.id for claimed in store.claim_due(tick + poll_offset, owner_id="worker")] == [job.id]
     assert store.get_history(job_id=job.id) == []
+
+
+def test_cron_poll_during_dst_fold_keeps_recent_slot(tmp_path):
+    tick = datetime(2026, 11, 1, 5, 30, tzinfo=timezone.utc).timestamp()
+    now = tick + 1800
+    store = FileScheduleStore(store_dir=str(tmp_path))
+    job = ScheduleJob(
+        name="brief",
+        schedule=Schedule(kind="cron", cron_expr="30 1 * * *", tz="America/New_York"),
+        message="brief",
+        misfire_grace_seconds=3600,
+        created_at=tick - 2 * 86400,
+        last_run_at=tick - 86400,
+    )
+    store.add(job)
+
+    assert scheduled_instant(job, now) == tick
+    assert [claimed.id for claimed in store.claim_due(now, owner_id="worker")] == [job.id]
+    assert store.get_history(job_id=job.id) == []
