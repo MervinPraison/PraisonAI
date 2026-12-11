@@ -8,8 +8,9 @@ import pytest
 commands = importlib.import_module("praisonai.cli.commands")
 
 
-def test_submodule_attribute_access_returns_module():
+def test_submodule_attribute_access_returns_module(monkeypatch):
     run_module = importlib.import_module("praisonai.cli.commands.run")
+    monkeypatch.delattr(commands, "run")
     with warnings.catch_warnings():
         warnings.simplefilter("error", DeprecationWarning)
         assert commands.run is run_module
