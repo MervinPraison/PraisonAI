@@ -107,7 +107,7 @@ class MediaSupervisor:
 
         return {
             "image": True,
-            "image_models": ["dall-e-3", "dall-e-2", MINIMAX_IMAGE_MODEL, *MINIMAX_H3_IMAGE_MODELS, *YIR_IMAGE_MODELS],
+            "image_models": ["gpt-image-2.5-flare", MINIMAX_IMAGE_MODEL, *MINIMAX_H3_IMAGE_MODELS, *YIR_IMAGE_MODELS],
             "video": bool(os.environ.get("REPLICATE_API_TOKEN") or os.environ.get("REPLICATE_API_KEY")),
             "video_models": self.list_video_models(),
             "video_hint": (
@@ -133,7 +133,7 @@ class MediaSupervisor:
         prompt: str,
         *,
         settings: dict,
-        model: str = "dall-e-3",
+        model: str = "gpt-image-2.5-flare",
         size: str = "1024x1024",
     ) -> dict:
         prompt = (prompt or "").strip()

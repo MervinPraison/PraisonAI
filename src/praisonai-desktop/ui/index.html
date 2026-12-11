@@ -387,6 +387,8 @@ body.studio .inner.studio-wrap{max-width:52rem}
 .chrow .meta{font-size:.72rem;color:var(--soft)}
 .chrow .st{font-size:.68rem;padding:.15rem .45rem;border-radius:999px;border:1px solid var(--rule)}
 .chrow .st.run{color:var(--accent);border-color:var(--accent)}
+.chrow .st.warn{color:var(--bad);border-color:var(--bad)}
+.chguide{font-size:.78rem;color:var(--soft);margin:.6rem 0 0}
 .chlog{max-height:28vh;overflow:auto;font-size:.72rem;font-family:ui-monospace,Menlo,monospace;
   background:var(--code);border-radius:.4rem;padding:.5rem;margin-top:.6rem;white-space:pre-wrap}
 .studio-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.75rem .9rem}
@@ -505,6 +507,17 @@ body.studio .inner.studio-wrap{max-width:52rem}
 .errhint{color:var(--bad)}
 .logpre{max-height:52vh;overflow:auto;font-size:.74rem}
 .runshd{padding:0 0 .3rem}
+/* Workspace pane beside the chat. */
+#ws{width:24rem;flex:none;border-left:1px solid var(--rule);background:var(--panel);
+  display:flex;flex-direction:column;min-height:0;font-size:.82rem}
+#ws.is-hidden{display:none}
+.ws-hd{display:flex;gap:.4rem;align-items:center;padding:.5rem .6rem;border-bottom:1px solid var(--rule)}
+.ws-root{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--soft)}
+#wsTree{flex:1 1 40%;overflow:auto;margin:0;padding:.3rem 0;list-style:none}
+#wsTree li{padding:.15rem .7rem;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#wsTree li:hover,#wsTree li:focus{background:var(--ground);outline:none}
+#wsPreview{flex:1 1 40%;overflow:auto;margin:0;padding:.5rem .7rem;border-top:1px solid var(--rule);
+  font-size:.74rem;white-space:pre-wrap}
 </style></head><body>
 <div class="titlebar" data-tauri-drag-region>
   <button class="modelpill" id="modelpill" type="button">
@@ -512,6 +525,8 @@ body.studio .inner.studio-wrap{max-width:52rem}
   <span id="status" class="s-boot" role="status" aria-live="polite"
         data-tauri-drag-region>starting engine</span>
   <div class="tb-right" data-tauri-drag-region>
+    <button class="ghost" id="wsToggle" type="button" aria-label="Toggle workspace pane"
+            aria-expanded="false" aria-controls="ws">⧉</button>
     <button class="ghost" id="toggle" type="button" aria-label="Toggle sidebar"
             aria-expanded="true" aria-controls="side">☰</button>
   </div>
@@ -575,7 +590,8 @@ body.studio .inner.studio-wrap{max-width:52rem}
       <div class="inner">
         <div class="trainhd">
           <h2>Fine-tune a model</h2>
-          <p>Runs locally through praisonai-train.</p>
+          <p>Runs locally through praisonai-train.
+             <a href="https://praison.ai/docs/features/desktop/training/">Training guide</a></p>
         </div>
 
         <form id="trainForm" class="tcard">
@@ -789,6 +805,7 @@ body.studio .inner.studio-wrap{max-width:52rem}
               <input id="chAppToken" name="app_token_ref" placeholder="env:SLACK_APP_TOKEN"/>
             </div>
           </div>
+          <div class="chguide" id="chGuide" aria-live="polite"></div>
           <div class="trow">
             <button class="tbtn" type="submit">Add channel</button>
           </div>
@@ -828,7 +845,7 @@ body.studio .inner.studio-wrap{max-width:52rem}
       <div class="inner">
         <div class="trainhd">
           <h2>Image generation</h2>
-          <p>Create images with DALL·E (OpenAI API key in Settings or ~/.praisonai/.env).</p>
+          <p>Create images with OpenAI GPT Image (OpenAI API key in Settings or ~/.praisonai/.env).</p>
         </div>
         <div class="tcard">
           <p class="meta">For MiniMax, set MINIMAX_API_KEY in the engine environment. For Yir, set YIR_API_KEY.</p>
@@ -839,8 +856,7 @@ body.studio .inner.studio-wrap{max-width:52rem}
           <div class="tgrid">
             <div class="tf">
               <label for="imgModel">Model</label>
-              <select id="imgModel"><option value="dall-e-3" selected>dall-e-3</option>
-                <option value="dall-e-2">dall-e-2</option>
+              <select id="imgModel"><option value="gpt-image-2.5-flare" selected>gpt-image-2.5-flare</option>
                 <option value="minimax/image-01">MiniMax image-01</option>
                 <option value="minimax/MiniMax-H3-Image">MiniMax H3 Image</option>
                 <option value="minimax/MiniMax-H3-Image-Highspeed">MiniMax H3 Image Highspeed</option>
@@ -993,6 +1009,16 @@ body.studio .inner.studio-wrap{max-width:52rem}
       </div>
     </section>
   </main>
+  <aside id="ws" class="is-hidden" aria-label="Workspace">
+    <div class="ws-hd">
+      <span class="ws-root" id="wsRoot">No folder open</span>
+      <button class="ghost" id="wsUp" type="button" aria-label="Parent folder">↑</button>
+      <button class="ghost" id="wsOpen" type="button">Open folder…</button>
+    </div>
+    <ul id="wsTree" role="tree" aria-label="Workspace files"></ul>
+    <pre id="wsPreview" tabindex="0" aria-label="File preview"></pre>
+    <button class="ghost" id="wsInsert" type="button">Insert selected preview text into chat</button>
+  </aside>
 </div>
 <div id="overlay"><div class="panel" id="panel"></div></div>
 <script>
@@ -1039,13 +1065,13 @@ const SETTINGS = [
     description: "Any OpenAI-compatible model id. New chats use this. A provider-prefixed id (anthropic/…, gemini/…, ollama/…) routes through litellm to that provider — set its API key in the environment, or run Ollama locally. For an OpenAI-compatible endpoint instead, set a Base URL and use that endpoint’s bare model id.",
     keywords: ["llm", "gpt", "claude", "provider"],
     control: { kind: "combobox", suggestions: [
-      "gpt-4o-mini", "gpt-4o", "gpt-4.1-mini", "o4-mini",
-        "anthropic/claude-sonnet-4-20250514", "gemini/gemini-2.0-flash",
+      "gpt-6-luna", "gpt-4o-mini", "gpt-4o", "gpt-4.1-mini", "gpt-6.1-terra",
+        "anthropic/claude-sonnet-5-5", "gemini/gemini-3.8-flash",
         "ollama/llama3.2",
         "lm_studio/qwen2.5-7b-instruct", "hosted_vllm/meta-llama/Llama-3.1-8B-Instruct",
         "huggingface/meta-llama/Llama-3.1-8B-Instruct", "openrouter/qwen/qwen-2.5-72b-instruct",
     ]},
-    default: "gpt-4o-mini" },
+    default: "gpt-6-luna" },
 
   { key: "temperature", section: "model", label: "Temperature",
     description: "Higher is more varied. 0 is nearly deterministic.",
@@ -1640,6 +1666,13 @@ function toolCard(host,callId,name,args){
   el.querySelector('.args').textContent=
     typeof args==='string'?args:JSON.stringify(args??{},null,2);
   el.querySelector('.tool-head').onclick=()=>el.classList.toggle('open');
+  if(name==='read_file' && args && typeof args.path==='string'){
+    // Paths outside the open workspace folder are refused by the engine.
+    const open=document.createElement('span'); open.className='more';
+    open.textContent='Open in preview';
+    open.onclick=()=>window.wsOpenPreview(args.path);
+    el.querySelector('.tool-body').appendChild(open);
+  }
   host.appendChild(el); stick();
   return el;
 }
@@ -2480,6 +2513,74 @@ document.getElementById('logsBtn').addEventListener('click',async()=>{
   overlay.classList.add('open');
 });
 
+// ---- workspace pane ----
+// A folder the user opens, browsed read-only beside the chat. Every path is
+// resolved inside that folder by the engine; text is only ever assigned with
+// textContent, so a previewed file can never run script in the webview.
+const wsPane=document.getElementById('ws'), wsTree=document.getElementById('wsTree');
+const wsPreview=document.getElementById('wsPreview'), wsRootEl=document.getElementById('wsRoot');
+let wsPath='';
+async function wsCall(path, body){
+  const opts=body===undefined ? {} : {method:'POST', headers:{'content-type':'application/json'},
+                                       body:JSON.stringify(body)};
+  const r=await fetch('http://127.0.0.1:'+PORT+path, opts);
+  return r.json();
+}
+async function wsLoad(path=''){
+  const r=await wsCall('/workspace/list?path='+encodeURIComponent(path));
+  if(!r.ok){ wsTree.textContent=''; wsPreview.textContent=r.error||'Cannot list this folder.'; return; }
+  wsPath=r.path; wsTree.textContent='';
+  for(const e of r.entries){
+    const li=document.createElement('li');
+    li.setAttribute('role','treeitem'); li.tabIndex=0;
+    li.textContent=(e.dir?'▸ ':'  ')+e.name+(e.dir?'/':'');
+    li.onclick=()=>e.dir?wsLoad(e.path):wsOpenPreview(e.path);
+    li.onkeydown=ev=>{
+      if(ev.key==='Enter'){ ev.preventDefault(); li.click(); }
+      else if(ev.key==='ArrowDown'&&li.nextElementSibling){ ev.preventDefault(); li.nextElementSibling.focus(); }
+      else if(ev.key==='ArrowUp'&&li.previousElementSibling){ ev.preventDefault(); li.previousElementSibling.focus(); }
+    };
+    wsTree.appendChild(li);
+  }
+  if(r.truncated){ const li=document.createElement('li'); li.textContent='… more entries not shown'; wsTree.appendChild(li); }
+}
+async function wsOpenPreview(path){
+  if(wsPane.classList.contains('is-hidden')) await wsShow(true);
+  const r=await wsCall('/workspace/preview?path='+encodeURIComponent(path));
+  wsPreview.textContent=r.ok ? r.text : (r.error||'No preview.');
+}
+window.wsOpenPreview=wsOpenPreview;
+async function wsShow(on){
+  wsPane.classList.toggle('is-hidden',!on);
+  document.getElementById('wsToggle').setAttribute('aria-expanded',String(on));
+  if(!on||!requireEngine('The workspace')) return;
+  try{
+    const s=await wsCall('/workspace');
+    wsRootEl.textContent=s.root||'No folder open'; wsRootEl.title=s.root||'';
+    if(s.root) await wsLoad(wsPath);
+  }catch(e){ wsPreview.textContent='The engine is not reachable.'; }
+}
+document.getElementById('wsToggle').addEventListener('click',()=>
+  wsShow(wsPane.classList.contains('is-hidden')));
+document.getElementById('wsUp').addEventListener('click',()=>{
+  if(wsPath) wsLoad(wsPath.includes('/')?wsPath.slice(0,wsPath.lastIndexOf('/')):'');
+});
+document.getElementById('wsOpen').addEventListener('click',async()=>{
+  const root=await askText('Folder to open (absolute path)', wsRootEl.title||'', {ok:'Open'});
+  if(!root) return;
+  const r=await wsCall('/workspace',{root});
+  if(!r.ok){ toast(r.error||'Cannot open that folder'); return; }
+  wsRootEl.textContent=r.root; wsRootEl.title=r.root; wsPath=''; wsPreview.textContent='';
+  await wsLoad('');
+});
+document.getElementById('wsInsert').addEventListener('click',()=>{
+  const selection=window.getSelection();
+  if(!selection||!wsPreview.contains(selection.anchorNode)||!wsPreview.contains(selection.focusNode)) return;
+  const text=String(selection).trim();
+  if(!text) return;
+  setComposer((box.value?box.value+'\n\n':'')+'```\n'+text+'\n```');
+  box.focus();
+});
 
 /** Grow the composer with its content, up to the CSS max-height. */
 function autosize(){
@@ -2693,8 +2794,15 @@ async function runActionInner(def){
     const u=await (await fetch('http://127.0.0.1:'+PORT+'/update')).json();
     toast(u.message || ('PraisonAI Desktop '+u.current));
   } else if(def.action==='mcp'){
-    const {servers}=await (await fetch('http://127.0.0.1:'+PORT+'/mcp')).json();
+    const servers=((await (await fetch('http://127.0.0.1:'+PORT+'/mcp')).json()).servers||[])
+      .filter(sv=>!sv.url);
     panel.innerHTML='<h2>MCP servers</h2>'
+      +'<h3>Remote connectors</h3>'
+      +'<div class="hint">Verify tool discovery here. OAuth sign-in is shared with <code>praisonai connectors</code>. Desktop chat uses its built-in tools.</div>'
+      +'<div id="connlist"></div>'
+      +'<div class="fld"><label>Add connector</label><select id="c-pick"></select></div>'
+      +'<div class="row"><button id="c-add">Add connector</button></div>'
+      +'<h3>Local stdio servers</h3>'
       +'<div class="hint">Stored for a future release. The engine does not launch these yet, so the model cannot use them.</div>'
       +'<div id="mcplist"></div>'
       +'<div class="fld"><label>Name</label><input id="m-name" placeholder="filesystem"/></div>'
@@ -2738,6 +2846,56 @@ async function runActionInner(def){
       if(!r.ok){ await askConfirm(r.error,{danger:false,ok:'OK',cancel:'Dismiss'}); return; }
       runAction(def);
     };
+    const connApi=(p,b)=>fetch('http://127.0.0.1:'+PORT+p,b?{method:'POST',
+      headers:{'content-type':'application/json'},body:JSON.stringify(b)}:undefined)
+      .then(r=>r.json());
+    const connList=panel.querySelector('#connlist'), pick=panel.querySelector('#c-pick');
+    const LABEL={connected:'Connection verified',needs_auth:'Sign in required',authenticating:'Waiting for browser sign-in…',
+      needs_attention:'Needs attention',untested:'Not tested'};
+    const showErr=async m=>askConfirm(m,{danger:false,ok:'OK',cancel:'Dismiss'});
+    const renderConn=async()=>{
+      if(!panel.contains(connList)) return;               // panel was closed or replaced
+      const st=await connApi('/connectors/status');
+      if(!st.ok){ connList.innerHTML='<div class="hint"></div>';
+        connList.firstChild.textContent=st.error; panel.querySelector('#c-add').disabled=true; return; }
+      connList.innerHTML=st.connectors.length?'':'<div class="hint">No connectors added.</div>';
+      st.connectors.forEach(c=>{
+        const d=document.createElement('div'); d.className='srow';
+        d.innerHTML='<div class="srow-top"><div class="srow-lbl"><b></b><span></span></div>'
+          +'<div class="srow-ctl"><button class="ghost c-auth">Sign in</button>'
+          +'<button class="ghost c-test">Test</button>'
+          +'<button class="rst" title="Remove">✕</button></div></div>';
+        d.querySelector('b').textContent=c.label;
+        let info=LABEL[c.state]||c.state;
+        if(c.state==='connected') info+=' · '+c.tools+' tool(s)';
+        if(c.error) info+=' · '+c.error;
+        d.querySelector('span').textContent=info;
+        const auth=d.querySelector('.c-auth');
+        auth.style.display=c.oauth?'':'none';
+        auth.disabled=c.state==='authenticating';
+        auth.onclick=async()=>{ const r=await connApi('/connectors/auth',{name:c.name});
+          if(!r.ok) await showErr(r.error); renderConn(); };
+        d.querySelector('.c-test').onclick=async()=>{ const r=await connApi('/connectors/test',{name:c.name});
+          if(!r.ok) await showErr(r.error); renderConn(); };
+        d.querySelector('.rst').onclick=async()=>{
+          if(!await askConfirm('Remove '+c.label+'?',{ok:'Remove'})) return;
+          await connApi('/mcp',{action:'remove',name:c.name}); renderConn(); };
+        connList.appendChild(d);
+      });
+      if(st.connectors.some(c=>c.state==='authenticating')) setTimeout(renderConn,2000);
+    };
+    connApi('/connectors/catalog').then(cat=>{
+      if(!cat.ok) return;
+      cat.connectors.forEach(c=>{ const o=document.createElement('option');
+        o.value=c.id; o.textContent=c.label+(c.oauth?' (OAuth)':''); pick.appendChild(o); });
+    }).catch(()=>{});
+    panel.querySelector('#c-add').onclick=async()=>{
+      if(!pick.value) return;
+      const r=await connApi('/connectors/add',{id:pick.value});
+      if(!r.ok){ await showErr(r.error); return; }
+      renderConn();
+    };
+    renderConn().catch(()=>{});
     overlay.classList.add('open');
   } else if(def.action==='connect'){
     const base='http://127.0.0.1:'+PORT;
@@ -2745,7 +2903,7 @@ async function runActionInner(def){
     const request=(path,opts)=>fetch(base+path,opts).then(r=>r.json()).catch(()=>unavailable);
     const data=await request('/connect/clients');
     panel.innerHTML='<h2>Connect editors</h2>'
-      +'<p class="hint">Copy the PraisonAI MCP entry into your editor configuration or use <code>praisonai connect</code> in your terminal.</p>'
+      +'<p class="hint">Copy the PraisonAI MCP entry into your editor configuration or use <code>praisonai connect</code> in your terminal. <a id="c-docs" href="https://praison.ai/docs/features/praisonai-connect/" target="_blank" rel="noreferrer">Read the Connect guide</a>.</p>'
       +'<div id="clist"></div><p class="hint" id="c-status" role="status"></p>'
       +'<div class="row"><button class="ghost" id="c-close">Close</button><button id="c-check">Verify</button></div>';
     panel.querySelector('#c-close').onclick=closeOverlay;
@@ -3096,7 +3254,7 @@ function showView(name,{persist=true}={}){
   }
   if(persist) try{ localStorage.setItem('view',requested); }catch(e){}
   if(training) refreshTraining();
-  if(name==='channels') refreshChannels();
+  if(name==='channels'){ loadChCatalog(); refreshChannels(); }
   if(name==='gateway') refreshGateway();
   if(name==='knowledge') refreshKnowledge();
   if(name==='images') refreshImages();
@@ -3679,6 +3837,7 @@ const chList=document.getElementById('chList'),
       chError=document.getElementById('chError'),
       chPlatform=document.getElementById('chPlatform'),
       chAppTokenWrap=document.getElementById('chAppTokenWrap'),
+      chGuide=document.getElementById('chGuide'),
       gwState=document.getElementById('gwState'),
       gwMeta=document.getElementById('gwMeta'),
       gwStart=document.getElementById('gwStart'),
@@ -3707,8 +3866,49 @@ function syncChPlatform(){
     tok.value=ref;
     tok.dataset.auto='1';
   }
+  renderChGuide();
 }
 chPlatform.addEventListener('change',syncChPlatform);
+
+/* Guided setup cards from GET /bots/platforms (praisonai-bot wizard data). */
+let chCatalog={};
+function renderChGuide(){
+  const p=chCatalog[chPlatform.value];
+  chGuide.textContent='';
+  if(!p) return;
+  const ol=document.createElement('ol');
+  const step=(...nodes)=>{const li=document.createElement('li');li.append(...nodes);ol.appendChild(li);};
+  if(p.doc_url){
+    const a=document.createElement('a');
+    a.href=p.doc_url; a.textContent=p.doc_url;
+    step((p.token_help||'Create the bot:').replace(p.doc_url,'').trim()+' ',a);
+  }else if(p.token_help) step(p.token_help);
+  step('Add to ~/.praisonai/.env: '+p.env.map(e=>`${e.name} ${e.set?'✓':'(missing)'}`).join(', '));
+  if(p.user_id_help) step('Optional allowlist: '+p.user_id_help);
+  step('Click Add channel, then Start (or run all channels from Gateway).');
+  chGuide.appendChild(ol);
+}
+async function loadChCatalog(){
+  if(!PORT) return;
+  try{
+    const {platforms}=await (await fetch(`http://127.0.0.1:${PORT}/bots/platforms`)).json();
+    if(!platforms||!platforms.length) return;
+    const cur=chPlatform.value;
+    chCatalog={};
+    chPlatform.textContent='';
+    platforms.forEach(p=>{
+      chCatalog[p.platform]=p;
+      const o=document.createElement('option');
+      o.value=p.platform;
+      o.disabled=!p.desktop_supported;
+      o.textContent=p.desktop_supported?p.name:`${p.name} (CLI only: praisonai onboard)`;
+      chPlatform.appendChild(o);
+    });
+    if(chCatalog[cur]?.desktop_supported) chPlatform.value=cur;
+    syncChPlatform();
+  }catch{ /* older engine: keep the static three-platform list */ }
+}
+const CH_HEALTH={running:'Running',stopped:'Stopped',needs_token:'Needs token',error:'Error'};
 syncChPlatform();
 
 async function refreshChannels(){
@@ -3734,8 +3934,10 @@ async function refreshChannels(){
       const row=document.createElement('div');
       row.className='chrow';
       const st=document.createElement('span');
-      st.className='st'+(ch.state==='running'?' run':'');
-      st.textContent=ch.state;
+      const health=ch.health||ch.state;
+      st.className='st'+(health==='running'?' run':health==='stopped'?'':' warn');
+      st.textContent=CH_HEALTH[health]||health;
+      if(ch.error) st.title=ch.error;
       const nm=document.createElement('span');
       nm.className='nm';
       nm.textContent=`${ch.name} (${ch.platform})`;

@@ -134,6 +134,30 @@ class TestEmergencyTruncation:
         # Allow some margin for system message preservation
         assert result_tokens <= target_tokens * 1.5
 
+    def test_emergency_truncate_skips_orphan_tool_results(self):
+        """A budget cut must not start the transcript on a tool result."""
+        from praisonaiagents.context import ContextManager
+
+        manager = ContextManager(model="gpt-4o-mini")
+
+        calls = [
+            {"id": i, "type": "function",
+             "function": {"name": "search", "arguments": "q " * 1000}}
+            for i in ("call_1", "call_2")
+        ]
+        messages = [
+            {"role": "system", "content": "You are a helpful assistant."},
+            {"role": "user", "content": "Search twice."},
+            {"role": "assistant", "content": None, "tool_calls": calls},
+            {"role": "tool", "tool_call_id": "call_1", "content": "first"},
+            {"role": "tool", "tool_call_id": "call_2", "content": "second"},
+            {"role": "user", "content": "Now summarize."},
+        ]
+
+        truncated = manager.emergency_truncate(messages, 100)
+
+        assert truncated == [messages[0], messages[-1]]
+
 
 class TestApplyContextManagementFallback:
     """Regression tests for issue #4240.

@@ -30,12 +30,14 @@ class ConfigValidator:
         """Initialize validator with optional tool resolver.
         
         Args:
-            tool_resolver: Tool resolver for validating tool references
+            tool_resolver: Tool resolver for validating tool references.
+                Defaults to the shared (scope-aware) resolver the runtime
+                generator uses, so validation and execution agree.
         """
+        if tool_resolver is None:
+            from ..tool_resolver import _get_default_resolver
+            tool_resolver = _get_default_resolver()
         self.tool_resolver = tool_resolver
-        if not self.tool_resolver:
-            # Create a default tool resolver
-            self.tool_resolver = ToolResolver()
     
     def validate_yaml_string(self, yaml_content: str, strict: bool = False) -> ValidationResult:
         """Validate YAML configuration from string.

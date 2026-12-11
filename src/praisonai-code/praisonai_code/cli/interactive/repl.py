@@ -20,7 +20,7 @@ _REGISTRY_FAILED = object()
 @dataclass
 class REPLConfig:
     """Configuration for the interactive REPL."""
-    model: str = "gpt-4o-mini"
+    model: str = "gpt-6-luna"
     verbose: bool = False
     memory: bool = False
     tools: Optional[List] = None
@@ -706,7 +706,7 @@ class InteractiveREPL:
 
 
 def start_interactive(
-    model: str = "gpt-4o-mini",
+    model: str = "gpt-6-luna",
     verbose: bool = False,
     memory: bool = False,
     tools: Optional[List] = None,

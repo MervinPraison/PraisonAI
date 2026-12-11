@@ -25,6 +25,7 @@ from dataclasses import dataclass, field, asdict
 from datetime import datetime
 from pathlib import Path
 from enum import Enum
+from ..llm.model_providers import DEFAULT_MODEL
 
 from .models import (
     ContextLedger, BudgetAllocation, OptimizerStrategy, OptimizationResult,
@@ -33,7 +34,7 @@ from .models import (
 from .tokens import estimate_tokens_heuristic, estimate_messages_tokens, estimate_message_tokens
 from .budgeter import ContextBudgeter
 from .ledger import ContextLedgerManager, MultiAgentLedger
-from .optimizer import get_optimizer
+from .optimizer import get_optimizer, _skip_leading_tool_messages
 from .monitor import ContextMonitor, MultiAgentMonitor
 
 class SessionDeduplicationCache:
@@ -250,7 +251,7 @@ class ContextManager:
     
     def __init__(
         self,
-        model: str = "gpt-4o-mini",
+        model: str = DEFAULT_MODEL,
         config: Optional[ManagerConfig] = None,
         session_id: str = "",
         agent_name: str = "",
@@ -883,7 +884,8 @@ class ContextManager:
                         kept_msgs.insert(0, truncated_msg)
                 break
         
-        result.extend(kept_msgs)
+        # The budget cut can leave a tool result without its tool_calls message.
+        result.extend(_skip_leading_tool_messages(kept_msgs))
         
         # Log the emergency truncation
         self._add_history_event(
@@ -968,7 +970,7 @@ class MultiAgentContextManager:
     def get_agent_manager(
         self,
         agent_id: str,
-        model: str = "gpt-4o-mini",
+        model: str = DEFAULT_MODEL,
     ) -> ContextManager:
         """Get or create context manager for an agent."""
         if agent_id not in self._agents:
@@ -1080,7 +1082,7 @@ class MultiAgentContextManager:
 
 # Convenience function for creating manager with config precedence
 def create_context_manager(
-    model: str = "gpt-4o-mini",
+    model: str = DEFAULT_MODEL,
     session_id: str = "",
     agent_name: str = "",
     config_file: Optional[str] = None,

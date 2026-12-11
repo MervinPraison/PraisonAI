@@ -70,7 +70,7 @@ async function boot({ status = { run: null, metrics: [] }, start, runs = { runs:
         if (u.includes('/train/status')) return { ok: true, status: 200, json: async () => status };
         if (u.includes('/train/runs')) return { ok: true, status: 200, json: async () => runs };
         const body =
-          u.includes('/settings') ? { model: 'gpt-4o-mini', theme: 'system', temperature: 0.7,
+          u.includes('/settings') ? { model: 'gpt-6-luna', theme: 'system', temperature: 0.7,
                                       approval_mode: 'ask', approval_timeout: 300 }
           : u.includes('/chats') ? { chats: [] }
           : u.includes('/update') ? { current: '0.1.0', checked: false, message: 'not configured' }

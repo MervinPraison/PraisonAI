@@ -3,8 +3,12 @@
 Everything is offline: no engine is installed, no server is started, HTTP is stubbed.
 """
 import json
+import socket
 import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
 
+import httpx
 import pytest
 from typer.testing import CliRunner
 
@@ -131,65 +135,141 @@ def test_missing_engine_error_names_pip_extra(monkeypatch):
 
 
 # ---- hot swap HTTP ------------------------------------------------------ #
-class _Resp:
-    def __init__(self, body=b"ok", status=200):
-        self._b, self.status = body, status
-    def read(self): return self._b
-    def __enter__(self): return self
-    def __exit__(self, *a): return False
+def _capture(monkeypatch, response):
+    requests = []
 
+    def handler(request):
+        requests.append(request)
+        if isinstance(response, Exception):
+            raise response
+        return response
 
-def _capture(monkeypatch, resp=None):
-    seen = {}
-    def fake(req, timeout=None):
-        seen["url"], seen["body"] = req.full_url, json.loads(req.data or b"null")
-        seen["auth"] = req.get_header("Authorization")
-        return resp or _Resp()
-    monkeypatch.setattr(se.urllib.request, "urlopen", fake)
-    return seen
+    client = httpx.Client
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(httpx, "Client", lambda **options: client(transport=transport, **options))
+    return requests
 
 
 def test_vllm_load_unload_endpoints(monkeypatch):
-    seen = _capture(monkeypatch)
-    se.lora_load("http://h:8000/", "vllm", "x", "/p/x")
-    assert seen["url"] == "http://h:8000/v1/load_lora_adapter"
-    assert seen["body"] == {"lora_name": "x", "lora_path": "/p/x"}
-    se.lora_unload("http://h:8000", "vllm", "x")
-    assert seen["url"] == "http://h:8000/v1/unload_lora_adapter"
-    assert seen["body"] == {"lora_name": "x"}
+    monkeypatch.setenv("SGLANG_ADMIN_API_KEY", "test-key")
+    requests = _capture(monkeypatch, httpx.Response(200, text="ok"))
+    assert se.lora_load("http://127.0.0.1:8000/", "vllm", "x", "/p/x") == "ok"
+    assert se.lora_unload("http://127.0.0.1:8000", "vllm", "x") == "ok"
+    load, unload = requests
+    assert load.url.path == "/v1/load_lora_adapter"
+    assert json.loads(load.content) == {"lora_name": "x", "lora_path": "/p/x"}
+    assert unload.url.path == "/v1/unload_lora_adapter"
+    assert json.loads(unload.content) == {"lora_name": "x"}
+    assert all(request.method == "POST" and "Authorization" not in request.headers for request in requests)
+    assert load.extensions["timeout"]["read"] == 120
 
 
 def test_sglang_endpoints_send_admin_key(monkeypatch):
-    seen = _capture(monkeypatch)
-    monkeypatch.setenv("SGLANG_ADMIN_API_KEY", "k1")
-    se.lora_load("http://h:30000", "sglang", "x", "/p/x")
-    assert seen["url"] == "http://h:30000/load_lora_adapter"
-    assert seen["auth"] == "Bearer k1"
-    se.lora_unload("http://h:30000", "sglang", "x")
-    assert seen["url"] == "http://h:30000/unload_lora_adapter"
+    requests = _capture(monkeypatch, httpx.Response(200))
+    monkeypatch.setenv("SGLANG_ADMIN_API_KEY", "test-key")
+    se.lora_load("http://10.0.0.1:30000", "sglang", "x", "/p/x")
+    se.lora_unload("http://10.0.0.1:30000", "sglang", "x")
+    assert [request.url.path for request in requests] == ["/load_lora_adapter", "/unload_lora_adapter"]
+    assert all(request.headers["Authorization"] == "Bearer test-key" for request in requests)
 
 
-def test_http_error_is_explained(monkeypatch):
-    import urllib.error
-    def boom(req, timeout=None):
-        raise urllib.error.HTTPError(req.full_url, 404, "nf", {}, None)
-    monkeypatch.setattr(se.urllib.request, "urlopen", boom)
-    with pytest.raises(RuntimeError, match="--allow-hot-swap"):
-        se.lora_load("http://h:8000", "vllm", "x", "/p/x")
+@pytest.mark.parametrize(
+    ("engine", "status", "hint"),
+    [("vllm", 404, "--allow-hot-swap"), ("sglang", 401, "SGLANG_ADMIN_API_KEY")],
+)
+def test_http_error_is_explained(monkeypatch, engine, status, hint):
+    _capture(monkeypatch, httpx.Response(status, text="engine diagnostic"))
+    with pytest.raises(RuntimeError, match=f"HTTP {status}.*engine diagnostic.*{hint}"):
+        se.lora_load("http://127.0.0.1:8000", engine, "x", "/p/x")
 
 
 def test_connection_refused_is_explained(monkeypatch):
-    import urllib.error
-    def boom(req, timeout=None):
-        raise urllib.error.URLError("refused")
-    monkeypatch.setattr(se.urllib.request, "urlopen", boom)
-    with pytest.raises(RuntimeError, match="http://h:1"):
-        se.lora_load("http://h:1", "vllm", "x", "/p/x")
+    _capture(monkeypatch, httpx.ConnectError("refused"))
+    with pytest.raises(RuntimeError, match=r"http://127\.0\.0\.1:1: refused.*Is it running"):
+        se.lora_load("http://127.0.0.1:1", "vllm", "x", "/p/x")
+
+
+@pytest.mark.parametrize("family", [socket.AF_INET, socket.AF_INET6])
+def test_lora_unload_uses_other_localhost_address_before_sending(monkeypatch, family):
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            requests.append((self.path, self.headers["Host"], self.headers["Authorization"], json.loads(body)))
+            self.send_response(204)
+            self.end_headers()
+
+    class LocalServer(HTTPServer):
+        address_family = family
+
+    ipv4 = family == socket.AF_INET
+    try:
+        server = LocalServer(("127.0.0.1" if ipv4 else "::1", 0), Handler)
+    except OSError:
+        if not ipv4:
+            pytest.skip("IPv6 loopback is unavailable")
+        raise
+
+    port = server.server_port
+    candidates = [
+        (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", port)),
+        (socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("::1", port, 0, 0)),
+    ]
+    if ipv4:
+        candidates.reverse()
+
+    resolve = socket.getaddrinfo
+    connect = socket.socket.connect
+    attempts = []
+
+    def resolve_localhost(host, *args, **kwargs):
+        if host == "localhost":
+            return candidates
+        return resolve(host, *args, **kwargs)
+
+    def track_connect(sock, address):
+        attempts.append(sock.family)
+        return connect(sock, address)
+
+    monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1,::1")
+    monkeypatch.setenv("SGLANG_ADMIN_API_KEY", "test-key")
+    monkeypatch.setattr(socket, "getaddrinfo", resolve_localhost)
+    monkeypatch.setattr(socket.socket, "connect", track_connect)
+
+    thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    thread.start()
+    try:
+        assert se.lora_unload(f"http://localhost:{port}", "sglang", "x") == ""
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+    assert attempts == [candidate[0] for candidate in candidates]
+    assert requests == [("/unload_lora_adapter", f"localhost:{port}", "Bearer test-key", {"lora_name": "x"})]
 
 
 def test_list_models(monkeypatch):
-    _capture(monkeypatch, _Resp(json.dumps({"data": [{"id": "base"}, {"id": "x"}]}).encode()))
-    assert se.list_models("http://h:8000") == ["base", "x"]
+    monkeypatch.setenv("SGLANG_ADMIN_API_KEY", "test-key")
+    requests = _capture(monkeypatch, httpx.Response(200, json={"data": [{"id": "base"}, {"id": "x"}]}))
+    assert se.list_models("http://127.0.0.1:8000", timeout=9) == ["base", "x"]
+    request, = requests
+    assert request.method == "GET" and request.url.path == "/v1/models"
+    assert "Authorization" not in request.headers
+    assert request.extensions["timeout"]["read"] == 9
+
+
+@pytest.mark.parametrize("write", [True, False])
+def test_server_redirects_stop_at_configured_endpoint(monkeypatch, write):
+    monkeypatch.setenv("SGLANG_ADMIN_API_KEY", "test-key")
+    requests = _capture(monkeypatch, httpx.Response(307, headers={"Location": "/next"}))
+    url = "http://127.0.0.1:8000"
+    with pytest.raises(RuntimeError, match="redirect|HTTP 307"):
+        if write:
+            se.lora_unload(url, "sglang", "x")
+        else:
+            se.list_models(url)
+    assert len(requests) == 1
 
 
 # ---- CLI ---------------------------------------------------------------- #
@@ -223,10 +303,11 @@ def test_cli_lora_load_unload(monkeypatch):
     r = CliRunner().invoke(_app(), ["serve", "lora", "load", "--url", "http://h:8000",
                                     "--name", "x", "--path", "/p/x"])
     assert r.exit_code == 0, r.output
-    r = CliRunner().invoke(_app(), ["serve", "lora", "unload", "--url", "http://h:8000", "--name", "x"])
+    r = CliRunner().invoke(_app(), ["serve", "lora", "unload", "--name", "x"])
     assert r.exit_code == 0, r.output
     assert [c[0] for c in calls] == ["load", "unload"]
-    assert calls[0][1][:4] == ("http://h:8000", "vllm", "x", "/p/x")
+    assert calls[0][1] == ("http://h:8000", "vllm", "x", "/p/x")
+    assert calls[1][1] == ("http://127.0.0.1:8000", "vllm", "x")
 
 
 def test_cli_legacy_gguf_serve_still_routes(tmp_path):

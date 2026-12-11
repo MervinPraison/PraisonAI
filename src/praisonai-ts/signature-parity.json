@@ -1185,7 +1185,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/agent.py:627",
+        "location": "src/praisonai-agents/praisonaiagents/agent/agent.py:628",
         "resolved_class": "Agent"
       },
       "ts_only": [
@@ -1797,7 +1797,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:4196",
+        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:4218",
         "resolved_class": "ChatMixin"
       },
       "ts_only": [
@@ -1824,7 +1824,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/simple.ts:3592",
+        "location": "src/praisonai-ts/src/agent/simple.ts:3603",
         "options_interfaces": [
           "options: AgentChatOptions"
         ],
@@ -1876,7 +1876,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1008",
+        "location": "src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1009",
         "resolved_class": "ExecutionMixin"
       },
       "ts_only": [
@@ -2083,7 +2083,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/simple.ts:2497",
+        "location": "src/praisonai-ts/src/agent/simple.ts:2508",
         "options_interfaces": [
           "options: AgentChatOptions"
         ],
@@ -2734,7 +2734,7 @@
           "PraisonAIAgents",
           "Agents"
         ],
-        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:871",
+        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:872",
         "resolved_class": "AgentTeam"
       },
       "ts_only": [
@@ -2872,7 +2872,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:2746",
+        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:2747",
         "resolved_class": "AgentTeam"
       },
       "ts_only": [
@@ -3786,7 +3786,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/handoff.py:422",
+        "location": "src/praisonai-agents/praisonaiagents/agent/handoff.py:423",
         "resolved_class": "Handoff"
       },
       "ts_only": [
@@ -4701,7 +4701,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/llm/llm.py:823",
+        "location": "src/praisonai-agents/praisonaiagents/llm/llm.py:825",
         "resolved_class": "LLM"
       },
       "ts_only": [
@@ -4718,8 +4718,8 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "ctor_location": "src/praisonai-ts/src/llm/index.ts:416",
-        "location": "src/praisonai-ts/src/llm/index.ts:236",
+        "ctor_location": "src/praisonai-ts/src/llm/index.ts:417",
+        "location": "src/praisonai-ts/src/llm/index.ts:237",
         "options_parameters": [
           "config"
         ]

@@ -41,115 +41,85 @@ class ModelInfo:
 FALLBACK_MODELS = [
     # OpenAI
     ModelInfo(
-        id="gpt-4o",
+        id="gpt-6.2-sol",
         provider="openai",
-        description="Most capable GPT-4 model, multimodal",
-        max_context=128000,
-        max_output=16384,
+        description="Most capable GPT-6 flagship model, multimodal",
+        max_context=400000,
+        max_output=128000,
         supports_tools=True,
         supports_vision=True,
         supports_reasoning=True,
     ),
     ModelInfo(
-        id="gpt-4o-mini",
+        id="gpt-6.1-terra",
         provider="openai",
-        description="Affordable small model for fast tasks",
-        max_context=128000,
-        max_output=16384,
+        description="Balanced GPT-6 model for general and coding tasks",
+        max_context=400000,
+        max_output=128000,
+        supports_tools=True,
+        supports_vision=True,
+        supports_reasoning=True,
+    ),
+    ModelInfo(
+        id="gpt-6-luna",
+        provider="openai",
+        description="Fast, affordable GPT-6 model for everyday tasks",
+        max_context=400000,
+        max_output=128000,
         supports_tools=True,
         supports_vision=True,
     ),
-    ModelInfo(
-        id="gpt-3.5-turbo",
-        provider="openai",
-        description="Fast, affordable model for simple tasks",
-        max_context=16385,
-        max_output=4096,
-        supports_tools=True,
-    ),
-    ModelInfo(
-        id="o1",
-        provider="openai",
-        description="Advanced reasoning model",
-        max_context=200000,
-        max_output=100000,
-        supports_reasoning=True,
-        supports_tools=False,
-        supports_streaming=False,
-        notes="No streaming, tools, or system messages",
-    ),
-    ModelInfo(
-        id="o1-mini",
-        provider="openai",
-        description="Faster reasoning model",
-        max_context=128000,
-        max_output=65536,
-        supports_reasoning=True,
-        supports_tools=False,
-        supports_streaming=False,
-        notes="No streaming, tools, or system messages",
-    ),
-    
+
     # Anthropic
     ModelInfo(
-        id="claude-3-5-sonnet-latest",
+        id="claude-sonnet-5-5",
         provider="anthropic",
-        description="Most intelligent Claude model",
+        description="Balanced high-capability Claude 5.5 model",
         max_context=200000,
-        max_output=8192,
+        max_output=64000,
         supports_tools=True,
         supports_vision=True,
         supports_reasoning=True,
     ),
     ModelInfo(
-        id="claude-3-5-haiku-latest",
+        id="claude-haiku-4-5-20251001",
         provider="anthropic",
         description="Fast and affordable Claude model",
         max_context=200000,
-        max_output=8192,
+        max_output=64000,
         supports_tools=True,
         supports_vision=True,
     ),
     ModelInfo(
-        id="claude-3-opus-latest",
+        id="claude-opus-5-5",
         provider="anthropic",
-        description="Powerful model for complex tasks",
+        description="Most capable Claude model for complex tasks",
         max_context=200000,
-        max_output=4096,
+        max_output=64000,
         supports_tools=True,
         supports_vision=True,
         supports_reasoning=True,
     ),
-    
+
     # Google
     ModelInfo(
-        id="gemini-1.5-pro",
+        id="gemini-3.8-flash",
         provider="google",
-        description="Advanced multimodal model",
-        max_context=2000000,
-        max_output=8192,
+        description="Fast, capable multimodal Gemini model",
+        max_context=1048576,
+        max_output=65536,
         supports_tools=True,
         supports_vision=True,
         supports_reasoning=True,
     ),
     ModelInfo(
-        id="gemini-1.5-flash",
+        id="gemini-3.5-flash-lite",
         provider="google",
-        description="Fast multimodal model",
-        max_context=1000000,
-        max_output=8192,
+        description="Lightweight, low-cost multimodal Gemini model",
+        max_context=1048576,
+        max_output=65536,
         supports_tools=True,
         supports_vision=True,
-    ),
-    ModelInfo(
-        id="gemini-2.0-flash-exp",
-        provider="google",
-        description="Experimental next-gen model",
-        max_context=1000000,
-        max_output=8192,
-        supports_tools=True,
-        supports_vision=True,
-        supports_reasoning=True,
     ),
     
     # Groq
@@ -228,13 +198,13 @@ def key_url_for_provider(provider: str) -> Optional[str]:
 #   prefix         - model-id prefix that maps a model back to this provider
 #                    (empty for OpenAI, whose models are bare, e.g. ``gpt-4o``)
 PROVIDER_ENV_CATALOGUE: Dict[str, tuple] = {
-    "openai":     (("OPENAI_API_KEY",),               "gpt-4o-mini",                          ""),
-    "anthropic":  (("ANTHROPIC_API_KEY",),            "anthropic/claude-3-5-sonnet-latest",   "anthropic/"),
-    "gemini":     (("GEMINI_API_KEY",),               "gemini/gemini-1.5-flash",              "gemini/"),
-    "google":     (("GOOGLE_API_KEY",),               "google/gemini-1.5-flash",              "google/"),
+    "openai":     (("OPENAI_API_KEY",),               "gpt-6-luna",                           ""),
+    "anthropic":  (("ANTHROPIC_API_KEY",),            "anthropic/claude-sonnet-5-5",          "anthropic/"),
+    "gemini":     (("GEMINI_API_KEY",),               "gemini/gemini-3.8-flash",              "gemini/"),
+    "google":     (("GOOGLE_API_KEY",),               "google/gemini-3.8-flash",              "google/"),
     "groq":       (("GROQ_API_KEY",),                 "groq/llama-3.3-70b-versatile",         "groq/"),
     "cohere":     (("COHERE_API_KEY",),               "cohere/command-r",                     "cohere/"),
-    "openrouter": (("OPENROUTER_API_KEY",),           "openrouter/openai/gpt-4o-mini",        "openrouter/"),
+    "openrouter": (("OPENROUTER_API_KEY",),           "openrouter/openai/gpt-6-luna",         "openrouter/"),
     "ollama":     (("OLLAMA_HOST",),                  "ollama/llama3.2",                      "ollama/"),
     "mistral":    (("MISTRAL_API_KEY",),              "mistral/mistral-large-latest",         "mistral/"),
     "deepseek":   (("DEEPSEEK_API_KEY",),             "deepseek/deepseek-chat",               "deepseek/"),
@@ -360,8 +330,16 @@ def _default_cache_dir() -> Path:
 
 # Substrings that mark a clearly weaker / cheaper representative we should
 # de-prioritise when choosing a capable zero-config default. Matched on the
-# bare model id so e.g. ``gpt-4o-mini`` ranks below ``gpt-4o``.
-_WEAK_MODEL_MARKERS = ("mini", "nano", "small", "lite", "haiku", "flash", "3.5-turbo")
+# bare model id so e.g. ``gpt-6-luna`` ranks below ``gpt-6.2-sol``.
+_WEAK_MODEL_MARKERS = ("mini", "nano", "small", "lite", "luna", "haiku", "flash", "3.5-turbo")
+
+# Retired or retiring model families de-prioritised below active models so
+# stale litellm caches never rank retiring models above current flagships.
+_DEPRECATED_MODEL_PREFIXES = (
+    "gpt-4o", "gpt-4.1", "gpt-3.5", "gpt-5-mini", "gpt-5-nano",
+    "o1-", "o3-", "claude-3-", "claude-sonnet-4-", "gemini-1.5-", "gemini-2.0-",
+)
+_DEPRECATED_MODEL_EXACT = frozenset({"gpt-5", "o1", "o3"})
 
 # Substrings that mark a model that is *not* a general chat/completion model
 # (embeddings, rerankers, speech, image, moderation, …). These must never be
@@ -396,15 +374,24 @@ def _is_chat_model(model: "ModelInfo") -> bool:
     return not any(marker in mid for marker in _NON_CHAT_MARKERS)
 
 
+def _is_deprecated_model(model_id: str) -> bool:
+    """Return ``True`` if ``model_id`` matches a retired or retiring model."""
+    bare = (model_id or "").lower().rsplit("/", 1)[-1]
+    base = _DATED_SNAPSHOT_RE.sub("", bare)
+    return base in _DEPRECATED_MODEL_EXACT or bare.startswith(_DEPRECATED_MODEL_PREFIXES)
+
+
 def _rank_score(model: "ModelInfo") -> tuple:
     """Capability score for ranking (higher sorts first).
 
     Prefers tool-use (essential for agentic/coding work), de-prioritises
-    unstable preview/experimental/dated ids and clearly weaker ``-mini``/nano
-    class ids, then a large context window, so the out-of-the-box default is a
-    *stable, capable* flagship rather than the cheapest or a preview build.
+    retired/retiring models, unstable preview/experimental/dated ids, and
+    clearly weaker ``-mini``/nano/luna class ids, then a large context window,
+    so the out-of-the-box default is a *stable, capable* flagship rather than
+    a retiring model, the cheapest tier, or a preview build.
     """
     mid = (model.id or "").lower()
+    is_deprecated = _is_deprecated_model(mid)
     is_weak = any(marker in mid for marker in _WEAK_MODEL_MARKERS)
     is_unstable = (
         any(marker in mid for marker in _UNSTABLE_MODEL_MARKERS)
@@ -412,6 +399,7 @@ def _rank_score(model: "ModelInfo") -> tuple:
     )
     return (
         1 if model.supports_tools else 0,
+        0 if is_deprecated else 1,
         0 if is_unstable else 1,
         0 if is_weak else 1,
         model.max_context or 0,
@@ -479,10 +467,38 @@ class ModelCatalogue:
                 # Get cost and context info
                 info = cost_data.get(model_id, {})
                 
-                # Determine capabilities (heuristics based on model name)
-                supports_tools = not any(x in model_id for x in ["o1", "embedding", "whisper", "tts", "dall-e"])
-                supports_vision = any(x in model_id for x in ["vision", "gpt-4o", "gemini", "claude-3"])
-                supports_reasoning = any(x in model_id for x in ["o1", "gpt-4o", "claude-3-5", "gemini-2"])
+                # Determine capabilities: prefer litellm metadata when present,
+                # falling back to name heuristics for entries without flags.
+                raw_tools = info.get("supports_function_calling")
+                if raw_tools is not None:
+                    supports_tools = bool(raw_tools)
+                else:
+                    supports_tools = not any(x in model_id for x in ["o1", "embedding", "whisper", "tts", "dall-e"])
+
+                raw_vision = info.get("supports_vision")
+                if raw_vision is not None:
+                    supports_vision = bool(raw_vision)
+                else:
+                    supports_vision = any(
+                        x in model_id
+                        for x in [
+                            "vision", "gpt-6", "gpt-5", "gpt-4o",
+                            "gemini", "claude-3", "claude-sonnet-4", "claude-sonnet-5", "claude-opus-5",
+                        ]
+                    )
+
+                raw_reasoning = info.get("supports_reasoning")
+                if raw_reasoning is not None:
+                    supports_reasoning = bool(raw_reasoning)
+                else:
+                    supports_reasoning = any(
+                        x in model_id
+                        for x in [
+                            "o1", "o3", "o4", "gpt-6", "gpt-5", "gpt-4o",
+                            "claude-3-5", "claude-sonnet-4", "claude-sonnet-5", "claude-opus-5",
+                            "gemini-2", "gemini-3",
+                        ]
+                    )
                 
                 models.append(ModelInfo(
                     id=model_id,

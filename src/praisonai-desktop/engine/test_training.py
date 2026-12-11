@@ -1152,11 +1152,32 @@ class Preflight(unittest.TestCase):
             self.assertEqual(training.preflight(config)["problems"], [])
 
     def test_remote_paths_and_gpu_are_left_to_the_remote_trainer(self):
-        with mock.patch("training.os.path.isfile") as isfile:
-            out = training.preflight({"dataset": "/remote/data.jsonl", "remote": {"host": "gpubox"}})
+        with mock.patch("training.os.path.isfile") as isfile, \
+                mock.patch("training.shutil.disk_usage") as disk_usage:
+            out = training.preflight(
+                {"dataset": "/remote/data.jsonl", "remote": {"host": "gpubox"}},
+                runs_dir="unused")
         isfile.assert_not_called()
+        disk_usage.assert_not_called()
         self.assertEqual(out["problems"], [])
         self.assertIn("remote", out["warnings"][0])
+
+    def test_disk_preflight_uses_nearest_existing_output_directory(self):
+        os.environ["PRAISONAI_TRAIN_CMD"] = "other-python"
+        with tempfile.TemporaryDirectory() as base, \
+                mock.patch("training.shutil.disk_usage") as disk_usage:
+            for free_gib in (3, 10):
+                with self.subTest(free_gib=free_gib):
+                    disk_usage.return_value = types.SimpleNamespace(free=free_gib * 2 ** 30)
+                    runs_dir = pathlib.Path(base) / "runs"
+                    out = training.preflight({"output_dir": "outputs"}, runs_dir=runs_dir)
+                    self.assertEqual(disk_usage.call_args.args[0], base)
+                    self.assertEqual(out["problems"], [])
+                    warning = next((w for w in out["warnings"] if "Low disk" in w), "")
+                    if free_gib < 10:
+                        self.assertIn("3.0 GiB free for outputs", warning)
+                    else:
+                        self.assertEqual(warning, "")
 
     def test_confirmed_cuda_mismatch_is_reported(self):
         with mock.patch("training._driver_probe", return_value="Update the CUDA driver"), \

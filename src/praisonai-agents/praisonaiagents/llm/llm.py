@@ -590,6 +590,8 @@ class LLM:
     # Default window sizes for different models (75% of actual to be safe)
     MODEL_WINDOWS = {
         # OpenAI
+        "gpt-6-luna": 750000,             # 1,000,000 actual
+        "gpt-6": 300000,                  # 400,000 actual
         "gpt-4": 6144,                    # 8,192 actual
         "gpt-4o": 96000,                       # 128,000 actual
         "gpt-4o-mini": 96000,            # 128,000 actual
@@ -1449,8 +1451,8 @@ Respond with ONLY a valid JSON tool call in this format:
 
         # The process is shutting down (e.g. Ctrl-C mid-call): every retry
         # fails the same way and only delays exit.
-        from .error_classifier import is_shutdown_error
-        shutting_down = is_shutdown_error(error)
+        from .error_classifier import is_shutdown_error, is_unverified_stream_error
+        shutting_down = is_shutdown_error(error) or is_unverified_stream_error(error)
 
         # Non-retryable errors (includes billing errors)
         if shutting_down or error_kind in ["auth_permanent", "model_not_found", "format_error", "billing"]:
@@ -2271,6 +2273,12 @@ Respond with ONLY a valid JSON tool call in this format:
                     response = self._call_with_retry(complete, **completion_params)
                     break
                 except Exception as e:
+                    from .error_classifier import _unverified_stream_fallback_params
+                    fb = _unverified_stream_fallback_params(e, logger, completion_params.get("model", self.model), self, completion_params) if completion_params.get("stream") else None
+                    if fb is not None:
+                        from .openai_client import _completion_to_stream_chunk
+                        response = iter([_completion_to_stream_chunk(self._call_with_retry(litellm.completion, **fb))])
+                        break
                     if not self._shrink_on_context_overflow(e, completion_params, step):
                         raise
         except BaseException as exc:
@@ -2347,6 +2355,12 @@ Respond with ONLY a valid JSON tool call in this format:
                     )
                     break
                 except Exception as e:
+                    from .error_classifier import _unverified_stream_fallback_params
+                    fb = _unverified_stream_fallback_params(e, logger, completion_params.get("model", self.model), self, completion_params) if completion_params.get("stream") else None
+                    if fb is not None:
+                        from .openai_client import _async_single_chunk
+                        response = _async_single_chunk(await self._call_with_retry_async(litellm.acompletion, **fb))
+                        break
                     if not self._shrink_on_context_overflow(e, completion_params, step):
                         raise
         except BaseException as exc:
@@ -7868,20 +7882,45 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 if key not in extra_body:
                     params.setdefault(key, value)
 
-        # Reasoning models (o1/o3/gpt-5.x) require max_completion_tokens and
+        # Reasoning models (o1/o3/gpt-5.x/gpt-6.x) require max_completion_tokens and
         # reject the legacy max_tokens parameter plus several sampling params.
         # Normalize here (after override_params merge) so per-call overrides
         # like max_tokens/temperature cannot reintroduce rejected params.
-        from .model_capabilities import is_reasoning_model
-        if is_reasoning_model(params['model']):
+        from .model_capabilities import is_gpt6_luna_model, is_reasoning_model
+        effective_model = params.get('model') or self.model or ''
+        is_luna = is_gpt6_luna_model(effective_model)
+        if is_luna:
+            extra_body = params.get('extra_body') or {}
+            current_effort = params.get('reasoning_effort', extra_body.get('reasoning_effort'))
+            has_non_default_sampling = (
+                ('temperature' in params and params['temperature'] != 1.0)
+                or ('top_p' in params and params['top_p'] is not None and params['top_p'] != 1.0)
+                or bool(params.get('logprobs'))
+            )
+            if (params.get('tools') or has_non_default_sampling) and (
+                current_effort is None or current_effort == 'none'
+            ):
+                params['reasoning_effort'] = 'none'
+        if is_reasoning_model(effective_model):
             # Map max_tokens -> max_completion_tokens unless the caller already
             # provided max_completion_tokens explicitly (which takes precedence).
             if 'max_tokens' in params:
                 params.setdefault('max_completion_tokens', params['max_tokens'])
                 params.pop('max_tokens', None)
+            keep_sampling = (
+                {'temperature', 'top_p', 'logprobs', 'top_logprobs'}
+                if (is_luna and params.get('reasoning_effort') == 'none')
+                else ()
+            )
             for param in ('temperature', 'top_p', 'presence_penalty',
-                          'frequency_penalty', 'logit_bias'):
-                params.pop(param, None)
+                          'frequency_penalty', 'logit_bias', 'logprobs', 'top_logprobs'):
+                if param not in keep_sampling:
+                    params.pop(param, None)
+        if 'reasoning_effort' in params and str(effective_model).split('/')[-1].lower().startswith('gpt-6'):
+            allowed = list(params.get('allowed_openai_params') or [])
+            if 'reasoning_effort' not in allowed:
+                allowed.append('reasoning_effort')
+            params['allowed_openai_params'] = allowed
 
         if output_json or output_pydantic:
             from .model_capabilities import supports_structured_outputs
@@ -8062,9 +8101,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # normalises them to "azure/<model>" – the prefixes below handle both.
         _openai_prefixes = (
             "gpt-4o", "gpt-4-turbo", "gpt-4.1", "gpt-4.5",
+            "gpt-5", "gpt-6",
             "o1", "o3", "o4",
             "chatgpt-4o",
             "azure/gpt-4o", "azure/gpt-4-turbo", "azure/gpt-4.1",
+            "azure/gpt-5", "azure/gpt-6",
             "azure/o1", "azure/o3", "azure/o4",
         )
         # Match on prefix (gpt-4o, gpt-4o-mini, gpt-4o-2024-08-06, etc.)
@@ -8210,14 +8251,24 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             temperature = self.temperature
         if temperature is not None:
             params["temperature"] = temperature
-        if self.max_tokens:
-            params["max_output_tokens"] = self.max_tokens
+        max_output_tokens = kwargs.get("max_output_tokens")
+        if max_output_tokens is None:
+            max_output_tokens = kwargs.get("max_completion_tokens")
+        if max_output_tokens is None:
+            max_output_tokens = kwargs.get("max_tokens")
+        if max_output_tokens is None and self.max_tokens:
+            max_output_tokens = self.max_tokens
+        if max_output_tokens is not None:
+            params["max_output_tokens"] = max_output_tokens
         if self.top_p is not None:
             params["top_p"] = self.top_p
         if self.base_url:
             params["base_url"] = self.base_url
         if self.api_key:
             params["api_key"] = self.api_key
+        api_version = getattr(self, "api_version", None)
+        if api_version:
+            params["api_version"] = api_version
         if self.timeout:
             params["timeout"] = self.timeout
 
@@ -8237,6 +8288,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # ── Structured output ───────────────────────────────────────────
         output_json = kwargs.pop("output_json", None)
         output_pydantic = kwargs.pop("output_pydantic", None)
+        response_format = kwargs.pop("response_format", None)
+        if response_format is None:
+            response_format = getattr(self, "response_format", None)
         schema_model = output_json or output_pydantic
         if schema_model:
             from .model_capabilities import supports_structured_outputs
@@ -8252,11 +8306,17 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             "strict": True,
                         }
                     }
+        elif response_format and "text" not in kwargs:
+            from .openai_client import OpenAIClient
+            text_format = OpenAIClient._responses_text_format(response_format)
+            if text_format:
+                params["text"] = {"format": text_format}
 
         # ── Pass through remaining kwargs (stream, etc.) ────────────────
         # Filter out internal PraisonAI params that are not Responses API params
         _internal = {
             'output_json', 'output_pydantic',
+            'max_tokens', 'max_completion_tokens', 'response_format',
             'reflection', 'self_reflect', 'max_reflect', 'min_reflect', 'reflect_llm',
             'verbose', 'markdown',
             'agent_name', 'agent_role', 'agent_tools',
@@ -8380,7 +8440,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         _replay_llm_end(span)
         return response
 
-    async def _call_responses_api_async_impl(self, **params) -> Any:
+    async def _call_responses_api_async_impl(self, *, _track_usage: bool = True, **params) -> Any:
         """
         Call ``litellm.aresponses()`` asynchronously with retry support.
         Returns a ``ResponsesAPIResponse`` object.
@@ -8406,7 +8466,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             return response
 
         response = await self._call_with_retry_async(call_responses, **params)
-        self._track_token_usage(response, self._response_model_for_tracking(response))
+        if _track_usage:
+            self._track_token_usage(response, self._response_model_for_tracking(response))
         return response
 
     def _raise_responses_failure(self, error) -> None:
@@ -8571,6 +8632,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             _replay_stream_result(span, result)
         return result
 
+    def _emit_responses_fallback(self, resp, stream_callback, _emit):
+        text, tool_calls, reasoning = self._extract_from_responses_output(resp)
+        if _emit:
+            from ..streaming.events import StreamEvent, StreamEventType
+            if reasoning:
+                stream_callback(StreamEvent(type=StreamEventType.DELTA_TEXT, timestamp=time.perf_counter(), content=reasoning, is_reasoning=True))
+            if text:
+                stream_callback(StreamEvent(type=StreamEventType.DELTA_TEXT, timestamp=time.perf_counter(), content=text, is_reasoning=False))
+        return text, tool_calls, resp
+
     def _responses_stream_events(
         self,
         params: Dict[str, Any],
@@ -8609,11 +8680,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             return litellm.responses(**provider_params)
 
         request = self._prepare_responses_continuation(params)
-        response_stream = (
-            request.stream(submit, self._close_responses_stream)
-            if request is not None else submit(**params)
-        )
+        response_stream = None
         try:
+            response_stream = request.stream(submit, self._close_responses_stream) if request is not None else submit(**params)
             for event in response_stream:
                 # Access event type — handle both object and dict
                 if isinstance(event, dict):
@@ -8720,8 +8789,20 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 "arguments": fn_args,
                             }
 
+        except Exception as exc:
+            from .error_classifier import _unverified_stream_fallback_params
+            fb = None if response_text else _unverified_stream_fallback_params(exc, logger, params.get("model", self.model), self, params)
+            if fb is None:
+                raise
+            text, calls, resp = self._emit_responses_fallback(self._call_responses_api_impl(**fb), stream_callback, _emit)
+            if text:
+                if on_text_delta is not None:
+                    on_text_delta()
+                yield text
+            return text, calls, resp
         finally:
-            self._close_responses_stream(response_stream)
+            if response_stream is not None:
+                self._close_responses_stream(response_stream)
 
         # ── Build tool_calls list in output_index order ─────────────
         tool_calls: List[Dict[str, Any]] = []
@@ -8783,11 +8864,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             return await litellm.aresponses(**provider_params)
 
         request = self._prepare_responses_continuation(params)
-        if request is not None:
-            response_stream = request.astream(submit, self._aclose_responses_stream)
-        else:
-            response_stream = await submit(**params)
+        response_stream = None
         try:
+            response_stream = request.astream(submit, self._aclose_responses_stream) if request is not None else await submit(**params)
             async for event in response_stream:
                 if isinstance(event, dict):
                     evt_type = event.get("type", "")
@@ -8875,8 +8954,19 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         else:
                             _pending_tools[idx] = {"id": call_id, "name": fn_name, "arguments": fn_args}
 
+        except Exception as exc:
+            from .error_classifier import _unverified_stream_fallback_params
+            fb = None if response_text else _unverified_stream_fallback_params(exc, logger, params.get("model", self.model), self, params)
+            if fb is None:
+                raise
+            return self._emit_responses_fallback(
+                await self._call_responses_api_async_impl(_track_usage=False, **fb),
+                stream_callback,
+                _emit,
+            )
         finally:
-            await self._aclose_responses_stream(response_stream)
+            if response_stream is not None:
+                await self._aclose_responses_stream(response_stream)
 
         tool_calls: List[Dict[str, Any]] = []
         for idx in sorted(_pending_tools.keys()):

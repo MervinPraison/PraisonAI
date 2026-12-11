@@ -21,8 +21,11 @@ from typing import Any, Dict, Optional
 # (``praisonai_code.cli.features.thinking.THINKING_LEVELS``).
 EFFORT_LEVELS = ("off", "minimal", "low", "medium", "high")
 
-# Native ``reasoning_effort`` only accepts these; ``off`` is a no-op.
-_NATIVE_EFFORT = {"minimal", "low", "medium", "high"}
+# Extended native levels accepted by newer reasoning models (e.g. GPT-6 Luna).
+_ALL_EFFORT_LEVELS = frozenset(EFFORT_LEVELS) | frozenset({"none", "xhigh", "max"})
+
+# Native ``reasoning_effort`` levels accepted by OpenAI/xAI reasoning models.
+_NATIVE_EFFORT = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
 
 # Extended-thinking token budgets for Anthropic/Gemini, mirroring the CLI's
 # ``THINKING_BUDGET_MAP`` so a level means the same thing on every surface.
@@ -32,6 +35,12 @@ _EFFORT_BUDGET_MAP: Dict[str, Optional[int]] = {
     "low": 4000,
     "medium": 8000,
     "high": 16000,
+}
+
+_EXTENDED_BUDGET_MAP: Dict[str, Optional[int]] = {
+    "none": None,
+    "xhigh": 24000,
+    "max": 32000,
 }
 
 # Inverse of the budget map: lets a legacy ``thinking_budget`` int be normalised
@@ -56,7 +65,7 @@ def normalize_effort(value: Any) -> Optional[str]:
         return "medium" if value else None
     if isinstance(value, str):
         level = value.strip().lower()
-        return level if level in EFFORT_LEVELS else None
+        return level if level in _ALL_EFFORT_LEVELS else None
     if isinstance(value, int):
         if value <= 0:
             return None
@@ -118,13 +127,18 @@ def resolve_reasoning_params(effort: Any, model: str) -> Dict[str, Any]:
     # Nemotron 3 on NVIDIA NIM thinks by default and is switched through the
     # chat template; it is the one model family where "off" sends something.
     if _is_nim_nemotron3_model(model):
-        if level == "off":
+        if level in ("off", "none"):
             return {"chat_template_kwargs": {"enable_thinking": False}}
         if level in ("minimal", "low"):
             return {"chat_template_kwargs": {"enable_thinking": True, "low_effort": True}}
         return {"chat_template_kwargs": {"enable_thinking": True}}
 
+    from ..llm.model_capabilities import is_gpt6_luna_model
+    is_luna = is_gpt6_luna_model(model)
+
     if level == "off":
+        if is_luna:
+            return {"reasoning_effort": "none"}
         return {}
 
     # Anthropic / Gemini expose an extended-thinking token budget. Checked first
@@ -133,12 +147,17 @@ def resolve_reasoning_params(effort: Any, model: str) -> Dict[str, Any]:
     # ``reasoning_effort``.
     if _is_extended_thinking_model(model):
         budget = _EFFORT_BUDGET_MAP.get(level)
+        if budget is None:
+            budget = _EXTENDED_BUDGET_MAP.get(level)
         if budget:
             return {"thinking": {"type": "enabled", "budget_tokens": budget}}
         return {}
 
-    # OpenAI o-series / GPT-5 / xAI reasoning models take native reasoning_effort.
+    # OpenAI o-series / GPT-5 / GPT-6 / xAI reasoning models take native reasoning_effort.
     if _is_native_effort_model(model):
+        if is_luna and level == "minimal":
+            # GPT-6 Luna rejects "minimal" with HTTP 400; map to "low".
+            return {"reasoning_effort": "low"}
         if level in _NATIVE_EFFORT:
             return {"reasoning_effort": level}
         return {}

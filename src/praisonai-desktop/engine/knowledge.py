@@ -20,7 +20,7 @@ _MAX_FALLBACK_CHARS = 48_000
 class KnowledgeSupervisor:
     """Index local paths with praisonaiagents and serve retrieval for chat."""
 
-    def __init__(self, home: pathlib.Path, *, model: str = "gpt-4o-mini"):
+    def __init__(self, home: pathlib.Path, *, model: str = "gpt-6-luna"):
         self.home = home
         self.model = model
         self.root = home / "knowledge"

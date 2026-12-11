@@ -15,6 +15,7 @@ from pathlib import Path
 
 from .._logging import get_logger
 from ..agent.agent import Agent
+from ..llm.model_providers import DEFAULT_MODEL
 from .workflows import Workflow, route, parallel, loop, repeat, Include, include
 from ..task.task import Task
 
@@ -461,7 +462,7 @@ class YAMLWorkflowParser:
             if 'llm' in role_config:
                 llm_config = role_config['llm']
                 if isinstance(llm_config, dict):
-                    agent['llm'] = llm_config.get('model', 'gpt-4o-mini')
+                    agent['llm'] = llm_config.get('model', DEFAULT_MODEL)
                 else:
                     agent['llm'] = llm_config
             

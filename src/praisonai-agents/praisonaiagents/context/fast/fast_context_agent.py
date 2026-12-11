@@ -4,7 +4,7 @@ FastContextAgent - Specialized subagent for rapid code search.
 This agent is designed for fast context retrieval using:
 - Parallel tool execution (up to 8 concurrent calls)
 - Limited turns (max 4) for fast response
-- Lightweight model (gpt-4o-mini by default)
+- Lightweight model (gpt-6-luna by default)
 - Restricted tool set (grep, glob, read, list_dir)
 """
 
@@ -12,6 +12,7 @@ import os
 import json
 from praisonaiagents._logging import get_logger
 from typing import List, Dict, Any, Optional
+from ...llm.model_providers import DEFAULT_MODEL
 
 from praisonaiagents.context.fast.result import (
     FastContextResult,
@@ -42,7 +43,7 @@ class FastContextAgent:
         workspace_path: Root directory for searches
         max_turns: Maximum search turns (default: 4)
         max_parallel: Maximum parallel tool calls (default: 8)
-        model: LLM model for intelligent search (default: gpt-4o-mini)
+        model: LLM model for intelligent search (default: gpt-6-luna)
         timeout: Timeout per tool call in seconds
     """
     
@@ -51,7 +52,7 @@ class FastContextAgent:
         workspace_path: str,
         max_turns: int = 4,
         max_parallel: int = 8,
-        model: str = "gpt-4o-mini",
+        model: str = DEFAULT_MODEL,
         timeout: float = 30.0,
         verbose: bool = False
     ):
@@ -274,11 +275,15 @@ Be efficient - use parallel tool calls to explore multiple paths at once."""
                     logger.info(f"Search turn {turn + 1}/{self.max_turns}")
                 
                 # Get LLM response with tool calls
+                from ...llm.openai_client import _normalize_chat_params
+
                 response = llm.client.chat.completions.create(
-                    model=self.model,
-                    messages=messages,
-                    tools=[{"type": "function", "function": t} for t in self.get_tools()],
-                    tool_choice="auto"
+                    **_normalize_chat_params({
+                        "model": self.model,
+                        "messages": messages,
+                        "tools": [{"type": "function", "function": t} for t in self.get_tools()],
+                        "tool_choice": "auto",
+                    })
                 )
                 
                 message = response.choices[0].message

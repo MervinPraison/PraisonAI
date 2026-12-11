@@ -33,7 +33,7 @@ import { listAuthProviders, resolveAuth, type LLMAuth } from '../../llm/auth';
  * `auth` without a model (Python `_AUTH_DEFAULT_MODELS`).
  */
 export const AUTH_DEFAULT_MODELS: Readonly<Record<string, string>> = Object.freeze({
-  'claude-code': 'anthropic/claude-sonnet-4-5',
+  'claude-code': 'anthropic/claude-sonnet-5-5',
   'qwen-cli': 'openai/qwen3-coder-plus',
 });
 

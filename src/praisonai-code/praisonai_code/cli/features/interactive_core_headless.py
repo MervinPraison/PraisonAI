@@ -76,7 +76,7 @@ class AgentConfig:
     name: str = "HeadlessAgent"
     instructions: str = "You are a helpful assistant with file and code tools."
     role: str = "assistant"
-    llm: str = "gpt-4o-mini"
+    llm: str = "gpt-6-luna"
     
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -91,7 +91,7 @@ class AgentConfig:
 class HeadlessConfig:
     """Configuration for headless interactive core execution."""
     workspace: str = field(default_factory=os.getcwd)
-    model: str = "gpt-4o-mini"
+    model: str = "gpt-6-luna"
     approval_mode: str = "auto"  # auto, manual, scoped
     enable_acp: bool = True
     enable_lsp: bool = True
@@ -400,7 +400,7 @@ class HeadlessInteractiveCore:
 def run_headless(
     prompts: Union[str, List[str]],
     workspace: Optional[str] = None,
-    model: str = "gpt-4o-mini",
+    model: str = "gpt-6-luna",
     approval_mode: str = "auto",
     timeout: int = 60,
     agents: Optional[List[Dict[str, Any]]] = None,

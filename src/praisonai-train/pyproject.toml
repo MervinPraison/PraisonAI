@@ -1,6 +1,6 @@
 [project]
 name = "praisonai-train"
-version = "0.2.16"
+version = "0.3.0"
 description = "Training for PraisonAI — LLM fine-tuning (Unsloth) and iterative agent training extracted from the praisonai wrapper."
 readme = "README.md"
 license = "MIT"
@@ -10,9 +10,10 @@ authors = [
 ]
 dependencies = [
     "praisonaiagents>=1.6.126",
+    "httpx>=0.27.0",
     # Required at runtime for agent training (LLM-as-judge grading via
     # praisonaiagents BaseLLMGrader -> litellm.completion()).
-    "litellm>=1.0",
+    "litellm>=1.101.0,<1.106",  # 1.106+ imports mcp>=2.2 types; we pin mcp<2
     "rich>=13.7",
     "typer>=0.12.0",
     "click>=8.4.2",

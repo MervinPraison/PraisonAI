@@ -160,10 +160,13 @@ pub struct Usage {
     pub total_tokens: u32,
 }
 
+/// Default LLM model name used by `LlmConfig::default()`.
+pub const DEFAULT_MODEL: &str = "gpt-6-luna";
+
 /// LLM configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlmConfig {
-    /// Model name (e.g., "gpt-4o-mini", "claude-3-sonnet")
+    /// Model name (e.g., "gpt-6-luna", "gpt-4o-mini", "claude-3-sonnet")
     pub model: String,
     /// API key (optional, can use env var)
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -177,6 +180,12 @@ pub struct LlmConfig {
     /// Max tokens
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
+    /// Reasoning effort for reasoning models (e.g., "none", "low", "medium", "high")
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    /// Whether `temperature` was explicitly set by the caller (distinguishes explicit `0.7` from default)
+    #[serde(skip)]
+    pub temperature_explicit: bool,
 }
 
 fn default_temperature() -> f32 {
@@ -186,11 +195,13 @@ fn default_temperature() -> f32 {
 impl Default for LlmConfig {
     fn default() -> Self {
         Self {
-            model: "gpt-4o-mini".to_string(),
+            model: DEFAULT_MODEL.to_string(),
             api_key: None,
             base_url: None,
             temperature: default_temperature(),
             max_tokens: None,
+            reasoning_effort: None,
+            temperature_explicit: false,
         }
     }
 }
@@ -219,12 +230,19 @@ impl LlmConfig {
     /// Set the temperature
     pub fn temperature(mut self, temp: f32) -> Self {
         self.temperature = temp;
+        self.temperature_explicit = true;
         self
     }
 
     /// Set max tokens
     pub fn max_tokens(mut self, max: u32) -> Self {
         self.max_tokens = Some(max);
+        self
+    }
+
+    /// Set reasoning effort (e.g., "none", "low", "medium", "high")
+    pub fn reasoning_effort(mut self, effort: impl Into<String>) -> Self {
+        self.reasoning_effort = Some(effort.into());
         self
     }
 }
@@ -269,6 +287,83 @@ impl OpenAiProvider {
     pub fn default_model() -> Self {
         Self::new(LlmConfig::default())
     }
+
+    /// Build the Chat Completions JSON request body with model-aware parameter normalization.
+    ///
+    /// Reasoning models (`gpt-5*`, `gpt-6*`, `o1*`, `o3*`, `o4*`) use `max_completion_tokens`
+    /// instead of `max_tokens` and reject `temperature` unless `gpt-6-luna` is run with
+    /// `reasoning_effort = "none"`.
+    pub fn build_request_body(
+        &self,
+        messages: &[Message],
+        tools: Option<&[ToolDefinition]>,
+    ) -> serde_json::Value {
+        let bare = self
+            .config
+            .model
+            .rsplit('/')
+            .next()
+            .unwrap_or(&self.config.model)
+            .to_ascii_lowercase();
+        let is_luna = bare == "gpt-6-luna" || bare.starts_with("gpt-6-luna-");
+        let is_reasoning = bare.starts_with("gpt-5")
+            || bare.starts_with("gpt-6")
+            || bare.starts_with("o1")
+            || bare.starts_with("o3")
+            || bare.starts_with("o4");
+
+        let mut body = serde_json::json!({
+            "model": self.config.model,
+            "messages": messages,
+        });
+
+        let has_tools = tools.is_some_and(|t| !t.is_empty());
+        let custom_temp = self.config.temperature_explicit
+            || (self.config.temperature - default_temperature()).abs() > f32::EPSILON;
+
+        if let Some(ref eff) = self.config.reasoning_effort {
+            body["reasoning_effort"] = serde_json::json!(eff);
+            if !is_reasoning || (is_luna && eff == "none" && custom_temp) {
+                body["temperature"] = serde_json::json!(self.config.temperature);
+            }
+        } else if is_luna && (has_tools || custom_temp) {
+            body["reasoning_effort"] = serde_json::json!("none");
+            if custom_temp {
+                body["temperature"] = serde_json::json!(self.config.temperature);
+            }
+        } else if !is_reasoning {
+            body["temperature"] = serde_json::json!(self.config.temperature);
+        }
+
+        if let Some(max_tokens) = self.config.max_tokens {
+            if is_reasoning {
+                body["max_completion_tokens"] = serde_json::json!(max_tokens);
+            } else {
+                body["max_tokens"] = serde_json::json!(max_tokens);
+            }
+        }
+
+        if let Some(tools) = tools {
+            if !tools.is_empty() {
+                let tool_defs: Vec<_> = tools
+                    .iter()
+                    .map(|t| {
+                        serde_json::json!({
+                            "type": "function",
+                            "function": {
+                                "name": t.name,
+                                "description": t.description,
+                                "parameters": t.parameters,
+                            }
+                        })
+                    })
+                    .collect();
+                body["tools"] = serde_json::json!(tool_defs);
+            }
+        }
+
+        body
+    }
 }
 
 #[async_trait]
@@ -291,34 +386,7 @@ impl LlmProvider for OpenAiProvider {
             .as_deref()
             .unwrap_or("https://api.openai.com/v1");
 
-        let mut body = serde_json::json!({
-            "model": self.config.model,
-            "messages": messages,
-            "temperature": self.config.temperature,
-        });
-
-        if let Some(max_tokens) = self.config.max_tokens {
-            body["max_tokens"] = serde_json::json!(max_tokens);
-        }
-
-        if let Some(tools) = tools {
-            if !tools.is_empty() {
-                let tool_defs: Vec<_> = tools
-                    .iter()
-                    .map(|t| {
-                        serde_json::json!({
-                            "type": "function",
-                            "function": {
-                                "name": t.name,
-                                "description": t.description,
-                                "parameters": t.parameters,
-                            }
-                        })
-                    })
-                    .collect();
-                body["tools"] = serde_json::json!(tool_defs);
-            }
-        }
+        let body = self.build_request_body(messages, tools);
 
         let response = self
             .client
@@ -484,11 +552,141 @@ mod tests {
 
     #[test]
     fn test_llm_config() {
-        let config = LlmConfig::new("gpt-4").temperature(0.5).max_tokens(1000);
+        let config = LlmConfig::new("gpt-4")
+            .temperature(0.5)
+            .max_tokens(1000)
+            .reasoning_effort("low");
 
         assert_eq!(config.model, "gpt-4");
         assert_eq!(config.temperature, 0.5);
         assert_eq!(config.max_tokens, Some(1000));
+        assert_eq!(config.reasoning_effort.as_deref(), Some("low"));
+    }
+
+    #[test]
+    fn test_default_model_is_gpt_6_luna() {
+        assert_eq!(DEFAULT_MODEL, "gpt-6-luna");
+        let config = LlmConfig::default();
+        assert_eq!(config.model, DEFAULT_MODEL);
+        assert_eq!(config.reasoning_effort, None);
+    }
+
+    #[test]
+    fn test_build_request_body_gpt6_luna_default() {
+        let provider = OpenAiProvider::new(LlmConfig::new("gpt-6-luna"));
+        let body = provider.build_request_body(&[Message::user("Hi")], None);
+
+        assert_eq!(body["model"], "gpt-6-luna");
+        assert!(body.get("temperature").is_none());
+        assert!(body.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn test_build_request_body_gpt6_luna_with_tools() {
+        let provider = OpenAiProvider::new(LlmConfig::new("gpt-6-luna"));
+        let tools = vec![ToolDefinition {
+            name: "search".to_string(),
+            description: "Search the web".to_string(),
+            parameters: serde_json::json!({"type": "object", "properties": {}}),
+        }];
+        let body = provider.build_request_body(&[Message::user("Hi")], Some(&tools));
+
+        assert_eq!(body["reasoning_effort"], "none");
+        assert!(body.get("temperature").is_none());
+        assert!(body.get("tools").is_some());
+    }
+
+    #[test]
+    fn test_build_request_body_gpt6_luna_custom_temperature() {
+        let provider = OpenAiProvider::new(LlmConfig::new("gpt-6-luna").temperature(0.2));
+        let body = provider.build_request_body(&[Message::user("Hi")], None);
+
+        assert_eq!(body["reasoning_effort"], "none");
+        let temp = body["temperature"].as_f64().expect("temperature present");
+        assert!((temp - 0.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_build_request_body_gpt6_luna_explicit_default_temperature() {
+        let provider = OpenAiProvider::new(LlmConfig::new("gpt-6-luna").temperature(0.7));
+        let body = provider.build_request_body(&[Message::user("Hi")], None);
+
+        assert_eq!(body["reasoning_effort"], "none");
+        let temp = body["temperature"].as_f64().expect("temperature present");
+        assert!((temp - 0.7).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_build_request_body_reasoning_max_completion_tokens() {
+        for model in ["gpt-6-luna", "o3-mini"] {
+            let provider = OpenAiProvider::new(LlmConfig::new(model).max_tokens(100));
+            let body = provider.build_request_body(&[Message::user("Hi")], None);
+
+            assert_eq!(body["max_completion_tokens"], 100);
+            assert!(body.get("max_tokens").is_none());
+        }
+    }
+
+    #[test]
+    fn test_build_request_body_o3_mini_omits_custom_temperature() {
+        let provider = OpenAiProvider::new(LlmConfig::new("o3-mini").temperature(0.2));
+        let body = provider.build_request_body(&[Message::user("Hi")], None);
+
+        assert!(body.get("temperature").is_none());
+        assert!(body.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn test_build_request_body_prefixed_gpt6_luna() {
+        let provider = OpenAiProvider::new(
+            LlmConfig::new("openai/gpt-6-luna")
+                .temperature(0.2)
+                .max_tokens(100),
+        );
+        let body = provider.build_request_body(&[Message::user("Hi")], None);
+
+        assert_eq!(body["model"], "openai/gpt-6-luna");
+        assert_eq!(body["reasoning_effort"], "none");
+        let temp = body["temperature"].as_f64().expect("temperature present");
+        assert!((temp - 0.2).abs() < 1e-6);
+        assert_eq!(body["max_completion_tokens"], 100);
+        assert!(body.get("max_tokens").is_none());
+    }
+
+    #[test]
+    fn test_build_request_body_gpt4o_mini_control() {
+        let provider = OpenAiProvider::new(LlmConfig::new("gpt-4o-mini").max_tokens(100));
+        let body = provider.build_request_body(&[Message::user("Hi")], None);
+
+        let temp = body["temperature"].as_f64().expect("temperature present");
+        assert!((temp - 0.7).abs() < 1e-6);
+        assert_eq!(body["max_tokens"], 100);
+        assert!(body.get("max_completion_tokens").is_none());
+        assert!(body.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn test_build_request_body_explicit_reasoning_effort() {
+        let high_provider = OpenAiProvider::new(
+            LlmConfig::new("gpt-6-luna")
+                .temperature(0.2)
+                .reasoning_effort("high"),
+        );
+        let high_body = high_provider.build_request_body(&[Message::user("Hi")], None);
+        assert_eq!(high_body["reasoning_effort"], "high");
+        assert!(high_body.get("temperature").is_none());
+
+        let none_provider = OpenAiProvider::new(
+            LlmConfig::new("gpt-6-luna")
+                .temperature(0.2)
+                .reasoning_effort("none"),
+        );
+        let none_body = none_provider.build_request_body(&[Message::user("Hi")], None);
+        assert_eq!(none_body["reasoning_effort"], "none");
+        let temp = none_body["temperature"]
+            .as_f64()
+            .expect("temperature present");
+        assert!((temp - 0.2).abs() < 1e-6);
     }
 
     #[tokio::test]

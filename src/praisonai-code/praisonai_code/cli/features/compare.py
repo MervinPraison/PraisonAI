@@ -5,6 +5,7 @@ Compares different CLI command modes without performance impact.
 Only loaded when --compare flag is used.
 """
 
+import os
 import time
 import json
 import logging
@@ -346,7 +347,7 @@ class CompareHandler:
         cost = None
         tools_used = []
         error = None
-        model_used = model or "gpt-4o-mini"
+        model_used = model or os.environ.get("OPENAI_MODEL_NAME") or "gpt-6-luna"
         
         try:
             from praisonaiagents import Agent
@@ -381,6 +382,14 @@ class CompareHandler:
                 agent_config["web_fetch"] = True
             
             agent = Agent(**agent_config)
+            if not config.get("llm"):
+                agent_llm = getattr(agent, "llm", None)
+                if isinstance(agent_llm, str) and agent_llm:
+                    model_used = agent_llm
+                elif agent_llm is not None:
+                    agent_model = getattr(agent_llm, "model", None)
+                    if isinstance(agent_model, str) and agent_model:
+                        model_used = agent_model
             result = agent.start(query)
             
             if hasattr(result, 'raw'):

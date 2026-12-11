@@ -128,13 +128,13 @@ describe('RealtimeAgent - real WebSocket connection', () => {
       const connection = await server.nextConnection();
       expect(server.connections).toHaveLength(1);
       expect(connection.headers['authorization']).toBe('Bearer sk-header-check');
-      expect(connection.headers['openai-beta']).toBe('realtime=v1');
+      expect(connection.headers['openai-beta']).toBeUndefined();
       expect(connection.headers['x-trace']).toBe('abc');
 
       await agent.disconnect();
     });
 
-    it('sends session.update with the resolved config right after connecting', async () => {
+    it('sends GA session.update with the resolved config right after connecting', async () => {
       server = await startMinimalWsServer();
       const agent = new RealtimeAgent({
         ...QUIET,
@@ -151,8 +151,48 @@ describe('RealtimeAgent - real WebSocket connection', () => {
       expect(connection.received[0]).toMatchObject({
         type: 'session.update',
         session: {
+          type: 'realtime',
+          output_modalities: ['audio'],
+          instructions: 'Be brief',
+          audio: {
+            input: {
+              format: { type: 'audio/pcm', rate: 24000 },
+              turn_detection: { type: 'server_vad', threshold: 0.9 },
+            },
+            output: {
+              format: { type: 'audio/pcm', rate: 24000 },
+              voice: 'nova',
+            },
+          },
+        },
+      });
+
+      await agent.disconnect();
+    });
+
+    it('preserves legacy beta header and flat session.update for explicit preview models', async () => {
+      server = await startMinimalWsServer();
+      const agent = new RealtimeAgent({
+        ...QUIET,
+        llm: 'gpt-4o-realtime-preview',
+        apiKey: 'sk-beta',
+        url: server.url,
+        instructions: 'Be brief',
+        realtime: { voice: 'nova', vadThreshold: 0.9 },
+      });
+
+      await agent.connect();
+      const connection = await server.nextConnection();
+      await waitFor(() => connection.received.length >= 1, 3000, 'beta session.update');
+
+      expect(connection.headers['authorization']).toBe('Bearer sk-beta');
+      expect(connection.headers['openai-beta']).toBe('realtime=v1');
+      expect(connection.received[0]).toMatchObject({
+        type: 'session.update',
+        session: {
           voice: 'nova',
           input_audio_format: 'pcm16',
+          output_audio_format: 'pcm16',
           instructions: 'Be brief',
           turn_detection: { type: 'server_vad', threshold: 0.9 },
         },
@@ -205,6 +245,18 @@ describe('RealtimeAgent - real WebSocket connection', () => {
 
       await waitFor(() => chunks.length === 1, 3000, 'audio delta');
       expect(Array.from(chunks[0])).toEqual([0x01, 0x02, 0xfe]);
+
+      // GA event names also invoke onAudio and onMessage callbacks.
+      const texts: string[] = [];
+      agent.onMessage((text) => texts.push(text));
+      connection.send({
+        type: 'response.output_audio.delta',
+        delta: Buffer.from([0x03, 0x04]).toString('base64'),
+      });
+      connection.send({ type: 'response.output_text.delta', delta: 'GA text' });
+      await waitFor(() => chunks.length === 2 && texts.length === 1, 3000, 'GA deltas');
+      expect(Array.from(chunks[1])).toEqual([0x03, 0x04]);
+      expect(texts).toEqual(['GA text']);
 
       await agent.disconnect();
     });
@@ -427,9 +479,13 @@ describe('RealtimeAgent - real WebSocket connection', () => {
   // ==========================================================================
 
   describe('endpoint and credentials', () => {
-    it('defaults to the OpenAI realtime endpoint with the model in the query', () => {
-      const agent = new RealtimeAgent({ ...QUIET, apiKey: 'sk-test', llm: 'gpt-4o-realtime-preview' });
-      expect(agent.getUrl()).toBe(
+    it('defaults to the OpenAI realtime endpoint with the GA model in the query', () => {
+      const defaultAgent = new RealtimeAgent({ ...QUIET, apiKey: 'sk-test' });
+      expect(defaultAgent.getUrl()).toBe(
+        'wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1'
+      );
+      const previewAgent = new RealtimeAgent({ ...QUIET, apiKey: 'sk-test', llm: 'gpt-4o-realtime-preview' });
+      expect(previewAgent.getUrl()).toBe(
         'wss://api.openai.com/v1/realtime?model=gpt-4o-realtime-preview'
       );
     });
@@ -592,10 +648,25 @@ describe('RealtimeAgent - real WebSocket connection', () => {
         expect(String(connection.headers['sec-websocket-protocol'])).toContain(
           'openai-insecure-api-key.sk-browser'
         );
-        expect(String(connection.headers['sec-websocket-protocol'])).toContain(
+        expect(String(connection.headers['sec-websocket-protocol'])).not.toContain(
           'openai-beta.realtime-v1'
         );
         await agent.disconnect();
+
+        // Explicit preview model keeps the beta subprotocol for backward compatibility.
+        const betaAgent = new RealtimeAgent({
+          ...QUIET,
+          llm: 'gpt-4o-realtime-preview',
+          apiKey: 'sk-browser-beta',
+          url: server.url,
+          webSocket: undefined,
+        });
+        await betaAgent.connect();
+        const betaConnection = await server.nextConnection();
+        expect(String(betaConnection.headers['sec-websocket-protocol'])).toContain(
+          'openai-beta.realtime-v1'
+        );
+        await betaAgent.disconnect();
       } finally {
         (globalThis as any).process = previousProcess;
         (globalThis as any).WebSocket = RealWebSocket;

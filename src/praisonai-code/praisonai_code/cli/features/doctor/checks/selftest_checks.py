@@ -63,7 +63,7 @@ def check_selftest_agent_create(config: DoctorConfig) -> CheckResult:
         agent = Agent(
             name="DoctorTestAgent",
             instructions="You are a test agent.",
-            llm="gpt-4o-mini",  # Default model
+            llm="gpt-6-luna",  # Default model
             output="minimal",
         )
         
@@ -164,7 +164,7 @@ def check_selftest_mock_chat(config: DoctorConfig) -> CheckResult:
         agent = Agent(
             name="MockTestAgent",
             instructions="You are a test agent. Always respond with 'OK'.",
-            llm="gpt-4o-mini",
+            llm="gpt-6-luna",
             output="minimal",
         )
         
@@ -228,7 +228,7 @@ def check_selftest_live_chat(config: DoctorConfig) -> CheckResult:
     try:
         from praisonaiagents import Agent
         
-        model = config.model or "gpt-4o-mini"
+        model = config.model or "gpt-6-luna"
         
         agent = Agent(
             name="LiveTestAgent",
@@ -290,7 +290,7 @@ def check_selftest_tools_wiring(config: DoctorConfig) -> CheckResult:
             name="ToolTestAgent",
             instructions="You are a test agent with tools.",
             tools=[test_tool],
-            llm="gpt-4o-mini",
+            llm="gpt-6-luna",
             output="minimal",
         )
         
