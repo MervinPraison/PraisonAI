@@ -84,3 +84,32 @@ async def test_sweep_noop_on_empty_dlq(tmp_path):
     bot = _FakeBot(dlq)
     await WebSocketGateway._replay_outbound_dlq(bot)
     assert bot.sent == []
+
+
+@pytest.mark.asyncio
+async def test_sweep_preserves_telegram_reply_at_utf16_limit(tmp_path):
+    from praisonaiagents.bots import PlatformCapabilities
+
+    text = "😀" * 2048
+    dlq = OutboundDLQ(path=tmp_path / "outbound.sqlite")
+    await dlq.enqueue_outbound(
+        platform="telegram", channel_id="123", reply_text=text,
+        error="HTTP 503", thread_id="42", reply_to="17",
+    )
+
+    class _TelegramBot(_FakeBot):
+        platform_capabilities = PlatformCapabilities(
+            max_message_length=4096, length_unit="utf16",
+        )
+
+        async def send_message(self, channel_id, content, reply_to=None, thread_id=None):
+            if len(content.encode("utf-16-le")) // 2 > 4096:
+                raise ValueError("Telegram reply exceeds its message limit")
+            return await super().send_message(channel_id, content, reply_to, thread_id)
+
+    bot = _TelegramBot(dlq)
+
+    await WebSocketGateway._replay_outbound_dlq(bot)
+
+    assert dlq.size() == 0
+    assert bot.sent == [("123", text, "17", "42")]

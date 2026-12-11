@@ -341,11 +341,11 @@ def test_recovery_annotator_not_applied_to_fresh_entries(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("delivery_options", "limit", "expected_marker"),
-    [({}, 4096, True), ({"mark_recovered": False}, 4096, False), ({}, 6, False)],
+    ("mark_recovered", "limit", "expected_marker"),
+    [(True, 4096, True), (False, 4096, False), (True, 6, False)],
 )
-def test_durable_delivery_marks_recovered_resend(tmp_path, delivery_options, limit, expected_marker):
-    """Default to a marker while preserving opt-out and platform text limits."""
+def test_durable_delivery_marks_recovered_resend(tmp_path, mark_recovered, limit, expected_marker):
+    """The marker is opt-in and must fit within the platform's text limit."""
     from praisonaiagents.bots import PlatformCapabilities
     from praisonai_bot.bots._delivery import DurableDelivery, RECOVERED_PREFIX
 
@@ -378,13 +378,12 @@ def test_durable_delivery_marks_recovered_resend(tmp_path, delivery_options, lim
                 return True
 
         delivery = DurableDelivery(
-            q2, _Adapter(), platform="telegram", **delivery_options
+            q2, _Adapter(), platform="telegram", mark_recovered=mark_recovered
         )
         succeeded, failed = await delivery.drain_pending()
 
         assert (succeeded, failed) == (1, 0)
-        expected = f"{RECOVERED_PREFIX}hello" if expected_marker else "hello"
-        assert received == [expected]
+        assert received == [f"{RECOVERED_PREFIX}hello" if expected_marker else "hello"]
 
     asyncio.run(run())
 

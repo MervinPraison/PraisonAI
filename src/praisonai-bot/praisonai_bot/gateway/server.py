@@ -10582,15 +10582,14 @@ class WebSocketGateway:
             logger.debug("Outbound crash-replay skipped (size probe failed): %s", exc)
             return
 
-        _marker = "\u267b\ufe0f Recovered after restart — this reply may be a duplicate.\n\n"
+        from praisonai_bot.bots._delivery import _label_recovered_reply
+
+        marker = "\u267b\ufe0f Recovered after restart — this reply may be a duplicate.\n\n"
 
         async def _send(entry: Any) -> Any:
-            text = entry.reply_text
-            if not text.startswith(_marker):
-                text = _marker + text
             return await send_message(
                 entry.channel_id,
-                text,
+                _label_recovered_reply(entry.reply_text, bot, prefix=marker),
                 reply_to=entry.reply_to or None,
                 thread_id=entry.thread_id or None,
             )

@@ -39,26 +39,28 @@ RECOVERED_PREFIX = (
 )
 
 
-def _annotate_recovered_payload(
-    entry: Any, payload: Dict[str, Any], *, adapter: Optional[MessageSender] = None
-) -> Dict[str, Any]:
-    """Prefix a recovered entry's textual content with ``RECOVERED_PREFIX``.
-
-    Only string ``content`` is labelled; non-text payloads are returned
-    unchanged. If the labelled message would exceed the adapter's text limit,
-    deliver the original content. The persisted payload is untouched.
-    """
-    content = payload.get("content")
-    if not isinstance(content, str) or content.startswith(RECOVERED_PREFIX):
-        return payload
-    labelled = f"{RECOVERED_PREFIX}{content}"
+def _label_recovered_reply(content: str, adapter: Any, *, prefix: str = RECOVERED_PREFIX) -> str:
+    """Add a recovery notice when it fits the adapter's declared text limit."""
+    if content.startswith(prefix):
+        return content
+    labelled = prefix + content
     capabilities = getattr(adapter, "platform_capabilities", None)
     limit = getattr(capabilities, "max_message_length", 0)
     if isinstance(limit, int) and limit > 0:
         unit = getattr(capabilities, "length_unit", "codepoints")
         if _calculate_length(labelled, unit) > limit:
-            return payload
-    return {**payload, "content": labelled}
+            return content
+    return labelled
+
+
+def _annotate_recovered_payload(
+    entry: Any, payload: Dict[str, Any], *, adapter: Optional[MessageSender] = None
+) -> Dict[str, Any]:
+    """Label text when possible, preserving stored content and non-text payloads."""
+    content = payload.get("content")
+    if not isinstance(content, str):
+        return payload
+    return {**payload, "content": _label_recovered_reply(content, adapter)}
 
 
 class _TransientDeliveryError(Exception):
@@ -490,7 +492,7 @@ class DurableDelivery:
         platform: str = "",
         backoff: Optional[BackoffPolicy] = None,
         max_attempts: int = 3,
-        mark_recovered: bool = True,
+        mark_recovered: bool = False,
     ):
         self.outbox = outbox
         self.adapter = adapter
@@ -498,8 +500,9 @@ class DurableDelivery:
         self.backoff = backoff or BackoffPolicy()
         self.max_attempts = max_attempts
         # When True, a crash-recovered entry re-sent without positive
-        # reconciliation is labelled as a possible duplicate when it fits.
-        # Callers can opt out to retain silent delivery.
+        # reconciliation is labelled as a possible duplicate (honest
+        # at-least-once) rather than re-delivered silently. Off by default to
+        # preserve the historic behaviour.
         self.mark_recovered = mark_recovered
     
     async def send(

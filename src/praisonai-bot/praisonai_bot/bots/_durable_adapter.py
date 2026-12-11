@@ -66,7 +66,7 @@ class DurableAdapterMixin:
         max_size: int = 50_000,
         ttl_seconds: int = 7 * 86400,
         ordering: Literal["strict", "best_effort"] = "best_effort",
-        mark_recovered: bool = True,
+        mark_recovered: bool = False,
     ) -> None:
         """Set up durable outbound delivery.
         
@@ -82,9 +82,11 @@ class DurableAdapterMixin:
                 FIFO so a later same-conversation message can never overtake an
                 earlier undelivered one. The ``reliability="production"`` preset
                 resolves to ``"strict"`` via ``resolve_reliability``.
-            mark_recovered: Label unreconciled crash-recovery re-sends as
-                possible duplicates when the marker fits the platform's
-                message limit. Set False to keep re-sends silent.
+            mark_recovered: When True, a crash-recovered message re-sent without
+                positive reconciliation is prefixed with a visible
+                "possible duplicate after restart" marker instead of being
+                re-delivered silently. Defaults to False for backward
+                compatibility.
         """
         self.outbox: Optional[OutboundQueue] = None
         self.durable_delivery: Optional[DurableDelivery] = None
