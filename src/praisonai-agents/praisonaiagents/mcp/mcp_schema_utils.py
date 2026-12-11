@@ -10,6 +10,7 @@ duplicated across mcp.py, mcp_sse.py, mcp_http_stream.py, and mcp_websocket.py.
 """
 
 import inspect
+import json
 import keyword
 import threading
 from typing import Any, Dict, Optional
@@ -287,5 +288,9 @@ def tool_result_output(tool_name: str, result: Any) -> Any:
     """What a tool call hands the agent: the result text, or the structured error dict when ``isError`` is set."""
     if getattr(result, "isError", False):
         text = tool_result_text(result) if getattr(result, "content", None) else ""
+        structured = getattr(result, "structuredContent", None)
+        if not text and structured is not None:
+            # Diagnostics only in structuredContent still reach the error classifier (rate limit, timeout, ...).
+            text = json.dumps(structured, default=str)
         return {"error": text or f"MCP tool '{tool_name}' reported an error (isError=True)", "mcp_error": True}
     return tool_result_text(result)

@@ -96,6 +96,11 @@ def test_is_error_joins_blocks_and_never_returns_an_empty_error():
     assert tool_result_output("t", empty) == {"error": "MCP tool 't' reported an error (isError=True)", "mcp_error": True}
 
 
+def test_is_error_with_only_structured_content_keeps_the_diagnostic():
+    failed = SimpleNamespace(isError=True, content=[], structuredContent={"error": "rate limit exceeded"})
+    assert tool_result_output("t", failed) == {"error": '{"error": "rate limit exceeded"}', "mcp_error": True}
+
+
 @pytest.mark.parametrize("module_name, class_name", REMOTE_TOOLS)
 def test_remote_tool_returns_every_block(module_name, class_name, loop):
     result = SimpleNamespace(isError=False, content=[_text("first"), _text("second")])
