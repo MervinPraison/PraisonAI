@@ -22,6 +22,7 @@ def doctor_main(
     deep: bool = typer.Option(False, "--deep", help="Enable deeper probes"),
     strict: bool = typer.Option(False, "--strict", help="Treat warnings as failures"),
     json_output: bool = typer.Option(False, "--json", help="Output machine-readable JSON"),
+    timeout: Optional[float] = typer.Option(None, "--timeout", help="Per-check timeout in seconds (default: 10)"),
 ):
     """Run a full setup report when no subcommand is given.
 
@@ -43,6 +44,8 @@ def doctor_main(
         args.append("--strict")
     if json_output:
         args.append("--json")
+    if timeout is not None:
+        args.extend(["--timeout", str(timeout)])
     raise typer.Exit(_run_doctor(args))
 
 
