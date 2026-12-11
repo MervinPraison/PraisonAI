@@ -49,7 +49,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Hooks | 2 | 9 | 5389 |
 | ✅ Image | 1 | 11 | 1614 |
 | ✅ Knowledge | 4 | 17 | 5494 |
-| ✅ LLM | 3 | 19 | 7307 |
+| ✅ LLM | 3 | 19 | 7309 |
 | ✅ Loops | 4 | 5 | 1600 |
 | ✅ MCP | 1 | 68 | 17308 |
 | ✅ Memory | 6 | 17 | 6786 |
