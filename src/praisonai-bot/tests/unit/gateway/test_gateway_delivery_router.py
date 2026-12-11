@@ -119,7 +119,9 @@ async def test_scheduled_telegram_resumes_after_confirmed_chunks(tmp_path, monke
         return gw, bot._outbound_dlq
 
     text = "first part one\n\nsecond part two\n\nthird part three"
-    delivery = SimpleNamespace(channel="telegram", channel_id="123", thread_id="42")
+    delivery = SimpleNamespace(
+        channel="telegram", channel_id="123", thread_id="42", continuable=False,
+    )
     first, first_dlq = gateway(20)
     if interruption == "cancel":
         with pytest.raises(asyncio.CancelledError):
