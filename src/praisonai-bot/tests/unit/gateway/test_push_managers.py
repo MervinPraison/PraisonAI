@@ -351,6 +351,26 @@ class TestSqlitePushStore:
         assert gw2._sent[0][0] == "c1"
 
     @pytest.mark.asyncio
+    async def test_fanout_keeps_each_recipient_pending_across_restarts(self, tmp_path):
+        from praisonai_bot.gateway.push_delivery import DeliveryGuaranteeManager
+
+        db = tmp_path / "push.sqlite"
+        config = DeliveryConfig(store_backend="sqlite")
+        manager = DeliveryGuaranteeManager(MockGateway(), config, sqlite_path=db)
+        event = GatewayEvent(type=EventType.CHANNEL_MESSAGE, data={"status": "ready"})
+        for client_id in ("c1", "c2"):
+            await manager.track_delivery(client_id, event)
+
+        restarted = DeliveryGuaranteeManager(MockGateway(), config, sqlite_path=db)
+        assert await restarted.get_unacknowledged("c1") == [event]
+        assert await restarted.get_unacknowledged("c2") == [event]
+        assert await restarted.acknowledge("c2", event.event_id)
+
+        after_ack = DeliveryGuaranteeManager(MockGateway(), config, sqlite_path=db)
+        assert await after_ack.get_unacknowledged("c1") == [event]
+        assert await after_ack.get_unacknowledged("c2") == []
+
+    @pytest.mark.asyncio
     async def test_dead_letter_does_not_replay_after_restart(self, tmp_path):
         from praisonai_bot.gateway.push_delivery import DeliveryGuaranteeManager
 
