@@ -8793,17 +8793,18 @@ class WebSocketGateway:
         # key, poisoning the router's LRU so our real row is later suppressed as
         # a duplicate and lost. Fall back to the row's ``target`` for any legacy
         # payload written before this field existed.
-        async def _send(target: str, payload: Dict[str, Any]) -> bool:
+        async def _send(target: str, payload: Dict[str, Any], checkpoint) -> bool:
             return await router.deliver(
                 target,
                 payload.get("text", ""),
                 idempotency_key=payload.get("idempotency_key") or target,
                 category=payload.get("category"),
                 identity=payload.get("identity"),
+                _outbox_progress=(payload, checkpoint),
             )
 
         try:
-            await outbox.drain(_send)
+            await outbox.drain(_send, _checkpoint=True)
         except Exception as e:  # pragma: no cover - defensive
             logger.debug(
                 "Outbox drain failed for %s, falling back to router: %s",
