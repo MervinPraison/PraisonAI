@@ -4,6 +4,7 @@ import re
 from pathlib import Path
 
 import pytest
+from click import unstyle
 from typer.testing import CliRunner
 
 from praisonai_train._version import __version__
@@ -18,10 +19,9 @@ def test_version_flag_prints_version(flag):
 
 
 def test_help_describes_version_flag():
-    runner = CliRunner(env={"NO_COLOR": "1", "FORCE_COLOR": None})
-    result = runner.invoke(app, ["--help"], color=False)
+    result = CliRunner().invoke(app, ["--help"])
     assert result.exit_code == 0, result.output
-    assert "--version" in result.output
+    assert "--version" in unstyle(result.output)
 
 
 def test_version_matches_pyproject():
