@@ -253,3 +253,21 @@ class TestConfigYamlMisfire:
             reloaded = reopened.get(job.id)
             assert reloaded is not None
             assert reloaded.misfire_grace_seconds == 120
+
+
+@pytest.mark.parametrize("poll_offset", [0, 0.5])
+def test_on_time_cron_occurrence_is_claimed_with_grace(tmp_path, poll_offset):
+    tick = datetime(2026, 1, 5, 12, tzinfo=timezone.utc).timestamp()
+    store = FileScheduleStore(store_dir=str(tmp_path))
+    job = ScheduleJob(
+        name="brief",
+        schedule=Schedule(kind="cron", cron_expr="0 7 * * *", tz="America/New_York"),
+        message="brief",
+        misfire_grace_seconds=60,
+        created_at=tick - 2 * 86400,
+        last_run_at=tick - 86400,
+    )
+    store.add(job)
+    assert scheduled_instant(job, tick + poll_offset) == tick
+    assert [claimed.id for claimed in store.claim_due(tick + poll_offset, owner_id="worker")] == [job.id]
+    assert store.get_history(job_id=job.id) == []

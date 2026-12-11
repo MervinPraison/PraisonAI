@@ -9,7 +9,8 @@ definition of "is this job due now?" rather than duplicating it.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from math import floor
 import os
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -122,9 +123,11 @@ def scheduled_instant(
         except ImportError:
             return None
         try:
-            base_datetime = datetime.fromtimestamp(
-                now, resolve_schedule_timezone(sched.tz or default_timezone)
-            )
+            # Cron slots have whole-second precision. get_prev() is strict,
+            # so step just past the last eligible second on the UTC timeline
+            # before converting to the schedule zone (which may be in a DST fold).
+            base_utc = datetime.fromtimestamp(floor(now), timezone.utc) + timedelta(microseconds=1)
+            base_datetime = base_utc.astimezone(resolve_schedule_timezone(sched.tz or default_timezone))
             return croniter(sched.cron_expr, base_datetime).get_prev(datetime).timestamp()
         except (ValueError, KeyError, TypeError):
             return None
