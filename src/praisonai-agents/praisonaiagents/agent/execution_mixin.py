@@ -1770,13 +1770,12 @@ Write the complete compiled report:"""
                     if res.output and res.output.modified_input:
                         arguments.update(res.output.modified_input)
 
-            has_after_tool = hook_runner.registry.has_hooks(HookEvent.AFTER_TOOL)
-            started = time.monotonic() if has_after_tool else None
+            started = time.monotonic()
             result = await self._execute_tool_async_dispatch(
                 function_name, arguments, tool_call_id, tools_override
             )
 
-            if started is not None:
+            if hook_runner.registry.has_hooks(HookEvent.AFTER_TOOL):
                 from ..hooks import AfterToolInput
                 error = result.get("error") if isinstance(result, dict) else None
                 after_tool_input = AfterToolInput(
