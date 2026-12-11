@@ -338,6 +338,18 @@ class TestScheduleManageTools:
         assert "updated" in result.lower()
         assert store.get_by_name("brief").schedule.cron_expr == "0 8 * * 1-5"
 
+    def test_update_preserves_cron_timezone(self, tmp_path):
+        from praisonaiagents.tools.schedule_tools import schedule_add, schedule_update
+
+        store = self._store(tmp_path)
+        with patch('praisonaiagents.tools.schedule_tools._get_store', return_value=store):
+            schedule_add(name="brief", schedule="cron:0 8 * * *", message="x", tz="America/New_York")
+            assert "updated" in schedule_update(name="brief", schedule="cron:0 9 * * *")
+            assert store.get_by_name("brief").schedule.tz == "America/New_York"
+
+            assert "updated" in schedule_update(name="brief", schedule="cron:0 9 * * *", tz="UTC")
+            assert store.get_by_name("brief").schedule.tz == "UTC"
+
     def test_update_changes_message_only(self, tmp_path):
         from praisonaiagents.tools.schedule_tools import schedule_add, schedule_update
         store = self._store(tmp_path)

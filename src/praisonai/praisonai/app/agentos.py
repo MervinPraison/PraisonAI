@@ -8,6 +8,7 @@ It creates a FastAPI-based web service for deploying agents.
 from typing import Any, Dict, List, Optional, Union
 
 import asyncio
+import json
 import os
 import threading
 
@@ -146,6 +147,7 @@ class AgentOS:
     def _register_routes(self, app: Any) -> None:
         """Register API routes."""
         from fastapi import HTTPException, Query, WebSocket, WebSocketDisconnect
+        from fastapi.responses import StreamingResponse
         from pydantic import BaseModel
         
         class ChatRequest(BaseModel):
@@ -364,8 +366,8 @@ class AgentOS:
                 ]
             }
         
-        @app.post(f"{self.config.api_prefix}/chat", response_model=ChatResponse)
-        async def chat(request: ChatRequest):
+        def _resolve_chat_agent(request: ChatRequest) -> Any:
+            """Per-request agent for the HTTP chat routes (404/400/500 on failure)."""
             # Find the agent template (shared instance in self.agents).
             template = None
             if request.agent_name:
@@ -383,12 +385,16 @@ class AgentOS:
             # Isolate a per-request/session agent so concurrent callers never
             # share mutable chat_history (shared helper, see _isolate_agent).
             try:
-                agent = _isolate_agent(template, request.session_id)
+                return _isolate_agent(template, request.session_id)
             except Exception as e:
                 raise HTTPException(
                     status_code=500,
                     detail=f"Failed to isolate agent for session: {e}",
                 )
+
+        @app.post(f"{self.config.api_prefix}/chat", response_model=ChatResponse)
+        async def chat(request: ChatRequest):
+            agent = _resolve_chat_agent(request)
 
             # Call the agent without blocking the event loop: prefer the async
             # twin, otherwise offload the sync call to a worker thread.
@@ -483,12 +489,32 @@ class AgentOS:
                 return None
             return _isolate_agent(template, session_id)
 
-        async def _send_stream(ws: WebSocket, iter_stream: Any, message: str) -> None:
+        async def _chat_frames(agent: Any, message: str):
+            """Frames of one chat turn, shared by the WebSocket and SSE routes:
+            ``{"delta"}``... from iter_stream, or one ``{"response"}`` for agents
+            without it or with an output guardrail; then ``{"done": true}``."""
+            iter_stream = getattr(agent, "iter_stream", None)
+            if callable(iter_stream) and getattr(agent, "guardrail", None) is None:
+                chunks = _iter_chunks(iter_stream, message)
+                try:
+                    async for chunk in chunks:
+                        yield {"delta": str(chunk)}
+                finally:
+                    await chunks.aclose()
+            else:
+                if hasattr(agent, "achat") and callable(getattr(agent, "achat")):
+                    response = await agent.achat(message)
+                else:
+                    response = await asyncio.to_thread(agent.chat, message)
+                yield {"response": str(response)}
+            yield {"done": True}
+
+        async def _iter_chunks(iter_stream: Any, message: str):
             # iter_stream is a sync generator: drain it on a worker thread and
-            # hand chunks back to the loop so other sockets keep being served.
+            # hand chunks back to the loop so other clients keep being served.
             # ``slots`` bounds the chunks in flight so a slow client cannot grow
             # the buffer; ``stop`` makes the worker close the generator (ending
-            # the model/tool work) once the client is gone.
+            # the model/tool work) once the client is gone (on aclose()).
             loop = asyncio.get_running_loop()
             chunks: "asyncio.Queue[Any]" = asyncio.Queue()
             slots = threading.Semaphore(64)
@@ -526,12 +552,47 @@ class AgentOS:
                     if isinstance(chunk, BaseException):
                         raise chunk
                     slots.release()
-                    await ws.send_json({"delta": str(chunk)})
+                    yield chunk
             finally:
                 # Not awaiting the worker: a stalled model call must not pin
                 # this handler. The worker exits at its next chunk.
                 stop.set()
                 slots.release()
+
+        class _ChatStreamingResponse(StreamingResponse):
+            media_type = "text/event-stream"
+
+            async def stream_response(self, send):
+                try:
+                    await super().stream_response(send)
+                finally:
+                    # A disconnect can interrupt send() while the generator is
+                    # suspended at a yield. Close it before the request exits.
+                    await self.body_iterator.aclose()
+
+        @app.post(
+            f"{self.config.api_prefix}/chat/stream", response_class=_ChatStreamingResponse,
+        )
+        async def chat_stream_http(request: ChatRequest):
+            # Server-Sent Events twin of the WebSocket route below, for HTTP-only
+            # clients (curl, serverless, mobile). Same frames; same API-key
+            # middleware and session isolation as POST /chat.
+            agent = _resolve_chat_agent(request)
+
+            async def sse():
+                frames = _chat_frames(agent, request.message)
+                try:
+                    async for frame in frames:
+                        yield f"data: {json.dumps(frame)}\n\n"
+                except Exception as e:
+                    yield f"data: {json.dumps({'error': str(e)})}\n\n"
+                finally:
+                    await frames.aclose()
+
+            return _ChatStreamingResponse(
+                sse(),
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
 
         @app.websocket(f"{self.config.api_prefix}/chat/stream")
         async def chat_stream(ws: WebSocket):
@@ -561,19 +622,15 @@ class AgentOS:
                     if agent is None:
                         await ws.send_json({"error": "no agents available"})
                         continue
+                    frames = _chat_frames(agent, message)
                     try:
-                        iter_stream = getattr(agent, "iter_stream", None)
-                        if callable(iter_stream) and getattr(agent, "guardrail", None) is None:
-                            await _send_stream(ws, iter_stream, message)
-                        else:
-                            if hasattr(agent, "achat") and callable(getattr(agent, "achat")):
-                                response = await agent.achat(message)
-                            else:
-                                response = await asyncio.to_thread(agent.chat, message)
-                            await ws.send_json({"response": str(response)})
-                        await ws.send_json({"done": True})
+                        async for frame in frames:
+                            await ws.send_json(frame)
                     except Exception as e:
                         await ws.send_json({"error": str(e)})
+                    finally:
+                        # Close now (not at GC) so a gone client stops the worker.
+                        await frames.aclose()
             except WebSocketDisconnect:
                 return
     

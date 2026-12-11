@@ -515,7 +515,7 @@ use praisonai::Agent;
 let agent = Agent::new()
     .name("assistant")
     .instructions("You are a helpful AI assistant")
-    .model("gpt-4o-mini")
+    .model("gpt-6-luna")
     .build()?;
 
 let response = agent.chat("What is 2+2?").await?;
@@ -623,7 +623,7 @@ praisonai-rust run workflow.yaml
 praisonai-rust "What is 2+2?"
 
 # With specific model
-praisonai-rust --model gpt-4o "Explain quantum computing"
+praisonai-rust --model gpt-6-luna "Explain quantum computing"
 ```
 
 ### 7.2 CLI Commands Structure
@@ -877,7 +877,7 @@ mod tests {
     fn test_agent_builder_defaults() {
         let agent = Agent::new().build().unwrap();
         assert_eq!(agent.name(), "Agent");
-        assert_eq!(agent.model(), "gpt-4o-mini");
+        assert_eq!(agent.model(), "gpt-6-luna");
     }
 
     #[tokio::test]

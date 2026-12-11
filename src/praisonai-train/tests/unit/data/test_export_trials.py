@@ -30,7 +30,48 @@ def _report(cases, package="demo"):
 
 
 def _read_jsonl(path):
-    return [json.loads(ln) for ln in path.read_text().splitlines() if ln.strip()]
+    return [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+
+@pytest.mark.parametrize("use_path", [False, True], ids=["dict", "saved-report"])
+def test_export_canonical_trial_report(tmp_path, use_path):
+    report = {
+        "package_name": "canonical",
+        "attempts": {
+            "算術": [
+                {"attempt": 3, "output": "4",
+                 "score": {"value": 0.8, "passed": True, "reason": "verified"},
+                 "record": {"input": "2 + 2 は？", "output": "4", "tool_calls": []}},
+                {"attempt": 4, "output": "5",
+                 "score": {"value": 0.4, "passed": False},
+                 "record": {"input": "2 + 2 は？", "output": "5", "tool_calls": []}},
+                {"attempt": 5, "output": "4",
+                 "score": {"value": 1.0, "passed": True},
+                 "record": {"input": "2 + 2 は？", "output": "4", "tool_calls": ["calc"]}},
+                {"attempt": 6, "output": "4",
+                 "score": {"value": 1.0, "passed": True}, "record": None},
+            ],
+        },
+    }
+    if use_path:
+        report_path = tmp_path / "trials.json"
+        report_path.write_text(json.dumps(report))
+        report = report_path
+    out = tmp_path / "train.jsonl"
+
+    summary = export_trials(report, out)
+
+    assert summary.written == 1
+    assert summary.skipped_failed == 1
+    assert summary.skipped_tool_runs == 1
+    assert summary.skipped_no_text == 1
+    assert _read_jsonl(out) == [{"conversations": [
+        {"role": "user", "content": "2 + 2 は？"},
+        {"role": "assistant", "content": "4"},
+    ]}]
+    meta = json.loads((tmp_path / "train.jsonl.meta.json").read_text(encoding="utf-8"))
+    assert meta["package"] == "canonical"
+    assert meta["lines"] == [{"case_id": "算術", "attempt_index": 3, "score": 0.8}]
 
 
 # ── selection: only_passed (default) ──────────────────────────────────────────
@@ -295,7 +336,7 @@ def test_qc_drops_reported_and_counted(tmp_path):
 
 
 def test_qc_cfg_can_reenable_script_check(tmp_path):
-    """An explicit qc_cfg still applies a script check (Tamil default here)."""
+    """An explicit qc_cfg still applies a script check for the named script."""
     case = {
         "case_id": "c1",
         "attempts": [
@@ -305,7 +346,8 @@ def test_qc_cfg_can_reenable_script_check(tmp_path):
     }
     out = tmp_path / "train.jsonl"
     summary = export_trials(
-        _report([case]), out, qc=True, qc_cfg={"script_drop": 0.5})
+        _report([case]), out, qc=True,
+        qc_cfg={"script_drop": 0.5, "script_range": (0x0B80, 0x0BFF)})
     assert summary.written == 0
     assert summary.qc_drops.get("low_script_purity", 0) == 1
 

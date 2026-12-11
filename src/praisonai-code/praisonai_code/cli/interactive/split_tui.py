@@ -32,7 +32,7 @@ from praisonai_code.cli.branding import get_logo, get_version
 @dataclass
 class SplitTUIConfig:
     """Configuration for the Split TUI application."""
-    model: str = "gpt-4o-mini"
+    model: str = "gpt-6-luna"
     show_logo: bool = True
     show_status_bar: bool = True
     session_id: Optional[str] = None
@@ -442,7 +442,7 @@ class SplitTUI:
 
 
 def start_split_tui(
-    model: str = "gpt-4o-mini",
+    model: str = "gpt-6-luna",
     show_logo: bool = True,
     **kwargs
 ) -> None:

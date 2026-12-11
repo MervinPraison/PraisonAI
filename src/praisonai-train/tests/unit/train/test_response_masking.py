@@ -184,3 +184,24 @@ def test_auto_stays_unmasked_for_an_unknown_template_without_crashing():
     use_mask = trainer_mod.resolve_mask_setting("auto", False, None, _flag)
     assert use_mask is False
     assert trainer_mod.decide_masking(use_mask, False, None) is False
+
+
+# A plain-text corpus (SFT on raw "text", no chat turns) has no assistant
+# marker, so `auto` masking would mask every label and unsloth stops with
+# "nothing to train on" (DGX smoke, 8 Dec 2026). `auto` means "mask if we
+# can", and here we cannot.
+QWEN = ("<|im_start|>user\n", "<|im_start|>assistant\n")
+
+
+def test_auto_does_not_mask_a_plain_text_corpus():
+    texts = ["The number 1 plus 1 is 2.", "The number 2 plus 2 is 4."]
+    assert trainer_mod.resolve_mask_setting("auto", False, QWEN, _flag, texts=texts) is False
+
+
+def test_auto_still_masks_chat_formatted_text():
+    texts = ["<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\nhello<|im_end|>"]
+    assert trainer_mod.resolve_mask_setting("auto", False, QWEN, _flag, texts=texts) is True
+
+
+def test_an_explicit_true_is_not_overridden_by_the_sample():
+    assert trainer_mod.resolve_mask_setting(True, False, QWEN, _flag, texts=["plain"]) is True

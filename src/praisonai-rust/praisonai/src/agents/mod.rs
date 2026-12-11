@@ -288,7 +288,7 @@ impl ImageConfig {
 pub struct ImageAgent {
     /// Agent name
     pub name: String,
-    /// LLM model (e.g., "dall-e-3", "dall-e-2")
+    /// Image generation model (e.g., "gpt-image-2.5-flare", "gpt-image-1.5")
     pub model: String,
     /// Image configuration
     pub config: ImageConfig,
@@ -300,7 +300,7 @@ impl Default for ImageAgent {
     fn default() -> Self {
         Self {
             name: "ImageAgent".to_string(),
-            model: "dall-e-3".to_string(),
+            model: "gpt-image-2.5-flare".to_string(),
             config: ImageConfig::default(),
             verbose: true,
         }
@@ -377,7 +377,9 @@ impl ImageAgentBuilder {
     pub fn build(self) -> Result<ImageAgent> {
         Ok(ImageAgent {
             name: self.name.unwrap_or_else(|| "ImageAgent".to_string()),
-            model: self.model.unwrap_or_else(|| "dall-e-3".to_string()),
+            model: self
+                .model
+                .unwrap_or_else(|| "gpt-image-2.5-flare".to_string()),
             config: self.config,
             verbose: self.verbose,
         })
@@ -790,7 +792,7 @@ impl Default for CodeAgent {
     fn default() -> Self {
         Self {
             name: "CodeAgent".to_string(),
-            model: "gpt-4o-mini".to_string(),
+            model: "gpt-6-luna".to_string(),
             config: CodeConfig::default(),
             instructions: None,
             verbose: true,
@@ -882,7 +884,7 @@ impl CodeAgentBuilder {
     pub fn build(self) -> Result<CodeAgent> {
         Ok(CodeAgent {
             name: self.name.unwrap_or_else(|| "CodeAgent".to_string()),
-            model: self.model.unwrap_or_else(|| "gpt-4o-mini".to_string()),
+            model: self.model.unwrap_or_else(|| "gpt-6-luna".to_string()),
             config: self.config,
             instructions: self.instructions,
             verbose: self.verbose,
@@ -945,7 +947,7 @@ impl VisionConfig {
 pub struct VisionAgent {
     /// Agent name
     pub name: String,
-    /// LLM model (e.g., "gpt-4o", "claude-3-5-sonnet")
+    /// LLM model (e.g., "gpt-6-luna", "claude-3-5-sonnet")
     pub model: String,
     /// Vision configuration
     pub config: VisionConfig,
@@ -957,7 +959,7 @@ impl Default for VisionAgent {
     fn default() -> Self {
         Self {
             name: "VisionAgent".to_string(),
-            model: "gpt-4o".to_string(),
+            model: "gpt-6-luna".to_string(),
             config: VisionConfig::default(),
             verbose: true,
         }
@@ -1023,7 +1025,7 @@ impl VisionAgentBuilder {
     pub fn build(self) -> Result<VisionAgent> {
         Ok(VisionAgent {
             name: self.name.unwrap_or_else(|| "VisionAgent".to_string()),
-            model: self.model.unwrap_or_else(|| "gpt-4o".to_string()),
+            model: self.model.unwrap_or_else(|| "gpt-6-luna".to_string()),
             config: self.config,
             verbose: self.verbose,
         })
@@ -1303,7 +1305,7 @@ impl RealtimeConfig {
 #[derive(Debug)]
 pub struct RealtimeAgent {
     name: String,
-    /// Model to use
+    /// Model to use (default: "gpt-realtime-2.1")
     pub model: String,
     /// Configuration
     pub config: RealtimeConfig,
@@ -1331,7 +1333,7 @@ impl Default for RealtimeAgent {
     fn default() -> Self {
         Self {
             name: "RealtimeAgent".to_string(),
-            model: "gpt-4o-realtime-preview".to_string(),
+            model: "gpt-realtime-2.1".to_string(),
             config: RealtimeConfig::default(),
             verbose: false,
         }
@@ -1376,7 +1378,7 @@ impl RealtimeAgentBuilder {
     pub fn build(self) -> Result<RealtimeAgent> {
         Ok(RealtimeAgent {
             name: self.name.unwrap_or_else(|| "RealtimeAgent".to_string()),
-            model: self.model.unwrap_or_else(|| "gpt-4o-realtime-preview".to_string()),
+            model: self.model.unwrap_or_else(|| "gpt-realtime-2.1".to_string()),
             config: self.config,
             verbose: self.verbose,
         })
@@ -1496,6 +1498,13 @@ mod tests {
     }
 
     #[test]
+    fn test_code_agent_default_model() {
+        assert_eq!(CodeAgent::default().model, "gpt-6-luna");
+        let built = CodeAgent::new().build().unwrap();
+        assert_eq!(built.model, "gpt-6-luna");
+    }
+
+    #[test]
     fn test_code_config_defaults() {
         let config = CodeConfig::default();
         assert!(config.sandbox);
@@ -1513,6 +1522,13 @@ mod tests {
 
         assert_eq!(agent.name(), "TestVision");
         assert_eq!(agent.model, "gpt-4o");
+    }
+
+    #[test]
+    fn test_vision_agent_default_model() {
+        assert_eq!(VisionAgent::default().model, "gpt-6-luna");
+        let built = VisionAgent::new().build().unwrap();
+        assert_eq!(built.model, "gpt-6-luna");
     }
 
     #[test]
@@ -1585,6 +1601,15 @@ mod tests {
     }
 
     #[test]
+    fn test_image_agent_defaults() {
+        let default_agent = ImageAgent::default();
+        assert_eq!(default_agent.model, "gpt-image-2.5-flare");
+
+        let built_agent = ImageAgent::new().build().unwrap();
+        assert_eq!(built_agent.model, "gpt-image-2.5-flare");
+    }
+
+    #[test]
     fn test_realtime_agent_builder() {
         let agent = RealtimeAgent::new()
             .name("VoiceAssistant")
@@ -1593,7 +1618,14 @@ mod tests {
             .unwrap();
 
         assert_eq!(agent.name(), "VoiceAssistant");
+        assert_eq!(agent.model, "gpt-realtime-2.1");
         assert_eq!(agent.config.voice, "nova");
+    }
+
+    #[test]
+    fn test_realtime_agent_defaults() {
+        let default_agent = RealtimeAgent::default();
+        assert_eq!(default_agent.model, "gpt-realtime-2.1");
     }
 
     #[test]

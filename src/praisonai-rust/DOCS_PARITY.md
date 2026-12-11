@@ -82,7 +82,7 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | ✅ Tracing | 8 | 1 | 310 |
 | ✅ Vector Store | 2 | 1 | 222 |
 | ✅ Video | 5 | 1 | 60 |
-| ✅ Vision | 3 | 1 | 65 |
+| ✅ Vision | 3 | 1 | 66 |
 | ✅ Web | 5 | 2 | 185 |
 | ✅ Workflows | 5 | 1 | 69 |
 

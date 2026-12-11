@@ -287,12 +287,8 @@ class TestFileTracker:
 class TestKnowledgeIndex:
     """Tests for Knowledge.index() method.
 
-    The methods that actually index embed every chunk through the configured
-    provider — a real network call. Unmarked, `pytest tests/unit` issued live
-    embedding requests and failed on any key lacking access to the default
-    model, so those carry the repo's ``live`` marker (tests/conftest.py) and
-    skip unless PRAISONAI_LIVE_TESTS=1. The deterministic API-contract check
-    below only inspects the class and stays in the default suite.
+    Embeddings come from the offline stub in this directory's conftest, and
+    each test runs in its own directory, so these run in the default suite.
     """
     
     def test_knowledge_has_index_method(self):
@@ -301,8 +297,7 @@ class TestKnowledgeIndex:
         
         assert hasattr(Knowledge, "index")
     
-    @pytest.mark.live
-    def test_index_returns_result(self):
+    def test_index_returns_result(self, knowledge_dependencies):
         """Knowledge.index() should return IndexResult."""
         from praisonaiagents.knowledge import Knowledge
         from praisonaiagents.knowledge.indexing import IndexResult
@@ -313,13 +308,12 @@ class TestKnowledgeIndex:
                 f.write("Test content for indexing")
             
             knowledge = Knowledge()
-            result = knowledge.index(tmpdir)
+            result = knowledge.index(tmpdir, user_id="test_user")
             
             assert isinstance(result, IndexResult)
             assert result.files_indexed >= 1
     
-    @pytest.mark.live
-    def test_incremental_index(self):
+    def test_incremental_index(self, knowledge_dependencies):
         """Knowledge.index() should support incremental indexing."""
         from praisonaiagents.knowledge import Knowledge
         
@@ -331,11 +325,11 @@ class TestKnowledgeIndex:
             knowledge = Knowledge()
             
             # First index
-            result1 = knowledge.index(tmpdir, incremental=True)
+            result1 = knowledge.index(tmpdir, user_id="test_user", incremental=True)
             assert result1.files_indexed == 1
             
             # Second index (no changes)
-            result2 = knowledge.index(tmpdir, incremental=True)
+            result2 = knowledge.index(tmpdir, user_id="test_user", incremental=True)
             assert result2.files_indexed == 0
             assert result2.files_skipped == 1
             
@@ -344,12 +338,11 @@ class TestKnowledgeIndex:
                 f.write("New content")
             
             # Third index (one new file)
-            result3 = knowledge.index(tmpdir, incremental=True)
+            result3 = knowledge.index(tmpdir, user_id="test_user", incremental=True)
             assert result3.files_indexed == 1
             assert result3.files_skipped == 1
     
-    @pytest.mark.live
-    def test_index_respects_ignore_patterns(self):
+    def test_index_respects_ignore_patterns(self, knowledge_dependencies):
         """Knowledge.index() should respect exclude_glob patterns."""
         from praisonaiagents.knowledge import Knowledge
         
@@ -374,8 +367,7 @@ class TestKnowledgeIndex:
             # Should only index main.txt (*.log files excluded)
             assert result.files_indexed == 1
     
-    @pytest.mark.live
-    def test_index_with_include_exclude_globs(self):
+    def test_index_with_include_exclude_globs(self, knowledge_dependencies):
         """Knowledge.index() should support include/exclude globs."""
         from praisonaiagents.knowledge import Knowledge
         
@@ -410,8 +402,7 @@ class TestKnowledgeIndex:
             )
             assert result.files_indexed == 1
     
-    @pytest.mark.live
-    def test_get_corpus_stats(self):
+    def test_get_corpus_stats(self, knowledge_dependencies):
         """Knowledge should provide corpus stats."""
         from praisonaiagents.knowledge import Knowledge
         from praisonaiagents.knowledge.indexing import CorpusStats

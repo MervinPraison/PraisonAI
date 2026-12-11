@@ -11,6 +11,8 @@ import re
 import platform
 from typing import Any, Dict, List, Optional, Callable, Iterable, Union
 from functools import wraps, partial
+from .mcp_utils import _MCPStartupError, list_all_tools
+from .mcp_schema_utils import tool_result_output
 
 logger = logging.getLogger(__name__)
 
@@ -138,8 +140,7 @@ class MCPToolRunner(threading.Thread):
                     await session.initialize()
                     
                     # Get tools
-                    tools_result = await session.list_tools()
-                    self.tools = tools_result.tools
+                    self.tools = await list_all_tools(session)
 
                     # Best-effort capability negotiation for resources and prompts.
                     # Servers that do not advertise these capabilities simply
@@ -390,31 +391,10 @@ class MCPToolRunner(threading.Thread):
             # CallToolResult with isError=True per the MCP spec. Surface it as a
             # structured error so retry/circuit-breaker/hook logic treats it as a
             # failure instead of a successful string result (issue #5319).
-            if getattr(result, 'isError', False):
-                if hasattr(result, 'content') and result.content:
-                    if hasattr(result.content[0], 'text'):
-                        error_text = result.content[0].text
-                    else:
-                        error_text = str(result.content[0])
-                else:
-                    error_text = str(result)
-                # Guarantee a non-empty error string: an isError result with an
-                # empty text block would otherwise yield {"error": ""}, which
-                # retry/circuit-breaker/hook logic can misread as a success
-                # (issue #5319).
-                if not error_text:
-                    error_text = f"MCP tool '{tool_name}' reported an error (isError=True)"
-                return {"error": error_text, "mcp_error": True}
+            processed_result = tool_result_output(tool_name, result)
+            if isinstance(processed_result, dict):
+                return processed_result
 
-            # Process result
-            if hasattr(result, 'content') and result.content:
-                if hasattr(result.content[0], 'text'):
-                    processed_result = result.content[0].text
-                else:
-                    processed_result = str(result.content[0])
-            else:
-                processed_result = str(result)
-            
             is_success = True
             return processed_result
             
@@ -903,7 +883,7 @@ class MCP:
             )
         if getattr(self.runner, "_init_error", None):
             self.runner.stop(timeout=1)
-            raise RuntimeError(
+            raise _MCPStartupError(
                 f"MCP initialization failed: {self.runner._init_error} "
                 f"(command={cmd!r} args={arguments!r})."
             )
@@ -1667,8 +1647,8 @@ class MCP:
     def _close_transport_clients(self, wait: bool = True) -> None:
         """Close SSE / HTTP-stream / WebSocket clients (best effort).
 
-        ``wait=False`` (finalizer path) schedules the WebSocket close instead of
-        waiting up to 5 s for it on the transport's event loop."""
+        ``wait=False`` (finalizer path) signals HTTP-stream and WebSocket
+        cleanup without waiting for their event loops."""
         # Shutdown SSE client if present
         if hasattr(self, 'sse_client') and self.sse_client is not None:
             try:
@@ -1683,6 +1663,8 @@ class MCP:
             try:
                 if hasattr(self.http_stream_client, 'shutdown'):
                     self.http_stream_client.shutdown()
+                elif not wait and hasattr(self.http_stream_client, '_force_cleanup'):
+                    self.http_stream_client._force_cleanup()
                 elif hasattr(self.http_stream_client, 'close'):
                     self.http_stream_client.close()
             except Exception:

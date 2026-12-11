@@ -47,6 +47,7 @@ export class MemoryCache extends BaseCache {
   private lists: Map<string, any[]> = new Map();
   private ttl?: number;
   private maxSize?: number;
+  private nextExpiry = Infinity;
 
   constructor(config: CacheConfig = {}) {
     super(config);
@@ -59,7 +60,7 @@ export class MemoryCache extends BaseCache {
     if (!entry) return undefined;
     
     // Check expiration
-    if (entry.expiresAt && Date.now() > entry.expiresAt) {
+    if (entry.expiresAt !== undefined && Date.now() > entry.expiresAt) {
       this.cache.delete(key);
       return undefined;
     }
@@ -67,7 +68,19 @@ export class MemoryCache extends BaseCache {
     return entry.value as T;
   }
 
+  private purgeExpired(now: number): void {
+    if (now <= this.nextExpiry) return;
+    this.nextExpiry = Infinity;
+    for (const [key, entry] of this.cache) {
+      if (entry.expiresAt === undefined) continue;
+      if (now > entry.expiresAt) this.cache.delete(key);
+      else this.nextExpiry = Math.min(this.nextExpiry, entry.expiresAt);
+    }
+  }
+
   async set<T = any>(key: string, value: T, ttl?: number): Promise<void> {
+    const now = Date.now();
+    if (this.maxSize && this.cache.size >= this.maxSize) this.purgeExpired(now);
     // Enforce max size
     if (this.maxSize && this.cache.size >= this.maxSize && !this.cache.has(key)) {
       // Remove oldest entry
@@ -78,11 +91,12 @@ export class MemoryCache extends BaseCache {
     const effectiveTtl = ttl ?? this.ttl;
     const entry: CacheEntry<T> = {
       value,
-      createdAt: Date.now(),
-      expiresAt: effectiveTtl ? Date.now() + effectiveTtl : undefined
+      createdAt: now,
+      expiresAt: effectiveTtl ? now + effectiveTtl : undefined
     };
-    
+
     this.cache.set(key, entry);
+    if (entry.expiresAt !== undefined) this.nextExpiry = Math.min(this.nextExpiry, entry.expiresAt);
   }
 
   async delete(key: string): Promise<boolean> {
@@ -95,12 +109,13 @@ export class MemoryCache extends BaseCache {
   async clear(): Promise<void> {
     this.cache.clear();
     this.lists.clear();
+    this.nextExpiry = Infinity;
   }
 
   async has(key: string): Promise<boolean> {
     const entry = this.cache.get(key);
     if (!entry) return false;
-    if (entry.expiresAt && Date.now() > entry.expiresAt) {
+    if (entry.expiresAt !== undefined && Date.now() > entry.expiresAt) {
       this.cache.delete(key);
       return false;
     }
@@ -108,10 +123,12 @@ export class MemoryCache extends BaseCache {
   }
 
   async keys(): Promise<string[]> {
+    this.purgeExpired(Date.now());
     return Array.from(this.cache.keys());
   }
 
   async size(): Promise<number> {
+    this.purgeExpired(Date.now());
     return this.cache.size;
   }
 

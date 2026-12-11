@@ -127,3 +127,75 @@ def test_cli_policy_kwargs_defaults_omit_bot_fields():
     kwargs = BotHandler._policy_kwargs(BotCapabilities())
     assert "allow_bots" not in kwargs
     assert "bot_loop_protection" not in kwargs
+
+
+def test_chain_budget_runs_through_the_adapter():
+    adapter = _FakeAdapter(
+        BotConfig(
+            allow_bots=True,
+            bot_loop_protection={"max_events_per_window": 100, "max_hops": 1},
+        )
+    )
+    a = BotUser(user_id="botA", is_bot=True)
+    b = BotUser(user_id="botB", is_bot=True)
+
+    assert adapter.bot_loop_allows(a, self_bot_id="me", conversation_id="room")
+    assert not adapter.bot_loop_allows(b, self_bot_id="me", conversation_id="room")
+
+
+def test_human_turn_resets_the_chain_through_the_adapter():
+    adapter = _FakeAdapter(
+        BotConfig(
+            allow_bots=True,
+            bot_loop_protection={"max_events_per_window": 100, "max_hops": 1},
+        )
+    )
+    a = BotUser(user_id="botA", is_bot=True)
+    b = BotUser(user_id="botB", is_bot=True)
+    human = BotUser(user_id="u1", is_bot=False)
+
+    assert adapter.bot_loop_allows(a, self_bot_id="me", conversation_id="room")
+    assert not adapter.bot_loop_allows(b, self_bot_id="me", conversation_id="room")
+
+    assert adapter.bot_loop_allows(human, self_bot_id="me", conversation_id="room")
+    assert adapter.bot_loop_allows(b, self_bot_id="me", conversation_id="room")
+
+
+def test_older_core_without_chain_budget_keeps_the_pair_budget():
+    """praisonai-bot may run against a core whose observe() has no conversation_id."""
+    from praisonaiagents.bots.silence import BotLoopGuard, BotLoopPolicy
+
+    adapter = _FakeAdapter(BotConfig(allow_bots=True))
+    inner = BotLoopGuard(BotLoopPolicy(max_events_per_window=2))
+
+    class _OldGuard:
+        def observe(self, *, self_bot_id, sender_bot_id, now=None):
+            return inner.observe(self_bot_id=self_bot_id, sender_bot_id=sender_bot_id, now=now)
+
+    adapter._bot_loop_guard = _OldGuard()
+    bot = BotUser(user_id="otherbot", is_bot=True)
+
+    verdicts = [
+        adapter.bot_loop_allows(bot, self_bot_id="me", conversation_id="room")
+        for _ in range(4)
+    ]
+
+    assert verdicts == [True, True, False, False]
+
+
+def test_older_core_without_note_human_allows_human_turns():
+    """A missing note_human must not raise AttributeError on a human turn."""
+
+    class _OldGuard:
+        def observe(self, *, self_bot_id, sender_bot_id, now=None):
+            return True
+
+    adapter = _FakeAdapter(BotConfig(allow_bots=True))
+    adapter._bot_loop_guard = _OldGuard()
+    human = BotUser(user_id="u1", is_bot=False)
+
+    assert not hasattr(adapter._bot_loop_guard, "note_human")
+    assert (
+        adapter.bot_loop_allows(human, self_bot_id="me", conversation_id="room")
+        is True
+    )

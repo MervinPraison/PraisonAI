@@ -28,7 +28,7 @@ class TestTUIConfig:
         from praisonai.cli.interactive.tui_app import TUIConfig
         
         config = TUIConfig()
-        assert config.model == "gpt-4o-mini"
+        assert config.model == "gpt-6-luna"
         assert config.show_logo is True
         assert config.show_tips is True
         assert config.show_status_bar is True
@@ -253,7 +253,7 @@ class TestPraisonTUI:
         result = tui._handle_command("/model")
         assert result is True
         assert len(tui.messages) == 1
-        assert "gpt-4o-mini" in tui.messages[0].content
+        assert "gpt-6-luna" in tui.messages[0].content
     
     def test_handle_command_model_change(self):
         """Test handling model command (change)."""

@@ -10,6 +10,7 @@ import asyncio
 from typing import List, Dict, Any, Optional, Union
 from praisonaiagents._logging import get_logger
 from ..memory.protocols import AsyncMemoryProtocol
+from .memory_mixin import _memory_write_metadata
 
 logger = get_logger(__name__)
 
@@ -46,6 +47,7 @@ class AsyncMemoryMixin:
             logger.debug("No memory configured for async storage")
             return None
             
+        metadata = _memory_write_metadata(getattr(self, "_memory_config", None), metadata)
         # Check if memory adapter supports async operations
         if isinstance(self._memory_instance, AsyncMemoryProtocol):
             try:

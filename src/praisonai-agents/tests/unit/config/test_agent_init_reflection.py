@@ -9,14 +9,14 @@ from praisonaiagents.config.feature_configs import ReflectionConfig
 
 ATTRS = ("self_reflect", "min_reflect", "max_reflect", "reflect_llm", "reflect_prompt")
 EXPECTED = [
-    (None, (False, 1, 3, "gpt-4o-mini", None)),
-    (False, (False, 1, 3, "gpt-4o-mini", None)),
-    (True, (True, 1, 3, "gpt-4o-mini", None)),
+    (None, (False, 1, 3, "gpt-6-luna", None)),
+    (False, (False, 1, 3, "gpt-6-luna", None)),
+    (True, (True, 1, 3, "gpt-6-luna", None)),
     (ReflectionConfig(min_iterations=2, max_iterations=4, llm="gpt-4o", prompt="P"), (True, 2, 4, "gpt-4o", "P")),
-    ("minimal", (True, 1, 1, "gpt-4o-mini", None)),
-    ("standard", (True, 1, 3, "gpt-4o-mini", None)),
-    ("thorough", (True, 2, 5, "gpt-4o-mini", None)),
-    ({"max_iterations": 5}, (True, 1, 5, "gpt-4o-mini", None)),
+    ("minimal", (True, 1, 1, "gpt-6-luna", None)),
+    ("standard", (True, 1, 3, "gpt-6-luna", None)),
+    ("thorough", (True, 2, 5, "gpt-6-luna", None)),
+    ({"max_iterations": 5}, (True, 1, 5, "gpt-6-luna", None)),
 ]
 IDS = [repr(v)[:30] for v, _ in EXPECTED]
 

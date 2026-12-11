@@ -1042,9 +1042,9 @@ def _handle_model_command(self, console, args, session_state):
         # Show current model
         console.print(f"[cyan]Current model: {session_state['current_model']}[/cyan]")
         console.print("\n[dim]Available models (examples):[/dim]")
-        console.print("  • gpt-4o, gpt-4o-mini")
-        console.print("  • claude-3-5-sonnet, claude-3-haiku")
-        console.print("  • gemini-2.0-flash, gemini-1.5-pro")
+        console.print("  • gpt-6-luna, gpt-6.1-terra, gpt-4o, gpt-4o-mini")
+        console.print("  • claude-sonnet-5-5, claude-haiku-4-5-20251001")
+        console.print("  • gemini-3.8-flash, gemini-3.5-flash-lite")
         console.print("\n[dim]Usage: /model <model-name>[/dim]")
     else:
         # Change model

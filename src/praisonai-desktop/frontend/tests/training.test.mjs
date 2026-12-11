@@ -47,7 +47,7 @@ function installEventSource(w, streams) {
   };
 }
 
-async function boot({ status = { run: null, metrics: [] }, start, runs = { runs: [] } } = {}) {
+async function boot({ status = { run: null, metrics: [] }, start, runs = { runs: [] }, preflight } = {}) {
   const calls = [];
   const streams = [];
   const dom = new JSDOM(HTML, {
@@ -63,11 +63,14 @@ async function boot({ status = { run: null, metrics: [] }, start, runs = { runs:
           const reply = start || { ok: true, run: { id: 'run-1', state: 'pending', step: 0, total: 0, elapsed: 0 } };
           return { ok: reply.ok !== false, status: reply.status || 200, json: async () => reply };
         }
+        if (u.includes('/train/preflight') && preflight) {
+          return { ok: true, status: 200, json: async () => preflight };
+        }
         if (u.includes('/train/stop')) return { ok: true, status: 200, json: async () => ({ ok: true }) };
         if (u.includes('/train/status')) return { ok: true, status: 200, json: async () => status };
         if (u.includes('/train/runs')) return { ok: true, status: 200, json: async () => runs };
         const body =
-          u.includes('/settings') ? { model: 'gpt-4o-mini', theme: 'system', temperature: 0.7,
+          u.includes('/settings') ? { model: 'gpt-6-luna', theme: 'system', temperature: 0.7,
                                       approval_mode: 'ask', approval_timeout: 300 }
           : u.includes('/chats') ? { chats: [] }
           : u.includes('/update') ? { current: '0.1.0', checked: false, message: 'not configured' }
@@ -142,6 +145,27 @@ test('starting a run sends dataset as a list of sources, not a string', async ()
   assert.equal(cfg.dataset[0].split_type, 'train');
   assert.equal(cfg.model_name, 'unsloth/tiny');
   assert.equal(cfg.method, 'sft');
+});
+
+test('preflight problems are shown before Start and block it once', async () => {
+  const { doc, calls } = await boot({ preflight: {
+    ok: true, problems: ['PyTorch cannot see a CUDA GPU'],
+    warnings: ['Check the trainer runtime settings'] } });
+  click(doc.getElementById('viewTrain'));
+  await settle();
+  const submit = () => doc.getElementById('trainForm').dispatchEvent(
+    new doc.defaultView.Event('submit', { bubbles: true, cancelable: true }));
+  submit();
+  await settle();
+  assert.equal(posted(calls, '/train/preflight').length, 1);
+  assert.equal(posted(calls, '/train/start').length, 0, 'started despite a preflight problem');
+  assert.match(doc.getElementById('tError').textContent, /CUDA GPU/);
+  assert.match(doc.getElementById('tError').textContent, /runtime settings/);
+  assert.equal(doc.getElementById('tStart').disabled, false);
+  submit();                     // the same config again: the user chose to run anyway
+  await settle();
+  assert.equal(posted(calls, '/train/start').length, 1);
+  assert.equal(doc.getElementById('tError').textContent, 'Check the trainer runtime settings');
 });
 
 test('max steps of zero is omitted rather than sent as a zero cap', async () => {
@@ -451,6 +475,6 @@ test('an emptied remote python falls back to the default', async () => {
 test('every method the engine accepts is offered', async () => {
   const { doc } = await boot();
   const offered = [...doc.getElementById('tMethod').options].map((o) => o.value).sort();
-  assert.deepEqual(offered, ['cpo', 'cpt', 'dpo', 'grpo', 'kto', 'orpo', 'reward', 'sft'],
+  assert.deepEqual(offered, ['cpo', 'cpt', 'distill', 'dpo', 'grpo', 'kto', 'orpo', 'reward', 'rloo', 'sft'],
                    'the picker and the trainer registry disagree');
 });

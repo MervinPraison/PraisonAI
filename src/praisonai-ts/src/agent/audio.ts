@@ -365,7 +365,7 @@ export class AudioAgent {
         switch (this.config.provider) {
             case 'openai': {
                 const { openai } = await import('@ai-sdk/openai');
-                return openai.transcription('whisper-1');
+                return openai.transcription('gpt-transcribe');
             }
             case 'groq': {
                 // @ts-ignore - optional dependency

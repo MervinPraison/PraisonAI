@@ -10,6 +10,7 @@ from praisonaiagents._logging import get_logger
 from typing import Any, Deque, Dict, Literal, Optional, List, Tuple, Callable, Union, overload
 from ..main import display_error, TaskOutput
 from ..agent.agent import Agent
+from ..llm.model_providers import DEFAULT_MODEL
 from ..task.task import Task
 from ..process.process import Process
 from .protocols import SpawnAnnounceProtocol, SpawnedSubAgent, SubAgentCompletionEvent
@@ -1116,13 +1117,13 @@ class AgentTeam(SpawnAnnounceProtocol):
         )
         
         # Extract values from resolved planning config
-        _planning_llm = "gpt-4o-mini"
+        _planning_llm = DEFAULT_MODEL
         _auto_approve_plan = False
         _planning_tools = None
         _planning_reasoning = False
         if _planning_config is not None:
             if MultiAgentPlanningConfig and isinstance(_planning_config, MultiAgentPlanningConfig):
-                _planning_llm = _planning_config.llm or "gpt-4o-mini"
+                _planning_llm = _planning_config.llm or DEFAULT_MODEL
                 _auto_approve_plan = _planning_config.auto_approve
                 _planning_tools = _planning_config.tools
                 _planning_reasoning = _planning_config.reasoning
@@ -1180,7 +1181,15 @@ class AgentTeam(SpawnAnnounceProtocol):
             # Propagate autonomy config to agents that don't already have it
             if self._autonomy is not None and self._autonomy is not False:
                 if not agent.autonomy_enabled:
+                    retained_hooks = getattr(agent, "_verification_hooks", None)
                     agent._init_autonomy(self._autonomy)
+                    if retained_hooks:
+                        # Keep agent hooks first and run each shared instance once.
+                        hooks_by_identity = {
+                            id(hook): hook
+                            for hook in (*retained_hooks, *agent._verification_hooks)
+                        }
+                        agent._verification_hooks = list(hooks_by_identity.values())
 
         self.agents: List[Agent] = agents
         self.tasks: Dict[int, Task] = {}
@@ -1266,7 +1275,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         self.__stream_fanin_wired = False
         
         # Check for manager_llm in environment variable if not provided
-        self.manager_llm = manager_llm or os.getenv('OPENAI_MODEL_NAME', 'gpt-4o-mini')
+        self.manager_llm = manager_llm or os.getenv('OPENAI_MODEL_NAME', DEFAULT_MODEL)
         
         # Set logger level based on verbose
         if _verbose >= 5:
@@ -2867,7 +2876,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                 try:
                     agent = task.agent
                     agent_name = agent.display_name if agent else "Unknown"
-                    agent_model = getattr(agent, 'llm', 'gpt-4o-mini') if agent else "unknown"
+                    agent_model = getattr(agent, 'llm', DEFAULT_MODEL) if agent else "unknown"
                     idx = task_idx.get(task_id, 0)
                     
                     # Show agent task panel with model info

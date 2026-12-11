@@ -89,6 +89,10 @@ def is_hosted_only_model(model_name: str) -> bool:
     return False
 
 
+# Canonical default OpenAI model across core SDK entry points (Agent,
+# OpenAIClient, UnifiedLLMDispatcher, and internal auxiliary calls).
+DEFAULT_MODEL = "gpt-6-luna"
+
 # The small helper model used for internal auxiliary calls -- memory quality
 # scoring, context compaction, session titling, workflow routing. Historically
 # about a dozen sites resolved this from OPENAI_MODEL_NAME while about twenty
@@ -96,7 +100,7 @@ def is_hosted_only_model(model_name: str) -> bool:
 # else. That, not the endpoint, is what blocks running fully locally: litellm and
 # the openai SDK both honour OPENAI_BASE_URL, so those sites do reach a local
 # server -- and then ask it for a model no local server serves.
-DEFAULT_AUXILIARY_MODEL = "gpt-4o-mini"
+DEFAULT_AUXILIARY_MODEL = DEFAULT_MODEL
 
 
 def default_auxiliary_model(explicit: Optional[str] = None) -> str:

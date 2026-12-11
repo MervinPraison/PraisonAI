@@ -119,6 +119,7 @@ def schedule_add(
         schedule: When to run. Accepted formats:
             - "hourly", "daily"
             - "*/30m", "*/6h", "*/10s"  (interval)
+            - "every 5 minutes", "every 2 days"  (interval)
             - "cron:0 7 * * *"          (cron expression)
             - "at:2026-03-01T09:00:00"  (one-shot ISO timestamp)
             - "in 20 minutes"           (relative one-shot)
@@ -434,7 +435,7 @@ def schedule_update(
         changed = []
         if schedule:
             from ..scheduler.parser import parse_schedule
-            job.schedule = parse_schedule(schedule, tz=tz or None)
+            job.schedule = parse_schedule(schedule, tz=tz or job.schedule.tz)
             # A new cadence must be evaluated fresh: a stale ``last_run_at``
             # from the previous schedule would make an ``at:`` one-shot look
             # already-fired (never runs) and would offset ``every``/``cron``

@@ -40,6 +40,21 @@ _live_turns_lock = threading.Lock()
 _auto_memory_init_lock = threading.Lock()
 
 
+def _memory_write_metadata(config, metadata):
+    """Fill missing identity fields for the same scope used by memory recall."""
+    user_id = getattr(config, "user_id", None)
+    session_id = getattr(config, "session_id", None)
+    if not user_id and not session_id:
+        return metadata
+
+    scoped = dict(metadata or {})
+    if user_id:
+        scoped.setdefault("user_id", user_id)
+    if session_id:
+        scoped.setdefault("session_id", session_id)
+    return scoped
+
+
 def _register_live_turn(owned: list) -> None:
     with _live_turns_lock:
         _live_turn_owners[id(owned)] = owned
@@ -544,8 +559,11 @@ class MemoryMixin:
 
     def _async_db_hook(self, name: str) -> Optional[Callable[..., Awaitable[Any]]]:
         """Use adapter-provided async hooks without changing sync-only adapters."""
-        callback = getattr(self._db, f"a{name}", None)
-        return callback if inspect.iscoroutinefunction(callback) else None
+        for method in (f"a{name}", name):
+            callback = getattr(self._db, method, None)
+            if inspect.iscoroutinefunction(callback):
+                return callback
+        return None
 
     async def _ainit_db_session(self) -> None:
         """Await session reads when the adapter supplies an async callback."""
@@ -861,6 +879,19 @@ class MemoryMixin:
             except Exception as e:
                 logger.warning(f"Failed to persist message to session store: {e}")
 
+    def _async_db_message_hook(self, role, tool_calls, tool_call_id):
+        if role == "user":
+            return self._async_db_hook("on_user_message"), {}
+        if role == "tool":
+            return self._async_db_hook("on_tool_message"), {"tool_call_id": tool_call_id}
+        if role == "assistant":
+            if tool_calls:
+                callback = self._async_db_hook("on_assistant_message")
+                if callback is not None or hasattr(self._db, "on_assistant_message"):
+                    return callback, {"tool_calls": tool_calls}
+            return self._async_db_hook("on_agent_message"), {}
+        return None, {}
+
     async def _apersist_message(
         self,
         role: str,
@@ -868,17 +899,18 @@ class MemoryMixin:
         tool_calls=None,
         tool_call_id: Optional[str] = None,
     ):
-        """Async wrapper for :meth:`_persist_message`.
-
-        The default JSON session store performs a file-locked, blocking
-        read-modify-write to disk on every turn. Calling ``_persist_message``
-        directly from ``_achat_impl`` would stall the entire event loop (other
-        agents, streaming, background tasks) for the duration of that I/O on
-        every user/assistant/tool turn. Offloading to a worker thread — the
-        same treatment ``_persist_compaction_checkpoint`` already gets — keeps
-        ``achat()`` non-blocking as documented.
-        """
+        """Await native async writes and offload synchronous stores to a worker."""
         import asyncio
+        if self._db is not None and not self._is_ephemeral():
+            try:
+                callback, fields = self._async_db_message_hook(role, tool_calls, tool_call_id)
+                if callback is not None:
+                    await callback(self._session_id, content, **fields)
+                    return
+            except Exception as exc:
+                logger.warning(f"Failed to persist message to DB: {exc}")
+                return
+
         await asyncio.to_thread(
             self._persist_message, role, content, tool_calls, tool_call_id
         )
@@ -1100,19 +1132,10 @@ class MemoryMixin:
         if long_store is None and short_store is None:
             return
         text = f"User: {user_message}\nAssistant: {assistant_response}"
-        metadata = {"agent_id": getattr(self, "agent_id", getattr(self, "name", None))}
-        # Stamp the scoping identity so turn-start prefetch can find this record
-        # on a different Agent instance. Prefetch (_memory_prefetch_scope) sends
-        # user_id AND, when configured, a session_id metadata_filter; both are
-        # post-filtered against record metadata by Memory.search_long_term, so a
-        # turn missing either key is silently dropped on recall.
-        config = getattr(self, "_memory_config", None)
-        user_id = getattr(config, "user_id", None)
-        if user_id:
-            metadata["user_id"] = user_id
-        session_id = getattr(config, "session_id", None)
-        if session_id:
-            metadata["session_id"] = session_id
+        metadata = _memory_write_metadata(
+            getattr(self, "_memory_config", None),
+            {"agent_id": getattr(self, "agent_id", getattr(self, "name", None))},
+        )
 
         def _do_store():
             # Write each tier under its own guard. The two tiers are independent

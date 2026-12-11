@@ -8,6 +8,10 @@ from dataclasses import dataclass, field
 from typing import Optional, Any, Dict, List, Union
 
 
+_DEFAULT_TEXT_COMPLETION_MODEL = "gpt-5.6-terra"
+_OPENAI_TEXT_COMPLETION_MODEL = f"openai/{_DEFAULT_TEXT_COMPLETION_MODEL}"
+
+
 @dataclass
 class CompletionResult:
     """Result from completion operations."""
@@ -24,7 +28,7 @@ class CompletionResult:
 def chat_completion(
     messages: List[Dict[str, Any]],
     model: str = "gpt-4o-mini",
-    temperature: float = 1.0,
+    temperature: Optional[float] = 1.0,
     max_tokens: Optional[int] = None,
     tools: Optional[List[Dict[str, Any]]] = None,
     tool_choice: Optional[str] = None,
@@ -63,10 +67,11 @@ def chat_completion(
     call_kwargs = {
         'model': model,
         'messages': messages,
-        'temperature': temperature,
         'stream': stream,
         'timeout': timeout,
     }
+    if temperature is not None:
+        call_kwargs['temperature'] = temperature
     
     if max_tokens:
         call_kwargs['max_tokens'] = max_tokens
@@ -125,7 +130,7 @@ def chat_completion(
 async def achat_completion(
     messages: List[Dict[str, Any]],
     model: str = "gpt-4o-mini",
-    temperature: float = 1.0,
+    temperature: Optional[float] = 1.0,
     max_tokens: Optional[int] = None,
     tools: Optional[List[Dict[str, Any]]] = None,
     tool_choice: Optional[str] = None,
@@ -146,10 +151,11 @@ async def achat_completion(
     call_kwargs = {
         'model': model,
         'messages': messages,
-        'temperature': temperature,
         'stream': stream,
         'timeout': timeout,
     }
+    if temperature is not None:
+        call_kwargs['temperature'] = temperature
     
     if max_tokens:
         call_kwargs['max_tokens'] = max_tokens
@@ -205,9 +211,25 @@ async def achat_completion(
     )
 
 
+def _chat_text_completion_options(prompt, temperature, options):
+    # Older LiteLLM versions do not know this model's sampling capabilities.
+    # Pass temperature to OpenAI directly and disable reasoning by default so
+    # a small legacy token limit still leaves room for visible output.
+    extra_body = dict(options.pop("extra_body", None) or {})
+    extra_body.setdefault("temperature", temperature)
+    return {
+        "messages": [{"role": "user", "content": prompt}],
+        "model": _OPENAI_TEXT_COMPLETION_MODEL,
+        "temperature": None,
+        "reasoning_effort": "none",
+        **options,
+        "extra_body": extra_body,
+    }
+
+
 def text_completion(
     prompt: str,
-    model: str = "gpt-3.5-turbo-instruct",
+    model: str = _DEFAULT_TEXT_COMPLETION_MODEL,
     temperature: float = 1.0,
     max_tokens: Optional[int] = None,
     timeout: float = 600.0,
@@ -217,7 +239,7 @@ def text_completion(
     **kwargs
 ) -> CompletionResult:
     """
-    Create a text completion (legacy completions API).
+    Create a text completion. The default OpenAI model uses Chat Completions.
     
     Args:
         prompt: Text prompt
@@ -232,6 +254,12 @@ def text_completion(
     Returns:
         CompletionResult with response
     """
+    if model in (_DEFAULT_TEXT_COMPLETION_MODEL, _OPENAI_TEXT_COMPLETION_MODEL):
+        return chat_completion(
+            max_tokens=max_tokens, timeout=timeout, api_key=api_key, api_base=api_base,
+            metadata=metadata, **_chat_text_completion_options(prompt, temperature, kwargs),
+        )
+
     import litellm
     
     call_kwargs = {
@@ -278,7 +306,7 @@ def text_completion(
 
 async def atext_completion(
     prompt: str,
-    model: str = "gpt-3.5-turbo-instruct",
+    model: str = _DEFAULT_TEXT_COMPLETION_MODEL,
     temperature: float = 1.0,
     max_tokens: Optional[int] = None,
     timeout: float = 600.0,
@@ -292,6 +320,12 @@ async def atext_completion(
     
     See text_completion() for full documentation.
     """
+    if model in (_DEFAULT_TEXT_COMPLETION_MODEL, _OPENAI_TEXT_COMPLETION_MODEL):
+        return await achat_completion(
+            max_tokens=max_tokens, timeout=timeout, api_key=api_key, api_base=api_base,
+            metadata=metadata, **_chat_text_completion_options(prompt, temperature, kwargs),
+        )
+
     import litellm
     
     call_kwargs = {

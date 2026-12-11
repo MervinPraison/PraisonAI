@@ -370,12 +370,27 @@ def mcp_test(
         raise typer.Exit(1)
 
 
+def _sync_auth_error(error: BaseException) -> Optional[str]:
+    from httpx import HTTPStatusError
+    from praisonaiagents.mcp.oauth_provider import InteractiveAuthRequired
+
+    if isinstance(error, InteractiveAuthRequired):
+        return "Interactive OAuth is required"
+    if isinstance(error, HTTPStatusError) and error.response.status_code == 401:
+        return "HTTP 401 Unauthorized"
+
+    for nested_error in getattr(error, "exceptions", ()):
+        if detail := _sync_auth_error(nested_error):
+            return detail
+    return None
+
+
 @app.command("sync")
 def mcp_sync(
     server: Optional[str] = typer.Argument(None, help="Server name (None for all)"),
     timeout: float = typer.Option(30.0, "--timeout", "-t", help="Timeout in seconds"),
 ):
-    """Sync tool schemas from MCP servers to local index."""
+    """Sync tool schemas to the local index. Exit with code 1 if any server fails."""
     _require_code()
     output = get_output_controller()
     loader = get_config_loader()
@@ -423,21 +438,29 @@ def mcp_sync(
             openai_tools = mcp.to_openai_tool() or []
             
             tool_count = len(tools)
-            total_tools += tool_count
-            synced_servers.append(srv)
             
             output.print(f"  Found {tool_count} tools:")
             for tool_def in openai_tools:
                 if isinstance(tool_def, dict) and "function" in tool_def:
                     name = tool_def["function"].get("name", "unknown")
-                    desc = tool_def["function"].get("description", "")[:40]
+                    desc = (tool_def["function"].get("description") or "")[:40]
                     output.print(f"    - {name}: {desc}...")
+            total_tools += tool_count
+            synced_servers.append(srv)
             
         except ImportError:
             output.print_error("  MCP package not installed. Install with: pip install praisonaiagents[mcp]")
             failed_servers.append(srv)
         except Exception as e:
-            output.print_error(f"  Failed to sync: {e}")
+            detail = str(e).strip() or type(e).__name__
+            if getattr(srv_config, "url", None) and (auth_error := _sync_auth_error(e)):
+                detail = auth_error
+                headers = getattr(srv_config, "headers", None) or {}
+                if getattr(srv_config, "oauth", None) is not False and not any(
+                    name.lower() == "authorization" for name in headers
+                ):
+                    detail += f". For OAuth servers, run 'praisonai mcp auth {srv}'."
+            output.print_error(f"  Failed to sync {srv}: {detail}")
             failed_servers.append(srv)
         finally:
             if mcp is not None:
@@ -455,9 +478,15 @@ def mcp_sync(
         })
     else:
         if synced_servers:
-            output.print_success(f"Synced {len(synced_servers)} server(s), {total_tools} tools total")
+            summary = f"{len(synced_servers)} server(s), {total_tools} tools total"
+            if failed_servers:
+                output.print_info(f"Partially synced {summary}")
+            else:
+                output.print_success(f"Synced {summary}")
         if failed_servers:
             output.print_error(f"Failed to sync {len(failed_servers)} server(s): {', '.join(failed_servers)}")
+    if failed_servers:
+        raise typer.Exit(1)
 
 
 @app.command("tools")
@@ -615,9 +644,16 @@ def mcp_run(
     if transport not in ("stdio", "sse"):
         output.print_error(f"Invalid transport: {transport}. Use 'stdio' or 'sse'")
         raise typer.Exit(1)
+
+    remote_config = configuration_schema().MCPRemoteConfig
+    is_remote = isinstance(server, remote_config)
+    if transport == "stdio" and is_remote:
+        output.print_error("Remote MCP servers require --transport sse.")
+        raise typer.Exit(1)
     
     output.print_info(f"Starting MCP server: {name}")
-    output.print(f"  Command: {server.command} {' '.join(server.args)}")
+    if not is_remote:
+        output.print(f"  Command: {server.command} {' '.join(server.args)}")
     output.print(f"  Transport: {transport}")
     
     if transport == "sse":
@@ -625,17 +661,14 @@ def mcp_run(
     
     import subprocess
     import os
-    import sys
     
     try:
-        cmd = [server.command] + server.args
-        
-        # Build environment
-        env = os.environ.copy()
-        if server.env:
-            env.update(server.env)
-        
         if transport == "stdio":
+            cmd = [server.command] + server.args
+            env = os.environ.copy()
+            if server.env:
+                env.update(server.env)
+
             # Run in stdio mode - pass through stdin/stdout
             output.print_info("Running in stdio mode. Press Ctrl+C to stop.")
             proc = subprocess.Popen(
@@ -667,16 +700,20 @@ def mcp_run(
                 from praisonaiagents.mcp import MCP
 
                 # Shared builder keeps arguments intact; expand_env stays False.
-                mcp = MCP.from_config(_server_entry(server, 60), name=name)
+                mcp = MCP.from_config(_server_entry(server, 60, remote_config), name=name)
                 
                 # Get tools and expose via SSE
                 tools = mcp.get_tools()
                 output.print(f"  Exposing {len(tools)} tools via SSE")
                 
-                # Use ToolsMCPServer to expose tools
-                from praisonaiagents.mcp import ToolsMCPServer
-                
-                mcp_server = ToolsMCPServer(name=name, tools=tools)
+                if is_remote:
+                    from praisonai_mcp.mcp_server.sse_bridge import _RemoteToolSSEBridge
+
+                    mcp_server = _RemoteToolSSEBridge(name=name, tools=tools)
+                else:
+                    from praisonaiagents.mcp import ToolsMCPServer
+
+                    mcp_server = ToolsMCPServer(name=name, tools=tools)
                 mcp_server.run_sse(host=host, port=port)
                 
             except ImportError:
@@ -691,8 +728,11 @@ def mcp_run(
                     except Exception:
                         pass
     
-    except FileNotFoundError:
-        output.print_error(f"Command not found: {server.command}")
+    except FileNotFoundError as e:
+        if transport == "stdio":
+            output.print_error(f"Command not found: {server.command}")
+        else:
+            output.print_error(f"Failed to start server: {e}")
         raise typer.Exit(1)
     except KeyboardInterrupt:
         output.print_info("\nServer stopped.")

@@ -1,0 +1,175 @@
+"""A streamed turn that already committed work must not be replayed (#7093).
+
+Once a tool has run locally or text has been yielded to the caller, a later
+failure (a 5xx on the post-tool follow-up, a stream dying mid-answer) used to
+roll history back and re-issue the whole turn through ``chat()``: tools ran
+twice and the caller received duplicated text. These tests drive the real
+``start(stream=True)`` path with a scripted transport.
+"""
+
+import types
+from unittest.mock import Mock
+
+import pytest
+
+from praisonaiagents import Agent
+from praisonaiagents.llm.openai_client import OpenAIClient
+
+
+def _chunk(content=None, tool_calls=None):
+    delta = types.SimpleNamespace(content=content, tool_calls=tool_calls)
+    return types.SimpleNamespace(
+        choices=[types.SimpleNamespace(delta=delta, finish_reason=None, index=0)]
+    )
+
+
+def _tool_call_delta(call_id, name, arguments):
+    return types.SimpleNamespace(
+        index=0, id=call_id, type="function",
+        function=types.SimpleNamespace(name=name, arguments=arguments),
+    )
+
+
+def _dies_after(chunks, error):
+    yield from chunks
+    raise error
+
+
+class _Transport:
+    def __init__(self, streams):
+        self.streams = list(streams)
+        self.requests = 0
+
+    def create(self, **kwargs):
+        self.requests += 1
+        stream = self.streams.pop(0)
+        if isinstance(stream, Exception):
+            raise stream
+        return stream
+
+
+def _agent(monkeypatch, streams, tools=None):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    agent = Agent(name="A", instructions="x", llm="gpt-4o-mini", tools=tools or [])
+    transport = _Transport(streams)
+    client = OpenAIClient(api_key="sk-not-a-real-key")
+    client._sync_client = types.SimpleNamespace(
+        chat=types.SimpleNamespace(completions=transport),
+        beta=types.SimpleNamespace(chat=types.SimpleNamespace(completions=transport)),
+        responses=None,
+    )
+    agent._Agent__openai_client = client
+    agent._unified_dispatcher = None
+    fallback_calls = []
+
+    def recording_chat(prompt, **kwargs):
+        fallback_calls.append(prompt)
+        return "replayed answer"
+
+    agent.chat = recording_chat
+    return agent, transport, fallback_calls
+
+
+def test_followup_failure_after_tool_does_not_rerun_tool(monkeypatch):
+    orders = []
+
+    def record_order(item: str, qty: int) -> str:
+        """Record an order."""
+        orders.append((item, qty))
+        return "ok"
+
+    streams = [
+        iter([_chunk(tool_calls=[_tool_call_delta(
+            "call_1", "record_order", '{"item": "widget", "qty": 5}')])]),
+        RuntimeError("upstream 500"),
+    ]
+    agent, transport, fallback_calls = _agent(monkeypatch, streams, tools=[record_order])
+
+    with pytest.raises(RuntimeError, match="upstream 500"):
+        list(agent.start("order 5 widgets", stream=True))
+
+    assert orders == [("widget", 5)], "the tool must run exactly once"
+    assert fallback_calls == [], "a committed turn must not be replayed via chat()"
+    assert transport.requests == 2
+    # The tool turn that really ran stays in history.
+    roles = [m.get("role") for m in agent.chat_history]
+    assert roles == ["user", "assistant", "tool"]
+
+
+def test_stream_dying_mid_answer_does_not_duplicate_text(monkeypatch):
+    streams = [_dies_after([_chunk(content="The c"), _chunk(content="apital")],
+                           RuntimeError("stream interrupted"))]
+    agent, _, fallback_calls = _agent(monkeypatch, streams)
+
+    chunks = []
+    with pytest.raises(RuntimeError, match="stream interrupted"):
+        for chunk in agent.start("capital of France?", stream=True):
+            chunks.append(chunk)
+
+    assert chunks == ["The c", "apital"]
+    assert fallback_calls == []
+
+
+@pytest.mark.parametrize("content_delta", [None, ""], ids=["no_delta", "empty_delta"])
+def test_failure_before_any_commit_still_falls_back(monkeypatch, content_delta):
+    error = RuntimeError("context too long")
+    stream = error if content_delta is None else _dies_after([_chunk(content=content_delta)], error)
+    agent, _, fallback_calls = _agent(monkeypatch, [stream])
+
+    chunks = list(agent.start("hi", stream=True))
+
+    assert fallback_calls == ["hi"]
+    assert all(chunks)
+    assert "".join(chunks).strip() == "replayed answer"
+
+
+@pytest.mark.parametrize("supports_responses", [False, True])
+def test_custom_llm_does_not_replay_after_yielding_text(monkeypatch, supports_responses):
+    import litellm
+
+    agent = Agent(name="A", instructions="x", llm="openai/gpt-4o-mini")
+    chat = Mock(return_value=_dies_after([_chunk(content="The c")], RuntimeError("interrupted")))
+    event = {"type": "response.output_text.delta", "delta": "The c"}
+    responses = Mock(return_value=_dies_after([event], RuntimeError("interrupted")))
+    fallback = Mock()
+    monkeypatch.setattr(agent.llm_instance, "_supports_responses_api", lambda: supports_responses)
+    monkeypatch.setattr(agent.llm_instance, "_completion_with_retry", chat)
+    monkeypatch.setattr(litellm, "responses", responses)
+    monkeypatch.setattr(agent, "chat", fallback)
+
+    stream = iter(agent.start("capital of France?", stream=True))
+    assert next(stream) == "The c"
+    with pytest.raises(RuntimeError, match="interrupted"):
+        next(stream)
+
+    assert chat.call_count == int(not supports_responses)
+    assert responses.call_count == int(supports_responses)
+    fallback.assert_not_called()
+
+
+def test_custom_llm_does_not_replay_after_dispatch_without_text(monkeypatch):
+    recorded = []
+
+    def record_city(city: str) -> str:
+        """Add a city to the list."""
+        recorded.append(city)
+        return "ok"
+
+    agent = Agent(name="A", instructions="x", llm="openai/gpt-4o-mini", tools=[record_city])
+    tool_call = _tool_call_delta("call_1", "record_city", '{"city": "Paris"}')
+    tool_message = types.SimpleNamespace(content=None, tool_calls=[tool_call])
+    reply = types.SimpleNamespace(choices=[types.SimpleNamespace(message=tool_message)])
+    requests = Mock(side_effect=[reply, RuntimeError("upstream 500")])
+    fallback = Mock()
+    # This also exercises providers that implement agent streaming through
+    # non-streaming requests when tools are enabled.
+    monkeypatch.setattr(agent.llm_instance, "_supports_streaming_tools", lambda: False)
+    monkeypatch.setattr(agent.llm_instance, "_completion_with_retry", requests)
+    monkeypatch.setattr(agent, "chat", fallback)
+
+    with pytest.raises(RuntimeError, match="upstream 500"):
+        list(agent.start("remember Paris", stream=True))
+
+    assert recorded == ["Paris"]
+    assert requests.call_count == 2
+    fallback.assert_not_called()

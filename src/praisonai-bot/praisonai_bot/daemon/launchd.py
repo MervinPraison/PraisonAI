@@ -8,9 +8,7 @@ from __future__ import annotations
 
 import logging
 import os
-import shutil
 import subprocess
-import sys
 from typing import Any, Dict
 
 logger = logging.getLogger(__name__)
@@ -35,9 +33,9 @@ def _log_dir() -> str:
 
 def _generate_plist(config_path: str) -> str:
     """Generate a launchd plist XML for the bot."""
-    python = shutil.which("python3") or shutil.which("python") or sys.executable
     from xml.sax.saxutils import escape
-    from . import service_config_path
+    from . import service_config_path, service_python
+    python = service_python()
     abs_config = service_config_path(config_path)
     working_dir = escape(os.path.dirname(abs_config) or os.getcwd())
     log_dir = escape(_log_dir())
@@ -100,6 +98,10 @@ def _generate_plist(config_path: str) -> str:
 
 def install(config_path: str = "bot.yaml", **kwargs: Any) -> Dict[str, Any]:
     """Install the launchd agent."""
+    from . import check_service_python
+    error = check_service_python(config_path)
+    if error:
+        return {"ok": False, "error": error}
     la_dir = _launch_agents_dir()
     os.makedirs(la_dir, exist_ok=True)
 

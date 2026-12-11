@@ -282,6 +282,9 @@ class FileSystemArtifactStore:
                 
                 # Split into lines and prepend
                 chunk_lines = chunk.split("\n")
+                if position + read_size == file_size and chunk_lines[-1] == "":
+                    # The final newline terminates a line; it does not add one.
+                    chunk_lines.pop()
                 if found_lines:
                     # Merge with previous chunk
                     chunk_lines[-1] += found_lines[0]

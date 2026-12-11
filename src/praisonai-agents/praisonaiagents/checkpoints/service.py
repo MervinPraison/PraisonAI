@@ -93,7 +93,9 @@ class CheckpointService:
             workspace_dir: Directory to track
             storage_dir: Where to store checkpoint data
             enabled: Whether checkpoints are enabled
-            auto_checkpoint: Auto-checkpoint before file modifications
+            auto_checkpoint: Advisory flag stored on ``config`` for the host.
+                The service never saves on its own, and Agent does not call it;
+                await ``save(message)`` before file modifications to checkpoint them.
             max_checkpoints: Maximum checkpoints kept in the in-memory view
                 (``get_checkpoint``) and searched by ``restore(step=...)``.
                 The shadow git repo retains every commit, so this does not

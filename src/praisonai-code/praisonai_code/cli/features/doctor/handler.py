@@ -276,7 +276,7 @@ class DoctorHandler(CommandHandler):
         """Build DoctorConfig from parsed arguments."""
         return DoctorConfig(
             deep=args.deep,
-            timeout=args.timeout if args.deep else min(args.timeout, 10.0),
+            timeout=args.timeout,
             strict=args.strict,
             quiet=args.quiet,
             no_color=args.no_color,

@@ -447,7 +447,8 @@ async def test_active_turn_finishing_while_disconnected_persists_final_and_runs_
     original_session = gw.get_session(sid)
     assert original_session is not None
 
-    await gw._handle_client_message("c-1", {"type": "message", "content": "first turn"})
+    request = {"type": "message", "content": "first turn", "request_id": "turn-1"}
+    await gw._handle_client_message("c-1", dict(request))
     await asyncio.wait_for(agent.first_turn_paused.wait(), timeout=2.0)
     deadline = asyncio.get_running_loop().time() + 2.0
     while sum(1 for f in ws1.sent if _extract_token(f) is not None) < 3:
@@ -493,6 +494,15 @@ async def test_active_turn_finishing_while_disconnected_persists_final_and_runs_
     ]
     assert replayed_tokens == ["tok-4"]
     assert replayed_finals == ["answer:first turn"]
+
+    await gw._handle_client_message("c-2", dict(request))
+    assert ws2.sent[-1]["request_id"] == "turn-1"
+    assert ws2.sent[-1]["replayed"] is True
+    assert ws2.sent[-1]["content"] == "answer:first turn"
+    assert agent.calls == ["first turn"]
+
+    await gw._handle_client_message("c-2", {**request, "content": "different"})
+    assert ws2.sent[-1]["reason"] == "request-conflict"
 
     await gw._handle_client_message("c-2", {"type": "message", "content": "second turn"})
     deadline = asyncio.get_running_loop().time() + 2.0

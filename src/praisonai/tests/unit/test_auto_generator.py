@@ -361,6 +361,48 @@ class TestAutoGeneratorLiteLLMFallback:
         exc.response = Mock(headers={"retry-after": "garbage"})
         assert _auto_mod._retry_after_seconds(exc) is None
 
+        exc.response = Mock(headers={"retry-after": "120"})
+        assert _auto_mod._retry_after_seconds(exc) == _auto_mod._LLM_RETRY_MAX_DELAY
+
+    def test_litellm_retry_honours_retry_after_header(self):
+        class RateLimitError(Exception):
+            status_code = 429
+
+        exc = RateLimitError("rate limited")
+        exc.response = Mock(headers={"retry-after": "7"})
+        mock_response = Mock()
+        mock_response.choices = [Mock(message=Mock(content="{}"))]
+
+        with patch.object(_auto_mod, 'is_available', side_effect=lambda x: x == "litellm"), \
+                patch.object(_auto_mod, '_get_litellm') as mock_litellm, \
+                patch.object(_auto_mod.asyncio, 'sleep') as mock_sleep:
+            mock_sleep.return_value = None
+            mock_litellm.return_value.completion.side_effect = [exc, mock_response]
+            generator = AutoGenerator(topic="Test topic", framework="praisonai")
+            generator._structured_completion(response_model=DummyModel, messages=[])
+
+            assert mock_litellm.return_value.completion.call_count == 2
+            mock_sleep.assert_called_once_with(7.0)
+
+    @pytest.mark.parametrize("status, retryable", [
+        (408, True), (429, True), (500, True), (502, True), (503, True),
+        (504, True), (520, True), (522, True), (529, True),
+        (400, False), (401, False), (403, False), (404, False), (413, False),
+        (422, False),
+    ])
+    def test_transient_classification_uses_core(self, status, retryable):
+        class ProviderError(Exception):
+            pass
+
+        exc = ProviderError("provider error")
+        exc.status_code = status
+        assert _auto_mod._is_transient_llm_error(exc) is retryable
+
+    def test_network_errors_are_transient(self):
+        assert _auto_mod._is_transient_llm_error(TimeoutError("timed out"))
+        assert _auto_mod._is_transient_llm_error(ConnectionError("reset"))
+        assert not _auto_mod._is_transient_llm_error(ValueError("bad schema"))
+
 
     def test_falls_back_to_openai_when_litellm_unavailable(self):
 

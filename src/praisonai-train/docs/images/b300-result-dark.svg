@@ -1,0 +1,119 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 376" width="760" height="376" role="img" aria-label="On one Nvidia B300, fine-tuned Qwen 4 missed 0 of 129 urgent tickets, against 19 for plain Qwen 4, and raised fewer false alarms.">
+<style>.bgr{fill:#0d1117}
+.eb{font:500 12px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#9198a1;letter-spacing:.1em}
+.ebA{font:600 12px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#e0b25a;letter-spacing:.1em}
+.h1{font:650 22px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;fill:#e6edf3}
+.h2{font:600 16px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;fill:#e6edf3}
+.tx{font:500 14.5px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;fill:#c9d1d9}
+.sm{font:400 13.5px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;fill:#9198a1}
+.mono{font:500 13.5px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#e6edf3}
+.pill{fill:#161b22;stroke:#3d444d;stroke-width:1.2}
+.pillHi{fill:#2d2716;stroke:#e0b25a;stroke-width:1.4}
+.card{fill:#161b22;stroke:#e6edf3;stroke-width:1.5}
+.soft{fill:#1c2128;stroke:#3d444d;stroke-width:1.1}
+.dash{fill:none;stroke:#e0b25a;stroke-width:1.5;stroke-dasharray:6 6}
+.wire{fill:none;stroke:#3d444d;stroke-width:1.5}
+.wireBack{fill:none;stroke:#e38d7f;stroke-width:1.7;stroke-dasharray:5 4}
+.wireHi{fill:none;stroke:#e0b25a;stroke-width:2.2}
+.wireOk{fill:none;stroke:#8fc39b;stroke-width:2}
+.wireIdle{fill:none;stroke:#3d444d;stroke-width:1.4;stroke-dasharray:3 4;opacity:.72}
+.life{fill:none;stroke:#3d444d;stroke-width:1.2;stroke-dasharray:4 4}
+.flow{fill:none;stroke:#e0b25a;stroke-width:1.9;stroke-dasharray:4 10;animation:flow 1.6s linear infinite}
+.flowR{fill:none;stroke:#e0b25a;stroke-width:1.9;stroke-dasharray:4 10;animation:flowR 1.6s linear infinite}
+.flowBi{fill:none;stroke:#e0b25a;stroke-width:1.9;stroke-dasharray:4 6;opacity:.75}
+.flowOk{fill:none;stroke:#8fc39b;stroke-width:1.9;stroke-dasharray:4 10;animation:flow 1.6s linear infinite}
+.flowOkR{fill:none;stroke:#8fc39b;stroke-width:1.9;stroke-dasharray:4 10;animation:flowR 1.6s linear infinite}
+.flowOkBi{fill:none;stroke:#8fc39b;stroke-width:1.9;stroke-dasharray:4 6;opacity:.78}
+.back{fill:none;stroke:#e38d7f;stroke-width:1.9;stroke-dasharray:6 6;animation:flow 1.6s linear infinite}
+.backR{fill:none;stroke:#e38d7f;stroke-width:1.9;stroke-dasharray:6 6;animation:flowR 1.6s linear infinite}
+.backBi{fill:none;stroke:#e38d7f;stroke-width:1.9;stroke-dasharray:5 5;opacity:.78}
+.box{fill:#161b22;stroke:#e6edf3;stroke-width:1.5}
+.boxHi{fill:#2d2716;stroke:#e0b25a;stroke-width:1.7}
+.boxBack{fill:#161b22;stroke:#e38d7f;stroke-width:1.7;stroke-dasharray:4 3}
+.boxOk{fill:#1f3326;stroke:#8fc39b;stroke-width:1.7}
+.boxWarn{fill:#3a2f1a;stroke:#e0b25a;stroke-width:1.7}
+.boxDanger{fill:#2c1618;stroke:#e38d7f;stroke-width:1.8}
+.boxIdle{fill:#1c2128;stroke:#3d444d;stroke-width:1.4;opacity:.85}
+.badgeOk{fill:#1f3326;stroke:#8fc39b;stroke-width:1.1}
+.badgeOkT{font:650 10.5px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#8fc39b;letter-spacing:.04em}
+.badgeWarn{fill:#3a2f1a;stroke:#e0b25a;stroke-width:1.1}
+.badgeWarnT{font:650 10.5px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#e0b25a;letter-spacing:.04em}
+.badgeDanger{fill:#2c1618;stroke:#e38d7f;stroke-width:1.1}
+.badgeDangerT{font:650 10.5px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#e38d7f;letter-spacing:.04em}
+.badgeIdle{fill:#1c2128;stroke:#3d444d;stroke-width:1.1}
+.badgeIdleT{font:650 10.5px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#9198a1;letter-spacing:.04em}
+.badgeAcc{fill:#3a2f1a;stroke:#e0b25a;stroke-width:1.1}
+.badgeAccT{font:650 10.5px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#e0b25a;letter-spacing:.04em}
+.node{fill:#161b22;stroke:#e6edf3;stroke-width:1.5}
+.nodeHi{fill:#2d2716;stroke:#e0b25a;stroke-width:1.7}
+.nodeBack{fill:#161b22;stroke:#e38d7f;stroke-width:1.7;stroke-dasharray:4 3}
+.orbit{fill:none;stroke:#3d444d;stroke-width:1.5}
+.orbitF{fill:none;stroke:#e0b25a;stroke-width:2.1;stroke-dasharray:3 12;animation:flow 1.8s linear infinite}
+.orbitFR{fill:none;stroke:#e0b25a;stroke-width:2.1;stroke-dasharray:3 12;animation:flowR 1.8s linear infinite}
+.ring{fill:none;stroke:#e6edf3;stroke-width:1.4}
+.ring.m{stroke-dasharray:7 6;stroke:#e0b25a;animation:flow 2.4s linear infinite}
+.inner{fill:#2d2716;stroke:#e0b25a;stroke-width:1.5}
+.lab{font:650 13.5px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#e6edf3;letter-spacing:.05em}
+.q{font:italic 400 13.5px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;fill:#9198a1}
+.p{font:500 12.5px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#e0b25a}
+.edgeTag{fill:#161b22;stroke:#3d444d;stroke-width:1.1}
+.noteBox{fill:#2d2716;stroke:#e0b25a;stroke-width:1.3;stroke-dasharray:4 3}
+.noteTx{font:500 13.5px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;fill:#e6edf3}
+.arr{fill:#e0b25a}
+.arrBack{fill:#e38d7f}
+.arrOk{fill:#8fc39b}
+.arrIdle{fill:#9198a1}
+.okb{fill:#1f3326}.okt{font:600 12px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;fill:#8fc39b}
+.dot{fill:#e0b25a}
+.pkt{fill:#e0b25a;opacity:.9}
+.pktB{fill:#e38d7f;opacity:.9}
+.pktOk{fill:#8fc39b;opacity:.9}
+.bt{font:600 12px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#e38d7f;letter-spacing:.08em}
+.num{font:650 13.5px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#e0b25a}
+.grid{fill:none;stroke:#3d444d;stroke-opacity:.5;stroke-width:1;stroke-dasharray:3 4}
+.axis{fill:none;stroke:#3d444d;stroke-width:1.4}
+.divider{fill:none;stroke:#3d444d;stroke-width:1.1}
+.frameBox{fill:#1c2128;fill-opacity:.7;stroke:#e0b25a;stroke-opacity:.55;stroke-width:1.2;stroke-dasharray:5 4}
+.frameTab{fill:#2d2716;stroke:#e0b25a;stroke-width:1.1}
+.s0{fill:none;stroke:#e0b25a;stroke-width:2.2}.s1{fill:none;stroke:#4f7cff;stroke-width:2.2}.s2{fill:none;stroke:#10b981;stroke-width:2.2}.s3{fill:none;stroke:#e11d48;stroke-width:2.2}.s4{fill:none;stroke:#8b5cf6;stroke-width:2.2}.s5{fill:none;stroke:#06b6d4;stroke-width:2.2}
+.s0b{fill:#e0b25a;stroke:#161b22;stroke-width:1.4}.s1b{fill:#4f7cff;stroke:#161b22;stroke-width:1.4}.s2b{fill:#10b981;stroke:#161b22;stroke-width:1.4}.s3b{fill:#e11d48;stroke:#161b22;stroke-width:1.4}.s4b{fill:#8b5cf6;stroke:#161b22;stroke-width:1.4}.s5b{fill:#06b6d4;stroke:#161b22;stroke-width:1.4}
+.s0f{fill:#2d2716;stroke:#e0b25a;stroke-width:1.4}.s1f{fill:#17254a;stroke:#4f7cff;stroke-width:1.4}.s2f{fill:#0f2e24;stroke:#10b981;stroke-width:1.4}.s3f{fill:#3b1521;stroke:#e11d48;stroke-width:1.4}.s4f{fill:#251a42;stroke:#8b5cf6;stroke-width:1.4}.s5f{fill:#0e2d36;stroke:#06b6d4;stroke-width:1.4}
+.s0v{fill:#e0b25a;fill-opacity:.22;stroke:#e0b25a;stroke-width:1.8}.s1v{fill:#4f7cff;fill-opacity:.22;stroke:#4f7cff;stroke-width:1.8}.s2v{fill:#10b981;fill-opacity:.22;stroke:#10b981;stroke-width:1.8}
+@keyframes flow{to{stroke-dashoffset:-28}}
+@keyframes flowR{to{stroke-dashoffset:28}}
+@media (prefers-reduced-motion:reduce){*{animation:none!important}.pkt,.pktB{display:none}.pktOk{display:none}}</style>
+<rect class="bgr" x="0" y="0" width="760" height="376" rx="12"/>
+<text class="eb" x="18" y="24">QWEN4-35B-A3B ON 1X B300 · LOWER IS BETTER</text>
+<text class="h2" x="380" y="64" text-anchor="middle">Plain vs fine-tuned Qwen 4</text>
+<rect class="s0f" x="269.8" y="82" width="12" height="12" rx="3"/>
+<text class="sm" x="287.8" y="92" style="font-size:12px">Plain Qwen 4</text>
+<rect class="s1f" x="396.2" y="82" width="12" height="12" rx="3"/>
+<text class="sm" x="414.2" y="92" style="font-size:12px">Fine-tuned</text>
+<line class="axis" x1="84" y1="338" x2="726" y2="338"/>
+<text class="sm" x="74" y="342" text-anchor="end" style="font-size:12px">0</text>
+<line class="grid" x1="84" y1="283" x2="726" y2="283"/>
+<text class="sm" x="74" y="287" text-anchor="end" style="font-size:12px">5</text>
+<line class="grid" x1="84" y1="228" x2="726" y2="228"/>
+<text class="sm" x="74" y="232" text-anchor="end" style="font-size:12px">10</text>
+<line class="grid" x1="84" y1="173" x2="726" y2="173"/>
+<text class="sm" x="74" y="177" text-anchor="end" style="font-size:12px">15</text>
+<line class="grid" x1="84" y1="118" x2="726" y2="118"/>
+<text class="sm" x="74" y="122" text-anchor="end" style="font-size:12px">20</text>
+<line class="axis" x1="84" y1="118" x2="84" y2="338"/>
+<text class="eb" x="84" y="112" style="font-size:11px">Tickets</text>
+<rect class="s0f" x="135" y="129" width="54" height="209" rx="4"/>
+<text class="mono" x="162" y="124" text-anchor="middle" style="font-size:11.5px">19</text>
+<rect class="s0f" x="349" y="261" width="54" height="77" rx="4"/>
+<text class="mono" x="376" y="256" text-anchor="middle" style="font-size:11.5px">7</text>
+<rect class="s0f" x="563" y="272" width="54" height="66" rx="4"/>
+<text class="mono" x="590" y="267" text-anchor="middle" style="font-size:11.5px">6</text>
+<rect class="s1f" x="193" y="338" width="54" height="3" rx="4"/>
+<text class="mono" x="220" y="333" text-anchor="middle" style="font-size:11.5px">0</text>
+<rect class="s1f" x="407" y="327" width="54" height="11" rx="4"/>
+<text class="mono" x="434" y="322" text-anchor="middle" style="font-size:11.5px">1</text>
+<rect class="s1f" x="621" y="338" width="54" height="3" rx="4"/>
+<text class="mono" x="648" y="333" text-anchor="middle" style="font-size:11.5px">0</text>
+<text class="sm" x="191" y="358" text-anchor="middle">Missed urgent (of 129)</text>
+<text class="sm" x="405" y="358" text-anchor="middle">False alarms (600 test)</text>
+<text class="sm" x="619" y="358" text-anchor="middle">False alarms (300 hard)</text>
+</svg>

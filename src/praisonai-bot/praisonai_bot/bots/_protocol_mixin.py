@@ -302,6 +302,7 @@ class MessageHookMixin:
         sender: Any,
         *,
         self_bot_id: str = "",
+        conversation_id: str = "",
     ) -> bool:
         """Decide whether to dispatch a *bot-authored* inbound turn (#5062).
 
@@ -319,8 +320,16 @@ class MessageHookMixin:
         missing ``sender``) always returns ``True`` — the guard is a zero-cost
         no-op on the common path.
         """
-        # Human sender (or no sender): never gated by the bot-loop guard.
+        # Human sender (or no sender): never gated by the bot-loop guard, and
+        # a human turn resets the conversation's bot chain. Only touch an
+        # existing guard so the common path stays zero-cost. ``note_human`` may
+        # be missing on an older core that this wrapper still supports.
         if sender is None or not getattr(sender, "is_bot", False):
+            guard = getattr(self, "_bot_loop_guard", None)
+            if guard is not None and conversation_id:
+                note_human = getattr(guard, "note_human", None)
+                if note_human is not None:
+                    note_human(conversation_id)
             return True
 
         # Bot-authored: honour the opt-in first. Default-off keeps today's
@@ -334,10 +343,17 @@ class MessageHookMixin:
             return True
         sender_bot_id = str(getattr(sender, "user_id", "") or "")
         try:
-            return guard.observe(
+            args = dict(
                 self_bot_id=str(self_bot_id or getattr(self, "_self_bot_id", "") or ""),
                 sender_bot_id=sender_bot_id,
             )
+            try:
+                if conversation_id:
+                    return guard.observe(conversation_id=conversation_id, **args)
+                return guard.observe(**args)
+            except TypeError:
+                # Older core without the chain budget: keep the pair budget.
+                return guard.observe(**args)
         except Exception as e:  # pragma: no cover — never crash the inbound path
             logger.debug("BotLoopGuard.observe failed (allowing): %s", e)
             return True

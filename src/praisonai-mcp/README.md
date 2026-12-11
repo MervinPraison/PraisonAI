@@ -28,6 +28,15 @@ praisonai mcp list-tools
 Config management (`list`, `add`, `sync`, `tools`, …) works on both `praisonai-mcp` and `praisonai mcp`.
 Full capability registry requires `praisonai` co-install (`_wrapper_bridge`).
 
+### Release note: sync exit status
+
+`praisonai mcp sync` and `praisonai connectors sync` now exit with status 1
+instead of 0 if any server fails, even when other servers succeed or `--json`
+is enabled. Both commands still process the rest of the batch. In JSON mode,
+stdout contains the `synced_servers` and `failed_servers` name lists and
+`total_tools` for successful syncs. Per-server error messages go to stderr.
+Scripts can check the exit status and still use the partial results.
+
 ## Connect your editor or agent
 
 One command puts PraisonAI in Cursor, VS Code, Claude Code, Claude Desktop,

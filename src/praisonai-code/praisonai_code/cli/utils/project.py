@@ -98,7 +98,11 @@ def normalize_git_remote(url: str) -> Optional[str]:
 
 def get_git_remote_identity(path: Optional[str] = None) -> Optional[str]:
     """Return the normalised remote identity for the repo at ``path``, if any."""
-    git_root = get_git_root(path)
+    return _remote_identity(path, get_git_root(path))
+
+
+def _remote_identity(path: Optional[str], git_root: Optional[Path]) -> Optional[str]:
+    """``get_git_remote_identity`` for a repo whose root is already known."""
     cwd = git_root if git_root else (Path(path) if path else Path.cwd())
     url = _git_output(['remote', 'get-url', 'origin'], cwd)
     if not url:
@@ -115,7 +119,11 @@ def get_git_remote_identity(path: Optional[str] = None) -> Optional[str]:
 
 def get_git_root_commit(path: Optional[str] = None) -> Optional[str]:
     """Return the repository's root (first) commit SHA, if the repo has commits."""
-    git_root = get_git_root(path)
+    return _root_commit(path, get_git_root(path))
+
+
+def _root_commit(path: Optional[str], git_root: Optional[Path]) -> Optional[str]:
+    """``get_git_root_commit`` for a repo whose root is already known."""
     cwd = git_root if git_root else (Path(path) if path else Path.cwd())
     # Enumerate root commits across *all* refs (not just those reachable from
     # HEAD) so switching between unmerged orphan branches doesn't change the
@@ -160,7 +168,7 @@ def get_git_root_commit(path: Optional[str] = None) -> Optional[str]:
     # second tie and fall back to the SHA -- which flips about half the time.
     # A pinned SHA cannot drift at all. Re-choose only if the pinned commit is
     # no longer a root here (history rewritten, or a shallow/partial clone).
-    pinned_path = _git_meta_path(path, "praisonai-root-commit")
+    pinned_path = _meta_path(git_root, "praisonai-root-commit")
     if pinned_path is not None:
         try:
             if pinned_path.exists():
@@ -217,7 +225,11 @@ def _git_meta_path(path: Optional[str], name: str) -> Optional[Path]:
 
     ``--git-common-dir`` so every worktree of a repo shares one file.
     """
-    git_root = get_git_root(path)
+    return _meta_path(get_git_root(path), name)
+
+
+def _meta_path(git_root: Optional[Path], name: str) -> Optional[Path]:
+    """``_git_meta_path`` for a repo whose root is already known."""
     if not git_root:
         return None
     git_dir = _git_output(['rev-parse', '--git-common-dir'], git_root)
@@ -231,11 +243,6 @@ def _git_meta_path(path: Optional[str], name: str) -> Optional[Path]:
     return git_dir_path / name
 
 
-def _cached_id_path(path: Optional[str] = None) -> Optional[Path]:
-    """Return the path to the persisted project-id file inside ``.git``."""
-    return _git_meta_path(path, "praisonai-project")
-
-
 def get_or_create_cached_id(path: Optional[str] = None) -> Optional[str]:
     """
     Read (or create and persist) a stable project id inside the repo's ``.git``.
@@ -244,7 +251,12 @@ def get_or_create_cached_id(path: Optional[str] = None) -> Optional[str]:
     identity still survives directory moves/renames. Uses ``--git-common-dir``
     so all worktrees of the same repo share one cached id.
     """
-    cached_path = _cached_id_path(path)
+    return _cached_id(get_git_root(path))
+
+
+def _cached_id(git_root: Optional[Path]) -> Optional[str]:
+    """``get_or_create_cached_id`` for a repo whose root is already known."""
+    cached_path = _meta_path(git_root, "praisonai-project")
     if cached_path is None:
         return None
     try:
@@ -296,19 +308,21 @@ def resolve_project_identity(path: Optional[str] = None) -> Tuple[str, str]:
     Returns:
         ``(project_id, source)`` where ``source`` names the winning strategy.
     """
-    remote = get_git_remote_identity(path)
+    # One root lookup serves every strategy below; each used to run its own.
+    git_root = get_git_root(path)
+
+    remote = _remote_identity(path, git_root)
     if remote:
         return _short_hash(f"git-remote:{remote}"), "git-remote"
 
-    root_commit = get_git_root_commit(path)
+    root_commit = _root_commit(path, git_root)
     if root_commit:
         return _short_hash(f"root-commit:{root_commit}"), "root-commit"
 
-    cached = get_or_create_cached_id(path)
+    cached = _cached_id(git_root)
     if cached:
         return _short_hash(f"cached-id:{cached}"), "cached-id"
 
-    git_root = get_git_root(path)
     if git_root:
         project_path = str(git_root.resolve())
     else:

@@ -189,7 +189,7 @@ class TestRealtimeAgentGA(unittest.TestCase):
 
     def test_default_model_is_ga(self):
         from praisonaiagents import RealtimeAgent
-        assert RealtimeAgent().llm == "gpt-realtime"
+        assert RealtimeAgent().llm == "gpt-realtime-2.1"
 
     def test_session_payload_ga_shape(self):
         from praisonaiagents.agent.realtime_agent import RealtimeConfig

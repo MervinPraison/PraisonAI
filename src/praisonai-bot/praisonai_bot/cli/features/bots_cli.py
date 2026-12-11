@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import shlex
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, NoReturn, Optional
 
@@ -254,7 +255,7 @@ class BotHandler:
             agent:
               name: "My Assistant"
               instructions: "You are a helpful assistant."
-              llm: "gpt-4o-mini"
+              llm: "gpt-6-luna"
               tools: [search_web]
               memory: true
               web_search: true
@@ -278,12 +279,20 @@ class BotHandler:
         except Exception as e:
             _fail(f"Error loading config: {e}")
             
-        # Get first channel from validated config
         if not validated_config.channels:
             _fail("Error: No channels configured in bot config")
-            
-        # Pick first channel to start
-        channel_name = next(iter(validated_config.channels))
+
+        channel_name, *other_channels = validated_config.channels
+        if other_channels:
+            gateway_command = shlex.join(["praisonai", "gateway", "start", "--config", config_file])
+            hint = f"Run `{gateway_command}` to start all channels."
+            if not validated_config.agents:
+                hint = f"Add an `agents:` mapping, then run `{gateway_command}` to start all channels."
+            logger.warning(
+                "bot start only starts channel %s. Skipping %s. %s",
+                channel_name, ", ".join(other_channels), hint,
+            )
+
         channel = validated_config.channels[channel_name]
         
         platform = channel.platform or channel_name
@@ -1255,7 +1264,7 @@ class BotHandler:
                 if browser_available():
                     tools.append(
                         create_browser_tool(
-                            model=capabilities.model or "gpt-4o-mini",
+                            model=capabilities.model or "gpt-6-luna",
                             headless=capabilities.browser_headless,
                             profile=capabilities.browser_profile,
                         )

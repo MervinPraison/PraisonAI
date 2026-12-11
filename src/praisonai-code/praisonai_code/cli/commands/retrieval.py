@@ -170,7 +170,7 @@ def index_command(
             raise
         except ImportError as e:
             console.print(f"[red]Error:[/red] Missing dependency: {e}")
-            console.print("Install with: pip install 'praisonaiagents[knowledge]'")
+            console.print("Install with: pip install 'praisonaiagents\\[knowledge]'")
             raise typer.Exit(1)
         except Exception as e:
             console.print(f"[red]Error:[/red] {e}")
@@ -307,7 +307,7 @@ def query_command(
             
         except ImportError as e:
             console.print(f"[red]Error:[/red] Missing dependency: {e}")
-            console.print("Install with: pip install 'praisonaiagents[knowledge]'")
+            console.print("Install with: pip install 'praisonaiagents\\[knowledge]'")
             raise typer.Exit(1)
         except Exception as e:
             console.print(f"[red]Error:[/red] {e}")
@@ -410,7 +410,7 @@ def search_command(
         
     except ImportError as e:
         console.print(f"[red]Error:[/red] Missing dependency: {e}")
-        console.print("Install with: pip install 'praisonaiagents[knowledge]'")
+        console.print("Install with: pip install 'praisonaiagents\\[knowledge]'")
         raise typer.Exit(1)
     except Exception as e:
         console.print(f"[red]Error:[/red] {e}")

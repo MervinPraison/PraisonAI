@@ -11,6 +11,7 @@ a wasted hour.
 
 from pathlib import Path
 
+import pytest
 import yaml
 from typer.testing import CliRunner
 
@@ -92,6 +93,83 @@ def test_dry_run_output_is_valid_yaml(tmp_path):
     assert _dry(["-c", str(cfg), "--lora-r", "8"])["max_seq_length"] == 2048
 
 
+def test_dry_run_resolves_builtin_rewards(tmp_path):
+    cfg = _write(tmp_path, method="grpo",
+                 reward_funcs=["builtin:correctness", "builtin:soft_format"])
+    assert _dry(["-c", str(cfg)])["reward_funcs"] == [
+        "builtin:correctness", "builtin:soft_format"]
+
+
+def test_dry_run_refuses_a_bad_reward_path(tmp_path):
+    # Caught before any GPU time, the same way training would refuse it.
+    cfg = _write(tmp_path, method="rloo",
+                 reward_funcs=["builtin:nope", "invalid.module:invalid-fn"])
+    result = runner.invoke(app_mod.app, ["llm", "-c", str(cfg), "--dry-run"])
+    assert result.exit_code == 1
+    assert "nope" in result.output and "invalid-fn" in result.output
+
+
+def test_dry_run_checks_custom_reward_paths_without_importing(tmp_path, monkeypatch):
+    import importlib
+
+    cfg = _write(tmp_path, method="grpo", reward_funcs=["custom_rewards:score"])
+    original_import_module = importlib.import_module
+
+    def check_import(name, *args, **kwargs):
+        if name == "custom_rewards":
+            pytest.fail("dry run imported a custom reward module")
+        return original_import_module(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib, "import_module", check_import)
+    assert _dry(["-c", str(cfg)])["reward_funcs"] == ["custom_rewards:score"]
+
+
+@pytest.mark.parametrize("rewards", [1, {"builtin:correctness": True}, [1]])
+def test_dry_run_refuses_malformed_reward_lists(tmp_path, rewards):
+    cfg = _write(tmp_path, method="grpo", reward_funcs=rewards)
+    result = runner.invoke(app_mod.app, ["llm", "-c", str(cfg), "--dry-run"])
+    assert result.exit_code == 1
+    assert "Bad reward_funcs" in result.output
+
+
+def test_dry_run_refuses_an_unknown_task(tmp_path):
+    # Live training refuses a misspelled task; the preview must too, or a
+    # dry-run CI gate passes a config that cannot train.
+    cfg = _write(tmp_path, task="embeding", model_name="BAAI/bge-small-en-v1.5")
+    result = runner.invoke(app_mod.app, ["llm", "-c", str(cfg), "--dry-run"])
+    assert result.exit_code == 1, result.output
+    assert "Unknown task 'embeding'" in result.output
+    assert "Did you mean 'embedding'?" in result.output
+
+
+@pytest.mark.parametrize("task", ["embedding", "Text_Diffusion", "llm"])
+def test_dry_run_accepts_known_tasks_and_aliases(tmp_path, monkeypatch, task):
+    monkeypatch.setattr(train_cmd, "_task_import_problems", lambda _task: [])
+    cfg = _write(tmp_path, task=task)
+    assert _dry(["-c", str(cfg)])["task"] == task
+
+
+def test_dry_run_refuses_grpo_without_rewards(tmp_path):
+    cfg = _write(tmp_path, method="grpo")
+    result = runner.invoke(app_mod.app, ["llm", "-c", str(cfg), "--dry-run"])
+    assert result.exit_code == 1
+    assert "reward_funcs" in result.output
+
+
+def test_dry_run_leaves_module_paths_to_the_remote_host(tmp_path):
+    cfg = _write(tmp_path, method="grpo",
+                 reward_funcs=["builtin:correctness", "only_on_remote_xyz:fn"])
+    resolved = _dry(["-c", str(cfg), "--remote-host", "gpubox"])
+    assert "only_on_remote_xyz:fn" in resolved["reward_funcs"]
+
+
+def test_dry_run_leaves_task_validation_to_the_remote_host(tmp_path):
+    cfg = _write(tmp_path, task="remote-only-task")
+    resolved = _dry(["-c", str(cfg), "--remote-host", "gpubox"])
+    assert resolved["task"] == "remote-only-task"
+    assert resolved["remote"]["host"] == "gpubox"
+
+
 # --------------------------------------------------------------------------- #
 # The flags themselves
 # --------------------------------------------------------------------------- #
@@ -135,14 +213,16 @@ def test_the_dataset_reaches_the_trainer_via_the_written_config(tmp_path, monkey
     # config.yaml the trainer reads has already been written by then.
     ran = []
     import praisonai_train.train.llm.launch as launch_mod
-    monkeypatch.setattr(launch_mod, "launch", lambda config: ran.append(Path.cwd() / "config.yaml"))
+    monkeypatch.setattr(launch_mod, "launch",
+                        lambda config, config_path=None: ran.append(Path(config_path)))
 
     result = runner.invoke(app_mod.app, ["llm", "data.jsonl", "--lora-r", "8"])
     assert result.exit_code == 0, result.output
     assert ran, "the runner was never reached"
 
-    written = tmp_path / "config.yaml"
-    assert written.exists(), "the resolved config.yaml was not written"
+    written = ran[0]
+    assert written.exists(), "the resolved config the trainer reads was not written"
+    assert not (tmp_path / "config.yaml").exists()
     cfg = yaml.safe_load(written.read_text())
     assert cfg["dataset"] == [{"name": "data.jsonl"}], (
         "dataset must be normalised to the shape the trainer iterates")

@@ -746,6 +746,9 @@ class BotOS:
         self, runner, owner_id: str, atomic_claim: bool, pending: set[asyncio.Task],
     ) -> None:
         while True:
+            if getattr(self, "_is_draining", False):
+                await asyncio.sleep(30)
+                continue
             try:
                 # Skip if the UI scheduler is already running (avoids double-fire)
                 ui_running = False
@@ -763,6 +766,10 @@ class BotOS:
                 # skip silently). Falls back to non-atomic get_due_jobs.
                 due = runner.claim_due_jobs(owner_id, lease_seconds=300)
                 for job in due:
+                    # Atomic claims already consumed the slot. Finish that
+                    # admitted work within the drain budget.
+                    if not atomic_claim and getattr(self, "_is_draining", False):
+                        break
                     followups: List[_ScheduleFollowup] = []
                     import time as _time
                     _start = _time.time()
@@ -771,6 +778,9 @@ class BotOS:
                     _error = None
                     _exc: Optional[Exception] = None
                     _delivered = False
+                    # Count the run as an in-flight turn so a graceful drain
+                    # waits for it instead of cancelling it (#7126).
+                    self._running_turns = getattr(self, "_running_turns", 0) + 1
                     try:
                         _result, _delivered = await self._execute_schedule_job(
                             job, followups=followups
@@ -781,22 +791,24 @@ class BotOS:
                         _exc = e
                         logger.warning(f"BotOS: schedule job {job.name} failed: {e}")
                     finally:
-                        # Release the lease so it does not linger until expiry.
-                        if atomic_claim:
-                            try:
-                                runner.complete_run(job.id, owner_id)
-                                # complete_run clears the lease on disk; also
-                                # clear it in-memory so the mark_run ->
-                                # store.update(job) below does not re-write the
-                                # stale lease and block crash-recovery for
-                                # sub-lease-interval jobs.
-                                job._lease_until = 0.0
-                                job._lease_owner = None
-                            except Exception as e:
-                                logger.warning(
-                                    f"BotOS: failed to release lease for job "
-                                    f"{job.name}: {e}"
-                                )
+                        self._running_turns = max(0, self._running_turns - 1)
+                    # A cancelled run skips completion so the store can
+                    # recover the abandoned lease after expiry.
+                    if atomic_claim:
+                        try:
+                            runner.complete_run(job.id, owner_id)
+                            # complete_run clears the lease on disk; also
+                            # clear it in-memory so the mark_run ->
+                            # store.update(job) below does not re-write the
+                            # stale lease and block crash-recovery for
+                            # sub-lease-interval jobs.
+                            job._lease_until = 0.0
+                            job._lease_owner = None
+                        except Exception as e:
+                            logger.warning(
+                                f"BotOS: failed to release lease for job "
+                                f"{job.name}: {e}"
+                            )
                     _duration = _time.time() - _start
                     # Provider-quota hold: park a job past a 429/quota reset
                     # window so this loop stops re-firing and re-failing every
@@ -1713,7 +1725,7 @@ class BotOS:
             agent:
               name: assistant
               instructions: Be helpful
-              llm: gpt-4o-mini
+              llm: gpt-6-luna
             platforms:
               telegram:
                 token: ${TELEGRAM_BOT_TOKEN}

@@ -1,0 +1,27 @@
+type: flow
+label: "PraisonAI Train takes your examples and a config file, trains a LoRA, tests it against the base model, then saves or shares it."
+eyebrow: PraisonAI Train · one config, five steps
+numbered: true
+steps:
+  - title: Data
+    note: "chat JSONL, Alpaca, HF dataset"
+    description: "One example per line: messages (system, user, assistant), or instruction/input/output."
+    code: "praisonai-train validate data.jsonl --out clean.jsonl"
+  - title: Config
+    note: "config.yaml: model, LoRA, task"
+    description: "One YAML file sets the base model, LoRA rank, learning rate and the task. CLI flags override it."
+    code: "praisonai-train llm -c config.yaml --dry-run"
+  - title: Train
+    note: "Unsloth LoRA, local or over SSH"
+    description: "Runs the trainer for the config's task. --remote-host trains on a GPU box over SSH."
+    code: "praisonai-train llm -c config.yaml"
+    highlight: true
+  - title: Test
+    note: "base -> tuned on held-out rows"
+    description: "Scores the tuned model and, with --base, the base model on the same rows."
+    code: "praisonai-train eval -c config.yaml --base"
+  - title: Share
+    note: "Hugging Face, GGUF, Ollama"
+    description: "Exports an already-trained model without training again."
+    code: "praisonai-train export ollama --model-dir lora_model --ollama my-model --no-push"
+back: { from: 4, to: 1, label: "not good enough: fix the data" }

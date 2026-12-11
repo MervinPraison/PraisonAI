@@ -2,11 +2,14 @@
 
 import asyncio
 import json
+import subprocess
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 from praisonai.framework_adapters.praisonai_adapter import PraisonAIAdapter
 
@@ -134,6 +137,55 @@ def test_no_metrics_output_without_flag(mock_endpoint, tmp_path, capsys):
     _run(_config(tmp_path))
     out = capsys.readouterr().out
     assert "TOTAL" not in out and "latency_s" not in out
+
+
+@pytest.mark.parametrize(("command", "extra_args", "fail"), [
+    (["run"], [], False),
+    ([], [], False),
+    (["run"], ["--profile"], False),
+    (["run"], ["--profile", "--permissions", "missing.yaml"], False),
+    (["run"], ["--verbose", "--worktree"], False),
+    (["run"], ["--worktree", "--keep"], True),
+])
+def test_yaml_run_json_stdout(mock_endpoint, tmp_path, monkeypatch, command, extra_args, fail):
+    config = _config(tmp_path)
+    config["roles"].pop("reviewer")
+    source = "roles: [\n" if fail else yaml.safe_dump(config)
+    (tmp_path / "agents.yaml").write_text(source, encoding="utf-8")
+    if fail:
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+        subprocess.run(
+            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false",
+             "commit", "-qm", "Initialize", "--allow-empty"],
+            cwd=tmp_path,
+            check=True,
+        )
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("PRAISONAI_CONFIG_CONTENT", "agent: {model: openai/gpt-4o-mini}")
+    monkeypatch.setenv("PRAISONAI_NO_UPDATE_CHECK", "1")
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "true")
+    monkeypatch.setenv("OPENAI_API_BASE", f"http://127.0.0.1:{mock_endpoint.server_port}/v1")
+
+    run = subprocess.run(
+        [sys.executable, "-I", "-X", "utf8", "-m", "praisonai", *command, "--output", "json",
+         *extra_args, "agents.yaml"],
+        cwd=tmp_path,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=45,
+    )
+
+    assert run.returncode == int(fail), run.stderr
+    payload = json.loads(run.stdout)
+    if "--permissions" in extra_args:
+        assert "Failed to load permissions file" in run.stderr
+    if fail:
+        assert payload == {"result": None, "status": "failed"}
+    else:
+        assert set(payload) == {"result", "status"}
+        assert payload["status"] == "ok"
+        assert "FINAL TEXT" in payload["result"]
 
 
 def test_failed_run_raises(mock_endpoint, tmp_path, monkeypatch):

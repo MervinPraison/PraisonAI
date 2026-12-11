@@ -4,7 +4,13 @@
 
 import OpenAI from 'openai';
 import type { ChatCompletionMessageParam, ChatCompletionTool } from 'openai/resources/chat/completions';
-import { buildOpenAIClientOptions, getEnv } from '../openaiClientOptions';
+import { buildOpenAIClientOptions, resolveOpenAIApiKey } from '../openaiClientOptions';
+import {
+  openaiSamplingParams,
+  openaiTokenLimitParam,
+  isUnverifiedStreamError,
+  warnUnverifiedStreamFallback,
+} from '../openai';
 import { BaseProvider } from './base';
 import type {
   ProviderConfig,
@@ -22,12 +28,13 @@ import type {
 export class OpenAIProvider extends BaseProvider {
   readonly providerId = 'openai';
   private client: OpenAI;
+  private unverifiedStreamWarned = new Set<string>();
 
   constructor(modelId: string, config: ProviderConfig = {}) {
     super(modelId, config);
     this.client = new OpenAI(buildOpenAIClientOptions(
       {
-        apiKey: config.apiKey || getEnv('OPENAI_API_KEY'),
+        apiKey: resolveOpenAIApiKey(config.apiKey, config.baseUrl),
         baseURL: config.baseUrl,
         timeout: config.timeout || 60000,
         maxRetries: 0, // We handle retries ourselves
@@ -38,17 +45,36 @@ export class OpenAIProvider extends BaseProvider {
 
   async generateText(options: GenerateTextOptions): Promise<GenerateTextResult> {
     return this.withRetry(async () => {
+      const tools = options.tools ? this.formatTools(options.tools) : undefined;
+      const hasCustomSampling =
+        options.topP !== undefined ||
+        options.frequencyPenalty !== undefined ||
+        options.presencePenalty !== undefined;
+      const sampling = openaiSamplingParams(
+        this.modelId,
+        options.temperature ?? 0.7,
+        Boolean(tools?.length),
+        hasCustomSampling
+      );
+      const tokenLimit = openaiTokenLimitParam(this.modelId, options.maxTokens);
+      const reasoningActive =
+        'max_completion_tokens' in openaiTokenLimitParam(this.modelId, 1) &&
+        (sampling.reasoning_effort as string | undefined) !== 'none';
       const response = await this.client.chat.completions.create({
         model: this.modelId,
         messages: this.formatMessages(options.messages),
-        temperature: options.temperature ?? 0.7,
-        max_tokens: options.maxTokens,
-        tools: options.tools ? this.formatTools(options.tools) : undefined,
+        ...sampling,
+        ...tokenLimit,
+        tools,
         tool_choice: options.toolChoice as any,
         stop: options.stop,
-        top_p: options.topP,
-        frequency_penalty: options.frequencyPenalty,
-        presence_penalty: options.presencePenalty,
+        ...(!reasoningActive
+          ? {
+              top_p: options.topP,
+              frequency_penalty: options.frequencyPenalty,
+              presence_penalty: options.presencePenalty,
+            }
+          : {}),
       }, { signal: options.signal });
 
       const choice = response.choices[0];
@@ -80,22 +106,44 @@ export class OpenAIProvider extends BaseProvider {
     
     return {
       async *[Symbol.asyncIterator]() {
-        const stream = await self.client.chat.completions.create({
-          model: self.modelId,
-          messages: self.formatMessages(options.messages),
-          temperature: options.temperature ?? 0.7,
-          max_tokens: options.maxTokens,
-          tools: options.tools ? self.formatTools(options.tools) : undefined,
-          tool_choice: options.toolChoice as any,
-          stop: options.stop,
-          stream: true,
-          // OpenAI-compatible endpoints may reject this optional field.
-          stream_options: self.client.baseURL?.replace(/\/+$/, '') === 'https://api.openai.com/v1'
-            ? { include_usage: true }
-            : undefined,
-        }, { signal: options.signal });
+        const tools = options.tools ? self.formatTools(options.tools) : undefined;
+        let stream: AsyncIterable<OpenAI.Chat.Completions.ChatCompletionChunk>;
+        try {
+          stream = await self.client.chat.completions.create({
+            model: self.modelId,
+            messages: self.formatMessages(options.messages),
+            ...openaiSamplingParams(self.modelId, options.temperature ?? 0.7, Boolean(tools?.length)),
+            ...openaiTokenLimitParam(self.modelId, options.maxTokens),
+            tools,
+            tool_choice: options.toolChoice as any,
+            stop: options.stop,
+            stream: true,
+            // OpenAI-compatible endpoints may reject this optional field.
+            stream_options: self.client.baseURL?.replace(/\/+$/, '') === 'https://api.openai.com/v1'
+              ? { include_usage: true }
+              : undefined,
+          }, { signal: options.signal });
+        } catch (err) {
+          if (!isUnverifiedStreamError(err)) throw err;
+          await warnUnverifiedStreamFallback(self.modelId, self.unverifiedStreamWarned);
+          const result = await self.generateText(options);
+          if (result.text && options.onToken) {
+            options.onToken(result.text);
+          }
+          yield {
+            ...(result.text ? { text: result.text } : {}),
+            toolCalls: result.toolCalls && result.toolCalls.length > 0 ? result.toolCalls : undefined,
+            usage: result.usage,
+            finishReason: result.finishReason,
+          };
+          return;
+        }
 
-        let toolCalls: ToolCall[] = [];
+        const toolCalls: ToolCall[] = [];
+        const indexedCalls = new Map<number, ToolCall>();
+        const identifiedCalls = new Map<string, ToolCall>();
+        let activeCall: ToolCall | undefined;
+        let activeIndex: number | undefined;
         let usageSent = false;
         let latestUsage: StreamChunk['usage'];
         
@@ -111,18 +159,29 @@ export class OpenAIProvider extends BaseProvider {
           
           if (delta?.tool_calls) {
             for (const tc of delta.tool_calls) {
-              if (tc.index !== undefined) {
-                if (!toolCalls[tc.index]) {
-                  toolCalls[tc.index] = {
-                    id: tc.id || '',
-                    type: 'function',
-                    function: { name: '', arguments: '' },
-                  };
-                }
-                if (tc.id) toolCalls[tc.index].id = tc.id;
-                if (tc.function?.name) toolCalls[tc.index].function.name = tc.function.name;
-                if (tc.function?.arguments) toolCalls[tc.index].function.arguments += tc.function.arguments;
+              const index = tc.index ?? undefined;
+              const indexed = index === undefined ? undefined : indexedCalls.get(index);
+              const fallback = indexed ?? (index === undefined || activeIndex === undefined ? activeCall : undefined);
+              let call = tc.id ? identifiedCalls.get(tc.id) : undefined;
+              if (!call && fallback && (!tc.id || !fallback.id || tc.id === fallback.id)) {
+                call = fallback;
               }
+              if (!call) {
+                call = { id: '', type: 'function', function: { name: '', arguments: '' } };
+                toolCalls.push(call);
+              }
+              if (call !== activeCall) activeIndex = undefined;
+              if (index !== undefined) {
+                indexedCalls.set(index, call);
+                activeIndex = index;
+              }
+              activeCall = call;
+              if (tc.id) {
+                call.id = tc.id;
+                identifiedCalls.set(tc.id, call);
+              }
+              if (tc.function?.name) call.function.name = tc.function.name;
+              if (tc.function?.arguments) call.function.arguments += tc.function.arguments;
             }
           }
           
@@ -138,9 +197,13 @@ export class OpenAIProvider extends BaseProvider {
           const usage = !usageSent && hasTerminalUsage ? latestUsage : undefined;
           if (usage) usageSent = true;
           if (finishReason) {
+            // Keep protocol index order when every call has a distinct index.
+            const ordered = indexedCalls.size === toolCalls.length && new Set(indexedCalls.values()).size === toolCalls.length
+              ? [...indexedCalls.entries()].sort(([a], [b]) => a - b).map(([, call]) => call)
+              : toolCalls;
             yield {
               finishReason,
-              toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
+              toolCalls: ordered.length > 0 ? ordered : undefined,
               usage,
             };
           } else if (usage) {
@@ -159,8 +222,8 @@ export class OpenAIProvider extends BaseProvider {
       const response = await this.client.chat.completions.create({
         model: this.modelId,
         messages: this.formatMessages(options.messages),
-        temperature: options.temperature ?? 0.7,
-        max_tokens: options.maxTokens,
+        ...openaiSamplingParams(this.modelId, options.temperature ?? 0.7),
+        ...openaiTokenLimitParam(this.modelId, options.maxTokens),
         response_format: {
           type: 'json_schema',
           json_schema: {

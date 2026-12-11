@@ -281,8 +281,8 @@ def from_trials(
     existing trainer consumes directly. A ``{out}.meta.json`` sidecar traces every
     line to its case id, attempt index and score.
 
-    Example: praisonai-train data from-trials trials.json -o data/train.jsonl
-             praisonai-train llm --dataset data/train.jsonl
+    Example: praisonai-train from-trials trials.json -o data/train.jsonl
+             praisonai-train llm data/train.jsonl
     """
     from praisonai_train.data import export_trials
 
@@ -311,6 +311,67 @@ def from_trials(
         raise typer.Exit(1)
 
 
+@app.command("from-docs")
+def from_docs_cmd(
+    files: list[str] = typer.Argument(..., help="PDF, .txt, .md, .rst or .html files"),
+    out: str = typer.Option(..., "--out", "-o", help="Output JSONL"),
+    fmt: str = typer.Option("qa", "--format", help="qa (instruction/input/output) | sft (messages)"),
+    model: str = typer.Option("llama3.2", "--model", "-m", help="Chat model on the endpoint"),
+    endpoint: Optional[str] = typer.Option(
+        None, "--endpoint", help="OpenAI-compatible base URL (default: OPENAI_BASE_URL or local Ollama)"),
+    pairs: int = typer.Option(3, "--pairs", help="Q&A pairs asked per chunk"),
+    chunk_size: int = typer.Option(3000, "--chunk-size", help="Characters per chunk"),
+    overlap: int = typer.Option(200, "--overlap", help="Characters shared by neighbouring chunks"),
+    max_rows: Optional[int] = typer.Option(None, "--max-rows", help="Stop after N rows"),
+    min_grounded: float = typer.Option(0.6, "--min-grounded", help="Share of the answer's words that must be in the chunk"),
+    system: Optional[str] = typer.Option(None, "--system", help="System prompt added to sft rows"),
+):
+    """Turn documents into Q&A training data with any OpenAI-compatible model.
+
+    Local Ollama by default; set OPENAI_BASE_URL / OPENAI_API_KEY (or --endpoint)
+    for another server. Answers not found in the document are dropped. The rows
+    load directly in `praisonai-train llm` SFT; a provenance file is written to
+    OUT.meta.json.
+
+    Example: praisonai-train from-docs manual.pdf notes.md -o data.jsonl --model llama3.2
+             praisonai-train llm -c config.yaml   # dataset: [{name: data.jsonl}]
+    """
+    import os
+    import tempfile
+
+    from praisonai_train.data import from_docs
+
+    def progress(done: int, total: int) -> None:
+        typer.echo(f"  chunk {done}/{total}", err=True)
+
+    try:
+        rows, stats = from_docs.build_rows(
+            files, fmt=fmt, model=model, endpoint=endpoint, pairs_per_chunk=pairs,
+            chunk_size=chunk_size, overlap=overlap, max_rows=max_rows,
+            min_grounded=min_grounded, system=system, on_chunk=progress)
+    except (ValueError, RuntimeError) as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(1)
+    typer.echo(f"\n─── from-docs: {len(files)} file(s) ───")
+    typer.echo(f"  chunks={stats['chunks']}  rows={stats['rows']}  duplicates={stats['duplicates']}  "
+               f"ungrounded={stats['ungrounded']}  failed_chunks={stats['failed_chunks']}")
+    if not rows:
+        typer.echo("error: no rows generated; nothing written. Try a larger model, "
+                   "a lower --min-grounded, or more text.", err=True)
+        raise typer.Exit(1)
+    target = _resolve_replace_target(out)
+    Path(target).parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(Path(target).parent), suffix=".tmp")
+    with os.fdopen(fd, "w") as fh:
+        for r in rows:
+            fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+    _apply_replacement_mode(tmp, target)
+    os.replace(tmp, target)
+    Path(f"{out}.meta.json").write_text(json.dumps(stats, indent=2, ensure_ascii=False))
+    typer.echo(f"  wrote {len(rows)} rows -> {out}")
+    typer.echo(f"  provenance -> {out}.meta.json")
+
+
 @app.command("validate")
 def validate_data(
     dataset: Optional[str] = typer.Argument(None, help="Dataset JSONL to validate"),
@@ -320,10 +381,10 @@ def validate_data(
 ):
     """Quality-check a dataset (dedup, boilerplate/refusal, script purity, diversity).
 
-    Script purity checks outputs against a target Unicode block. The default is
-    the Tamil block (U+0B80–U+0BFF); set 'script_range' in the config to your
-    language (e.g. [65, 591] for Latin) — otherwise non-Tamil outputs are dropped
-    as 'low_script_purity'. See praisonai_train/setup/validate.yaml.
+    Script purity is off unless the config sets 'script_range' to the target
+    Unicode block of your language (e.g. [2944, 3071] for Tamil, [65, 591] for
+    Latin); outputs below 'script_drop' are then dropped as 'low_script_purity'.
+    See praisonai_train/setup/validate.yaml.
 
     Example: praisonai-train validate data.jsonl --out clean.jsonl
              praisonai-train validate --config qc.yaml

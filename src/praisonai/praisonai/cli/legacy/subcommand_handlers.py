@@ -172,12 +172,12 @@ def handle_memory_command(self, action: str, action_args: list, user_id: str = N
             print("  praisonai memory show                    - Show memory statistics")
             print("  praisonai memory add <content>           - Add to long-term memory")
             print("  praisonai memory search <query>          - Search memories")
-            print("  praisonai memory clear [short|all]       - Clear memory")
+            print("  praisonai memory clear \\[short|all]       - Clear memory")
             print("  praisonai memory save <session_name>     - Save session")
             print("  praisonai memory resume <session_name>   - Resume session")
             print("  praisonai memory sessions                - List saved sessions")
             print("  praisonai memory compress                - Compress short-term memory")
-            print("  praisonai memory checkpoint [name]       - Create checkpoint")
+            print("  praisonai memory checkpoint \\[name]       - Create checkpoint")
             print("  praisonai memory restore <checkpoint_id> - Restore checkpoint")
             print("  praisonai memory checkpoints             - List checkpoints")
             print("\n[bold]Options:[/bold]")
@@ -673,7 +673,7 @@ def handle_mcp_command(self, action: str, action_args: list):
                 
         elif action == 'create':
             if len(action_args) < 2:
-                print("[red]ERROR: Name and command required. Usage: praisonai mcp create <name> <command> [args...][/red]")
+                print("[red]ERROR: Name and command required. Usage: praisonai mcp create <name> <command> \\[args...][/red]")
                 return
             config_name = action_args[0]
             command = action_args[1]
@@ -751,7 +751,7 @@ def handle_mcp_command(self, action: str, action_args: list):
             print("\n[bold cyan]Config Management:[/bold cyan]")
             print("  praisonai mcp list                              - List all MCP configs")
             print("  praisonai mcp show <name>                       - Show specific config")
-            print("  praisonai mcp create <name> <cmd> [args...]     - Create a new config")
+            print("  praisonai mcp create <name> <cmd> \\[args...]     - Create a new config")
             print("  praisonai mcp delete <name>                     - Delete a config")
             print("  praisonai mcp enable <name>                     - Enable a config")
             print("  praisonai mcp disable <name>                    - Disable a config")
@@ -939,9 +939,9 @@ def handle_commit_command(self, args: list):
                 for file_path, issue_type, match in issues:
                     print(f"  [red]• {issue_type}[/red] in [yellow]{file_path}[/yellow]: {match}")
                 print("\n[yellow]Options:[/yellow]")
-                print("  [c] Continue anyway (not recommended)")
-                print("  [a] Abort commit")
-                print("  [i] Ignore and add to .gitignore")
+                print("  \\[c] Continue anyway (not recommended)")
+                print("  \\[a] Abort commit")
+                print("  \\[i] Ignore and add to .gitignore")
                 
                 # In auto mode, abort on security issues
                 if auto_mode:
@@ -1033,9 +1033,9 @@ Do NOT add any explanations or formatting."""
         
         # Ask for confirmation
         print("\n[bold]Options:[/bold]")
-        print("  [y] Use this message and commit")
-        print("  [e] Edit the message")
-        print("  [n] Cancel")
+        print("  \\[y] Use this message and commit")
+        print("  \\[e] Edit the message")
+        print("  \\[n] Cancel")
         
         choice = input("\nYour choice [y/e/n]: ").strip().lower()
         

@@ -22,7 +22,7 @@ AGENTS = [
             "You are a research assistant. Provide well-structured answers "
             "with key facts. Keep responses concise but informative."
         ),
-        "model": os.getenv("PRAISONAI_MODEL", "gpt-4o-mini"),
+        "model": os.getenv("PRAISONAI_MODEL", "gpt-6-luna"),
         "icon": "🔬",
     },
     {
@@ -33,7 +33,7 @@ AGENTS = [
             "You are a creative writer. Write engaging content in a clear, "
             "professional style. Keep responses focused and well-organized."
         ),
-        "model": os.getenv("PRAISONAI_MODEL", "gpt-4o-mini"),
+        "model": os.getenv("PRAISONAI_MODEL", "gpt-6-luna"),
         "icon": "✍️",
     },
     {
@@ -45,7 +45,7 @@ AGENTS = [
             "code with explanations. Support Python, JavaScript, and "
             "other popular languages."
         ),
-        "model": os.getenv("PRAISONAI_MODEL", "gpt-4o-mini"),
+        "model": os.getenv("PRAISONAI_MODEL", "gpt-6-luna"),
         "icon": "💻",
     },
 ]

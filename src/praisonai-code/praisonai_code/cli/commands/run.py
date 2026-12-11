@@ -1079,7 +1079,42 @@ def _auto_checkpoint(label: str, *, no_checkpoint: bool, workspace_dir: Optional
         asyncio.run(handler.save(label, allow_empty=False, quiet=True))
     except Exception as e:  # pragma: no cover - defensive, never block the run
         if getattr(output, "is_verbose", False):
-            output.print_info(f"Auto-checkpoint skipped: {e}")
+            typer.echo(f"Auto-checkpoint skipped: {e}", err=True)
+
+
+def _durable_journal_path() -> str:
+    """Scope replay to the original checkout and working directory."""
+    import hashlib
+    import os
+    from pathlib import Path
+
+    from praisonaiagents.paths import get_runs_dir
+
+    from ..utils.project import get_project_id
+
+    cwd = os.path.normcase(str(Path.cwd().resolve()))
+    workspace = hashlib.sha256(os.fsencode(cwd)).hexdigest()[:24]
+    return str(get_runs_dir() / "projects" / get_project_id() / workspace / "journal.db")
+
+
+def _resolve_resume_run(ref: str) -> tuple:
+    """Return ``(run_id, task)`` of an interrupted durable run ('last' or an id)."""
+    from praisonaiagents.runtime.journal import RunJournal
+
+    journal = RunJournal(_durable_journal_path())
+    try:
+        candidates = journal.interrupted_runs()  # oldest first
+        run_id = candidates[-1] if candidates and ref in ("last", "latest") else ref
+        meta = journal.run_meta(run_id) if run_id in candidates else None
+    finally:
+        journal.close()
+    if meta is None or not meta.task:
+        get_output_controller().print_error(
+            f"No interrupted durable run found for '{ref}' from this working directory. "
+            "Only runs started with --durable can be resumed."
+        )
+        raise typer.Exit(1)
+    return run_id, meta.task
 
 
 def _restore_checkpoint(ref: str, workspace_dir: Optional[str] = None) -> None:
@@ -1410,9 +1445,7 @@ def _worktree_isolation(enabled: bool, name: str, *, keep: bool = False):
                     f"Worktree kept at {path} (branch '{branch}'). "
                     "Review/merge then remove with: git worktree remove."
                 )
-            return
-
-        if changed:
+        elif changed:
             # Never destroy the agent's output. Persist every change (tracked +
             # untracked) as a commit on the isolated branch and retain the
             # branch; only the worktree checkout directory is pruned.
@@ -1428,16 +1461,14 @@ def _worktree_isolation(enabled: bool, name: str, *, keep: bool = False):
                         f"Could not commit isolated changes; worktree kept at "
                         f"{path} (branch '{branch}') for manual review."
                     )
-                return
-            # ``worktree remove`` deletes the checkout but leaves the branch
-            # intact for review/merge (unlike ``adapter.remove`` which also
-            # force-deletes the branch and would lose the committed work).
-            _git("worktree", "remove", "--force", path, cwd=original_cwd)
-            if not output.is_json_mode:
-                output.print_info(
-                    f"Committed changes to branch '{branch}'. "
-                    f"Review/merge with: git merge {branch}"
-                )
+            else:
+                # Remove the checkout while retaining the committed branch.
+                _git("worktree", "remove", "--force", path, cwd=original_cwd)
+                if not output.is_json_mode:
+                    output.print_info(
+                        f"Committed changes to branch '{branch}'. "
+                        f"Review/merge with: git merge {branch}"
+                    )
         else:
             # No output produced: safe to remove worktree and branch entirely.
             adapter.remove(unique_name)
@@ -1490,6 +1521,9 @@ def run_main(
     no_checkpoint: bool = typer.Option(False, "--no-checkpoint", help="Disable automatic file checkpoint before the run"),
     restore: Optional[str] = typer.Option(None, "--restore", help="Restore the workspace files only to a checkpoint id (or 'last') and exit"),
     revert: Optional[str] = typer.Option(None, "--revert", help="Revert files + conversation together to a prior turn ('last' or N), showing the diff first, and exit", flag_value="last", is_flag=False),
+    # Durable run journal / crash-safe resume of an interrupted turn.
+    durable: bool = typer.Option(False, "--durable", help="Journal each tool step so an interrupted run can be resumed with --resume"),
+    resume: Optional[str] = typer.Option(None, "--resume", help="Resume an interrupted --durable run from this working directory ('last' or a run id) from its last completed step. Re-pass the same --tools/--mcp flags."),
     # Warm-runtime live session: tag this run so other terminals can `attach`.
     attach: Optional[str] = typer.Option(None, "--attach", help="Run on the warm runtime under this session id so other terminals can observe it via `praisonai attach <id>`"),
     # Per-run git-worktree isolation: run on a fresh branch/worktree.
@@ -1511,6 +1545,8 @@ def run_main(
         praisonai run "What is 2+2?" --profile
         praisonai run "Describe this screenshot" --image bug.png
         praisonai run "Compare these" --image a.png --image b.png
+        praisonai run --durable "Migrate the module"
+        praisonai run --resume last
     """
     output = get_output_controller()
     _ = get_current_context()  # Initialize context
@@ -1549,6 +1585,47 @@ def run_main(
         _revert_checkpoint(revert, session=session)
         return
 
+    # --durable / --resume reuse the core RunJournal + DurableRunContext. They are
+    # wired only on the in-process direct-prompt path, so reject every other
+    # surface instead of silently dropping the request.
+    resume_run_id = None
+    if durable or resume is not None:
+        if resume is not None and (not resume or resume.startswith("-")):
+            raise typer.BadParameter("Specify 'last' or a run ID.", param_hint="--resume")
+        if (
+            agent or command or profile or profile_deep or image
+            or attach or worktree or _is_yaml_file(target)
+        ):
+            output.print_error(
+                "--durable/--resume are only supported for direct prompt runs "
+                "(not with --agent, --command, --profile, --image, --attach, --worktree or a YAML file)"
+            )
+            raise typer.Exit(1)
+        if continue_session or session or pick or fork:
+            output.print_error("--durable/--resume cannot be combined with session continuation.")
+            raise typer.Exit(1)
+        if resume is not None and target:
+            output.print_error("--resume uses the recorded prompt. Remove the prompt argument.")
+            raise typer.Exit(1)
+
+        # Keep journal selection and execution under one project lock. A run
+        # still marked running may belong to an active CLI or to a crashed one.
+        from praisonaiagents.session.store import FileLock
+
+        lock = FileLock(_durable_journal_path() + ".active", timeout=0)
+        try:
+            acquired = lock.acquire()
+        except OSError as exc:
+            output.print_error(f"Cannot open the durable run journal: {exc}")
+            raise typer.Exit(1) from exc
+        if not acquired:
+            output.print_error("Another durable run is active or its journal is unavailable.")
+            raise typer.Exit(1)
+        ctx.call_on_close(lock.release)
+        if resume is not None:
+            resume_run_id, target = _resolve_resume_run(resume)
+            durable = True
+
     # Resolve --append-system-prompt (literal text or @file) and export it so
     # every downstream agent-construction path appends it to the system prompt.
     from ..utils.append_prompt import apply_append_system_prompt
@@ -1574,7 +1651,10 @@ def run_main(
             typer.echo("Error: --approval stream requires stream-json output.", err=True)
             raise typer.Exit(1)
         output_mode = "stream-json"
-    if not (agent or command) and not _is_yaml_file(target) and not stream_approval:
+    if (
+        not (agent or command) and not _is_yaml_file(target)
+        and not stream_approval and resume_run_id is None
+    ):
         from ..utils.stdin import resolve_cli_input
         target = resolve_cli_input(target)
 
@@ -1643,6 +1723,14 @@ def run_main(
         output.print_error("Cannot use both --continue and --session together")
         raise typer.Exit(1)
 
+    is_yaml_target = bool(target and _is_yaml_file(target))
+
+    def report_model_info(message):
+        if is_yaml_target and _yaml_json_stdout(output_mode, output):
+            typer.echo(message, err=True)
+        else:
+            output.print_info(message)
+
     # Resolve the effective model BEFORE the credential/local-endpoint gate so a
     # resumed session (or config) model is honoured rather than being shadowed
     # by the keyless local-first fallback (Issue #3685). Precedence:
@@ -1653,11 +1741,11 @@ def run_main(
             if config.agent.model:
                 model = config.agent.model
                 if verbose:
-                    output.print_info(f"Using model from config: {model}")
+                    report_model_info(f"Using model from config: {model}")
         except (ValueError, OSError) as e:
             # Continue if config resolution fails, but log in verbose mode
             if verbose:
-                output.print_info(f"Skipping config-based model fallback: {e}")
+                report_model_info(f"Skipping config-based model fallback: {e}")
 
     # Restore the resumed session's model when none was explicitly chosen
     # (Issue #3685). Without this, resume re-resolves the *current* default, so
@@ -1675,7 +1763,7 @@ def run_main(
                 recorded = find_session_model(resumed_id)
                 if recorded:
                     model = recorded
-                    output.print_info(f"Restored session model: {model}")
+                    report_model_info(f"Restored session model: {model}")
         except Exception:
             # Model restore is best-effort; fall back to default resolution.
             pass
@@ -1698,7 +1786,7 @@ def run_main(
                     restored = thinking_to_budget(recorded_effort)
                     if restored is not None:
                         thinking_budget = restored
-                        output.print_info(
+                        report_model_info(
                             f"Restored session reasoning effort: {recorded_effort}"
                         )
         except Exception:
@@ -1715,7 +1803,6 @@ def run_main(
     # max_tokens), so leave their raw option untouched and let the YAML
     # generator resolve each agent against its own ceiling. Prompt/custom-agent
     # paths use the resolved top-level model here.
-    is_yaml_target = bool(target and _is_yaml_file(target))
     # Loading a named custom definition performs a complete discovery pass
     # (including opt-in local tool modules). Keep the preview result so the
     # execution path does not discover and execute the same definitions twice.
@@ -1754,7 +1841,10 @@ def run_main(
                 # definitions; preview is only for model-aware budgeting.
                 pass
 
-        _headless = (not sys.stdin.isatty()) or output.is_json_mode
+        _headless = (
+            not sys.stdin.isatty() or output.is_json_mode
+            or (is_yaml_target and _yaml_json_stdout(output_mode, output))
+        )
         # A frontmatter model is used for credential checks and budget
         # resolution, but must not be passed as a synthetic ``--model``
         # override: doing so replaces a mapping-valued LLM spec and discards
@@ -2028,9 +2118,13 @@ def run_main(
     if profile or profile_deep:
         if is_file:
             # Profiling for YAML file execution
-            file_permissions = _parse_permissions(allow, deny, permissions, permission_default)
-            _, _, file_permissions, _ = _apply_config_defaults(None, None, file_permissions)
-            _run_from_file_profiled(
+            def run_profiled_yaml(file_path, **kwargs):
+                file_permissions = _parse_permissions(allow, deny, permissions, permission_default)
+                _, _, file_permissions, _ = _apply_config_defaults(None, None, file_permissions)
+                return _run_from_file_profiled(file_path, permissions_config=file_permissions, **kwargs)
+
+            _run_yaml_with_output(
+                run_profiled_yaml,
                 target,
                 model=model,
                 framework=framework,
@@ -2045,7 +2139,6 @@ def run_main(
                 approval_timeout=approval_timeout,
                 output_mode=output_mode,
                 max_tokens=max_tokens,
-                permissions_config=file_permissions,
             )
         else:
             # Profiling for direct prompt
@@ -2076,75 +2169,102 @@ def run_main(
         import os as _os_ff
         run_target = _os_ff.path.abspath(target)
 
-    # Provision a per-run git worktree/branch when --worktree is set and the cwd
-    # is a git repo; otherwise this is a transparent no-op. The agent runs with
-    # its cwd redirected into the isolated worktree for the duration of the run.
+    if is_file:
+        def run_yaml(file_path, **kwargs):
+            with _worktree_isolation(worktree, target, keep=keep):
+                file_permissions = _parse_permissions(allow, deny, permissions, permission_default)
+                _, _, file_permissions, _ = _apply_config_defaults(None, None, file_permissions)
+                return _run_from_file(file_path, permissions_config=file_permissions, **kwargs)
+
+        _run_yaml_with_output(
+            run_yaml,
+            run_target,
+            model=model,
+            framework=framework,
+            interactive=interactive,
+            verbose=verbose,
+            stream=stream,
+            trace=trace,
+            memory=memory,
+            tools=tools,
+            max_tokens=max_tokens,
+            output_mode=output_mode,
+            continue_session=continue_session,
+            session=session,
+            fork=fork,
+            no_save=no_save,
+            approval=approval,
+            approve_all_tools=approve_all_tools,
+            approval_timeout=approval_timeout,
+        )
+        return
+
     with _worktree_isolation(worktree, target, keep=keep):
-        if is_file:
-            # Resolve permission rules (CLI flags + project config) so YAML
-            # workflows are permission-gated on the same declarative rules as
-            # single-agent `run`, instead of bypassing the approval gate.
-            file_permissions = _parse_permissions(allow, deny, permissions, permission_default)
-            _, _, file_permissions, _ = _apply_config_defaults(None, None, file_permissions)
-            # Run from file
-            _run_from_file(
-                run_target,
-                model=model,
-                framework=framework,
-                interactive=interactive,
-                verbose=verbose,
-                stream=stream,
-                trace=trace,
-                memory=memory,
-                tools=tools,
-                max_tokens=max_tokens,
-                output_mode=output_mode,
-                continue_session=continue_session,
-                session=session,
-                fork=fork,
-                no_save=no_save,
-                approval=approval,
-                approve_all_tools=approve_all_tools,
-                approval_timeout=approval_timeout,
-                permissions_config=file_permissions,
-            )
-        else:
-            # Run as prompt
-            permissions_config = _parse_permissions(allow, deny, permissions, permission_default)
-            mcp_command, mcp_env, permissions_config, mcp_servers = _apply_config_defaults(
-                None, None, permissions_config
-            )
-            _run_prompt(
-                target,
-                model=model,
-                verbose=verbose,
-                stream=stream,
-                trace=trace,
-                memory=memory,
-                tools=tools,
-                toolset=toolset,
-                max_tokens=max_tokens,
-                output_mode=output_mode,
-                approval=approval,
-                approve_all_tools=approve_all_tools,
-                approval_timeout=approval_timeout,
-                no_rules=no_rules,
-                permissions_config=permissions_config,
-                mcp=mcp_command,
-                mcp_env=mcp_env,
-                mcp_servers=mcp_servers,
-                continue_session=continue_session,
-                session=session,
-                fork=fork,
-                no_save=no_save,
-                attach_session=attach,
-                thinking_budget=thinking_budget,
-                allow_local_tools=allow_local_tools,
-                isolated=worktree,
-                instructions=merged_instructions,
-                append_system_prompt=resolved_append_prompt,
-                image=image,
-            )
+        # Run as prompt
+        permissions_config = _parse_permissions(allow, deny, permissions, permission_default)
+        mcp_command, mcp_env, permissions_config, mcp_servers = _apply_config_defaults(
+            None, None, permissions_config
+        )
+        _run_prompt(
+            target,
+            model=model,
+            verbose=verbose,
+            stream=stream,
+            trace=trace,
+            memory=memory,
+            tools=tools,
+            toolset=toolset,
+            max_tokens=max_tokens,
+            output_mode=output_mode,
+            approval=approval,
+            approve_all_tools=approve_all_tools,
+            approval_timeout=approval_timeout,
+            no_rules=no_rules,
+            permissions_config=permissions_config,
+            mcp=mcp_command,
+            mcp_env=mcp_env,
+            mcp_servers=mcp_servers,
+            continue_session=continue_session,
+            session=session,
+            fork=fork,
+            no_save=no_save,
+            attach_session=attach,
+            thinking_budget=thinking_budget,
+            allow_local_tools=allow_local_tools,
+            isolated=worktree,
+            instructions=merged_instructions,
+            append_system_prompt=resolved_append_prompt,
+            image=image,
+            durable=durable,
+            resume_run_id=resume_run_id,
+        )
+
+
+def _yaml_json_stdout(output_mode, output):
+    return output_mode == "json" and output.mode not in (
+        OutputMode.QUIET, OutputMode.STREAM_JSON,
+    )
+
+
+def _run_yaml_with_output(runner, file_path: str, *, output_mode: Optional[str], **kwargs):
+    """Reserve stdout for one JSON outcome while the legacy YAML runner prints."""
+    if not _yaml_json_stdout(output_mode, get_output_controller()):
+        return runner(file_path, output_mode=output_mode, **kwargs)
+
+    import sys
+    from contextlib import redirect_stdout
+
+    try:
+        with redirect_stdout(sys.stderr):
+            result = runner(file_path, output_mode=output_mode, **kwargs)
+    except (typer.Exit, SystemExit):
+        _emit_json_outcome(True, "failed", None)
+        raise
+    except Exception as error:
+        typer.echo(str(error), err=True)
+        _emit_json_outcome(True, "failed", None)
+        raise typer.Exit(1) from error
+    _emit_json_outcome(True, "ok", result)
 
 
 def _run_from_file(
@@ -2296,6 +2416,7 @@ def _run_from_file(
         if result:
             if not output.is_json_mode:
                 output.print_success("Run completed")
+        return result
     
     except typer.Exit:
         # A deliberate non-zero exit (e.g. a classified run failure) must
@@ -2346,6 +2467,8 @@ def _run_prompt(
     instructions: Optional[List[str]] = None,
     append_system_prompt: Optional[str] = None,
     image: Optional[List[str]] = None,
+    durable: bool = False,
+    resume_run_id: Optional[str] = None,
 ):
     """Run a direct prompt."""
     output = get_output_controller()
@@ -2496,6 +2619,9 @@ def _run_prompt(
             and not isolated
             and not append_system_prompt
             and not image
+            # The run journal is opened by the in-process Agent; the warm
+            # runtime would silently run the turn without it.
+            and not durable
             and not any([
                 mcp, mcp_servers, tools, toolset, approval, approve_all_tools,
                 memory, permissions_config, fork, instructions,
@@ -2539,6 +2665,7 @@ def _run_prompt(
         )
         if (
             output_mode in _IN_PROCESS_OUTPUT_MODES
+            or durable
             or _text_run_renders_in_process(output_mode, image=image)
         ) and not image:
             from praisonaiagents import Agent
@@ -2584,6 +2711,14 @@ def _run_prompt(
                 instructions=instructions,
                 verbose=verbose,
             )
+            if durable:
+                from praisonaiagents.config.feature_configs import ExecutionConfig
+
+                agent_config["execution"] = ExecutionConfig(
+                    durable=True,
+                    journal_path=_durable_journal_path(),
+                    resume_run_id=resume_run_id,
+                )
             agent = Agent(**agent_config)
             # Reasoning effort applied via the property setter (not a
             # constructor kwarg) so defaults are unchanged when omitted.
@@ -3047,6 +3182,7 @@ def _run_from_file_profiled(
     # profiling output so the profile is still shown).
     if not _run_succeeded(result):
         _report_run_failure(get_output_controller())
+    return result
 
 
 def _wire_subagent_delegation(

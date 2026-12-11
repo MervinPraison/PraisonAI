@@ -297,7 +297,7 @@ class GoalLoopMixin:
             goal: The goal text.
             criteria: Optional structured :class:`GoalCriteria`.
             max_turns: Judged iterations before a recoverable pause.
-            judge_model: Independent judge model (defaults to gpt-4o-mini).
+            judge_model: Independent judge model (defaults to gpt-6-luna).
             resume: When ``True`` (default), a previously persisted ``paused``
                 (or crashed, still ``active``) run for the same goal is resumed (turns are not reset) instead
                 of restarting at ``turns_used=0``.
@@ -320,7 +320,12 @@ class GoalLoopMixin:
     def _ensure_goal_autonomy(self) -> None:
         """Enable an iterative autonomy loop for goal runs if not already on."""
         if not getattr(self, "autonomy_enabled", False):
-            self._init_autonomy({"level": "full_auto", "mode": "iterative"})
+            self._init_autonomy({
+                "level": "full_auto",
+                "mode": "iterative",
+                # Re-initialising resets the hooks, so carry the existing ones.
+                "verification_hooks": getattr(self, "_verification_hooks", None),
+            })
 
     async def run_goal_async(
         self,

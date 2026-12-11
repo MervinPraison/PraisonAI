@@ -8,9 +8,7 @@ from __future__ import annotations
 
 import logging
 import os
-import shutil
 import subprocess
-import sys
 from typing import Any, Dict
 
 logger = logging.getLogger(__name__)
@@ -35,8 +33,8 @@ def _unit_path() -> str:
 
 def _generate_unit(config_path: str) -> str:
     """Generate a systemd unit file for the bot."""
-    python = shutil.which("python3") or shutil.which("python") or sys.executable
-    from . import service_config_path
+    from . import service_config_path, service_python
+    python = service_python().replace("\\", "\\\\")
     abs_config = service_config_path(config_path)
     working_dir = os.path.dirname(abs_config) or os.getcwd()
     from . import stop_timeout_seconds
@@ -55,7 +53,7 @@ Type=notify
 NotifyAccess=main
 WatchdogSec=30
 WorkingDirectory={working_dir}
-ExecStart={python} -m praisonai_bot gateway start --config "{abs_config.replace(chr(92), chr(92) * 2)}"
+ExecStart="{python}" -m praisonai_bot gateway start --config "{abs_config.replace(chr(92), chr(92) * 2)}"
 Restart=on-failure
 RestartSec=5
 SuccessExitStatus=0
@@ -73,6 +71,10 @@ WantedBy=default.target
 
 def install(config_path: str = "bot.yaml", **kwargs: Any) -> Dict[str, Any]:
     """Install the systemd user service."""
+    from . import check_service_python
+    error = check_service_python(config_path)
+    if error:
+        return {"ok": False, "error": error}
     unit_dir = _user_unit_dir()
     os.makedirs(unit_dir, exist_ok=True)
 

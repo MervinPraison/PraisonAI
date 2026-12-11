@@ -288,6 +288,7 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         
         @self._client.event
         async def on_message(message):
+            _conversation_id = str(getattr(message.channel, "id", "") or "")
             if message.author.bot:
                 # Never react to ourselves. Other bots are dropped unless the
                 # channel opts into bot-authored messages (#5062); when it does,
@@ -298,6 +299,7 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 if not self.bot_loop_allows(
                     self._convert_message(message).sender,
                     self_bot_id=str(_self_id or ""),
+                    conversation_id=_conversation_id,
                 ):
                     return
             
@@ -321,6 +323,9 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 user_allowed = await UnknownUserHandler.handle(bot_message, self._bot_context)
                 if not user_allowed:
                     return
+
+            if not message.author.bot:
+                self.bot_loop_allows(bot_message.sender, conversation_id=_conversation_id)
 
             # Issue #5929: transcribe an inbound voice note so the turn reaches
             # the agent (placeholder on disable/failure, never dropped). Runs

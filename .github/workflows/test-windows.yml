@@ -41,7 +41,7 @@ jobs:
       PRAISONAI_ALLOW_NETWORK: '0'
       PRAISONAI_LIVE_TESTS: '0'
       LITELLM_LOCAL_MODEL_COST_MAP: 'True'
-      OPENAI_MODEL_NAME: gpt-4o-mini
+      OPENAI_MODEL_NAME: gpt-6-luna
       PYTHONUTF8: 1
     
     steps:
@@ -70,6 +70,10 @@ jobs:
       run: |
         python -m pip install pytest
         python -m pytest tests/unit/test_issue_6318_regressions.py -k artifact -q
+
+    - name: Test remote skill cache on Windows
+      working-directory: src/praisonai-agents
+      run: python -m pytest tests/unit/skills/test_remote.py -k "junction or older_checkout" -q
 
     - name: Test bot PID liveness
       working-directory: src/praisonai-bot
@@ -223,7 +227,7 @@ jobs:
         import os
         from praisonaiagents import Agent
         assert os.environ.get('OPENAI_API_KEY'), 'OPENAI_API_KEY is required for live Windows tests'
-        agent = Agent(name='TestAgent', instructions='Reply with exactly: WINDOWS_OK', llm='gpt-4o-mini')
+        agent = Agent(name='TestAgent', instructions='Reply with exactly: WINDOWS_OK', llm='gpt-6-luna')
         result = agent.run('Say WINDOWS_OK')
         assert result and 'WINDOWS_OK' in str(result), f'Unexpected model response: {result!r}'
         print('Real API test passed')
@@ -241,8 +245,8 @@ jobs:
         from praisonaiagents import Agent, Agents, Task
 
         assert os.environ.get('OPENAI_API_KEY'), 'OPENAI_API_KEY is required for live Windows tests'
-        researcher = Agent(name='Researcher', instructions='You research topics', llm='gpt-4o-mini')
-        writer = Agent(name='Writer', instructions='You write content', llm='gpt-4o-mini')
+        researcher = Agent(name='Researcher', instructions='You research topics', llm='gpt-6-luna')
+        writer = Agent(name='Writer', instructions='You write content', llm='gpt-6-luna')
         
         task = Task(description='Say hello world', agent=researcher)
         

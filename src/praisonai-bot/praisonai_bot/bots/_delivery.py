@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Optional, Union, Dict, Any, List, Awaitable, C
 if TYPE_CHECKING:
     from praisonaiagents.bots import BotProtocol, PlatformCapabilities
 
-from ._chunk import chunk_message, enforce_hard_cap, _calculate_length
+from ._chunk import chunk_message, _calculate_length
 from ._streaming import DraftStreamer, StreamingConfig, StreamingMode
 from ._rate_limit import RateLimiter
 from ._resilience import (
@@ -376,17 +376,20 @@ async def deliver_with_retry(
                 )
                 return False, f"{PERMANENT_ERROR_PREFIX} {last_error}"
             
-            # Check if we're out of attempts
+            # Extract the platform hint before the final-attempt exit. A durable
+            # caller receives only the error text and uses it to schedule retry.
+            mandated = server_retry_after(e)
             if attempt >= max_attempts:
                 logger.warning(
                     f"[{platform}] Delivery failed after {attempt} attempts "
                     f"to {channel_id}: {e}"
                 )
+                if mandated is not None and server_retry_after(Exception(last_error)) != mandated:
+                    last_error = f"[retry_after: {mandated:f}] {last_error}"
                 return False, f"Max attempts exceeded: {last_error}"
-            
+
             # Honour a server-mandated wait (Telegram retry_after, HTTP
             # Retry-After) over the generic backoff estimate.
-            mandated = server_retry_after(e)
             delay = mandated if mandated is not None else compute_backoff(backoff, attempt)
             
             # Widen this channel's lane so the next send does not immediately
@@ -560,17 +563,24 @@ class DurableDelivery:
             metadata=metadata,
         )
         
-        # Attempt delivery chunk by chunk so a retry resumes after the chunks
-        # that already landed. The idempotency key is forwarded on the FIRST
-        # send too (not just the crash-recovered drain), so a crash between a
-        # successful send and mark_sent() can be reconciled.
-        success, error = await self._send_chunks(
+        # Forward the idempotency key on the FIRST send too (not just the
+        # crash-recovered drain), so a crash between a successful send and
+        # mark_sent() can be reconciled instead of blindly re-sent as a
+        # duplicate. Only adapters that accept the param are stamped; others
+        # stay backward-compatible.
+        first_send_kwargs = dict(send_kwargs)
+        if self._send_accepts_idempotency_key():
+            first_send_kwargs.setdefault("idempotency_key", idempotency_key)
+
+        # Attempt delivery
+        success, error = await deliver_with_retry(
+            self.adapter,
             channel_id,
             content,
-            start=0,
+            backoff=self.backoff,
             max_attempts=self.max_attempts,
-            idempotency_key=idempotency_key,
-            send_kwargs=send_kwargs,
+            platform=self.platform,
+            **first_send_kwargs
         )
         
         # Update status
@@ -582,76 +592,7 @@ class DurableDelivery:
             await self.outbox.mark_failed(key, error or "Unknown error", permanent=permanent)
         
         return success
-
-    def _split_content(self, content: Union[str, Dict[str, Any]]) -> List[Any]:
-        """Split text at the adapter's declared limit so progress is per chunk.
-
-        Non-text content, or an adapter without a declared limit, is sent as a
-        single unit (the adapter may still split it internally).
-        """
-        caps = getattr(self.adapter, "platform_capabilities", None)
-        limit = getattr(caps, "max_message_length", 0) if caps is not None else 0
-        if not isinstance(content, str) or not isinstance(limit, int) or limit <= 0:
-            return [content]
-        unit = getattr(caps, "length_unit", "codepoints")
-        if not isinstance(unit, str):
-            unit = "codepoints"
-        if _calculate_length(content, unit) <= limit:
-            return [content]
-        chunks = chunk_message(content, max_length=limit, preserve_fences=True, length_unit=unit)
-        return enforce_hard_cap(chunks, limit, length_unit=unit)
-
-    async def _send_chunks(
-        self,
-        channel_id: str,
-        content: Union[str, Dict[str, Any]],
-        *,
-        start: int,
-        max_attempts: int,
-        idempotency_key: Optional[str],
-        send_kwargs: Dict[str, Any],
-        prefix: str = "",
-    ) -> tuple[bool, Optional[str]]:
-        """Send ``content`` from chunk ``start`` onward, persisting progress.
-
-        After each delivered chunk of a multi-chunk reply the cursor is saved on
-        the outbox row, so a later drain never re-sends a chunk that landed.
-        The idempotency key is forwarded only with the final chunk, so a
-        reconciling adapter's ``was_delivered`` confirms the whole reply.
-        """
-        chunks = self._split_content(content)
-        last = len(chunks) - 1
-        stamp_key = bool(idempotency_key) and self._send_accepts_idempotency_key()
-        for i in range(max(start, 0), len(chunks)):
-            kwargs = dict(send_kwargs)
-            if i > 0:
-                kwargs.pop("reply_to", None)
-            if stamp_key and i == last:
-                kwargs.setdefault("idempotency_key", idempotency_key)
-            chunk = chunks[i]
-            if prefix and isinstance(chunk, str):
-                chunk, prefix = f"{prefix}{chunk}", ""
-            success, error = await deliver_with_retry(
-                self.adapter,
-                channel_id,
-                chunk,
-                backoff=self.backoff,
-                max_attempts=max_attempts,
-                platform=self.platform,
-                **kwargs
-            )
-            if not success:
-                return False, error
-            if last > 0 and self.outbox is not None and idempotency_key:
-                try:
-                    await self.outbox.save_chunk_progress(idempotency_key, i + 1)
-                except Exception as e:
-                    logger.warning(
-                        f"[{self.platform}] Could not save chunk progress for "
-                        f"{idempotency_key}: {e}"
-                    )
-        return True, None
-
+    
     def _send_accepts_idempotency_key(self) -> bool:
         """Whether the adapter's ``send_message`` accepts an idempotency key.
 
@@ -777,29 +718,24 @@ class DurableDelivery:
             # Extract content and kwargs
             content = payload.get("content", "")
             send_kwargs = dict(payload.get("kwargs", {}))
+
+            # Forward the idempotency key to adapters whose send_message can
+            # embed it in the platform message, so a later was_delivered() can
+            # confirm this (re-)send landed (effectively-once). Adapters with a
+            # fixed signature are left untouched to stay backward-compatible.
             idempotency_key = payload.get("idempotency_key")
+            if idempotency_key and self._send_accepts_idempotency_key():
+                send_kwargs.setdefault("idempotency_key", idempotency_key)
 
-            # Chunk the stored text, not the recovery-labelled copy, so chunk
-            # boundaries match the persisted cursor; the label goes on the
-            # first chunk sent in this pass.
-            prefix = ""
-            if isinstance(content, str) and content.startswith(RECOVERED_PREFIX):
-                prefix, content = RECOVERED_PREFIX, content[len(RECOVERED_PREFIX):]
-            start = payload.get("chunks_sent") or 0
-            if not isinstance(start, int):
-                start = 0
-
-            # Resume from the first undelivered chunk; single attempt per drain
-            # cycle. The idempotency key is forwarded (final chunk) to adapters
-            # whose send_message can embed it, for was_delivered() reconciliation.
-            success, error = await self._send_chunks(
+            # Attempt delivery with retry
+            success, error = await deliver_with_retry(
+                self.adapter,
                 channel_id,
                 content,
-                start=start,
-                max_attempts=1,
-                idempotency_key=idempotency_key,
-                send_kwargs=send_kwargs,
-                prefix=prefix,
+                backoff=self.backoff,
+                max_attempts=1,  # Single attempt per drain cycle
+                platform=self.platform,
+                **send_kwargs
             )
             
             # Preserve permanent failure information

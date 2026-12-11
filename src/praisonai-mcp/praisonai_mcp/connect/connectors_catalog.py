@@ -1,6 +1,8 @@
-"""Official remote MCP connector catalog (verified vendor Streamable HTTP URLs)."""
+"""Bundled snapshot of the PraisonAI remote MCP connector catalog."""
 from __future__ import annotations
+import json
 from dataclasses import dataclass
+from importlib.resources import files
 from typing import Dict, List, Optional
 
 @dataclass(frozen=True)
@@ -11,20 +13,37 @@ class ConnectorEntry:
     oauth: bool = True
     docs_url: str = ""
 
-CONNECTOR_CATALOG: Dict[str, ConnectorEntry] = {
-    e.id: e for e in (
-        ConnectorEntry("github", "GitHub", "https://api.githubcopilot.com/mcp/", True, "https://docs.github.com/en/copilot/how-tos/provide-context/use-mcp/set-up-the-github-mcp-server"),
-        ConnectorEntry("linear", "Linear", "https://mcp.linear.app/mcp", True, "https://linear.app/docs/mcp"),
-        ConnectorEntry("notion", "Notion", "https://mcp.notion.com/mcp", True, "https://developers.notion.com/docs/mcp"),
-        ConnectorEntry("atlassian", "Atlassian", "https://mcp.atlassian.com/v2/mcp", True, "https://support.atlassian.com/atlassian-ai-gateway/docs/get-started-with-the-atlassian-remote-mcp-server/"),
-        ConnectorEntry("sentry", "Sentry", "https://mcp.sentry.dev/mcp", True, "https://docs.sentry.io/product/sentry-mcp/"),
-        ConnectorEntry("stripe", "Stripe", "https://mcp.stripe.com", True, "https://docs.stripe.com/mcp"),
-        ConnectorEntry("cloudflare", "Cloudflare", "https://mcp.cloudflare.com/mcp", True, "https://developers.cloudflare.com/agents/model-context-protocol/"),
-        ConnectorEntry("vercel", "Vercel", "https://mcp.vercel.com", True, "https://vercel.com/docs/mcp/vercel-mcp"),
-        ConnectorEntry("deepwiki", "DeepWiki", "https://mcp.deepwiki.com/mcp", False, "https://docs.devin.ai/work-with-devin/deepwiki-mcp"),
-        ConnectorEntry("openai-docs", "OpenAI Docs", "https://developers.openai.com/mcp", False, "https://developers.openai.com/api/docs/guides/tools-connectors-mcp"),
-    )
-}
+
+# Preserve the display order of the original built-in entries. New entries keep
+# the deterministic ordering of the generated catalog.
+_LEGACY_ORDER = (
+    "github", "linear", "notion", "atlassian", "sentry", "stripe",
+    "cloudflare", "vercel", "deepwiki", "openai-docs",
+)
+
+
+def _load_catalog() -> Dict[str, ConnectorEntry]:
+    resource = files(__package__).joinpath("connector-presets.json")
+    snapshot = json.loads(resource.read_text(encoding="utf-8"))
+    if snapshot["schema_version"] != 1:
+        raise ValueError("Unsupported bundled connector catalog version")
+    entries = {}
+    for item in snapshot["connectors"]:
+        connector_id = item["id"]
+        if connector_id in entries:
+            raise ValueError(f"Duplicate bundled connector ID: {connector_id}")
+        if item["transport"] != "streamable-http" or item["auth"] not in ("none", "oauth"):
+            raise ValueError(f"Unsupported transport or authentication for bundled connector: {connector_id}")
+        entries[connector_id] = ConnectorEntry(
+            id=connector_id, label=item["label"], url=item["url"],
+            oauth=item["auth"] == "oauth", docs_url=item["docs_url"],
+        )
+    catalog = {name: entries.pop(name) for name in _LEGACY_ORDER if name in entries}
+    catalog.update(entries)
+    return catalog
+
+
+CONNECTOR_CATALOG = _load_catalog()
 
 def list_connectors() -> List[ConnectorEntry]:
     return list(CONNECTOR_CATALOG.values())

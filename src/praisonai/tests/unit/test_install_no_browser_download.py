@@ -1,11 +1,8 @@
 """Regression guard for #4824: install must not force-download browsers.
 
-`pip install praisonai` must have NO network side-effects. Previously
-``setup.py`` overrode the install command with a ``PostInstallCommand`` that
-ran ``playwright install`` (all engines), and the legacy ``build.py`` /
-``post_install.py`` hooks did the same. That broke offline/air-gapped/CI
-installs. These tests assert the install-time subprocess is gone and that
-the packaging source contains no ``playwright install`` invocation.
+Installing PraisonAI must not launch a browser download. These tests verify
+that the obsolete wrapper ``setup.py`` stays absent and that the legacy
+``build.py`` and ``post_install.py`` hooks remain inert.
 """
 
 from __future__ import annotations
@@ -16,7 +13,6 @@ import tokenize
 from pathlib import Path
 
 WRAPPER_PKG = Path(__file__).resolve().parents[2] / "praisonai"
-SETUP_PY = WRAPPER_PKG / "setup.py"
 POST_INSTALL = WRAPPER_PKG / "setup" / "post_install.py"
 BUILD = WRAPPER_PKG / "setup" / "build.py"
 
@@ -45,17 +41,8 @@ def _code_only(source: str) -> str:
     return " ".join(out)
 
 
-def test_setup_py_has_no_cmdclass_override():
-    """setup.py must call plain setup() with no install-command override."""
-    code = _code_only(SETUP_PY.read_text())
-    assert "PostInstallCommand" not in code
-    assert "cmdclass" not in code
-
-
-def test_setup_py_does_not_invoke_playwright():
-    code = _code_only(SETUP_PY.read_text())
-    assert "playwright" not in code
-    assert "subprocess" not in code
+def test_wrapper_has_no_shadowed_setup_module():
+    assert not (WRAPPER_PKG / "setup.py").exists()
 
 
 def test_post_install_main_is_noop():

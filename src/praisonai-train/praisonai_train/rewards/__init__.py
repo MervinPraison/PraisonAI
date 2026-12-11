@@ -17,9 +17,9 @@ decorator would mean the config can only name functions from a module something
 else already imported, which is a worse failure to debug. Inline Python in YAML
 is a code-execution surface in a file people paste from the internet.
 
-An import path is inspectable before anything runs: `praisonai-train llm
---dry-run` resolves every one and reports the ones that do not exist, before
-the GPU time. That is the property the other two lack.
+`praisonai-train llm --dry-run` validates path syntax and built-in names
+without importing user modules. Training resolves custom rewards when the
+configured local or remote run starts.
 
 TRL calls each with `(prompts, completions, **kwargs)` and expects a list of
 floats, one per completion.
@@ -44,6 +44,12 @@ def resolve(spec):
     """
     if callable(spec):
         return spec
+    if isinstance(spec, str) and spec.startswith("builtin:"):
+        from praisonai_train.rewards.builtin import BUILTIN
+        name = spec.partition(":")[2]
+        if name not in BUILTIN:
+            raise RewardError(f"no built-in reward '{name}'. Built-ins: {', '.join(BUILTIN)}")
+        return BUILTIN[name]
     if not isinstance(spec, str) or ":" not in spec:
         raise RewardError(
             f"reward function {spec!r} is not a 'module:function' path. "

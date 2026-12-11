@@ -1,10 +1,8 @@
 """End-to-end tests for the training routes, against a real engine process.
 
-The engine is spawned exactly as the Tauri shell spawns it, the port is read
-from the line it announces on stdout, and every assertion goes over loopback
-HTTP. Nothing here is mocked: an earlier lifecycle suite in this repo silently
-skipped all eleven of its tests for months because it probed for the engine in
-a way that could not work, so these fail loudly rather than skip.
+The engine runs in a subprocess with a temporary data directory and its file
+credential store. Tests read the announced port and exercise real HTTP routes
+over loopback.
 """
 
 import atexit
@@ -23,7 +21,16 @@ import unittest
 import urllib.error
 import urllib.request
 
-ENGINE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "server.py")
+ENGINE_DIR = pathlib.Path(__file__).resolve().parent
+ENGINE_START = """
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import server
+
+server._SECRETS = server.FileSecretStore(server.DATA_DIR)
+server.main()
+"""
 PORT_MARKER = "PRAISONAI_PORT="
 
 
@@ -36,9 +43,13 @@ class EngineProcess:
                    PRAISONAI_DESKTOP_HOME=self.home,
                    PRAISONAI_TRAIN_CMD=train_cmd)
         self.proc = subprocess.Popen(
-            [sys.executable, "-u", ENGINE], env=env,
+            [sys.executable, "-u", "-c", ENGINE_START, str(ENGINE_DIR)], env=env,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        self.port = self._await_port()
+        try:
+            self.port = self._await_port()
+        except BaseException:
+            self.close()
+            raise
 
     def _await_port(self, timeout=60):
         deadline = time.time() + timeout
@@ -89,7 +100,10 @@ class EngineProcess:
             self.proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
             self.proc.kill()
-        shutil.rmtree(self.home, ignore_errors=True)
+            self.proc.wait()
+        finally:
+            self.proc.stdout.close()
+            shutil.rmtree(self.home, ignore_errors=True)
 
 
 _SCRIPTS = tempfile.mkdtemp(prefix="praison-train-scripts-")
@@ -355,6 +369,27 @@ class MethodPreflight(unittest.TestCase):
                                             reward_funcs=["mod:fn"])})
         self.assertEqual(status, 200, body)
 
+    def test_rloo_needs_reward_functions_like_grpo(self):
+        status, body = self.engine.request(
+            "/train/start", {"config": dict(CONFIG, method="rloo")})
+        self.assertEqual(status, 400, body)
+        self.assertIn("reward_funcs", body.get("error", ""))
+        status, body = self.engine.request(
+            "/train/start", {"config": dict(CONFIG, method="rloo",
+                                            reward_funcs=["mod:fn"])})
+        self.assertEqual(status, 200, body)
+
+    def test_distill_needs_a_teacher_model_and_the_form_collects_it(self):
+        status, body = self.engine.request(
+            "/train/start", {"config": dict(CONFIG, method="distill")})
+        self.assertEqual(status, 400, body)
+        self.assertIn("teacher_model", body.get("error", ""))
+        self.assertNotIn("command line", body["error"])  # the form has the field
+        status, body = self.engine.request(
+            "/train/start", {"config": dict(CONFIG, method="distill",
+                                            teacher_model="org/teacher")})
+        self.assertEqual(status, 200, body)
+
     def test_the_default_method_still_starts(self):
         status, body = self.engine.request("/train/start", {"config": CONFIG})
         self.assertEqual(status, 200, body)
@@ -365,6 +400,33 @@ class MethodPreflight(unittest.TestCase):
         status, body = self.engine.request(
             "/train/start", {"config": dict(CONFIG, method="dpo")})
         self.assertEqual(status, 200, body)
+
+
+class EnvironmentPreflight(unittest.TestCase):
+    """POST /train/preflight answers before Start, and starts nothing."""
+
+    @classmethod
+    def setUpClass(cls):
+        # PRAISONAI_TRAIN_CMD is set, so the engine must not judge its own torch.
+        cls.engine = EngineProcess(_python("print('ok')"))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.engine.close()
+
+    def test_a_missing_dataset_file_is_reported_without_starting_training(self):
+        missing = os.path.join(self.engine.home, "absent.jsonl")
+        status, body = self.engine.request("/train/preflight", {"config": {
+            "model_name": "unsloth/Qwen3-8B", "dataset": [{"name": missing}]}})
+        self.assertEqual(status, 200, body)
+        self.assertTrue(any("not found" in p for p in body["problems"]), body)
+        self.assertTrue(any("skipped" in w for w in body["warnings"]), body)
+        _, runs = self.engine.request("/train/runs")
+        self.assertEqual(runs["runs"], [])            # a check is not a run
+
+    def test_a_config_that_is_not_an_object_is_refused(self):
+        status, body = self.engine.request("/train/preflight", {"config": ["x"]})
+        self.assertEqual(status, 400, body)
 
 
 class TrainConcurrency(unittest.TestCase):

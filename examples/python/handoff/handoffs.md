@@ -108,7 +108,7 @@ filtered_handoff = handoff(
     input_filter=handoff_filters.remove_all_tools
 )
 
-# Keep only last N messages
+# Keep up to five messages. A tool result is dropped if its call falls outside the window.
 limited_handoff = handoff(
     agent,
     input_filter=handoff_filters.keep_last_n_messages(5)

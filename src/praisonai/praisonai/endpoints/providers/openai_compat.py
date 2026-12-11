@@ -10,6 +10,7 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional, Iterator
 
+from ...capabilities.completions import _DEFAULT_TEXT_COMPLETION_MODEL
 from .base import BaseProvider, InvokeResult, HealthResult
 from ..discovery import EndpointInfo, ProviderInfo
 
@@ -101,7 +102,7 @@ class OpenAICompatProvider(BaseProvider):
                     "type": "object",
                     "properties": {
                         "prompt": {"type": "string"},
-                        "model": {"type": "string", "default": "gpt-3.5-turbo-instruct"},
+                        "model": {"type": "string", "default": _DEFAULT_TEXT_COMPLETION_MODEL},
                         "temperature": {"type": "number", "default": 1.0},
                         "max_tokens": {"type": "integer"}
                     },
@@ -200,6 +201,7 @@ class OpenAICompatProvider(BaseProvider):
     def _handle_chat_completions(self, input_data: Optional[Dict[str, Any]], stream: bool = False) -> InvokeResult:
         """Handle /v1/chat/completions endpoint."""
         from praisonai.capabilities.completions import chat_completion
+        from praisonai.capabilities.messages import _message_model_options
         
         try:
             input_data = input_data or {}
@@ -210,12 +212,18 @@ class OpenAICompatProvider(BaseProvider):
             max_tokens = input_data.get("max_tokens")
             tools = input_data.get("tools")
             tool_choice = input_data.get("tool_choice")
+            sampling_extras = {
+                k: input_data[k]
+                for k in ("top_p", "top_k", "custom_llm_provider")
+                if input_data.get(k) is not None
+            }
+            model_options = _message_model_options(model, temperature, sampling_extras)
             
             # Call PraisonAI completion capability
             result = chat_completion(
                 messages=messages,
-                model=model,
-                temperature=temperature,
+                model=model_options["model"],
+                temperature=model_options.get("temperature"),
                 max_tokens=max_tokens,
                 tools=tools,
                 tool_choice=tool_choice,
@@ -246,7 +254,7 @@ class OpenAICompatProvider(BaseProvider):
         try:
             input_data = input_data or {}
             prompt = input_data.get("prompt", "")
-            model = input_data.get("model", "gpt-3.5-turbo-instruct")
+            model = input_data.get("model", _DEFAULT_TEXT_COMPLETION_MODEL)
             temperature = input_data.get("temperature", 1.0)
             max_tokens = input_data.get("max_tokens")
             
@@ -278,6 +286,12 @@ class OpenAICompatProvider(BaseProvider):
         # Return common models supported by LiteLLM
         models = [
             {
+                "id": "gpt-6-luna",
+                "object": "model",
+                "created": int(time.time()),
+                "owned_by": "openai",
+            },
+            {
                 "id": "gpt-4o-mini",
                 "object": "model",
                 "created": int(time.time()),
@@ -296,7 +310,7 @@ class OpenAICompatProvider(BaseProvider):
                 "owned_by": "openai",
             },
             {
-                "id": "claude-3-5-sonnet-20241022",
+                "id": "claude-sonnet-5-5",
                 "object": "model",
                 "created": int(time.time()),
                 "owned_by": "anthropic",
@@ -504,7 +518,7 @@ class OpenAICompatProvider(BaseProvider):
             "id": result.id or f"cmpl-{uuid.uuid4().hex[:8]}",
             "object": "text_completion",
             "created": int(time.time()),
-            "model": result.model or "gpt-3.5-turbo-instruct",
+            "model": result.model or _DEFAULT_TEXT_COMPLETION_MODEL,
             "choices": [
                 {
                     "index": 0,

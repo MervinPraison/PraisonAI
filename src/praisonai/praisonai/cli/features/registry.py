@@ -28,8 +28,7 @@ class RegistryHandler:
     EXIT_GENERAL_ERROR = 1
     EXIT_VALIDATION_ERROR = 2
     EXIT_NETWORK_ERROR = 10
-    EXIT_AUTH_ERROR = 9
-    
+
     def __init__(self):
         """Initialize the handler."""
         pass
@@ -109,10 +108,6 @@ Options for 'status':
     def _print_error(self, message: str):
         """Print error message."""
         print(f"Error: {message}", file=sys.stderr)
-    
-    def _print_success(self, message: str):
-        """Print success message."""
-        print(f"✓ {message}")
     
     def _print_json(self, data: Any):
         """Print JSON output."""

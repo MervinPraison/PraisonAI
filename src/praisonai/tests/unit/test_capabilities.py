@@ -129,7 +129,8 @@ class TestImagesCapabilities:
         captured = mock_image_generation.call_args.kwargs
         assert 'response_format' not in captured
         assert captured.get('drop_params') is True
-        assert captured['model'] == "gpt-image-2.5-flare"
+        # Prefixed with openai/ when LiteLLM's model map does not list it.
+        assert captured['model'] in ("gpt-image-2.5-flare", "openai/gpt-image-2.5-flare")
         assert captured['prompt'] == "green pixel"
 
     @patch('litellm.image_generation')
@@ -187,7 +188,8 @@ class TestImagesCapabilities:
         image_generate("x")
 
         captured = mock_image_generation.call_args.kwargs
-        assert captured['model'] == "gpt-image-2.5-flare"
+        # Prefixed with openai/ when LiteLLM's model map does not list it.
+        assert captured['model'] in ("gpt-image-2.5-flare", "openai/gpt-image-2.5-flare")
         assert 'quality' not in captured  # "standard" is not a valid gpt-image quality
 
     @patch('litellm.image_generation')
@@ -228,6 +230,31 @@ class TestImagesCapabilities:
         assert results[0].b64_json == "AA=="
         assert params.items() <= bodies[0].items()
         assert "response_format" not in bodies[0]
+
+    def test_aimage_generate_bare_new_model_reaches_the_wire(self):
+        """aimage_generation resolves the provider from the model name alone, so a
+        bare name missing from LiteLLM's model map must still reach OpenAI."""
+        import asyncio
+        import json
+        httpx = pytest.importorskip("httpx")
+        openai = pytest.importorskip("openai")
+        pytest.importorskip("litellm")
+        from praisonai.capabilities.images import aimage_generate
+
+        bodies = []
+
+        def handler(request):
+            bodies.append(json.loads(request.content))
+            return httpx.Response(200, json={"created": 1, "data": [{"b64_json": "AA=="}]})
+
+        client = openai.AsyncOpenAI(api_key="sk-test",
+                                    http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+        results = asyncio.run(aimage_generate("x", model="gpt-image-2.6-flare",
+                                              api_key="sk-test", client=client))
+
+        assert results[0].b64_json == "AA=="
+        assert results[0].model == "gpt-image-2.6-flare"
+        assert bodies[0]["model"] == "gpt-image-2.6-flare"
 
     @patch('litellm.aimage_generation')
     def test_aimage_generate_forwards_quality(self, mock_aimage_generation):
@@ -821,24 +848,24 @@ class TestNewCapabilities:
         assert session.id == "realtime-abc123"
 
     def test_realtime_connect_defaults_to_gpt_realtime(self):
-        """Default model must be the GA (non-deprecated) gpt-realtime id."""
+        """Default model must be the GA (non-deprecated) gpt-realtime-2.1 id."""
         from praisonai.capabilities.realtime import realtime_connect
 
         session = realtime_connect(api_base="wss://api.openai.com")
 
-        assert session.model == "gpt-realtime"
-        assert "model=gpt-realtime" in session.url
+        assert session.model == "gpt-realtime-2.1"
+        assert "model=gpt-realtime-2.1" in session.url
 
     def test_arealtime_connect_defaults_to_gpt_realtime(self):
-        """Async default model must match the sync GA gpt-realtime id."""
+        """Async default model must match the sync GA gpt-realtime-2.1 id."""
         import asyncio
 
         from praisonai.capabilities.realtime import arealtime_connect
 
         session = asyncio.run(arealtime_connect(api_base="wss://api.openai.com"))
 
-        assert session.model == "gpt-realtime"
-        assert "model=gpt-realtime" in session.url
+        assert session.model == "gpt-realtime-2.1"
+        assert "model=gpt-realtime-2.1" in session.url
 
     def test_mcp_result_dataclass(self):
         """Test MCPResult dataclass."""

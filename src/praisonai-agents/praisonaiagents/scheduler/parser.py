@@ -11,6 +11,7 @@ Supported formats:
     "*/30m"                   → every 1800s
     "*/6h"                    → every 21600s
     "*/10s"                   → every 10s
+    "every 5 minutes"         → every 300s ("every hour", "every 2 days", …)
     "3600"                    → every 3600s (raw seconds)
     "cron:0 7 * * *"          → cron expression
     "at:2026-03-01T09:00:00"  → one-shot ISO timestamp (naive = wall clock in
@@ -50,6 +51,27 @@ _UNIT_MULTIPLIER = {
     "m": 60, "min": 60, "minute": 60, "minutes": 60,
     "h": 3600, "hr": 3600, "hour": 3600, "hours": 3600,
 }
+
+# Natural-language interval: "every 5 minutes", "every hour", "every 2 days".
+_EVERY_UNITS = {
+    **_UNIT_MULTIPLIER,
+    "secs": 1, "mins": 60, "hrs": 3600,
+    "day": 86400, "days": 86400, "week": 604800, "weeks": 604800,
+}
+_EVERY_INTERVAL_RE = re.compile(
+    r"^every\s+(?:(\d+)\s*)?("
+    + "|".join(sorted(_EVERY_UNITS, key=len, reverse=True))
+    + r")$",
+    re.IGNORECASE,
+)
+
+
+def _interval(value: int, unit: str, tz: str | None) -> Schedule:
+    """Build an interval Schedule; a zero interval would fire on every tick."""
+    seconds = value * _EVERY_UNITS[unit.lower()]
+    if seconds < 1:
+        raise ValueError("Schedule interval must be at least 1 second")
+    return Schedule(kind="every", every_seconds=seconds, tz=tz)
 
 # Day-of-week names → cron day field (0 or 7 = Sunday). Aliases map to ranges.
 _NL_DOW = {
@@ -177,12 +199,14 @@ def _cron_schedule(cron_expr: str, tz: str | None) -> Schedule:
     ("every day at 9am") arrives through this path.
     """
     try:
-        import croniter  # noqa: F401  # type: ignore[import-untyped]
+        from croniter import croniter  # type: ignore[import-untyped]
     except ImportError as exc:
         raise ValueError(
             f"Schedule {cron_expr!r} needs the cron engine, which is not "
             "installed. Install with: pip install croniter"
         ) from exc
+    if not croniter.is_valid(cron_expr):
+        raise ValueError(f"Invalid cron expression: {cron_expr!r}")
     return Schedule(kind="cron", cron_expr=cron_expr, tz=tz)
 
 
@@ -219,22 +243,22 @@ def parse_schedule(expr: str, tz: str | None = None) -> Schedule:
         at_str = expr[3:].strip()
         if not at_str:
             raise ValueError("Empty timestamp after 'at:' prefix")
+        # Python 3.10's fromisoformat() does not accept the UTC designator.
+        utc_designator = at_str.endswith("Z")
+        iso_value = at_str[:-1] + "+00:00" if utc_designator else at_str
         try:
-            parsed = datetime.fromisoformat(at_str)
-        except ValueError:
-            parsed = None  # unparseable: stored verbatim, is_due() logs it
-        if parsed is not None:
-            from .due import localize_wall_clock
-            at_str = localize_wall_clock(parsed, tz).isoformat()
-        return Schedule(kind="at", at=at_str, tz=tz)
+            parsed = datetime.fromisoformat(iso_value)
+            if utc_designator and parsed.tzinfo is None:
+                raise ValueError("UTC designator requires a time")
+        except ValueError as exc:
+            raise ValueError(f"Invalid ISO timestamp after 'at:' prefix: {at_str!r}") from exc
+        from .due import localize_wall_clock
+        return Schedule(kind="at", at=localize_wall_clock(parsed, tz).isoformat(), tz=tz)
 
     # Interval pattern: */30m, */6h, */10s
-    m = _INTERVAL_RE.match(expr)
+    m = _INTERVAL_RE.match(expr) or _EVERY_INTERVAL_RE.match(expr)
     if m:
-        value = int(m.group(1))
-        unit = m.group(2).lower()
-        seconds = value * _UNIT_MULTIPLIER[unit]
-        return Schedule(kind="every", every_seconds=seconds, tz=tz)
+        return _interval(int(m.group(1) or 1), m.group(2), tz)
 
     # Relative pattern: "in 20 minutes"
     m = _RELATIVE_RE.match(expr)
@@ -272,6 +296,6 @@ def parse_schedule(expr: str, tz: str | None = None) -> Schedule:
 
     raise ValueError(
         f"Unrecognised schedule expression: {expr!r}. "
-        "Use 'hourly', 'daily', '*/30m', 'cron:EXPR', 'at:ISO', 'in N minutes', "
+        "Use 'hourly', 'daily', '*/30m', 'every 5 minutes', 'cron:EXPR', 'at:ISO', 'in N minutes', "
         "'at 9am', 'every day at 9am', 'weekdays at 9am', or 'every monday 9am'."
     )

@@ -25,7 +25,7 @@ print(f"Usage: {result.usage}")
 print("\n=== Text Completion ===")
 result = text_completion(
     prompt="The capital of France is",
-    model="gpt-3.5-turbo-instruct",
+    model="gpt-5.6-terra",
     max_tokens=10
 )
 print(f"Response: {result.content}")

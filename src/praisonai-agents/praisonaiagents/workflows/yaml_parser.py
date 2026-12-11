@@ -15,6 +15,7 @@ from pathlib import Path
 
 from .._logging import get_logger
 from ..agent.agent import Agent
+from ..llm.model_providers import DEFAULT_MODEL
 from .workflows import Workflow, route, parallel, loop, repeat, Include, include
 from ..task.task import Task
 
@@ -461,7 +462,7 @@ class YAMLWorkflowParser:
             if 'llm' in role_config:
                 llm_config = role_config['llm']
                 if isinstance(llm_config, dict):
-                    agent['llm'] = llm_config.get('model', 'gpt-4o-mini')
+                    agent['llm'] = llm_config.get('model', DEFAULT_MODEL)
                 else:
                     agent['llm'] = llm_config
             
@@ -899,15 +900,18 @@ class YAMLWorkflowParser:
             List of workflow steps (Agent, Task, or pattern objects)
         """
         steps = []
-        
+        step_names = {step["name"] for step in steps_data if step.get("name")}
+
         for step_data in steps_data:
-            step = self._parse_single_step(step_data)
+            step = self._parse_single_step(step_data, len(steps), step_names)
             if step is not None:
                 steps.append(step)
         
         return steps
     
-    def _parse_single_step(self, step_data: Dict) -> Any:
+    def _parse_single_step(
+        self, step_data: Dict, index: int = 0, step_names: Optional[set[str]] = None,
+    ) -> Any:
         """
         Parse a single step definition.
         
@@ -931,106 +935,52 @@ class YAMLWorkflowParser:
         elif 'if' in step_data:
             return self._parse_if_step(step_data)
         elif 'agent' in step_data:
-            return self._parse_agent_step(step_data)
+            return self._parse_agent_step(step_data, index, step_names)
         else:
             # Generic step
             return self._parse_generic_step(step_data)
     
-    def _parse_agent_step(self, step_data: Dict) -> Agent:
-        """
-        Parse an agent step.
-        
-        Args:
-            step_data: Step definition with 'agent' key
-            
-        Returns:
-            Agent object
-        """
-        agent_id = step_data['agent']
-        
-        if agent_id in self._agents:
-            agent = self._agents[agent_id]
-            
-            # Store step name if provided
-            step_name = step_data.get('name')
-            if step_name:
-                agent._yaml_step_name = step_name
-            
-            # If there's an action, we need to handle it
-            action = step_data.get('action')
-            if action:
-                # Store action as task for the agent
-                agent._yaml_action = action
-            
-            # Handle guardrail
-            guardrail = step_data.get('guardrail')
-            if guardrail:
-                agent._yaml_guardrail = guardrail
-            
-            # Handle max_retries
-            max_retries = step_data.get('max_retries')
-            if max_retries:
-                agent._yaml_max_retries = max_retries
-            
-            # Handle expected_output (feature parity with agents.yaml tasks)
-            expected_output = step_data.get('expected_output')
-            if expected_output:
-                agent._yaml_expected_output = expected_output
-            
-            # Handle context/dependencies (feature parity with agents.yaml tasks)
-            context = step_data.get('context')
-            if context:
-                agent._yaml_context = context
-            
-            # Handle output_file
-            output_file = step_data.get('output_file')
-            if output_file:
-                agent._yaml_output_file = output_file
-            
-            # Handle output_json (structured output)
-            output_json = step_data.get('output_json')
-            if output_json:
-                agent._yaml_output_json = output_json
-            
-            # Handle output_pydantic
-            output_pydantic = step_data.get('output_pydantic')
-            if output_pydantic:
-                agent._yaml_output_pydantic = output_pydantic
-            
-            # Handle create_directory
-            create_directory = step_data.get('create_directory')
-            if create_directory is not None:
-                agent._yaml_create_directory = create_directory
-            
-            # Handle callback
-            callback = step_data.get('callback')
-            if callback:
-                agent._yaml_callback = callback
-            
-            # Handle async_execution
-            async_execution = step_data.get('async_execution')
-            if async_execution is not None:
-                agent._yaml_async_execution = async_execution
-            
-            # Handle output_variable (store output in named variable for loop iteration)
-            output_variable = step_data.get('output_variable')
-            if output_variable:
-                agent._yaml_output_variable = output_variable
-            
-            # Handle skip_on_failure (robustness: allow workflow to continue if step fails)
-            skip_on_failure = step_data.get('skip_on_failure')
-            if skip_on_failure is not None:
-                agent._yaml_skip_on_failure = skip_on_failure
-            
-            # Handle retry_delay (robustness: seconds between retries)
-            retry_delay = step_data.get('retry_delay')
-            if retry_delay is not None:
-                agent._yaml_retry_delay = retry_delay
-            
-            return agent
-        else:
+    def _parse_agent_step(
+        self, step_data: Dict, index: int = 0, step_names: Optional[set[str]] = None,
+    ) -> Union[Agent, Task]:
+        """Bind step settings to a Task while retaining the configured agent."""
+        agent_id = step_data["agent"]
+        if agent_id not in self._agents:
             raise ValueError(f"Agent '{agent_id}' not defined in agents section")
-    
+        agent = self._agents[agent_id]
+        fields = (
+            "context", "expected_output", "max_retries", "output_file", "output_json",
+            "output_pydantic", "create_directory", "callback", "async_execution",
+            "output_variable", "skip_on_failure", "retry_delay",
+        )
+        options = {key: step_data[key] for key in fields if step_data.get(key) is not None}
+        if step_data.get("guardrail") is not None:
+            options["guardrails"] = step_data["guardrail"]
+        name = step_data.get("name")
+        default_name = getattr(agent, "name", f"agent_{index + 1}")
+        if not name and step_names is not None:
+            if default_name in step_names:
+                suffix = index + 1
+                while f"{default_name}_{suffix}" in step_names:
+                    suffix += 1
+                name = f"{default_name}_{suffix}"
+            step_names.add(name or default_name)
+        action = step_data.get("action")
+        if not (name or action or options):
+            return agent
+
+        default_action = "{{previous_output}}" if index > 0 else "{{input}}"
+        task = Task(
+            name=name or default_name,
+            agent=agent,
+            tools=getattr(agent, "tools", None),
+            action=action or default_action,
+            **options,
+        )
+        if action:
+            task._yaml_has_action = True
+        return task
+
     def _parse_include_step(self, step_data: Dict) -> Include:
         """
         Parse an include pattern step.
@@ -1087,22 +1037,9 @@ class YAMLWorkflowParser:
         
         condition = if_config.get('condition', '')
         
-        # Parse then steps
-        then_steps = []
-        then_config = if_config.get('then', [])
-        for step in then_config:
-            parsed = self._parse_single_step(step)
-            if parsed:
-                then_steps.append(parsed)
-        
-        # Parse else steps (optional)
-        else_steps = []
-        else_config = if_config.get('else', [])
-        for step in else_config:
-            parsed = self._parse_single_step(step)
-            if parsed:
-                else_steps.append(parsed)
-        
+        then_steps = self._parse_steps(if_config.get('then', []))
+        else_steps = self._parse_steps(if_config.get('else', []))
+
         return If(
             condition=condition,
             then_steps=then_steps,
@@ -1151,15 +1088,9 @@ class YAMLWorkflowParser:
         # Build list of parallel steps
         parallel_steps = []
         for item in parallel_config:
-            if 'agent' in item:
-                agent_id = item['agent']
-                if agent_id in self._agents:
-                    agent = self._agents[agent_id]
-                    # Store action if present
-                    if 'action' in item:
-                        agent._yaml_action = item['action']
-                    parallel_steps.append(agent)
-        
+            if isinstance(item, dict) and item.get('agent') in self._agents:
+                parallel_steps.append(self._parse_agent_step(item, len(parallel_steps)))
+
         # Forward optional fan-out controls so YAML has parity with the Python
         # API. context defaults to "full" (exact pass-through, no data loss);
         # opt into token savings with context: truncate|summarize.
@@ -1237,13 +1168,8 @@ class YAMLWorkflowParser:
         # Check for multi-step form (NEW) - steps: at step_data level or inside loop config
         nested_steps = step_data.get('steps') or loop_config.get('steps')
         if nested_steps and isinstance(nested_steps, list) and len(nested_steps) > 0:
-            # Parse each nested step
-            parsed_steps = []
-            for nested_step_data in nested_steps:
-                parsed_step = self._parse_single_step(nested_step_data)
-                if parsed_step is not None:
-                    parsed_steps.append(parsed_step)
-            
+            parsed_steps = self._parse_steps(nested_steps)
+
             if parsed_steps:
                 # Extract output_variable from step level
                 output_variable = step_data.get('output_variable')
@@ -1266,20 +1192,15 @@ class YAMLWorkflowParser:
         # First check for agent at step level (original syntax)
         agent_id = step_data.get('agent')
         if agent_id and agent_id in self._agents:
-            agent_or_step = self._agents[agent_id]
-            # Store action if present
-            if 'action' in step_data:
-                agent_or_step._yaml_action = step_data['action']
-        
+            agent_or_step = self._parse_agent_step({"agent": agent_id, "action": step_data.get("action")})
+
         # Check for step: syntax (nested form)
         if 'step' in step_data:
             step_def = step_data['step']
             if isinstance(step_def, dict) and 'agent' in step_def:
                 agent_id = step_def['agent']
                 if agent_id in self._agents:
-                    agent_or_step = self._agents[agent_id]
-                    if 'action' in step_def:
-                        agent_or_step._yaml_action = step_def['action']
+                    agent_or_step = self._parse_agent_step(step_def)
             elif isinstance(step_def, str):
                 # step: agent_name shorthand
                 if step_def in self._agents:
@@ -1334,12 +1255,8 @@ class YAMLWorkflowParser:
         agent_id = step_data.get('agent')
         
         if agent_id and agent_id in self._agents:
-            agent = self._agents[agent_id]
-            
-            # Store action if present
-            if 'action' in step_data:
-                agent._yaml_action = step_data['action']
-            
+            agent = self._parse_agent_step({"agent": agent_id, "action": step_data.get("action")})
+
             # Get repeat parameters
             until = repeat_config.get('until')
             max_iterations = repeat_config.get('max_iterations', 5)

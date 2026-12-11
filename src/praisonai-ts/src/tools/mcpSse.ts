@@ -1,6 +1,7 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 import { BaseTool } from './base';
+import { createToolDiscoveryClient } from '../utils/mcp-pagination';
 
 export interface MCPToolInfo {
   name: string;
@@ -71,7 +72,7 @@ export class MCP implements Iterable<MCPTool> {
     }
     
     try {
-      this.client = new Client({ name: 'praisonai-ts-mcp', version: '1.0.0' });
+      this.client = createToolDiscoveryClient(Client, { name: 'praisonai-ts-mcp', version: '1.0.0' });
       const transport = new SSEClientTransport(new URL(this.url));
       await this.client.connect(transport);
       const { tools } = await this.client.listTools();

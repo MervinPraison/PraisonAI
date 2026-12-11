@@ -267,7 +267,9 @@ async def test_workflow_strict_schema_preserves_patterns(
             "max_iterations", 5
         )
     if "parallel" in expected[0]:
-        assert workflow.steps[0].steps == [parser._agents["greeter"]]
+        (branch,) = workflow.steps[0].steps
+        assert branch.agent is parser._agents["greeter"]
+        assert branch.action == expected[0]["parallel"][0]["action"]
 
 
 @pytest.mark.offline
@@ -430,11 +432,12 @@ async def test_generated_step_options_reach_the_yaml_parser(
     await generator.agenerate()
     assert yaml.safe_load(target.read_text())["steps"] == [options]
     parser = YAMLWorkflowParser()
-    parser.parse_file(target)
-    agent = parser._agents["writer"]
-    assert agent._yaml_output_file == "report.md"
-    assert agent._yaml_context == ["research"]
-    assert agent._yaml_guardrail == "Check the report"
+    (step,) = parser.parse_file(target).steps
+    assert step.agent is parser._agents["writer"]
+    assert step.output_file == "report.md"
+    assert step.context == ["research"]
+    assert step.guardrail == "Check the report"
+    assert step.output_variable == "report_result"
 
 
 @pytest.mark.offline

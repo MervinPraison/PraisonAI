@@ -12,10 +12,12 @@ import logging
 import random
 import re
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Optional, Set
 
 logger = logging.getLogger(__name__)
+_outbox_managed_send = ContextVar("outbox_managed_send", default=False)
 
 
 @dataclass
@@ -590,6 +592,8 @@ async def deliver_with_retry(
     if is_recoverable is None:
         is_recoverable = lambda e: is_recoverable_error(e, platform)
     
+    if _outbox_managed_send.get():
+        parked_store = None
     last_error = None
     attempt = 0
     

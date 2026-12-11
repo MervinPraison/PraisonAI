@@ -55,6 +55,7 @@ jobs:
           set -euo pipefail
           rsync -a --delete \
             --exclude '.git/' \
+            --exclude '.github/' \
             --exclude 'node_modules/' \
             --exclude 'dist/' \
             --exclude 'coverage/' \

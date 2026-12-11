@@ -18,6 +18,7 @@ the planner guarantees the identical schedule resumes.
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable, Dict, List, Optional, Sequence
@@ -25,6 +26,8 @@ from typing import Awaitable, Callable, Dict, List, Optional, Sequence
 from .protocols import RoomEvent, RoomTurnPlannerProtocol, RoundRobinRoomPlanner
 
 __all__ = ["RoomConfig", "Room"]
+
+logger = logging.getLogger(__name__)
 
 
 # An agent turn: given the rendered transcript, produce this speaker's reply.
@@ -47,6 +50,8 @@ class RoomConfig:
         planner: Planner selector; ``"round_robin"`` -> :class:`RoundRobinRoomPlanner`.
         max_rounds: Hard cap on turn-taking rounds (passed to the planner).
         max_messages: Hard cap on messages per human-initiated activity.
+        lead: Optional roster id that alone answers an unaddressed message and
+            ``@``-mentions who else should reply (``None`` = everyone replies).
     """
 
     name: str
@@ -54,10 +59,15 @@ class RoomConfig:
     planner: str = "round_robin"
     max_rounds: int = 3
     max_messages: int = 20
+    lead: Optional[str] = None
 
     def __post_init__(self) -> None:
         if not self.name:
             raise ValueError("RoomConfig.name must be a non-empty string")
+        if self.lead is not None and self.lead not in self.roster:
+            raise ValueError(
+                f"RoomConfig {self.name!r}: lead {self.lead!r} must be on the roster"
+            )
         if self.planner != "round_robin":
             raise ValueError(
                 f"Unknown room planner {self.planner!r}; expected 'round_robin'"
@@ -70,7 +80,9 @@ class RoomConfig:
     def build_planner(self) -> RoomTurnPlannerProtocol:
         """Construct the planner this config selects."""
         return RoundRobinRoomPlanner(
-            max_rounds=self.max_rounds, max_messages=self.max_messages
+            max_rounds=self.max_rounds,
+            max_messages=self.max_messages,
+            lead=self.lead,
         )
 
     def to_dict(self) -> Dict[str, object]:
@@ -81,6 +93,7 @@ class RoomConfig:
             "planner": self.planner,
             "max_rounds": self.max_rounds,
             "max_messages": self.max_messages,
+            "lead": self.lead,
         }
 
     @classmethod
@@ -119,6 +132,7 @@ class RoomConfig:
             planner=str(data.get("planner", "round_robin")),
             max_rounds=int(data.get("max_rounds", 3)),
             max_messages=int(data.get("max_messages", 20)),
+            lead=None if data.get("lead") is None else str(data.get("lead")),
         )
 
 
@@ -216,8 +230,18 @@ class Room:
         async with self._lock:
             self.transcript.append(event)
             produced: List[RoomEvent] = []
+            roster = self.config.roster
+            roster_set = set(roster)
+            routing_lead = None
+            if (
+                isinstance(self.planner, RoundRobinRoomPlanner)
+                and self.planner.lead in roster_set
+                and event.speaker not in roster_set
+                and not self.planner._opening_addresses(event, roster, roster_set)
+            ):
+                routing_lead = self.planner.lead
             while True:
-                nxt = self.planner.plan_next(self.config.roster, self.transcript)
+                nxt = self.planner.plan_next(roster, self.transcript)
                 if nxt is None:
                     break
                 rnd = self._scheduled_round(nxt)
@@ -227,8 +251,26 @@ class Room:
                     # instead of re-scheduling the same missing agent forever.
                     turn = RoomEvent(speaker=nxt, content="", round=rnd, passed=True)
                 else:
-                    content = await reply(self._render(self.transcript))
-                    turn = RoomEvent(speaker=nxt, content=content or "", round=rnd)
+                    prompt = self._render(self.transcript)
+                    is_routing_turn = rnd == 0 and nxt == routing_lead
+                    try:
+                        content = await reply(prompt) or ""
+                    except InterruptedError:
+                        raise
+                    except Exception:
+                        if not is_routing_turn:
+                            raise
+                        logger.warning(
+                            "Room %r lead %r failed, continuing with the roster",
+                            self.config.name,
+                            nxt,
+                            exc_info=True,
+                        )
+                        content = ""
+                    if is_routing_turn and not content.strip():
+                        turn = RoomEvent(speaker=nxt, content="", round=rnd, passed=True)
+                    else:
+                        turn = RoomEvent(speaker=nxt, content=content, round=rnd)
                 self.transcript.append(turn)
                 produced.append(turn)
             return produced

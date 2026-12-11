@@ -104,12 +104,19 @@ impl AgentBuilder {
     /// Set the temperature
     pub fn temperature(mut self, temp: f32) -> Self {
         self.llm_config.temperature = temp;
+        self.llm_config.temperature_explicit = true;
         self
     }
 
     /// Set max tokens
     pub fn max_tokens(mut self, max: u32) -> Self {
         self.llm_config.max_tokens = Some(max);
+        self
+    }
+
+    /// Set reasoning effort (e.g., "none", "low", "medium", "high")
+    pub fn reasoning_effort(mut self, effort: impl Into<String>) -> Self {
+        self.llm_config.reasoning_effort = Some(effort.into());
         self
     }
 
@@ -237,6 +244,7 @@ mod tests {
             .instructions("Be concise")
             .model("gpt-4")
             .temperature(0.5)
+            .reasoning_effort("low")
             .max_iterations(5)
             .verbose(true)
             .build()

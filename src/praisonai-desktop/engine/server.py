@@ -18,6 +18,7 @@ import secrets
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -122,6 +123,8 @@ _BOTS = None
 _KNOWLEDGE = None
 _MEDIA = None
 _STUDIO = None
+# The Channels supervisor can load dotenv credentials into os.environ later.
+_INHERITED_YIR_KEY = os.environ.get("YIR_API_KEY", "")
 LOCK_FORMAT_VERSION = 2
 
 
@@ -716,6 +719,13 @@ SETTINGS_PATH = DATA_DIR / "settings.json"
 MCP_PATH = DATA_DIR / "mcp.json"
 
 
+_MCP_CONFIG_LOCK = threading.Lock()
+
+
+class MCPNameConflict(ValueError):
+    """An MCP name already belongs to a different configuration."""
+
+
 def load_mcp() -> list:
     try:
         return json.loads(MCP_PATH.read_text()).get("servers", [])
@@ -728,6 +738,214 @@ def save_mcp(servers: list) -> None:
     tmp = MCP_PATH.with_suffix(".tmp")
     tmp.write_text(json.dumps({"servers": servers}, indent=1))
     _replace_with_retry(tmp, MCP_PATH)
+
+
+def update_mcp(body: dict) -> list:
+    if not isinstance(body, dict):
+        raise ValueError("expected an MCP configuration object")
+    action = body.get("action")
+    name = body.get("name")
+    with _MCP_CONFIG_LOCK:
+        servers = load_mcp()
+        if action == "add":
+            name = str(name or "").strip()
+            if not name:
+                raise ValueError("name is required")
+            if any(row.get("name") == name and row.get("url") for row in servers):
+                raise MCPNameConflict(f"MCP name {name!r} is already in use")
+            servers = [row for row in servers if row.get("name") != name]
+            servers.append({"name": name, "command": str(body.get("command", "")),
+                            "args": body.get("args") or [], "enabled": bool(body.get("enabled", True))})
+        elif action == "remove":
+            servers = [row for row in servers if row.get("name") != name]
+        elif action == "toggle":
+            for row in servers:
+                if row.get("name") == name:
+                    row["enabled"] = not row.get("enabled", True)
+        else:
+            raise ValueError("unknown action")
+        save_mcp(servers)
+    return servers
+
+
+# --- remote MCP connectors ------------------------------------------------------
+# The catalog, OAuth flow and handshake probe are the ones `praisonai connectors`
+# uses (praisonai_mcp + praisonaiagents.mcp), imported lazily so an install
+# without praisonai-mcp still starts. Tokens live in the CLI's MCPAuthStorage,
+# so authenticating here or in a terminal is the same sign-in; no reply carries
+# a token. A remote URL only enters mcp.json from the bundled catalog.
+CONNECTORS_HINT = "Remote connectors need praisonai-mcp: pip install praisonai-mcp"
+_CONNECTOR_STATE: dict = {}
+_CONNECTOR_LOCK = threading.Lock()
+
+
+def connector_catalog() -> list:
+    from praisonai_mcp.connect.connectors_catalog import list_connectors
+    return [{"id": e.id, "label": e.label, "url": e.url, "oauth": e.oauth,
+             "docs_url": e.docs_url} for e in list_connectors()]
+
+
+def add_connector(connector_id: str) -> dict:
+    from praisonai_mcp.connect.connectors_catalog import get_connector
+    entry = get_connector(connector_id)
+    if entry is None:
+        raise ValueError(f"unknown connector: {connector_id}")
+    row = {"name": entry.id, "label": entry.label, "url": entry.url,
+           "oauth": entry.oauth, "enabled": True}
+    with _MCP_CONFIG_LOCK:
+        servers = load_mcp()
+        for existing in servers:
+            if existing.get("name") == entry.id:
+                if existing.get("url") == entry.url:
+                    return existing
+                raise MCPNameConflict(f"MCP name {entry.id!r} is already in use")
+        save_mcp([*servers, row])
+        with _CONNECTOR_LOCK:
+            _CONNECTOR_STATE.pop(entry.id, None)
+    return row
+
+
+def _remote_connector(name: str) -> dict:
+    for row in load_mcp():
+        if row.get("name") == name and row.get("url"):
+            return row
+    raise KeyError(f"no such remote connector: {name}")
+
+
+def _oauth_provider(row: dict, open_browser: bool = False):
+    from praisonaiagents.mcp.oauth_provider import MCPOAuthProvider
+    return MCPOAuthProvider(mcp_name=row["name"], server_url=row["url"],
+                            open_browser=open_browser)
+
+
+def _connector_token(row: dict):
+    """The stored bearer for `row`, or None. Never leaves the engine."""
+    if not row.get("oauth"):
+        return None
+    try:
+        return _oauth_provider(row).get_valid_token()
+    except Exception as exc:  # noqa: BLE001 - absent storage reads as signed out
+        logging.getLogger(__name__).debug("connector token lookup failed: %s", exc)
+        return None
+
+
+def _set_connector_state(name: str, **values) -> dict:
+    with _CONNECTOR_LOCK:
+        state = _CONNECTOR_STATE.setdefault(name, {})
+        state.update(values)
+        return dict(state)
+
+
+def check_connector(name: str, timeout: float = 20.0) -> dict:
+    """Real initialize + tools/list against the connector; records the result."""
+    row = _remote_connector(name)
+    from praisonai_mcp.connect import probe
+    from praisonai_mcp.connect.catalog import ServerSpec
+    token = _connector_token(row)
+    result = probe.verify(ServerSpec(name=name, url=row["url"]), timeout=timeout,
+                          headers={"Authorization": f"Bearer {token}"} if token else None)
+    return _set_connector_state(
+        name, health="ok" if result.ok else "error",
+        tools=result.tools if result.ok else 0,
+        health_error="" if result.ok else (result.error or "handshake failed")[:300],
+        checked_at=int(time.time()))
+
+
+def start_connector_auth(name: str) -> dict:
+    """Run the CLI's PKCE loopback flow in the background, then test."""
+    row = _remote_connector(name)
+    if not row.get("oauth"):
+        raise ValueError(f"{name} does not use OAuth")
+    with _CONNECTOR_LOCK:
+        state = _CONNECTOR_STATE.setdefault(name, {})
+        if state.get("auth") == "pending":
+            return dict(state)
+        state.update(auth="pending", auth_error="")
+        snapshot = dict(state)
+
+    def run() -> None:
+        try:
+            token = _oauth_provider(row, open_browser=True).ensure_authenticated(
+                timeout=30.0, callback_timeout=300.0)
+            if not token:
+                raise RuntimeError("authentication returned no token")
+            _set_connector_state(name, auth="ok", auth_error="")
+            check_connector(name)
+            outcome = "ok"
+        except Exception as exc:  # noqa: BLE001 - reported to the UI, not raised
+            _set_connector_state(name, auth="error",
+                                 auth_error=(str(exc) or type(exc).__name__)[:300])
+            outcome = "error"
+        _LOG.append(f"[connectors] auth {name}: {outcome}")
+
+    threading.Thread(target=run, daemon=True, name=f"mcp-auth-{name}").start()
+    return snapshot
+
+
+def connector_status() -> list:
+    """Remote connectors with auth and health; `connected` needs a passing tools/list."""
+    out = []
+    for row in load_mcp():
+        if not row.get("url"):
+            continue
+        with _CONNECTOR_LOCK:
+            st = dict(_CONNECTOR_STATE.get(row["name"], {}))
+        authed = bool(_connector_token(row)) if row.get("oauth") else None
+        if st.get("auth") == "pending":
+            state = "authenticating"
+        elif row.get("oauth") and not authed:
+            state = "needs_auth"
+        elif st.get("health") == "ok":
+            state = "connected"
+        elif st.get("health") == "error" or st.get("auth") == "error":
+            state = "needs_attention"
+        else:
+            state = "untested"
+        out.append({"name": row["name"], "label": row.get("label") or row["name"],
+                    "url": row["url"], "oauth": bool(row.get("oauth")),
+                    "enabled": bool(row.get("enabled", True)),
+                    "authenticated": authed, "state": state,
+                    "tools": st.get("tools", 0), "checked_at": st.get("checked_at"),
+                    "error": st.get("auth_error") or st.get("health_error") or ""})
+    return out
+
+
+# --- Connect hub ------------------------------------------------------------
+class ConnectUnavailable(RuntimeError):
+    """The engine's MCP package cannot provide the Connect catalog."""
+
+
+def _connect_api():
+    try:
+        from praisonai_mcp.cli.commands.connect import status_rows
+        from praisonai_mcp.connect.catalog import export_catalog, local_spec
+        from praisonai_mcp.connect.probe import verify
+    except ImportError as exc:
+        raise ConnectUnavailable(
+            "Connect needs praisonai-mcp>=0.2.11 in the Desktop engine's Python environment. "
+            "Update that environment or use praisonai connect in your CLI installation."
+        ) from exc
+    return status_rows, export_catalog, local_spec, verify
+
+
+def connect_clients() -> list:
+    """Join CLI status with generated configuration for local editors."""
+    status_rows, export_catalog, local_spec, _ = _connect_api()
+    home = pathlib.Path.home()
+    guides = {row["id"]: row for row in export_catalog(local_spec(), home)}
+    return [
+        {"id": row["id"], "label": row["label"], "status": row["status"],
+         "snippet": guides[row["id"]]["snippet"], "config_path": row["config_path"]}
+        for row in status_rows(home) if row["id"] in guides
+    ]
+
+
+def connect_verify() -> dict:
+    """Run the same local MCP handshake as the CLI."""
+    _, _, local_spec, verify = _connect_api()
+    result = verify(local_spec())
+    return {"ok": result.ok, "tools": result.tools,
+            "server": result.server, "error": result.error}
 
 
 PROJECTS_PATH = DATA_DIR / "projects.json"
@@ -761,12 +979,123 @@ def project_instructions(name: str) -> str:
         return ""
     entry = load_projects().get(name) or {}
     return str(entry.get("instructions", "")) if isinstance(entry, dict) else ""
+
+
+# --- workspace pane -----------------------------------------------------------
+WORKSPACE_PATH = DATA_DIR / "workspace.json"
+WORKSPACE_LIST_MAX = 500
+WORKSPACE_PREVIEW_MAX = 200_000          # the same cap read_file uses
+
+
+def load_workspace() -> dict:
+    """Read the open folder from Desktop's local state."""
+    try:
+        stored = json.loads(WORKSPACE_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        stored = {}
+    root = stored.get("root") if isinstance(stored, dict) else None
+    return {"root": root if isinstance(root, str) else ""}
+
+
+def save_workspace(root: str) -> dict:
+    state = {"root": root}
+    WORKSPACE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    stream = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=WORKSPACE_PATH.parent, delete=False
+    )
+    tmp = pathlib.Path(stream.name)
+    try:
+        with stream:
+            json.dump(state, stream)
+        _replace_with_retry(tmp, WORKSPACE_PATH)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return state
+
+
+def validate_workspace_root(path: str) -> str:
+    """The real path of a folder the user picked, or ValueError.
+
+    A drive root or the home folder is refused so opening the pane can never
+    mean browsing the whole disk.
+    """
+    raw = path.strip() if isinstance(path, str) else ""
+    if not raw:
+        raise ValueError("choose a folder to open")
+    p = pathlib.Path(os.path.expanduser(raw))
+    if not p.is_absolute():
+        raise ValueError("the workspace folder must be an absolute path")
+    real = p.resolve()
+    if not real.is_dir():
+        raise ValueError(f"not a folder: {raw}")
+    if real == pathlib.Path(real.anchor) or real == pathlib.Path.home().resolve():
+        raise ValueError("open a project folder, not a drive or your home folder")
+    return str(real)
+
+
+def _workspace_root() -> str:
+    root = load_workspace()["root"]
+    if not root or not os.path.isdir(root):
+        raise LookupError("no workspace folder is open")
+    return os.path.realpath(root)
+
+
+def workspace_resolve(root: str, rel: str) -> pathlib.Path:
+    """Resolve `rel` inside the open folder; ValueError if it escapes."""
+    from praisonaiagents.tools.path_safety import resolve_inside
+
+    return pathlib.Path(resolve_inside(root, rel or "."))
+
+
+def _workspace_rel(path: pathlib.Path, root: str) -> str:
+    rel = pathlib.Path(os.path.relpath(path, root)).as_posix()
+    return "" if rel == "." else rel
+
+
+def workspace_list(rel: str) -> dict:
+    """Entries of one folder inside the workspace, folders first."""
+    root = _workspace_root()
+    folder = workspace_resolve(root, rel)
+    if not folder.is_dir():
+        raise ValueError("not a folder")
+    entries = []
+    with os.scandir(folder) as it:
+        for entry in it:
+            try:
+                is_dir = entry.is_dir()
+                size = 0 if is_dir else entry.stat().st_size
+            except OSError:
+                continue
+            entries.append({"name": entry.name, "dir": is_dir, "size": size,
+                            "path": _workspace_rel(folder / entry.name, root)})
+    entries.sort(key=lambda e: (not e["dir"], e["name"].lower()))
+    return {"path": _workspace_rel(folder, root),
+            "entries": entries[:WORKSPACE_LIST_MAX],
+            "truncated": len(entries) > WORKSPACE_LIST_MAX}
+
+
+def workspace_preview(rel: str) -> dict:
+    """A text file inside the workspace, under read_file's size cap."""
+    root = _workspace_root()
+    path = workspace_resolve(root, rel)
+    if not path.is_file():
+        raise ValueError("not a file")
+    with path.open("rb") as stream:
+        data = stream.read(WORKSPACE_PREVIEW_MAX + 1)
+    if len(data) > WORKSPACE_PREVIEW_MAX:
+        raise OverflowError(f"File too large; preview is limited to {WORKSPACE_PREVIEW_MAX} bytes.")
+    if b"\x00" in data[:8192]:
+        raise OverflowError("Binary file; no text preview.")
+    return {"path": _workspace_rel(path, root), "size": len(data),
+            "text": data.decode("utf-8", "replace")}
+
+
 # Mirrors frontend/dist/settings-registry.js. The registry is the source of
 # truth for the UI; this is the storage contract, and load_settings() drops
 # unknown keys and defaults missing ones so a hand-edited or older file can
 # never leave the engine half-configured.
 DEFAULT_SETTINGS = {
-    "model": os.environ.get("PRAISONAI_MODEL", "gpt-4o-mini"),
+    "model": os.environ.get("PRAISONAI_MODEL", "gpt-6-luna"),
     "temperature": 0.7,
     "max_tokens": 0,
     "top_p": 1,
@@ -1944,7 +2273,7 @@ class Handler(BaseHTTPRequestHandler):
             _BOTS = BotSupervisor(
                 DATA_DIR,
                 sys.executable,
-                model=str(cfg.get("model") or "gpt-4o-mini"),
+                model=str(cfg.get("model") or DEFAULT_SETTINGS["model"]),
             )
         return _BOTS
 
@@ -1956,7 +2285,7 @@ class Handler(BaseHTTPRequestHandler):
             cfg = load_settings()
             _KNOWLEDGE = KnowledgeSupervisor(
                 DATA_DIR,
-                model=str(cfg.get("model") or "gpt-4o-mini"),
+                model=str(cfg.get("model") or DEFAULT_SETTINGS["model"]),
             )
         return _KNOWLEDGE
 
@@ -1964,7 +2293,7 @@ class Handler(BaseHTTPRequestHandler):
         global _MEDIA
         if _MEDIA is None:
             from media import MediaSupervisor
-            _MEDIA = MediaSupervisor(DATA_DIR)
+            _MEDIA = MediaSupervisor(DATA_DIR, inherited_yir_key=_INHERITED_YIR_KEY)
         return _MEDIA
 
     def _studio(self):
@@ -2082,6 +2411,39 @@ class Handler(BaseHTTPRequestHandler):
         except (RuntimeError, OSError) as exc:
             self._json({"ok": False, "error": str(exc)}, 500)
 
+    def _workspace_dispatch(self, method: str) -> None:
+        """Route /workspace* to the workspace pane helpers."""
+        parsed = urlparse(self.path)
+        route = parsed.path.rstrip("/")
+        rel = (parse_qs(parsed.query).get("path") or [""])[0]
+        try:
+            if method == "GET" and route == "/workspace":
+                self._json({"ok": True, **load_workspace()})
+            elif method == "GET" and route == "/workspace/list":
+                self._json({"ok": True, **workspace_list(rel)})
+            elif method == "GET" and route == "/workspace/preview":
+                self._json({"ok": True, **workspace_preview(rel)})
+            elif method == "POST" and route == "/workspace":
+                root = validate_workspace_root(self._body().get("root"))
+                self._json({"ok": True, **save_workspace(root)})
+            else:
+                if method == "POST":
+                    self._drain()
+                self._json({"ok": False, "error": "no such route"}, 404)
+        except LookupError as exc:
+            self._json({"ok": False, "error": str(exc)}, 409)
+        except PermissionError as exc:
+            self._json({"ok": False, "error": str(exc)}, 403)
+        except OverflowError as exc:
+            self._json({"ok": False, "error": str(exc)}, 413)
+        except ValueError as exc:
+            self._json({"ok": False, "error": str(exc)}, 400)
+        except ImportError:
+            self._json({"ok": False, "error": "the workspace needs a newer "
+                        "praisonaiagents (resolve_inside)"}, 503)
+        except OSError as exc:
+            self._json({"ok": False, "error": str(exc)}, 500)
+
     def _train_progress(self, run, cursor):
         """Replay from `cursor`, then follow. Not a subscription: a client that
         reconnects after a closed lid gets what it missed, which is the whole
@@ -2142,6 +2504,9 @@ class Handler(BaseHTTPRequestHandler):
         if route.startswith("/studio"):
             self._studio_dispatch("GET", route)
             return
+        if route == "/workspace" or route.startswith("/workspace/"):
+            self._workspace_dispatch("GET")
+            return
         if self.path.startswith("/train/progress"):
             trainer = self._training()
             query = parse_qs(urlparse(self.path).query)
@@ -2184,6 +2549,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == "/bots/gateway":
             self._json(self._bots().gateway_status())
+            return
+        if self.path == "/bots/platforms":
+            from bots import platform_catalog
+            self._json({"platforms": platform_catalog()})
             return
         if self.path.startswith("/bots/logs?"):
             target = (parse_qs(urlparse(self.path).query).get("target") or [""])[0]
@@ -2231,6 +2600,21 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == "/mcp":
             self._json({"servers": load_mcp()})
+            return
+        if self.path in ("/connectors/catalog", "/connectors/status"):
+            try:
+                if self.path == "/connectors/catalog":
+                    self._json({"ok": True, "connectors": connector_catalog()})
+                else:
+                    self._json({"ok": True, "connectors": connector_status()})
+            except ImportError:
+                self._json({"ok": False, "error": CONNECTORS_HINT}, 503)
+            return
+        if route == "/connect/clients":
+            try:
+                self._json({"ok": True, "clients": connect_clients()})
+            except ConnectUnavailable as exc:
+                self._json({"ok": False, "error": str(exc)}, 503)
             return
         if self.path == "/update":
             self._json(check_for_update())
@@ -2345,6 +2729,18 @@ class Handler(BaseHTTPRequestHandler):
             self._studio_dispatch("POST", route)
             return
 
+        if route == "/workspace" or route.startswith("/workspace/"):
+            self._workspace_dispatch("POST")
+            return
+
+        if route == "/connect/verify":
+            self._body()
+            try:
+                self._json(connect_verify())
+            except ConnectUnavailable as exc:
+                self._json({"ok": False, "error": str(exc)}, 503)
+            return
+
         if route == "/knowledge/configure":
             payload = self._body() or {}
             try:
@@ -2384,7 +2780,7 @@ class Handler(BaseHTTPRequestHandler):
                 out = self._media().generate_image(
                     str(payload.get("prompt") or ""),
                     settings=load_settings(),
-                    model=str(payload.get("model") or "dall-e-3"),
+                    model=str(payload.get("model") or "gpt-image-2.5-flare"),
                     size=str(payload.get("size") or "1024x1024"),
                 )
             except (ValueError, RuntimeError) as exc:
@@ -2474,6 +2870,15 @@ class Handler(BaseHTTPRequestHandler):
         if route == "/bots/gateway/stop":
             status = self._bots().stop_gateway()
             self._json({"ok": True, "gateway": status})
+            return
+
+        if route == "/train/preflight":
+            config = self._body().get("config")
+            if not isinstance(config, dict):
+                self._json({"ok": False, "error": "config must be an object"}, 400)
+                return
+            from training import preflight
+            self._json({"ok": True, **preflight(config, runs_dir=DATA_DIR / "runs")})
             return
 
         if self.path == "/train/start":
@@ -2587,29 +2992,37 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, TypeError):
                 self.send_error(400)
                 return
-            servers = load_mcp()
-            action = body.get("action")
-            if action == "add":
-                name = str(body.get("name", "")).strip()
-                if not name:
-                    self._json({"ok": False, "error": "name is required"}, 400)
-                    return
-                servers = [x for x in servers if x.get("name") != name]
-                servers.append({"name": name,
-                                "command": str(body.get("command", "")),
-                                "args": body.get("args") or [],
-                                "enabled": bool(body.get("enabled", True))})
-            elif action == "remove":
-                servers = [x for x in servers if x.get("name") != body.get("name")]
-            elif action == "toggle":
-                for x in servers:
-                    if x.get("name") == body.get("name"):
-                        x["enabled"] = not x.get("enabled", True)
-            else:
-                self._json({"ok": False, "error": "unknown action"}, 400)
+            try:
+                servers = update_mcp(body)
+            except MCPNameConflict as exc:
+                self._json({"ok": False, "error": str(exc)}, 409)
                 return
-            save_mcp(servers)
+            except ValueError as exc:
+                self._json({"ok": False, "error": str(exc)}, 400)
+                return
             self._json({"ok": True, "servers": servers})
+            return
+
+        if route in ("/connectors/add", "/connectors/auth", "/connectors/test"):
+            payload = self._body()
+            try:
+                if route == "/connectors/add":
+                    self._json({"ok": True, "server": add_connector(
+                        str(payload.get("id") or ""))})
+                elif route == "/connectors/auth":
+                    self._json({"ok": True, "state": start_connector_auth(
+                        str(payload.get("name") or ""))}, 202)
+                else:
+                    self._json({"ok": True, "state": check_connector(
+                        str(payload.get("name") or ""))})
+            except ImportError:
+                self._json({"ok": False, "error": CONNECTORS_HINT}, 503)
+            except KeyError as exc:
+                self._json({"ok": False, "error": str(exc.args[0])}, 404)
+            except MCPNameConflict as exc:
+                self._json({"ok": False, "error": str(exc)}, 409)
+            except ValueError as exc:
+                self._json({"ok": False, "error": str(exc)}, 400)
             return
 
         if self.path.startswith("/version/"):

@@ -59,6 +59,7 @@ import threading
 import time
 from contextlib import closing
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional, Tuple, Union
 
@@ -371,35 +372,6 @@ class OutboundQueue:
             
             return cur.rowcount > 0
     
-    async def save_chunk_progress(self, idempotency_key: str, chunks_sent: int) -> bool:
-        """Persist how many chunks of a split reply have been delivered.
-
-        A retry of the row resumes from this cursor instead of re-sending the
-        chunks the recipient already has. Only non-terminal rows are updated.
-        """
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(
-            None, self._sync_save_chunk_progress, idempotency_key, chunks_sent
-        )
-
-    def _sync_save_chunk_progress(self, idempotency_key: str, chunks_sent: int) -> bool:
-        with self._lock, closing(self._connect()) as conn:
-            row = conn.execute(
-                "SELECT id, payload FROM outbound_queue WHERE idempotency_key = ? "
-                "AND status IN ('pending', 'sending', 'recovered', 'failed')",
-                (idempotency_key,),
-            ).fetchone()
-            if not row:
-                return False
-            payload = json.loads(row[1] or "{}")
-            payload["chunks_sent"] = int(chunks_sent)
-            conn.execute(
-                "UPDATE outbound_queue SET payload = ? WHERE id = ?",
-                (json.dumps(payload), row[0]),
-            )
-            conn.commit()
-            return True
-
     async def mark_failed(
         self,
         key: str,
@@ -471,13 +443,14 @@ class OutboundQueue:
     
     async def drain(
         self,
-        sender: Callable[[str, Dict[str, Any]], Awaitable[bool]],
+        sender: Callable[..., Awaitable[bool]],
         limit: Optional[int] = None,
         *,
         reconciler: Optional[Callable[[OutboundEntry], Awaitable[bool]]] = None,
         recovery_annotator: Optional[
             Callable[[OutboundEntry, Dict[str, Any]], Dict[str, Any]]
         ] = None,
+        _checkpoint: bool = False,  # Pass a claim-scoped save callback to the sender.
     ) -> Tuple[int, int]:
         """Process pending messages.
         
@@ -539,9 +512,10 @@ class OutboundQueue:
                     # Not ready for retry yet
                     continue
             
-            # Claim the entry to prevent concurrent processing
+            # Claim the snapshot so a concurrent send cannot leave us with stale progress.
             key = f"{entry.target}:{entry.idempotency_key}:{entry.id}"
-            if not self._claim_entry(key, entry.id):
+            claimed_at = self._claim_entry(key, entry)
+            if claimed_at is None:
                 continue
             
             # Effectively-once: an entry recovered from a mid-send crash may have
@@ -602,7 +576,11 @@ class OutboundQueue:
                             f"recovery_annotator failed for {key}: {e}; "
                             f"sending unlabelled"
                         )
-                success = await sender(entry.target, payload)
+                if _checkpoint:
+                    save = partial(self._save_claim_payload, entry.id, claimed_at)
+                    success = await sender(entry.target, payload, save)
+                else:
+                    success = await sender(entry.target, payload)
                 
                 if success:
                     await self.mark_sent(key)
@@ -646,7 +624,23 @@ class OutboundQueue:
         return succeeded, failed
     
     # ── Internal Implementation ────────────────────────────────────
-    def _claim_entry(self, key: str, entry_id: int) -> bool:
+    async def _save_claim_payload(
+        self, entry_id: int, claimed_at: float, payload: Dict[str, Any],
+    ) -> None:
+        def save(encoded: str) -> None:
+            with self._lock, closing(self._connect()) as conn:
+                cursor = conn.execute(
+                    "UPDATE outbound_queue SET payload = ? "
+                    "WHERE id = ? AND status = 'sending' AND last_attempt = ?",
+                    (encoded, entry_id, claimed_at),
+                )
+                if cursor.rowcount != 1:
+                    raise RuntimeError("Outbound claim no longer owns this message")
+                conn.commit()
+
+        await asyncio.to_thread(save, json.dumps(payload))
+
+    def _claim_entry(self, key: str, entry: OutboundEntry) -> Optional[float]:
         """Claim an entry to prevent concurrent processing."""
         with self._lock:
             now = time.time()
@@ -654,7 +648,7 @@ class OutboundQueue:
             if key in self._active_claims:
                 claim_age = now - self._active_claims[key]
                 if claim_age < 300:  # 5 minute claim timeout
-                    return False
+                    return None
             
             # Claim it
             self._active_claims[key] = now
@@ -668,22 +662,22 @@ class OutboundQueue:
                 cur = conn.execute("""
                     UPDATE outbound_queue
                     SET status = 'sending', last_attempt = ?
-                    WHERE id = ? AND (
+                    WHERE id = ? AND status = ? AND last_attempt IS ? AND (
                         status IN ('pending', 'recovered', 'failed')
                         OR (
                             status = 'sending'
                             AND (last_attempt IS NULL OR last_attempt <= ?)
                         )
                     )
-                """, (now, entry_id, stale_claim_cutoff))
+                """, (now, entry.id, entry.status, entry.last_attempt, stale_claim_cutoff))
                 
                 if cur.rowcount == 0:
                     # Already being processed
                     self._active_claims.pop(key, None)
-                    return False
+                    return None
                 conn.commit()
                     
-            return True
+            return now
     
     def _classify_error(self, error: Optional[str]) -> str:
         """Classify a stored error string for the dead-letter policy.

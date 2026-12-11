@@ -27,6 +27,7 @@ from pathlib import Path
 from ..errors import ToolExecutionError
 from ..model_harness.guard import check_model_request
 from ..tools.call_executor import _durable_iteration_kwargs
+from .model_providers import DEFAULT_MODEL
 
 logger = logging.getLogger(__name__)
 
@@ -176,7 +177,9 @@ def _get_display_tool_call():
 # Sampling params reasoning models reject (same set as ``llm.py``).
 _REASONING_UNSUPPORTED_PARAMS = (
     "temperature", "top_p", "presence_penalty", "frequency_penalty", "logit_bias",
+    "logprobs", "top_logprobs",
 )
+_LUNA_NONE_EFFORT_ALLOWED_PARAMS = frozenset({"temperature", "top_p", "logprobs", "top_logprobs"})
 
 def _normalize_chat_params(params: Dict[str, Any]) -> Dict[str, Any]:
     """Make Chat Completions params acceptable to reasoning models (#5909).
@@ -189,9 +192,39 @@ def _normalize_chat_params(params: Dict[str, Any]) -> Dict[str, Any]:
     for key in ("temperature", "max_tokens"):
         if key in params and params[key] is None:
             del params[key]
-    if any(key in params for key in ("max_tokens",) + _REASONING_UNSUPPORTED_PARAMS):
-        from .model_capabilities import is_reasoning_model
-        if is_reasoning_model(params.get("model") or ""):
+    model = params.get("model") or ""
+    has_reasoning_params = any(
+        key in params for key in ("max_tokens",) + _REASONING_UNSUPPORTED_PARAMS
+    )
+    if has_reasoning_params or bool(params.get("tools")) or "reasoning_effort" in params:
+        from .model_capabilities import is_gpt6_luna_model, is_reasoning_model
+        if is_gpt6_luna_model(model):
+            effort = params.get("reasoning_effort")
+            if isinstance(effort, str):
+                effort_lower = effort.strip().lower()
+                if effort_lower == "off":
+                    params["reasoning_effort"] = "none"
+                    effort = "none"
+                elif effort_lower == "minimal":
+                    params["reasoning_effort"] = "low"
+                    effort = "low"
+            has_non_default_sampling = (
+                ("temperature" in params and params["temperature"] != 1.0)
+                or ("top_p" in params and params["top_p"] is not None and params["top_p"] != 1.0)
+                or bool(params.get("logprobs"))
+                or params.get("top_logprobs") is not None
+            )
+            if (bool(params.get("tools")) or has_non_default_sampling) and (
+                effort is None or effort == "none"
+            ):
+                params["reasoning_effort"] = "none"
+            if "max_tokens" in params:
+                params.setdefault("max_completion_tokens", params.pop("max_tokens"))
+            keep = _LUNA_NONE_EFFORT_ALLOWED_PARAMS if params.get("reasoning_effort") == "none" else ()
+            for key in _REASONING_UNSUPPORTED_PARAMS:
+                if key not in keep:
+                    params.pop(key, None)
+        elif has_reasoning_params and is_reasoning_model(model):
             if "max_tokens" in params:
                 params.setdefault("max_completion_tokens", params.pop("max_tokens"))
             for key in _REASONING_UNSUPPORTED_PARAMS:
@@ -323,6 +356,32 @@ def _native_batch_parallel_ok(parallel: bool, specs) -> bool:
         _BatchCall(function_name=name, arguments=args, tool_call_id=tcid)
         for name, args, tcid in specs
     ])
+
+
+def _completion_to_stream_chunk(response: Any) -> Any:
+    """Wrap a non-streaming completion response as a single streaming chunk."""
+    from types import SimpleNamespace
+    g = lambda o, k, d=None: o.get(k, d) if isinstance(o, dict) else getattr(o, k, d)
+    choices = [
+        SimpleNamespace(
+            index=g(ch, "index", i), finish_reason=g(ch, "finish_reason"),
+            delta=SimpleNamespace(
+                content=g(msg, "content"), refusal=g(msg, "refusal"), reasoning_content=g(msg, "reasoning_content"),
+                tool_calls=[
+                    SimpleNamespace(index=j, id=g(tc, "id"), type=g(tc, "type", "function"),
+                                    function=SimpleNamespace(name=g(g(tc, "function"), "name", ""), arguments=g(g(tc, "function"), "arguments", "")))
+                    for j, tc in enumerate(g(msg, "tool_calls") or [])
+                ] or None,
+            ),
+        )
+        for i, ch in enumerate(g(response, "choices") or []) if (msg := g(ch, "message")) is not None
+    ]
+    return SimpleNamespace(id=g(response, "id"), created=g(response, "created"), model=g(response, "model"),
+                           system_fingerprint=g(response, "system_fingerprint"), choices=choices, usage=g(response, "usage"))
+
+
+async def _async_single_chunk(response: Any):
+    yield _completion_to_stream_chunk(response)
 
 
 def process_stream_chunks(chunks):
@@ -852,11 +911,11 @@ class OpenAIClient:
 
         _openai_prefixes = (
             "gpt-4o", "gpt-4-turbo", "gpt-4.1", "gpt-4.5",
-            "gpt-5",
+            "gpt-5", "gpt-6",
             "o1", "o3", "o4",
             "chatgpt-4o",
             "azure/gpt-4o", "azure/gpt-4-turbo", "azure/gpt-4.1",
-            "azure/gpt-5",
+            "azure/gpt-5", "azure/gpt-6",
             "azure/o1", "azure/o3", "azure/o4",
         )
         for prefix in _openai_prefixes:
@@ -1010,10 +1069,26 @@ class OpenAIClient:
             if not is_reasoning_model(model):
                 params["temperature"] = temperature
 
+        max_output_tokens = kwargs.get("max_output_tokens")
+        if max_output_tokens is None:
+            max_output_tokens = kwargs.get("max_completion_tokens")
+        if max_output_tokens is None:
+            max_output_tokens = kwargs.get("max_tokens")
+        if max_output_tokens is not None:
+            params["max_output_tokens"] = max_output_tokens
+
         # Chat Completions takes ``reasoning_effort``; the Responses API takes
         # the same level as ``reasoning: {"effort": ...}``.
         reasoning_effort = kwargs.get("reasoning_effort")
         if reasoning_effort:
+            if isinstance(reasoning_effort, str):
+                from .model_capabilities import is_gpt6_luna_model
+                if is_gpt6_luna_model(model):
+                    effort_lower = reasoning_effort.strip().lower()
+                    if effort_lower == "off":
+                        reasoning_effort = "none"
+                    elif effort_lower == "minimal":
+                        reasoning_effort = "low"
             params["reasoning"] = {"effort": reasoning_effort}
 
         # Chat Completions takes ``response_format``; the Responses API takes it
@@ -1322,6 +1397,39 @@ class OpenAIClient:
             )
             return None
     
+    def _stream_or_fallback(self, fn: Callable, params: Dict[str, Any], model: str, wrap: bool = True):
+        try:
+            return fn(**params)
+        except Exception as e:
+            from .error_classifier import _unverified_stream_fallback_params
+            fb = _unverified_stream_fallback_params(e, self.logger, model, self, params)
+            if fb is None:
+                raise
+            resp = fn(**fb)
+            return [_completion_to_stream_chunk(resp)] if wrap else resp
+
+    async def _astream_or_fallback(
+        self,
+        fn: Callable,
+        params: Dict[str, Any],
+        model: str,
+        wrap: bool = True,
+        before_request: Optional[Callable] = None,
+    ):
+        if before_request is not None:
+            await before_request()
+        try:
+            return await fn(**params)
+        except Exception as e:
+            from .error_classifier import _unverified_stream_fallback_params
+            fb = _unverified_stream_fallback_params(e, self.logger, model, self, params)
+            if fb is None:
+                raise
+            if before_request is not None:
+                await before_request()
+            resp = await fn(**fb)
+            return _async_single_chunk(resp) if wrap else resp
+
     def process_stream_response(
         self,
         messages: List[Dict],
@@ -1383,7 +1491,7 @@ class OpenAIClient:
                     resp_params = self._build_responses_input(
                         messages, model, temperature, tools, **kwargs
                     )
-                    raw = self.sync_client.responses.create(**resp_params)
+                    raw = self._stream_or_fallback(self.sync_client.responses.create, resp_params, model, wrap=False)
                     final_response = self._responses_to_chat_completion(raw)
                     
                     # Display the response text if display_fn provided
@@ -1428,7 +1536,7 @@ class OpenAIClient:
             # stream_options so we never clobber an explicit choice.
             stream_options = kwargs.pop("stream_options", {"include_usage": True})
             # Create the response stream
-            response_stream = self.sync_client.chat.completions.create(**_normalize_chat_params(dict(
+            response_stream = self._stream_or_fallback(self.sync_client.chat.completions.create, _normalize_chat_params(dict(
                 model=model,
                 messages=messages,
                 temperature=temperature,
@@ -1436,7 +1544,7 @@ class OpenAIClient:
                 stream=True,
                 stream_options=stream_options,
                 **kwargs
-            )))
+            )), model)
             
             # Emit HEADERS_RECEIVED event (stream object created means headers received)
             if _emit:
@@ -1671,9 +1779,13 @@ class OpenAIClient:
                     resp_params = self._build_responses_input(
                         messages, model, temperature, tools, **kwargs
                     )
-                    if before_request is not None:
-                        await before_request()
-                    raw = await self.async_client.responses.create(**resp_params)
+                    raw = await self._astream_or_fallback(
+                        self.async_client.responses.create,
+                        resp_params,
+                        model,
+                        wrap=False,
+                        before_request=before_request,
+                    )
                     final_response = self._responses_to_chat_completion(raw)
                     
                     # Display the response text if display_fn provided
@@ -1723,17 +1835,20 @@ class OpenAIClient:
             # stream_options so we never clobber an explicit choice.
             stream_options = kwargs.pop("stream_options", {"include_usage": True})
             # Create the response stream
-            if before_request is not None:
-                await before_request()
-            response_stream = await self.async_client.chat.completions.create(**_normalize_chat_params(dict(
-                model=model,
-                messages=messages,
-                temperature=temperature,
-                tools=tools if tools else None,
-                stream=True,
-                stream_options=stream_options,
-                **kwargs
-            )))
+            response_stream = await self._astream_or_fallback(
+                self.async_client.chat.completions.create,
+                _normalize_chat_params(dict(
+                    model=model,
+                    messages=messages,
+                    temperature=temperature,
+                    tools=tools if tools else None,
+                    stream=True,
+                    stream_options=stream_options,
+                    **kwargs
+                )),
+                model,
+                before_request=before_request,
+            )
             
             # Emit HEADERS_RECEIVED event
             if _emit:
@@ -1955,7 +2070,7 @@ class OpenAIClient:
     def create_completion(
         self,
         messages: List[Dict[str, Any]],
-        model: str = "gpt-4o-mini",
+        model: str = DEFAULT_MODEL,
         temperature: float = 1.0,
         stream: bool = False,
         tools: Optional[List[Dict[str, Any]]] = None,
@@ -2023,7 +2138,7 @@ class OpenAIClient:
     async def acreate_completion(
         self,
         messages: List[Dict[str, Any]],
-        model: str = "gpt-4o-mini",
+        model: str = DEFAULT_MODEL,
         temperature: float = 1.0,
         stream: bool = False,
         tools: Optional[List[Dict[str, Any]]] = None,
@@ -2098,7 +2213,7 @@ class OpenAIClient:
     def chat_completion_with_tools(
         self,
         messages: List[Dict[str, Any]],
-        model: str = "gpt-4o-mini",
+        model: str = DEFAULT_MODEL,
         temperature: float = 1.0,
         tools: Optional[List[Any]] = None,
         execute_tool_fn: Optional[Callable] = None,
@@ -2137,7 +2252,7 @@ class OpenAIClient:
     async def achat_completion_with_tools(
         self,
         messages: List[Dict[str, Any]],
-        model: str = "gpt-4o-mini",
+        model: str = DEFAULT_MODEL,
         temperature: float = 1.0,
         tools: Optional[List[Any]] = None,
         execute_tool_fn: Optional[Callable] = None,
@@ -2597,7 +2712,7 @@ class OpenAIClient:
     def chat_completion_with_tools_stream(
         self,
         messages: List[Dict[str, Any]],
-        model: str = "gpt-4o-mini",
+        model: str = DEFAULT_MODEL,
         temperature: float = 1.0,
         tools: Optional[List[Any]] = None,
         execute_tool_fn: Optional[Callable] = None,
@@ -2652,14 +2767,14 @@ class OpenAIClient:
         while iteration_count < max_iterations:
             try:
                 # Create streaming response
-                response_stream = self.sync_client.chat.completions.create(**_normalize_chat_params(dict(
+                response_stream = self._stream_or_fallback(self.sync_client.chat.completions.create, _normalize_chat_params(dict(
                     model=model,
                     messages=messages,
                     temperature=temperature,
                     tools=formatted_tools if formatted_tools else None,
                     stream=True,
                     **kwargs
-                )))
+                )), model)
                 
                 full_response_text = ""
                 reasoning_content = ""
@@ -2825,7 +2940,7 @@ class OpenAIClient:
         self,
         messages: List[Dict[str, Any]],
         response_format: BaseModel,
-        model: str = "gpt-4o-mini",
+        model: str = DEFAULT_MODEL,
         temperature: float = 1.0,
         **kwargs
     ) -> Any:
@@ -2843,13 +2958,14 @@ class OpenAIClient:
             Parsed response according to the response_format
         """
         try:
-            response = self.sync_client.beta.chat.completions.parse(
-                model=model,
-                messages=messages,
-                temperature=temperature,
-                response_format=response_format,
-                **kwargs
-            )
+            params = _normalize_chat_params({
+                "model": model,
+                "messages": messages,
+                "temperature": temperature,
+                "response_format": response_format,
+                **kwargs,
+            })
+            response = self.sync_client.beta.chat.completions.parse(**params)
             return response.choices[0].message.parsed
         except Exception as e:
             self.logger.error(f"Error parsing structured output: {e}")
@@ -2859,7 +2975,7 @@ class OpenAIClient:
         self,
         messages: List[Dict[str, Any]],
         response_format: BaseModel,
-        model: str = "gpt-4o-mini",
+        model: str = DEFAULT_MODEL,
         temperature: float = 1.0,
         **kwargs
     ) -> Any:
@@ -2877,13 +2993,14 @@ class OpenAIClient:
             Parsed response according to the response_format
         """
         try:
-            response = await self.async_client.beta.chat.completions.parse(
-                model=model,
-                messages=messages,
-                temperature=temperature,
-                response_format=response_format,
-                **kwargs
-            )
+            params = _normalize_chat_params({
+                "model": model,
+                "messages": messages,
+                "temperature": temperature,
+                "response_format": response_format,
+                **kwargs,
+            })
+            response = await self.async_client.beta.chat.completions.parse(**params)
             return response.choices[0].message.parsed
         except Exception as e:
             self.logger.error(f"Error parsing async structured output: {e}")

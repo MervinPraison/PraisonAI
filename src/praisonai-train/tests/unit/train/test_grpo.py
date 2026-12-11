@@ -137,10 +137,10 @@ def test_grpo_takes_prompts_only():
     assert trainer_mod.TRAINING_METHODS["grpo"]["columns"] == ("prompt",)
 
 
-def test_grpo_is_the_only_method_needing_rewards():
+def test_only_the_online_rl_methods_need_rewards():
     needs = {k for k, v in trainer_mod.TRAINING_METHODS.items()
              if v.get("needs_rewards")}
-    assert needs == {"grpo"}
+    assert needs == {"grpo", "rloo"}
 
 
 def test_reward_modelling_takes_preference_pairs():

@@ -24,6 +24,7 @@ __all__ = [
     "should_retry", 
     "is_replay_unsafe",
     "is_replay_unsafe_chain",
+    "is_unverified_stream_error",
     "get_retry_delay",
     "extract_retry_after",
     "get_error_context",
@@ -131,6 +132,31 @@ def is_shutdown_error(error: object) -> bool:
     Retrying fails the same way, and it is not a model failure worth a panel.
     """
     return "cannot schedule new futures after" in str(error)
+
+
+def is_unverified_stream_error(exc: BaseException) -> bool:
+    """True when OpenAI rejects ``stream=True`` for an unverified organization."""
+    seen, cur = set(), exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        msg = str(cur).lower()
+        if "must be verified to stream" in msg or ("verified" in msg and "stream" in msg and "organization" in msg):
+            return True
+        cur = cur.__cause__
+    return False
+
+
+def _unverified_stream_fallback_params(exc: BaseException, log, model: str, owner: object, params: Dict) -> Optional[Dict]:
+    if not is_unverified_stream_error(exc):
+        return None
+    seen = getattr(owner, "_unverified_stream_logged", None)
+    if seen is None:
+        seen = set()
+        setattr(owner, "_unverified_stream_logged", seen)
+    if model not in seen:
+        seen.add(model)
+        log.info("OpenAI organization is not verified for streaming on %s; falling back to non-streaming response. To enable streaming, verify at https://platform.openai.com/settings/organization/general", model)
+    return {**{k: v for k, v in params.items() if k != "stream_options"}, "stream": False}
 
 
 def _is_connection_refused(exc: BaseException, _depth: int = 0) -> bool:
@@ -466,6 +492,11 @@ def _is_fatal_model_error(error: BaseException) -> bool:
 # and auth failures are not retried as invalid requests.
 _AMBIGUOUS_STATUS_CODES = frozenset({400})
 
+# Provider error codes for an unfunded / disabled account (OpenAI-style).
+_BILLING_CODES = frozenset({
+    "insufficient_quota", "billing_not_active", "billing_hard_limit_reached",
+})
+
 
 def _refine_ambiguous_category(error: Exception) -> Optional[ErrorCategory]:
     """Refine a broad status code using message signals (context/auth only)."""
@@ -483,6 +514,13 @@ def _classify_by_type_and_code(error: Exception) -> Optional[ErrorCategory]:
     Returns ``None`` when neither the exception class hierarchy nor a status
     code yields a match, so the caller can fall back to message matching.
     """
+    # 0. Exhausted credit arrives as a 429 but never succeeds on retry; the
+    #    provider's structured error code says so (not the message text).
+    for attr in ("code", "type"):
+        value = getattr(error, attr, None)
+        if isinstance(value, str) and value.lower() in _BILLING_CODES:
+            return ErrorCategory.PERMANENT
+
     # 1. HTTP status code is the most stable signal across providers.
     status_code = _extract_status_code(error)
     if status_code is not None and status_code in _STATUS_CODE_CATEGORIES:
@@ -532,7 +570,16 @@ def classify_error(error: Exception) -> ErrorCategory:
         return typed
 
     # 2. Fall back to message/regex matching for plain/unknown exceptions.
-    error_text = f"{type(error).__name__} {error}".lower()
+    # Structured SDK errors append run and agent IDs to their display string.
+    # Digits in those IDs are not provider status codes.
+    from ..errors import PraisonAIError
+
+    message = getattr(error, "message", None) if isinstance(error, PraisonAIError) else None
+    if isinstance(message, str):
+        message = f"[{error.error_category}] {message}"
+    else:
+        message = str(error)
+    error_text = f"{type(error).__name__} {message}".lower()
     
     # Check each category's patterns
     for category, patterns in _ERROR_PATTERNS.items():

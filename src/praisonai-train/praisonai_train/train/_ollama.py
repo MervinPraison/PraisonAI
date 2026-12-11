@@ -5,6 +5,7 @@ fixing the blocking subprocess.run(["ollama", "serve"]) issue present
 in multiple files.
 """
 import contextlib
+import logging
 import os
 import shutil
 import socket
@@ -14,6 +15,30 @@ import time
 import urllib.error
 import urllib.request
 from typing import Optional
+
+logger = logging.getLogger(__name__)
+
+
+def ollama_cli_available() -> bool:
+    """True when the ``ollama`` binary is on PATH."""
+    return shutil.which("ollama") is not None
+
+
+def ollama_missing_note(tag: str, modelfile: str, quantization: Optional[str] = None,
+                        hf_repo: Optional[str] = None) -> str:
+    """The NOTE printed instead of failing when ``ollama`` is not installed."""
+    create = f"ollama create {tag} -f {modelfile}"
+    if quantization:
+        create += f" --quantize {quantization}"
+    lines = [
+        "NOTE: `ollama` is not on PATH, so the model was not loaded into Ollama.",
+        f"Modelfile written to {modelfile}. On a machine with Ollama run:",
+        f"  {create}",
+    ]
+    if hf_repo:
+        lines += ["Or pull the pushed GGUF straight from Hugging Face:",
+                  f"  ollama run hf.co/{hf_repo}"]
+    return "\n".join(lines)
 
 
 def _ollama_endpoint() -> tuple:
@@ -221,6 +246,8 @@ def create_and_push_ollama_model(
     modelfile_content: str,
     quantization: Optional[str] = None,
     push: bool = True,
+    hf_repo: Optional[str] = None,
+    modelfile_path: str = "Modelfile",
 ) -> None:
     """Create (and by default push) an Ollama model with proper daemon management.
 
@@ -232,13 +259,26 @@ def create_and_push_ollama_model(
             ``ollama create --quantize`` so the model isn't stored as huge f16.
         push: When False, stop after a successful ``ollama create`` and keep the
             model local-only (nothing is uploaded to ollama.com).
+        hf_repo: Hugging Face repo the GGUF was pushed to, if any; named in the
+            ``ollama run hf.co/<repo>`` hint when ``ollama`` is missing.
+        modelfile_path: Where to write the Modelfile.
+
+    When the ``ollama`` binary is not installed the Modelfile is still written
+    and the exact ``ollama create`` command is printed as a NOTE (no error).
 
     Raises:
         RuntimeError: If ollama create/push operations fail (with actionable guidance)
     """
     # Write Modelfile
-    with open("Modelfile", "w") as f:
+    with open(modelfile_path, "w") as f:
         f.write(modelfile_content)
+
+    tag = f"{ollama_model}:{model_parameters}"
+    if not ollama_cli_available():
+        note = ollama_missing_note(tag, os.path.abspath(modelfile_path), quantization, hf_repo)
+        logger.warning("ollama not on PATH; wrote %s", modelfile_path)
+        print(note)
+        return
 
     # Disk pre-check BEFORE we start the daemon / create, so we fail with clear
     # guidance instead of a cryptic "no space left on device" mid-create.
@@ -247,10 +287,7 @@ def create_and_push_ollama_model(
     # Ensure daemon is running
     ensure_ollama_running()
 
-    # Create and push model
-    tag = f"{ollama_model}:{model_parameters}"
-
-    create_cmd = ["ollama", "create", tag, "-f", "Modelfile"]
+    create_cmd = ["ollama", "create", tag, "-f", modelfile_path]
     if quantization:
         create_cmd += ["--quantize", quantization]
     # Capture output so a create failure (the most common Ollama error) surfaces

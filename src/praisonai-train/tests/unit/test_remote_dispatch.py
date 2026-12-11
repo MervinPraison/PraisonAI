@@ -13,6 +13,7 @@ import yaml
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 
 from praisonai_train.cli.commands import train as train_cmd  # noqa: E402
+from praisonai_train.remote.runner import RemoteRunner as _REAL_RUNNER  # noqa: E402  (before the fixture patches it)
 
 
 class FakeRun:
@@ -24,8 +25,11 @@ class FakeRunner:
 
     instances = []
 
-    def __init__(self, host, python, workdir):
-        self.host, self.python, self.workdir = host, python, workdir
+    # Same parameter names as RemoteRunner.__init__ (checked below): the fake
+    # once took `host`, so the dispatch's `host=` keyword passed here and
+    # raised TypeError against the real runner.
+    def __init__(self, alias, python="python3", workdir="~/.praisonai-train"):
+        self.host, self.python, self.workdir = alias, python, workdir
         self.started_with = None
         self.tailed = False
         # The vocabulary the real runner speaks, not one invented here. It
@@ -45,6 +49,9 @@ class FakeRunner:
 
     def status(self, run):
         return self.state
+
+    def _find_saved_model(self, run, candidates):
+        return candidates[0]
 
 
 @pytest.fixture(autouse=True)
@@ -204,6 +211,29 @@ class TestTheStatusVocabulary:
         monkeypatch.setattr(runner_mod, "RemoteRunner", Completed)
         assert _dispatch({"remote": {"host": "gpubox"}}) is True
 
+    @pytest.mark.parametrize("state", ["running", "unknown", "completed"])
+    def test_fetch_hint_requires_confirmed_completion(self, state, monkeypatch, capsys):
+        monkeypatch.setattr(FakeRunner, "status", lambda *_: state)
+        assert _dispatch({"remote": {"host": "gpubox"}}) is True
+        output = capsys.readouterr().out
+        assert f"status: {state}" in output
+        assert ("fetch: " in output) == (state == "completed")
+
+    def test_outside_model_directory_does_not_print_a_broken_command(self, capsys):
+        assert _dispatch({"remote": {"host": "gpubox"}, "final_model_dir": "/mnt/adapter"}) is True
+        output = capsys.readouterr().out
+        assert "fetch: " not in output
+        assert "outside the run directory" in output
+
+    def test_task_output_directory_reaches_the_fetch_hint(self, monkeypatch, capsys):
+        def find_model(_runner, _run, candidates):
+            assert "artifacts/final" in candidates
+            return "artifacts/final"
+
+        monkeypatch.setattr(FakeRunner, "_find_saved_model", find_model)
+        assert _dispatch({"remote": {"host": "gpubox"}, "task": "embedding", "output_dir": "artifacts"}) is True
+        assert "fetch: praisonai-train remote fetch gpubox run-fake artifacts/final" in capsys.readouterr().out
+
 
 class TestFailure:
     def test_a_run_that_ends_failed_is_reported_as_failure(self, monkeypatch):
@@ -295,3 +325,11 @@ class TestTheCommandActuallyDispatches:
                                     "remote": {"host": "gpubox"}})
         train_cmd.train_llm(config=config, dry_run=True)
         assert FakeRunner.instances == [], "--dry-run started a real run"
+
+
+def test_fake_runner_matches_the_real_constructor():
+    import inspect
+    assert _REAL_RUNNER is not FakeRunner
+    real = list(inspect.signature(_REAL_RUNNER.__init__).parameters)
+    fake = list(inspect.signature(FakeRunner.__init__).parameters)
+    assert real == fake

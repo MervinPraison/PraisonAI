@@ -12,6 +12,16 @@ from typing import Any, Awaitable, Callable, Dict, Optional, TypeVar
 T = TypeVar('T')
 
 
+def get_active_approval_turn(backend: object) -> Optional[int]:
+    """Return an opaque, process-local key for the current turn's configured backend."""
+    from ..agent.tool_execution import _active_turn_cancel
+
+    turn = _active_turn_cancel.get()
+    if turn is not None and backend is not None and getattr(turn[0], "_approval_backend", None) is backend:
+        return id(turn)
+    return None
+
+
 def hash_tool_args(arguments: Optional[Dict[str, Any]]) -> str:
     """Return the canonical 16-char identity hash of a tool call's arguments.
 

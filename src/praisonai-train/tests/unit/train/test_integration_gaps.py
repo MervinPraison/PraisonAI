@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from packaging.requirements import Requirement
 
 ROOT = Path(__file__).resolve().parents[3]
 REPO = ROOT.parents[1]
@@ -20,39 +21,55 @@ REPO = ROOT.parents[1]
 # --------------------------------------------------------------------------- #
 # 1. The invocation directory's config.yaml
 # --------------------------------------------------------------------------- #
-def test_an_existing_config_is_backed_up_before_being_overwritten(tmp_path, monkeypatch):
-    """This writes ./config.yaml unconditionally, because the dispatcher reads
-    only that path. Losing what was there is not required, and it has already
-    happened -- to a file in this repo's own working tree.
-    """
+def test_the_invocation_directory_config_is_never_touched(tmp_path, monkeypatch):
+    """The resolved config used to be written to ./config.yaml (with a .bak),
+    rewriting a file in whatever directory the user stood in. It now goes to
+    the run's output folder and the trainer is pointed at it."""
     from praisonai_train.cli.commands.train import _materialize_config
 
     monkeypatch.chdir(tmp_path)
     (tmp_path / "config.yaml").write_text("PRECIOUS: hand written\n")
 
-    _materialize_config({"model_name": "m", "dataset": "d.jsonl"})
+    path = _materialize_config({"model_name": "m", "dataset": "d.jsonl",
+                                "output_dir": "runs/a"})
 
-    assert (tmp_path / "config.yaml.bak").read_text() == "PRECIOUS: hand written\n"
-    written = yaml.safe_load((tmp_path / "config.yaml").read_text())
+    assert (tmp_path / "config.yaml").read_text() == "PRECIOUS: hand written\n"
+    assert not (tmp_path / "config.yaml.bak").exists()
+    assert path.resolve().parent == (tmp_path / "runs" / "a").resolve()
+    written = yaml.safe_load(path.read_text())
     assert written["dataset"] == [{"name": "d.jsonl"}]
 
 
-def test_no_backup_is_written_when_nothing_would_change(tmp_path, monkeypatch):
-    # Re-running the same command should not litter .bak files.
+def test_a_first_run_writes_nothing_into_the_invocation_directory(tmp_path, monkeypatch):
     from praisonai_train.cli.commands.train import _materialize_config
 
     monkeypatch.chdir(tmp_path)
-    _materialize_config({"model_name": "m"})
-    _materialize_config({"model_name": "m"})
-    assert not (tmp_path / "config.yaml.bak").exists()
+    path = _materialize_config({"model_name": "m"})
+    assert not (tmp_path / "config.yaml").exists()
+    assert yaml.safe_load(path.read_text()) == {"model_name": "m"}
 
 
-def test_a_first_run_needs_no_backup(tmp_path, monkeypatch):
+def test_a_tilde_output_dir_is_the_home_folder_not_a_literal_tilde(tmp_path, monkeypatch):
+    # transformers' TrainingArguments expands ~ for the real run folder, so the
+    # config must land there too, not in ./~/runs/a.
     from praisonai_train.cli.commands.train import _materialize_config
-
     monkeypatch.chdir(tmp_path)
-    _materialize_config({"model_name": "m"})
-    assert not (tmp_path / "config.yaml.bak").exists()
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    path = _materialize_config({"model_name": "m", "output_dir": "~/runs/a"})
+    assert path.parent.resolve() == (tmp_path / "home" / "runs" / "a").resolve()
+    assert not (tmp_path / "~").exists()
+
+
+def test_launch_points_the_trainer_at_the_written_config(monkeypatch, tmp_path):
+    from praisonai_train.train.llm import launch as launch_mod
+
+    monkeypatch.setattr(launch_mod.importlib.util, "find_spec", lambda name: None)
+    calls = []
+    monkeypatch.setattr(launch_mod, "_stream", lambda cmd, env: calls.append(cmd))
+    cfg = tmp_path / "run.yaml"
+    launch_mod.launch({"task": "embedding", "model_name": "m", "use_unsloth": False},
+                      config_path=cfg)
+    assert calls[0][-2:] == ["--config", str(cfg)]
 
 
 # --------------------------------------------------------------------------- #
@@ -74,7 +91,9 @@ def test_importing_the_train_module_alone_registers_every_command():
         del sys.modules[mod]
     app = importlib.import_module("praisonai_train.cli.commands.train").app
 
+    # `serve` is a group (serve [run] | serve lora load/unload), the rest are commands.
     names = {c.name or c.callback.__name__ for c in app.registered_commands}
+    names |= {g.name for g in app.registered_groups}
     for expected in ("llm", "models", "checkpoints", "infer", "serve",
                      "benchmark", "generate", "dedup", "validate"):
         assert expected in names, f"`praisonai train {expected}` is unreachable"
@@ -151,3 +170,10 @@ def test_the_llm_extra_pulls_no_other_praisonai_package():
     llm = data["project"]["optional-dependencies"]["llm"]
     names = {re.split(r"[<>=!\[ ]", spec)[0].strip() for spec in llm}
     assert not {n for n in names if n.startswith("praisonai")}, names
+
+
+def test_classification_extra_supports_sentencepiece_tokenizers():
+    data = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    classification = data["project"]["optional-dependencies"]["classification"]
+    requirements = {req.name: req for req in map(Requirement, classification)}
+    assert "sentencepiece" in requirements["transformers"].extras

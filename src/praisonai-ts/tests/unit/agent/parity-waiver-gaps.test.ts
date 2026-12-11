@@ -117,25 +117,34 @@ describe('default model follows the available credential (Python: _resolve_defau
     }
   });
 
-  it('an Anthropic-only environment gets an Anthropic model, not gpt-4o-mini', () => {
+  it('an Anthropic-only environment gets an Anthropic model, not gpt-6-luna', () => {
     process.env.ANTHROPIC_API_KEY = 'sk-ant-test';
 
-    expect(resolveDefaultModel()).toBe('anthropic/claude-3-5-sonnet-latest');
-    expect((new Agent({ instructions: 'x', ...quiet }) as any).llm).toBe('anthropic/claude-3-5-sonnet-latest');
+    expect(resolveDefaultModel()).toBe('anthropic/claude-sonnet-5-5');
+    expect((new Agent({ instructions: 'x', ...quiet }) as any).llm).toBe('anthropic/claude-sonnet-5-5');
+  });
+
+  it('a Gemini or Google-only environment gets an active Gemini model', () => {
+    process.env.GEMINI_API_KEY = 'gm-test';
+    expect(resolveDefaultModel()).toBe('gemini/gemini-3.8-flash');
+    delete process.env.GEMINI_API_KEY;
+
+    process.env.GOOGLE_API_KEY = 'g-test';
+    expect(resolveDefaultModel()).toBe('google/gemini-3.8-flash');
   });
 
   it('control: an OpenAI-only environment is unchanged', () => {
     process.env.OPENAI_API_KEY = 'sk-test';
 
-    expect(resolveDefaultModel()).toBe('gpt-4o-mini');
-    expect((new Agent({ instructions: 'x', ...quiet }) as any).llm).toBe('gpt-4o-mini');
+    expect(resolveDefaultModel()).toBe('gpt-6-luna');
+    expect((new Agent({ instructions: 'x', ...quiet }) as any).llm).toBe('gpt-6-luna');
   });
 
   it('control: OpenAI wins when several credentials are present', () => {
     process.env.OPENAI_API_KEY = 'sk-test';
     process.env.ANTHROPIC_API_KEY = 'sk-ant-test';
 
-    expect(resolveDefaultModel()).toBe('gpt-4o-mini');
+    expect(resolveDefaultModel()).toBe('gpt-6-luna');
   });
 
   it('control: an explicit model or llm still wins over the walk', () => {
@@ -152,8 +161,8 @@ describe('default model follows the available credential (Python: _resolve_defau
     expect(resolveDefaultModel()).toBe('my-proxy-model');
   });
 
-  it('no credential at all still falls back to gpt-4o-mini', () => {
-    expect(resolveDefaultModel()).toBe('gpt-4o-mini');
+  it('no credential at all still falls back to gpt-6-luna', () => {
+    expect(resolveDefaultModel()).toBe('gpt-6-luna');
   });
 });
 
@@ -201,13 +210,30 @@ describe('default handoff tool name (Python: transfer_to_<snake_case agent>)', (
   });
 
   it('caps a very long name at the provider 64-char limit', () => {
-    // Python does not truncate, so a name over 52 chars yields a
-    // `transfer_to_...` string the API rejects; we cap it and stay legal.
     const longName = 'A'.repeat(80);
     const toolName = defaultHandoffToolName(longName);
     expect(toolName.length).toBeLessThanOrEqual(64);
     expect(toolName).toMatch(/^[a-zA-Z0-9_-]{1,64}$/);
     expect(toolName).not.toMatch(/_$/);
+  });
+
+  it('keeps legal defaults and distinguishes names that would fold together', () => {
+    expect(defaultHandoffToolName('_Support  Bot_')).toBe('transfer_to__support__bot_');
+    const folded = defaultHandoffToolName('Ops/Tier 2');
+    expect(folded).toBe('transfer_to_ops_tier_2_H90c51e4d');
+    expect(defaultHandoffToolName(folded.slice('transfer_to_'.length))).not.toBe(folded);
+    for (const [first, second] of [
+      ['고객 지원', '결제 지원'],
+      ['Sales/EU', 'Sales_EU'],
+      ['!', '?'],
+      ['a'.repeat(70) + '1', 'a'.repeat(70) + '2'],
+    ]) {
+      const firstName = defaultHandoffToolName(first);
+      const secondName = defaultHandoffToolName(second);
+      expect(firstName).toMatch(/^[A-Za-z0-9_-]{1,64}$/);
+      expect(secondName).toMatch(/^[A-Za-z0-9_-]{1,64}$/);
+      expect(firstName).not.toBe(secondName);
+    }
   });
 
   it('a Handoff object and a bare Agent produce the same tool name', () => {

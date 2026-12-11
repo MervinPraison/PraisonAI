@@ -19,19 +19,27 @@ def _write_jsonl(path, rows):
     path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows))
 
 
-# English rows that fail the Tamil script-purity default -> everything dropped.
+# English rows that fail a Tamil script-purity check -> everything dropped.
 _ENGLISH = [{"instruction": f"q{i}", "input": "",
              "output": "Entirely english output text here"} for i in range(5)]
-# Tamil rows that survive the default filter.
+# Tamil rows that survive it.
 _TAMIL = [{"instruction": f"கே{i}", "input": "",
            "output": "ஒரு முழுமையான தமிழ் பதில் இங்கே உள்ளது."} for i in range(5)]
+
+
+def _tamil_cfg(tmp_path):
+    # Script purity is opt-in: name the script the corpus must be in.
+    cfg = tmp_path / "qc.yaml"
+    cfg.write_text("script_range: [2944, 3071]\n")
+    return str(cfg)
 
 
 def test_validate_zero_kept_exits_nonzero(tmp_path):
     src = tmp_path / "english.jsonl"
     _write_jsonl(src, _ENGLISH)
     out = tmp_path / "clean.jsonl"
-    result = runner.invoke(app, ["validate", str(src), "--out", str(out)])
+    result = runner.invoke(app, ["validate", str(src), "--out", str(out),
+                                 "--config", _tamil_cfg(tmp_path)])
     assert result.exit_code == 1
     # No 0-byte file is left behind when nothing was kept.
     assert not out.exists()
@@ -45,7 +53,8 @@ def test_validate_zero_kept_leaves_existing_out_intact(tmp_path):
 
     src = tmp_path / "english.jsonl"
     _write_jsonl(src, _ENGLISH)
-    result = runner.invoke(app, ["validate", str(src), "--out", str(corpus)])
+    result = runner.invoke(app, ["validate", str(src), "--out", str(corpus),
+                                 "--config", _tamil_cfg(tmp_path)])
     assert result.exit_code == 1
     assert corpus.read_bytes() == before  # untouched, not truncated
 

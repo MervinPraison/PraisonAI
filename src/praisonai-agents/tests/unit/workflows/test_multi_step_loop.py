@@ -175,6 +175,238 @@ steps:
 class TestMultiStepLoopExecution:
     """Test multi-step loop execution."""
     
+    @pytest.mark.parametrize("parallel", [False, True])
+    def test_agent_history_is_scoped_to_one_item(self, monkeypatch, parallel):
+        from praisonaiagents import Agent
+        from praisonaiagents.workflows.workflows import Loop, Task, Workflow
+
+        def chat(self, prompt, **kwargs):
+            history = [message["content"] for message in self.chat_history]
+            action = prompt.split("\n\n", 1)[0]
+            self.chat_history.append({"role": "user", "content": action})
+            return str(history)
+
+        monkeypatch.setattr(Agent, "chat", chat)
+        agent = Agent(name="reviewer", instructions="Review each item.", output="silent")
+        agent.chat_history.append({"role": "user", "content": "prior context"})
+        workflow = Workflow(
+            steps=[
+                Loop(
+                    steps=[
+                        Task(name="inspect", agent=agent, action="inspect {{item}}"),
+                        Task(name="summarize", agent=agent, action="summarize {{item}}"),
+                    ],
+                    over="items",
+                    parallel=parallel,
+                )
+            ],
+            variables={"items": ["first", "second"]},
+        )
+
+        result = workflow.start("")
+
+        assert result["variables"]["loop_outputs"] == [
+            "['prior context', 'inspect first']",
+            "['prior context', 'inspect second']",
+        ]
+        assert agent.chat_history == [{"role": "user", "content": "prior context"}]
+
+    @pytest.mark.parametrize("pattern", ["include", "discussion"])
+    def test_sequential_loop_scopes_composed_agent_history(self, monkeypatch, pattern):
+        from praisonaiagents import Agent
+        from praisonaiagents.workflows.workflows import Discussion, Include, Loop, Task, Workflow
+
+        histories = []
+
+        def chat(self, prompt, **kwargs):
+            histories.append([message["content"] for message in self.chat_history])
+            self.chat_history.append({"role": "user", "content": "item turn"})
+            return "processed"
+
+        monkeypatch.setattr(Agent, "chat", chat)
+        agent = Agent(name="reviewer", instructions="Review each item.", output="silent")
+        baseline = {"role": "user", "content": "shared prior context"}
+        agent.chat_history = [baseline]
+        if pattern == "include":
+            step = Include(workflow=Workflow(steps=[Task(agent=agent, action="review {{item}}")]))
+        else:
+            step = Discussion([agent], rounds=1)
+        workflow = Workflow(steps=[Loop(step=step, over="items")], variables={"items": ["first", "second"]})
+
+        workflow.start("review")
+
+        assert histories == [["shared prior context"], ["shared prior context"]]
+        assert agent.chat_history == [baseline]
+
+    def test_include_uses_enclosing_parallel_item_history(self, monkeypatch):
+        from praisonaiagents import Agent
+        from praisonaiagents.workflows.workflows import Include, Loop, Task, Workflow
+
+        histories = {}
+
+        def chat(self, prompt, **kwargs):
+            action = prompt.split("\n\n", 1)[0]
+            histories[action] = [message["content"] for message in self.chat_history]
+            self.chat_history.append({"role": "user", "content": action})
+            return "processed"
+
+        monkeypatch.setattr(Agent, "chat", chat)
+        agent = Agent(name="reviewer", instructions="Review each item.", output="silent")
+        include = Include(workflow=Workflow(steps=[Task(agent=agent, action="review {{group}} {{item}}")]))
+        outer = Loop(
+            steps=[Task(agent=agent, action="prepare {{group}}"), Loop(step=include, over="items")],
+            over="groups", var_name="group", parallel=True, max_workers=1,
+        )
+        Workflow(steps=[outer], variables={"groups": ["a", "b"], "items": ["first", "second"]}).start("review")
+
+        assert histories == {
+            "prepare a": [], "prepare b": [],
+            "review a first": ["prepare a"], "review a second": ["prepare a"],
+            "review b first": ["prepare b"], "review b second": ["prepare b"],
+        }
+        assert agent.chat_history == []
+
+    def test_sequential_loop_keeps_explicit_session_history(self, monkeypatch):
+        from praisonaiagents import Agent, MemoryConfig
+        from praisonaiagents.workflows.workflows import Loop, Task, Workflow
+
+        def chat(self, prompt, **kwargs):
+            self.chat_history.append({"role": "user", "content": prompt})
+            return "processed"
+
+        monkeypatch.setattr(Agent, "chat", chat)
+        agent = Agent(
+            name="reviewer",
+            instructions="Review each item.",
+            memory=MemoryConfig(session_id="shared-transcript"),
+            output="silent",
+        )
+        workflow = Workflow(
+            steps=[Loop(step=Task(agent=agent, action="{{item}}"), over="items")],
+            variables={"items": ["first", "second"]},
+        )
+
+        workflow.start("")
+
+        actions = [message["content"].split("\n\n", 1)[0] for message in agent.chat_history]
+        assert actions == ["first", "second"]
+
+    def test_sequential_loop_preserves_agent_resources_and_cost(self, monkeypatch):
+        import gc
+
+        from praisonaiagents import Agent, ExecutionConfig
+        from praisonaiagents.approval import get_approval_registry
+        from praisonaiagents.workflows.workflows import Loop, Task, Workflow
+
+        def chat(self, prompt, **kwargs):
+            self._record_llm_usage(1, 1, 0.01)
+            return "processed"
+
+        monkeypatch.setattr(Agent, "chat", chat)
+        budget_exceeded = MagicMock()
+        agent = Agent(
+            name="reviewer",
+            instructions="Review each item.",
+            execution=ExecutionConfig(max_budget=0.015, on_budget_exceeded=budget_exceeded),
+            output="silent",
+        )
+        agent._memory_instance = memory = MagicMock(spec=["close_connections"])
+        agent._artifact_store = artifacts = MagicMock(spec=["cleanup_old_artifacts"])
+        registry = get_approval_registry()
+        release = MagicMock(wraps=registry.release_scope)
+        monkeypatch.setattr(registry, "release_scope", release)
+        workflow = Workflow(
+            steps=[Loop(step=Task(agent=agent, action="{{item}}"), over="items")],
+            variables={"items": ["first", "second"]},
+        )
+
+        workflow.start("")
+        gc.collect()
+
+        memory.close_connections.assert_not_called()
+        artifacts.cleanup_old_artifacts.assert_not_called()
+        assert agent._approval_scope_id not in {call.args[0] for call in release.call_args_list}
+        assert agent._budget_cost() == pytest.approx(0.02)
+        budget_exceeded.assert_called_once_with(pytest.approx(0.02), pytest.approx(0.015))
+        agent.close()
+        memory.close_connections.assert_called_once()
+        assert agent._approval_scope_id in {call.args[0] for call in release.call_args_list}
+
+    @pytest.mark.parametrize("parallel", [False, True])
+    def test_nested_loop_forks_the_current_item_history(self, monkeypatch, parallel):
+        from praisonaiagents import Agent
+        from praisonaiagents.workflows.workflows import Loop, Task, Workflow
+
+        seen = []
+
+        def chat(self, prompt, **kwargs):
+            action = prompt.split("\n\n", 1)[0]
+            seen.append((action, tuple(message["content"] for message in self.chat_history)))
+            self.chat_history.append({"role": "user", "content": action})
+            return "processed"
+
+        monkeypatch.setattr(Agent, "chat", chat)
+        agent = Agent(name="reviewer", instructions="Review each item.", output="silent")
+        inner_loop = Loop(step=Task(agent=agent, action="inner {{item}}"), over="details")
+        outer_loop = Loop(
+            steps=[
+                Task(agent=agent, action="prepare {{item}}"),
+                inner_loop,
+                Task(agent=agent, action="finish {{item}}"),
+            ],
+            over="items",
+            parallel=parallel,
+        )
+        workflow = Workflow(
+            steps=[outer_loop],
+            variables={"items": ["first", "second"], "details": ["detail"]},
+        )
+
+        workflow.start("")
+
+        assert sorted(seen) == [
+            ("finish first", ("prepare first",)),
+            ("finish second", ("prepare second",)),
+            ("inner detail", ("prepare first",)),
+            ("inner detail", ("prepare second",)),
+            ("prepare first", ()),
+            ("prepare second", ()),
+        ]
+
+    def test_nested_loop_keeps_parallel_agent_forks_lazy(self, monkeypatch):
+        from praisonaiagents import Agent
+        from praisonaiagents.workflows.workflows import Loop, Task, Workflow
+
+        active = Agent(name="active", instructions="Review the item.", output="silent")
+        skipped = Agent(name="skipped", instructions="Review the item.", output="silent")
+        forks = []
+        seen = []
+        original_fork = Agent._fork_history
+
+        def fork_history(self):
+            forks.append(self.name)
+            return original_fork(self)
+
+        def chat(self, prompt, **kwargs):
+            action = prompt.split("\n\n", 1)[0]
+            seen.append((action, len(self.chat_history)))
+            self.chat_history.append({"role": "user", "content": action})
+            return "processed"
+
+        monkeypatch.setattr(Agent, "_fork_history", fork_history)
+        monkeypatch.setattr(Agent, "chat", chat)
+        inner = Loop(steps=[
+            Task(agent=skipped, action="skip", should_run=lambda _: False),
+            Task(agent=active, action="detail {{item}}"),
+        ], over="details")
+        outer = Loop(steps=[inner, Task(agent=active, action="finish")], over="items", parallel=True)
+        workflow = Workflow(steps=[outer], variables={"items": ["first", "second"], "details": ["a", "b"]})
+
+        workflow.start("")
+
+        assert forks == ["active", "active"]
+        assert sorted(seen) == sorted([("detail a", 0), ("detail b", 0), ("finish", 0)] * 2)
+
     def test_multi_step_loop_executes_all_steps_sequentially(self):
         """Each iteration should execute all nested steps sequentially."""
         from praisonaiagents.workflows.workflows import Workflow, Task, Loop

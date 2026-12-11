@@ -586,6 +586,28 @@ class _ClientConn:
         self.buffered_bytes = 0
 
 
+class _QueuedTurn(str):
+    """Inbox text that remembers the client's ``request_id`` (Issue #7076).
+
+    Stays a plain ``str`` for every existing inbox consumer, so the final
+    frame can be tagged and cached for replay on a deduped resend.
+    """
+
+    request_id: Optional[str] = None
+    receipt: Optional["_RequestReceipt"] = None
+
+
+_MAX_REQUEST_ID_LENGTH = 256
+_MAX_REQUEST_RECEIPTS = 128
+
+
+@dataclass
+class _RequestReceipt:
+    fingerprint: str
+    principal: Optional[str] = None
+    cursor: Optional[int] = None
+
+
 @dataclass
 class GatewaySession:
     """A gateway session tracking a conversation between client and agent."""
@@ -601,6 +623,7 @@ class GatewaySession:
     _max_messages: int = 1000
     _event_cursor: int = 0  # Monotonic cursor for event replay
     _events: List[GatewayEvent] = field(default_factory=list)  # Event history for replay
+    _request_receipts: Dict[str, _RequestReceipt] = field(default_factory=dict, init=False, repr=False)
     _was_resumed: bool = False  # Track if session was resumed from persistence
     _sequence: int = 0  # Monotonic sequence number for gap detection
     _protocol_version: int = PROTOCOL_VERSION  # Negotiated protocol version
@@ -787,6 +810,14 @@ class GatewaySession:
             "protocol_version": self._protocol_version,
             "capabilities": list(self._capabilities),
             "events": [e.to_dict() for e in self._events[-100:]],  # Keep last 100 events
+            "request_receipts": {
+                request_id: {
+                    "fingerprint": receipt.fingerprint,
+                    "principal": receipt.principal,
+                    "cursor": receipt.cursor,
+                }
+                for request_id, receipt in self._request_receipts.items()
+            },
             "pending_inbox": pending_inbox,
             "is_executing": self._is_executing,
             "channel_target": self._channel_target,
@@ -832,6 +863,28 @@ class GatewaySession:
         for event_data in data.get("events", []):
             event = GatewayEvent.from_dict(event_data)
             session._events.append(event)
+
+        # Only receipt metadata is saved. The final frame stays in the existing
+        # event buffer and may have aged out by the time a client reconnects.
+        receipts = data.get("request_receipts", {})
+        if isinstance(receipts, dict):
+            for request_id, receipt in list(receipts.items())[-_MAX_REQUEST_RECEIPTS:]:
+                if (
+                    not isinstance(request_id, str)
+                    or len(request_id) > _MAX_REQUEST_ID_LENGTH
+                    or not isinstance(receipt, dict)
+                ):
+                    continue
+                fingerprint = receipt.get("fingerprint")
+                principal = receipt.get("principal")
+                cursor = receipt.get("cursor")
+                if not isinstance(fingerprint, str) or len(fingerprint) != 64:
+                    continue
+                if principal is not None and (not isinstance(principal, str) or len(principal) > 64):
+                    continue
+                if cursor is not None and (type(cursor) is not int or not 0 < cursor <= session._event_cursor):
+                    continue
+                session._request_receipts[request_id] = _RequestReceipt(fingerprint, principal, cursor)
         
         # Restore pending inbox messages
         for message in data.get("pending_inbox", []):
@@ -1188,6 +1241,7 @@ class WebSocketGateway:
         openai_api: Optional[bool] = None,
         mcp: Optional[bool] = None,
         identity_resolver: Optional[Any] = None,
+        trace_hook: Optional[Any] = None,
     ):
         """Initialize the gateway.
         
@@ -1208,8 +1262,16 @@ class WebSocketGateway:
                 continuous session + memory across channels. A constructor
                 value wins over the declarative ``identity:`` block in
                 ``gateway.yaml``. ``None`` preserves today's per-platform keys.
+            trace_hook: Optional ``GatewayTraceHook`` (e.g. an OTel exporter
+                plugin) fired around each agent turn as an ``agent.run``
+                stage. ``None`` resolves to the zero-cost no-op hook.
         """
         self.config = config or GatewayConfig(host=host, port=port)
+
+        # Issue #7127: fire the core gateway trace seam on the live turn path.
+        from praisonaiagents.gateway.protocols import resolve_trace_hook
+
+        self._trace = resolve_trace_hook(trace_hook)
 
         # Issue #4766: resolve the per-session turn-execution seam. ``None`` (the
         # default) resolves to the zero-cost in-process executor, so every turn
@@ -4450,13 +4512,13 @@ class WebSocketGateway:
                 "max_queued_frames": getattr(self.config, 'max_queued_frames', 1000),
                 "heartbeat_ms": heartbeat_ms,
             }
-            # Issue #5207: fold the attachment ceilings into the advertised policy
-            # so any /ws client can self-limit/chunk before sending. Only adds
-            # keys when attachments are enabled, so a gateway with attachments
-            # disabled advertises exactly today's policy shape (backward compatible).
-            attachments = getattr(self.config, 'attachments', None)
-            if attachments is not None and hasattr(attachments, 'to_policy'):
-                policy.update(attachments.to_policy())
+            # Issue #7100: attachment ceilings (``config.attachments.to_policy()``,
+            # Issue #5207) are deliberately NOT advertised. This gateway has no
+            # attachment store, no reserve/put_chunk/close handlers, and the
+            # ``message`` handler does not forward attachments to the agent, so
+            # advertising capacity would tell clients to send files that are
+            # then silently dropped. Fold the policy back in only together with
+            # a wired store and ingestion path.
             
             # Send successful handshake response
             result = HelloResult(
@@ -4737,19 +4799,35 @@ class WebSocketGateway:
                     # legacy fire-and-forget behaviour untouched.
                     request_id = data.get("request_id")
                     if request_id is not None:
+                        if not isinstance(request_id, str) or len(request_id) > _MAX_REQUEST_ID_LENGTH:
+                            await self._send_to_client(client_id, {
+                                "type": "error", "code": "invalid_request_id",
+                                "message": f"request_id must be a string of up to {_MAX_REQUEST_ID_LENGTH} characters",
+                            })
+                            return True
                         rid_key = f"op:{session_id}:{request_id}"
+                        fingerprint = hashlib.sha256(
+                            str(content).encode("utf-8", "replace")
+                        ).hexdigest()
                         try:
                             fresh = self._get_hook_idem_store().reserve(rid_key)
                         except Exception:  # pragma: no cover - defensive
                             fresh = True
                         if not fresh:
-                            await self._send_to_client(client_id, {
-                                "type": "response",
-                                "status": "duplicate",
-                                "session_id": session_id,
-                                "request_id": request_id,
-                            })
+                            await self._send_to_client(
+                                client_id,
+                                self._duplicate_request_reply(
+                                    session, client_id, request_id, fingerprint
+                                ),
+                            )
                             return True
+                        receipts = session._request_receipts
+                        receipts.pop(request_id, None)
+                        receipts[request_id] = _RequestReceipt(
+                            fingerprint, principal=self._client_principals.get(client_id)
+                        )
+                        if len(receipts) > _MAX_REQUEST_RECEIPTS:
+                            receipts.pop(next(iter(receipts)))
                     # Issue #3467: portable stop command. A chat/operator client
                     # can abort the in-flight turn by sending "/stop" (or "stop")
                     # instead of a dedicated abort frame.
@@ -4777,6 +4855,7 @@ class WebSocketGateway:
                         # the key is not permanently held.
                         if request_id is not None:
                             try:
+                                session._request_receipts.pop(request_id, None)
                                 self._get_hook_idem_store().release(rid_key)
                             except Exception:  # pragma: no cover - defensive
                                 pass
@@ -4786,6 +4865,10 @@ class WebSocketGateway:
                         content=content,
                         sender_id=client_id,
                         session_id=session_id,
+                        metadata=(
+                            {"request_id": request_id}
+                            if request_id is not None else {}
+                        ),
                     )
                     session.add_message(message)
 
@@ -4797,6 +4880,7 @@ class WebSocketGateway:
                         # retry (once the agent is available) is not deduped away.
                         if request_id is not None:
                             try:
+                                session._request_receipts.pop(request_id, None)
                                 self._get_hook_idem_store().release(rid_key)
                             except Exception:  # pragma: no cover - defensive
                                 pass
@@ -4806,6 +4890,7 @@ class WebSocketGateway:
                             "content": "Agent not available",
                             "outcome": {"status": "error"},
                             "session_id": session_id,
+                            **({"request_id": request_id} if request_id is not None else {}),
                         })
                         return True
 
@@ -4817,6 +4902,7 @@ class WebSocketGateway:
                         # request_id is not deduped away as a phantom duplicate.
                         if request_id is not None:
                             try:
+                                session._request_receipts.pop(request_id, None)
                                 self._get_hook_idem_store().release(rid_key)
                             except Exception:  # pragma: no cover - defensive
                                 pass
@@ -4975,7 +5061,12 @@ class WebSocketGateway:
         
         client_id = session.client_id
         content = message.content if isinstance(message.content, str) else str(message.content)
-        
+        request_id = (getattr(message, "metadata", None) or {}).get("request_id")
+        if request_id is not None:
+            content = _QueuedTurn(content)
+            content.request_id = request_id
+            content.receipt = session._request_receipts.get(request_id)
+
         # Inbox & Stepper logic
         if session._is_executing:
             # Send an ephemeral status event
@@ -5212,14 +5303,29 @@ class WebSocketGateway:
         ``WorkerWedgedError``, only that session's worker is torn down and the
         session recovered — the wedge no longer forces a whole-process exit.
         """
-        from praisonaiagents.gateway.protocols import WorkerWedgedError
+        from praisonaiagents.gateway.protocols import NULL_GATEWAY_TRACE_HOOK, WorkerWedgedError
 
         sid = session.session_id
+        trace = getattr(self, "_trace", NULL_GATEWAY_TRACE_HOOK)
+        trace_enabled = trace is not NULL_GATEWAY_TRACE_HOOK
+        if trace_enabled:
+            from ..bots._correlation import current_correlation_id, use_correlation_id
+
+            correlation_id = current_correlation_id()
 
         async def _turn() -> Any:
-            return await self._dispatch_agent_turn(
-                agent, content, interrupt=controller
-            )
+            if not trace_enabled:
+                return await self._dispatch_agent_turn(agent, content, interrupt=controller)
+
+            # Async placement can run in a fresh context. Bind the ID where the
+            # agent runs so the span and nested calls see the same turn.
+            with use_correlation_id(correlation_id) as turn_id, trace.stage(
+                "agent.run",
+                correlation_id=turn_id,
+                session=sid,
+                agent=getattr(session, "agent_id", None),
+            ):
+                return await self._dispatch_agent_turn(agent, content, interrupt=controller)
 
         placement = await self._executor.place(sid)
         limits = getattr(self.config, "executor_limits", None)
@@ -5318,6 +5424,10 @@ class WebSocketGateway:
                 content = session.get_next_message()
                 if not content:
                     break  # Queue is empty, exit loop
+                # Issue #7076: carry the client's request_id to the final frame.
+                turn_request_id = getattr(content, "request_id", None)
+                receipt = getattr(content, "receipt", None)
+                content = str(content)
 
                 # Issue #5129: snapshot the session stop epoch the instant this
                 # message leaves the inbox. A SESSION-scoped stop that lands in
@@ -5454,9 +5564,13 @@ class WebSocketGateway:
                     "outcome": outcome,
                     "session_id": session.session_id,
                 }
+                if turn_request_id is not None:
+                    final_frame["request_id"] = turn_request_id
                 await self._deliver_session_frame(
                     session, client_id, final_frame, OperatorScope.READ
                 )
+                if receipt is not None:
+                    receipt.cursor = final_frame.get("cursor")
         finally:
             session._queue_running = False
             session.mark_executing(False)
@@ -6075,7 +6189,7 @@ class WebSocketGateway:
         clients recover them via ``since`` replay. Observer fan-out copies are
         never recorded.
         """
-        if data.get("type") not in self._TRACKED_SESSION_EVENT_TYPES:
+        if data.get("replayed") or data.get("type") not in self._TRACKED_SESSION_EVENT_TYPES:
             return
         inner = data.get("data")
         frame_sid = data.get("session_id") or (
@@ -6902,6 +7016,42 @@ class WebSocketGateway:
                 ttl_seconds=self._hook_idempotency_ttl,
             )
         return self._hook_idem
+
+    def _duplicate_request_reply(
+        self, session: GatewaySession, client_id: str, request_id: str, fingerprint: str,
+    ) -> Dict[str, Any]:
+        """Resolve a duplicate from the existing session replay buffer."""
+        reply = {
+            "type": "response",
+            "status": "duplicate",
+            "session_id": session.session_id,
+            "request_id": request_id,
+        }
+        receipt = session._request_receipts.get(request_id)
+        if receipt is None:
+            return reply
+        can_read = self._client_has_scope(client_id, OperatorScope.READ)
+        principal = self._client_principals.get(client_id)
+        owns_request = principal is not None and principal == receipt.principal
+        if not (can_read or owns_request):
+            return reply
+        if receipt.fingerprint != fingerprint:
+            reply.update(status="error", reason="request-conflict")
+            return reply
+        if not can_read or receipt.cursor is None:
+            return reply
+        for event in session.get_events_since(receipt.cursor - 1):
+            if (
+                event.type == "response"
+                and event.data.get("status") == "final"
+                and event.data.get("request_id") == request_id
+                and event.data.get("cursor") == receipt.cursor
+            ):
+                frame = {**event.data, "replayed": True}
+                frame.pop("cursor", None)
+                frame.pop("seq", None)
+                return frame
+        return reply
 
     def _hook_reserve(self, key: str) -> bool:
         """Atomically claim ``key`` for processing.
@@ -8643,17 +8793,18 @@ class WebSocketGateway:
         # key, poisoning the router's LRU so our real row is later suppressed as
         # a duplicate and lost. Fall back to the row's ``target`` for any legacy
         # payload written before this field existed.
-        async def _send(target: str, payload: Dict[str, Any]) -> bool:
+        async def _send(target: str, payload: Dict[str, Any], checkpoint) -> bool:
             return await router.deliver(
                 target,
                 payload.get("text", ""),
                 idempotency_key=payload.get("idempotency_key") or target,
                 category=payload.get("category"),
                 identity=payload.get("identity"),
+                _outbox_progress=(payload, checkpoint),
             )
 
         try:
-            await outbox.drain(_send)
+            await outbox.drain(_send, _checkpoint=True)
         except Exception as e:  # pragma: no cover - defensive
             logger.debug(
                 "Outbox drain failed for %s, falling back to router: %s",
@@ -10432,12 +10583,23 @@ class WebSocketGateway:
             logger.debug("Outbound crash-replay skipped (size probe failed): %s", exc)
             return
 
-        _marker = "\u267b\ufe0f Recovered after restart — this reply may be a duplicate.\n\n"
+        from praisonai_bot.bots._chunk import _calculate_length
+
+        capabilities = getattr(bot, "platform_capabilities", None)
+        limit = getattr(capabilities, "max_message_length", 0)
+        unit = getattr(capabilities, "length_unit", "codepoints")
+        marker = "\u267b\ufe0f Recovered after restart — this reply may be a duplicate.\n\n"
 
         async def _send(entry: Any) -> Any:
             text = entry.reply_text
-            if not text.startswith(_marker):
-                text = _marker + text
+            if not text.startswith(marker):
+                labelled = marker + text
+                if (
+                    not isinstance(limit, int)
+                    or limit <= 0
+                    or _calculate_length(labelled, unit) <= limit
+                ):
+                    text = labelled
             return await send_message(
                 entry.channel_id,
                 text,

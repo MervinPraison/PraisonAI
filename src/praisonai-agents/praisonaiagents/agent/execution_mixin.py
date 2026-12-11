@@ -20,7 +20,8 @@ from dataclasses import dataclass
 
 # Shared lazy display helpers (cached, thread-safe; avoid circular imports)
 from ._lazy_display import _get_console, _get_live, _get_display_functions
-from .turn_lock import serial_aturn
+from .turn_lock import _loop_lock, serial_aturn
+from ..llm.model_providers import DEFAULT_MODEL
 
 logger = logging.getLogger(__name__)
 _PLANNING_FAILED = "planning_failed"
@@ -187,11 +188,10 @@ class ExecutionMixin:
             
             result = writer.chat("Write an article about async Python")
         """
-        from .handoff import Handoff, HandoffConfig, ContextPolicy
+        from .handoff import Handoff, HandoffConfig, ContextPolicy, _default_tool_name
         
         # Generate default tool name
-        agent_name_snake = self.name.lower().replace(' ', '_').replace('-', '_')
-        default_tool_name = f"invoke_{agent_name_snake}"
+        default_tool_name = _default_tool_name("invoke_", self.name.replace("-", "_"))
         
         return Handoff(
             agent=self,
@@ -334,7 +334,67 @@ class ExecutionMixin:
                 stream_requested = sys.stdout.isatty()
         
         kwargs['stream'] = stream_requested
+        if (
+            getattr(self, '_output_file', None)
+            and not stream_requested
+            and getattr(self, 'backend', None) is None
+            and getattr(self, '_cli_backend', None) is None
+        ):
+            return await self._astart_with_output(prompt, **kwargs)
         return await self._aexecute_run_prompt(prompt, **kwargs)
+
+    @serial_aturn
+    async def _astart_with_output(self, prompt, **kwargs):
+        async def finish_cancelled(work):
+            done = asyncio.gather(work, return_exceptions=True)
+            while not done.done():
+                try:
+                    await asyncio.shield(done)
+                except asyncio.CancelledError:
+                    continue
+            (error,) = done.result()
+            if isinstance(error, Exception):
+                logger.warning("Async output turn failed after cancellation", exc_info=error)
+
+        # Keep observing caller cancellation even if the provider suppresses it.
+        model = asyncio.create_task(self._aexecute_run_prompt(prompt, **kwargs))
+        try:
+            result = await asyncio.shield(model)
+        except asyncio.CancelledError:
+            model.cancel()
+            await finish_cancelled(model)
+            raise
+        if not result:
+            return result
+
+        # A nested hard timeout can release its turn during a write. Wait for
+        # that write before submitting another worker to the executor.
+        async with _loop_lock(self, "_output_write_loop_locks"):
+            gate = threading.Lock()
+            cancelled = started = False
+
+            def write_output():
+                nonlocal started
+                with gate:
+                    if cancelled:
+                        return
+                    started = True
+                self._save_output_to_file(str(result))
+
+            loop = asyncio.get_running_loop()
+            write = loop.run_in_executor(None, contextvars.copy_context().run, write_output)
+            try:
+                await asyncio.shield(write)
+            except asyncio.CancelledError:
+                with gate:
+                    cancelled = True
+                    in_flight = started
+                if in_flight:
+                    await finish_cancelled(write)
+                else:
+                    write.cancel()
+                raise
+        return result
 
     async def _aexecute_run_prompt(self, prompt, **kwargs):
         # Initial async parity covers planning with the Agent's native model.
@@ -750,7 +810,7 @@ class ExecutionMixin:
             config = getattr(self, "_planning_config", None)
             model = getattr(config, "llm", None)
             if not model:
-                model = self.llm if hasattr(self, 'llm') else (self.llm_instance.model if hasattr(self, 'llm_instance') else "gpt-4o-mini")
+                model = self.llm if hasattr(self, 'llm') else (self.llm_instance.model if hasattr(self, 'llm_instance') else DEFAULT_MODEL)
             self._planning_agent = PlanningAgent(
                 llm=model,
                 tools=self.planning_tools,
@@ -2004,7 +2064,9 @@ Write the complete compiled report:"""
     async def _execute_tool_async_impl(self, function_name: str, arguments: Dict[str, Any], tool_call_id: Optional[str] = None, tools_override: Optional[List] = None) -> Any:
         """Internal async tool execution implementation"""
         from ..errors import ToolExecutionError
-        from .tool_execution import _CALLER_ERROR_TYPES, _raised_retry_verdict
+        from .tool_execution import (
+            _CALLER_ERROR_TYPES, _class_tool_arguments, _class_tool_method, _raised_retry_verdict,
+        )
         _holder = _model_facing_holder.get()
         if _holder is not None:
             _holder.clear()  # a retried attempt must not inherit an earlier view
@@ -2205,31 +2267,27 @@ Write the complete compiled report:"""
             breaker_saw_outcome = {"done": False}
 
             try:
-                # BaseTool instances (plugin system, e.g. BrowserBaseTool) are not
-                # directly callable — dispatch to their .run() method like the sync path.
-                call_target = func.run if isinstance(func, BaseTool) else func
+                method_name = _class_tool_method(func)
+                if method_name:
+                    call_target = getattr(func, method_name)
+                elif isinstance(func, BaseTool):
+                    call_target = func.run
+                else:
+                    call_target = func
                 try:
-                    from .durable import get_durable_idempotency_key
+                    from .durable import _accepts_idempotency_key, get_durable_idempotency_key
 
                     durable_key = get_durable_idempotency_key()
                 except ImportError:
                     durable_key = None
-                call_arguments = arguments
+                call_arguments = _class_tool_arguments(call_target, arguments) if method_name else arguments
                 if hasattr(self, "_cast_arguments"):  # sync-path parity
-                    call_arguments = self._cast_arguments(call_target, arguments)
+                    call_arguments = self._cast_arguments(call_target, call_arguments)
                 if durable_key:
                     sig_target = (
                         func._signature_target() if isinstance(func, BaseTool) else call_target
                     )
-                    try:
-                        parameters = inspect.signature(sig_target).parameters.values()
-                    except (TypeError, ValueError):
-                        parameters = ()
-                    if any(
-                        parameter.name == "idempotency_key"
-                        or parameter.kind == inspect.Parameter.VAR_KEYWORD
-                        for parameter in parameters
-                    ):
+                    if _accepts_idempotency_key(sig_target):
                         call_arguments = dict(call_arguments)
                         call_arguments["idempotency_key"] = durable_key
 
@@ -2258,7 +2316,7 @@ Write the complete compiled report:"""
                     # dispatch so both propagate into the executor thread via contextvars,
                     # mirroring the sync execute_tool path.
                     _scope_cm = get_approval_registry().active_scope(_approval_scope)
-                    if inspect.iscoroutinefunction(call_target):
+                    if method_name is None and inspect.iscoroutinefunction(call_target):
                         logger.debug(f"Executing async function: {function_name}")
                         if _inject_state is not None:
                             with _scope_cm, with_injection_context(_inject_state), tool_progress_channel(_progress_sink):
@@ -2268,10 +2326,13 @@ Write the complete compiled report:"""
                     logger.debug(f"Executing sync function in executor: {function_name}")
                     from ..trace.context_events import copy_context_to_callable
 
+                    def call():
+                        # Construct class tools inside the worker and its timeout.
+                        target = getattr(func(), method_name) if method_name else call_target
+                        return target(**call_arguments)
+
                     async def _invoke_sync():
-                        result = await _run_sync(
-                            copy_context_to_callable(lambda: call_target(**call_arguments))
-                        )
+                        result = await _run_sync(copy_context_to_callable(call))
                         # Sync wrappers such as FunctionTool.run can return an awaitable.
                         return await result if inspect.isawaitable(result) else result
 

@@ -127,6 +127,25 @@ class TestChannelManager:
         assert "c1" in mgr.get_subscribers("ch")
 
     @pytest.mark.asyncio
+    async def test_publish_receipt_counts_only_accepted_frames(self, mgr, gateway):
+        mgr.add_channel("updates")
+        for client_id in ("publisher", "connected", "disconnected"):
+            mgr.subscribe_client(client_id, "updates")
+
+        async def send(client_id, data):
+            return client_id == "connected"
+
+        gateway._send_to_client = AsyncMock(side_effect=send)
+        result = await mgr.handle_message(
+            "publisher", "channel.publish", {"channel": "updates", "data": {"text": "hi"}},
+        )
+
+        assert result == {"type": "channel.published", "channel": "updates", "delivered": 1}
+        assert {call.args[0] for call in gateway._send_to_client.await_args_list} == {
+            "connected", "disconnected",
+        }
+
+    @pytest.mark.asyncio
     async def test_handle_message_list(self, mgr, gateway):
         mgr.add_channel("a")
         mgr.add_channel("b")
@@ -200,6 +219,31 @@ class TestPresenceManager:
         resp = await mgr.handle_message("c1", "presence.heartbeat", {"status": "online"})
         assert resp["ok"] is True
         assert mgr.get_presence("c1") is not None
+
+    @pytest.mark.asyncio
+    async def test_sweeper_respects_heartbeat_during_leave_broadcast(self, mgr):
+        for client_id in ("c1", "c2", "c3"):
+            await mgr.track_presence(client_id)
+            mgr.get_presence(client_id).last_seen = 0
+
+        left = []
+
+        async def broadcast(client_id, event_type, status, channels):
+            if event_type == EventType.PRESENCE_LEAVE:
+                left.append(client_id)
+                if client_id == "c1":
+                    await mgr.handle_message("c2", "presence.heartbeat", {})
+
+        mgr._config.broadcast_changes = True
+        mgr._broadcast_presence_event = AsyncMock(side_effect=broadcast)
+        with patch(
+            "praisonai_bot.gateway.push_presence.asyncio.sleep",
+            side_effect=[None, asyncio.CancelledError()],
+        ):
+            await mgr._run_sweeper()
+
+        assert mgr.get_presence("c2").status == "online"
+        assert left == ["c1", "c3"]
 
     @pytest.mark.asyncio
     async def test_handle_query(self, mgr):
@@ -278,6 +322,15 @@ class TestDeliveryGuaranteeManager:
         assert gateway._sent[0][1]["_redelivered"] is True
 
     @pytest.mark.asyncio
+    async def test_retry_does_not_count_a_refused_frame(self, mgr, gateway):
+        event = GatewayEvent(type=EventType.CHANNEL_MESSAGE, data={})
+        await mgr.track_delivery("c1", event)
+        gateway._send_to_client = AsyncMock(return_value=False)
+
+        assert await mgr.retry_unacknowledged("c1") == 0
+        assert await mgr.get_unacknowledged("c1") == [event]
+
+    @pytest.mark.asyncio
     async def test_purge_acknowledged(self, mgr):
         event = GatewayEvent(
             type=EventType.CHANNEL_MESSAGE, data={},
@@ -349,6 +402,26 @@ class TestSqlitePushStore:
         count = await mgr2.retry_unacknowledged("c1")
         assert count == 1
         assert gw2._sent[0][0] == "c1"
+
+    @pytest.mark.asyncio
+    async def test_fanout_keeps_each_recipient_pending_across_restarts(self, tmp_path):
+        from praisonai_bot.gateway.push_delivery import DeliveryGuaranteeManager
+
+        db = tmp_path / "push.sqlite"
+        config = DeliveryConfig(store_backend="sqlite")
+        manager = DeliveryGuaranteeManager(MockGateway(), config, sqlite_path=db)
+        event = GatewayEvent(type=EventType.CHANNEL_MESSAGE, data={"status": "ready"})
+        for client_id in ("c1", "c2"):
+            await manager.track_delivery(client_id, event)
+
+        restarted = DeliveryGuaranteeManager(MockGateway(), config, sqlite_path=db)
+        assert await restarted.get_unacknowledged("c1") == [event]
+        assert await restarted.get_unacknowledged("c2") == [event]
+        assert await restarted.acknowledge("c2", event.event_id)
+
+        after_ack = DeliveryGuaranteeManager(MockGateway(), config, sqlite_path=db)
+        assert await after_ack.get_unacknowledged("c1") == [event]
+        assert await after_ack.get_unacknowledged("c2") == []
 
     @pytest.mark.asyncio
     async def test_dead_letter_does_not_replay_after_restart(self, tmp_path):
@@ -499,6 +572,36 @@ class TestSqlitePushStore:
         store = SqlitePushStore(db)
 
         assert [(client_id, saved.event_id) for client_id, saved in store.load_all()] == [("c1", event.event_id)]
+
+    def test_migration_preserves_retry_and_terminal_state(self, tmp_path):
+        from praisonai_bot.gateway.push_delivery import SqlitePushStore
+
+        db = tmp_path / "push.sqlite"
+        pending = GatewayEvent(type=EventType.CHANNEL_MESSAGE, data={})
+        terminal = GatewayEvent(type=EventType.CHANNEL_MESSAGE, data={})
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute(
+                "CREATE TABLE push_delivery (event_id TEXT PRIMARY KEY, ts REAL NOT NULL, "
+                "payload TEXT NOT NULL, client_id TEXT, dead_lettered_at REAL, "
+                "retry_count INTEGER NOT NULL DEFAULT 0)"
+            )
+            conn.executemany(
+                "INSERT INTO push_delivery VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    (pending.event_id, pending.timestamp, json.dumps(pending.to_dict()), "c1", None, 2),
+                    (terminal.event_id, terminal.timestamp, json.dumps(terminal.to_dict()), "c2", 42.0, 3),
+                ],
+            )
+
+        store = SqlitePushStore(db)
+        assert [(client, event.event_id, retries) for client, event, retries in store.load_pending()] == [
+            ("c1", pending.event_id, 2),
+        ]
+        with closing(sqlite3.connect(db)) as conn:
+            assert conn.execute(
+                "SELECT client_id, dead_lettered_at, retry_count FROM push_delivery WHERE event_id = ?",
+                (terminal.event_id,),
+            ).fetchone() == ("c2", 42.0, 3)
 
     @pytest.mark.asyncio
     async def test_ack_evicts_from_sqlite(self, tmp_path):

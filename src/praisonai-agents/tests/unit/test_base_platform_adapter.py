@@ -153,6 +153,46 @@ class TestRetry:
         assert res.ok and res.message_id == "ok"
 
 
+class TestRetryWaitCap:
+    """A platform ``retry_after`` must never pin the delivery coroutine."""
+
+    @staticmethod
+    def _record_sleeps(monkeypatch):
+        slept = []
+
+        async def fake_sleep(delay):
+            slept.append(delay)
+
+        monkeypatch.setattr(
+            "praisonaiagents.bots.base.asyncio.sleep", fake_sleep
+        )
+        return slept
+
+    def test_long_retry_after_returned_not_slept(self, monkeypatch):
+        slept = self._record_sleeps(monkeypatch)
+        bot = RecordingBot(fail_times=99, retry_after=600)
+        res = run(bot.deliver("c1", "hi"))
+        assert slept == []
+        assert not res.ok
+        assert res.retryable is True
+        assert res.retry_after == 600
+        assert bot.sends == []
+
+    def test_retry_after_within_cap_is_honoured(self, monkeypatch):
+        slept = self._record_sleeps(monkeypatch)
+        bot = RecordingBot(fail_times=1, retry_after=5)
+        res = run(bot.deliver("c1", "hi"))
+        assert res.ok
+        assert slept == [5]
+
+    def test_backoff_is_clamped_to_cap(self, monkeypatch):
+        slept = self._record_sleeps(monkeypatch)
+        bot = RecordingBot(fail_times=99)
+        bot.retry_base_delay = 1000
+        run(bot.deliver("c1", "hi"))
+        assert slept == [120.0] * (bot.max_retries - 1)
+
+
 class TestEditDelete:
     def test_edit_not_supported_fallback(self):
         class NoEdit(RecordingBot):

@@ -16,6 +16,7 @@ import types
 import threading
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import training                                          # noqa: E402
@@ -100,6 +101,30 @@ class ParseMetric(unittest.TestCase):
     def test_scientific_notation_survives(self):
         got = training.parse_metric("{'loss': 8.6e-05, 'learning_rate': 1e-4, 'epoch': 2.0}")
         self.assertAlmostEqual(got["loss"], 8.6e-05)
+
+    def test_transformers_4x_line_with_extra_keys(self):
+        got = training.parse_metric(
+            "{'loss': 1.8353, 'grad_norm': 0.9, 'learning_rate': 0.00019, "
+            "'epoch': 0.0123}")
+        self.assertEqual(got, {"loss": 1.8353, "learning_rate": 0.00019,
+                               "epoch": 0.0123})
+
+    def test_transformers_5x_quoted_numbers(self):
+        got = training.parse_metric(
+            "{'loss': '2.551e-05', 'grad_norm': '0.001067', "
+            "'learning_rate': '5.865e-05', 'epoch': '0.7343'}")
+        self.assertEqual(got, {"loss": 2.551e-05, "learning_rate": 5.865e-05,
+                               "epoch": 0.7343})
+
+    def test_keys_in_any_order_and_prefix_noise(self):
+        got = training.parse_metric(
+            "  3%|3 | 4/120 [00:09] {'epoch': '0.5', 'learning_rate': '1e-4', "
+            "'mean_token_accuracy': '0.8', 'loss': '1.5'}")
+        self.assertEqual(got, {"loss": 1.5, "learning_rate": 1e-4, "epoch": 0.5})
+
+    def test_eval_line_without_loss_is_none(self):
+        self.assertIsNone(training.parse_metric(
+            "{'eval_loss': '1.2', 'epoch': '1.0'}"))
 
     def test_a_partial_line_is_not_a_partial_metric(self):
         # A dict without learning_rate must yield nothing rather than a metric
@@ -689,11 +714,17 @@ class SurvivingARestart(unittest.TestCase):
         # write. Were the write non-atomic, an interrupted _reload would skip
         # the record, the live run would vanish, and stop() and the single-GPU
         # guard would both lose it.
-        run = self._start_a_live_run()
+        self._start_a_live_run()
         state = pathlib.Path(self.home, "runs", "run-live", "run.json")
         self.assertTrue(state.exists(), "the live run was never persisted")
         import json
-        json.loads(state.read_text())          # complete JSON, not a fragment
+
+        # RUNNING is visible in memory before the supervisor replaces run.json.
+        # Read complete snapshots until that write has finished.
+        self.assertTrue(
+            _wait(lambda: json.loads(state.read_text(encoding="utf-8"))["state"] == training.RUNNING),
+            "the running state was not persisted",
+        )
         siblings = list(state.parent.glob("run.json.*.tmp"))
         self.assertEqual(siblings, [], f"a temp file was left behind: {siblings}")
 
@@ -955,6 +986,234 @@ class RunLifecycle(unittest.TestCase):
             loaded = json.load(open(path))
         self.assertEqual(loaded, config)
 
+
+# --- the Train form in ui/index.html ------------------------------------------
+
+UI = pathlib.Path(__file__).resolve().parent.parent / "ui" / "index.html"
+
+
+def _method_options():
+    """(value, label, disabled) for each option of the Train form's method menu."""
+    from html.parser import HTMLParser
+
+    class Options(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.inside, self.current, self.found = False, None, []
+
+        def handle_starttag(self, tag, attrs):
+            attrs = dict(attrs)
+            if tag == "select":
+                self.inside = attrs.get("id") == "tMethod"
+            elif tag == "option" and self.inside:
+                self.current = [attrs.get("value"), "", "disabled" in attrs]
+                self.found.append(self.current)
+
+        def handle_endtag(self, tag):
+            if tag == "select":
+                self.inside = False
+
+        def handle_data(self, data):
+            if self.current is not None and self.inside:
+                self.current[1] += data
+
+    parser = Options()
+    parser.feed(UI.read_text(encoding="utf-8"))
+    return [(v, label.strip(), disabled) for v, label, disabled in parser.found]
+
+
+def _train_config(fields):
+    """Run the page's own trainConfig() in node against these form values."""
+    import json
+    src = UI.read_text(encoding="utf-8")
+    start = src.index("function trainConfig(){")
+    depth, end = 0, start
+    for end in range(src.index("{", start), len(src)):
+        depth += {"{": 1, "}": -1}.get(src[end], 0)
+        if depth == 0:
+            break
+    script = (
+        "const FIELDS=" + json.dumps(fields) + ";\n"
+        "class FormData{get(k){return k in FIELDS?FIELDS[k]:null;}}\n"
+        "const trainForm={};\n" + src[start:end + 1] + "\n"
+        "process.stdout.write(JSON.stringify(trainConfig()));\n")
+    out = subprocess.run(["node", "-e", script], capture_output=True, text=True,
+                         check=True, timeout=30)
+    return json.loads(out.stdout)
+
+
+class TrainForm(unittest.TestCase):
+    BASE = {"method": "sft", "model_name": "m", "dataset": "d", "load_in_4bit": "true"}
+
+    def test_reward_can_be_chosen(self):
+        """The trainer loads a reward model now, so the menu offers it."""
+        options = {v: (label, disabled) for v, label, disabled in _method_options()}
+        self.assertIn("sft", options)
+        label, disabled = options["reward"]
+        self.assertFalse(disabled, "reward is not selectable")
+        self.assertNotIn("not available", label)
+
+    def test_rloo_and_distill_can_be_chosen(self):
+        options = {v: (label, disabled) for v, label, disabled in _method_options()}
+        for name in ("rloo", "distill"):
+            self.assertIn(name, options)
+            self.assertFalse(options[name][1], f"{name} is not selectable")
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_teacher_model_reaches_the_config_only_when_filled(self):
+        config = _train_config(dict(self.BASE, method="distill", teacher_model="org/teacher"))
+        self.assertEqual(config["teacher_model"], "org/teacher")
+        self.assertNotIn("teacher_model", _train_config(self.BASE))
+        # a value left in the hidden field does not leak into another method
+        self.assertNotIn("teacher_model", _train_config(dict(self.BASE, teacher_model="x")))
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_fp8_toggle_reaches_the_config_as_the_only_precision(self):
+        config = _train_config(dict(self.BASE, load_in_fp8="true"))
+        self.assertIs(config["load_in_fp8"], True)
+        self.assertIs(config["load_in_4bit"], False)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_fp8_is_omitted_when_off(self):
+        config = _train_config(dict(self.BASE, load_in_fp8="false"))
+        self.assertNotIn("load_in_fp8", config)
+        self.assertIs(config["load_in_4bit"], True)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_fp4_formats_stay_strings_and_are_the_only_precision(self):
+        for fmt in ("nvfp4", "mxfp4"):
+            config = _train_config(dict(self.BASE, load_in_4bit=fmt))
+            self.assertEqual(config["load_in_4bit"], fmt)
+            self.assertNotIn("load_in_fp8", config)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_fp8_block_keeps_its_name_and_turns_4bit_off(self):
+        config = _train_config(dict(self.BASE, load_in_fp8="block"))
+        self.assertEqual(config["load_in_fp8"], "block")
+        self.assertIs(config["load_in_4bit"], False)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_float8_training_turns_4bit_off_and_keeps_the_recipe(self):
+        config = _train_config(dict(self.BASE, float8_training="true"))
+        self.assertIs(config["float8_training"], True)
+        self.assertIs(config["load_in_4bit"], False)
+        config = _train_config(dict(self.BASE, float8_training="int8_lora"))
+        self.assertEqual(config["float8_training"], "int8_lora")
+        self.assertIs(config["load_in_4bit"], False)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_float8_and_offload_are_omitted_when_empty(self):
+        config = _train_config(dict(self.BASE, float8_training="", offload_layers=""))
+        self.assertNotIn("float8_training", config)
+        self.assertNotIn("offload_layers", config)
+        self.assertIs(config["load_in_4bit"], True)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_offload_auto_reaches_the_config(self):
+        config = _train_config(dict(self.BASE, offload_layers="auto"))
+        self.assertEqual(config["offload_layers"], "auto")
+        self.assertIs(config["load_in_4bit"], True)
+
+    def test_every_unsloth_optimiser_is_offered(self):
+        src = UI.read_text(encoding="utf-8")
+        block = src[src.index('id="tOptim"'):]
+        block = block[:block.index("</select>")]
+        for name in ("muon", "muon_8bit", "adamw_4bit_unsloth"):
+            self.assertIn(f'value="{name}"', block)
+
+    def test_precision_selects_offer_the_new_formats(self):
+        src = UI.read_text(encoding="utf-8")
+        for select, values in (("tQuant", ("nvfp4", "mxfp4")), ("tFp8", ("block",)),
+                               ("tFloat8", ("true", "int8_lora")), ("tOffload", ("auto",))):
+            self.assertIn(f'id="{select}"', src)
+            block = src[src.index(f'id="{select}"'):]
+            block = block[:block.index("</select>")]
+            for v in values:
+                self.assertIn(f'value="{v}"', block)
+
+
+class Preflight(unittest.TestCase):
+    def setUp(self):
+        self.env = mock.patch.dict(os.environ)
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        os.environ.pop("PRAISONAI_TRAIN_CMD", None)
+
+    def test_local_paths_are_checked_without_guessing_hub_ids(self):
+        with tempfile.TemporaryDirectory() as path, mock.patch.dict(
+            os.environ, {"PRAISONAI_TRAIN_CMD": "other-python"}
+        ):
+            file = pathlib.Path(path) / "dataset.jsonl"
+            config = {"dataset": [{"name": str(file)}, {"name": "org/hub.jsonl"}]}
+            out = training.preflight(config)
+            self.assertEqual(out["problems"], [f"dataset file not found: {file}"])
+            self.assertIn("another environment", out["warnings"][0])
+            file.touch()
+            self.assertEqual(training.preflight(config)["problems"], [])
+
+    def test_remote_paths_and_gpu_are_left_to_the_remote_trainer(self):
+        with mock.patch("training.os.path.isfile") as isfile, \
+                mock.patch("training.shutil.disk_usage") as disk_usage:
+            out = training.preflight(
+                {"dataset": "/remote/data.jsonl", "remote": {"host": "gpubox"}},
+                runs_dir="unused")
+        isfile.assert_not_called()
+        disk_usage.assert_not_called()
+        self.assertEqual(out["problems"], [])
+        self.assertIn("remote", out["warnings"][0])
+
+    def test_disk_preflight_uses_nearest_existing_output_directory(self):
+        os.environ["PRAISONAI_TRAIN_CMD"] = "other-python"
+        with tempfile.TemporaryDirectory() as base, \
+                mock.patch("training.shutil.disk_usage") as disk_usage:
+            for free_gib in (3, 10):
+                with self.subTest(free_gib=free_gib):
+                    disk_usage.return_value = types.SimpleNamespace(free=free_gib * 2 ** 30)
+                    runs_dir = pathlib.Path(base) / "runs"
+                    out = training.preflight({"output_dir": "outputs"}, runs_dir=runs_dir)
+                    self.assertEqual(disk_usage.call_args.args[0], base)
+                    self.assertEqual(out["problems"], [])
+                    warning = next((w for w in out["warnings"] if "Low disk" in w), "")
+                    if free_gib < 10:
+                        self.assertIn("3.0 GiB free for outputs", warning)
+                    else:
+                        self.assertEqual(warning, "")
+
+    def test_confirmed_cuda_mismatch_is_reported(self):
+        with mock.patch("training._driver_probe", return_value="Update the CUDA driver"), \
+                mock.patch("sys.platform", "linux"):
+            out = training.preflight({"dataset": "org/data"})
+        self.assertEqual(out["problems"], ["Update the CUDA driver"])
+
+    def test_mlx_host_checks_the_package_without_probing_nvidia(self):
+        with mock.patch("training._driver_probe", return_value="Install praisonai-train") as probe, \
+                mock.patch("sys.platform", "darwin"):
+            self.assertEqual(training.preflight({})["problems"], ["Install praisonai-train"])
+        probe.assert_called_once_with(check_cuda=False)
+
+    def test_the_probe_runs_in_a_child_so_the_engine_never_imports_torch(self):
+        before = set(sys.modules)
+        run = mock.Mock(return_value=types.SimpleNamespace(returncode=0, stdout="mismatch\n"))
+        self.assertEqual(training._driver_probe("py", run=run), "mismatch")
+        self.assertEqual(run.call_args.args[0][:2], ["py", "-c"])
+        self.assertFalse({m for m in set(sys.modules) - before
+                          if m.split(".")[0] in ("torch", "praisonai_train")})
+
+    def test_probe_outcomes(self):
+        def child(code, out=""):
+            return mock.Mock(return_value=types.SimpleNamespace(returncode=code, stdout=out))
+        self.assertIsNone(training._driver_probe("py", run=child(0)))          # no mismatch
+        self.assertIsNone(training._driver_probe("py", run=child(1, "x")))     # probe crashed
+        self.assertIn("Install praisonai-train", training._driver_probe("py", run=child(3)))
+        boom = mock.Mock(side_effect=subprocess.TimeoutExpired("py", 60))
+        self.assertIsNone(training._driver_probe("py", run=boom))
+
+    def test_the_real_probe_script_runs(self):
+        # The script itself, in this interpreter: exit 0 (installed) or 3 (not).
+        out = subprocess.run([sys.executable, "-c", training._PROBE.replace(
+            "praisonai_train.preflight", "praisonai_train_absent_xyz"), "package"],
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 3, out.stderr)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

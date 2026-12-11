@@ -38,20 +38,19 @@ def generate_config(
     """Generates the configuration for PraisonAI with dynamic overrides."""
 
     config = {
-        "ollama_save": ollama_save or "true",
-        "huggingface_save": huggingface_save or "true",
-        "train": train or "true",
+        "ollama_save": "false" if ollama_save is None else ollama_save,
+        "huggingface_save": "false" if huggingface_save is None else huggingface_save,
+        "train": train if train is not None else "true",
 
-        "model_name": model_name or "unsloth/Meta-Llama-3.1-8B-Instruct-bnb-4bit",
-        "hf_model_name": hf_model_name or "mervinpraison/llama-3.1-tamilan-8B-test",
-        "ollama_model": ollama_model_name or "mervinpraison/llama3.1-tamilan-test",
-        "model_parameters": model_parameters or "8b",
+        "model_name": model_name or "unsloth/Qwen3-8B-unsloth-bnb-4bit",
+        "hf_model_name": hf_model_name or None,
+        "ollama_model": ollama_model_name or None,
+        "model_parameters": model_parameters if model_parameters is not None else "8b",
 
-        "dataset": dataset or [
+        "dataset": dataset if dataset is not None else [
             {
                 "name": "yahma/alpaca-cleaned",
                 "split_type": "train",
-                "processing_func": "format_prompts",
                 "rename": {"input": "input", "output": "output", "instruction": "instruction"},
                 "filter_data": False,
                 "filter_column_value": "id",
@@ -60,37 +59,37 @@ def generate_config(
             }
         ],
 
-        "dataset_text_field": dataset_text_field or "text",
-        "dataset_num_proc": dataset_num_proc or 2,
-        "packing": packing or False,
+        "dataset_text_field": dataset_text_field if dataset_text_field is not None else "text",
+        "dataset_num_proc": dataset_num_proc if dataset_num_proc is not None else 2,
+        "packing": packing if packing is not None else False,
 
-        "max_seq_length": max_seq_length or 2048,
-        "load_in_4bit": load_in_4bit or True,
-        "lora_r": lora_r or 16,
-        "lora_target_modules": lora_target_modules or [
+        "max_seq_length": max_seq_length if max_seq_length is not None else 2048,
+        "load_in_4bit": load_in_4bit if load_in_4bit is not None else True,
+        "lora_r": lora_r if lora_r is not None else 16,
+        "lora_target_modules": lora_target_modules if lora_target_modules is not None else [
             "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"
         ],
-        "lora_alpha": lora_alpha or 16,
-        "lora_dropout": lora_dropout or 0,
-        "lora_bias": lora_bias or "none",
-        "use_gradient_checkpointing": use_gradient_checkpointing or "unsloth",
-        "random_state": random_state or 3407,
-        "use_rslora": use_rslora or False,
+        "lora_alpha": lora_alpha if lora_alpha is not None else 16,
+        "lora_dropout": lora_dropout if lora_dropout is not None else 0,
+        "lora_bias": lora_bias if lora_bias is not None else "none",
+        "use_gradient_checkpointing": use_gradient_checkpointing if use_gradient_checkpointing is not None else "unsloth",
+        "random_state": random_state if random_state is not None else 3407,
+        "use_rslora": use_rslora if use_rslora is not None else False,
         "loftq_config": loftq_config or None,
 
-        "per_device_train_batch_size": per_device_train_batch_size or 2,
-        "gradient_accumulation_steps": gradient_accumulation_steps or 2,
-        "warmup_steps": warmup_steps or 5,
-        "num_train_epochs": num_train_epochs or 1,
-        "max_steps": max_steps or 10,
-        "learning_rate": learning_rate or 2.0e-4,
-        "logging_steps": logging_steps or 1,
-        "optim": optim or "adamw_8bit",
-        "weight_decay": weight_decay or 0.01,
-        "lr_scheduler_type": lr_scheduler_type or "linear",
-        "seed": seed or 3407,
-        "output_dir": output_dir or "outputs",
+        "per_device_train_batch_size": per_device_train_batch_size if per_device_train_batch_size is not None else 2,
+        "gradient_accumulation_steps": gradient_accumulation_steps if gradient_accumulation_steps is not None else 2,
+        "warmup_steps": warmup_steps if warmup_steps is not None else 5,
+        "num_train_epochs": num_train_epochs if num_train_epochs is not None else 1,
+        "max_steps": max_steps if max_steps is not None else 10,
+        "learning_rate": learning_rate if learning_rate is not None else 2.0e-4,
+        "logging_steps": logging_steps if logging_steps is not None else 1,
+        "optim": optim if optim is not None else "adamw_8bit",
+        "weight_decay": weight_decay if weight_decay is not None else 0.01,
+        "lr_scheduler_type": lr_scheduler_type if lr_scheduler_type is not None else "linear",
+        "seed": seed if seed is not None else 3407,
+        "output_dir": output_dir if output_dir is not None else "outputs",
 
-        "quantization_method": quantization_method or ["q4_k_m"]
+        "quantization_method": quantization_method if quantization_method is not None else "q4_k_m"
     }
     return config

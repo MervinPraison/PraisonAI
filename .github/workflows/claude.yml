@@ -1,16 +1,20 @@
 name: Claude Assistant
-run-name: "Claude ${{ inputs.mode || ((github.event_name == 'issues' && github.actor == 'MervinPraison' && github.actor_id == '454862' && github.triggering_actor == 'MervinPraison' && (github.event.action == 'opened' || (github.event.action == 'labeled' && github.event.label.name == 'claude'))) && 'fix-issue' || 'triage-issue') }} #${{ inputs.number || github.event.issue.number }}"
+run-name: "Claude ${{ inputs.mode || (github.event_name == 'pull_request' && 'review-pr') || (github.event_name == 'issue_comment' && 'fix-pr') || ((github.event_name == 'issues' && ((github.event.action == 'opened' && github.event.issue.user.type == 'User' && (github.event.issue.author_association == 'OWNER' || github.event.issue.author_association == 'MEMBER' || github.event.issue.author_association == 'COLLABORATOR' || github.event.issue.author_association == 'CONTRIBUTOR') && (github.triggering_actor == github.actor || github.triggering_actor == 'MervinPraison')) || (github.event.action == 'labeled' && github.event.label.name == 'claude' && github.actor == 'MervinPraison' && github.actor_id == '454862' && github.triggering_actor == 'MervinPraison'))) && 'fix-issue' || 'triage-issue') }} #${{ inputs.number || github.event.issue.number || github.event.pull_request.number }}"
 
 on:
   issues:
     types: [opened, labeled]
+  pull_request:
+    types: [opened, synchronize, ready_for_review, reopened]
+  issue_comment:
+    types: [created]
   workflow_dispatch:
     inputs:
       mode:
-        description: Triage an issue, fix an issue, or review a PR
+        description: Triage an issue, fix an issue, review a PR, or push a follow-up fix to a PR
         type: choice
         required: true
-        options: [triage-issue, fix-issue, review-pr]
+        options: [triage-issue, fix-issue, review-pr, fix-pr]
       number:
         description: Issue or PR number
         type: string
@@ -19,42 +23,68 @@ on:
         description: Optional instructions for Claude
         type: string
       validation:
-        description: Optional test command for the issue fix, run without Claude or write credentials
+        description: Optional test command for the fix, run without Claude or write credentials
         type: string
 
 permissions: {}
 
 concurrency:
-  group: claude-${{ inputs.mode || ((github.event_name == 'issues' && github.actor == 'MervinPraison' && github.actor_id == '454862' && github.triggering_actor == 'MervinPraison' && (github.event.action == 'opened' || (github.event.action == 'labeled' && github.event.label.name == 'claude'))) && 'fix-issue' || 'triage-issue') }}-${{ inputs.number || github.event.issue.number }}
-  cancel-in-progress: false
+  group: >-
+    claude-${{
+      github.event_name == 'pull_request' && format('review-pr-auto-{0}', github.event.pull_request.number) ||
+      (github.event_name == 'issue_comment' && !(github.event.issue.pull_request != null && github.event.issue.state == 'open' && contains(github.event.comment.body, '@claude') && github.actor == 'MervinPraison' && github.actor_id == '454862') && format('comment-skip-{0}', github.event.comment.id)) ||
+      format('{0}-{1}', inputs.mode || (github.event_name == 'issue_comment' && 'fix-pr') || ((github.event_name == 'issues' && ((github.event.action == 'opened' && github.event.issue.user.type == 'User' && (github.event.issue.author_association == 'OWNER' || github.event.issue.author_association == 'MEMBER' || github.event.issue.author_association == 'COLLABORATOR' || github.event.issue.author_association == 'CONTRIBUTOR') && (github.triggering_actor == github.actor || github.triggering_actor == 'MervinPraison')) || (github.event.action == 'labeled' && github.event.label.name == 'claude' && github.actor == 'MervinPraison' && github.actor_id == '454862' && github.triggering_actor == 'MervinPraison'))) && 'fix-issue' || 'triage-issue'), inputs.number || github.event.issue.number || github.event.pull_request.number)
+    }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  CLAUDE_MODE: ${{ inputs.mode || ((github.event_name == 'issues' && github.actor == 'MervinPraison' && github.actor_id == '454862' && github.triggering_actor == 'MervinPraison' && (github.event.action == 'opened' || (github.event.action == 'labeled' && github.event.label.name == 'claude'))) && 'fix-issue' || 'triage-issue') }}
-  TARGET_NUMBER: ${{ inputs.number || github.event.issue.number }}
+  CLAUDE_MODE: ${{ inputs.mode || (github.event_name == 'pull_request' && 'review-pr') || (github.event_name == 'issue_comment' && 'fix-pr') || ((github.event_name == 'issues' && ((github.event.action == 'opened' && github.event.issue.user.type == 'User' && (github.event.issue.author_association == 'OWNER' || github.event.issue.author_association == 'MEMBER' || github.event.issue.author_association == 'COLLABORATOR' || github.event.issue.author_association == 'CONTRIBUTOR') && (github.triggering_actor == github.actor || github.triggering_actor == 'MervinPraison')) || (github.event.action == 'labeled' && github.event.label.name == 'claude' && github.actor == 'MervinPraison' && github.actor_id == '454862' && github.triggering_actor == 'MervinPraison'))) && 'fix-issue' || 'triage-issue') }}
+  TARGET_NUMBER: ${{ inputs.number || github.event.issue.number || github.event.pull_request.number }}
 
 jobs:
   prepare:
     # Check both identities because a re-run retains the original actor.
-    # Outsider opened issues stay strictly read-only (triage-issue); owner opened
-    # issues (unless already labeled `claude`, handled by the labeled event) and
-    # owner `claude`-labeled open issues run fix-issue into a draft PR.
+    # - First-time external human issues (NONE) stay strictly read-only (triage-issue).
+    # - Established contributor issues (OWNER/MEMBER/COLLABORATOR/CONTRIBUTOR) and
+    #   owner `claude`-labeled open issues run fix-issue into a ready PR (daily-capped).
+    # - Same-repo non-draft PRs targeting main automatically run read-only review-pr
+    #   using main's trusted policy/scripts (daily-capped).
+    # - Owner `@claude` comments on open PRs run fix-pr on the PR branch.
+    # - workflow_dispatch remains strictly owner-only.
     if: >-
       github.repository == 'MervinPraison/PraisonAI' &&
-      github.ref == 'refs/heads/main' &&
       (
-        (github.event_name == 'issues' &&
-         github.event.action == 'opened' && github.event.issue.user.type == 'User' &&
-         !(github.actor == 'MervinPraison' && github.actor_id == '454862' &&
-           contains(github.event.issue.labels.*.name, 'claude'))) ||
-        (github.actor == 'MervinPraison' && github.actor_id == '454862' &&
-         github.triggering_actor == 'MervinPraison' &&
-         (github.event_name == 'workflow_dispatch' ||
-          (github.event_name == 'issues' && github.event.action == 'labeled' &&
-           github.event.label.name == 'claude' && github.event.issue.state == 'open')))
+        (github.event_name == 'pull_request' &&
+         github.event.pull_request.draft == false &&
+         github.event.pull_request.base.ref == 'main' &&
+         github.event.pull_request.head.repo.full_name == 'MervinPraison/PraisonAI' &&
+         github.actor != 'dependabot[bot]' &&
+         github.event.pull_request.user.login != 'dependabot[bot]') ||
+        (github.ref == 'refs/heads/main' &&
+         (
+           (github.event_name == 'issues' &&
+            github.event.action == 'opened' && github.event.issue.user.type == 'User' &&
+            !(github.actor == 'MervinPraison' && github.actor_id == '454862' &&
+              contains(github.event.issue.labels.*.name, 'claude'))) ||
+           (github.event_name == 'workflow_dispatch' &&
+            github.actor == 'MervinPraison' && github.actor_id == '454862' &&
+            github.triggering_actor == 'MervinPraison') ||
+           (github.event_name == 'issues' && github.event.action == 'labeled' &&
+            github.event.label.name == 'claude' && github.event.issue.state == 'open' &&
+            github.actor == 'MervinPraison' && github.actor_id == '454862' &&
+            github.triggering_actor == 'MervinPraison') ||
+           (github.event_name == 'issue_comment' &&
+            github.event.issue.pull_request != null &&
+            github.event.issue.state == 'open' &&
+            contains(github.event.comment.body, '@claude') &&
+            github.actor == 'MervinPraison' && github.actor_id == '454862' &&
+            github.triggering_actor == 'MervinPraison')
+         ))
       )
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ (inputs.mode == 'fix-issue' || inputs.mode == 'review-pr' || (github.event_name == 'issues' && github.actor == 'MervinPraison' && github.actor_id == '454862' && github.triggering_actor == 'MervinPraison' && (github.event.action == 'opened' || (github.event.action == 'labeled' && github.event.label.name == 'claude')))) && 35 || 10 }}
+    timeout-minutes: ${{ (inputs.mode == 'fix-issue' || inputs.mode == 'fix-pr' || inputs.mode == 'review-pr' || github.event_name == 'pull_request' || github.event_name == 'issue_comment' || (github.event_name == 'issues' && ((github.event.action == 'opened' && github.event.issue.user.type == 'User' && (github.event.issue.author_association == 'OWNER' || github.event.issue.author_association == 'MEMBER' || github.event.issue.author_association == 'COLLABORATOR' || github.event.issue.author_association == 'CONTRIBUTOR') && (github.triggering_actor == github.actor || github.triggering_actor == 'MervinPraison')) || (github.event.action == 'labeled' && github.event.label.name == 'claude' && github.actor == 'MervinPraison' && github.actor_id == '454862' && github.triggering_actor == 'MervinPraison')))) && 35 || 10 }}
     permissions:
+      actions: read
       contents: read
       issues: read
       pull-requests: read
@@ -63,11 +93,12 @@ jobs:
       triaged: ${{ steps.stage.outputs.triaged }}
       publish: ${{ steps.stage.outputs.publish }}
       head_sha: ${{ steps.context.outputs.head_sha }}
+      policy_sha: ${{ steps.context.outputs.policy_sha }}
       artifact: ${{ steps.context.outputs.artifact }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.event_name == 'pull_request' && 'main' || github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -75,9 +106,14 @@ jobs:
         id: context
         env:
           GH_TOKEN: ${{ github.token }}
-          OWNER_INSTRUCTIONS: ${{ inputs.instructions }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          CLAUDE_MAX_DAILY_RUNS: ${{ vars.CLAUDE_MAX_DAILY_RUNS || '20' }}
+          CLAUDE_MAX_DAILY_PR_REVIEWS: ${{ vars.CLAUDE_MAX_DAILY_PR_REVIEWS || '20' }}
+          OWNER_INSTRUCTIONS: ${{ inputs.instructions || (github.event_name == 'issue_comment' && github.event.comment.body || '') }}
         run: |
-          bash .github/scripts/claude-owner.sh prepare
+          POLICY_SHA="$(git rev-parse HEAD)"
+          printf 'policy_sha=%s\n' "$POLICY_SHA" >> "$GITHUB_OUTPUT"
+          GITHUB_SHA="$POLICY_SHA" POLICY_SHA="$POLICY_SHA" bash .github/scripts/claude-owner.sh prepare
 
       - name: Install Claude Code
         if: steps.context.outputs.skip != 'true'
@@ -96,13 +132,16 @@ jobs:
       - name: Run Claude
         if: steps.context.outputs.skip != 'true'
         env:
+          POLICY_SHA: ${{ steps.context.outputs.policy_sha }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.oauth.outputs.token }}
-        run: bash .github/scripts/claude-owner.sh run
+        run: GITHUB_SHA="$POLICY_SHA" bash .github/scripts/claude-owner.sh run
 
       - name: Record triage or stage review or patch
         if: steps.context.outputs.skip != 'true'
         id: stage
-        run: bash .github/scripts/claude-owner.sh stage
+        env:
+          POLICY_SHA: ${{ steps.context.outputs.policy_sha }}
+        run: GITHUB_SHA="$POLICY_SHA" bash .github/scripts/claude-owner.sh stage
 
       - uses: actions/upload-artifact@v4
         if: steps.stage.outputs.publish == 'true'
@@ -123,26 +162,40 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ needs.prepare.outputs.policy_sha }}
           persist-credentials: false
 
-      - name: Link the triage summary from the issue
+      - name: Link the triage or no-change summary from the issue
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash .github/scripts/claude-owner.sh publish-triage
+          POLICY_SHA: ${{ needs.prepare.outputs.policy_sha }}
+        run: GITHUB_SHA="$POLICY_SHA" bash .github/scripts/claude-owner.sh publish-triage
 
   verify-fix:
     needs: prepare
     if: >-
-      github.actor == 'MervinPraison' &&
-      github.actor_id == '454862' &&
-      github.triggering_actor == 'MervinPraison' &&
       needs.prepare.outputs.publish == 'true' &&
       (
-        (github.event_name == 'workflow_dispatch' && inputs.mode == 'fix-issue') ||
+        (github.event_name == 'workflow_dispatch' &&
+         (inputs.mode == 'fix-issue' || inputs.mode == 'fix-pr') &&
+         github.actor == 'MervinPraison' && github.actor_id == '454862' &&
+         github.triggering_actor == 'MervinPraison') ||
+        (github.event_name == 'issue_comment' &&
+         github.event.issue.pull_request != null &&
+         github.event.issue.state == 'open' &&
+         contains(github.event.comment.body, '@claude') &&
+         github.actor == 'MervinPraison' && github.actor_id == '454862' &&
+         github.triggering_actor == 'MervinPraison') ||
         (github.event_name == 'issues' &&
-         (github.event.action == 'opened' ||
-          (github.event.action == 'labeled' && github.event.label.name == 'claude')))
+         ((github.event.action == 'opened' && github.event.issue.user.type == 'User' &&
+           (github.event.issue.author_association == 'OWNER' ||
+            github.event.issue.author_association == 'MEMBER' ||
+            github.event.issue.author_association == 'COLLABORATOR' ||
+            github.event.issue.author_association == 'CONTRIBUTOR') &&
+           (github.triggering_actor == github.actor || github.triggering_actor == 'MervinPraison')) ||
+          (github.event.action == 'labeled' && github.event.label.name == 'claude' &&
+           github.actor == 'MervinPraison' && github.actor_id == '454862' &&
+           github.triggering_actor == 'MervinPraison')))
       )
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -151,7 +204,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ needs.prepare.outputs.policy_sha }}
           persist-credentials: false
 
       - uses: actions/download-artifact@v4
@@ -161,15 +214,26 @@ jobs:
 
       - name: Check the patch and run maintainer-provided validation
         env:
-          VALIDATION_COMMAND: ${{ inputs.validation || '' }}
+          POLICY_SHA: ${{ needs.prepare.outputs.policy_sha }}
+          VALIDATION_COMMAND: ${{ github.event_name == 'workflow_dispatch' && inputs.validation || '' }}
         run: bash .github/scripts/claude-owner.sh verify-fix
 
   publish-review:
     needs: prepare
     if: >-
-      github.event_name == 'workflow_dispatch' &&
-      github.triggering_actor == 'MervinPraison' &&
-      inputs.mode == 'review-pr' && needs.prepare.outputs.publish == 'true'
+      needs.prepare.outputs.publish == 'true' &&
+      (
+        (github.event_name == 'workflow_dispatch' &&
+         github.actor == 'MervinPraison' && github.actor_id == '454862' &&
+         github.triggering_actor == 'MervinPraison' &&
+         inputs.mode == 'review-pr') ||
+        (github.event_name == 'pull_request' &&
+         github.event.pull_request.draft == false &&
+         github.event.pull_request.base.ref == 'main' &&
+         github.event.pull_request.head.repo.full_name == 'MervinPraison/PraisonAI' &&
+         github.actor != 'dependabot[bot]' &&
+         github.event.pull_request.user.login != 'dependabot[bot]')
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -178,7 +242,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ needs.prepare.outputs.policy_sha }}
           persist-credentials: false
 
       - uses: actions/download-artifact@v4
@@ -189,31 +253,47 @@ jobs:
       - name: Post advisory review on the reviewed commit
         env:
           GH_TOKEN: ${{ github.token }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          POLICY_SHA: ${{ needs.prepare.outputs.policy_sha }}
           REVIEW_HEAD: ${{ needs.prepare.outputs.head_sha }}
-        run: bash .github/scripts/claude-owner.sh publish-review
+        run: GITHUB_SHA="$POLICY_SHA" bash .github/scripts/claude-owner.sh publish-review
 
   publish-fix:
     needs: [prepare, verify-fix]
     if: >-
-      github.actor == 'MervinPraison' &&
-      github.actor_id == '454862' &&
-      github.triggering_actor == 'MervinPraison' &&
       needs.prepare.outputs.publish == 'true' &&
       (
-        (github.event_name == 'workflow_dispatch' && inputs.mode == 'fix-issue') ||
+        (github.event_name == 'workflow_dispatch' &&
+         (inputs.mode == 'fix-issue' || inputs.mode == 'fix-pr') &&
+         github.actor == 'MervinPraison' && github.actor_id == '454862' &&
+         github.triggering_actor == 'MervinPraison') ||
+        (github.event_name == 'issue_comment' &&
+         github.event.issue.pull_request != null &&
+         github.event.issue.state == 'open' &&
+         contains(github.event.comment.body, '@claude') &&
+         github.actor == 'MervinPraison' && github.actor_id == '454862' &&
+         github.triggering_actor == 'MervinPraison') ||
         (github.event_name == 'issues' &&
-         (github.event.action == 'opened' ||
-          (github.event.action == 'labeled' && github.event.label.name == 'claude')))
+         ((github.event.action == 'opened' && github.event.issue.user.type == 'User' &&
+           (github.event.issue.author_association == 'OWNER' ||
+            github.event.issue.author_association == 'MEMBER' ||
+            github.event.issue.author_association == 'COLLABORATOR' ||
+            github.event.issue.author_association == 'CONTRIBUTOR') &&
+           (github.triggering_actor == github.actor || github.triggering_actor == 'MervinPraison')) ||
+          (github.event.action == 'labeled' && github.event.label.name == 'claude' &&
+           github.actor == 'MervinPraison' && github.actor_id == '454862' &&
+           github.triggering_actor == 'MervinPraison')))
       )
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
       pull-requests: write
+      issues: write
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ needs.prepare.outputs.policy_sha }}
           persist-credentials: false
 
       - uses: actions/download-artifact@v4
@@ -231,8 +311,9 @@ jobs:
           owner: ${{ github.repository_owner }}
           repositories: ${{ github.event.repository.name }}
 
-      - name: Open fix PR
+      - name: Publish fix
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          POLICY_SHA: ${{ needs.prepare.outputs.policy_sha }}
           PACKAGE_VALIDATION_RAN: ${{ github.event_name == 'workflow_dispatch' && inputs.validation != '' }}
         run: bash .github/scripts/claude-owner.sh publish-fix

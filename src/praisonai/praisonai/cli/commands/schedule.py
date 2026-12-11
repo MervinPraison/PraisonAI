@@ -548,7 +548,7 @@ def schedule_update(
         if schedule:
             from praisonaiagents.scheduler.parser import parse_schedule
             try:
-                job.schedule = parse_schedule(schedule, tz=tz or None)
+                job.schedule = parse_schedule(schedule, tz=tz or job.schedule.tz)
             except ValueError as e:
                 output.print_error(f"Error updating schedule: {e}")
                 raise typer.Exit(1)

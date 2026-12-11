@@ -59,6 +59,58 @@ async function getAIModule(): Promise<any> {
   return _aiModule;
 }
 
+const stripModelPrefix = (modelId: string): string => modelId.split('/').pop() ?? modelId;
+const isOpenAIGpt6Luna = (modelId: string): boolean => /^gpt-6-luna(?:$|-)/i.test(stripModelPrefix(modelId));
+const isOpenAIReasoning = (modelId: string): boolean => /^(gpt-5|gpt-6|o1|o3|o4)(?:$|[.-])/i.test(stripModelPrefix(modelId));
+const isAnthropicNoSampling = (modelId: string): boolean => /^claude-(?:sonnet-5|opus-5|5)(?:$|-)/i.test(stripModelPrefix(modelId));
+
+function mergeOpenAIProviderOptions(
+  callOptions: Record<string, unknown>,
+  openaiOpts: Record<string, unknown>
+): void {
+  const existing = (callOptions.providerOptions as Record<string, Record<string, unknown>> | undefined) ?? {};
+  callOptions.providerOptions = { ...existing, openai: { ...existing.openai, ...openaiOpts } };
+}
+
+/**
+ * Apply model-specific call option compatibility for Vercel AI SDK providers
+ * (Anthropic 5.x sampling rejection, OpenAI gpt-6-luna / reasoning models).
+ */
+function applyModelCompatCallOptions(callOptions: Record<string, unknown>, modelId: string): void {
+  if (isAnthropicNoSampling(modelId)) {
+    delete callOptions.temperature;
+    delete callOptions.topP;
+    delete callOptions.topK;
+    return;
+  }
+  if (isOpenAIGpt6Luna(modelId)) {
+    const hasTools = Boolean(
+      callOptions.tools && typeof callOptions.tools === 'object' && Object.keys(callOptions.tools as object).length > 0
+    );
+    const hasCustomTemp = callOptions.temperature !== undefined && callOptions.temperature !== 0.7;
+    const hasCustomTopP = callOptions.topP !== undefined;
+    delete callOptions.frequencyPenalty;
+    delete callOptions.presencePenalty;
+    if (!hasCustomTemp) delete callOptions.temperature;
+    if (hasTools || hasCustomTemp || hasCustomTopP) {
+      mergeOpenAIProviderOptions(callOptions, { reasoningEffort: 'none', forceReasoning: true });
+    } else {
+      delete callOptions.topP;
+      mergeOpenAIProviderOptions(callOptions, { forceReasoning: true });
+    }
+    return;
+  }
+  if (isOpenAIReasoning(modelId)) {
+    delete callOptions.temperature;
+    delete callOptions.topP;
+    delete callOptions.frequencyPenalty;
+    delete callOptions.presencePenalty;
+    if (/^gpt-6(?:$|[.-])/i.test(stripModelPrefix(modelId))) {
+      mergeOpenAIProviderOptions(callOptions, { forceReasoning: true });
+    }
+  }
+}
+
 /**
  * AI SDK Backend - implements LLMProvider interface
  */
@@ -167,6 +219,8 @@ export class AISDKBackend implements LLMProvider {
       callOptions.tools = tools;
       callOptions.toolChoice = toAISDKToolChoice(options.toolChoice as any);
     }
+
+    applyModelCompatCallOptions(callOptions, this.modelId);
     
     // Add telemetry settings if configured
     if (this.config.telemetry) {
@@ -175,7 +229,7 @@ export class AISDKBackend implements LLMProvider {
     
     // Execute with retry logic
     let lastError: unknown;
-    const maxRetries = this.config.maxRetries || SAFE_DEFAULTS.maxRetries;
+    const maxRetries = this.config.maxRetries ?? SAFE_DEFAULTS.maxRetries;
     
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       // Caller cancellation is terminal — never spend a retry (and its
@@ -271,6 +325,8 @@ export class AISDKBackend implements LLMProvider {
       callOptions.tools = tools;
       callOptions.toolChoice = toAISDKToolChoice(options.toolChoice as any);
     }
+
+    applyModelCompatCallOptions(callOptions, this.modelId);
     
     // Add telemetry settings if configured
     if (this.config.telemetry) {
@@ -383,8 +439,10 @@ export class AISDKBackend implements LLMProvider {
       maxOutputTokens: options.maxTokens || this.config.maxOutputTokens,
       maxTokens: options.maxTokens || this.config.maxOutputTokens,
       temperature: options.temperature,
-      maxRetries: options.maxRetries || this.config.maxRetries,
+      maxRetries: options.maxRetries ?? this.config.maxRetries,
     };
+
+    applyModelCompatCallOptions(callOptions, this.modelId);
     
     // Add telemetry settings if configured
     if (this.config.telemetry) {

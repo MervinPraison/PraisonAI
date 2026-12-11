@@ -25,6 +25,7 @@ import os
 from typing import Optional, Tuple, TYPE_CHECKING
 
 from praisonaiagents._logging import get_logger
+from ..llm.model_providers import DEFAULT_MODEL
 
 if TYPE_CHECKING:
     from .models import GoalState
@@ -36,7 +37,7 @@ _VALID_VERDICTS = ("done", "continue")
 
 
 def _default_judge_model() -> str:
-    return os.getenv("OPENAI_MODEL_NAME", "gpt-4o-mini")
+    return os.getenv("OPENAI_MODEL_NAME", DEFAULT_MODEL)
 
 
 def _tail(text: str, limit: int = 4000) -> str:
@@ -184,12 +185,13 @@ def judge_goal(
         state: The active :class:`~praisonaiagents.goal.models.GoalState`.
         transcript_tail: The (already truncated) latest agent output.
         judge_model: Model to use for the independent judge. Defaults to
-            ``OPENAI_MODEL_NAME`` or ``gpt-4o-mini``.
+            ``OPENAI_MODEL_NAME`` or ``gpt-6-luna``.
 
     Returns:
         ``(verdict, reason)`` where verdict is ``"done"`` or ``"continue"``.
         Fails open to ``("continue", "judge unavailable")`` on any error.
     """
+    from ..eval.grader import _normalize_litellm_params
     from ..eval.judge import Judge
 
     prompt = _build_goal_judge_prompt(state, transcript_tail, verification_block)
@@ -197,10 +199,12 @@ def judge_goal(
         judge = Judge(model=judge_model or _default_judge_model(), temperature=0.0)
         litellm = judge._get_litellm()
         response = litellm.completion(
-            model=judge.model,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.0,
-            max_tokens=300,
+            **_normalize_litellm_params({
+                "model": judge.model,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.0,
+                "max_tokens": 300,
+            })
         )
         raw = response.choices[0].message.content or ""
     except Exception as exc:  # pragma: no cover - network/optional dep

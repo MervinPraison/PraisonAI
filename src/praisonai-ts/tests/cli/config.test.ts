@@ -8,7 +8,7 @@ import { resolveConfig } from '../../src/cli/config/resolve';
 describe('Config Schema', () => {
   describe('DEFAULT_CONFIG', () => {
     it('should have correct defaults', () => {
-      expect(DEFAULT_CONFIG.model).toBe('openai/gpt-4o-mini');
+      expect(DEFAULT_CONFIG.model).toBe('openai/gpt-6-luna');
       expect(DEFAULT_CONFIG.verbose).toBe(false);
       expect(DEFAULT_CONFIG.stream).toBe(false);
       expect(DEFAULT_CONFIG.profiles).toEqual({});
@@ -91,7 +91,7 @@ describe('Config Resolution', () => {
 
   it('should use defaults when no config provided', () => {
     const config = resolveConfig();
-    expect(config.model).toBe('openai/gpt-4o-mini');
+    expect(config.model).toBe('openai/gpt-6-luna');
     expect(config.verbose).toBe(false);
     expect(config.stream).toBe(false);
   });

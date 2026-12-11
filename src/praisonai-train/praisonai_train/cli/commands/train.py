@@ -8,7 +8,7 @@ Provides two types of training:
 
 import json
 import subprocess
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Optional
 
 import typer
@@ -16,8 +16,21 @@ import typer
 app = typer.Typer(help="Training commands for models and agents")
 
 
+def _show_version(value: bool) -> None:
+    if value:
+        from praisonai_train._version import __version__
+
+        typer.echo(f"praisonai-train {__version__}")
+        raise typer.Exit()
+
+
 @app.callback()
-def train_callback():
+def train_callback(
+    version: bool = typer.Option(
+        False, "--version", "-V", callback=_show_version, is_eager=True,
+        help="Show the installed training package version and exit.",
+    ),
+):
     """
     Training commands for models and agents.
     
@@ -35,8 +48,14 @@ def train_callback():
 # now reachable -- `llm` was the only command that would not accept --config,
 # though `export` and `serve` both do, so changing a LoRA rank meant editing a
 # YAML file the CLI gave you no way to point at.
+from praisonai_train.train.llm.methods import TRAINING_METHODS as _METHODS
+
+# Registry entries marked "unavailable" are listed as such, not as choices.
+_METHOD_HELP = " | ".join(m for m, spec in _METHODS.items() if not spec.get("unavailable")) + (
+    "".join(f" (not available: {m})" for m, spec in _METHODS.items() if spec.get("unavailable")))
+
 _TRAIN_FLAGS = (
-    ("method", "--method", "sft | cpt | dpo | orpo | kto"),
+    ("method", "--method", _METHOD_HELP),
     ("max_seq_length", "--max-seq-length", "Sequence length."),
     ("num_train_epochs", "--epochs", "Epochs. Ignored if --max-steps is set."),
     ("max_steps", "--max-steps", "Stop after this many steps."),
@@ -47,6 +66,7 @@ _TRAIN_FLAGS = (
     ("lora_alpha", "--lora-alpha", "LoRA alpha."),
     ("output_dir", "--output-dir", "Where checkpoints go."),
     ("chat_template", "--chat-template", "Chat template name."),
+    ("allow_personal_info", "--allow-personal-info", "Push even when a file holds personal info (logged)."),
 )
 
 
@@ -67,7 +87,7 @@ def train_llm(
     remote_gpus: Optional[int] = typer.Option(
         None, "--remote-gpus", help="How many GPUs the run expects to find."),
     model: Optional[str] = typer.Option(None, "--model", "-m", help="Base model to fine-tune"),
-    method: Optional[str] = typer.Option(None, "--method", help="sft | cpt | dpo | orpo | kto"),
+    method: Optional[str] = typer.Option(None, "--method", help=_METHOD_HELP),
     max_seq_length: Optional[int] = typer.Option(None, "--max-seq-length"),
     num_train_epochs: Optional[float] = typer.Option(None, "--epochs"),
     max_steps: Optional[int] = typer.Option(None, "--max-steps"),
@@ -78,9 +98,13 @@ def train_llm(
     lora_alpha: Optional[int] = typer.Option(None, "--lora-alpha"),
     output_dir: Optional[str] = typer.Option(None, "--output-dir"),
     chat_template: Optional[str] = typer.Option(None, "--chat-template"),
+    allow_personal_info: Optional[bool] = typer.Option(None, "--allow-personal-info", show_default=False),
     dry_run: bool = typer.Option(
         False, "--dry-run",
         help="Print the resolved config and exit, without training."),
+    preview_tokens: bool = typer.Option(
+        False, "--preview-tokens",
+        help="Print a decoded SFT sample with masked (-100) spans marked during training."),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Verbose output"),
 ):
     """
@@ -120,11 +144,13 @@ def train_llm(
     lora_alpha = _v(lora_alpha)
     output_dir = _v(output_dir)
     chat_template = _v(chat_template)
+    allow_personal_info = _v(allow_personal_info)
     remote_host = _v(remote_host)
     remote_python = _v(remote_python)
     remote_workdir = _v(remote_workdir)
     remote_gpus = _v(remote_gpus)
     dry_run = _v(dry_run) or False
+    preview_tokens = _v(preview_tokens) or False
     verbose = _v(verbose) or False
 
     from ..output.console import get_output_controller
@@ -140,6 +166,8 @@ def train_llm(
         overrides["model_name"] = model
     if dataset:
         overrides["dataset"] = dataset
+    if preview_tokens:
+        overrides["preview_tokens"] = True
 
     # Where the run executes, not what it trains. Kept out of `overrides` so it
     # never lands in the trainer's own settings.
@@ -161,15 +189,9 @@ def train_llm(
         )
         raise typer.Exit(1)
 
-    # The legacy `train` dispatcher reads ONLY ./config.yaml in the cwd and
-    # parses argv with parse_known_args(), so --config and every tuning flag
-    # (--lora-r, --epochs, ...) it does not declare are silently dropped -- the
-    # real run would then train from a different config than the --dry-run
-    # preview showed. Resolve the config here (file + flags, same precedence as
-    # the preview) and write it to the ./config.yaml the dispatcher (and the
-    # trainer subprocess it launches) actually loads, so the previewed config
-    # IS the one that trains. Pass a bare `train` so the dispatcher takes its
-    # "file exists, no model/dataset override" branch and reads our file as-is.
+    # Resolve the config here (file + flags, same precedence as the --dry-run
+    # preview) and hand the trainer exactly that file, so the previewed config
+    # IS the one that trains.
     resolved = _resolve_config(config, overrides)
 
     # Where before what. Resolved from the same file-then-flags precedence as
@@ -187,18 +209,22 @@ def train_llm(
 
     from praisonai_train.train.llm.launch import TrainingDepsMissing, launch
 
-    # The trainer reads ./config.yaml, so write the resolved config first: the
-    # config the --dry-run preview showed is the one that trains. Launched from
-    # this package directly; praisonai-code and the wrapper are not needed.
-    _materialize_config(resolved)
+    # Write the resolved config and point the trainer at it: the config the
+    # --dry-run preview showed is the one that trains. Launched from this
+    # package directly; praisonai-code and the wrapper are not needed.
+    config_path = _materialize_config(resolved)
     try:
-        launch(resolved)
+        launch(resolved, config_path=config_path)
     except TrainingDepsMissing:
         get_output_controller().print_error(
             "LLM fine-tuning dependencies not installed",
             remediation='pip install "praisonai-train[llm]"',
         )
         raise typer.Exit(1)
+    except ValueError as exc:
+        # A launch that cannot work (multi-GPU refusals): say why, no traceback.
+        get_output_controller().print_error("Cannot start training", remediation=str(exc))
+        raise typer.Exit(1) from exc
     except subprocess.CalledProcessError as exc:
         # Propagate the trainer's failure so callers and CI gating on $? see it.
         raise typer.Exit(exc.returncode or 1) from exc
@@ -222,10 +248,10 @@ def _dispatch_remote(resolved, remote_overrides, config_path, dataset):
     if not block:
         return False
 
-    from praisonai_train.remote.runner import RemoteError, RemoteRunner
+    from praisonai_train.remote.runner import RemoteError, RemoteRunner, validate_remote_rel
 
     output = get_output_controller()
-    runner = RemoteRunner(host=block["host"], python=block["python"],
+    runner = RemoteRunner(alias=block["host"], python=block["python"],
                           workdir=block["workdir"])
 
     shipped = _write_shipped_config(resolved)
@@ -261,6 +287,24 @@ def _dispatch_remote(resolved, remote_overrides, config_path, dataset):
     # run that did not complete.
     if state.startswith("failed"):
         raise typer.Exit(1)
+    if state != "completed":
+        return True
+
+    configured_dir = resolved.get("final_model_dir")
+    if configured_dir:
+        try:
+            candidates = [validate_remote_rel(str(configured_dir))]
+        except RemoteError as exc:
+            typer.echo(f"Fetch hint unavailable. {exc}")
+            return True
+    else:
+        # The text, vision and task trainers use different default directories.
+        task_dir = PurePosixPath(str(resolved.get("output_dir") or "outputs")) / "final"
+        candidates = ["lora_model", "lora_vision_model", str(task_dir)]
+    artifact = runner._find_saved_model(run, candidates)
+    if artifact:
+        typer.echo("fetch: " + remote_settings.fetch_hint(
+            block["host"], run.run_id, artifact, block["python"], block["workdir"]))
     return True
 
 
@@ -305,10 +349,8 @@ def _local_dataset_in(resolved):
 def _write_shipped_config(resolved):
     """The config to send, in a temp file. Returns its path.
 
-    Not _materialize_config: that writes ./config.yaml into the invocation
-    directory (and backs up whatever was there), which is the local
-    dispatcher's contract. Training elsewhere should not rewrite a file in the
-    directory the user happened to be standing in.
+    Not _materialize_config: that writes into the local run's output folder,
+    which is where a local run records what it trained from.
 
     The remote block is stripped. It says where this job goes, and it has
     already been obeyed -- leaving it in would have the far side read its own
@@ -389,6 +431,7 @@ def _print_resolved_config(config_path, overrides, remote_overrides=None):
 
     from ..output.console import get_output_controller
     from praisonai_train.remote import settings as remote_settings
+    from praisonai_train.train import tasks
 
     resolved = _resolve_config(config_path, overrides)
 
@@ -399,6 +442,23 @@ def _print_resolved_config(config_path, overrides, remote_overrides=None):
         raise typer.Exit(1) from exc
     if block:
         resolved["remote"] = remote_settings.redact(block)
+    else:
+        # Remote runs use the task registry installed on the remote host.
+        try:
+            tasks.require(resolved.get("task"))
+        except ValueError as exc:
+            get_output_controller().print_error("Cannot start training", remediation=str(exc))
+            raise typer.Exit(1) from exc
+
+    try:
+        _check_reward_funcs(resolved)
+    except ValueError as exc:
+        get_output_controller().print_error("Bad reward_funcs", remediation=str(exc))
+        raise typer.Exit(1) from exc
+
+    if not block:
+        for problem in _task_import_problems(resolved.get("task")):
+            typer.echo(f"Warning: {problem}", err=True)
 
     typer.echo(yaml.safe_dump(resolved, sort_keys=True, default_flow_style=False).rstrip())
     if overrides:
@@ -406,9 +466,67 @@ def _print_resolved_config(config_path, overrides, remote_overrides=None):
                    f"{', '.join(sorted(overrides))}")
 
 
+def _task_import_problems(task):
+    """Check the trainer's imports without loading models or running training."""
+    import importlib
+    import sys
+    from contextlib import redirect_stdout
+
+    from praisonai_train.train import tasks
+    from praisonai_train.train._st_common import missing_dependency
+
+    spec = tasks.spec_for(task)
+    problems = []
+    for target in spec.imports if spec else ():
+        module, _, symbol = target.rpartition(".")
+        try:
+            # ML libraries can print while importing. Keep stdout parseable.
+            with redirect_stdout(sys.stderr):
+                getattr(importlib.import_module(module), symbol)
+        except Exception as exc:
+            # Third-party import failures are advisory in a config preview.
+            hint = f"pip install 'praisonai-train[{spec.extra}]'"
+            problems.append(str(missing_dependency(module.split(".", 1)[0], hint, exc)))
+    return problems
+
+
+def _check_reward_funcs(resolved):
+    """Check reward config without importing user modules during a preview."""
+    from praisonai_train.rewards import RewardError, require, resolve
+    from praisonai_train.train.llm.methods import TRAINING_METHODS
+    from praisonai_train.train.tasks import DEFAULT_TASKS, normalise
+
+    method = str(resolved.get("method", "sft")).lower()
+    if (normalise(resolved.get("task")) not in DEFAULT_TASKS
+            or not TRAINING_METHODS.get(method, {}).get("needs_rewards")):
+        return
+    specs = require(method, resolved.get("reward_funcs"))
+    if isinstance(specs, str):
+        specs = [specs]
+    if not isinstance(specs, list):
+        raise RewardError("reward_funcs must be a string or list of reward paths")
+
+    problems = []
+    for spec in specs:
+        if isinstance(spec, str) and spec.startswith("builtin:"):
+            try:
+                resolve(spec)
+            except RewardError as exc:
+                problems.append(str(exc))
+            continue
+        module, _, name = spec.partition(":") if isinstance(spec, str) else ("", "", "")
+        if not name.isidentifier() or not all(part.isidentifier() for part in module.split(".")):
+            problems.append(f"{spec!r} is not a 'module:function' path")
+    if problems:
+        raise RewardError("\n".join(problems))
+
+
 def _materialize_config(resolved):
-    """Write the resolved config to ./config.yaml (the file the legacy `train`
-    dispatcher and its trainer subprocess both read) and return its path.
+    """Write the resolved config into the run's output folder; return its path.
+
+    The trainer is started with ``--config`` pointing here. It used to be
+    ./config.yaml in the invocation directory, which rewrote (and had to back
+    up) whatever file the user kept there.
 
     A `dataset` given as a plain string (from the positional argument or a flag)
     is normalised to the ``[{name: ...}]`` shape the trainer requires; the
@@ -422,23 +540,10 @@ def _materialize_config(resolved):
     if isinstance(dataset, str):
         to_write["dataset"] = [{"name": dataset}]
 
-    config_path = Path.cwd() / "config.yaml"
-    # Back up whatever was there. This writes into the invocation directory
-    # unconditionally, so it has silently destroyed hand-written configs --
-    # including one in this repo's own working tree. The dispatcher only reads
-    # ./config.yaml, so the write has to happen; losing the previous contents
-    # does not.
-    if config_path.exists():
-        backup = config_path.with_suffix(".yaml.bak")
-        try:
-            previous = config_path.read_text()
-        except OSError:
-            previous = None
-        if previous is not None and previous != yaml.safe_dump(
-                to_write, sort_keys=True, default_flow_style=False):
-            backup.write_text(previous)
-            print(f"NOTE: {config_path.name} already existed; the previous "
-                  f"contents were saved to {backup.name}.")
+    # ~ as TrainingArguments reads it, never a literal ./~ folder.
+    run_dir = Path(str(to_write.get("output_dir") or "outputs")).expanduser()
+    run_dir.mkdir(parents=True, exist_ok=True)
+    config_path = run_dir / "praisonai-train-config.yaml"
     config_path.write_text(
         yaml.safe_dump(to_write, sort_keys=True, default_flow_style=False))
     return config_path
@@ -489,7 +594,7 @@ def train_agents(
     model: Optional[str] = typer.Option(
         None,
         "--model", "-m",
-        help="LLM model for grading (default: gpt-4o-mini)"
+        help="LLM model for grading (default: gpt-6-luna)"
     ),
     verbose: bool = typer.Option(
         True,
@@ -662,11 +767,25 @@ def train_agents(
 
 @app.command("export")
 def train_export(
-    target: str = typer.Argument(..., help="Export target: ollama | gguf | hf"),
-    model_dir: str = typer.Option(
-        ..., "--model-dir", "-d", help="Directory of the already-trained model"),
+    target: str = typer.Argument(..., help="Export target: ollama | gguf | hf | torchao | lmstudio"),
+    model_dir: Optional[str] = typer.Option(
+        None, "--model-dir", "-d", help="Directory of the already-trained model"),
     config: Optional[str] = typer.Option(
         None, "--config", "-c", help="Optional config.yaml (for extra export knobs)"),
+    qat_scheme: Optional[str] = typer.Option(
+        None, "--qat-scheme", help="torchao: the scheme the model was trained with, e.g. int4"),
+    torchao_out: Optional[str] = typer.Option(
+        None, "--out", help="torchao: output folder (default <model-dir>/torchao)"),
+    gguf_file: Optional[str] = typer.Option(
+        None, "--gguf", help="lmstudio: the .gguf file (default: newest .gguf under --model-dir)"),
+    publisher: str = typer.Option(
+        "praisonai", "--publisher", help="lmstudio: publisher folder name"),
+    name: Optional[str] = typer.Option(
+        None, "--name", help="lmstudio: model folder name (default: the file name)"),
+    models_dir: Optional[str] = typer.Option(
+        None, "--models-dir", help="lmstudio: models folder (default ~/.lmstudio/models)"),
+    force: bool = typer.Option(
+        False, "--force", help="lmstudio: replace a file that is already there"),
     ollama: Optional[str] = typer.Option(
         None, "--ollama", help="Ollama model name, e.g. myuser/mymodel"),
     hf: Optional[str] = typer.Option(
@@ -677,7 +796,8 @@ def train_export(
         None, "--base-model", help="Base model id (for chat-template selection)"),
     mtp_draft: bool = typer.Option(
         False, "--mtp-draft/--no-mtp-draft",
-        help="Also download the stock MTP drafter (Gemma-4 only) for fast inference"),
+        help="Also download the stock MTP drafter when one is published (Gemma-4, Qwen4-35B-A3B, "
+             "or any unsloth/<model>-GGUF repo with an MTP file) for fast inference"),
     push: Optional[bool] = typer.Option(
         None, "--push/--no-push",
         help="ollama: push to ollama.com after `ollama create` (--no-push keeps it local)"),
@@ -691,20 +811,36 @@ def train_export(
         praisonai-train export gguf   --model-dir lora_model --hf   me/my-model        # local + push
         praisonai-train export ollama --model-dir lora_model --ollama me/my-model --quant q4_k_m
         praisonai-train export ollama --model-dir lora_model --ollama my-model --no-push  # local only
+        praisonai-train export torchao --model-dir lora_model --qat-scheme int4        # QAT-trained model
+        praisonai-train export lmstudio --gguf lora_model/gguf/model-Q4_K_M.gguf      # ~/.lmstudio/models
     """
     from ..output.console import get_output_controller
 
     output = get_output_controller()
 
     target = target.lower()
-    if target not in ("ollama", "gguf", "hf"):
+    if target not in ("ollama", "gguf", "hf", "torchao", "lmstudio"):
         output.print_error(
             f"Unknown export target: {target}",
-            remediation="Use one of: ollama, gguf, hf",
+            remediation="Use one of: ollama, gguf, hf, torchao, lmstudio",
         )
         raise typer.Exit(1)
 
-    if not Path(model_dir).is_dir():
+    if target == "lmstudio":
+        _export_lmstudio(output, model_dir, gguf_file, publisher, name, models_dir, force)
+        return
+
+    if target == "torchao":
+        from praisonai_train.train.llm.qat import validate_qat_scheme
+        try:
+            if not qat_scheme:
+                raise ValueError("--qat-scheme is required (the scheme the model was trained with).")
+            validate_qat_scheme(qat_scheme)
+        except ValueError as exc:
+            output.print_error(str(exc))
+            raise typer.Exit(1)
+
+    if not model_dir or not Path(model_dir).is_dir():
         output.print_error(
             f"Model directory not found: {model_dir}",
             remediation="Pass --model-dir pointing at your trained model (e.g. lora_model).",
@@ -724,6 +860,10 @@ def train_export(
             raise typer.Exit(1)
     cfg["final_model_dir"] = model_dir
     cfg.setdefault("model_parameters", "latest")
+    if target == "torchao":
+        cfg["qat_scheme"] = qat_scheme
+        cfg.setdefault("load_in_4bit", False)  # QAT fake-quantizes 16-bit weights
+        cfg["torchao_save_dir"] = torchao_out or str(Path(model_dir) / "torchao")
     if quant:
         cfg["quantization_method"] = quant
     if hf:
@@ -783,20 +923,26 @@ def train_export(
 
     try:
         trainer = TrainModel.for_export(cfg)
-        model, tokenizer = trainer.load_model()
-        trainer.model = model
-        trainer.hf_tokenizer = tokenizer
+        trainer.attach_loaded(*trainer.load_model())
         if target == "hf":
             trainer.save_model_merged()
+        elif target == "torchao":
+            from praisonai_train.train.llm.qat import save_torchao
+            trainer.apply_qat_to_loaded()
+            out = save_torchao(trainer.model, trainer._saver(), cfg["torchao_save_dir"])
+            output.print_success(f"torchao model written to {out}")
         elif target == "gguf":
             # Always produce a LOCAL .gguf so it can be served (and paired with an
             # MTP drafter). Push to the Hub additionally only when --hf is set.
-            trainer.save_model_gguf()
+            saved_gguf = trainer.save_model_gguf()
             if hf:
-                trainer.push_model_gguf()
+                if saved_gguf:
+                    trainer.push_model_gguf(saved_gguf=saved_gguf)
+                else:
+                    trainer.push_model_gguf()
         else:
             trainer.create_and_push_ollama_model()
-    except (ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
+    except (ValueError, RuntimeError, FileExistsError, subprocess.CalledProcessError) as exc:
         output.print_error(str(exc))
         raise typer.Exit(1)
 
@@ -810,6 +956,29 @@ def train_export(
             output.print_warning(f"Skipped MTP drafter: {exc}")
 
     output.print_success(f"Exported model to {target}.")
+
+
+def _export_lmstudio(output, model_dir, gguf_file, publisher, name, models_dir, force):
+    """`export lmstudio`: copy a GGUF into LM Studio's models folder."""
+    from praisonai_train.train._lmstudio import export_to_lmstudio
+
+    path = gguf_file
+    if not path and model_dir:
+        found = sorted(Path(model_dir).rglob("*.gguf"), key=lambda p: p.stat().st_mtime)
+        found = [p for p in found if "intermediate" not in p.name.lower()]
+        path = str(found[-1]) if found else None
+    if not path:
+        output.print_error("No GGUF file given or found",
+                           remediation="Pass --gguf FILE, or --model-dir with a .gguf under it "
+                                       "(run `praisonai-train export gguf` first).")
+        raise typer.Exit(1)
+    try:
+        dest = export_to_lmstudio(path, publisher=publisher, name=name,
+                                  models_dir=models_dir, force=force)
+    except (ValueError, FileNotFoundError, FileExistsError, OSError) as exc:
+        output.print_error(str(exc))
+        raise typer.Exit(1)
+    output.print_success(f"LM Studio model ready: {dest}")
 
 
 @app.command("list")
@@ -1283,7 +1452,7 @@ def _load_scenarios_from_file(file_path: str, output) -> Optional[list]:
 def _register_sibling_commands() -> None:
     import importlib
 
-    for name in ("data", "benchmark", "serve", "remote", "run", "catalog"):
+    for name in ("data", "benchmark", "serve", "remote", "run", "catalog", "evaluate"):
         try:
             importlib.import_module(f"praisonai_train.cli.commands.{name}")
         except Exception:  # noqa: BLE001 - one bad command must not hide the rest

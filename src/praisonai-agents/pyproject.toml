@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "praisonaiagents"
-version = "1.8.8"
+version = "1.9.0"
 description = "Open-source Python AI agent framework that runs on your own computers, even fully offline."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -73,7 +73,7 @@ parallel-search = [
 
 memory = [
     "chromadb>=1.0.0",
-    "litellm>=1.83.14,<1.106",  # 1.106 requires mcp>=2.2; mcp is pinned <2
+    "litellm>=1.101.0,<1.106",  # 1.106 requires mcp>=2.2; mcp is pinned <2
 ]
 
 knowledge = [
@@ -94,7 +94,7 @@ graph = [
 
 # Add LLM dependencies
 llm = [
-    "litellm>=1.83.14,<1.106",  # 1.106 requires mcp>=2.2; mcp is pinned <2
+    "litellm>=1.101.0,<1.106",  # 1.106 requires mcp>=2.2; mcp is pinned <2
     "pydantic>=2.10.0"
 ]
 
