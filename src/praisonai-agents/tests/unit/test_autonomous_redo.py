@@ -8,15 +8,19 @@ from praisonaiagents import Agent
 @pytest.mark.parametrize("async_run", [False, True])
 def test_autonomous_undo_redo_restores_actual_files(tmp_path, monkeypatch, async_run):
     monkeypatch.chdir(tmp_path)
-    (tmp_path / "changed.txt").write_text("before")
-    (tmp_path / "deleted.txt").write_text("old")
+    changed = tmp_path / "資料" / "changed.txt"
+    changed.parent.mkdir()
+    changed.write_text("before")
+    deleted = tmp_path / "café.txt"
+    deleted.write_text("old")
+    created = tmp_path / " created.txt"
     (tmp_path / ".env").write_text("secret")
     agent = Agent(name="redo", autonomy={"enabled": True, "snapshot": True, "track_changes": True})
 
     async def edit(prompt, *args, **kwargs):
-        (tmp_path / "changed.txt").write_text("after")
-        (tmp_path / "deleted.txt").unlink()
-        (tmp_path / "created.txt").write_text("new")
+        changed.write_text("after")
+        deleted.unlink()
+        created.write_text("new")
         return "<promise>DONE</promise>"
 
     monkeypatch.setattr(agent, "achat", edit)
@@ -26,14 +30,14 @@ def test_autonomous_undo_redo_restores_actual_files(tmp_path, monkeypatch, async
         agent.run_autonomous("edit", max_iterations=1, completion_promise="DONE")
     for _ in range(2):
         assert agent.undo()
-        assert (tmp_path / "changed.txt").read_text() == "before"
-        assert (tmp_path / "deleted.txt").read_text() == "old"
-        assert not (tmp_path / "created.txt").exists()
+        assert changed.read_text() == "before"
+        assert deleted.read_text() == "old"
+        assert not created.exists()
         assert (tmp_path / ".env").read_text() == "secret"
         assert agent.redo()
-        assert (tmp_path / "changed.txt").read_text() == "after"
-        assert not (tmp_path / "deleted.txt").exists()
-        assert (tmp_path / "created.txt").read_text() == "new"
+        assert changed.read_text() == "after"
+        assert not deleted.exists()
+        assert created.read_text() == "new"
         assert (tmp_path / ".env").read_text() == "secret"
 
 

@@ -151,7 +151,7 @@ class FileSnapshot:
         
         self._initialized = False
     
-    def _run_git(self, *args, cwd: Optional[str] = None, check: bool = True) -> subprocess.CompletedProcess:
+    def _run_git(self, *args, cwd: Optional[str] = None, check: bool = True, binary: bool = False) -> subprocess.CompletedProcess:
         """Run a git command in the shadow repository."""
         cmd = ["git"] + list(args)
         try:
@@ -159,7 +159,7 @@ class FileSnapshot:
                 cmd,
                 cwd=cwd or self.shadow_path,
                 capture_output=True,
-                text=True,
+                text=not binary,
                 check=check,
                 timeout=_GIT_TIMEOUT,
                 env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
@@ -451,14 +451,14 @@ class FileSnapshot:
                 # Restore all files: only those actually part of the target
                 # commit's tree, and remove project files that aren't, so undo
                 # cannot resurrect or leak files from a later snapshot.
-                ls = self._run_git(
-                    "ls-tree", "-r", "--name-only", commit_hash
+                tree = self._run_git(
+                    "ls-tree", "-rz", "--name-only", commit_hash, binary=True
                 )
-                committed = (
-                    set(ls.stdout.strip().split("\n"))
-                    if ls.stdout.strip()
-                    else set()
-                )
+                committed = {
+                    os.path.normpath(os.fsdecode(path))
+                    for path in tree.stdout.split(b"\0")
+                    if path
+                }
                 if committed:
                     self._run_git("checkout", commit_hash, "--", ".")
                 
