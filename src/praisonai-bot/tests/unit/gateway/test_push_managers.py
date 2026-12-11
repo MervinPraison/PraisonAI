@@ -202,6 +202,31 @@ class TestPresenceManager:
         assert mgr.get_presence("c1") is not None
 
     @pytest.mark.asyncio
+    async def test_sweeper_respects_heartbeat_during_leave_broadcast(self, mgr):
+        for client_id in ("c1", "c2", "c3"):
+            await mgr.track_presence(client_id)
+            mgr.get_presence(client_id).last_seen = 0
+
+        left = []
+
+        async def broadcast(client_id, event_type, status, channels):
+            if event_type == EventType.PRESENCE_LEAVE:
+                left.append(client_id)
+                if client_id == "c1":
+                    await mgr.handle_message("c2", "presence.heartbeat", {})
+
+        mgr._config.broadcast_changes = True
+        mgr._broadcast_presence_event = AsyncMock(side_effect=broadcast)
+        with patch(
+            "praisonai_bot.gateway.push_presence.asyncio.sleep",
+            side_effect=[None, asyncio.CancelledError()],
+        ):
+            await mgr._run_sweeper()
+
+        assert mgr.get_presence("c2").status == "online"
+        assert left == ["c1", "c3"]
+
+    @pytest.mark.asyncio
     async def test_handle_query(self, mgr):
         await mgr.track_presence("c1", "online")
         resp = await mgr.handle_message("x", "presence.query", {})
