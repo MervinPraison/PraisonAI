@@ -18,7 +18,8 @@ def test_version_flag_prints_version(flag):
 
 
 def test_help_describes_version_flag():
-    result = CliRunner().invoke(app, ["--help"], color=False)
+    runner = CliRunner(env={"NO_COLOR": "1", "FORCE_COLOR": None})
+    result = runner.invoke(app, ["--help"], color=False)
     assert result.exit_code == 0, result.output
     assert "--version" in result.output
 
