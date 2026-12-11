@@ -261,11 +261,15 @@ async def test_async_cancel_during_persistence_keeps_complete_exchange(tmp_path,
         assert history[2]["tool_call_id"] == "cancelled"
 
 
-@pytest.mark.parametrize("use_tool", [False, True], ids=["text", "tool-turn"])
-async def test_async_db_protocol_restores_and_persists_public_chat(use_tool):
+@pytest.mark.parametrize("scenario", ["text", "tool-turn", "cancelled-tool-turn"])
+async def test_async_db_protocol_restores_and_persists_public_chat(scenario):
     from praisonaiagents import MemoryConfig
     from praisonaiagents.db.protocol import DbMessage
 
+    use_tool = scenario != "text"
+    cancel = scenario == "cancelled-tool-turn"
+    first_write = asyncio.Event()
+    release_write = asyncio.Event()
     loop = asyncio.get_running_loop()
     calls = []
 
@@ -288,6 +292,9 @@ async def test_async_db_protocol_restores_and_persists_public_chat(use_tool):
 
         async def on_assistant_message(self, session_id, content, *, tool_calls):
             await self.record("tool request", session_id, tool_calls[0]["id"])
+            if cancel:
+                first_write.set()
+                await release_write.wait()
 
         async def on_tool_message(self, session_id, content, *, tool_call_id):
             await self.record("tool result", session_id, tool_call_id)
@@ -306,11 +313,65 @@ async def test_async_db_protocol_restores_and_persists_public_chat(use_tool):
         client, "db-history", None, memory=MemoryConfig(db=Adapter(), user_id="test-user")
     )
 
-    assert await agent.achat("Where is order 42?", stream=False) == "Found order 42."
+    pending = asyncio.create_task(agent.achat("Where is order 42?", stream=False))
+    if cancel:
+        try:
+            await asyncio.wait_for(first_write.wait(), timeout=5)
+            pending.cancel()
+            await asyncio.sleep(0)
+        finally:
+            release_write.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(pending, timeout=5)
+    else:
+        assert await pending == "Found order 42."
     assert any(message["content"] == "previous answer" for message in client.requests[0])
     run_id = calls[1][1]
     expected = [("restore", None), ("start", run_id), ("user", "Where is order 42?")]
     if use_tool:
         expected.extend([("tool request", "db-call"), ("tool result", "db-call")])
-    expected.extend([("assistant", "Found order 42."), ("finish", (run_id, "completed"))])
+    expected.extend([("assistant", "Found order 42."), ("finish", (run_id, "cancelled" if cancel else "completed"))])
     assert calls == expected
+
+
+async def test_async_chat_keeps_sync_db_tool_exchange_in_one_worker_call(monkeypatch):
+    from contextvars import ContextVar
+
+    from praisonaiagents import MemoryConfig
+
+    worker_call = ContextVar("worker_call", default=None)
+    original_to_thread = asyncio.to_thread
+    calls = []
+
+    async def track_worker_call(function, /, *args, **kwargs):
+        token = worker_call.set(object())
+        try:
+            return await original_to_thread(function, *args, **kwargs)
+        finally:
+            worker_call.reset(token)
+
+    class Adapter:
+        def on_agent_start(self, **kwargs):
+            return []
+
+        def on_user_message(self, session_id, content):
+            calls.append(("user", worker_call.get()))
+
+        def on_assistant_message(self, session_id, content, *, tool_calls):
+            calls.append(("tool request", worker_call.get()))
+
+        def on_tool_message(self, session_id, content, *, tool_call_id):
+            calls.append(("tool result", worker_call.get()))
+
+        def on_agent_message(self, session_id, content):
+            calls.append(("assistant", worker_call.get()))
+
+    monkeypatch.setattr(asyncio, "to_thread", track_worker_call)
+    client = _ScriptedClient(_response(call_id="db-call"), _response("Found order 42."))
+    agent = _agent(client, "db-history", None, memory=MemoryConfig(db=Adapter(), user_id="test-user"))
+
+    assert await agent.achat("Where is order 42?", stream=False) == "Found order 42."
+    assert [role for role, _ in calls] == ["user", "tool request", "tool result", "assistant"]
+    batch = calls[1][1]
+    assert batch is not None
+    assert all(call is batch for _, call in calls[1:])

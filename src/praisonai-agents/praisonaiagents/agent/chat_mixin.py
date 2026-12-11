@@ -1239,59 +1239,68 @@ Your Role: {self.role}"""
             normalized["tool_calls"] = serializable
         return normalized
 
-    def _assistant_reply_messages(self, reply, tool_turns):
-        for turn in tool_turns or ():
-            yield self._normalize_tool_turn(turn)
-        yield {"role": "assistant", "content": self._assistant_reply_text(reply)}
-
     def _commit_assistant_reply(self, reply, persist=True, tool_turns=None):
-        """Record the approved assistant reply in history and storage."""
-        for message in self._assistant_reply_messages(reply, tool_turns):
-            self._append_to_chat_history(message)
+        """Record the *approved* assistant reply in chat history (and the DB).
+
+        Called only after guardrail validation so a rejected answer never
+        reaches history, the session store or the next turn's context.
+        """
+        for turn in tool_turns or ():
+            normalized = self._normalize_tool_turn(turn)
+            self._append_to_chat_history(normalized)
             if persist:
                 self._persist_message(
-                    message["role"],
-                    message.get("content") or "",
-                    tool_calls=message.get("tool_calls"),
-                    tool_call_id=message.get("tool_call_id"),
+                    normalized["role"],
+                    normalized.get("content") or "",
+                    tool_calls=normalized.get("tool_calls"),
+                    tool_call_id=normalized.get("tool_call_id"),
                 )
+        text = self._assistant_reply_text(reply)
+        self._append_to_chat_history({"role": "assistant", "content": text})
+        if persist:
+            self._persist_message("assistant", text)
 
-    async def _acommit_assistant_messages(self, reply, persist, tool_turns):
-        for message in self._assistant_reply_messages(reply, tool_turns):
-            self._append_to_chat_history(message)
-            if persist:
-                await self._apersist_message(
-                    message["role"],
-                    message.get("content") or "",
-                    tool_calls=message.get("tool_calls"),
-                    tool_call_id=message.get("tool_call_id"),
-                )
+    async def _acommit_assistant_messages(self, reply, persist, tool_turns=()):
+        for turn in tool_turns:
+            normalized = self._normalize_tool_turn(turn)
+            self._append_to_chat_history(normalized)
+            await self._apersist_message(
+                normalized["role"],
+                normalized.get("content") or "",
+                tool_calls=normalized.get("tool_calls"),
+                tool_call_id=normalized.get("tool_call_id"),
+            )
+        text = self._assistant_reply_text(reply)
+        self._append_to_chat_history({"role": "assistant", "content": text})
+        if persist:
+            await self._apersist_message("assistant", text)
 
     async def _acommit_assistant_reply(self, reply, persist=True, tool_turns=None):
-        """Record the approved reply, keeping a tool exchange together."""
-        if not tool_turns:
-            await self._acommit_assistant_messages(reply, persist, tool_turns)
+        """Async twin of :meth:`_commit_assistant_reply` (DB write off-loop)."""
+        if tool_turns:
+            # A cancelled caller must not leave a tool call without its result.
+            if persist and self._db is not None and any(
+                self._async_db_hook(name)
+                for name in ("on_assistant_message", "on_tool_message", "on_agent_message")
+            ):
+                commit = self._acommit_assistant_messages(reply, persist, tool_turns)
+            else:
+                commit = asyncio.to_thread(
+                    self._commit_assistant_reply, reply, persist=persist, tool_turns=tool_turns,
+                )
+            pending = asyncio.create_task(commit)
+            try:
+                await asyncio.shield(pending)
+            except asyncio.CancelledError:
+                while not pending.done():
+                    try:
+                        await asyncio.shield(pending)
+                    except asyncio.CancelledError:
+                        continue
+                pending.result()
+                raise
             return
-
-        if self._db is None:
-            commit = asyncio.to_thread(
-                self._commit_assistant_reply, reply, persist=persist, tool_turns=tool_turns
-            )
-        else:
-            commit = self._acommit_assistant_messages(reply, persist, tool_turns)
-
-        # A cancelled caller must not leave a tool call without its result.
-        pending = asyncio.create_task(commit)
-        try:
-            await asyncio.shield(pending)
-        except asyncio.CancelledError:
-            while not pending.done():
-                try:
-                    await asyncio.shield(pending)
-                except asyncio.CancelledError:
-                    continue
-            pending.result()
-            raise
+        await self._acommit_assistant_messages(reply, persist)
 
     def _structured_output_from_message(self, message, schema_model, response_text: str, original_text=None):
         """Resolve a Pydantic ``output_pydantic`` from an LLM message or JSON text.

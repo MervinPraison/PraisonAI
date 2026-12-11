@@ -795,28 +795,6 @@ class MemoryMixin:
         finally:
             self._current_run_id = None
 
-    def _db_message_callback(self, role, tool_calls, tool_call_id, *, prefer_async=False):
-        """Select the adapter callback and preserve optional tool metadata."""
-        def callback(name):
-            if prefer_async:
-                async_hook = self._async_db_hook(name)
-                if async_hook is not None:
-                    return async_hook
-            return getattr(self._db, name, None)
-
-        if role == "user":
-            return callback("on_user_message"), {}
-        if role == "assistant":
-            # Older adapters without this callback still receive the text turn.
-            if tool_calls:
-                structured = callback("on_assistant_message")
-                if structured is not None:
-                    return structured, {"tool_calls": tool_calls}
-            return callback("on_agent_message"), {}
-        if role == "tool":
-            return callback("on_tool_message"), {"tool_call_id": tool_call_id}
-        return None, {}
-
     def _persist_message(
         self,
         role: str,
@@ -841,9 +819,29 @@ class MemoryMixin:
         # Try DB adapter first
         if self._db is not None:
             try:
-                callback, fields = self._db_message_callback(role, tool_calls, tool_call_id)
-                if callback is not None:
-                    callback(self._session_id, content, **fields)
+                if role == "user":
+                    self._db.on_user_message(self._session_id, content)
+                elif role == "assistant":
+                    # Faithful transcript: carry any tool calls the assistant
+                    # requested so a resumed DB session replays them, matching
+                    # the JSON store fix (Issue #3089). Adapters that predate
+                    # ``on_assistant_message`` fall back to the text-only
+                    # ``on_agent_message`` so behaviour is unchanged for them.
+                    if tool_calls and hasattr(self._db, "on_assistant_message"):
+                        self._db.on_assistant_message(
+                            self._session_id, content, tool_calls=tool_calls
+                        )
+                    else:
+                        self._db.on_agent_message(self._session_id, content)
+                elif role == "tool":
+                    # Persist the tool-result turn linked to its call id so the
+                    # resumed message list interleaves results in order (#3089).
+                    # Adapters without ``on_tool_message`` keep the prior
+                    # behaviour of dropping the raw tool turn (text-only).
+                    if hasattr(self._db, "on_tool_message"):
+                        self._db.on_tool_message(
+                            self._session_id, content, tool_call_id=tool_call_id
+                        )
             except Exception as e:
                 logger.warning(f"Failed to persist message to DB: {e}")
             return
@@ -881,6 +879,19 @@ class MemoryMixin:
             except Exception as e:
                 logger.warning(f"Failed to persist message to session store: {e}")
 
+    def _async_db_message_hook(self, role, tool_calls, tool_call_id):
+        if role == "user":
+            return self._async_db_hook("on_user_message"), {}
+        if role == "tool":
+            return self._async_db_hook("on_tool_message"), {"tool_call_id": tool_call_id}
+        if role == "assistant":
+            if tool_calls:
+                callback = self._async_db_hook("on_assistant_message")
+                if callback is not None or hasattr(self._db, "on_assistant_message"):
+                    return callback, {"tool_calls": tool_calls}
+            return self._async_db_hook("on_agent_message"), {}
+        return None, {}
+
     async def _apersist_message(
         self,
         role: str,
@@ -888,17 +899,12 @@ class MemoryMixin:
         tool_calls=None,
         tool_call_id: Optional[str] = None,
     ):
-        """Await native async writes and offload blocking stores to a worker."""
+        """Await native async writes and offload synchronous stores to a worker."""
         import asyncio
-
-        if self._is_ephemeral():
-            return
-        if self._db is not None:
+        if self._db is not None and not self._is_ephemeral():
             try:
-                callback, fields = self._db_message_callback(
-                    role, tool_calls, tool_call_id, prefer_async=True
-                )
-                if inspect.iscoroutinefunction(callback):
+                callback, fields = self._async_db_message_hook(role, tool_calls, tool_call_id)
+                if callback is not None:
                     await callback(self._session_id, content, **fields)
                     return
             except Exception as exc:
