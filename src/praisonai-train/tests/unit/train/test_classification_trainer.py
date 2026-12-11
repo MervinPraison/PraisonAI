@@ -265,3 +265,39 @@ def test_killed_mid_training_resumes_from_its_checkpoint(tmp_path, monkeypatch, 
 
     evals.clear()
     assert clf.ClassificationTrainer(config=cfg).train() == report and not evals
+
+
+@pytest.mark.parametrize("was_training", [True, False])
+def test_predict_logits_restores_model_mode_after_error(monkeypatch, was_training):
+    import sys
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(no_grad=nullcontext))
+
+    class Model:
+        training = was_training
+
+        def parameters(self):
+            yield SimpleNamespace(device="cpu")
+
+        def eval(self):
+            self.training = False
+
+        def train(self, mode):
+            self.training = mode
+
+    def failing_tokenizer(*args, **kwargs):
+        raise RuntimeError("tokenizer failed")
+
+    trainer = clf.ClassificationTrainer(config={"model": "m", "dataset": "d"})
+    trainer.model, trainer.tokenizer = Model(), failing_tokenizer
+    with pytest.raises(RuntimeError, match="tokenizer failed"):
+        trainer.predict_logits(["a sentence"])
+    assert trainer.model.training == was_training
+
+
+def test_predict_logits_rejects_unaligned_text_pairs():
+    trainer = clf.ClassificationTrainer(config={"model": "m", "dataset": "d"})
+    with pytest.raises(ValueError, match="same number"):
+        trainer.predict_logits(["first", "second"], ["only one pair"])
