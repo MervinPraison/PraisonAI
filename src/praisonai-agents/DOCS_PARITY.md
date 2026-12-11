@@ -49,7 +49,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Hooks | 2 | 9 | 5389 |
 | ✅ Image | 1 | 11 | 1614 |
 | ✅ Knowledge | 4 | 17 | 5494 |
-| ✅ LLM | 3 | 19 | 7309 |
+| ✅ LLM | 3 | 19 | 7344 |
 | ✅ Loops | 4 | 5 | 1600 |
 | ✅ MCP | 1 | 68 | 17308 |
 | ✅ Memory | 6 | 17 | 6786 |
@@ -61,7 +61,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Planning | 6 | 7 | 1846 |
 | ✅ Plugins | 8 | 7 | 4908 |
 | ✅ Prompts | 2 | 9 | 2046 |
-| ✅ Providers | 1 | 52 | 8715 |
+| ✅ Providers | 1 | 52 | 8740 |
 | ✅ Query | 1 | 2 | 736 |
 | ✅ RAG | 5 | 14 | 2949 |
 | ✅ Realtime | 2 | 5 | 705 |
