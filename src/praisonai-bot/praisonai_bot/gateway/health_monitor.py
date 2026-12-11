@@ -287,7 +287,7 @@ class ChannelHealthMonitor:
         
         for name, bot in list(self._channels.items()):
             # Skip suspended channels
-            if name in self._suspended_channels:
+            if name in self._suspended_channels or self._channels.get(name) is not bot:
                 continue
             
             try:
@@ -340,6 +340,10 @@ class ChannelHealthMonitor:
                 # No health check available
                 return
         
+        # The probe can yield while the channel is replaced or put into maintenance.
+        if name in self._suspended_channels or self._channels.get(name) is not bot:
+            return
+
         # Evaluate health
         reason = evaluate_channel_health(
             health,

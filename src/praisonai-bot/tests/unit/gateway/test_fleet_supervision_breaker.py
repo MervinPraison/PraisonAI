@@ -21,6 +21,40 @@ from praisonai_bot.gateway.health_monitor import (
 )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["suspend", "replace", "unregister"])
+async def test_discard_health_result_if_channel_changes_during_probe(change):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    bot = _FakeBot()
+
+    async def probe(name, current_bot):
+        assert current_bot is bot
+        entered.set()
+        await release.wait()
+        return await bot.health()
+
+    restart = AsyncMock()
+    monitor = ChannelHealthMonitor(health_check_fn=probe, restart_fn=restart)
+    monitor.register_channel("channel", bot)
+    sweep = asyncio.create_task(monitor._check_all_channels())
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    if change == "suspend":
+        monitor.suspend_channel("channel")
+    elif change == "replace":
+        monitor.register_channel("channel", _FakeBot())
+    else:
+        monitor.unregister_channel("channel")
+    release.set()
+    await asyncio.wait_for(sweep, timeout=1)
+
+    restart.assert_not_awaited()
+    assert "channel" not in monitor._last_check_time
+
+
 # --- Core policy ---------------------------------------------------------
 
 
