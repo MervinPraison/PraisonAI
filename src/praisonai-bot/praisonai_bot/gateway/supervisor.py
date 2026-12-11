@@ -447,19 +447,7 @@ class ChannelSupervisor:
         if not callable(drain):
             return
         try:
-            # Tell drains that accept it this is a reconnect, so a possible
-            # duplicate re-send is labelled with that cause. Older duck-typed
-            # hooks without the keyword are still called bare.
-            import inspect
-
-            try:
-                accepts = "reconnect" in inspect.signature(drain).parameters
-            except (TypeError, ValueError):  # pragma: no cover - builtins
-                accepts = False
-            if accepts:
-                succeeded, failed = await drain(reconnect=True)
-            else:
-                succeeded, failed = await drain()
+            succeeded, failed = await drain()
             if succeeded or failed:
                 logger.info(
                     f"Channel '{name}' recovered: re-drained outbox "

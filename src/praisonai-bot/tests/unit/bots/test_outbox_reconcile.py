@@ -12,6 +12,8 @@ duplicate channel messages.
 import asyncio
 from contextlib import closing
 
+import pytest
+
 from praisonai_bot.bots._outbox import OutboundQueue
 
 
@@ -338,8 +340,13 @@ def test_recovery_annotator_not_applied_to_fresh_entries(tmp_path):
     asyncio.run(run())
 
 
-def test_durable_delivery_marks_recovered_resend(tmp_path):
-    """DurableDelivery(mark_recovered=True) prefixes an unreconciled re-send."""
+@pytest.mark.parametrize(
+    ("delivery_options", "limit", "expected_marker"),
+    [({}, 4096, True), ({"mark_recovered": False}, 4096, False), ({}, 6, False)],
+)
+def test_durable_delivery_marks_recovered_resend(tmp_path, delivery_options, limit, expected_marker):
+    """Default to a marker while preserving opt-out and platform text limits."""
+    from praisonaiagents.bots import PlatformCapabilities
     from praisonai_bot.bots._delivery import DurableDelivery, RECOVERED_PREFIX
 
     async def run():
@@ -364,19 +371,20 @@ def test_durable_delivery_marks_recovered_resend(tmp_path):
         received = []
 
         class _Adapter:
+            platform_capabilities = PlatformCapabilities(max_message_length=limit, length_unit="utf16")
+
             async def send_message(self, channel_id, content, **kwargs):
                 received.append(content)
                 return True
 
         delivery = DurableDelivery(
-            q2, _Adapter(), platform="telegram", mark_recovered=True
+            q2, _Adapter(), platform="telegram", **delivery_options
         )
         succeeded, failed = await delivery.drain_pending()
 
         assert (succeeded, failed) == (1, 0)
-        assert len(received) == 1
-        assert received[0].startswith(RECOVERED_PREFIX)
-        assert received[0].endswith("hello")
+        expected = f"{RECOVERED_PREFIX}hello" if expected_marker else "hello"
+        assert received == [expected]
 
     asyncio.run(run())
 

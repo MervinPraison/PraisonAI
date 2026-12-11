@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from enum import Enum
 from typing import TYPE_CHECKING, Optional, Union, Dict, Any, List, Awaitable, Callable, Protocol
 
 if TYPE_CHECKING:
@@ -31,14 +30,6 @@ logger = logging.getLogger(__name__)
 # Constant for permanent error detection
 PERMANENT_ERROR_PREFIX = "Permanent error:"
 
-class RecoveryReason(str, Enum):
-    """Why an outbound message is being re-sent after an unknown outcome."""
-
-    RESTART = "restart"        # crash/restart left the send in flight
-    RECONNECT = "reconnect"    # re-sent by the drain after a channel reconnect
-    RATE_LIMIT = "rate_limit"  # re-sent after a server Retry-After window
-
-
 # Prefix prepended to a crash-recovered outbound message that is re-sent without
 # positive reconciliation. Such a re-send may be a duplicate, so the copy the
 # recipient receives is labelled honestly rather than delivered silently.
@@ -47,55 +38,27 @@ RECOVERED_PREFIX = (
     "delivery, so this may be a duplicate.\n\n"
 )
 
-RECOVERY_MARKERS: Dict[RecoveryReason, str] = {
-    RecoveryReason.RESTART: RECOVERED_PREFIX,
-    RecoveryReason.RECONNECT: (
-        "\u267b\ufe0f Re-sent after the connection was restored, "
-        "so this may be a duplicate.\n\n"
-    ),
-    RecoveryReason.RATE_LIMIT: (
-        "\u267b\ufe0f Re-sent after a rate-limit pause; part of this may "
-        "already have arrived.\n\n"
-    ),
-}
-
-
-def _recovery_reason(entry: Any, *, reconnect: bool = False) -> RecoveryReason:
-    """Pick the reason for re-sending a recovered entry.
-
-    A recorded server Retry-After wins (the last attempt was throttled and may
-    have partly landed); otherwise a reconnect-driven drain is ``RECONNECT``
-    and anything else is crash/restart recovery.
-    """
-    error = getattr(entry, "error", None)
-    if error and server_retry_after(Exception(error)) is not None:
-        return RecoveryReason.RATE_LIMIT
-    return RecoveryReason.RECONNECT if reconnect else RecoveryReason.RESTART
-
 
 def _annotate_recovered_payload(
-    entry: Any,
-    payload: Dict[str, Any],
-    reason: Optional[RecoveryReason] = None,
+    entry: Any, payload: Dict[str, Any], *, adapter: Optional[MessageSender] = None
 ) -> Dict[str, Any]:
-    """Prefix a recovered entry's textual content with its recovery marker.
+    """Prefix a recovered entry's textual content with ``RECOVERED_PREFIX``.
 
-    ``reason`` defaults to the cause inferred from ``entry`` (restart, or rate
-    limit when a Retry-After was recorded). Only string ``content`` is
-    labelled; non-text payloads are returned unchanged so a media/structured
-    send is never corrupted. Returns a new dict so the persisted payload is
-    untouched.
+    Only string ``content`` is labelled; non-text payloads are returned
+    unchanged. If the labelled message would exceed the adapter's text limit,
+    deliver the original content. The persisted payload is untouched.
     """
     content = payload.get("content")
-    if not isinstance(content, str) or any(
-        content.startswith(m) for m in RECOVERY_MARKERS.values()
-    ):
+    if not isinstance(content, str) or content.startswith(RECOVERED_PREFIX):
         return payload
-    if reason is None:
-        reason = _recovery_reason(entry)
-    annotated = dict(payload)
-    annotated["content"] = f"{RECOVERY_MARKERS[reason]}{content}"
-    return annotated
+    labelled = f"{RECOVERED_PREFIX}{content}"
+    capabilities = getattr(adapter, "platform_capabilities", None)
+    limit = getattr(capabilities, "max_message_length", 0)
+    if isinstance(limit, int) and limit > 0:
+        unit = getattr(capabilities, "length_unit", "codepoints")
+        if _calculate_length(labelled, unit) > limit:
+            return payload
+    return {**payload, "content": labelled}
 
 
 class _TransientDeliveryError(Exception):
@@ -534,10 +497,9 @@ class DurableDelivery:
         self.platform = platform
         self.backoff = backoff or BackoffPolicy()
         self.max_attempts = max_attempts
-        # When True (default), a crash-recovered entry re-sent without positive
-        # reconciliation is labelled as a possible duplicate with its cause
-        # (restart, reconnect or rate limit) rather than re-delivered silently.
-        # Pass False to restore the historic silent re-send.
+        # When True, a crash-recovered entry re-sent without positive
+        # reconciliation is labelled as a possible duplicate when it fits.
+        # Callers can opt out to retain silent delivery.
         self.mark_recovered = mark_recovered
     
     async def send(
@@ -725,9 +687,7 @@ class DurableDelivery:
 
         return reconciler
 
-    async def drain_pending(
-        self, limit: Optional[int] = None, *, reconnect: bool = False
-    ) -> tuple[int, int]:
+    async def drain_pending(self, limit: Optional[int] = None) -> tuple[int, int]:
         """Process pending messages from the outbox.
 
         Called on startup to retry messages that failed to send.
@@ -740,18 +700,16 @@ class DurableDelivery:
 
         Args:
             limit: Optional max messages to process
-            reconnect: True when the drain is triggered by a channel reconnect,
-                so an unreconciled re-send is labelled with that cause.
 
         Returns:
             Tuple of (succeeded, failed) counts
         """
         if not self.outbox:
             return 0, 0
-        
+
         if not self.adapter:
             raise RuntimeError("No adapter configured")
-        
+
         async def sender(target: str, payload: Dict[str, Any]) -> bool:
             """Delivery function for outbox.drain()"""
             # Extract channel_id from target
@@ -798,10 +756,9 @@ class DurableDelivery:
         
         annotator = None
         if self.mark_recovered:
-            def annotator(entry: Any, payload: Dict[str, Any]) -> Dict[str, Any]:
-                return _annotate_recovered_payload(
-                    entry, payload, _recovery_reason(entry, reconnect=reconnect)
-                )
+            from functools import partial
+
+            annotator = partial(_annotate_recovered_payload, adapter=self.adapter)
         return await self.outbox.drain(
             sender,
             limit=limit,
@@ -817,5 +774,4 @@ __all__ = [
     "deliver_with_retry", 
     "deliver_chunked",
     "DurableDelivery",
-    "RecoveryReason",
 ]
