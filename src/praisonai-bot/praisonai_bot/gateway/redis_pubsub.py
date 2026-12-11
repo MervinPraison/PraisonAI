@@ -335,9 +335,8 @@ class RedisPubSubAdapter:
                 # Drop the stale handles immediately so concurrent writes are
                 # counted as dropped (rather than calling a closed client) and
                 # ``redis_connected`` reports the outage while we reconnect
-                # (Issue #3913). ``_reconnect`` best-effort-closes them again.
-                self._client = None
-                self._pubsub = None
+                # (Issue #3913). Release both before starting the retry loop.
+                await self._close_stale_connections()
                 self._mark_degraded(str(e))
                 recovered = await self._reconnect_with_backoff()
                 if not recovered:
@@ -373,22 +372,20 @@ class RedisPubSubAdapter:
                 logger.error("Redis reconnect failed, retrying: %s", e)
                 delay = min(delay * 2, max_delay)
 
+    async def _close_stale_connections(self) -> None:
+        handles = (self._pubsub, self._client)
+        self._pubsub = self._client = None
+        for handle in handles:
+            if handle is None:
+                continue
+            try:
+                await handle.close()
+            except Exception as exc:
+                logger.debug("Failed to close stale Redis push connection: %s", exc)
+
     async def _reconnect(self) -> None:
         """Rebuild the client + pub/sub handle and re-subscribe channels."""
-        # Best-effort teardown of the stale handles before reconnecting.
-        old_pubsub, old_client = self._pubsub, self._client
-        self._pubsub = None
-        if old_pubsub is not None:
-            try:
-                await old_pubsub.close()
-            except Exception:
-                pass
-        if old_client is not None:
-            try:
-                await old_client.close()
-            except Exception:
-                pass
-
+        await self._close_stale_connections()
         await self.connect()
         # Re-subscribe every channel we were tracking onto the fresh pub/sub.
         channels = list(self._subscriptions.keys())

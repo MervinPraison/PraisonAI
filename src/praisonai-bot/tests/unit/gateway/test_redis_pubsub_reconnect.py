@@ -63,22 +63,30 @@ class TestDegradedMarking:
 
 class TestOutageBookkeeping:
     @pytest.mark.asyncio
-    async def test_listener_drops_client_on_outage_so_writes_are_counted(self, monkeypatch):
+    @pytest.mark.parametrize("close_fails", [False, True])
+    async def test_listener_drops_client_on_outage_so_writes_are_counted(
+        self, monkeypatch, close_fails,
+    ):
         """During the reconnect window writes must be counted, not sent to a
         closed client, and status must not report connected (Issue #3913)."""
         registry = DegradedCapabilityRegistry()
         adapter = _adapter(registry)
 
         # Live handles before the drop.
-        adapter._client = AsyncMock()
+        old_client = AsyncMock()
+        adapter._client = old_client
         pubsub = AsyncMock()
         pubsub.get_message.side_effect = ConnectionError("dropped")
+        if close_fails:
+            pubsub.close.side_effect = ConnectionError("close failed")
         adapter._pubsub = pubsub
 
         async def backoff_asserts_disconnected():
             # By the time backoff runs, the listener must have cleared the
             # stale handles so concurrent writes are counted as dropped.
             assert adapter._client is None
+            pubsub.close.assert_awaited_once()
+            old_client.close.assert_awaited_once()
             await adapter.publish("chan", {"a": 1})
             await adapter.set_presence("c1", {"x": 1})
             assert adapter.dropped_writes == 2
