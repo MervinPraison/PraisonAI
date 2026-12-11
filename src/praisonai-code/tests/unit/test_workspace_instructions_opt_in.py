@@ -112,3 +112,37 @@ def test_export_uses_the_append_prompt_variable(monkeypatch):
     )
     assert merged.startswith("existing\n\n<workspace>")
     assert os.environ[context_files.APPEND_SYSTEM_PROMPT_ENV] == merged
+
+
+def test_export_does_not_leave_stale_blocks_between_calls(monkeypatch):
+    from praisonai_code.integration.context_files import export_workspace_instructions
+
+    monkeypatch.setenv(
+        context_files.APPEND_SYSTEM_PROMPT_ENV,
+        "existing\n\n<workspace>old facts</workspace>",
+    )
+
+    off = export_workspace_instructions("existing")
+    assert off == "existing"
+    assert os.environ[context_files.APPEND_SYSTEM_PROMPT_ENV] == "existing"
+
+    first = export_workspace_instructions(
+        "existing", True, False, cwd="/one", now=WHEN, system="Linux", machine="x86_64"
+    )
+    second = export_workspace_instructions(
+        "existing", True, False, cwd="/two", now=WHEN, system="Linux", machine="x86_64"
+    )
+    assert first.count("<workspace>") == 1
+    assert second.count("<workspace>") == 1
+    assert "Working directory: /one" not in second
+    assert "Working directory: /two" in second
+
+
+def test_git_output_survives_undecodable_text(monkeypatch):
+    import subprocess
+
+    def fail(*args, **kwargs):
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+    monkeypatch.setattr(subprocess, "run", fail)
+    assert context_files._git_output("/work", ["status"]) is None

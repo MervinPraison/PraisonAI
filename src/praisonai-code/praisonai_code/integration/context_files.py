@@ -17,6 +17,7 @@ import glob as _glob
 import logging
 import os
 import platform
+import re
 import stat as _stat
 import subprocess
 from datetime import datetime
@@ -742,8 +743,12 @@ def _git_output(cwd: str, args: List[str]) -> Optional[str]:
             timeout=GIT_TIMEOUT_SECONDS,
             check=False,
             env=_git_env(),
+            errors="replace",
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        # A branch name Git can return but Python cannot decode must not stop
+        # the turn; `errors="replace"` already keeps it readable, and this
+        # covers a caller/module that raises before decoding.
         return None
     if completed.returncode != 0:
         return None
@@ -880,6 +885,14 @@ def append_workspace_instructions(
     return f"{prompt}\n\n{block}" if prompt else block
 
 
+_WORKSPACE_BLOCK_RE = re.compile(r"\n*<workspace>.*?</workspace>", re.DOTALL)
+
+
+def _without_workspace_block(prompt: str) -> str:
+    """Remove a block attached by an earlier in-process invocation."""
+    return _WORKSPACE_BLOCK_RE.sub("", prompt).strip()
+
+
 def export_workspace_instructions(
     prompt: Optional[str],
     workspace_instructions: bool = False,
@@ -896,8 +909,13 @@ def export_workspace_instructions(
     off). Only :data:`APPEND_SYSTEM_PROMPT_ENV` is written, the same variable
     ``--append-system-prompt`` uses, so every construction path picks it up.
     """
+    # The env var outlives one `run_main` call in an in-process host. Strip the
+    # block a previous invocation left there before deciding what this one adds,
+    # so a later call without the flags does not reuse the old directory/git
+    # facts and repeated opt-ins do not stack duplicate blocks.
+    cleaned = _without_workspace_block(prompt) if prompt else prompt
     merged = append_workspace_instructions(
-        prompt,
+        cleaned,
         workspace_instructions,
         git_status,
         cwd=cwd,
@@ -907,4 +925,8 @@ def export_workspace_instructions(
     )
     if merged:
         os.environ[APPEND_SYSTEM_PROMPT_ENV] = merged
+    elif cleaned is None or cleaned == "":
+        os.environ.pop(APPEND_SYSTEM_PROMPT_ENV, None)
+    elif prompt is not None:
+        os.environ[APPEND_SYSTEM_PROMPT_ENV] = cleaned
     return merged
