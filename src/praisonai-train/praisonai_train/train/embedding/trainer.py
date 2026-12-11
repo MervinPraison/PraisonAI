@@ -19,6 +19,7 @@ Heavy imports happen inside functions: importing this module needs only yaml.
 from __future__ import annotations
 
 import logging
+from math import ceil
 from typing import Dict, List, Mapping, Optional, Sequence
 
 from praisonai_train.train import _st_common as common, backend
@@ -82,22 +83,10 @@ def matryoshka_dims(config: Mapping, dimension: int) -> List[int]:
 def ir_eval_inputs(anchors: Sequence[str], positives: Sequence[str]):
     """queries, corpus and relevant_docs for InformationRetrievalEvaluator.
 
-    Equal texts share one corpus id, so a duplicated passage is not counted as
-    a miss for the queries that point at its twin.
+    Equal passages share one corpus ID, and each distinct anchor has all of
+    its known positive passages in its relevance set.
     """
-    corpus: Dict[str, str] = {}
-    by_text: Dict[str, str] = {}
-    queries: Dict[str, str] = {}
-    relevant: Dict[str, set] = {}
-    for i, (a, p) in enumerate(zip(anchors, positives)):
-        cid = by_text.get(p)
-        if cid is None:
-            cid = by_text[p] = f"d{len(by_text)}"
-            corpus[cid] = p
-        qid = f"q{i}"
-        queries[qid] = a
-        relevant[qid] = {cid}
-    return queries, corpus, relevant
+    return _heldout_ir_inputs(anchors, positives, {}, prefix="d")
 
 
 # Held-out retrieval eval from files: a passage pool to search, and queries
@@ -177,19 +166,31 @@ def ir_eval_with_corpus(anchors: Sequence[str], positives: Sequence[str],
     Each positive is matched to an equal text in ``corpus`` when there is one,
     otherwise added, so the right answer is always in the pool.
     """
+    return _heldout_ir_inputs(anchors, positives, corpus, prefix="heldout")
+
+
+def _heldout_ir_inputs(anchors: Sequence[str], positives: Sequence[str],
+                       corpus: Mapping[str, str], *, prefix: str):
+    """Group relevant passage IDs per distinct anchor text."""
     pool = dict(corpus)
-    by_text = {t: i for i, t in pool.items()}
+    by_text = {text: doc_id for doc_id, text in pool.items()}
+    by_anchor: Dict[str, str] = {}
     queries: Dict[str, str] = {}
     relevant: Dict[str, set] = {}
-    for i, (a, p) in enumerate(zip(anchors, positives)):
-        cid = by_text.get(p)
+    for anchor, positive in zip(anchors, positives):
+        cid = by_text.get(positive)
         if cid is None:
-            cid = f"heldout{i}"
+            cid = f"{prefix}{len(by_text)}"
             while cid in pool:
                 cid += "_"
-            pool[cid] = by_text[p] = p
-        queries[f"q{i}"] = a
-        relevant[f"q{i}"] = {cid}
+            pool[cid] = positive
+            by_text[positive] = cid
+        qid = by_anchor.get(anchor)
+        if qid is None:
+            qid = by_anchor[anchor] = f"q{len(by_anchor)}"
+            queries[qid] = anchor
+            relevant[qid] = set()
+        relevant[qid].add(cid)
     return queries, pool, relevant
 
 
@@ -291,9 +292,33 @@ class EmbeddingTrainer:
         keep = [roles[r] for r in ("anchor", "positive", "negative") if r in roles]
         ds = ds.select_columns(keep).rename_columns(
             {roles[r]: r for r in roles if roles[r] != r})
-        if cfg.get("eval_queries"):  # evaluated from the files: train on every row
+        eval_size = cfg.get("eval_size")
+        if cfg.get("eval_queries") or not eval_size:
             return ds, None
-        return common.split_eval(ds, cfg)
+        anchors = list(ds["anchor"])
+        distinct = list(dict.fromkeys(anchors))
+        if len(distinct) == len(anchors):
+            return common.split_eval(ds, cfg)
+
+        # Fractional test_size is rounded up by Dataset.train_test_split.
+        if isinstance(eval_size, float) and 0 < eval_size < 1:
+            held_out_count = ceil(eval_size * len(distinct))
+        else:
+            held_out_count = eval_size
+        if isinstance(held_out_count, int) and held_out_count >= len(distinct):
+            return ds, None
+
+        from datasets import Dataset
+
+        # Each anchor belongs to one split, even when it has several positives.
+        _, held_out = common.split_eval(Dataset.from_dict({"anchor": distinct}), cfg)
+        if held_out is None:
+            return ds, None
+        held_out_anchors = set(held_out["anchor"])
+        train_ids, eval_ids = [], []
+        for idx, anchor in enumerate(anchors):
+            (eval_ids if anchor in held_out_anchors else train_ids).append(idx)
+        return ds.select(train_ids), ds.select(eval_ids)
 
     # -- loss / eval ------------------------------------------------------
     def build_loss(self, model):
