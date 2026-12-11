@@ -259,3 +259,58 @@ async def test_async_cancel_during_persistence_keeps_complete_exchange(tmp_path,
     for history in (agent.chat_history, store.get_chat_history("cancel-history")):
         assert [msg["role"] for msg in history] == ["user", "assistant", "tool", "assistant"]
         assert history[2]["tool_call_id"] == "cancelled"
+
+
+@pytest.mark.parametrize("use_tool", [False, True], ids=["text", "tool-turn"])
+async def test_async_db_protocol_restores_and_persists_public_chat(use_tool):
+    from praisonaiagents import MemoryConfig
+    from praisonaiagents.db.protocol import DbMessage
+
+    loop = asyncio.get_running_loop()
+    calls = []
+
+    class Adapter:
+        async def record(self, event, session_id, value):
+            assert asyncio.get_running_loop() is loop
+            assert session_id == "db-history"
+            await asyncio.sleep(0)
+            calls.append((event, value))
+
+        async def on_agent_start(self, session_id, **kwargs):
+            await self.record("restore", session_id, None)
+            return [DbMessage(role="assistant", content="previous answer")]
+
+        async def on_run_start(self, session_id, run_id, **kwargs):
+            await self.record("start", session_id, run_id)
+
+        async def on_user_message(self, session_id, content):
+            await self.record("user", session_id, content)
+
+        async def on_assistant_message(self, session_id, content, *, tool_calls):
+            await self.record("tool request", session_id, tool_calls[0]["id"])
+
+        async def on_tool_message(self, session_id, content, *, tool_call_id):
+            await self.record("tool result", session_id, tool_call_id)
+
+        async def on_agent_message(self, session_id, content):
+            await self.record("assistant", session_id, content)
+
+        async def on_run_end(self, session_id, run_id, status, **kwargs):
+            await self.record("finish", session_id, (run_id, status))
+
+    responses = [_response("Found order 42.")]
+    if use_tool:
+        responses.insert(0, _response(call_id="db-call"))
+    client = _ScriptedClient(*responses)
+    agent = _agent(
+        client, "db-history", None, memory=MemoryConfig(db=Adapter(), user_id="test-user")
+    )
+
+    assert await agent.achat("Where is order 42?", stream=False) == "Found order 42."
+    assert any(message["content"] == "previous answer" for message in client.requests[0])
+    run_id = calls[1][1]
+    expected = [("restore", None), ("start", run_id), ("user", "Where is order 42?")]
+    if use_tool:
+        expected.extend([("tool request", "db-call"), ("tool result", "db-call")])
+    expected.extend([("assistant", "Found order 42."), ("finish", (run_id, "completed"))])
+    assert calls == expected
