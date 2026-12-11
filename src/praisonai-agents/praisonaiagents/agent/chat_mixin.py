@@ -316,6 +316,7 @@ class ChatMixin:
         from ..llm.error_classifier import is_shutdown_error
         if is_shutdown_error(exc):  # cut off by Ctrl-C/exit: nobody is waiting for this turn
             return None
+        self._emit_on_error(exc)
         # Stable text (no str(exc): request IDs/timestamps would defeat the
         # default once-per-location filter). Under ``-W error`` the warning
         # must not escape or replace the saved error: the contract is None.
@@ -331,7 +332,42 @@ class ChatMixin:
             pass
         return None
 
-    @property
+    def _emit_on_error(self, exc):
+        """Fire ``ON_ERROR`` (and so ``Plugin.on_error``) for a failed turn.
+
+        ``ON_ERROR`` is the terminal event of a failed turn: ``AFTER_AGENT``
+        follows only a turn that produced a response. Best-effort: an observer
+        must never mask or replace the original error.
+        """
+        runner = getattr(self, "_hook_runner", None)
+        from ..hooks import HookEvent, OnErrorInput
+        if runner is None or not runner.registry.has_hooks(HookEvent.ON_ERROR):
+            return
+        try:
+            runner.execute_sync(HookEvent.ON_ERROR, OnErrorInput(
+                session_id=getattr(self, '_session_id', 'default'), cwd=os.getcwd(),
+                event_name=HookEvent.ON_ERROR, timestamp=str(time.time()),
+                agent_name=getattr(self, 'name', None),
+                error_type=type(exc).__name__, error_message=str(exc),
+                context={"stop_reason": getattr(self, "_last_stop_reason", None)},
+            ))
+        except Exception:
+            logger.debug("ON_ERROR hook dispatch failed", exc_info=True)
+
+    def _finish_stream_turn(self, prompt, response_text, start_time):
+        """Run the after-turn pipeline for a completed streamed turn.
+
+        Same finaliser as chat(): AFTER_AGENT, memory persistence,
+        auto-memory, auto-learning, nudge and skill review. Text already
+        yielded cannot be rewritten, so an AFTER_AGENT rewrite only updates
+        the stored history and memory.
+        """
+        final = self._trigger_after_agent_hook(prompt, response_text, start_time)
+        if final != response_text:
+            logger.warning(
+                f"Agent {getattr(self, 'name', '')}: AFTER_AGENT modified a streamed "
+                "response; the text already yielded to the caller is unchanged."
+            )
     def last_durable_run_id(self) -> Optional[str]:
         """Identifier of the most recently started durable turn, if any."""
         return getattr(self, "_last_durable_run_id", None)
@@ -6417,6 +6453,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # Once the caller sees text or a local tool starts, replay is unsafe.
         _yielded_text = False
         _tools_ran = False
+        # Final text of a completed stream; the after-turn pipeline runs once,
+        # outside the try below, so its failure never triggers the fallback.
+        _turn_started = time.time()
+        _finished_text = None
         try:
             # Reset the final display flag for each new conversation
             self._final_display_shown = False
@@ -6587,6 +6627,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # Finalize the streamed turn (promotes the partial record or
                     # falls back to a single terminal write).
                     self._finalize_assistant_turn(response_content)
+                    _finished_text = response_content
 
                 except GeneratorExit:
                     # Consumer stopped iterating (e.g. Ctrl-C). Keep whatever
@@ -7138,6 +7179,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 # completed turn, not a dangling partial (Issue
                                 # #5407).
                                 self._finalize_assistant_turn(followup_text)
+                                _finished_text = followup_text
                             else:
                                 # Tools ran and the model then said nothing. Simply
                                 # returning here is indistinguishable from a model
@@ -7156,6 +7198,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             self._append_to_chat_history({"role": "assistant", "content": response_text})
                         # Finalize the streamed turn in the store (Issue #5407).
                         self._finalize_assistant_turn(response_text)
+                        _finished_text = response_text
 
                 except GeneratorExit:
                     # Consumer stopped iterating (e.g. Ctrl-C). Keep whatever
@@ -7215,6 +7258,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             response = self._stream_fallback_chat(prompt, kwargs, e)
             if response:
                 yield response
+        # The fallback path above goes through chat(), which runs its own
+        # after-turn pipeline; only a completed stream sets _finished_text.
+        if _finished_text is not None:
+            self._finish_stream_turn(prompt, _finished_text, _turn_started)
 
     def _stream_fallback_chat(self, prompt: str, kwargs: Dict[str, Any], streaming_error: BaseException) -> Optional[str]:
         """Run the non-streaming ``chat()`` after a streaming attempt failed.
