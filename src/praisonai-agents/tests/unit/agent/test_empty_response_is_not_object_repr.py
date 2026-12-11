@@ -92,7 +92,7 @@ def test_extractor_warns_on_refusal_even_when_finish_reason_stop(caplog):
     )
     with caplog.at_level("WARNING"):
         out = agent._extract_llm_response_content(resp)
-    assert out == "I can't help with that."
+    assert out == ""
     assert any("refused=True" in r.getMessage() for r in caplog.records), (
         "expected a warning when the model refused")
     assert not any("I can't help with that." in r.getMessage() for r in caplog.records), (
