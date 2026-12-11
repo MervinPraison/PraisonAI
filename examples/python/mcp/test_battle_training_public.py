@@ -184,6 +184,11 @@ class ConfigurationIsolationTests(unittest.TestCase):
                     config_loader, _config_cache=None, _config_loaded=False,
                     _defaults_has_values=None,
                 ))
+                # Seed the caller cache from only the synthetic user config.
+                # TMPDIR itself can be inside a configured developer workspace.
+                stack.enter_context(patch.object(
+                    config_loader, "_discover_config_files", return_value=[home / "config.toml"],
+                ))
                 prior_config = config_loader.get_config()
                 self.assertTrue(prior_config.defaults.memory["enabled"])
                 before = set(root.rglob("*"))
