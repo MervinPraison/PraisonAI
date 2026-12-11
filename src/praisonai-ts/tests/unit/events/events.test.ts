@@ -2,7 +2,8 @@
  * Events System Unit Tests
  */
 
-import { EventEmitterPubSub, AgentEventBus, AgentEvents, createEventBus, createPubSub } from '../../../src/events';
+import { EventEmitter } from 'events';
+import { EventEmitterPubSub, AgentEventBus, AgentEvents, createEventBus, createPubSub, type Event } from '../../../src/events';
 
 describe('EventEmitterPubSub', () => {
   let pubsub: EventEmitterPubSub;
@@ -53,6 +54,116 @@ describe('EventEmitterPubSub', () => {
     await pubsub.unsubscribe('topic', handler);
     await pubsub.publish('topic', {});
     expect(count).toBe(1); // Should not increment
+  });
+
+  it('closes only listeners owned by one pubsub on a shared emitter', async () => {
+    const emitter = new EventEmitter();
+    const sibling = new EventEmitterPubSub(emitter);
+    const owner = new EventEmitterPubSub(emitter);
+    const listener = jest.fn();
+    emitter.on('topic', listener);
+    await sibling.subscribe('topic', listener);
+    await owner.subscribe('topic', listener);
+    await owner.close();
+    await sibling.publish('topic', {});
+    expect(listener).toHaveBeenCalledTimes(2);
+    await sibling.close();
+    expect(emitter.listeners('topic')).toEqual([listener]);
+  });
+
+  it('treats repeated subscriptions with the same handler as one registration', async () => {
+    const listener = jest.fn();
+    await pubsub.subscribe('topic', listener);
+    await pubsub.subscribe('topic', listener);
+    await pubsub.publish('topic', {});
+    expect(listener).toHaveBeenCalledTimes(1);
+    await pubsub.unsubscribe('topic', listener);
+    await pubsub.publish('topic', {});
+    expect(listener).toHaveBeenCalledTimes(1);
+  });
+
+  it('can retry a subscription after newListener throws', async () => {
+    const emitter = new EventEmitter();
+    const owner = new EventEmitterPubSub(emitter);
+    const handler = jest.fn();
+    emitter.once('newListener', () => { throw new Error('registration failed'); });
+
+    await expect(owner.subscribe('topic', handler)).rejects.toThrow('registration failed');
+    await owner.subscribe('topic', handler);
+    await owner.publish('topic', {});
+
+    expect(handler).toHaveBeenCalledTimes(1);
+    await owner.close();
+  });
+
+  it('keeps a replacement subscribed by a removeListener hook', async () => {
+    const emitter = new EventEmitter();
+    const owner = new EventEmitterPubSub(emitter);
+    const handler = jest.fn();
+    await owner.subscribe('topic', handler);
+    emitter.once('removeListener', () => { void owner.subscribe('topic', handler); });
+
+    await owner.unsubscribe('topic', handler);
+    await owner.publish('topic', {});
+
+    expect(handler).toHaveBeenCalledTimes(1);
+    await owner.close();
+  });
+
+  it('cleans up a subscription closed by newListener during registration', async () => {
+    const emitter = new EventEmitter();
+    const owner = new EventEmitterPubSub(emitter);
+    emitter.once('newListener', () => { void owner.close(); });
+
+    await owner.subscribe('topic', jest.fn());
+
+    expect(emitter.listenerCount('topic')).toBe(0);
+  });
+
+  it('cleans up a wait closed by newListener without scheduling a timer', async () => {
+    const emitter = new EventEmitter();
+    const owner = new EventEmitterPubSub(emitter);
+    emitter.once('newListener', () => { void owner.close(); });
+    jest.useFakeTimers();
+    try {
+      await expect(owner.waitFor('topic', 1_000)).rejects.toThrow('closed');
+      expect(emitter.listenerCount('topic')).toBe(0);
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('preserves the emitter receiver and acknowledgement callback', async () => {
+    const emitter = new EventEmitter();
+    const owner = new EventEmitterPubSub(emitter);
+    const ack = jest.fn(async () => {});
+    const subscriber = jest.fn(function (this: EventEmitter, event: Event, acknowledge?: () => Promise<void>) {
+      return acknowledge?.();
+    });
+    const event = { id: 'event-1', topic: 'next', data: {}, createdAt: new Date() };
+    await owner.subscribe('next', subscriber);
+
+    emitter.emit('next', event, ack);
+
+    expect(subscriber.mock.contexts).toEqual([emitter]);
+    expect(subscriber).toHaveBeenCalledWith(event, ack);
+    expect(ack).toHaveBeenCalledTimes(1);
+  });
+
+  it('settles only its own waiters when closing a shared emitter', async () => {
+    const emitter = new EventEmitter();
+    const owner = new EventEmitterPubSub(emitter);
+    const sibling = new EventEmitterPubSub(emitter);
+    const abandoned = owner.waitFor('next', 1_000).catch((error: Error) => error.message);
+    const pending = sibling.waitFor('next', 1_000);
+
+    await owner.close();
+    await expect(abandoned).resolves.toMatch('closed');
+
+    await sibling.publish('next', 'ready');
+    await expect(pending).resolves.toMatchObject({ data: 'ready' });
+    expect(emitter.listenerCount('next')).toBe(0);
   });
 
   it('should include metadata in events', async () => {
