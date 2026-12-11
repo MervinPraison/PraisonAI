@@ -1909,12 +1909,13 @@ Your Role: {self.role}"""
     def _extract_llm_response_content(self, response) -> Optional[str]:
         """Return assistant message text, or a tool-call summary.
 
-        A well-formed response that simply carries no content -- a content filter,
-        a refusal, or ``finish_reason="length"`` with zero output tokens -- yields
-        the empty string.  ``str(response)`` is reserved for responses this method
-        could not parse at all, where the repr is a diagnostic rather than an
-        answer; returning it for a merely empty message put the raw SDK object's
-        repr in front of the user and into ``chat_history``.
+        A well-formed response that simply carries no content -- a content filter
+        or ``finish_reason="length"`` with zero output tokens -- yields the empty
+        string. A refusal is the reply: the explanation is returned (and not
+        logged) and the turn is marked refused. ``str(response)`` is reserved for
+        responses this method could not parse at all, where the repr is a
+        diagnostic rather than an answer; returning it for a merely empty message
+        put the raw SDK object's repr in front of the user and into ``chat_history``.
         """
         if not response:
             return None
@@ -1932,7 +1933,8 @@ Your Role: {self.role}"""
                         return f"[tool_calls: {', '.join(names)}]"
                     # Parsed cleanly; the model returned no content.  A refusal
                     # (safety) is carried in ``message.refusal`` independently of
-                    # ``finish_reason`` -- surface it so an empty answer isn't silent.
+                    # ``finish_reason``. Return that text and record the reason;
+                    # do not log the explanation.
                     finish_reason = getattr(choice, "finish_reason", None)
                     refusal = getattr(msg, "refusal", None)
                     if refusal or finish_reason not in (None, "stop"):
@@ -1947,6 +1949,8 @@ Your Role: {self.role}"""
                         stop_reason = classify_finish_reason(finish_reason, refusal)
                         if stop_reason is not None:
                             self._last_stop_reason = stop_reason
+                    if isinstance(refusal, str) and refusal.strip():
+                        return refusal
                     return ""
         except (AttributeError, IndexError, TypeError) as e:
             logger.warning(
@@ -4915,10 +4919,16 @@ Your Role: {self.role}"""
                             return None
                         tool_turns = _tool_turns_for_response(captured, response)
 
-                        # Handle None content (can happen with tool calls or empty responses)
+                        # Handle None content (can happen with tool calls or empty responses).
+                        # A refusal leaves content empty and puts the explanation on
+                        # message.refusal; that text is the reply the user gets back.
                         message = response.choices[0].message
                         content = message.content
                         response_text = content.strip() if content else ""
+                        if not response_text and not getattr(message, "tool_calls", None):
+                            refusal = getattr(message, "refusal", None)
+                            if isinstance(refusal, str) and refusal.strip():
+                                response_text = refusal.strip()
                         if output_pydantic and not response_text:
                             parsed_only = getattr(message, "parsed", None)
                             if parsed_only is not None:
