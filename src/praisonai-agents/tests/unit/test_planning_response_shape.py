@@ -8,6 +8,12 @@ import pytest
 from praisonaiagents.planning.planner import PlanningAgent
 
 
+@pytest.fixture(autouse=True)
+def isolate_planner_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+
 @pytest.mark.parametrize("steps", [
     None,
     "write tests",
