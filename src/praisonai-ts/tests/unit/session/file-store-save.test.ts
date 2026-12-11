@@ -167,6 +167,35 @@ describe('FileSessionStore save ordering', () => {
         expect((await reloaded.get(session.id))?.data).toEqual({ turn: 1 });
     });
 
+    const testSymlink = process.platform === 'win32' ? it.skip : it;
+
+    testSymlink('replaces the target snapshot while preserving its configured symlink', async () => {
+        const targetPath = join(directory, 'actual.json');
+        await fs.writeFile(targetPath, '[]');
+        await fs.symlink('actual.json', filePath);
+        const store = new FileSessionStore(filePath);
+        const session = createStoredSession({ turn: 1 });
+        await store.set(session);
+
+        await store.save();
+
+        expect(await fs.readlink(filePath)).toBe('actual.json');
+        const reloaded = new FileSessionStore(targetPath);
+        await reloaded.load();
+        expect((await reloaded.get(session.id))?.data).toEqual({ turn: 1 });
+    });
+
+    testSymlink('preserves a configured symlink if its target cannot be resolved', async () => {
+        await fs.symlink('missing/actual.json', filePath);
+        const store = new FileSessionStore(filePath);
+        await store.set(createStoredSession());
+
+        await expect(store.save()).rejects.toMatchObject({ code: 'ENOENT' });
+
+        expect(await fs.readlink(filePath)).toBe('missing/actual.json');
+        expect(await fs.readdir(directory)).toEqual(['sessions.json']);
+    });
+
     it('retries a failed save on close without poisoning later saves', async () => {
         const store = new FileSessionStore(filePath);
         const session = createStoredSession({ turn: 1 });

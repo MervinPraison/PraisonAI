@@ -153,19 +153,26 @@ export class FileSessionStore implements ISessionStore {
             const fs = await import('fs').then(m => m.promises);
             const { dirname, join, resolve } = await import('path');
             const filePath = resolve(this.filePath);
-            const tempPath = join(dirname(filePath), `.praison-session-${randomUUID()}.tmp`);
             const data = JSON.stringify(Array.from(this.sessions.values()), null, 2);
             // Only this snapshot is clean; mutations during the write stay dirty.
             this.dirty = false;
+            let tempPath: string | undefined;
             let written = false;
             try {
+                const entry = await fs.lstat(filePath).catch((error: NodeJS.ErrnoException) => {
+                    if (error.code !== 'ENOENT') throw error;
+                    return undefined;
+                });
+                // Rename the file behind a configured symlink so the alias stays intact.
+                const targetPath = entry?.isSymbolicLink() ? await fs.realpath(filePath) : filePath;
+                tempPath = join(dirname(targetPath), `.praison-session-${randomUUID()}.tmp`);
                 await fs.writeFile(tempPath, data, { flag: 'wx', mode: 0o600 });
                 written = true;
-                await fs.rename(tempPath, filePath);
+                await fs.rename(tempPath, targetPath);
             } catch (error) {
                 this.dirty = true;
                 // A failed exclusive open may have found a file owned by another save.
-                if (written || (error as NodeJS.ErrnoException).code !== 'EEXIST') {
+                if (tempPath && (written || (error as NodeJS.ErrnoException).code !== 'EEXIST')) {
                     await fs.rm(tempPath, { force: true }).catch(() => {});
                 }
                 throw error;
