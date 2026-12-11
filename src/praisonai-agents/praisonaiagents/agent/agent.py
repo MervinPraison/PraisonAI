@@ -3639,6 +3639,7 @@ Summary:"""
                     project_path=os.getcwd(),
                     snapshot_dir=config.snapshot_dir,
                 )
+                self._file_snapshot._enable_history()
             except Exception as e:
                 logger.debug(f"FileSnapshot init failed (git may not be available): {e}")
         
@@ -3681,13 +3682,12 @@ Summary:"""
             cfg = getattr(self, "autonomy_config", None)
             if isinstance(cfg, dict):
                 snapshot_dir = cfg.get("snapshot_dir")
-            self._file_snapshot = FileSnapshot(
-                project_path=new_root,
-                snapshot_dir=snapshot_dir,
-            )
+            snapshot = FileSnapshot(project_path=new_root, snapshot_dir=snapshot_dir)
+            snapshot._enable_history()
             with self._snapshot_lock:
-                self._snapshot_stack = []
-                self._redo_stack = []
+                self._file_snapshot = snapshot
+                self._snapshot_stack.clear()
+                self._redo_stack.clear()
             return True
         except Exception as e:  # pragma: no cover - git may be unavailable
             logger.debug(f"Re-rooting FileSnapshot failed: {e}")
@@ -3709,24 +3709,8 @@ Summary:"""
             result = agent.start("Refactor utils.py")
             agent.undo()  # Restore original files
         """
-        if self._file_snapshot is None:
-            return False
-        
-        with self._snapshot_lock:
-            if not self._snapshot_stack:
-                return False
-            try:
-                target_hash = self._snapshot_stack.pop()
-                # Get current hash before restore (for redo)
-                current_hash = self._file_snapshot.get_current_hash()
-                if current_hash:
-                    self._redo_stack.append(current_hash)
-                self._file_snapshot.restore(target_hash)
-                return True
-            except Exception as e:
-                logger.debug(f"Undo failed: {e}")
-                return False
-    
+        return self._move_snapshot(self._snapshot_stack, self._redo_stack)
+
     def redo(self) -> bool:
         """Redo a previously undone set of file changes.
         
@@ -3735,23 +3719,22 @@ Summary:"""
         Returns:
             True if redo was successful, False if nothing to redo.
         """
-        if self._file_snapshot is None:
-            return False
-        
+        return self._move_snapshot(self._redo_stack, self._snapshot_stack)
+
+    def _move_snapshot(self, source, destination) -> bool:
         with self._snapshot_lock:
-            if not self._redo_stack:
+            snapshot = self._file_snapshot
+            if snapshot is None or not source:
                 return False
             try:
-                target_hash = self._redo_stack.pop()
-                current_hash = self._file_snapshot.get_current_hash()
-                if current_hash:
-                    self._snapshot_stack.append(current_hash)
-                self._file_snapshot.restore(target_hash)
+                before = snapshot._restore_history(source[-1])
+                destination.append(before)
+                source.pop()
                 return True
             except Exception as e:
-                logger.debug(f"Redo failed: {e}")
+                logger.warning(f"Snapshot restore failed: {e}")
                 return False
-    
+
     def diff(self, from_hash: Optional[str] = None):
         """Get file diffs from autonomous execution.
         
@@ -4033,14 +4016,22 @@ Summary:"""
         FileSnapshot.track() walks entire project and is too slow for large codebases
         Enable with AutonomyConfig(snapshot=True) / autonomy={"snapshot": True}
         """
-        if self._file_snapshot is not None and self.autonomy_config.get("snapshot", False):
+        if not self.autonomy_config.get("snapshot", False):
+            return
+        with self._snapshot_lock:
+            snapshot = self._file_snapshot
+            if snapshot is None:
+                return
+            self._redo_stack.clear()
             try:
-                snap_info = self._file_snapshot.track(message="pre-autonomous")
-                with self._snapshot_lock:
-                    self._snapshot_stack.append(snap_info.commit_hash)
-                    self._redo_stack.clear()
+                commit_hash, restart = snapshot._checkpoint_history()
             except Exception as e:
+                self._snapshot_stack.clear()
                 logger.debug(f"Pre-autonomous snapshot failed: {e}")
+                return
+            if restart:
+                self._snapshot_stack.clear()
+            self._snapshot_stack.append(commit_hash)
 
     async def run_autonomous_async(
         self,

@@ -12,6 +12,7 @@ import subprocess
 import time
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ..paths import get_snapshots_dir
@@ -23,6 +24,7 @@ DEFAULT_SNAPSHOT_DIR = str(get_snapshots_dir())
 
 # Bound every git call and never block on an interactive prompt.
 _GIT_TIMEOUT = 60
+_ALWAYS_IGNORED = {".git", "__pycache__", "*.pyc", ".DS_Store", "node_modules", ".env", "venv", ".venv"}
 
 @dataclass
 class FileDiff:
@@ -150,6 +152,8 @@ class FileSnapshot:
         )
         
         self._initialized = False
+        self._history_excluded: Optional[set[str]] = None
+        self._history_recovery: Optional[tuple[str, str, Optional[str]]] = None
     
     def _run_git(
         self, *args, cwd: Optional[str] = None, check: bool = True,
@@ -210,18 +214,7 @@ class FileSnapshot:
                     if line and not line.startswith("#"):
                         ignore_patterns.add(line)
 
-        # Always ignore common patterns
-        ignore_patterns.update([
-            ".git",
-            "__pycache__",
-            "*.pyc",
-            ".DS_Store",
-            "node_modules",
-            ".env",
-            "venv",
-            ".venv",
-        ])
-        return ignore_patterns
+        return ignore_patterns | _ALWAYS_IGNORED
 
     def _sync_files(self):
         """Sync project files to shadow repository."""
@@ -279,18 +272,64 @@ class FileSnapshot:
         return files_to_track
     
     @staticmethod
+    def _raise_walk_error(error: OSError) -> None:
+        raise error
+
+    def _enable_history(self) -> None:
+        self._history_excluded = set()
+
+    def _sync_history_files(self) -> None:
+        paths = set()
+        for root, dirs, files in os.walk(self.project_path, onerror=self._raise_walk_error):
+            dirs[:] = [d for d in dirs if not self._should_ignore(d, _ALWAYS_IGNORED)]
+            for file in files:
+                source = os.path.join(root, file)
+                if not self._should_ignore(file, _ALWAYS_IGNORED) and not os.path.islink(source):
+                    paths.add(os.path.relpath(source, self.project_path))
+
+        ignored = self._git_ignored_paths(paths, self.project_path, respect_index=True)
+        # Keep existing local files out of history while rewinding ignore rules.
+        self._history_excluded = (self._history_excluded & paths) | ignored
+        paths -= self._history_excluded
+
+        # Prune first so a file and a directory can take each other's place.
+        for root, dirs, files in os.walk(self.shadow_path, onerror=self._raise_walk_error):
+            dirs[:] = [d for d in dirs if d != ".git"]
+            for file in files:
+                dst_path = os.path.join(root, file)
+                if os.path.relpath(dst_path, self.shadow_path) not in paths:
+                    os.remove(dst_path)
+
+        for rel_path in paths:
+            src_path = os.path.join(self.project_path, rel_path)
+            dst_path = os.path.join(self.shadow_path, rel_path)
+            if os.path.isdir(dst_path):
+                shutil.rmtree(dst_path)
+            os.makedirs(os.path.dirname(dst_path), exist_ok=True)
+            shutil.copy2(src_path, dst_path)
+
+    @staticmethod
     def _git_paths(output: bytes) -> set[str]:
         return {os.path.normpath(os.fsdecode(path)) for path in output.split(b"\0") if path}
 
-    def _git_ignored_paths(self, paths: set[str], worktree: str) -> set[str]:
+    def _git_ignored_paths(
+        self, paths: set[str], worktree: str, *, respect_index: bool = False,
+    ) -> set[str]:
         if not paths:
             return set()
+        stdin = b"".join(os.fsencode(path.replace(os.sep, "/")) + b"\0" for path in paths)
+        if respect_index:
+            result = self._run_git(
+                "check-ignore", "-z", "--stdin", cwd=worktree, check=False, binary=True, stdin=stdin,
+            )
+            if result.returncode in (0, 1):
+                return self._git_paths(result.stdout)
         git_dir = os.path.abspath(os.path.join(self.shadow_path, ".git"))
         result = self._run_git(
             f"--git-dir={git_dir}", f"--work-tree={worktree}",
             "check-ignore", "--no-index", "-z", "--stdin",
             cwd=worktree, check=False, binary=True,
-            stdin=b"".join(os.fsencode(path.replace(os.sep, "/")) + b"\0" for path in paths),
+            stdin=stdin,
         )
         if result.returncode != 1:  # No matches is a normal result.
             result.check_returncode()
@@ -318,11 +357,13 @@ class FileSnapshot:
         """
         self._ensure_initialized()
         
-        # Sync files
-        files = self._sync_files()
-        
-        # Stage all changes
-        self._run_git("add", "-A")
+        if self._history_excluded is None:
+            self._sync_files()
+            self._run_git("add", "-A")
+        else:
+            self._sync_history_files()
+            # The workspace's ignore rules and index already selected these paths.
+            self._run_git("add", "-A", "-f")
         
         # Check if there are changes
         status = self._run_git("status", "--porcelain")
@@ -442,6 +483,89 @@ class FileSnapshot:
         
         return diffs
     
+    def _checkpoint_history(self) -> tuple[str, bool]:
+        restart = self._history_recovery is not None
+        checkpoint = self.track(message="pre-autonomous")
+        self._history_recovery = None
+        return checkpoint.commit_hash, restart
+
+    def _restore_history(self, target_hash: str) -> str:
+        """Restore a history checkpoint and return the captured inverse."""
+        before = self.track(message="Before restoring autonomous history").commit_hash
+        inverse = before
+        if self._history_recovery is not None:
+            pending_target, inverse, failed_tree = self._history_recovery
+            if pending_target != target_hash or failed_tree != self._tree_hash(before):
+                raise OSError("Snapshot restore cannot resume after changes to the workspace")
+
+        current = self._tree_paths(before)
+        target = self._tree_paths(target_hash)
+        self._run_git("read-tree", "--reset", "-u", target_hash)
+        remove = current - target
+        changed = self._run_git("diff", "--name-only", "-z", before, target_hash, binary=True)
+        write = (target & self._git_paths(changed.stdout)) - self._history_excluded
+        root = Path(self.project_path).resolve()
+        directories = self._history_restore_directories(root, remove, write)
+
+        self._history_recovery = (target_hash, inverse, None)
+        try:
+            for path in sorted(remove):
+                (root / path).unlink()
+            for directory in sorted(directories, key=lambda path: len(path.parts), reverse=True):
+                directory.rmdir()
+            for path in sorted(write):
+                dst = root / path
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(os.path.join(self.shadow_path, path), dst)
+        except OSError:
+            failed = self.track(message="After interrupted snapshot restore").commit_hash
+            failed_tree = self._tree_hash(failed)
+            if failed_tree == self._tree_hash(inverse):
+                self._history_recovery = None
+            else:
+                # A partial rules change can alter the ownership of other files.
+                ignore_diff = self._run_git(
+                    "diff", "--quiet", before, failed, "--", ".gitignore", ":(glob)**/.gitignore", check=False,
+                )
+                if ignore_diff.returncode == 0:
+                    self._history_recovery = (target_hash, inverse, failed_tree)
+            raise
+        self._history_recovery = None
+        return inverse
+
+    @staticmethod
+    def _history_restore_directories(root: Path, remove: set[str], write: set[str]) -> set[Path]:
+        """Validate file and directory replacements before touching the project."""
+        directories = set()
+        for path in remove | write:
+            dst = root / path
+            if dst.resolve() != dst:
+                raise OSError(f"Cannot restore aliased snapshot path: {path}")
+        for path in write:
+            dst = root / path
+            for parent in dst.parents:
+                if parent == root:
+                    break
+                if parent.is_file() and str(parent.relative_to(root)) not in remove:
+                    raise OSError(f"Cannot replace local file: {parent}")
+            if dst.is_dir():
+                directories.add(dst)
+                for base, dirs, files in os.walk(dst, onerror=FileSnapshot._raise_walk_error):
+                    for name in dirs + files:
+                        child = Path(base) / name
+                        if child.is_symlink() or (name in files and str(child.relative_to(root)) not in remove):
+                            raise OSError(f"Cannot replace directory containing local files: {dst}")
+                        if name in dirs:
+                            directories.add(child)
+        return directories
+
+    def _tree_hash(self, commit_hash: str) -> str:
+        return self._run_git("rev-parse", f"{commit_hash}^{{tree}}").stdout.strip()
+
+    def _tree_paths(self, commit_hash: str) -> set[str]:
+        tree = self._run_git("ls-tree", "-rz", "--name-only", commit_hash, binary=True)
+        return self._git_paths(tree.stdout)
+
     def restore(self, commit_hash: str, files: Optional[List[str]] = None) -> bool:
         """
         Restore files from a snapshot.

@@ -63,9 +63,9 @@ class _FakeSnapshot:
     def __init__(self):
         self.calls = 0
 
-    def track(self, message=None):
+    def _checkpoint_history(self):
         self.calls += 1
-        return type("Info", (), {"commit_hash": f"c{self.calls}"})()
+        return f"c{self.calls}", False
 
 
 def _run(mode):
@@ -103,9 +103,9 @@ def test_async_cancel_during_snapshot_propagates_and_keeps_partial_result(stub):
     holder = {}
 
     class _Blocking(_FakeSnapshot):
-        def track(self, message=None):
+        def _checkpoint_history(self):
             gate.wait(5)
-            return super().track(message)
+            return super()._checkpoint_history()
 
     async def main():
         agent = holder["agent"] = Agent(name="g", instructions="hi", llm="gpt-4o-mini", output="silent",
