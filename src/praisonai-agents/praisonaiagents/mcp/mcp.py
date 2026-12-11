@@ -12,6 +12,7 @@ import platform
 from typing import Any, Dict, List, Optional, Callable, Iterable, Union
 from functools import wraps, partial
 from .mcp_utils import _MCPStartupError, list_all_tools
+from .mcp_schema_utils import tool_result_output
 
 logger = logging.getLogger(__name__)
 
@@ -390,31 +391,10 @@ class MCPToolRunner(threading.Thread):
             # CallToolResult with isError=True per the MCP spec. Surface it as a
             # structured error so retry/circuit-breaker/hook logic treats it as a
             # failure instead of a successful string result (issue #5319).
-            if getattr(result, 'isError', False):
-                if hasattr(result, 'content') and result.content:
-                    if hasattr(result.content[0], 'text'):
-                        error_text = result.content[0].text
-                    else:
-                        error_text = str(result.content[0])
-                else:
-                    error_text = str(result)
-                # Guarantee a non-empty error string: an isError result with an
-                # empty text block would otherwise yield {"error": ""}, which
-                # retry/circuit-breaker/hook logic can misread as a success
-                # (issue #5319).
-                if not error_text:
-                    error_text = f"MCP tool '{tool_name}' reported an error (isError=True)"
-                return {"error": error_text, "mcp_error": True}
+            processed_result = tool_result_output(tool_name, result)
+            if isinstance(processed_result, dict):
+                return processed_result
 
-            # Process result
-            if hasattr(result, 'content') and result.content:
-                if hasattr(result.content[0], 'text'):
-                    processed_result = result.content[0].text
-                else:
-                    processed_result = str(result.content[0])
-            else:
-                processed_result = str(result)
-            
             is_success = True
             return processed_result
             
