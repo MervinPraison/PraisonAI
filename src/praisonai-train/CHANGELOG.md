@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Changes
+- `praisonai-train --version` (or `-V`) prints the installed version.
+
+## 0.3.0
+
+Released with `praisonai` 4.9.0, which requires `praisonai-train>=0.3.0`. This version follows 0.2.17 and includes all of its changes, including the multi-GPU reranker fix (#7379) and the `[classification]` SentencePiece fix (#7380). It is not a separate line.
+
+To install the CLI with training: `pip install "praisonai[train]"` (adds `praisonai-train[llm]`), then add the task extras you need, for example `pip install "praisonai-train[reranker,classification]>=0.3.0"`.
+
 ## 0.2.17 (10 Dec 2026)
 
 ### New
