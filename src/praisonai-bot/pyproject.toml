@@ -9,8 +9,8 @@ authors = [
     { name = "Mervin Praison" }
 ]
 dependencies = [
-    # 1.7.9 provides both the bot-loop BotConfig fields and pair protection.
-    "praisonaiagents>=1.7.9",
+    # Use the same core baseline as praisonai for the room planner extension.
+    "praisonaiagents>=1.9.0",
     "rich>=13.7",
     "typer>=0.12.0",
     "click>=8.4.2",

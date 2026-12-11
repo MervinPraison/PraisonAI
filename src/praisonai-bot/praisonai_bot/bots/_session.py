@@ -866,19 +866,23 @@ class BotSessionManager:
         except Exception as e:
             logger.debug("SESSION_END emit error (non-fatal): %s", e)
 
-    def _read_store_history(self, key: str) -> List[Dict[str, Any]]:
+    def _read_store_history(self, key: str, *, preserve_room_routing: bool) -> List[Dict[str, Any]]:
+        store = self._store
+        if not preserve_room_routing:
+            return store.get_chat_history(key)
+
         from praisonaiagents.session.store import DefaultSessionStore
 
-        # The native store's LLM view omits per-message metadata. Read a single
-        # snapshot so a concurrent append cannot misalign rows and decisions.
-        store = self._store
-        backend = store
-        if not isinstance(store, DefaultSessionStore):
+        # A wrapper or its backend may define a custom history view. Only
+        # reconstruct the native projection when both use the stock reader.
+        reader = getattr(store.get_chat_history, "__func__", None)
+        if reader is not DefaultSessionStore.get_chat_history:
             from praisonaiagents.session.encrypted_store import EncryptedSessionStore
-            if isinstance(store, EncryptedSessionStore):
-                backend = store._store
-        if getattr(type(backend), "get_chat_history", None) is not DefaultSessionStore.get_chat_history:
+            if reader is EncryptedSessionStore.get_chat_history:
+                reader = getattr(store._store.get_chat_history, "__func__", None)
+        if reader is not DefaultSessionStore.get_chat_history:
             return store.get_chat_history(key)
+        # Pair the visible rows and any recorded decisions from one snapshot.
         session = store.get_session(key)
         history = session.get_chat_history()
         for row, message in zip(history, session.messages):
@@ -887,7 +891,9 @@ class BotSessionManager:
                 row["metadata"] = {"room_routing": metadata["room_routing"]}
         return history
 
-    def _load_history(self, user_id: str, **route: str) -> List[Dict[str, Any]]:
+    def _load_history(
+        self, user_id: str, *, preserve_room_routing: bool = False, **route: str,
+    ) -> List[Dict[str, Any]]:
         """Load user history from store (if available) or in-memory cache.
         
         Checks reset policy and clears history if a reset is needed.
@@ -910,8 +916,8 @@ class BotSessionManager:
         if self._store is not None:
             key = self._session_key(user_id, **route)
             try:
-                history = self._read_store_history(key)
-                if history:
+                history = self._read_store_history(key, preserve_room_routing=preserve_room_routing)
+                if history is not None:
                     return list(history)
             except Exception as e:
                 logger.warning("Failed to load session from store: %s", e)
@@ -1465,8 +1471,13 @@ class BotSessionManager:
                     # thread — ``run_in_executor`` does not copy ContextVars, so
                     # without this the history key would drop the tenant prefix.
                     _load_ctx = contextvars.copy_context()
+                    auto_room = False
+                    if getattr(agent, "routing", None) == "auto":
+                        from ._room import GatewayRoom
+                        auto_room = isinstance(agent, GatewayRoom)
+                    load = partial(self._load_history, user_id, preserve_room_routing=auto_room, **route)
                     user_history = await loop.run_in_executor(
-                        None, partial(_load_ctx.run, partial(self._load_history, user_id, **route))
+                        None, _load_ctx.run, load
                     )
                     
                     # Update last active timestamp AFTER history load and reset check
@@ -2304,7 +2315,8 @@ class BotSessionManager:
                 import threading
                 lock = sync_locks[storage_key] = threading.Lock()
             with lock:
-                history = list(self._load_history(user_id, **route))
+                # This append rewrites the transcript, including any completed room turns.
+                history = list(self._load_history(user_id, preserve_room_routing=True, **route))
                 history.append(entry)
                 self._save_history(user_id, history, **route)
                 self._last_active[storage_key] = time.monotonic()
@@ -2418,7 +2430,7 @@ class BotSessionManager:
                     user_sync_lock[storage_key] = threading.Lock()
                 
                 with user_sync_lock[storage_key]:
-                    history = list(self._load_history(user_id))
+                    history = list(self._load_history(user_id, preserve_room_routing=True))
                     history.append(entry)
                     self._save_history(user_id, history)
                 return True
@@ -2448,7 +2460,7 @@ class BotSessionManager:
                 # Load history (may hit disk via run_in_executor for async safety)
                 loop = asyncio.get_running_loop()
                 history = await loop.run_in_executor(
-                    None, self._load_history, user_id
+                    None, partial(self._load_history, user_id, preserve_room_routing=True)
                 )
                 history = list(history)  # Ensure it's mutable
                 history.append(entry)
@@ -2513,12 +2525,16 @@ class BotSessionManager:
             logger.warning("export_history store read failed: %s", e)
             return list(self._histories.get(storage_key, []))
 
-    def _read_exported_history(self, storage_key: str) -> List[Dict[str, Any]]:
+    def _read_exported_history(
+        self, storage_key: str, *, preserve_room_routing: bool = False,
+    ) -> List[Dict[str, Any]]:
         if storage_key in self._histories and storage_key not in self._flushed:
             return list(self._histories[storage_key])
         if self._store is not None:
-            history = self._read_store_history(self._persist_key(storage_key))
-            if history:
+            history = self._read_store_history(
+                self._persist_key(storage_key), preserve_room_routing=preserve_room_routing,
+            )
+            if history is not None:
                 return list(history)
         return list(self._histories.get(storage_key, []))
 
@@ -2527,7 +2543,7 @@ class BotSessionManager:
     ) -> None:
         async with self._locks.get(key):
             # Let a failed read abort the append rather than replace history.
-            history = self._read_exported_history(key)
+            history = self._read_exported_history(key, preserve_room_routing=True)
             history.extend((
                 {"role": "user", "content": prompt},
                 {"role": "assistant", "content": result},

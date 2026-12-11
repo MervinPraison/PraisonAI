@@ -10,8 +10,8 @@ praisonai-bot bot start --config bot.yaml
 
 Protocols live in `praisonaiagents`; this package holds platform adapters and the WebSocket gateway server.
 
-With `allow_bots: true`, the bot applies pair-based loop protection on all
-supported core versions (`praisonaiagents>=1.7.9`). A positive
+This package requires `praisonaiagents>=1.9.0`. With `allow_bots: true`,
+the bot applies pair-based loop protection. A positive
 `bot_loop_protection.max_hops` also caps consecutive bot turns per conversation
 when the installed core supports that budget.
 
@@ -36,5 +36,8 @@ then `OPENAI_MODEL_NAME`, then the built-in default).
 
 An explicit `@mention`, `@all`, or a configured lead skips the selector.
 The default mode (`mentions`) and a failed selection both admit the roster
-for an unaddressed, lead-less message. The gateway saves the decision in
-session metadata. Each assistant reply keeps its usual `speaker: text` format.
+for an unaddressed, lead-less message. When a turn finishes, the gateway saves
+the selected agent IDs in session metadata alongside the transcript. After a
+restart, an automatic room using the default disk store can replay that
+completed turn without another selection call. Each assistant reply keeps its
+usual `speaker: text` format.

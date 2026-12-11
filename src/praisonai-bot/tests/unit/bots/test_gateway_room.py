@@ -3,7 +3,7 @@
 import asyncio
 import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -71,6 +71,74 @@ def test_room_resumes_from_persisted_history():
     assert "first" in agents["researcher"].prompts[0]
 
 
+@pytest.mark.parametrize("routing", [None, "mentions", "auto"])
+def test_custom_encrypted_store_controls_session_history(tmp_path, routing):
+    pytest.importorskip("cryptography")
+    from praisonaiagents.session.encrypted_store import EncryptedSessionStore, generate_session_key
+    from praisonaiagents.session.store import DefaultSessionStore
+    from praisonai_bot.bots._session import BotSessionManager
+
+    class FilteredStore(EncryptedSessionStore):
+        def get_chat_history(self, session_id, max_messages=None):
+            return [m for m in super().get_chat_history(session_id, max_messages)
+                    if m["role"] == "user"]
+
+    store = FilteredStore(DefaultSessionStore(session_dir=str(tmp_path)), generate_session_key())
+    mgr = BotSessionManager(platform="test", store=store)
+    key = mgr._session_key("alice")
+    store.add_user_message(key, "visible question")
+    store.add_assistant_message(key, "critic: filtered reply")
+    exported = mgr.export_history("alice")
+    if routing is None:
+        class Reader:
+            chat_history = []
+
+            def chat(self, prompt):
+                return str(self.chat_history)
+
+        reply = asyncio.run(mgr.chat(Reader(), "alice", "continue"))
+        assert "visible question" in reply and "filtered reply" not in reply
+    else:
+        room, agents = _room(routing=routing)
+        asyncio.run(mgr.chat(room, "alice", "@critic continue"))
+        prompt = agents["critic"].prompts[-1]
+        assert "visible question" in prompt and "filtered reply" not in prompt
+    assert exported == [{"role": "user", "content": "visible question"}]
+
+    # A successful write leaves a warm cache. The store may filter every row.
+    mgr.seed_history("alice", [{"role": "assistant", "content": "filtered reply"}])
+    assert mgr._load_history("alice", preserve_room_routing=routing == "auto") == []
+    assert mgr.export_history("alice") == []
+
+
+def test_deliveries_preserve_completed_room_decision_after_restart(tmp_path, monkeypatch):
+    from praisonaiagents.session.store import DefaultSessionStore
+    from praisonai_bot.bots._session import BotSessionManager
+
+    def restart():
+        return BotSessionManager(platform="test", store=DefaultSessionStore(session_dir=str(tmp_path)))
+
+    select = AsyncMock(return_value=["critic"])
+    monkeypatch.setattr("praisonai_bot.bots._room._select_recipients", select)
+    room, _ = _room(routing="auto")
+    asyncio.run(restart().chat(room, "alice", "review this"))
+    mgr = restart()
+    assert mgr.record_passive("alice", "group update")
+    assert mgr._add_mirror_entry_sync("alice", {"role": "assistant", "content": "notification", "mirror": True})
+    asyncio.run(mgr._append_delivered_exchange("alice", "scheduled question", "scheduled reply"))
+
+    fresh, _ = _room(routing="auto")
+    restore = Mock(wraps=fresh._to_events)
+    monkeypatch.setattr(fresh, "_to_events", restore)
+    asyncio.run(restart().chat(fresh, "alice", "@critic continue"))
+    history = restore.call_args.args[0]
+    assert history[0]["metadata"]["room_routing"]["recipients"] == ["critic"]
+    assert [m["content"] for m in history[-4:]] == [
+        "group update", "notification", "scheduled question", "scheduled reply",
+    ]
+    select.assert_awaited_once()
+
+
 @pytest.fixture
 def selector_config(tmp_path, monkeypatch):
     from praisonaiagents.config import loader
@@ -126,7 +194,11 @@ def test_auto_room_routes_and_replays_after_store_restart(tmp_path, monkeypatch,
 
     fresh = build_rooms(cfg, agents)["room:desk"]
     mgr = BotSessionManager(platform="test", store=DefaultSessionStore(session_dir=store_dir))
-    history = mgr._load_history("alice")
+    assert all("metadata" not in m for m in mgr.export_history("alice"))
+    restore = Mock(wraps=fresh._to_events)
+    monkeypatch.setattr(fresh, "_to_events", restore)
+    asyncio.run(mgr.chat(fresh, "alice", "@critic continue after restart"))
+    history = restore.call_args.args[0]
     assert [m["content"] for m in history] == [
         "review this", "researcher: researcher says hi @critic", "critic: critic says hi",
     ]

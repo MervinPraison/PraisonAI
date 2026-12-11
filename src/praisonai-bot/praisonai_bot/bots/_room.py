@@ -10,7 +10,7 @@ today — ``routes: {group: room:standup}``, ``Bot(agent=room)`` or
 * **Durable transcript** — the room transcript lives in ``chat_history``, which
   :class:`~praisonai_bot.bots._session.BotSessionManager` swaps in per
   user/chat and persists through its configured session store. A restart
-  reloads it and the deterministic planner replays the same schedule.
+  reloads completed turns and their recorded routing decisions.
 * **Single writer** — the session's per-agent lock serialises turns per room.
 * **Delivery** — the combined reply is returned like any agent reply, so it
   flows through the adapter's existing (outbox-backed) delivery path.
