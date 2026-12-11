@@ -256,3 +256,36 @@ def remote_tool_error(tool_name: str, exc: BaseException, timeout: Optional[floa
         }
     detail = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
     return {"error": f"MCP tool '{tool_name}' failed: {detail}", "mcp_error": True}
+
+
+def _block_text(block: Any) -> str:
+    """Text for one content block; binary blocks become a short marker so base64 never reaches the prompt."""
+    if hasattr(block, "text"):
+        return block.text
+    resource = getattr(block, "resource", None)
+    if resource is not None:
+        return getattr(resource, "text", None) or f"[resource: {getattr(resource, 'uri', '')}]"
+    kind = getattr(block, "type", "content")
+    if kind == "resource_link":
+        return f"[resource_link: {getattr(block, 'uri', '')}]"
+    return f"[{kind}: {getattr(block, 'mimeType', None) or 'unknown'}]"
+
+
+def tool_result_text(result: Any) -> str:
+    """Text of every content block of an MCP ``CallToolResult``, one block per line.
+
+    A tool may return several blocks (one per file, per search hit, ...); all of
+    them reach the agent. Images, audio and other binary blocks become a marker.
+    """
+    content = getattr(result, "content", None)
+    if not content:
+        return str(result)
+    return "\n".join(_block_text(block) for block in content)
+
+
+def tool_result_output(tool_name: str, result: Any) -> Any:
+    """What a tool call hands the agent: the result text, or the structured error dict when ``isError`` is set."""
+    if getattr(result, "isError", False):
+        text = tool_result_text(result) if getattr(result, "content", None) else ""
+        return {"error": text or f"MCP tool '{tool_name}' reported an error (isError=True)", "mcp_error": True}
+    return tool_result_text(result)
