@@ -163,6 +163,13 @@ def test_dry_run_leaves_module_paths_to_the_remote_host(tmp_path):
     assert "only_on_remote_xyz:fn" in resolved["reward_funcs"]
 
 
+def test_dry_run_leaves_task_validation_to_the_remote_host(tmp_path):
+    cfg = _write(tmp_path, task="remote-only-task")
+    resolved = _dry(["-c", str(cfg), "--remote-host", "gpubox"])
+    assert resolved["task"] == "remote-only-task"
+    assert resolved["remote"]["host"] == "gpubox"
+
+
 # --------------------------------------------------------------------------- #
 # The flags themselves
 # --------------------------------------------------------------------------- #
