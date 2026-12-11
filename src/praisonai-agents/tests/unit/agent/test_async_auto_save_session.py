@@ -1,6 +1,7 @@
 """arun()/astart() must auto-save the session and output_file like run()/start()."""
 
 import asyncio
+import copy
 import logging
 import threading
 
@@ -242,6 +243,33 @@ async def test_nested_timeout_keeps_output_writes_in_turn_order(monkeypatch):
         assert await asyncio.wait_for(outer, timeout=5) == "outer"
 
     assert writes == ["inner", "outer"]
+
+
+@pytest.mark.asyncio
+async def test_copy_can_run_while_source_persists_output(monkeypatch):
+    agent = Agent(instructions="test", output=OutputConfig(output_file="out.txt"))
+    writing = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    async def respond(prompt, **kwargs):
+        return prompt
+
+    def save(output):
+        loop.call_soon_threadsafe(writing.set)
+        assert release.wait(timeout=5)
+
+    monkeypatch.setattr(agent, "_achat_impl", respond)
+    monkeypatch.setattr(agent, "_save_output_to_file", save)
+    source = asyncio.create_task(agent.astart("source"))
+    try:
+        await asyncio.wait_for(writing.wait(), timeout=5)
+        clone = copy.deepcopy(agent)
+        assert "_turn_persist_owners" not in clone.__dict__
+        assert await asyncio.wait_for(clone.achat("clone"), timeout=1) == "clone"
+    finally:
+        release.set()
+        assert await asyncio.wait_for(source, timeout=5) == "source"
 
 
 @pytest.mark.asyncio
