@@ -3511,6 +3511,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                 "step": f"include:{step.recipe or getattr(step.workflow, 'name', None) or 'workflow'}",
                 "output": combined_output,
                 "stop": include_result.get("stop", False),
+                "failed": include_result.get("failed", False),
                 "variables": include_result.get("variables", all_variables)
             }
         
@@ -3642,6 +3643,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                 "step": normalized.name,
                 "output": output,
                 "stop": state["stop"],
+                "failed": True,
                 "error": str(step_error),
                 "variables": all_variables
             }
@@ -3831,9 +3833,9 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
             output = step_result["output"]
             all_variables.update(step_result.get("variables", {}))
             
+            route_failed = route_failed or step_result.get("failed", False)
             if step_result.get("stop"):
                 route_stopped = True
-                route_failed = step_result.get("failed", True)
                 break
         
         return {"steps": results, "output": output, "variables": all_variables, "stop": route_stopped, "failed": route_failed}
@@ -4303,9 +4305,9 @@ CONCISE SUMMARY:"""
                 # same way).
                 if info["delta"] is not None:
                     branch_deltas.append((idx, info["delta"]))
+                parallel_failed = parallel_failed or info["failed"]
                 if info["stop"]:
                     parallel_stopped = True
-                    parallel_failed = parallel_failed or info["failed"]
             elif idx in failed:
                 info = failed[idx]
                 parallel_failed = True
@@ -4482,9 +4484,9 @@ CONCISE SUMMARY:"""
                             loop_vars.update(step_vars)
                         # A failed step with on_error="stop" signals a stop; halt
                         # this iteration instead of feeding later steps forward.
+                        iteration_failed = iteration_failed or step_result.get("failed", False)
                         if step_result.get("stop"):
                             iteration_stopped = True
-                            iteration_failed = step_result.get("failed", True)
                             break
                     
                     # Return final output (last step's output). Surface the stop
@@ -4536,9 +4538,9 @@ CONCISE SUMMARY:"""
                     results.append({"step": f"{step_result['step']}_{idx}", "output": step_result["output"]})
                     outputs.append(step_result["output"])
                     iteration_deltas.append((idx, step_result.get("variable_delta") or {}))
+                    loop_failed = loop_failed or step_result.get("failed", False)
                     if step_result.get("stop"):
                         loop_stopped = True
-                        loop_failed = loop_failed or step_result.get("failed", True)
 
             # Merge each iteration's writes back into the shared scope. Without
             # this every output_variable set inside the loop body was written to a
@@ -4622,9 +4624,9 @@ CONCISE SUMMARY:"""
                             step_vars = step_result.get("variables")
                             if step_vars and step_vars is not all_variables:
                                 all_variables.update(step_vars)
+                            loop_failed = loop_failed or step_result.get("failed", False)
                             if step_result.get("stop"):
                                 iteration_stopped = True
-                                loop_failed = step_result.get("failed", True)
                                 break
                     results.append({"step": f"loop_{idx}", "output": iteration_output})
                     outputs.append(iteration_output)
@@ -4809,10 +4811,10 @@ CONCISE SUMMARY:"""
                 # A speaker with on_error="stop" (the Task default) halts the
                 # whole workflow, not just the discussion: honor its stop signal
                 # rather than burning the rest of the round budget.
+                discussion_failed = discussion_failed or step_result.get("failed", False)
                 if step_result.get("stop"):
                     stopped = True
                     discussion_stopped = True
-                    discussion_failed = step_result.get("failed", True)
                     break
 
                 if discussion.until:
@@ -4894,9 +4896,9 @@ CONCISE SUMMARY:"""
                 # A member that requests a stop must halt the remaining members
                 # immediately; otherwise a later member's success would silently
                 # discard the stop request and let the flow continue.
+                repeat_failed = repeat_failed or step_result.get("failed", False)
                 if step_result.get("stop"):
                     repeat_stopped = True
-                    repeat_failed = step_result.get("failed", True)
                     break
             if len(steps) == 1 and last_name is not None:
                 results.append({"step": f"{last_name}_{iteration}", "output": output})
@@ -4974,9 +4976,9 @@ CONCISE SUMMARY:"""
             output = step_result["output"]
             all_variables.update(step_result.get("variables", {}))
             
+            if_failed = if_failed or step_result.get("failed", False)
             if step_result.get("stop"):
                 if_stopped = True
-                if_failed = step_result.get("failed", True)
                 break
         
         return {"steps": results, "output": output, "variables": all_variables, "stop": if_stopped, "failed": if_failed}
@@ -5056,6 +5058,7 @@ CONCISE SUMMARY:"""
                 "output": error_msg,
                 "variables": all_variables,
                 "stop": True,
+                "failed": True,
             }
 
         # Cycle detection. The chain lives in a ContextVar so it survives the

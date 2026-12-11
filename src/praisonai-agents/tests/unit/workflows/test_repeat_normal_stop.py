@@ -2,7 +2,24 @@ import asyncio
 
 import pytest
 
-from praisonaiagents.workflows import Discussion, StepResult, Task, Workflow, loop, parallel, repeat, route, when
+from praisonaiagents.workflows import Discussion, StepResult, Task, Workflow, include, loop, parallel, repeat, route, when
+
+
+def _pattern_events(monkeypatch, pattern):
+    import praisonaiagents.workflows.workflows as workflows
+
+    events = []
+    monkeypatch.setattr(
+        workflows, "_replay_step_begin",
+        lambda flow, step, name=None, pattern=None, index=None: {"pattern": pattern},
+    )
+
+    def end(span, status, output=None, *args, **kwargs):
+        if span.get("pattern") == pattern:
+            events.append((status, output))
+
+    monkeypatch.setattr(workflows, "_replay_step_end", end)
+    return events
 
 
 @pytest.mark.parametrize("async_run", [False, True])
@@ -47,11 +64,7 @@ def test_repeat_error_stop_still_fails(async_run):
 
 
 def test_repeat_replay_records_normal_stop_as_completed(monkeypatch):
-    import praisonaiagents.workflows.workflows as workflows
-
-    events = []
-    monkeypatch.setattr(workflows, "_replay_step_begin", lambda *args, **kwargs: {})
-    monkeypatch.setattr(workflows, "_replay_step_end", lambda span, status, output=None, *args, **kwargs: events.append((status, output)))
+    events = _pattern_events(monkeypatch, "repeat")
     def stop(ctx):
         return StepResult(output="done", stop_workflow=True)
     result = Workflow(steps=[repeat(stop, max_iterations=2)]).start("input")
@@ -59,7 +72,9 @@ def test_repeat_replay_records_normal_stop_as_completed(monkeypatch):
     assert ("completed", "done") in events
 
 
-def test_prior_nested_error_is_not_erased_by_normal_stop():
+def test_prior_nested_error_is_not_erased_by_normal_stop(monkeypatch):
+    events = _pattern_events(monkeypatch, "repeat")
+
     def fail(ctx):
         raise ValueError("synthetic failure")
 
@@ -68,6 +83,22 @@ def test_prior_nested_error_is_not_erased_by_normal_stop():
 
     flow = Workflow(steps=[repeat([Task(name="broken", handler=fail, on_error="continue", max_retries=0), stop], max_iterations=1)])
     result = flow.start("input")
+    assert result["status"] == "failed"
+    assert result["output"] is None
+    assert events == [("failed", "done")]
+
+
+@pytest.mark.parametrize("async_run", [False, True])
+def test_failed_include_inside_parallel_fails_workflow(async_run):
+    def fail(ctx):
+        raise ValueError("included step failed")
+
+    def later(ctx):
+        pytest.fail("workflow continued after the included failure")
+
+    nested = Workflow(steps=[Task(name="broken", handler=fail, max_retries=0)])
+    flow = Workflow(steps=[parallel([include(workflow=nested)]), later])
+    result = asyncio.run(flow.astart("input")) if async_run else flow.start("input")
     assert result["status"] == "failed"
     assert result["output"] is None
 
@@ -133,11 +164,7 @@ def test_conditional_prior_error_is_not_erased_by_normal_stop():
 
 @pytest.mark.parametrize("failure", [False, True])
 def test_conditional_replay_records_stop_status(monkeypatch, failure):
-    import praisonaiagents.workflows.workflows as workflows
-
-    events = []
-    monkeypatch.setattr(workflows, "_replay_step_begin", lambda *args, **kwargs: {})
-    monkeypatch.setattr(workflows, "_replay_step_end", lambda span, status, output=None, *args, **kwargs: events.append((status, output)))
+    events = _pattern_events(monkeypatch, "if")
 
     def handler(ctx):
         if failure:
@@ -212,11 +239,7 @@ def test_route_prior_error_is_not_erased_by_normal_stop():
 
 @pytest.mark.parametrize("failure", [False, True])
 def test_route_replay_records_stop_status(monkeypatch, failure):
-    import praisonaiagents.workflows.workflows as workflows
-
-    events = []
-    monkeypatch.setattr(workflows, "_replay_step_begin", lambda *args, **kwargs: {})
-    monkeypatch.setattr(workflows, "_replay_step_end", lambda span, status, output=None, *args, **kwargs: events.append((status, output)))
+    events = _pattern_events(monkeypatch, "route")
 
     def handler(ctx):
         if failure:
@@ -313,11 +336,7 @@ def test_loop_normal_stop_inside_repeat():
 
 @pytest.mark.parametrize("failure", [False, True])
 def test_loop_replay_records_stop_status(monkeypatch, failure):
-    import praisonaiagents.workflows.workflows as workflows
-
-    events = []
-    monkeypatch.setattr(workflows, "_replay_step_begin", lambda *args, **kwargs: {})
-    monkeypatch.setattr(workflows, "_replay_step_end", lambda span, status, output=None, *args, **kwargs: events.append((status, output)))
+    events = _pattern_events(monkeypatch, "loop")
 
     def step(ctx):
         if failure:
@@ -389,11 +408,7 @@ def test_parallel_stop_keeps_concurrent_order_and_failures(async_run, failure):
 @pytest.mark.parametrize("pattern", ["parallel", "discussion"])
 @pytest.mark.parametrize("failure", [False, True])
 def test_remaining_pattern_replay_stop_status(monkeypatch, pattern, failure):
-    import praisonaiagents.workflows.workflows as workflows
-
-    events = []
-    monkeypatch.setattr(workflows, "_replay_step_begin", lambda *args, **kwargs: {})
-    monkeypatch.setattr(workflows, "_replay_step_end", lambda span, status, output=None, *args, **kwargs: events.append((status, output)))
+    events = _pattern_events(monkeypatch, pattern)
 
     def handler(ctx):
         if failure:
