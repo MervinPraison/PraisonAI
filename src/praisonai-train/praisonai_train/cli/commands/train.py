@@ -16,8 +16,21 @@ import typer
 app = typer.Typer(help="Training commands for models and agents")
 
 
+def _show_version(value: bool) -> None:
+    if value:
+        from praisonai_train._version import __version__
+
+        typer.echo(f"praisonai-train {__version__}")
+        raise typer.Exit()
+
+
 @app.callback()
-def train_callback():
+def train_callback(
+    version: bool = typer.Option(
+        False, "--version", "-V", callback=_show_version, is_eager=True,
+        help="Show the installed training package version and exit.",
+    ),
+):
     """
     Training commands for models and agents.
     

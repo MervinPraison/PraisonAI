@@ -1,21 +1,29 @@
 """``praisonai-train --version`` reports the installed train version (#7464)."""
 
-import pytest
+import re
+from pathlib import Path
 
-from praisonai_train import __main__ as entry
+import pytest
+from typer.testing import CliRunner
+
 from praisonai_train._version import __version__
+from praisonai_train.cli.app import app
 
 
 @pytest.mark.parametrize("flag", ["--version", "-V"])
-def test_version_flag_prints_version(flag, capsys):
-    entry.main([flag])
-    assert capsys.readouterr().out.strip() == f"praisonai-train {__version__}"
+def test_version_flag_prints_version(flag):
+    result = CliRunner().invoke(app, [flag])
+    assert result.exit_code == 0, result.output
+    assert result.output.strip() == f"praisonai-train {__version__}"
+
+
+def test_help_describes_version_flag():
+    result = CliRunner().invoke(app, ["--help"], color=False)
+    assert result.exit_code == 0, result.output
+    assert "--version" in result.output
 
 
 def test_version_matches_pyproject():
-    import pathlib
-    import re
-
-    pyproject = pathlib.Path(__file__).resolve().parents[2] / "pyproject.toml"
-    match = re.search(r'(?m)^version = "([^"]+)"', pyproject.read_text())
+    pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
+    match = re.search(r'(?m)^version = "([^"]+)"', pyproject.read_text(encoding="utf-8"))
     assert match and match.group(1) == __version__
