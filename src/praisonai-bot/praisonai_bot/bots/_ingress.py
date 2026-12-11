@@ -317,6 +317,24 @@ class InboundJournal:
                 WHERE id = ?
             """, (time.time(), entry_id))
     
+    def get_authority(self, key: str) -> Optional[Dict[str, Any]]:
+        """Return the authority frozen with this entry at admission, if any.
+
+        Recovered/redelivered turns re-apply it instead of re-deriving scope
+        from the live config (Issue #7159). ``None`` for legacy entries.
+        """
+        entry_id = self._extract_id_from_key(key)
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT payload FROM ingress_journal WHERE id = ?", (entry_id,)
+            ).fetchone()
+        try:
+            payload = json.loads(row[0]) if row and row[0] else {}
+        except (ValueError, TypeError):
+            return None
+        authority = payload.get("authority") if isinstance(payload, dict) else None
+        return authority if isinstance(authority, dict) else None
+
     # ── Internal Implementation ────────────────────────────────────
     def _claim_entry(self, key: str) -> None:
         """Mark entry as claimed for processing."""
@@ -607,7 +625,12 @@ class InboundJournal:
         except (ValueError, TypeError):
             payload = {}
         try:
-            self._dlq.enqueue(
+            from ._dlq import enqueue_inbound
+
+            authority = payload.get("authority") if isinstance(payload, dict) else None
+            enqueue_inbound(
+                self._dlq,
+                authority=json.dumps(authority) if isinstance(authority, dict) else "",
                 platform=entry.platform,
                 user_id=str(payload.get("user_id", entry.channel_id)),
                 prompt=str(payload.get("text", payload.get("prompt", entry.payload))),

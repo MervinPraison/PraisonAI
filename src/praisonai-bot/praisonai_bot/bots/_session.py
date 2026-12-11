@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import json
 import logging
 import re
 import time
@@ -1087,6 +1088,56 @@ class BotSessionManager:
 
         return _restore
 
+    @staticmethod
+    def _freeze_authority(agent: Any, tool_policy: Optional[Any]) -> Optional[Dict[str, Any]]:
+        """Serialise the turn's admitted authority (Issue #7159).
+
+        Returns ``None`` (nothing frozen, legacy behaviour) when the policy is
+        not a core ``ToolPolicy`` (e.g. a custom ``filter_tools`` object).
+        """
+        try:
+            from praisonaiagents.gateway.protocols import AdmittedTurn, ToolPolicy
+        except ImportError:  # pragma: no cover - core predates Issue #7159
+            return None
+        if tool_policy is not None and not isinstance(tool_policy, ToolPolicy):
+            return None
+        name = getattr(agent, "name", "")
+        return AdmittedTurn(
+            agent=name if isinstance(name, str) else "", tool_policy=tool_policy
+        ).to_dict()
+
+    def _readmit_tool_policy(
+        self, journal_key: str, agent: Any, tool_policy: Optional[Any]
+    ) -> Optional[Any]:
+        """Return the tool policy frozen with ``journal_key`` at admission.
+
+        A redelivered/recovered entry runs under the scope it was admitted with,
+        not the live config (Issue #7159); drift is logged. Entries without a
+        frozen grant keep today's behaviour (the live ``tool_policy``).
+        """
+        getter = getattr(self._ingress_journal, "get_authority", None)
+        if not callable(getter):
+            return tool_policy
+        try:
+            from praisonaiagents.gateway.protocols import AdmittedTurn
+
+            grant = AdmittedTurn.from_dict(getter(journal_key))
+        except Exception as e:
+            logger.warning("Could not read frozen authority for %s: %s", journal_key, e)
+            return tool_policy
+        if grant is None:
+            return tool_policy
+        name = getattr(agent, "name", "")
+        if grant.tool_policy != tool_policy or (grant.agent and grant.agent != name):
+            logger.warning(
+                "Inbound turn %s re-admitted under the authority frozen at admission "
+                "(agent=%r); the live route now resolves differently. Send it as a "
+                "new message to apply the current gateway config.",
+                journal_key,
+                grant.agent,
+            )
+        return grant.tool_policy
+
     def _admission_context(self, user_id: str):
         """Return an async context manager admitting one inbound turn.
 
@@ -1209,6 +1260,11 @@ class BotSessionManager:
                 "user_name": user_name,
                 "correlation_id": cid,
             }
+            # Issue #7159: freeze the authority this turn is admitted under so a
+            # recovered redelivery re-applies it instead of the live config.
+            _authority = self._freeze_authority(agent, tool_policy)
+            if _authority is not None:
+                payload["authority"] = _authority
             journal_key = self._ingress_journal.receive(
                 platform=self._platform or "unknown",
                 account=account or "default",
@@ -1234,7 +1290,8 @@ class BotSessionManager:
                 except Exception as e:  # pragma: no cover — defensive
                     logger.debug("Failed to reset profile namespace: %s", e)
                 return ""
-                
+            tool_policy = self._readmit_tool_policy(journal_key, agent, tool_policy)
+
         # Resolve the routing context once so per_chat scope (Issue #2376)
         # keys the session and locks by the shared chat — not the sender —
         # for group/channel chats, while DMs and per_user stay sender-keyed.
@@ -1649,9 +1706,14 @@ class BotSessionManager:
                             # Skip DLQ for timeout exceptions to prevent infinite retry loops
                             if self._dlq is not None and not isinstance(exc, BotRunTimeout):
                                 try:
+                                    from ._dlq import enqueue_inbound
+
+                                    _frozen = self._freeze_authority(agent, tool_policy)
                                     await loop.run_in_executor(
                                         None,
-                                        lambda: self._dlq.enqueue(
+                                        lambda: enqueue_inbound(
+                                            self._dlq,
+                                            authority=json.dumps(_frozen) if _frozen else "",
                                             platform=self._platform,
                                             user_id=user_id,
                                             prompt=prompt,

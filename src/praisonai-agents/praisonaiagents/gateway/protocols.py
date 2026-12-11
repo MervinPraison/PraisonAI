@@ -2311,6 +2311,53 @@ class ToolPolicy:
         return [tool for tool in tools if self.is_tool_allowed(tool)]
 
 
+@dataclass(frozen=True)
+class AdmittedTurn:
+    """Authority frozen when an inbound turn was first admitted (Issue #7159).
+
+    Persisted with durable inbound entries (ingress journal, inbound DLQ) so a
+    recovered or replayed turn runs under the toolset scope it was admitted
+    with, not whatever a hot-reloaded gateway config resolves at replay time.
+
+    Attributes:
+        agent: Name of the agent the turn was routed to at admission.
+        tool_policy: The route's toolset scope at admission (``None`` = full).
+    """
+
+    agent: str = ""
+    tool_policy: Optional[ToolPolicy] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        """JSON-safe form for durable storage."""
+        policy = self.tool_policy
+        return {
+            "agent": self.agent,
+            "tool_policy": None if policy is None else {
+                "allow_tools": None if policy.allow_tools is None else sorted(policy.allow_tools),
+                "deny_tools": sorted(policy.deny_tools),
+                "deny_substrings": list(policy.deny_substrings),
+            },
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> Optional["AdmittedTurn"]:
+        """Rebuild a grant; ``None`` when absent or malformed (legacy entry)."""
+        if not isinstance(data, dict):
+            return None
+        raw = data.get("tool_policy")
+        if raw is not None and not isinstance(raw, dict):
+            return None
+        policy = None
+        if raw is not None:
+            allow = raw.get("allow_tools")
+            policy = ToolPolicy(
+                allow_tools=None if allow is None else {str(t) for t in allow},
+                deny_tools={str(t) for t in raw.get("deny_tools") or ()},
+                deny_substrings=[str(s) for s in raw.get("deny_substrings") or ()],
+            )
+        return cls(agent=str(data.get("agent") or ""), tool_policy=policy)
+
+
 # ---------------------------------------------------------------------------
 # Inbound route binding (Issue #2225)
 # ---------------------------------------------------------------------------
