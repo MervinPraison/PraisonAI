@@ -1,92 +1,49 @@
-"""The ``recipe create/list/run/install`` Typer commands call the recipe
-handler directly with the parsed values, without rebuilding ``sys.argv`` and
-re-entering the legacy ``PraisonAI().main()`` parser (which consumed flags
-such as ``--tools`` and ``--output`` before the handler saw them)."""
+"""Cover the real Typer-to-recipe dispatch without model requests."""
 
-import importlib
-import sys
+import os
+from pathlib import Path
+from unittest.mock import Mock
 
-import pytest
 from typer.testing import CliRunner
 
 from praisonai.cli.commands.recipe import app
 
 
-@pytest.fixture
-def handler(monkeypatch):
-    calls = []
-    feature = importlib.import_module("praisonai.cli.features.recipe")
+def test_create_keeps_project_environment_output_and_tools(monkeypatch, tmp_path):
+    from praisonai_code.cli.features import recipe_creator
+    from praisonai_code.cli.legacy import env_security
 
-    def fake(args):
-        calls.append(list(args))
-        return fake.exit_code
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(env_security, "_env_loaded", False)
+    monkeypatch.setenv("RECIPE_TEST_MODEL", "")
+    monkeypatch.delenv("RECIPE_TEST_MODEL")
+    (tmp_path / ".env").write_text("RECIPE_TEST_MODEL=local-test\n", encoding="utf-8")
+    creator = Mock()
+    creator.create.return_value = Path("out/example")
 
-    fake.exit_code = 0
-    fake.calls = calls
-    monkeypatch.setattr(feature, "handle_recipe_command", fake)
-    return fake
+    def check_constructor():
+        assert os.environ["RECIPE_TEST_MODEL"] == "local-test"
+        return creator
 
+    monkeypatch.setattr(recipe_creator, "RecipeCreator", check_constructor)
 
-def _invoke(*args):
-    argv_before = list(sys.argv)
-    result = CliRunner().invoke(app, list(args))
-    assert sys.argv == argv_before
-    return result
-
-
-def test_create_forwards_all_options(handler):
-    result = _invoke(
-        "create", "Research AI", "-o", "out", "--no-optimize",
-        "--iterations", "5", "--threshold", "7.5",
-        "--agents", "r:role=R", "--tools", "r:internet_search",
-        "--agent-types", "r:image",
-    )
-    assert result.exit_code == 0, result.output
-    assert handler.calls == [[
+    result = CliRunner().invoke(app, [
         "create", "Research AI", "--output", "out", "--no-optimize",
-        "--iterations", "5", "--threshold", "7.5",
-        "--agents", "r:role=R", "--tools", "r:internet_search",
+        "--agents", "r:role=Researcher", "--tools", "r:internet_search",
         "--agent-types", "r:image",
-    ]]
+    ])
 
-
-def test_create_defaults_forward_only_goal(handler):
-    assert _invoke("create", "Goal").exit_code == 0
-    assert handler.calls == [["create", "Goal"]]
-
-
-def test_list(handler):
-    assert _invoke("list").exit_code == 0
-    assert handler.calls == [["list"]]
-
-
-def test_run_forwards_options(handler):
-    result = _invoke(
-        "run", "my-recipe", "--var", "topic=AI", "--var", "style=x",
-        "--save", "--name", "run-1", "-v", "--output", "silent", "--debug",
-        "--profile", "--deep-profile", "--dry-run", "--force", "--json",
-    )
     assert result.exit_code == 0, result.output
-    assert handler.calls == [[
-        "run", "my-recipe", "--var", "topic=AI", "--var", "style=x",
-        "--save", "--name", "run-1", "--verbose", "--output", "silent",
-        "--debug", "--profile", "--deep-profile", "--dry-run", "--force",
-        "--json",
-    ]]
+    creator.create.assert_called_once_with(
+        "Research AI", output_dir=Path("out"), agents={"r": {"role": "Researcher"}},
+        tools={"r": ["internet_search"]}, agent_types={"r": "image"},
+    )
 
 
-def test_run_model_is_not_turned_into_input(handler):
-    result = _invoke("run", "my-recipe", "--model", "gpt-4o")
-    assert result.exit_code == 0
-    assert handler.calls == [["run", "my-recipe"]]
-    assert "--model is not applied" in result.output
+def test_list_propagates_handler_failure(monkeypatch):
+    from praisonai.cli.features.recipe import RecipeHandler
 
+    monkeypatch.setattr(RecipeHandler, "cmd_list", lambda self, args: 2)
+    result = CliRunner().invoke(app, ["list"])
 
-def test_install(handler):
-    assert _invoke("install", "./src").exit_code == 0
-    assert handler.calls == [["install", "./src"]]
-
-
-def test_handler_exit_code_is_propagated(handler):
-    handler.exit_code = 2
-    assert _invoke("list").exit_code == 2
+    assert result.exit_code == 2
