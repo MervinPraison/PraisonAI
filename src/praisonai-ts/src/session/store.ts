@@ -151,16 +151,23 @@ export class FileSessionStore implements ISessionStore {
         this.pendingSaves++;
         const saving = this.saveQueue.then(async () => {
             const fs = await import('fs').then(m => m.promises);
+            const { dirname, join, resolve } = await import('path');
+            const filePath = resolve(this.filePath);
+            const tempPath = join(dirname(filePath), `.praison-session-${randomUUID()}.tmp`);
             const data = JSON.stringify(Array.from(this.sessions.values()), null, 2);
             // Only this snapshot is clean; mutations during the write stay dirty.
             this.dirty = false;
-            const tempPath = `${this.filePath}.${randomUUID()}.tmp`;
+            let written = false;
             try {
                 await fs.writeFile(tempPath, data, { flag: 'wx', mode: 0o600 });
-                await fs.rename(tempPath, this.filePath);
+                written = true;
+                await fs.rename(tempPath, filePath);
             } catch (error) {
                 this.dirty = true;
-                await fs.rm(tempPath, { force: true }).catch(() => {});
+                // A failed exclusive open may have found a file owned by another save.
+                if (written || (error as NodeJS.ErrnoException).code !== 'EEXIST') {
+                    await fs.rm(tempPath, { force: true }).catch(() => {});
+                }
                 throw error;
             }
         });

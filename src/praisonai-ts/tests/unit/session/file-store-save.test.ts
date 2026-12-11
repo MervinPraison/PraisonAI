@@ -124,27 +124,47 @@ describe('FileSessionStore save ordering', () => {
         expect((await reloaded.list()).map(session => session.id)).toEqual([first.id, second.id]);
     });
 
-    it('keeps the last complete snapshot when a write stops after writing a prefix', async () => {
-        const store = new FileSessionStore(filePath);
+    it.each(['partial write', 'rename'] as const)(
+        'preserves the original snapshot and retries after a %s failure',
+        async failure => {
+            const store = new FileSessionStore(filePath);
+            const session = createStoredSession({ turn: 1 });
+            await store.set(session);
+            await store.save();
+
+            await store.set({ ...session, data: { turn: 2 } });
+            if (failure === 'partial write') {
+                const writeFile = fs.writeFile.bind(fs);
+                jest.spyOn(fs, 'writeFile').mockImplementationOnce(async path => {
+                    await writeFile(path, '[{"id":');
+                    throw new Error('save interrupted');
+                });
+            } else {
+                jest.spyOn(fs, 'rename').mockRejectedValueOnce(new Error('save interrupted'));
+            }
+            await expect(store.save()).rejects.toThrow('save interrupted');
+            expect(await fs.readdir(directory)).toEqual(['sessions.json']);
+
+            const reloaded = new FileSessionStore(filePath);
+            await reloaded.load();
+            expect((await reloaded.get(session.id))?.data).toEqual({ turn: 1 });
+            await store.close();
+            await reloaded.load();
+            expect((await reloaded.get(session.id))?.data).toEqual({ turn: 2 });
+        },
+    );
+
+    it('saves snapshots with a long valid target basename', async () => {
+        const longPath = join(directory, `${'a'.repeat(220)}.json`);
+        const store = new FileSessionStore(longPath);
         const session = createStoredSession({ turn: 1 });
         await store.set(session);
+
         await store.save();
 
-        await store.set({ ...session, data: { turn: 2 } });
-        const writeFile = fs.writeFile.bind(fs);
-        jest.spyOn(fs, 'writeFile').mockImplementationOnce(async path => {
-            await writeFile(path, '[{"id":');
-            throw new Error('disk full');
-        });
-        await expect(store.save()).rejects.toThrow('disk full');
-        expect(await fs.readdir(directory)).toEqual(['sessions.json']);
-
-        const reloaded = new FileSessionStore(filePath);
+        const reloaded = new FileSessionStore(longPath);
         await reloaded.load();
         expect((await reloaded.get(session.id))?.data).toEqual({ turn: 1 });
-        await store.close();
-        await reloaded.load();
-        expect((await reloaded.get(session.id))?.data).toEqual({ turn: 2 });
     });
 
     it('retries a failed save on close without poisoning later saves', async () => {
