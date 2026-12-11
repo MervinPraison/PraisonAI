@@ -8,6 +8,8 @@ import os
 import shutil
 import tempfile
 
+import pytest
+
 from praisonaiagents.snapshot import FileSnapshot, SnapshotInfo, FileDiff
 
 
@@ -409,3 +411,60 @@ class TestFileSnapshot:
         # Verify reverted
         with open(os.path.join(self.project_dir, "README.md"), "r") as f:
             assert f.read() == original
+
+
+@pytest.mark.parametrize("excluded_at", ["target", "current"])
+def test_restore_preserves_file_when_ignore_rules_change(tmp_path, excluded_at):
+    project = tmp_path / "project"
+    project.mkdir()
+    ignore = project / ".gitignore"
+    ignore.write_text("/artifact.bin\n" if excluded_at == "target" else "# managed\n")
+    artifact = project / "artifact.bin"
+    artifact.write_text("original contents")
+    visible = project / "visible.txt"
+    visible.write_text("original visible contents")
+    snapshot = FileSnapshot(str(project), snapshot_dir=str(tmp_path / "snapshots"))
+    target = snapshot.track().commit_hash
+
+    ignore.write_text("/artifact.bin\n" if excluded_at == "current" else "# managed\n")
+    artifact.write_text("local contents")
+    visible.write_text("updated visible contents")
+    snapshot.track()
+
+    assert snapshot.restore(target)
+    assert artifact.read_text() == "local contents"
+    assert visible.read_text() == "original visible contents"
+    assert ignore.read_text() == ("/artifact.bin\n" if excluded_at == "target" else "# managed\n")
+
+
+def test_agent_undo_preserves_excluded_files_and_restores_unicode_paths(tmp_path, tmp_path_factory, monkeypatch):
+    from praisonaiagents import Agent
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".gitignore").write_text("/build/\n")
+    artifact = tmp_path / "build" / "generated.bin"
+    artifact.parent.mkdir()
+    artifact.write_text("original local data")
+    source = tmp_path / "café.py"
+    source.write_text("before", encoding="utf-8")
+    agent = Agent(
+        name="restore",
+        autonomy={
+            "enabled": True,
+            "snapshot": True,
+            "track_changes": True,
+            "snapshot_dir": str(tmp_path_factory.mktemp("snapshots")),
+        },
+    )
+
+    async def edit(*args, **kwargs):
+        source.write_text("after", encoding="utf-8")
+        artifact.write_text("new local data")
+        return "<promise>DONE</promise>"
+
+    monkeypatch.setattr(agent, "achat", edit)
+    agent.run_autonomous("edit files", max_iterations=1, completion_promise="DONE")
+
+    assert agent.undo()
+    assert artifact.read_text() == "new local data"
+    assert source.read_text(encoding="utf-8") == "before"
