@@ -27,7 +27,7 @@ class TestAgent:
     def test_agent_with_llm_dict(self):
         """Test agent creation with LLM dictionary."""
         llm_config = {
-            'model': 'gpt-5-nano',
+            'model': 'gpt-6-luna',
             'api_key': 'test-key',
             'temperature': 0.7
         }
@@ -56,6 +56,7 @@ class TestAgent:
         assert agent.name == "Tool Agent"
         assert len(agent.tools) >= 1
     
+    @patch.object(LLM, '_supports_responses_api', lambda self: False)
     @patch('litellm.completion')
     def test_agent_execution(self, mock_completion, sample_agent_config):
         """Test agent task execution."""
@@ -210,10 +211,11 @@ class TestLLMIntegration:
     
     def test_llm_creation(self):
         """Test LLM creation with different providers."""
-        llm = LLM(model='gpt-5-nano', api_key='test-key')
-        assert llm.model == 'gpt-5-nano'
+        llm = LLM(model='gpt-6-luna', api_key='test-key')
+        assert llm.model == 'gpt-6-luna'
         assert llm.api_key == 'test-key'
     
+    @patch.object(LLM, '_supports_responses_api', lambda self: False)
     @patch('litellm.completion')
     def test_llm_chat(self, mock_completion):
         """Test LLM chat functionality."""
@@ -257,7 +259,7 @@ class TestLLMIntegration:
         
         mock_completion.side_effect = mock_completion_side_effect
         
-        llm = LLM(model='gpt-5-nano', api_key='test-key')
+        llm = LLM(model='gpt-6-luna', api_key='test-key')
         
         response = llm.get_response("Hello")
         assert response is not None

@@ -26,7 +26,7 @@ CASES = [
     ("base_url+dict overrides dict key", dict(llm={"model": "openai/m", "api_key": "own"}, base_url="http://x/v1", api_key="k"),
      ("openai/m", True, {"model": "openai/m", "api_key": "k", "base_url": "http://x/v1", "metrics": False, "max_iter": 20})),
     ("base_url only", dict(base_url="http://x/v1"),
-     ("gpt-4o-mini", True, {"model": "gpt-4o-mini", "base_url": "http://x/v1", "api_key": None, "auth": None, **OPTS})),
+     ("gpt-6-luna", True, {"model": "gpt-6-luna", "base_url": "http://x/v1", "api_key": None, "auth": None, **OPTS})),
     ("dict", dict(llm={"model": "openai/m", "temperature": 0.2}, api_key="k"),
      ("openai/m", True, {"model": "openai/m", "temperature": 0.2, "api_key": "k", "metrics": False, "max_iter": 20})),
     ("dict+retry", dict(llm={"model": "openai/m"}, retry={"max_retries": 4}),

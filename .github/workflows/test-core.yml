@@ -9,6 +9,7 @@ on:
       - 'src/praisonai-code/**'
       - 'src/praisonai-bot/**'
       - 'src/praisonai-train/**'
+      - 'src/aitrain/**'
       - 'src/praisonai-browser/**'
       - 'src/praisonai-mcp/**'
       - 'src/praisonai-sandbox/**'
@@ -40,7 +41,7 @@ env:
   PRAISONAI_TEST_TIER: main
   OPENAI_API_KEY: 'sk-test-key-for-github-actions-testing-only-not-real'
   OPENAI_API_BASE: 'https://api.openai.com/v1'
-  OPENAI_MODEL_NAME: gpt-4o-mini
+  OPENAI_MODEL_NAME: gpt-6-luna
   # litellm reads this at import and, without it, downloads its model-price
   # table from raw.githubusercontent.com before a single test runs -- which
   # made the suite depend on that host being reachable. It has to be set in
@@ -213,6 +214,11 @@ jobs:
           exit 1
         fi
         python -m pytest "${TESTS[@]}" "${PYTEST_ARGS[@]}"
+
+    - name: Verify the aitrain CLI alias
+      if: matrix.shard == 'train'
+      working-directory: src/aitrain
+      run: python -m pytest tests/ -q
 
   test-core-integration:
     name: test-core-integration

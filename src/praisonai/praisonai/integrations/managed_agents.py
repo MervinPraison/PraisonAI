@@ -1150,14 +1150,21 @@ def ManagedAgent(
             )
         from .managed_local import LocalManagedAgent
         return LocalManagedAgent(provider=provider, **kwargs)
-    
+
+    # Anything else registered as a managed backend (including
+    # ``praisonai.managed_backends`` entry-point plugins) resolves exactly as
+    # ``HostedAgent(provider=...)`` does, so the legacy alias never diverges.
+    from .backend_registry import get_backend_registry
+    if get_backend_registry().has(provider):
+        from .hosted_agent import HostedAgent
+        return HostedAgent(provider=provider, **kwargs)
+
     # Unknown provider
-    else:
-        raise ValueError(
-            f"Unknown provider '{provider}'. "
-            f"Supported: 'anthropic' for hosted runtime, "
-            f"or use LocalAgent(config=LocalAgentConfig(model='your-model')) for local execution."
-        )
+    raise ValueError(
+        f"Unknown provider '{provider}'. "
+        f"Supported: 'anthropic' for hosted runtime, "
+        f"or use LocalAgent(config=LocalAgentConfig(model='your-model')) for local execution."
+    )
 
 
 # ── Backward-compatible aliases ──

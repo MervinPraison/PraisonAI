@@ -142,7 +142,7 @@ async fn main() {
     match Agent::new()
         .name("assistant")
         .instructions("You are a helpful assistant. Be concise.")
-        .model("gpt-4o-mini")
+        .model("gpt-6-luna")
         .build()
     {
         Ok(agent) => {
@@ -191,7 +191,7 @@ async fn main() {
     match Agent::new()
         .name("calculator_agent")
         .instructions("You are a calculator assistant. Use the calculator tool to perform math operations. Always use the tool for calculations.")
-        .model("gpt-4o-mini")
+        .model("gpt-6-luna")
         .tool(CalculatorTool)
         .build()
     {
@@ -286,13 +286,13 @@ async fn main() {
     let researcher = Agent::new()
         .name("researcher")
         .instructions("You are a researcher. Provide brief factual information.")
-        .model("gpt-4o-mini")
+        .model("gpt-6-luna")
         .build();
 
     let writer = Agent::new()
         .name("writer")
         .instructions("You are a writer. Take the research and write a brief summary.")
-        .model("gpt-4o-mini")
+        .model("gpt-6-luna")
         .build();
 
     match (researcher, writer) {
@@ -342,7 +342,7 @@ async fn main() {
     match Agent::new()
         .name("memory_agent")
         .instructions("You are a helpful assistant with memory.")
-        .model("gpt-4o-mini")
+        .model("gpt-6-luna")
         .build()
     {
         Ok(agent) => {

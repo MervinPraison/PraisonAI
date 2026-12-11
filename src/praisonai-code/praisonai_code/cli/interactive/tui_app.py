@@ -91,7 +91,7 @@ DEFAULT_COLORS = ColorScheme()
 class TUIConfig:
     """Configuration for the TUI application."""
     # Model settings
-    model: str = "gpt-4o-mini"
+    model: str = "gpt-6-luna"
     
     # Display settings
     show_logo: bool = True
@@ -503,7 +503,7 @@ Available Commands:
 
 
 def start_tui(
-    model: str = "gpt-4o-mini",
+    model: str = "gpt-6-luna",
     show_logo: bool = True,
     compact: bool = False,
     **kwargs

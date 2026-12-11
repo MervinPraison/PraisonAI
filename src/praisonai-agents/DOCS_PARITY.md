@@ -33,7 +33,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Code Execution | 2 | 14 | 5052 |
 | ✅ Conditions | 1 | 3 | 1386 |
 | ✅ Configuration | 3 | 8 | 3440 |
-| ✅ Context Management | 16 | 37 | 15059 |
+| ✅ Context Management | 16 | 37 | 15061 |
 | ✅ Deep Research | 8 | 2 | 591 |
 | ✅ Display | 6 | 3 | 848 |
 | ✅ Embeddings | 6 | 23 | 2078 |
@@ -49,7 +49,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Hooks | 2 | 9 | 5389 |
 | ✅ Image | 1 | 11 | 1614 |
 | ✅ Knowledge | 4 | 17 | 5494 |
-| ✅ LLM | 3 | 19 | 7307 |
+| ✅ LLM | 3 | 19 | 7309 |
 | ✅ Loops | 4 | 5 | 1600 |
 | ✅ MCP | 1 | 68 | 17308 |
 | ✅ Memory | 6 | 17 | 6786 |
@@ -71,7 +71,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Sandbox | 5 | 7 | 3719 |
 | ✅ Security | 1 | 3 | 3794 |
 | ✅ Sessions | 4 | 20 | 8630 |
-| ✅ Skills | 6 | 15 | 5881 |
+| ✅ Skills | 6 | 15 | 5994 |
 | ✅ Tasks | 2 | 10 | 3595 |
 | ✅ Telemetry | 1 | 2 | 681 |
 | ✅ Templates | 1 | 8 | 1803 |

@@ -5,6 +5,7 @@
 
 import { CostTracker, createCostTracker, MODEL_PRICING, formatCost } from '../features/cost-tracker';
 import { printPlainHelp } from '../output/help';
+import { FALLBACK_DEFAULT_MODEL } from '../../llm/default-model';
 
 let tracker: CostTracker | null = null;
 
@@ -58,7 +59,7 @@ async function handleSummary(isJson: boolean): Promise<void> {
 }
 
 async function handleAdd(args: string[], options: Record<string, unknown>, isJson: boolean): Promise<void> {
-  const model = args[0] || 'gpt-4o-mini';
+  const model = args[0] || FALLBACK_DEFAULT_MODEL;
   const inputTokens = parseInt(args[1] || '0');
   const outputTokens = parseInt(args[2] || '0');
 

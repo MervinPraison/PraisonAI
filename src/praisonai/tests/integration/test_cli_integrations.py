@@ -129,7 +129,7 @@ class TestGeminiCLIIntegrationReal:
         
         # Test default model configuration
         default_integration = GeminiCLIIntegration()
-        expected_default = os.environ.get("PRAISONAI_GEMINI_MODEL", "gemini-2.5-flash-lite")
+        expected_default = os.environ.get("PRAISONAI_GEMINI_MODEL", "gemini-3.5-flash-lite")
         assert default_integration.model == expected_default
         print(f"🔧 Gemini default model: {default_integration.model}")
     

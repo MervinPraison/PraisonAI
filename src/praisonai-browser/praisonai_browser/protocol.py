@@ -59,7 +59,7 @@ class StartSessionMessage(WSMessage):
     """Start a new automation session."""
     type: str = "start_session"
     goal: str = ""
-    model: str = "gpt-4o-mini"
+    model: str = "gpt-6-luna"
 
 
 @dataclass

@@ -18,7 +18,7 @@ class TestHeadlessConfig:
         from praisonai.cli.features.interactive_core_headless import HeadlessConfig
         
         config = HeadlessConfig()
-        assert config.model == "gpt-4o-mini"
+        assert config.model == "gpt-6-luna"
         assert config.approval_mode == "auto"
         assert config.enable_acp is True
         assert config.enable_lsp is True
@@ -59,7 +59,7 @@ class TestAgentConfig:
         config = AgentConfig()
         assert config.name == "HeadlessAgent"
         assert config.role == "assistant"
-        assert config.llm == "gpt-4o-mini"
+        assert config.llm == "gpt-6-luna"
     
     def test_custom_values(self):
         """Test custom agent config values."""

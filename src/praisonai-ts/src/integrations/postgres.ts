@@ -4,6 +4,8 @@
  * Provides NL->SQL capabilities for querying PostgreSQL databases.
  */
 
+import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
+
 export interface PostgresConfig {
   /** Database connection URL */
   connectionUrl: string;
@@ -313,7 +315,7 @@ export class NLPostgresClient {
    * Query the database using natural language.
    */
   async query(naturalLanguageQuery: string, options?: { model?: string }): Promise<NLQueryResult> {
-    const model = options?.model || 'gpt-4o-mini';
+    const model = options?.model || FALLBACK_DEFAULT_MODEL;
     
     // Generate SQL from natural language
     const { generateText } = await import('../ai/generate-text');
@@ -362,7 +364,7 @@ SQL:`;
    * Chat with the database (conversational interface).
    */
   async chat(message: string, options?: { model?: string; history?: Array<{ role: string; content: string }> }): Promise<string> {
-    const model = options?.model || 'gpt-4o-mini';
+    const model = options?.model || FALLBACK_DEFAULT_MODEL;
     const history = options?.history || [];
     
     const { generateText } = await import('../ai/generate-text');

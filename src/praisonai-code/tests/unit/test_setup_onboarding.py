@@ -99,9 +99,8 @@ def test_provider_menu_shape():
 def test_provider_defaults_use_current_models():
     defaults = SetupHandler()._provider_defaults()
     # Dated models must be gone; current strong defaults in place.
-    assert defaults["anthropic"][2] != "claude-3-5-sonnet-latest"
-    assert "claude" in defaults["anthropic"][2].lower()
-    assert defaults["google"][2] != "gemini-1.5-flash"
+    assert defaults["anthropic"][2] == "claude-sonnet-5-5"
+    assert defaults["google"][2] == "gemini-3.8-flash"
 
 
 def test_smoke_test_skipped_without_model():

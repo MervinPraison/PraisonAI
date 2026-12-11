@@ -12,6 +12,7 @@ import { outputJson, formatSuccess, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
 import { ERROR_CODES } from '../output/errors';
 import { printCommandHelp } from '../output/help';
+import { FALLBACK_DEFAULT_MODEL } from '../../llm/default-model';
 
 export interface LLMOptions {
   verbose?: boolean;
@@ -199,9 +200,9 @@ async function testCommand(args: string[], options: LLMOptions, outputFormat: st
 
     // Determine test model based on provider
     const testModels: Record<string, string> = {
-      openai: 'gpt-4o-mini',
-      anthropic: 'claude-3-haiku-20240307',
-      google: 'gemini-1.5-flash',
+      openai: FALLBACK_DEFAULT_MODEL,
+      anthropic: 'claude-haiku-4-5-20251001',
+      google: 'gemini-3.5-flash-lite',
       groq: 'llama-3.1-8b-instant',
       mistral: 'mistral-small-latest',
       cohere: 'command-light',
@@ -373,7 +374,7 @@ async function runCommand(args: string[], options: LLMOptions, outputFormat: str
     return;
   }
 
-  const modelString = options.model || 'openai/gpt-4o-mini';
+  const modelString = options.model || `openai/${FALLBACK_DEFAULT_MODEL}`;
 
   try {
     const { createAISDKBackend } = await import('../../llm/providers/ai-sdk');
@@ -467,9 +468,9 @@ async function modelsCommand(args: string[], options: LLMOptions, outputFormat: 
 
     // Common models per provider (not exhaustive)
     const commonModels: Record<string, string[]> = {
-      openai: ['gpt-4o', 'gpt-4o-mini', 'gpt-4-turbo', 'gpt-3.5-turbo', 'o1', 'o1-mini'],
-      anthropic: ['claude-3-5-sonnet-latest', 'claude-3-5-haiku-latest', 'claude-3-opus-latest'],
-      google: ['gemini-2.0-flash', 'gemini-1.5-pro', 'gemini-1.5-flash'],
+      openai: ['gpt-6-luna', 'gpt-4o', 'gpt-4o-mini', 'gpt-4-turbo', 'gpt-3.5-turbo', 'o1', 'o1-mini'],
+      anthropic: ['claude-sonnet-5-5', 'claude-haiku-4-5-20251001', 'claude-opus-5-5'],
+      google: ['gemini-3.8-flash', 'gemini-3.5-flash-lite'],
       groq: ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant', 'mixtral-8x7b-32768'],
       mistral: ['mistral-large-latest', 'mistral-small-latest', 'codestral-latest'],
       cohere: ['command-r-plus', 'command-r', 'command-light'],
@@ -528,7 +529,7 @@ async function configCommand(args: string[], options: LLMOptions, outputFormat: 
       defaults: SAFE_DEFAULTS,
       aliases: PROVIDER_ALIASES,
       environment: envConfig,
-      model: options.model || 'openai/gpt-4o-mini',
+      model: options.model || `openai/${FALLBACK_DEFAULT_MODEL}`,
       timeout: options.timeout || SAFE_DEFAULTS.timeout,
     };
 
@@ -571,7 +572,7 @@ async function traceCommand(args: string[], options: LLMOptions, outputFormat: s
   try {
     const { createAISDKBackend, createAttributionMiddleware } = await import('../../llm/providers/ai-sdk');
 
-    const modelString = options.model || 'openai/gpt-4o-mini';
+    const modelString = options.model || `openai/${FALLBACK_DEFAULT_MODEL}`;
 
     // Generate demo attribution context
     const attribution = {
@@ -640,7 +641,7 @@ async function traceCommand(args: string[], options: LLMOptions, outputFormat: s
  */
 async function toolsCommand(args: string[], options: LLMOptions, outputFormat: string): Promise<void> {
   try {
-    const modelString = options.model || 'openai/gpt-4o-mini';
+    const modelString = options.model || `openai/${FALLBACK_DEFAULT_MODEL}`;
 
     if (outputFormat !== 'json') {
       await pretty.heading('Tool Calling Demo');
@@ -691,7 +692,7 @@ async function toolsCommand(args: string[], options: LLMOptions, outputFormat: s
  */
 async function jsonCommand(args: string[], options: LLMOptions, outputFormat: string): Promise<void> {
   try {
-    const modelString = options.model || 'openai/gpt-4o-mini';
+    const modelString = options.model || `openai/${FALLBACK_DEFAULT_MODEL}`;
 
     if (outputFormat !== 'json') {
       await pretty.heading('Structured Output (JSON) Demo');

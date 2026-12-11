@@ -81,6 +81,7 @@ from ..gateway.unicode_utils import safe_log_message
 from ..gateway.pairing import PairingStore
 
 logger = logging.getLogger(__name__)
+_MAX_SENT_MESSAGES = 1_024
 
 
 class TelegramBot(ChatCommandMixin, MessageHookMixin):
@@ -222,6 +223,8 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
         )
         self._interactive_registry = create_registry(store=self._callback_store)
         self._register_interactive_handlers()
+        # Telegram can omit the body of a replied-to message.
+        self._sent_messages: Dict[tuple[str, str], str] = {}
         self._bot_context: Optional[BotContext] = None
         
         # Audio capabilities (set by BotCapabilities)
@@ -1743,7 +1746,8 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                 "reply_to": reply_to or "",
             }
         )
-        
+        self._record_sent(kwargs["chat_id"], getattr(sent, "message_id", None), text)
+
         return BotMessage(
             message_id=str(sent.message_id),
             content=text,
@@ -1776,7 +1780,7 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
             # Use retry wrapper for reliable delivery
             # Create a lambda that captures kwargs properly
             send_kwargs = dict(kwargs)  # Copy to avoid closure issues
-            await deliver_with_retry(
+            sent = await deliver_with_retry(
                 lambda: self._application.bot.send_message(**send_kwargs),
                 policy=self._outbound_backoff,
                 platform="telegram",
@@ -1787,6 +1791,7 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                     "reply_to": str(reply_to) if reply_to else "",
                 }
             )
+            self._record_sent(chat_id, getattr(sent, "message_id", None), text)
         else:
             chunks = chunk_message(
                 text,
@@ -1805,7 +1810,7 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                 
                 # Use retry wrapper for each chunk
                 send_kwargs = dict(kwargs)  # Copy to avoid closure issues
-                await deliver_with_retry(
+                sent = await deliver_with_retry(
                     lambda: self._application.bot.send_message(**send_kwargs),
                     policy=self._outbound_backoff,
                     platform="telegram",
@@ -1816,7 +1821,18 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                         "reply_to": str(reply_to) if reply_to and i == 0 else "",
                     }
                 )
-    
+                self._record_sent(chat_id, getattr(sent, "message_id", None), chunk)
+
+    def _record_sent(self, chat_id: int, message_id: Optional[int], text: str) -> None:
+        messages = getattr(self, "_sent_messages", None)
+        if messages is None or not message_id or not text:
+            return
+        key = (str(chat_id), str(message_id))
+        messages.pop(key, None)
+        messages[key] = text
+        if len(messages) > _MAX_SENT_MESSAGES:
+            del messages[next(iter(messages))]
+
     @staticmethod
     def _remove_inbound_media(paths: List[str]) -> None:
         """Remove per-turn cached inbound media temp files (best effort).
@@ -2181,11 +2197,13 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
         
         text = content if isinstance(content, str) else str(content)
         
+        chat_id, telegram_message_id = int(channel_id), int(message_id)
         await self._application.bot.edit_message_text(
-            chat_id=int(channel_id),
-            message_id=int(message_id),
+            chat_id=chat_id,
+            message_id=telegram_message_id,
             text=text,
         )
+        self._record_sent(chat_id, telegram_message_id, text)
         
         return BotMessage(
             message_id=message_id,
@@ -2589,6 +2607,7 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                     ]
                 )
             message = await self._application.bot.send_message(**send_kwargs)
+            self._record_sent(send_kwargs["chat_id"], message.message_id, rendered.get("text") or "")
             return str(message.message_id)
         except Exception as e:
             logger.error(f"Failed to render presentation: {e}")
@@ -2604,8 +2623,10 @@ def _resolve_quoted_ref(update, bot: "TelegramBot") -> Optional["QuotedRef"]:
 
     Telegram carries the referenced message on ``reply_to_message`` including
     its text/caption (and, on newer clients, an explicit ``quote`` of the
-    selected span) for both peer *and* bot messages — so the referent can be
-    resolved directly on the inbound path with no separate sent-message store.
+    selected span) for both peer *and* bot messages, so the referent is
+    resolved directly from the inbound update first. When the update carries
+    only the id (e.g. the bot's own rich message has no echoed text), the
+    bot's sent-message index (Issue #7164) is consulted as a fallback.
     Best-effort: any missing field or error yields ``None`` (degrades to
     today's context-blind behaviour, never drops the turn). Quoted content is
     returned as context only; callers render it as a quoted block, never as a
@@ -2620,17 +2641,20 @@ def _resolve_quoted_ref(update, bot: "TelegramBot") -> Optional["QuotedRef"]:
         quoted_text = getattr(quote, "text", "") if quote else ""
         if not quoted_text and replied is not None:
             quoted_text = getattr(replied, "text", "") or getattr(replied, "caption", "") or ""
-        if not quoted_text:
-            return None
-
+        ref_id = str(getattr(replied, "message_id", "") or "")
+        author_id = getattr(getattr(replied, "from_user", None), "id", None)
+        bot_id = getattr(getattr(bot, "_bot_user", None), "user_id", None)
         author = "user"
-        ref_id = ""
-        if replied is not None:
-            ref_id = str(getattr(replied, "message_id", "") or "")
-            from_user = getattr(replied, "from_user", None)
-            bot_id = bot._bot_user.user_id if bot._bot_user else None
-            if from_user is not None and bot_id and str(from_user.id) == str(bot_id):
-                author = "bot"
+        if author_id is not None and bot_id and str(author_id) == str(bot_id):
+            author = "bot"
+        if not quoted_text:
+            if author_id is not None and bot_id and author != "bot":
+                return None
+            chat_id = getattr(getattr(update.message, "chat", None), "id", None)
+            quoted_text = getattr(bot, "_sent_messages", {}).get((str(chat_id), ref_id))
+            if not quoted_text:
+                return None
+            author = "bot"
         return QuotedRef(message_id=ref_id, text=quoted_text, author=author)
     except Exception:  # pragma: no cover — defensive
         return None

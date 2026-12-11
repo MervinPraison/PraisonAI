@@ -12,13 +12,14 @@ import sys
 class TestTrainingGrader:
     """Tests for TrainingGrader class."""
     
-    def test_create_grader_default(self):
+    def test_create_grader_default(self, monkeypatch):
         """Test creating grader with defaults."""
+        monkeypatch.delenv("OPENAI_MODEL_NAME", raising=False)
         from praisonai_train.train.agents.grader import TrainingGrader
         
         grader = TrainingGrader()
         
-        assert grader.model == "gpt-4o-mini"
+        assert grader.model == "gpt-6-luna"
     
     def test_create_grader_custom_model(self):
         """Test creating grader with custom model."""

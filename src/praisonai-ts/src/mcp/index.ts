@@ -31,6 +31,7 @@
 
 import { randomUUID } from '../utils/uuid';
 import type { Request } from '@modelcontextprotocol/sdk/types.js';
+import { listAllTools } from '../utils/mcp-pagination';
 
 /**
  * MCP Transport types
@@ -134,6 +135,7 @@ export class MCPClient {
     private config: Required<MCPClientConfig>;
     private session: MCPSession;
     private transport: any = null;
+    private connecting?: Promise<void>;
     private disconnectGeneration = 0;
 
     constructor(config: MCPClientConfig = {}) {
@@ -164,6 +166,16 @@ export class MCPClient {
      */
     async connect(): Promise<void> {
         if (this.session.connected) return;
+        if (!this.connecting) {
+            const attempt = this.openConnection().finally(() => {
+                if (this.connecting === attempt) this.connecting = undefined;
+            });
+            this.connecting = attempt;
+        }
+        return this.connecting;
+    }
+
+    private async openConnection(): Promise<void> {
         const generation = this.disconnectGeneration;
 
         if (this.config.verbose) {
@@ -180,44 +192,39 @@ export class MCPClient {
                     await this.connectHttp();
                     break;
                 case 'websocket':
-                    await this.connectWebSocket();
+                    await this.connectWebSocket(generation);
                     break;
                 default:
                     throw new Error(`Unsupported transport: ${this.config.transport}`);
             }
 
-            if (generation !== this.disconnectGeneration) {
+            const transport = this.transport;
+            if (!transport || generation !== this.disconnectGeneration) {
                 throw new Error('MCP connection disconnected during initialization');
             }
 
-            // Initialize session
-            if (this.transport.type === 'stdio') {
-                const stdioClient = this.transport.client;
-                // The SDK negotiates and sends notifications/initialized itself.
-                try {
-                    await this.discoverTools();
-                } catch (error) {
-                    this.session.tools = [];
-                    const { ErrorCode } = await import('@modelcontextprotocol/sdk/types.js');
-                    if ((error as { code?: number })?.code === ErrorCode.RequestTimeout) {
-                        await stdioClient.close();
-                        throw error;
-                    }
-                    // Servers without tool support may still provide resources/prompts.
-                }
-                if (!stdioClient.transport) {
-                    throw new Error('MCP stdio connection closed during initialization');
-                }
-            } else {
-                await this.initialize();
+            const stdio = transport.type === 'stdio';
+            // The SDK negotiates and sends notifications/initialized itself for stdio.
+            const serverInfo = stdio ? transport.client.getServerVersion() : await this.initialize(transport);
+            const tools = await this.discoverTools(transport, stdio);
+            if (generation !== this.disconnectGeneration || this.transport !== transport) {
+                throw new Error('MCP connection disconnected during initialization');
             }
+            if (stdio && !transport.client.transport) {
+                throw new Error('MCP stdio connection closed during initialization');
+            }
+            this.session.serverInfo = serverInfo;
+            this.session.tools = tools;
             this.session.connected = true;
 
             if (this.config.verbose) {
                 console.log(`[MCP] Connected to ${this.session.serverInfo?.name ?? 'server'}`);
             }
         } catch (error) {
-            this.session.connected = false;
+            if (generation !== this.disconnectGeneration) {
+                throw new Error('MCP connection disconnected during initialization');
+            }
+            if (this.transport) await this.disconnect();
             throw error;
         }
     }
@@ -272,7 +279,6 @@ export class MCPClient {
             }
             throw error;
         }
-        this.session.serverInfo = client.getServerVersion();
     }
 
     /**
@@ -283,12 +289,15 @@ export class MCPClient {
             throw new Error('Server URL is required for HTTP transport');
         }
 
+        const controller = new AbortController();
         this.transport = {
             type: 'http',
             baseUrl: this.config.serverUrl,
+            close: () => controller.abort(),
             send: async (method: string, params?: any) => {
                 const response = await fetch(`${this.config.serverUrl}/mcp`, {
                     method: 'POST',
+                    signal: controller.signal,
                     headers: {
                         'Content-Type': 'application/json',
                         ...(this.config.apiKey ? { 'Authorization': `Bearer ${this.config.apiKey}` } : {}),
@@ -313,7 +322,7 @@ export class MCPClient {
     /**
      * Connect via WebSocket
      */
-    private async connectWebSocket(): Promise<void> {
+    private async connectWebSocket(generation: number): Promise<void> {
         if (!this.config.serverUrl) {
             throw new Error('Server URL is required for WebSocket transport');
         }
@@ -324,16 +333,19 @@ export class MCPClient {
         if (!wsModule) {
             throw new Error('WebSocket transport requires ws package. Run: npm install ws');
         }
+        if (generation !== this.disconnectGeneration) {
+            throw new Error('MCP connection disconnected during initialization');
+        }
         const WebSocket = wsModule.default;
 
         const ws = new WebSocket(this.config.serverUrl);
 
-        await new Promise<void>((resolve, reject) => {
-            ws.on('open', () => resolve());
-            ws.on('error', (err: Error) => reject(err));
-        });
-
         const pendingRequests = new Map<string, { resolve: Function; reject: Function }>();
+        const rejectPending = () => {
+            const error = new Error('WebSocket connection closed');
+            for (const { reject } of pendingRequests.values()) reject(error);
+            pendingRequests.clear();
+        };
 
         ws.on('message', (data: Buffer | string) => {
             const message = JSON.parse(data.toString());
@@ -351,6 +363,10 @@ export class MCPClient {
         this.transport = {
             type: 'websocket',
             ws,
+            close: () => {
+                rejectPending();
+                ws.close();
+            },
             send: (method: string, params?: any) => new Promise((resolve, reject) => {
                 const id = randomUUID();
                 pendingRequests.set(id, { resolve, reject });
@@ -362,12 +378,24 @@ export class MCPClient {
                 }));
             }),
         };
+        await new Promise<void>((resolve, reject) => {
+            ws.once('open', resolve);
+            ws.on('error', reject);
+            ws.on('close', () => {
+                rejectPending();
+                if (this.transport?.ws === ws) {
+                    this.transport = null;
+                    this.session.connected = false;
+                }
+                reject(new Error('WebSocket connection closed'));
+            });
+        });
     }
 
     /**
      * Initialize MCP session
      */
-    private async initialize(): Promise<void> {
+    private async initialize(transport: MCPClient['transport']): Promise<MCPSession['serverInfo']> {
         // Initialize protocol
         const initResult = await this.rpc('initialize', {
             protocolVersion: '2024-11-05',
@@ -380,43 +408,43 @@ export class MCPClient {
                 name: 'praisonai-ts',
                 version: '1.0.0',
             },
-        });
-
-        this.session.serverInfo = initResult.serverInfo;
+        }, transport);
 
         // Notify initialized
-        await this.rpc('notifications/initialized', {});
-
-        // List available tools
-        await this.refreshTools();
+        await this.rpc('notifications/initialized', {}, transport);
+        return initResult.serverInfo;
     }
 
     /**
      * Send RPC request
      */
-    private async rpc(method: string, params?: any): Promise<any> {
-        if (!this.transport) {
+    private async rpc(method: string, params?: any, transport = this.transport): Promise<any> {
+        if (!transport) {
             throw new Error('Not connected');
         }
 
-        return this.transport.send(method, params);
+        return transport.send(method, params);
     }
 
-    private async discoverTools(): Promise<void> {
-        const result = await this.rpc('tools/list', {});
-        this.session.tools = result.tools ?? [];
+    private async discoverTools(transport: MCPClient['transport'], throwOnInitialTimeout = false): Promise<MCPTool[]> {
+        const page = await this.rpc('tools/list', {}, transport).catch(async error => {
+            if (throwOnInitialTimeout) {
+                const { ErrorCode } = await import('@modelcontextprotocol/sdk/types.js');
+                if (error?.code === ErrorCode.RequestTimeout) throw error;
+            }
+            // A server without tools may still provide resources or prompts.
+            return { tools: [] };
+        });
+        return listAllTools<MCPTool>(page, cursor => this.rpc('tools/list', { cursor }, transport));
     }
 
     /**
      * Refresh tools list from server
      */
     async refreshTools(): Promise<void> {
-        try {
-            await this.discoverTools();
-        } catch {
-            // Server may not support tools
-            this.session.tools = [];
-        }
+        const transport = this.transport;
+        const tools = await this.discoverTools(transport);
+        if (this.transport === transport) this.session.tools = tools;
     }
 
     /**
@@ -469,14 +497,11 @@ export class MCPClient {
      */
     async disconnect(): Promise<void> {
         this.disconnectGeneration++;
+        this.connecting = undefined;
         const transport = this.transport;
         this.transport = null;
         this.session.connected = false;
-        if (transport?.type === 'stdio') {
-            await transport.close();
-        } else if (transport?.type === 'websocket' && transport.ws) {
-            transport.ws.close();
-        }
+        await transport?.close();
     }
 
     /**

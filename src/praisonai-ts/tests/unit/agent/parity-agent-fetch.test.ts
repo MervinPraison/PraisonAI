@@ -31,8 +31,21 @@ const fakeFetch = jest.fn(async (_url: any, init: any) => {
   });
 }) as unknown as typeof fetch;
 
+const savedEnv: Record<string, string | undefined> = {};
+
 beforeEach(() => {
+  for (const key of ['OPENAI_MODEL_NAME', 'PRAISONAI_MODEL']) {
+    savedEnv[key] = process.env[key];
+    delete process.env[key];
+  }
   bodies.length = 0;
+});
+
+afterEach(() => {
+  for (const key of ['OPENAI_MODEL_NAME', 'PRAISONAI_MODEL']) {
+    if (savedEnv[key] === undefined) delete process.env[key];
+    else process.env[key] = savedEnv[key];
+  }
 });
 
 describe('OpenAI-compatible request body extras', () => {
@@ -55,17 +68,23 @@ describe('OpenAI-compatible request body extras', () => {
     expect(bodies[1].seed).toBeUndefined();
   });
 
-  it('sends nothing extra when reasoningEffort is "off" and no seed is given', async () => {
+  it('sends reasoning_effort: "none" on default gpt-6-luna (and nothing extra on legacy models) when reasoningEffort is "off" and no seed is given', async () => {
     const agent = new Agent({ instructions: 'x', verbose: false, stream: false, fetch: fakeFetch, reasoningEffort: 'off' });
     await agent.chat('hi');
-    expect(bodies[0].reasoning_effort).toBeUndefined();
+    expect(bodies[0].reasoning_effort).toBe('none');
     expect(bodies[0].seed).toBeUndefined();
     expect(bodies[0].max_tokens).toBeUndefined();
+
+    const legacy = new Agent({ instructions: 'x', llm: 'gpt-4o-mini', verbose: false, stream: false, fetch: fakeFetch, reasoningEffort: 'off' });
+    await legacy.chat('hi');
+    expect(bodies[1].reasoning_effort).toBeUndefined();
+    expect(bodies[1].seed).toBeUndefined();
+    expect(bodies[1].max_tokens).toBeUndefined();
   });
 
   it('leaves the request untouched when no extras apply (the wrapper is a pass-through)', async () => {
     const agent = new Agent({ instructions: 'x', verbose: false, stream: false, fetch: fakeFetch });
     await agent.chat('hi');
-    expect(Object.keys(bodies[0]).sort()).toEqual(['messages', 'model', 'temperature']);
+    expect(Object.keys(bodies[0]).sort()).toEqual(['messages', 'model']);
   });
 });

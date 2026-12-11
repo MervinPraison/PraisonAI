@@ -41,7 +41,7 @@ class UIStateModel:
     workspace: str = ""
     
     # Model/config
-    model: str = "gpt-4o-mini"
+    model: str = "gpt-6-luna"
     
     # Chat history
     messages: List[Dict[str, Any]] = field(default_factory=list)
@@ -506,7 +506,7 @@ class SimulationRunner:
     Script format (YAML):
     ```yaml
     session_id: test-session
-    model: gpt-4o-mini
+    model: gpt-6-luna
     steps:
       - action: submit
         args:
@@ -609,7 +609,7 @@ class SimulationRunner:
                 raise TimeoutError(f"Wait condition '{condition}' timed out")
         
         elif action == "model":
-            model = args.get("model", "gpt-4o-mini")
+            model = args.get("model", "gpt-6-luna")
             self.orchestrator.set_model(model)
         
         elif action == "snapshot":

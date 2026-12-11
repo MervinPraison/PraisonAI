@@ -7,6 +7,7 @@ It automatically handles agent creation, task setup, and execution flow.
 
 from .agents import AgentManager
 from ..agent.agent import Agent
+from ..llm.model_providers import DEFAULT_MODEL
 from ..task.task import Task
 from typing import List, Any, Optional, Dict, Tuple, Union
 import logging
@@ -122,7 +123,7 @@ class AutoAgents(AgentManager):
         self.self_reflect = self_reflect
         self.max_reflect = max_reflect
         self.min_reflect = min_reflect
-        self.llm = llm or os.getenv('OPENAI_MODEL_NAME', 'gpt-4o-mini')
+        self.llm = llm or os.getenv('OPENAI_MODEL_NAME', DEFAULT_MODEL)
         self.code_execution_mode = code_execution_mode
         self.embedder_config = embedder_config
         self.knowledge_sources = knowledge_sources

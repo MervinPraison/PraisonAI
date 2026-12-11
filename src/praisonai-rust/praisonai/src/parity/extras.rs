@@ -277,7 +277,7 @@ impl LLMGuardrail {
             name: name.into(),
             description: description.into(),
             prompt_template: String::new(),
-            model: "gpt-4o-mini".to_string(),
+            model: "gpt-6-luna".to_string(),
             block_on_failure: true,
         }
     }
@@ -820,12 +820,16 @@ mod tests {
     
     #[test]
     fn test_llm_guardrail() {
-        let guardrail = LLMGuardrail::new("content_filter", "Filters inappropriate content")
-            .with_model("gpt-4o")
+        let default_guardrail =
+            LLMGuardrail::new("content_filter", "Filters inappropriate content");
+        assert_eq!(default_guardrail.model, "gpt-6-luna");
+
+        let guardrail = default_guardrail
+            .with_model("gpt-6-luna")
             .block_on_failure(true);
-        
+
         assert_eq!(guardrail.name, "content_filter");
-        assert_eq!(guardrail.model, "gpt-4o");
+        assert_eq!(guardrail.model, "gpt-6-luna");
         assert!(guardrail.block_on_failure);
     }
     

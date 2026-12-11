@@ -10,7 +10,7 @@ from abc import ABC, abstractmethod
 from .models import ContextLedger, OptimizerStrategy, OptimizationResult
 from .tokens import estimate_messages_tokens, get_estimator
 from .compressor import ContextCompressor
-from ..llm.model_providers import default_auxiliary_model
+from ..llm.model_providers import DEFAULT_MODEL, default_auxiliary_model
 
 logger = logging.getLogger(__name__)
 
@@ -548,7 +548,7 @@ class LLMSummarizeOptimizer(SummarizeOptimizer):
         self,
         preserve_recent: int = 5,
         llm_client: Optional[Any] = None,
-        model: str = "gpt-4o-mini",
+        model: str = DEFAULT_MODEL,
         max_summary_tokens: int = 500,
     ):
         """
@@ -599,11 +599,15 @@ Conversation:
 Summary:"""
         
         try:
+            from ..llm.openai_client import _normalize_chat_params
+
             response = self.llm_client.chat.completions.create(
-                model=self.model,
-                messages=[{"role": "user", "content": summarize_prompt}],
-                max_tokens=max_tokens,
-                temperature=0.3,
+                **_normalize_chat_params({
+                    "model": self.model,
+                    "messages": [{"role": "user", "content": summarize_prompt}],
+                    "max_tokens": max_tokens,
+                    "temperature": 0.3,
+                })
             )
             summary = response.choices[0].message.content
             return f"[AI Summary of {len(messages)} previous messages]\n{summary}"

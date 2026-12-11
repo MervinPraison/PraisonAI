@@ -91,7 +91,7 @@ class RefusalIsExplicit(unittest.TestCase):
         """It must not quietly fall back to the built-in agent."""
         with self.assertRaises(RuntimeError) as caught:
             server.run_with_framework("hello", {"framework": "crewai",
-                                                "model": "gpt-4o-mini"})
+                                                "model": "gpt-6-luna"})
         self.assertIn("praisonai-frameworks", str(caught.exception))
 
 

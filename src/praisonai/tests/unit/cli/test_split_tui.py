@@ -11,7 +11,7 @@ class TestSplitTUIConfig:
         from praisonai.cli.interactive.split_tui import SplitTUIConfig
         
         config = SplitTUIConfig()
-        assert config.model == "gpt-4o-mini"
+        assert config.model == "gpt-6-luna"
         assert config.show_logo is True
         assert config.show_status_bar is True
         assert config.session_id is None
@@ -196,7 +196,7 @@ class TestSplitTUI:
         result = tui._handle_command("/model")
         assert result is True
         assert len(tui.messages) == 1
-        assert "gpt-4o-mini" in tui.messages[0].content
+        assert "gpt-6-luna" in tui.messages[0].content
     
     def test_handle_command_model_change(self):
         """Test handling model command (change)."""

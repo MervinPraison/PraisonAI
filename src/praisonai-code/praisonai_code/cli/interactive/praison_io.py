@@ -357,7 +357,7 @@ class PraisonIO:
         else:
             print()
     
-    def print_welcome(self, model: str = "gpt-4o-mini", tools_count: int = 0, session_id: str = "") -> None:
+    def print_welcome(self, model: str = "gpt-6-luna", tools_count: int = 0, session_id: str = "") -> None:
         """Print welcome message."""
         if self.console and self.config.pretty:
             from rich.panel import Panel

@@ -35,7 +35,7 @@ export interface GenerateSpeechResult {
 }
 
 export interface TranscribeOptions {
-  /** Model to use (e.g., 'openai/whisper-1') */
+  /** Model to use (e.g., 'openai/gpt-transcribe') */
   model: string;
   /** Audio data - can be Uint8Array, ArrayBuffer, Buffer, base64 string, or URL */
   audio: Uint8Array | ArrayBuffer | Buffer | string;
@@ -207,7 +207,7 @@ async function generateSpeechAISDK(options: GenerateSpeechOptions): Promise<Gene
  * @example
  * ```typescript
  * const result = await transcribe({
- *   model: 'openai/whisper-1',
+ *   model: 'openai/gpt-transcribe',
  *   audio: await fs.readFile('audio.mp3')
  * });
  * 
@@ -250,7 +250,7 @@ async function transcribeOpenAI(model: string, options: TranscribeOptions): Prom
 
   const formData = new FormData();
   formData.append('file', new Blob([audioData.buffer as ArrayBuffer]), 'audio.mp3');
-  formData.append('model', model || 'whisper-1');
+  formData.append('model', model || 'gpt-transcribe');
   if (options.language) formData.append('language', options.language);
   if (options.prompt) formData.append('prompt', options.prompt);
   if (options.temperature) formData.append('temperature', String(options.temperature));
@@ -321,7 +321,7 @@ function parseModel(model: string): [string, string] {
   }
   
   // Infer provider from model name
-  if (model.startsWith('tts-') || model.startsWith('whisper')) {
+  if (model.startsWith('tts-') || model.startsWith('whisper') || model.startsWith('gpt-transcribe')) {
     return ['openai', model];
   }
   if (model.startsWith('eleven_')) {
@@ -350,6 +350,7 @@ export const SPEECH_MODELS = {
  */
 export const TRANSCRIPTION_MODELS = {
   openai: {
+    'gpt-transcribe': { description: 'GPT Transcribe model', languages: 'auto-detect' },
     'whisper-1': { description: 'Whisper large-v2 model', languages: 'auto-detect' },
   },
 };

@@ -18,6 +18,7 @@ from praisonaiagents._logging import get_logger
 from typing import List, Optional, Dict, Any, TYPE_CHECKING
 
 from .plan import Plan, PlanStep
+from ..llm.model_providers import DEFAULT_MODEL
 
 # Define READ_ONLY_TOOLS locally to avoid circular import
 READ_ONLY_TOOLS = [
@@ -136,7 +137,7 @@ Provide a concise analysis that will help in creating an implementation plan.'''
 
     def __init__(
         self,
-        llm: str = "gpt-4o-mini",
+        llm: str = DEFAULT_MODEL,
         read_only: bool = True,
         verbose: int = 0,
         tools: Optional[List] = None,

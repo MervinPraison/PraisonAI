@@ -100,6 +100,8 @@ Summarize the change, affected packages and exact recommended test commands.
 Keep GitHub and agent instructions outside the patch. Route security reports
 through SECURITY.md. If no in-repo change is justified or human intervention is
 required, explain why. Start with exactly Status: PATCH_READY or Status: NO_CHANGE.
+When PATCH_READY, put a concise conventional-commit PR title on line 2 as:
+Title: <type>(<scope>): <concise summary>
 Workflow jobs handle test execution and PR publication.
 
 --- Issue context ---
@@ -224,6 +226,7 @@ run_claude() {
   if [[ "$mode" == fix-issue ]]; then
     tools="Read,Edit,Write,Glob,Grep"
     workdir="$handoff/source"
+    rm -rf "$workdir"
     mkdir -p "$workdir"
     git checkout-index --all --prefix="$workdir/"
   elif [[ "$mode" == fix-pr ]]; then
@@ -378,6 +381,24 @@ verify_fix() {
   fi
 }
 
+resolve_pr_title() {
+  local fix_md="$1" issue_title="$2" candidate=""
+  candidate=$(head -n 5 "$fix_md" | sed -n 's/^Title:[[:space:]]*//p' | head -n 1 || true)
+  if [[ -z "$candidate" ]]; then
+    candidate="$issue_title"
+  fi
+  candidate=$(printf '%s' "$candidate" | tr '\r\n\t' '   ' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//')
+  if (( ${#candidate} > 120 )); then
+    candidate="${candidate:0:117}..."
+  fi
+  if [[ -z "$candidate" ]]; then
+    candidate="Fix #$number"
+  elif [[ "$candidate" == -* ]]; then
+    candidate="Fix #$number: $candidate"
+  fi
+  printf '%s' "$candidate"
+}
+
 publish_fix() {
   if [[ "$mode" == fix-pr ]]; then
     local HEAD_SHA="" HEAD_REF="" pr cur_sha cur_ref cur_repo workdir
@@ -409,18 +430,21 @@ publish_fix() {
       -F "body=@$handoff/fix-comment.md" --jq .html_url
     return
   fi
-  local branch="claude/issue-$number-$GITHUB_RUN_ID" existing remote_head
+  local branch="claude/issue-$number-$GITHUB_RUN_ID" existing remote_head issue_json issue_title pr_title
   existing=$(gh pr list --repo "$repo" --head "$branch" --state all --json url --jq '.[0].url // empty')
   if [[ -n "$existing" ]]; then
     printf '%s\n' "$existing"
     return
   fi
-  gh api "repos/$repo/issues/$number" --jq .state | grep -x open > /dev/null
+  issue_json=$(gh api "repos/$repo/issues/$number")
+  [[ "$(jq -r .state <<< "$issue_json")" == 'open' ]]
+  issue_title=$(jq -r '.title // ""' <<< "$issue_json")
+  pr_title=$(resolve_pr_title "$publish/fix.md" "$issue_title")
   git switch -c "$branch"
   stage_fix_patch
   git -c core.hooksPath=/dev/null -c user.name='github-actions[bot]' \
     -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-    commit -m "fix: address issue #$number"
+    commit -m "$pr_title"
   gh auth setup-git
   remote_head=$(git ls-remote --heads origin "refs/heads/$branch")
   if [[ -z "$remote_head" ]]; then
@@ -432,7 +456,7 @@ publish_fix() {
   fi
   {
     printf 'Fixes #%s\n\n' "$number"
-    cat "$publish/fix.md"
+    awk 'NR<=5 && /^Title:[[:space:]]*/ {next} {print}' "$publish/fix.md"
     if [[ "${PACKAGE_VALIDATION_RAN:-false}" == true ]]; then
       printf '\n\nValidation: patch checks and the maintainer-provided command passed in the Actions run.\n'
     else
@@ -440,7 +464,7 @@ publish_fix() {
     fi
   } > "$handoff/fix-body.md"
   gh pr create --repo "$repo" --base main --head "$branch" \
-    --title "Fix #$number" --body-file "$handoff/fix-body.md"
+    --title "$pr_title" --body-file "$handoff/fix-body.md"
 }
 
 case "${1:-}" in

@@ -173,7 +173,7 @@ class HierarchicalConfig:
         settings = config.load()
         
         # Access settings
-        model = settings.get("model", "gpt-4o-mini")
+        model = settings.get("model", "gpt-6-luna")
     """
     
     def __init__(
