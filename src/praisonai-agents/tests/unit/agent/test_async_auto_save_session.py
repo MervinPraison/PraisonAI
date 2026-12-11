@@ -8,7 +8,7 @@ import pytest
 
 from praisonaiagents import Agent
 from praisonaiagents.agent.execution_mixin import _TURN_PERSIST_OWNER
-from praisonaiagents.agent.turn_lock import _loop_lock
+from praisonaiagents.agent.turn_lock import _loop_lock, serial_aturn
 from praisonaiagents.config import MemoryConfig, OutputConfig
 from praisonaiagents.session import DefaultSessionStore
 
@@ -77,12 +77,15 @@ def test_managed_backend_saves_only_once(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("save", "cancel_first"), [
-    ("session", False),
-    ("output", False),
-    ("output", True),
+@pytest.mark.parametrize(("save", "cancel_first", "nested"), [
+    ("session", False, False),
+    ("session", True, True),
+    ("output", False, False),
+    ("output", True, False),
 ])
-async def test_next_turn_waits_for_async_persistence(monkeypatch, tmp_path, save, cancel_first):
+async def test_next_turn_waits_for_async_persistence(
+    monkeypatch, tmp_path, save, cancel_first, nested,
+):
     memory = MemoryConfig(history=True, auto_save="test-session") if save == "session" else None
     output = OutputConfig(output_file="out.txt") if save == "output" else "silent"
     agent = Agent(instructions="test", memory=memory, output=output)
@@ -109,7 +112,14 @@ async def test_next_turn_waits_for_async_persistence(monkeypatch, tmp_path, save
         agent._session_store = DefaultSessionStore(session_dir=str(tmp_path / "sessions"))
         writer = agent._auto_save_session
         monkeypatch.setattr(agent, "_auto_save_session", wait_before_first_write)
-        first = asyncio.create_task(agent.arun("first"))
+        if nested:
+            @serial_aturn
+            async def outer_turn(agent):
+                return await agent.arun("first")
+
+            first = asyncio.create_task(outer_turn(agent))
+        else:
+            first = asyncio.create_task(agent.arun("first"))
     else:
         writer = agent._save_output_to_file
         monkeypatch.setattr(agent, "_save_output_to_file", wait_before_first_write)
@@ -130,6 +140,8 @@ async def test_next_turn_waits_for_async_persistence(monkeypatch, tmp_path, save
             done, _ = await asyncio.wait({first}, timeout=0.5)
             assert first in done, "cancellation stayed pending until the write finished"
             assert first.cancelled()
+        if nested:
+            assert _loop_lock(agent).locked()
         tasks.append(asyncio.create_task(start_second()))
         await asyncio.wait_for(second_started.wait(), timeout=5)
         assert prompts == ["first"]
@@ -149,6 +161,43 @@ async def test_next_turn_waits_for_async_persistence(monkeypatch, tmp_path, save
         ]
     else:
         assert (tmp_path / "out.txt").read_text() == "reply to second"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout", [None, 5])
+async def test_async_outcome_keeps_the_first_turns_stop_reason(monkeypatch, timeout):
+    agent = Agent(instructions="test", memory=MemoryConfig(auto_save="test-session"), output="silent")
+    writing = asyncio.Event()
+    release = threading.Event()
+    second_waiting = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    async def complete_turn(prompt, **kwargs):
+        agent._last_stop_reason = "refused" if prompt == "first" else "completed"
+        return prompt
+
+    def save():
+        loop.call_soon_threadsafe(writing.set)
+        assert release.wait(timeout=5)
+
+    async def next_turn():
+        second_waiting.set()
+        return await agent.achat("second")
+
+    monkeypatch.setattr(agent, "_achat_impl", complete_turn)
+    monkeypatch.setattr(agent, "_auto_save_session", save)
+    first = asyncio.create_task(agent.astart("first", return_outcome=True, timeout=timeout))
+    tasks = [first]
+    try:
+        await asyncio.wait_for(writing.wait(), timeout=5)
+        tasks.append(asyncio.create_task(next_turn()))
+        await asyncio.wait_for(second_waiting.wait(), timeout=5)
+    finally:
+        release.set()
+        results = await asyncio.wait_for(asyncio.gather(*tasks), timeout=5)
+
+    outcome, second = results
+    assert (outcome.reason, outcome.output, second) == ("refused", "first", "second")
 
 
 @pytest.mark.asyncio
@@ -218,16 +267,15 @@ async def test_enclosing_timeout_during_persistence_returns_before_the_write(
     writer = agent._auto_save_session
     monkeypatch.setattr(agent, "_auto_save_session", wait_before_first_write)
 
-    # asyncio.timeout is 3.11+. wait_for cancels the same caller on 3.10.
-    task = asyncio.create_task(asyncio.wait_for(agent.arun("first"), timeout=0.2))
+    task = asyncio.create_task(agent.arun("first"))
     second = None
     try:
         await asyncio.wait_for(first_write.wait(), timeout=5)
-        done, _ = await asyncio.wait({task}, timeout=1)
-        assert task in done, "enclosing timeout stayed pending until the write finished"
-        # 3.10's asyncio.TimeoutError is not the builtin TimeoutError.
+        deadline = asyncio.create_task(asyncio.wait_for(task, timeout=0.01))
+        done, _ = await asyncio.wait({deadline}, timeout=1)
+        assert deadline in done, "enclosing timeout stayed pending until the write finished"
         with pytest.raises(asyncio.TimeoutError):
-            task.result()
+            deadline.result()
         second = asyncio.create_task(agent.arun("second"))
         await asyncio.sleep(0.05)
         assert prompts == ["first"]
