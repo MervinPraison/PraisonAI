@@ -36,8 +36,9 @@ _ROUTED_REPLY = "[room routing v1] "
 class LLMRecipientRouter:
     """Make one tool-free selection using the configured auxiliary model."""
 
-    def __init__(self, members: Mapping[str, Any]) -> None:
+    def __init__(self, members: Mapping[str, Any], cancel_token: Any = None) -> None:
         self.members = members
+        self.cancel_token = cancel_token
 
     async def route(self, roster: Sequence[str], opener: RoomEvent) -> Sequence[str]:
         from praisonaiagents import Agent
@@ -49,13 +50,17 @@ class LLMRecipientRouter:
             instructions="Choose the smallest set of participants suited to the message. "
                          "Return only a JSON array of IDs from the supplied roster.",
             model=get_small_model(fallback=default_auxiliary_model()),
-            tools=[], skills=False, rules=False, output="silent",
+            tools=[], autonomy=False, skills=False, rules=False, output="silent",
         )
-        roles = {
-            aid: getattr(self.members[aid], "role", None) for aid in roster if aid in self.members
+        # Plugins can attach tools during construction. Selection is tool-free.
+        selector.tools = []
+        participants = {
+            aid: {"role": getattr(self.members[aid], "role", None),
+                  "goal": getattr(self.members[aid], "goal", None)}
+            for aid in roster if aid in self.members
         }
-        prompt = json.dumps({"roster": roles, "message": opener.content})
-        answer = await selector.achat(prompt, stream=False)
+        prompt = json.dumps({"roster": participants, "message": opener.content})
+        answer = await selector.achat(prompt, tools=[], stream=False, cancel_token=self.cancel_token)
         return json.loads(answer)
 
 
@@ -226,7 +231,7 @@ class GatewayRoom:
             {aid: self._speaker(aid, a, blocking, opts) for aid, a in self.agents.items()},
         )
         if getattr(self.config, "routing", None) == "auto":
-            room.router = LLMRecipientRouter(self.agents)
+            room.router = LLMRecipientRouter(self.agents, cancel_token=cancel_token)
         room.transcript = self._to_events(self.chat_history)
         opener_index = len(room.transcript)
         turns = await room.on_message(RoomEvent(speaker=self._human, content=prompt))

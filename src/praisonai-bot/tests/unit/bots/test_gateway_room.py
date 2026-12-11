@@ -71,14 +71,24 @@ def test_room_resumes_from_persisted_history():
     assert "first" in agents["researcher"].prompts[0]
 
 
-def test_auto_room_routes_and_replays_after_store_restart(tmp_path, monkeypatch):
+@pytest.fixture
+def selector_config(tmp_path, monkeypatch):
+    from praisonaiagents.config import loader
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    config = loader.PraisonConfig(defaults=loader.DefaultsConfig(small_model="gpt-4o-mini"))
+    monkeypatch.setattr(loader, "_config_cache", config)
+    monkeypatch.setattr(loader, "_config_loaded", True)
+    monkeypatch.setattr(loader, "_defaults_has_values", None)
+
+
+def test_auto_room_routes_and_replays_after_store_restart(tmp_path, monkeypatch, selector_config):
+    from praisonaiagents import Agent
     from praisonaiagents.llm.openai_client import OpenAIClient
     from praisonaiagents.session.store import DefaultSessionStore
     from praisonai_bot.bots._session import BotSessionManager
 
-    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("PRAISONAI_AUXILIARY_MODEL", "gpt-4o-mini")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     for key in ("OPENAI_BASE_URL", "OPENAI_API_BASE"):
         monkeypatch.delenv(key, raising=False)
@@ -86,9 +96,18 @@ def test_auto_room_routes_and_replays_after_store_restart(tmp_path, monkeypatch)
     choice = SimpleNamespace(message=message, index=0, finish_reason="stop")
     select = AsyncMock(return_value=SimpleNamespace(choices=[choice], usage=None))
     monkeypatch.setattr(OpenAIClient, "acreate_completion", select)
+
+    def example_tool() -> str:
+        """Return an example value."""
+        return "example"
+
+    monkeypatch.setattr(Agent, "_merge_plugin_tools", lambda agent: agent.tools.append(example_tool))
     agents = {"researcher": FakeAgent("researcher", mention="critic"), "critic": FakeAgent("critic")}
     cfg = {"desk": {"agents": list(agents), "routing": "auto"}}
     room = build_rooms(cfg, agents)["room:desk"]
+    room.agents["researcher"].role = room.agents["critic"].role = "Assistant"
+    room.agents["researcher"].goal = "Find primary sources"
+    room.agents["critic"].goal = "Evaluate claims"
     store_dir = str(tmp_path / "sessions")
     mgr = BotSessionManager(platform="test", store=DefaultSessionStore(session_dir=store_dir))
     out = asyncio.run(mgr.chat(room, "alice", "review this"))
@@ -96,7 +115,12 @@ def test_auto_room_routes_and_replays_after_store_restart(tmp_path, monkeypatch)
     select.assert_awaited_once()
     request = select.await_args
     messages = request.kwargs.get("messages") or request.args[0]
-    assert json.loads(messages[-1]["content"])["message"] == "review this"
+    payload = json.loads(messages[-1]["content"])
+    assert payload["message"] == "review this"
+    assert payload["roster"] == {
+        "researcher": {"role": "Assistant", "goal": "Find primary sources"},
+        "critic": {"role": "Assistant", "goal": "Evaluate claims"},
+    }
     assert not request.kwargs.get("tools")
 
     fresh = build_rooms(cfg, agents)["room:desk"]
@@ -108,6 +132,33 @@ def test_auto_room_routes_and_replays_after_store_restart(tmp_path, monkeypatch)
     assert planner.plan_next(list(agents), events[:1]) == "researcher"
     assert planner.plan_next(list(agents), events) is None
     select.assert_awaited_once()
+
+
+def test_auto_selection_shares_room_cancellation(monkeypatch, selector_config):
+    from praisonaiagents import Agent
+
+    stop = asyncio.Event()
+    selecting = asyncio.Event()
+
+    async def select(agent, prompt, *, cancel_token=None, **kwargs):
+        selecting.set()
+        assert cancel_token is stop
+        await cancel_token.wait()
+        raise InterruptedError("cancelled")
+
+    monkeypatch.setattr(Agent, "achat", select)
+    room, members = _room(routing="auto")
+
+    async def stop_during_selection():
+        task = asyncio.create_task(room.achat("choose", cancel_token=stop))
+        await asyncio.wait_for(selecting.wait(), timeout=2)
+        stop.set()
+        with pytest.raises(InterruptedError, match="cancelled"):
+            await asyncio.wait_for(task, timeout=2)
+
+    asyncio.run(stop_during_selection())
+    assert all(not member.prompts for member in members.values())
+    assert room.chat_history == []
 
 
 def test_room_async_path():

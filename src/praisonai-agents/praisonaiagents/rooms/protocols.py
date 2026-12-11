@@ -207,9 +207,10 @@ class RoundRobinRoomPlanner:
         self, opener: RoomEvent, roster_list: List[str], roster_set: set
     ) -> List[str]:
         mentions = extract_mentions(opener.content)
-        if self.lead and "all" in mentions and "all" not in roster_set:
+        addressed = [name for name in mentions if name in roster_set]
+        if "all" in mentions and "all" not in roster_set and (self.lead or not addressed):
             return roster_list
-        return [name for name in mentions if name in roster_set]
+        return addressed
 
     def admitted(
         self,

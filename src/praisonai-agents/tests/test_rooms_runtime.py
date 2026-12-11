@@ -70,12 +70,22 @@ def test_auto_routing_records_recipients_and_replays_without_router():
     ("mentions", None, "hello", ["a", "b"]),
     ("auto", "b", "hello", ["b"]),
     ("auto", None, "@a hello", ["a"]),
+    ("auto", None, "@all hello", ["a", "b"]),
 ])
 def test_existing_addressing_bypasses_router(routing, lead, text, expected):
     cfg = RoomConfig("desk", ["a", "b"], lead=lead, routing=routing)
     router = AsyncMock()
     room = Room(cfg, _echo_agents(*cfg.roster), router=router)
     assert [e.speaker for e in asyncio.run(room.on_message(RoomEvent("user", text)))] == expected
+    router.route.assert_not_awaited()
+
+
+def test_auto_routing_respects_member_named_all():
+    cfg = RoomConfig("desk", ["a", "all"], routing="auto")
+    router = AsyncMock()
+    room = Room(cfg, _echo_agents(*cfg.roster), router=router)
+    turns = asyncio.run(room.on_message(RoomEvent("user", "@all hello")))
+    assert [turn.speaker for turn in turns] == ["all"]
     router.route.assert_not_awaited()
 
 
