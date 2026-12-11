@@ -27,7 +27,6 @@ contains a protocol, a minimal event/roster model and a reference planner:
 
 from .protocols import (
     RoomEvent,
-    RoomRecipientRouterProtocol,
     RoomTurnPlannerProtocol,
     RoundRobinRoomPlanner,
     extract_mentions,
@@ -36,7 +35,6 @@ from .runtime import Room, RoomConfig
 
 __all__ = [
     "RoomEvent",
-    "RoomRecipientRouterProtocol",
     "RoomTurnPlannerProtocol",
     "RoundRobinRoomPlanner",
     "extract_mentions",

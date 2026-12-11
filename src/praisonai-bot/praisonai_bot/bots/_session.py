@@ -866,6 +866,27 @@ class BotSessionManager:
         except Exception as e:
             logger.debug("SESSION_END emit error (non-fatal): %s", e)
 
+    def _read_store_history(self, key: str) -> List[Dict[str, Any]]:
+        from praisonaiagents.session.store import DefaultSessionStore
+
+        # The native store's LLM view omits per-message metadata. Read a single
+        # snapshot so a concurrent append cannot misalign rows and decisions.
+        store = self._store
+        backend = store
+        if not isinstance(store, DefaultSessionStore):
+            from praisonaiagents.session.encrypted_store import EncryptedSessionStore
+            if isinstance(store, EncryptedSessionStore):
+                backend = store._store
+        if getattr(type(backend), "get_chat_history", None) is not DefaultSessionStore.get_chat_history:
+            return store.get_chat_history(key)
+        session = store.get_session(key)
+        history = session.get_chat_history()
+        for row, message in zip(history, session.messages):
+            metadata = message.metadata or {}
+            if "room_routing" in metadata:
+                row["metadata"] = {"room_routing": metadata["room_routing"]}
+        return history
+
     def _load_history(self, user_id: str, **route: str) -> List[Dict[str, Any]]:
         """Load user history from store (if available) or in-memory cache.
         
@@ -889,7 +910,7 @@ class BotSessionManager:
         if self._store is not None:
             key = self._session_key(user_id, **route)
             try:
-                history = self._store.get_chat_history(key)
+                history = self._read_store_history(key)
                 if history:
                     return list(history)
             except Exception as e:
@@ -2496,7 +2517,7 @@ class BotSessionManager:
         if storage_key in self._histories and storage_key not in self._flushed:
             return list(self._histories[storage_key])
         if self._store is not None:
-            history = self._store.get_chat_history(self._persist_key(storage_key))
+            history = self._read_store_history(self._persist_key(storage_key))
             if history:
                 return list(history)
         return list(self._histories.get(storage_key, []))

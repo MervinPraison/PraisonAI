@@ -22,46 +22,58 @@ import asyncio
 import inspect
 import json
 import logging
-from dataclasses import replace
+from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
-from praisonaiagents.rooms import Room, RoomConfig, RoomEvent
+from praisonaiagents.rooms import Room, RoomConfig, RoomEvent, RoundRobinRoomPlanner, extract_mentions
 
 logger = logging.getLogger(__name__)
 
 ROOM_ROUTE_PREFIX = "room:"
-_ROUTED_REPLY = "[room routing v1] "
 
 
-class LLMRecipientRouter:
+@dataclass(frozen=True)
+class _RoutedOpener(RoomEvent):
+    recipients: tuple[str, ...] = ()
+
+
+class _RecipientPlanner(RoundRobinRoomPlanner):
+    def admitted(self, roster_list, roster_set, activity, rnd):
+        if rnd == 0 and activity and isinstance(activity[0], _RoutedOpener):
+            return [aid for aid in roster_list if aid in activity[0].recipients]
+        return super().admitted(roster_list, roster_set, activity, rnd)
+
+
+def _validate_routing(routing: str) -> str:
+    if routing not in ("mentions", "auto"):
+        raise ValueError(f"Unknown room routing {routing!r}, expected 'mentions' or 'auto'")
+    return routing
+
+
+async def _select_recipients(
+    members: Mapping[str, Any], roster: Sequence[str], opener: RoomEvent, cancel_token: Any,
+) -> List[str]:
     """Make one tool-free selection using the configured auxiliary model."""
+    from praisonaiagents import Agent
+    from praisonaiagents.config.loader import get_small_model
+    from praisonaiagents.llm.model_providers import default_auxiliary_model
 
-    def __init__(self, members: Mapping[str, Any], cancel_token: Any = None) -> None:
-        self.members = members
-        self.cancel_token = cancel_token
-
-    async def route(self, roster: Sequence[str], opener: RoomEvent) -> Sequence[str]:
-        from praisonaiagents import Agent
-        from praisonaiagents.config.loader import get_small_model
-        from praisonaiagents.llm.model_providers import default_auxiliary_model
-
-        selector = Agent(
-            name="Room recipient selector",
-            instructions="Choose the smallest set of participants suited to the message. "
-                         "Return only a JSON array of IDs from the supplied roster.",
-            model=get_small_model(fallback=default_auxiliary_model()),
-            tools=[], autonomy=False, skills=False, rules=False, output="silent",
-        )
-        # Plugins can attach tools during construction. Selection is tool-free.
-        selector.tools = []
-        participants = {
-            aid: {"role": getattr(self.members[aid], "role", None),
-                  "goal": getattr(self.members[aid], "goal", None)}
-            for aid in roster if aid in self.members
-        }
-        prompt = json.dumps({"roster": participants, "message": opener.content})
-        answer = await selector.achat(prompt, tools=[], stream=False, cancel_token=self.cancel_token)
-        return json.loads(answer)
+    selector = Agent(
+        name="Room recipient selector",
+        instructions="Choose the smallest set of participants suited to the message. "
+                     "Return only a JSON array of IDs from the supplied roster.",
+        model=get_small_model(fallback=default_auxiliary_model()),
+        tools=[], autonomy=False, skills=False, rules=False, output="silent",
+    )
+    # Plugins can attach tools during construction. Selection is tool-free.
+    selector.tools = []
+    participants = {
+        aid: {"role": getattr(members[aid], "role", None), "goal": getattr(members[aid], "goal", None)}
+        for aid in roster if aid in members
+    }
+    prompt = json.dumps({"roster": participants, "message": opener.content})
+    answer = await selector.achat(prompt, tools=[], stream=False, cancel_token=cancel_token)
+    return json.loads(selector.clean_json_output(answer))
 
 
 class GatewayRoom:
@@ -84,8 +96,9 @@ class GatewayRoom:
         Bot("telegram", agent=room).start()
     """
 
-    def __init__(self, config: RoomConfig, agents: Mapping[str, Any]) -> None:
+    def __init__(self, config: RoomConfig, agents: Mapping[str, Any], *, routing: str = "mentions") -> None:
         self.config = config
+        self.routing = _validate_routing(routing)
         self.agents = {}
         for aid, agent in agents.items():
             member = _private(aid, agent)
@@ -123,7 +136,7 @@ class GatewayRoom:
 
     # ── transcript <-> chat_history ─────────────────────────────────────
     # Members are stored as ``{"role": "assistant", "content": "<id>: <text>"}``
-    # because session stores persist only role/content (extra keys are dropped).
+    # Routing decisions belong to the session message's metadata.
     def _to_events(self, history: List[Dict[str, Any]]) -> List[RoomEvent]:
         # Longest id first so an id containing ": " (or prefixing another id)
         # is matched whole rather than split at the first separator.
@@ -134,33 +147,54 @@ class GatewayRoom:
                 continue
             role = msg.get("role")
             content = str(msg.get("content") or "")
+            routing = (msg.get("metadata") or {}).get("room_routing") or {}
             if role == "assistant":
-                if content.startswith(_ROUTED_REPLY):
-                    # The session store only guarantees role/content on reload.
-                    # Keep the decision and the exact rounds (including passes)
-                    # together so replay does not re-run the selector.
-                    try:
-                        record = json.loads(content[len(_ROUTED_REPLY):])
-                        turns = [RoomEvent(**turn) for turn in record["turns"]]
-                        recipients = tuple(record["recipients"])
-                    except (KeyError, TypeError, ValueError):
-                        logger.debug("Ignoring unrecognised room routing record")
-                    else:
-                        if events and events[-1].speaker == self._human and hasattr(events[-1], "recipients"):
-                            events[-1] = replace(events[-1], recipients=recipients)
-                        events.extend(turns)
-                        continue
                 for aid in prefixes:
                     if content.startswith(f"{aid}: "):
-                        events.append(RoomEvent(speaker=aid, content=content[len(aid) + 2:]))
+                        events.append(RoomEvent(aid, content[len(aid) + 2:], routing.get("round", 0)))
                         break
             elif role == "user":
-                events.append(RoomEvent(speaker=self._human, content=content))
+                selected = routing.get("recipients")
+                if selected:
+                    events.append(_RoutedOpener(self._human, content, recipients=tuple(selected)))
+                else:
+                    events.append(RoomEvent(self._human, content))
             elif role == "system" and content:
                 # Compaction summary: context for members, not a human turn
                 # (the planner only reacts to the trailing human message).
                 events.append(RoomEvent(speaker=self._system, content=content))
+            for aid, rnd, passed in routing.get("silent_turns", ()):
+                events.append(RoomEvent(aid, round=rnd, passed=passed))
         return events
+
+    def _planner(self) -> _RecipientPlanner:
+        return _RecipientPlanner(
+            max_rounds=self.config.max_rounds, max_messages=self.config.max_messages,
+            lead=getattr(self.config, "lead", None),
+        )
+
+    async def _opener(self, prompt: str, cancel_token: Any) -> RoomEvent:
+        event = RoomEvent(self._human, prompt)
+        roster = self.config.roster
+        if self.routing != "auto" or getattr(self.config, "lead", None):
+            return event
+        if len(roster) < 2 or self.config.max_messages < 2:
+            return event
+        if any(name == "all" or name in roster for name in extract_mentions(prompt)):
+            return event
+        try:
+            selected = await _select_recipients(self.agents, roster, event, cancel_token)
+            if not isinstance(selected, list):
+                raise ValueError("expected a JSON list of room members")
+            recipients = tuple(aid for aid in roster if aid in selected and aid in self.agents)
+            if not recipients:
+                raise ValueError("selector returned no available members")
+        except InterruptedError:
+            raise
+        except Exception:
+            logger.warning("Room %r selection failed; using the roster", self.config.name, exc_info=True)
+            recipients = tuple(roster)
+        return _RoutedOpener(self._human, prompt, recipients=recipients)
 
     def _speaker(self, agent_id: str, agent: Any, blocking: bool, opts: Dict[str, Any]):
         cancel_token = opts.get("cancel_token")
@@ -229,31 +263,26 @@ class GatewayRoom:
         room = Room(
             self.config,
             {aid: self._speaker(aid, a, blocking, opts) for aid, a in self.agents.items()},
+            planner=self._planner() if self.routing == "auto" else None,
         )
-        if getattr(self.config, "routing", None) == "auto":
-            room.router = LLMRecipientRouter(self.agents, cancel_token=cancel_token)
         room.transcript = self._to_events(self.chat_history)
-        opener_index = len(room.transcript)
-        turns = await room.on_message(RoomEvent(speaker=self._human, content=prompt))
+        opener = await self._opener(prompt, cancel_token)
+        turns = await room.on_message(opener)
 
         spoken = [t for t in turns if t.content and not t.passed]
         history = list(self.chat_history or [])
         history.append({"role": "user", "content": prompt})
-        recipients = getattr(room.transcript[opener_index], "recipients", ())
-        if recipients:
-            record = {
-                "recipients": recipients,
-                "turns": [
-                    {"speaker": t.speaker, "content": t.content, "round": t.round, "passed": t.passed}
-                    for t in turns
-                ],
-            }
-            content = _ROUTED_REPLY + json.dumps(record, ensure_ascii=False)
-            history.append({"role": "assistant", "content": content})
-        else:
-            history.extend(
-                {"role": "assistant", "content": f"{t.speaker}: {t.content}"} for t in spoken
-            )
+        routed = isinstance(opener, _RoutedOpener)
+        if routed:
+            history[-1]["metadata"] = {"room_routing": {"recipients": list(opener.recipients)}}
+        for t in turns:
+            if t.content and not t.passed:
+                history.append({"role": "assistant", "content": f"{t.speaker}: {t.content}"})
+                if routed and t.round:
+                    history[-1]["metadata"] = {"room_routing": {"round": t.round}}
+            elif routed:
+                routing = history[-1].setdefault("metadata", {}).setdefault("room_routing", {})
+                routing.setdefault("silent_turns", []).append([t.speaker, t.round, t.passed])
         self.chat_history = history
         return "\n\n".join(f"**{t.speaker}**: {t.content}" for t in spoken)
 
@@ -321,8 +350,6 @@ def build_rooms(
     rooms: Dict[str, GatewayRoom] = {}
     for name, data in (rooms_cfg or {}).items():
         config = RoomConfig.from_dict(str(name), data or {})
-        if data and data.get("routing") == "auto" and not hasattr(config, "routing"):
-            raise ValueError(f"Room {name!r}: auto routing requires an updated praisonaiagents package")
         missing = [a for a in config.roster if a not in agents]
         if missing:
             logger.warning(
@@ -331,5 +358,7 @@ def build_rooms(
                 missing,
             )
         members = {a: agents[a] for a in config.roster if a in agents}
-        rooms[f"{ROOM_ROUTE_PREFIX}{config.name}"] = GatewayRoom(config, members)
+        rooms[f"{ROOM_ROUTE_PREFIX}{config.name}"] = GatewayRoom(
+            config, members, routing=(data or {}).get("routing", "mentions")
+        )
     return rooms

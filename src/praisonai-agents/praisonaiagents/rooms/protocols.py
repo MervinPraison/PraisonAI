@@ -13,11 +13,10 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import List, Optional, Protocol, Sequence, Tuple, runtime_checkable
+from typing import List, Optional, Protocol, Sequence, runtime_checkable
 
 __all__ = [
     "RoomEvent",
-    "RoomRecipientRouterProtocol",
     "RoomTurnPlannerProtocol",
     "RoundRobinRoomPlanner",
     "extract_mentions",
@@ -69,15 +68,6 @@ class RoomEvent:
     content: str = ""
     round: int = 0
     passed: bool = False
-    # Recorded on the opener so planning and replay never invoke a model.
-    recipients: Tuple[str, ...] = ()
-
-
-@runtime_checkable
-class RoomRecipientRouterProtocol(Protocol):
-    """Select roster IDs for an unaddressed human opener before planning."""
-
-    async def route(self, roster: Sequence[str], opener: RoomEvent) -> Sequence[str]: ...
 
 
 @runtime_checkable
@@ -207,10 +197,9 @@ class RoundRobinRoomPlanner:
         self, opener: RoomEvent, roster_list: List[str], roster_set: set
     ) -> List[str]:
         mentions = extract_mentions(opener.content)
-        addressed = [name for name in mentions if name in roster_set]
-        if "all" in mentions and "all" not in roster_set and (self.lead or not addressed):
+        if self.lead and "all" in mentions and "all" not in roster_set:
             return roster_list
-        return addressed
+        return [name for name in mentions if name in roster_set]
 
     def admitted(
         self,
@@ -240,8 +229,6 @@ class RoundRobinRoomPlanner:
                 )
                 if lead_turn is None or (lead_turn.content.strip() and not lead_turn.passed):
                     return [self.lead]
-            elif opener and opener.recipients:
-                return [name for name in roster_list if name in opener.recipients]
             return roster_list
         admitted: List[str] = []
         for ev in activity:

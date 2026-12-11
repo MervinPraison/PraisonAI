@@ -28,8 +28,13 @@ rooms:
     routing: auto
 ```
 
-The same option is available in Python as `RoomConfig("desk", roster, routing="auto")`.
-An explicit `@mention` or a configured room lead takes precedence. The default
-mode (`mentions`) and an unsuccessful selection both fall back to the roster
-for an unaddressed, lead-less message. Saved auto-routed replies keep the
-selected IDs and turn order for replay.
+In Python, use `GatewayRoom(RoomConfig("desk", roster), agents, routing="auto")`.
+The selector sees the message and each available agent's ID, role, and goal.
+It uses the configured small model, then the configured default model. If
+neither is set, it uses the SDK's auxiliary model (`PRAISONAI_AUXILIARY_MODEL`,
+then `OPENAI_MODEL_NAME`, then the built-in default).
+
+An explicit `@mention`, `@all`, or a configured lead skips the selector.
+The default mode (`mentions`) and a failed selection both admit the roster
+for an unaddressed, lead-less message. The gateway saves the decision in
+session metadata. Each assistant reply keeps its usual `speaker: text` format.

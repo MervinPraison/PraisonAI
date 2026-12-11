@@ -20,12 +20,10 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Awaitable, Callable, Dict, List, Optional, Sequence
 
-from .protocols import (
-    RoomEvent, RoomRecipientRouterProtocol, RoomTurnPlannerProtocol, RoundRobinRoomPlanner,
-)
+from .protocols import RoomEvent, RoomTurnPlannerProtocol, RoundRobinRoomPlanner
 
 __all__ = ["RoomConfig", "Room"]
 
@@ -54,8 +52,6 @@ class RoomConfig:
         max_messages: Hard cap on messages per human-initiated activity.
         lead: Optional roster id that alone answers an unaddressed message and
             ``@``-mentions who else should reply (``None`` = everyone replies).
-        routing: Set to "auto" to consult the room's router on lead-less,
-            unaddressed openers. The default "mentions" keeps roster fan-out.
     """
 
     name: str
@@ -64,7 +60,6 @@ class RoomConfig:
     max_rounds: int = 3
     max_messages: int = 20
     lead: Optional[str] = None
-    routing: str = "mentions"
 
     def __post_init__(self) -> None:
         if not self.name:
@@ -77,8 +72,6 @@ class RoomConfig:
             raise ValueError(
                 f"Unknown room planner {self.planner!r}; expected 'round_robin'"
             )
-        if self.routing not in ("mentions", "auto"):
-            raise ValueError(f"Unknown room routing {self.routing!r}; expected 'mentions' or 'auto'")
         if self.max_rounds < 1:
             raise ValueError("max_rounds must be >= 1")
         if self.max_messages < 1:
@@ -101,7 +94,6 @@ class RoomConfig:
             "max_rounds": self.max_rounds,
             "max_messages": self.max_messages,
             "lead": self.lead,
-            "routing": self.routing,
         }
 
     @classmethod
@@ -141,7 +133,6 @@ class RoomConfig:
             max_rounds=int(data.get("max_rounds", 3)),
             max_messages=int(data.get("max_messages", 20)),
             lead=None if data.get("lead") is None else str(data.get("lead")),
-            routing=str(data.get("routing", "mentions")),
         )
 
 
@@ -163,8 +154,6 @@ class Room:
             scheduled; unknown roster ids are skipped (treated as a pass).
         planner: Optional planner override (defaults to ``config.build_planner()``).
         render: Optional transcript renderer -> the prompt handed to each agent.
-        router: Optional async recipient selector for auto routing. Core rooms
-            without a router use the roster. Gateway rooms supply a model-backed router.
     """
 
     def __init__(
@@ -173,12 +162,10 @@ class Room:
         agents: Dict[str, AgentReply],
         planner: Optional[RoomTurnPlannerProtocol] = None,
         render: Optional[Callable[[List[RoomEvent]], str]] = None,
-        router: Optional[RoomRecipientRouterProtocol] = None,
     ) -> None:
         self.config = config
         self.agents = agents
         self.planner = planner or config.build_planner()
-        self.router = router
         self._render = render or self._default_render
         self.transcript: List[RoomEvent] = []
         # Serialize the whole append-and-drain per room: concurrent
@@ -233,26 +220,6 @@ class Room:
                 return rnd
         return current_round
 
-    async def _route_opener(self, event: RoomEvent) -> RoomEvent:
-        roster = tuple(self.config.roster)
-        if (self.router is None or event.recipients or len(roster) < 2
-                or self.config.max_messages < 2):
-            return event
-        try:
-            selected = await self.router.route(roster, event)
-            if isinstance(selected, (str, bytes)) or not isinstance(selected, Sequence):
-                raise ValueError("room router must return a sequence of roster IDs")
-            recipients = tuple(name for name in roster if name in selected)
-            if not recipients:
-                raise ValueError("room router selected no roster members")
-        except InterruptedError:
-            raise
-        except Exception:
-            logger.warning("Room %r routing failed; admitting the roster", self.config.name,
-                           exc_info=True)
-            recipients = roster
-        return replace(event, recipients=recipients)
-
     async def on_message(self, event: RoomEvent) -> List[RoomEvent]:
         """Append ``event`` then drain the plan, returning the agent replies.
 
@@ -261,19 +228,18 @@ class Room:
         a settled room reliably restarts when the next human speaks.
         """
         async with self._lock:
+            self.transcript.append(event)
             produced: List[RoomEvent] = []
             roster = self.config.roster
             roster_set = set(roster)
             routing_lead = None
             if (
                 isinstance(self.planner, RoundRobinRoomPlanner)
+                and self.planner.lead in roster_set
                 and event.speaker not in roster_set
                 and not self.planner._opening_addresses(event, roster, roster_set)
             ):
                 routing_lead = self.planner.lead
-                if routing_lead is None and getattr(self.config, "routing", "mentions") == "auto":
-                    event = await self._route_opener(event)
-            self.transcript.append(event)
             while True:
                 nxt = self.planner.plan_next(roster, self.transcript)
                 if nxt is None:
