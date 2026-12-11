@@ -31,13 +31,15 @@ def test_sqlite_knowledge_honors_configured_db_path(tmp_path, monkeypatch):
     from praisonaiagents.knowledge.adapters.factories import SQLiteKnowledgeAdapter
 
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setenv("ANONYMIZED_TELEMETRY", "False")
     db_path = tmp_path / "custom-knowledge.db"
     config = {
         "vector_store": {"provider": "sqlite", "config": {"db_path": str(db_path)}}
     }
     scope = {"user_id": "test-user"}
     text = "The pilot project uses a blue notebook."
-    writer = Knowledge(config=config)
+    writer = Knowledge(config=config, verbose=True)
     assert isinstance(writer.memory, SQLiteKnowledgeAdapter)
     try:
         assert writer.store(text, **scope).success
@@ -47,7 +49,7 @@ def test_sqlite_knowledge_honors_configured_db_path(tmp_path, monkeypatch):
     assert db_path.is_file()
     assert not (tmp_path / "knowledge.db").exists()
 
-    reader = Knowledge(config=config)
+    reader = Knowledge(config=config, verbose=True)
     try:
         assert [item.text for item in reader.search("blue notebook", **scope).results] == [text]
     finally:
@@ -58,6 +60,7 @@ def test_sqlite_knowledge_db_path_precedence_and_fallback(tmp_path, monkeypatch)
     from praisonaiagents.knowledge.adapters.factories import SQLiteKnowledgeAdapter
 
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     explicit = tmp_path / "explicit.db"
     config_path = tmp_path / "configured.db"
     config = {
