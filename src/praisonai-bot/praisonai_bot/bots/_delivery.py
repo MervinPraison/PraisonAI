@@ -39,28 +39,19 @@ RECOVERED_PREFIX = (
 )
 
 
-def _label_recovered_reply(content: str, adapter: Any, *, prefix: str = RECOVERED_PREFIX) -> str:
-    """Add a recovery notice when it fits the adapter's declared text limit."""
-    if content.startswith(prefix):
-        return content
-    labelled = prefix + content
-    capabilities = getattr(adapter, "platform_capabilities", None)
-    limit = getattr(capabilities, "max_message_length", 0)
-    if isinstance(limit, int) and limit > 0:
-        unit = getattr(capabilities, "length_unit", "codepoints")
-        if _calculate_length(labelled, unit) > limit:
-            return content
-    return labelled
+def _annotate_recovered_payload(entry: Any, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Prefix a recovered entry's textual content with ``RECOVERED_PREFIX``.
 
-
-def _annotate_recovered_payload(
-    entry: Any, payload: Dict[str, Any], *, adapter: Optional[MessageSender] = None
-) -> Dict[str, Any]:
-    """Label text when possible, preserving stored content and non-text payloads."""
+    Only string ``content`` is labelled; non-text payloads are returned
+    unchanged so a media/structured send is never corrupted. Returns a new dict
+    so the persisted payload is untouched.
+    """
     content = payload.get("content")
-    if not isinstance(content, str):
+    if not isinstance(content, str) or content.startswith(RECOVERED_PREFIX):
         return payload
-    return {**payload, "content": _label_recovered_reply(content, adapter)}
+    annotated = dict(payload)
+    annotated["content"] = f"{RECOVERED_PREFIX}{content}"
+    return annotated
 
 
 class _TransientDeliveryError(Exception):
@@ -692,27 +683,27 @@ class DurableDelivery:
 
     async def drain_pending(self, limit: Optional[int] = None) -> tuple[int, int]:
         """Process pending messages from the outbox.
-
+        
         Called on startup to retry messages that failed to send.
-
+        
         Recovered entries (those that were in-flight when the process last
         crashed) are reconciled before re-dispatch when the adapter declares
         ``reconciles_unknown_send`` and exposes ``was_delivered`` — this avoids
         sending the same channel message twice (effectively-once). Otherwise
         delivery remains at-least-once.
-
+        
         Args:
             limit: Optional max messages to process
-
+            
         Returns:
             Tuple of (succeeded, failed) counts
         """
         if not self.outbox:
             return 0, 0
-
+        
         if not self.adapter:
             raise RuntimeError("No adapter configured")
-
+        
         async def sender(target: str, payload: Dict[str, Any]) -> bool:
             """Delivery function for outbox.drain()"""
             # Extract channel_id from target
@@ -757,11 +748,7 @@ class DurableDelivery:
             
             return success
         
-        annotator = None
-        if self.mark_recovered:
-            from functools import partial
-
-            annotator = partial(_annotate_recovered_payload, adapter=self.adapter)
+        annotator = _annotate_recovered_payload if self.mark_recovered else None
         return await self.outbox.drain(
             sender,
             limit=limit,

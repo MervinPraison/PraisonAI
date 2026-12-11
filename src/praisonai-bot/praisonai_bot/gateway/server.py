@@ -10582,14 +10582,26 @@ class WebSocketGateway:
             logger.debug("Outbound crash-replay skipped (size probe failed): %s", exc)
             return
 
-        from praisonai_bot.bots._delivery import _label_recovered_reply
+        from praisonai_bot.bots._chunk import _calculate_length
 
+        capabilities = getattr(bot, "platform_capabilities", None)
+        limit = getattr(capabilities, "max_message_length", 0)
+        unit = getattr(capabilities, "length_unit", "codepoints")
         marker = "\u267b\ufe0f Recovered after restart — this reply may be a duplicate.\n\n"
 
         async def _send(entry: Any) -> Any:
+            text = entry.reply_text
+            if not text.startswith(marker):
+                labelled = marker + text
+                if (
+                    not isinstance(limit, int)
+                    or limit <= 0
+                    or _calculate_length(labelled, unit) <= limit
+                ):
+                    text = labelled
             return await send_message(
                 entry.channel_id,
-                _label_recovered_reply(entry.reply_text, bot, prefix=marker),
+                text,
                 reply_to=entry.reply_to or None,
                 thread_id=entry.thread_id or None,
             )
