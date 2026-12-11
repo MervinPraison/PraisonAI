@@ -109,6 +109,14 @@ def test_score_minhash_method_removes_near_dups():
     assert r["kept_n"] == 1
 
 
+def test_diversity_does_not_count_bigrams_across_rows():
+    rows = _rows("red", "green", "blue")
+    result = score(rows, {"near_dup": False})
+    assert result["kept_n"] == 3
+    assert result["metrics"]["distinct_2"] == 0.0
+    assert any("low instruction diversity" in warning for warning in result["warnings"])
+
+
 def test_unknown_method_raises():
     import pytest
     with pytest.raises(ValueError):
