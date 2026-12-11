@@ -91,15 +91,12 @@ export class ExpressionCondition implements ConditionProtocol {
   }
 
   private compileExpression(expr: string): (context: Record<string, any>) => boolean {
-    // Simple expression parser for common patterns
-    // Supports: ==, !=, >, <, >=, <=, &&, ||, !
     return (context: Record<string, any>) => {
       try {
-        // Variables are resolved from the context by evaluateSimple; do not
-        // substitute their values into the text first, or the variable name
-        // being compared is replaced by its value and the lookup fails.
-        // Evaluate the expression (simplified - in production use a proper parser)
-        // This is a basic implementation for common cases
+        // This evaluator supports one comparison. Quoted values can contain
+        // operator characters, but a compound expression must fail closed.
+        const outsideQuotes = expr.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '');
+        if (/&&|\|\|/.test(outsideQuotes)) return false;
         return this.evaluateSimple(expr.trim(), context);
       } catch {
         return false;

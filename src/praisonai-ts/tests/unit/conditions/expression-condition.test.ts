@@ -20,4 +20,16 @@ describe('ExpressionCondition', () => {
     expect(new ExpressionCondition('flag').evaluate({ flag: 1 })).toBe(true);
     expect(new ExpressionCondition('flag').evaluate({ flag: 0 })).toBe(false);
   });
+
+  it.each(['&&', '||'])('rejects an unsupported compound %s expression', (operator) => {
+    expect(evaluateCondition(`status != "blocked" ${operator} approved == true`, {
+      status: 'blocked', approved: false,
+    })).toBe(false);
+  });
+
+  it('preserves operator characters inside a quoted value', () => {
+    expect(evaluateCondition('status == "waiting && queued || paused"', {
+      status: 'waiting && queued || paused',
+    })).toBe(true);
+  });
 });
