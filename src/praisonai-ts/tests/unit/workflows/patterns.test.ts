@@ -355,6 +355,17 @@ describe('AgentFlow.run with Include', () => {
     steps: [step('inner', async (input, ctx) => { ctx.set('from_child', 'yes'); return `child(${input})`; })],
   });
 
+  it('allows parallel sibling steps to include the same workflow', async () => {
+    const shared = child();
+    const flow = new AgentFlow({
+      name: 'parallel-reuse',
+      steps: [new Parallel([include(null, shared), include(null, shared)], 2, 'fail_all')],
+    });
+    const { output, results } = await flow.run('one');
+    expect(output).toBe('child(one)\n---\nchild(one)');
+    expect(results.map(result => result.status)).toEqual(['completed', 'completed']);
+  });
+
   it('runs a workflow instance with the previous output as input and merges its variables back', async () => {
     const flow = new AgentFlow({
       name: 'parent',
