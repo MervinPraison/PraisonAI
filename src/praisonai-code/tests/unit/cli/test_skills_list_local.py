@@ -1,44 +1,57 @@
-"""``praisonai skills list`` must run locally, not through the legacy CLI.
+"""The standalone skills list entry point only needs the local skill stack."""
 
-It used to re-enter ``PraisonAI().main()`` through the wrapper bridge, which
-imported the wrapper's optional third-party stack (NLTK -> SciPy -> NumPy) just
-to read SKILL.md files and printed that stack's ABI warnings (#7469).
-"""
+import os
+from pathlib import Path
+import subprocess
+import sys
 
 import pytest
-from typer.testing import CliRunner
 
 from praisonai_code.cli.configuration.paths import PROJECT_DATA_DIRNAME
 
 
-@pytest.fixture
-def project(tmp_path, monkeypatch):
-    monkeypatch.delenv("PRAISONAI_PROJECT", raising=False)
-    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
-    monkeypatch.chdir(tmp_path)
+@pytest.mark.parametrize("flags", [[], ["--verbose"]])
+def test_skills_list_without_legacy_or_science_imports(tmp_path, flags):
     skill = tmp_path / PROJECT_DATA_DIRNAME / "skills" / "probe-skill"
     skill.mkdir(parents=True)
     (skill / "SKILL.md").write_text(
         "---\nname: probe-skill\ndescription: a probe skill\n---\nBody.\n",
         encoding="utf-8",
     )
-    return tmp_path
+    script = """
+import runpy
+import sys
 
+class RejectOptionalImports:
+    def find_spec(self, fullname, path=None, target=None):
+        if (
+            fullname in {"praisonai", "praisonai_code.cli.legacy.praison_ai"}
+            or fullname.split(".")[0] in {"nltk", "numpy", "scipy"}
+        ):
+            raise AssertionError(f"skills list attempted to import {fullname}")
 
-def _fail(*_args, **_kwargs):
-    raise AssertionError("skills list must not re-enter the legacy CLI")
+sys.meta_path.insert(0, RejectOptionalImports())
+runpy.run_module("praisonai_code", run_name="__main__", alter_sys=True)
+"""
+    env = {
+        key: os.environ[key]
+        for key in ("PATH", "SYSTEMROOT")
+        if key in os.environ
+    }
+    env.update(
+        HOME=str(tmp_path),
+        USERPROFILE=str(tmp_path),
+        PRAISONAI_HOME=str(tmp_path / "home"),
+        PYTHONPATH=os.pathsep.join(str(Path(p).resolve()) for p in sys.path if p),
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script, "skills", "list", *flags],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
 
-
-@pytest.mark.parametrize("argv", [["list"], ["list", "--verbose"]])
-def test_skills_list_does_not_reenter_legacy_cli(project, monkeypatch, argv):
-    from praisonai_code import _wrapper_bridge
-    from praisonai_code.cli.commands import skills
-    from praisonai_code.cli.legacy.praison_ai import PraisonAI
-
-    monkeypatch.setattr(_wrapper_bridge, "run_wrapper_command", _fail)
-    monkeypatch.setattr(PraisonAI, "main", _fail)
-
-    result = CliRunner().invoke(skills.app, argv)
-
-    assert result.exit_code == 0, result.output
-    assert "probe-skill" in result.output
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "probe-skill: a probe skill" in result.stdout

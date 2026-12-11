@@ -95,17 +95,15 @@ def bundle_show(
 
 @app.command("list")
 def skills_list(
-    verbose: bool = typer.Option(False, "--verbose", "-v", help="Show detailed info"),
+    verbose: bool = typer.Option(False, "--verbose", "-v", help="Show skill descriptions (also shown by default)"),
 ):
     """List available skills."""
-    # Call the local handler directly. Re-entering the legacy
-    # ``PraisonAI().main()`` imported the wrapper and its optional third-party
-    # stack (NumPy/SciPy via NLTK) just to scan SKILL.md files (#7469).
-    from praisonai_code.cli.features.skills import SkillsHandler
-
     try:
-        SkillsHandler(verbose=True).list_skills(include_defaults=True)
-    except Exception as e:  # noqa: BLE001 - same message as the legacy handler
+        from praisonai_code.cli.features.skills import SkillsHandler
+
+        handler = SkillsHandler(verbose=True)
+        handler.list_skills(include_defaults=True)
+    except Exception as e:  # noqa: BLE001 - surface a friendly message
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(1)
 
