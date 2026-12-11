@@ -376,17 +376,20 @@ async def deliver_with_retry(
                 )
                 return False, f"{PERMANENT_ERROR_PREFIX} {last_error}"
             
-            # Check if we're out of attempts
+            # Extract the platform hint before the final-attempt exit. A durable
+            # caller receives only the error text and uses it to schedule retry.
+            mandated = server_retry_after(e)
             if attempt >= max_attempts:
                 logger.warning(
                     f"[{platform}] Delivery failed after {attempt} attempts "
                     f"to {channel_id}: {e}"
                 )
+                if mandated is not None and server_retry_after(Exception(last_error)) != mandated:
+                    last_error = f"[retry_after: {mandated:f}] {last_error}"
                 return False, f"Max attempts exceeded: {last_error}"
-            
+
             # Honour a server-mandated wait (Telegram retry_after, HTTP
             # Retry-After) over the generic backoff estimate.
-            mandated = server_retry_after(e)
             delay = mandated if mandated is not None else compute_backoff(backoff, attempt)
             
             # Widen this channel's lane so the next send does not immediately
