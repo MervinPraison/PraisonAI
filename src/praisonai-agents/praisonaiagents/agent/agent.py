@@ -3537,6 +3537,7 @@ Summary:"""
         self._file_snapshot = None
         self._snapshot_stack = []
         self._redo_stack = []
+        self._pending_snapshot_restore = None
         self._autonomy_turn_tool_count = 0
         self._consecutive_no_tool_turns = 0
         self._doom_recovery_active = False
@@ -3631,6 +3632,7 @@ Summary:"""
         self._file_snapshot = None
         self._snapshot_stack = []  # Stack of snapshot hashes for undo/redo
         self._redo_stack = []  # Redo stack
+        self._pending_snapshot_restore = None
         if config.effective_track_changes:
             try:
                 from ..snapshot import FileSnapshot
@@ -3681,13 +3683,15 @@ Summary:"""
             cfg = getattr(self, "autonomy_config", None)
             if isinstance(cfg, dict):
                 snapshot_dir = cfg.get("snapshot_dir")
-            self._file_snapshot = FileSnapshot(
+            snapshot = FileSnapshot(
                 project_path=new_root,
                 snapshot_dir=snapshot_dir,
             )
             with self._snapshot_lock:
+                self._file_snapshot = snapshot
                 self._snapshot_stack = []
                 self._redo_stack = []
+                self._pending_snapshot_restore = None
             return True
         except Exception as e:  # pragma: no cover - git may be unavailable
             logger.debug(f"Re-rooting FileSnapshot failed: {e}")
@@ -3709,25 +3713,7 @@ Summary:"""
             result = agent.start("Refactor utils.py")
             agent.undo()  # Restore original files
         """
-        if self._file_snapshot is None:
-            return False
-        
-        with self._snapshot_lock:
-            if not self._snapshot_stack:
-                return False
-            try:
-                target_hash = self._snapshot_stack[-1]
-                # Capture the working files, not the shadow repository's last
-                # commit, which is normally the pre-run snapshot itself.
-                current_hash = self._file_snapshot.track(message="pre-undo").commit_hash
-                if not self._file_snapshot.restore(target_hash):
-                    return False
-                self._snapshot_stack.pop()
-                self._redo_stack.append(current_hash)
-                return True
-            except Exception as e:
-                logger.debug(f"Undo failed: {e}")
-                return False
+        return self._move_snapshot("undo")
     
     def redo(self) -> bool:
         """Redo a previously undone set of file changes.
@@ -3737,22 +3723,35 @@ Summary:"""
         Returns:
             True if redo was successful, False if nothing to redo.
         """
-        if self._file_snapshot is None:
-            return False
-        
+        return self._move_snapshot("redo")
+
+    def _move_snapshot(self, operation: str) -> bool:
         with self._snapshot_lock:
-            if not self._redo_stack:
+            source, destination = self._snapshot_stack, self._redo_stack
+            if operation == "redo":
+                source, destination = destination, source
+            if self._file_snapshot is None or not source:
                 return False
+            target_hash = source[-1]
             try:
-                target_hash = self._redo_stack[-1]
-                current_hash = self._file_snapshot.track(message="pre-redo").commit_hash
+                pending = self._pending_snapshot_restore
+                if pending is None:
+                    current_hash = self._file_snapshot.track(message=f"pre-{operation}").commit_hash
+                    self._pending_snapshot_restore = (operation, target_hash, current_hash)
+                elif pending[:2] != (operation, target_hash):
+                    return False
+                else:
+                    # A partial restore must not replace the original backup
+                    # with a snapshot of the partly changed project on retry.
+                    current_hash = pending[2]
                 if not self._file_snapshot.restore(target_hash):
                     return False
-                self._redo_stack.pop()
-                self._snapshot_stack.append(current_hash)
+                source.pop()
+                destination.append(current_hash)
+                self._pending_snapshot_restore = None
                 return True
             except Exception as e:
-                logger.debug(f"Redo failed: {e}")
+                logger.debug(f"%s failed: %s", operation, e)
                 return False
     
     def diff(self, from_hash: Optional[str] = None):
@@ -4038,10 +4037,11 @@ Summary:"""
         """
         if self._file_snapshot is not None and self.autonomy_config.get("snapshot", False):
             try:
-                snap_info = self._file_snapshot.track(message="pre-autonomous")
                 with self._snapshot_lock:
+                    snap_info = self._file_snapshot.track(message="pre-autonomous")
                     self._snapshot_stack.append(snap_info.commit_hash)
                     self._redo_stack.clear()
+                    self._pending_snapshot_restore = None
             except Exception as e:
                 logger.debug(f"Pre-autonomous snapshot failed: {e}")
 

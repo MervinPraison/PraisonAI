@@ -228,7 +228,7 @@ class FileSnapshot:
         ignore_patterns = self._build_ignore_patterns()
         
         # Walk project and copy files
-        for root, dirs, files in os.walk(self.project_path):
+        for root, dirs, files in os.walk(self.project_path, onerror=self._raise_walk_error):
             # Skip ignored directories
             dirs[:] = [d for d in dirs if not self._should_ignore(d, ignore_patterns)]
             
@@ -238,41 +238,41 @@ class FileSnapshot:
                 if self._should_ignore(file, ignore_patterns):
                     continue
                 
-                src_path = os.path.join(root, file)
                 if rel_root == ".":
                     rel_path = file
                 else:
                     rel_path = os.path.join(rel_root, file)
-                
-                dst_path = os.path.join(self.shadow_path, rel_path)
-                
-                # Create directory if needed
-                os.makedirs(os.path.dirname(dst_path), exist_ok=True)
-                
-                # Copy file
-                try:
-                    shutil.copy2(src_path, dst_path)
-                    files_to_track.append(rel_path)
-                except (IOError, OSError) as e:
-                    logger.warning(f"Failed to copy {src_path}: {e}")
+                files_to_track.append(rel_path)
         
         # Prune shadow files whose source has been removed from the project,
         # so a later commit can record the deletion (the shadow tree must
         # mirror the project, not be append-only).
         tracked_now = set(files_to_track)
-        for root, dirs, files in os.walk(self.shadow_path):
+        for root, dirs, files in os.walk(self.shadow_path, onerror=self._raise_walk_error):
             if ".git" in root.split(os.sep):
                 continue
             rel_root = os.path.relpath(root, self.shadow_path)
             for file in files:
                 rel_path = file if rel_root == "." else os.path.join(rel_root, file)
                 if rel_path not in tracked_now:
-                    try:
-                        os.remove(os.path.join(root, file))
-                    except OSError:
-                        pass
+                    os.remove(os.path.join(root, file))
+
+        # Prune before copying so a project file can replace a former shadow
+        # directory (and a project directory can replace a former file).
+        # Any copy failure must abort the snapshot before undo can change files.
+        for rel_path in files_to_track:
+            src = os.path.join(self.project_path, rel_path)
+            dst = os.path.join(self.shadow_path, rel_path)
+            if os.path.isdir(dst):
+                shutil.rmtree(dst)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copy2(src, dst)
         
         return files_to_track
+
+    @staticmethod
+    def _raise_walk_error(error: OSError) -> None:
+        raise error
     
     def _should_ignore(self, name: str, patterns: set) -> bool:
         """Check if a file/directory should be ignored."""
@@ -459,8 +459,9 @@ class FileSnapshot:
                     for path in tree.stdout.split(b"\0")
                     if path
                 }
-                if committed:
-                    self._run_git("checkout", commit_hash, "--", ".")
+                # Update the shadow tree exactly, including empty snapshots
+                # and file/directory replacements.
+                self._run_git("read-tree", "--reset", "-u", commit_hash)
                 
                 # Remove project files not present in the target commit, but
                 # ONLY files the snapshot would have tracked. Ignored/excluded
@@ -468,7 +469,7 @@ class FileSnapshot:
                 # commit, so pruning them here would silently destroy user data
                 # the snapshot never managed. Mirror _sync_files()'s exclusions.
                 ignore_patterns = self._build_ignore_patterns()
-                for root, dirs, files_list in os.walk(self.project_path):
+                for root, dirs, files_list in os.walk(self.project_path, onerror=self._raise_walk_error):
                     if ".git" in root.split(os.sep):
                         continue
                     dirs[:] = [
@@ -481,18 +482,22 @@ class FileSnapshot:
                             continue
                         rel_path = file if rel_root == "." else os.path.join(rel_root, file)
                         if rel_path not in committed:
-                            try:
-                                os.remove(os.path.join(root, file))
-                            except OSError:
-                                pass
+                            os.remove(os.path.join(root, file))
                 
                 # Copy the committed files back to the project.
                 for rel_path in committed:
                     src = os.path.join(self.shadow_path, rel_path)
-                    if os.path.exists(src):
-                        dst = os.path.join(self.project_path, rel_path)
-                        os.makedirs(os.path.dirname(dst), exist_ok=True)
-                        shutil.copy2(src, dst)
+                    dst = os.path.join(self.project_path, rel_path)
+                    if os.path.isdir(dst):
+                        directories = []
+                        for directory, dirs, files in os.walk(dst, onerror=self._raise_walk_error):
+                            if files or any(self._should_ignore(name, ignore_patterns) for name in dirs):
+                                raise IsADirectoryError(f"Cannot replace {dst}: it contains files excluded from snapshots")
+                            directories.append(directory)
+                        for directory in reversed(directories):
+                            os.rmdir(directory)
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    shutil.copy2(src, dst)
             
             return True
         except Exception as e:

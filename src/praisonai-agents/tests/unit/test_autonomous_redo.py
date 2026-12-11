@@ -3,6 +3,12 @@ import asyncio
 import pytest
 
 from praisonaiagents import Agent
+from praisonaiagents.snapshot import snapshot as snapshot_module
+
+
+@pytest.fixture(autouse=True)
+def isolate_snapshot_storage(tmp_path_factory, monkeypatch):
+    monkeypatch.setattr(snapshot_module, "DEFAULT_SNAPSHOT_DIR", str(tmp_path_factory.mktemp("snapshots")))
 
 
 @pytest.mark.parametrize("async_run", [False, True])
@@ -41,7 +47,7 @@ def test_autonomous_undo_redo_restores_actual_files(tmp_path, monkeypatch, async
         assert (tmp_path / ".env").read_text() == "secret"
 
 
-def test_snapshot_restore_failure_does_not_consume_stacks(tmp_path, monkeypatch):
+def test_partial_restore_preserves_original_backup_across_retry(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     file = tmp_path / "file.txt"
     file.write_text("before")
@@ -49,11 +55,15 @@ def test_snapshot_restore_failure_does_not_consume_stacks(tmp_path, monkeypatch)
     agent._take_pre_autonomous_snapshot()
     file.write_text("after")
     original_restore = agent._file_snapshot.restore
-    monkeypatch.setattr(agent._file_snapshot, "restore", lambda *args: False)
+    def partial_restore(*args):
+        file.write_text("partial")
+        return False
+
+    monkeypatch.setattr(agent._file_snapshot, "restore", partial_restore)
     assert not agent.undo()
     assert len(agent._snapshot_stack) == 1
     assert agent._redo_stack == []
-    assert file.read_text() == "after"
+    assert file.read_text() == "partial"
     monkeypatch.setattr(agent._file_snapshot, "restore", original_restore)
     assert agent.undo()
     monkeypatch.setattr(agent._file_snapshot, "restore", lambda *args: False)
@@ -63,6 +73,72 @@ def test_snapshot_restore_failure_does_not_consume_stacks(tmp_path, monkeypatch)
     monkeypatch.setattr(agent._file_snapshot, "restore", original_restore)
     assert agent.redo()
     assert file.read_text() == "after"
+
+
+@pytest.mark.parametrize("starts_as_dir", [False, True])
+def test_undo_redo_file_directory_replacement(tmp_path, monkeypatch, starts_as_dir):
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "pkg"
+
+    def create(as_directory):
+        if as_directory:
+            nested = path / "nested"
+            nested.mkdir(parents=True)
+            (nested / "source.py").write_text("directory version")
+        else:
+            path.write_text("file version")
+
+    create(starts_as_dir)
+    agent = Agent(name="redo", autonomy={"enabled": True, "snapshot": True, "track_changes": True})
+    agent._take_pre_autonomous_snapshot()
+    if starts_as_dir:
+        (path / "nested" / "source.py").unlink()
+        (path / "nested").rmdir()
+        path.rmdir()
+    else:
+        path.unlink()
+    create(not starts_as_dir)
+
+    for action, directory in ((agent.undo, starts_as_dir), (agent.redo, not starts_as_dir)):
+        assert action()
+        if directory:
+            assert (path / "nested" / "source.py").read_text() == "directory version"
+        else:
+            assert path.read_text() == "file version"
+
+
+def test_undo_stops_when_pre_restore_backup_fails(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "file.txt"
+    path.write_text("before")
+    agent = Agent(name="redo", autonomy={"enabled": True, "snapshot": True, "track_changes": True})
+    agent._take_pre_autonomous_snapshot()
+    path.write_text("after")
+
+    with monkeypatch.context() as patch:
+        def deny_copy(*args, **kwargs):
+            raise OSError("copy failed")
+
+        patch.setattr(snapshot_module.shutil, "copy2", deny_copy)
+        assert not agent.undo()
+    assert path.read_text() == "after"
+    assert agent.undo()
+    assert path.read_text() == "before"
+
+
+def test_restore_preserves_ignored_files_in_replaced_directory(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "pkg"
+    path.write_text("file version")
+    agent = Agent(name="redo", autonomy={"enabled": True, "snapshot": True, "track_changes": True})
+    agent._take_pre_autonomous_snapshot()
+    path.unlink()
+    path.mkdir()
+    ignored = path / ".env"
+    ignored.write_text("keep")
+
+    assert not agent.undo()
+    assert ignored.read_text() == "keep"
 
 
 def test_multiple_autonomous_runs_undo_redo_in_order(tmp_path, monkeypatch):
@@ -108,3 +184,26 @@ def test_invalid_snapshot_does_not_delete_files(tmp_path, monkeypatch):
     agent = Agent(name="redo", autonomy={"enabled": True, "snapshot": True, "track_changes": True})
     assert not agent._file_snapshot.restore("not-a-commit")
     assert file.read_text() == "keep"
+
+
+def test_undo_reports_failed_removal_from_nonempty_project(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    agent = Agent(name="redo", autonomy={"enabled": True, "snapshot": True, "track_changes": True})
+    agent._take_pre_autonomous_snapshot()
+    path = tmp_path / "added.txt"
+    path.write_text("after")
+    remove = snapshot_module.os.remove
+
+    def deny_project_removal(target):
+        if target == str(path):
+            raise PermissionError(target)
+        return remove(target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(snapshot_module.os, "remove", deny_project_removal)
+        assert not agent.undo()
+    assert path.read_text() == "after"
+    assert agent.undo()
+    assert not path.exists()
+    assert agent.redo()
+    assert path.read_text() == "after"
