@@ -1,7 +1,9 @@
 """Gateway enactment of multi-agent rooms (Issue #5768)."""
 
 import asyncio
+import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -67,6 +69,45 @@ def test_room_resumes_from_persisted_history():
     fresh.chat("second")
     assert len(fresh.chat_history) > len(persisted)
     assert "first" in agents["researcher"].prompts[0]
+
+
+def test_auto_room_routes_and_replays_after_store_restart(tmp_path, monkeypatch):
+    from praisonaiagents.llm.openai_client import OpenAIClient
+    from praisonaiagents.session.store import DefaultSessionStore
+    from praisonai_bot.bots._session import BotSessionManager
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_AUXILIARY_MODEL", "gpt-4o-mini")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    for key in ("OPENAI_BASE_URL", "OPENAI_API_BASE"):
+        monkeypatch.delenv(key, raising=False)
+    message = SimpleNamespace(content='["researcher"]', role="assistant", tool_calls=None)
+    choice = SimpleNamespace(message=message, index=0, finish_reason="stop")
+    select = AsyncMock(return_value=SimpleNamespace(choices=[choice], usage=None))
+    monkeypatch.setattr(OpenAIClient, "acreate_completion", select)
+    agents = {"researcher": FakeAgent("researcher", mention="critic"), "critic": FakeAgent("critic")}
+    cfg = {"desk": {"agents": list(agents), "routing": "auto"}}
+    room = build_rooms(cfg, agents)["room:desk"]
+    store_dir = str(tmp_path / "sessions")
+    mgr = BotSessionManager(platform="test", store=DefaultSessionStore(session_dir=store_dir))
+    out = asyncio.run(mgr.chat(room, "alice", "review this"))
+    assert out.count("**researcher**") == out.count("**critic**") == 1
+    select.assert_awaited_once()
+    request = select.await_args
+    messages = request.kwargs.get("messages") or request.args[0]
+    assert json.loads(messages[-1]["content"])["message"] == "review this"
+    assert not request.kwargs.get("tools")
+
+    fresh = build_rooms(cfg, agents)["room:desk"]
+    mgr = BotSessionManager(platform="test", store=DefaultSessionStore(session_dir=store_dir))
+    events = fresh._to_events(mgr._load_history("alice"))
+    assert events[0].recipients == ("researcher",)
+    assert [(t.speaker, t.round) for t in events[1:]] == [("researcher", 0), ("critic", 1)]
+    planner = fresh.config.build_planner()
+    assert planner.plan_next(list(agents), events[:1]) == "researcher"
+    assert planner.plan_next(list(agents), events) is None
+    select.assert_awaited_once()
 
 
 def test_room_async_path():

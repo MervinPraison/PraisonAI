@@ -20,14 +20,43 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
-from typing import Any, Dict, List, Mapping, Optional
+from dataclasses import replace
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from praisonaiagents.rooms import Room, RoomConfig, RoomEvent
 
 logger = logging.getLogger(__name__)
 
 ROOM_ROUTE_PREFIX = "room:"
+_ROUTED_REPLY = "[room routing v1] "
+
+
+class LLMRecipientRouter:
+    """Make one tool-free selection using the configured auxiliary model."""
+
+    def __init__(self, members: Mapping[str, Any]) -> None:
+        self.members = members
+
+    async def route(self, roster: Sequence[str], opener: RoomEvent) -> Sequence[str]:
+        from praisonaiagents import Agent
+        from praisonaiagents.config.loader import get_small_model
+        from praisonaiagents.llm.model_providers import default_auxiliary_model
+
+        selector = Agent(
+            name="Room recipient selector",
+            instructions="Choose the smallest set of participants suited to the message. "
+                         "Return only a JSON array of IDs from the supplied roster.",
+            model=get_small_model(fallback=default_auxiliary_model()),
+            tools=[], skills=False, rules=False, output="silent",
+        )
+        roles = {
+            aid: getattr(self.members[aid], "role", None) for aid in roster if aid in self.members
+        }
+        prompt = json.dumps({"roster": roles, "message": opener.content})
+        answer = await selector.achat(prompt, stream=False)
+        return json.loads(answer)
 
 
 class GatewayRoom:
@@ -101,6 +130,21 @@ class GatewayRoom:
             role = msg.get("role")
             content = str(msg.get("content") or "")
             if role == "assistant":
+                if content.startswith(_ROUTED_REPLY):
+                    # The session store only guarantees role/content on reload.
+                    # Keep the decision and the exact rounds (including passes)
+                    # together so replay does not re-run the selector.
+                    try:
+                        record = json.loads(content[len(_ROUTED_REPLY):])
+                        turns = [RoomEvent(**turn) for turn in record["turns"]]
+                        recipients = tuple(record["recipients"])
+                    except (KeyError, TypeError, ValueError):
+                        logger.debug("Ignoring unrecognised room routing record")
+                    else:
+                        if events and events[-1].speaker == self._human and hasattr(events[-1], "recipients"):
+                            events[-1] = replace(events[-1], recipients=recipients)
+                        events.extend(turns)
+                        continue
                 for aid in prefixes:
                     if content.startswith(f"{aid}: "):
                         events.append(RoomEvent(speaker=aid, content=content[len(aid) + 2:]))
@@ -175,19 +219,36 @@ class GatewayRoom:
         self, prompt: str, blocking: bool, attachments: Any, cancel_token: Any
     ) -> str:
         opts = {k: v for k, v in (("attachments", attachments), ("cancel_token", cancel_token)) if v}
+        if cancel_token is not None and cancel_token.is_set():
+            raise InterruptedError(f"room {self.config.name!r} run cancelled")
         room = Room(
             self.config,
             {aid: self._speaker(aid, a, blocking, opts) for aid, a in self.agents.items()},
         )
+        if getattr(self.config, "routing", None) == "auto":
+            room.router = LLMRecipientRouter(self.agents)
         room.transcript = self._to_events(self.chat_history)
+        opener_index = len(room.transcript)
         turns = await room.on_message(RoomEvent(speaker=self._human, content=prompt))
 
         spoken = [t for t in turns if t.content and not t.passed]
         history = list(self.chat_history or [])
         history.append({"role": "user", "content": prompt})
-        history.extend(
-            {"role": "assistant", "content": f"{t.speaker}: {t.content}"} for t in spoken
-        )
+        recipients = getattr(room.transcript[opener_index], "recipients", ())
+        if recipients:
+            record = {
+                "recipients": recipients,
+                "turns": [
+                    {"speaker": t.speaker, "content": t.content, "round": t.round, "passed": t.passed}
+                    for t in turns
+                ],
+            }
+            content = _ROUTED_REPLY + json.dumps(record, ensure_ascii=False)
+            history.append({"role": "assistant", "content": content})
+        else:
+            history.extend(
+                {"role": "assistant", "content": f"{t.speaker}: {t.content}"} for t in spoken
+            )
         self.chat_history = history
         return "\n\n".join(f"**{t.speaker}**: {t.content}" for t in spoken)
 
@@ -255,6 +316,8 @@ def build_rooms(
     rooms: Dict[str, GatewayRoom] = {}
     for name, data in (rooms_cfg or {}).items():
         config = RoomConfig.from_dict(str(name), data or {})
+        if data and data.get("routing") == "auto" and not hasattr(config, "routing"):
+            raise ValueError(f"Room {name!r}: auto routing requires an updated praisonaiagents package")
         missing = [a for a in config.roster if a not in agents]
         if missing:
             logger.warning(

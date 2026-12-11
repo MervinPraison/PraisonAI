@@ -1,6 +1,7 @@
 """Tests for the room config + enacting runtime (Issue #5067)."""
 
 import asyncio
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -47,6 +48,46 @@ def test_room_round0_fans_out_to_every_agent():
 
     assert [e.speaker for e in produced] == ["planner", "coder", "reviewer"]
     assert all(e.round == 0 for e in produced)
+
+
+def test_auto_routing_records_recipients_and_replays_without_router():
+    cfg = RoomConfig.from_dict("desk", {"agents": ["writer", "critic", "coder"], "routing": "auto"})
+    router = AsyncMock()
+    router.route.return_value = ["coder", "unknown", "critic", "critic"]
+    room = Room(cfg, _echo_agents(*cfg.roster), router=router)
+    turns = asyncio.run(room.on_message(RoomEvent("user", "Assess the patch")))
+    assert [turn.speaker for turn in turns] == ["critic", "coder"]
+    opener = room.transcript[0]
+    assert opener.recipients == ("critic", "coder")
+    fresh = Room(RoomConfig.from_dict("desk", cfg.to_dict()), _echo_agents(*cfg.roster))
+    assert fresh.planner.plan_next(cfg.roster, [opener]) == "critic"
+    assert fresh.planner.plan_next(cfg.roster, [opener, turns[0]]) == "coder"
+    assert fresh.planner.plan_next(cfg.roster, room.transcript) is None
+    router.route.assert_awaited_once()
+
+
+@pytest.mark.parametrize(("routing", "lead", "text", "expected"), [
+    ("mentions", None, "hello", ["a", "b"]),
+    ("auto", "b", "hello", ["b"]),
+    ("auto", None, "@a hello", ["a"]),
+])
+def test_existing_addressing_bypasses_router(routing, lead, text, expected):
+    cfg = RoomConfig("desk", ["a", "b"], lead=lead, routing=routing)
+    router = AsyncMock()
+    room = Room(cfg, _echo_agents(*cfg.roster), router=router)
+    assert [e.speaker for e in asyncio.run(room.on_message(RoomEvent("user", text)))] == expected
+    router.route.assert_not_awaited()
+
+
+@pytest.mark.parametrize("invalid", [[], ["unknown"], "a", {"a": True}])
+def test_invalid_selection_records_roster_fallback(invalid):
+    cfg = RoomConfig("desk", ["a", "b"], routing="auto")
+    router = AsyncMock()
+    router.route.return_value = invalid
+    room = Room(cfg, _echo_agents(*cfg.roster), router=router)
+    turns = asyncio.run(room.on_message(RoomEvent("user", "hello")))
+    assert room.transcript[0].recipients == ("a", "b")
+    assert [t.speaker for t in turns] == ["a", "b"]
 
 
 def test_room_mention_admits_only_mentioned_agent_next_round():
