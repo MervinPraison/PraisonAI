@@ -136,7 +136,10 @@ describe('MemoryCache expired capacity', () => {
     expect(await cache.get('oldest-live')).toBe('keep');
   });
 
-  it('lists and counts only unexpired values without requiring a read first', async () => {
+  it.each([
+    ['size', 1],
+    ['keys', ['live']],
+  ] as const)('%s excludes expired values without requiring a read first', async (method, expected) => {
     jest.useFakeTimers();
     jest.setSystemTime(1_000);
     const cache = new MemoryCache();
@@ -144,8 +147,7 @@ describe('MemoryCache expired capacity', () => {
     await cache.set('live', 'keep');
     jest.setSystemTime(1_011);
 
-    expect(await cache.size()).toBe(1);
-    expect(await cache.keys()).toEqual(['live']);
+    expect(await cache[method]()).toEqual(expected);
   });
 });
 
