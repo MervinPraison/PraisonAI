@@ -98,13 +98,16 @@ def skills_list(
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Show detailed info"),
 ):
     """List available skills."""
-    from praisonai_code._wrapper_bridge import run_wrapper_command
-    
-    argv = ['skills', 'list']
-    if verbose:
-        argv.append('--verbose')
-    
-    run_wrapper_command(argv, feature="skills")
+    # Call the local handler directly. Re-entering the legacy
+    # ``PraisonAI().main()`` imported the wrapper and its optional third-party
+    # stack (NumPy/SciPy via NLTK) just to scan SKILL.md files (#7469).
+    from praisonai_code.cli.features.skills import SkillsHandler
+
+    try:
+        SkillsHandler(verbose=True).list_skills(include_defaults=True)
+    except Exception as e:  # noqa: BLE001 - same message as the legacy handler
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(1)
 
 
 @app.command("validate")
