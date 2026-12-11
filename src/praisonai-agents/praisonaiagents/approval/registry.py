@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import asyncio
 import collections
-import concurrent.futures
 import contextlib
 import contextvars
 import threading
@@ -203,11 +202,6 @@ class ApprovalRegistry:
         self._yaml_approved_tools: contextvars.ContextVar[Set[str]] = contextvars.ContextVar(
             "yaml_approved_tools", default=set()
         )
-
-        # In-flight human approvals keyed by call identity, so concurrent
-        # identical gated calls share one prompt (see ``_join_inflight``).
-        self._inflight: Dict[str, concurrent.futures.Future] = {}
-        self._inflight_lock = threading.Lock()
 
         # Timeout for async approval calls
         self.timeout: float = 300.0
@@ -436,73 +430,6 @@ class ApprovalRegistry:
             yield
         finally:
             self._active_scope.reset(token)
-
-    # ── In-flight coalescing ─────────────────────────────────────────────
-    #
-    # Concurrent identical gated calls (same scope, tool and arguments) share
-    # one pending human decision: the first becomes the leader and asks the
-    # backend; the rest wait for its outcome instead of raising duplicate
-    # prompts. This matches the sequential behaviour, where an approved call
-    # pre-approves an identical later call through the context cache. Sync and
-    # async callers use separate keys so a sync follower can never block an
-    # event loop thread that its async leader needs.
-
-    def _inflight_key(
-        self,
-        mode: str,
-        tool_name: str,
-        arguments: Optional[Dict],
-        agent_name: Optional[str],
-        scope_id: Optional[str],
-    ) -> Optional[str]:
-        key = self._approval_cache_key(tool_name, arguments or {}, agent_name, scope_id)
-        if key.endswith(":unhashable"):
-            return None  # distinct calls could collide; never coalesce them
-        return f"{mode}|{key}"
-
-    def _join_inflight(self, key: Optional[str]):
-        """Return ``(is_leader, future)`` for *key*; ``(True, None)`` if no key."""
-        if key is None:
-            return True, None
-        with self._inflight_lock:
-            pending = self._inflight.get(key)
-            if pending is not None:
-                return False, pending
-            pending = concurrent.futures.Future()
-            self._inflight[key] = pending
-            return True, pending
-
-    def _settle_inflight(
-        self,
-        key: Optional[str],
-        pending: Optional[concurrent.futures.Future],
-        decision: Optional[ApprovalDecision],
-    ) -> None:
-        if pending is None:
-            return
-        with self._inflight_lock:
-            if self._inflight.get(key) is pending:
-                del self._inflight[key]
-        if decision is None:  # leader failed or was cancelled: fail closed
-            decision = ApprovalDecision(approved=False, reason="Approval request did not complete")
-        if not pending.done():
-            pending.set_result(decision)
-
-    def _follow_leader(
-        self,
-        decision: ApprovalDecision,
-        request: ApprovalRequest,
-        tool_name: str,
-        arguments: Dict,
-        agent_name: Optional[str],
-        scope_id: Optional[str],
-    ) -> ApprovalDecision:
-        stale = self._reject_if_stale(request)
-        if stale is not None:
-            return stale
-        if decision.approved:
-            self.mark_approved(tool_name, arguments, agent_name, scope_id)
-        return decision
 
     def is_already_approved(
         self,
@@ -821,19 +748,8 @@ class ApprovalRegistry:
             liveness=liveness,
         )
 
-        key = self._inflight_key("sync", tool_name, arguments, agent_name, scope_id)
-        is_leader, pending = self._join_inflight(key)
-        if not is_leader:
-            with _human_wait_scope():
-                try:
-                    shared = pending.result(timeout=self.timeout)
-                except concurrent.futures.TimeoutError:
-                    shared = ApprovalDecision(approved=False, reason="Approval timed out")
-            return self._follow_leader(shared, request, tool_name, arguments, agent_name, scope_id)
-
         # Replay: a person is actually being asked (the fast paths above are not).
         from ..trace.context_events import _approval_begin, _approval_end
-        decision = None
         _trace = _approval_begin(request)
         try:
             with _human_wait_scope():
@@ -863,10 +779,8 @@ class ApprovalRegistry:
         except BaseException as exc:
             _approval_end(_trace, error=exc)
             _trace = None
-            decision = None
             raise
         finally:
-            self._settle_inflight(key, pending, decision)
             if _trace is not None:
                 _approval_end(_trace, decision)
 
@@ -922,24 +836,8 @@ class ApprovalRegistry:
             liveness=liveness,
         )
 
-        key = self._inflight_key("async", tool_name, arguments, agent_name, scope_id)
-        is_leader, pending = self._join_inflight(key)
-        if not is_leader:
-            async with _human_wait_scope():
-                try:
-                    # shield: a follower's timeout/cancel must not cancel the
-                    # leader's shared future.
-                    shared = await asyncio.wait_for(
-                        asyncio.shield(asyncio.wrap_future(pending)),
-                        timeout=self.timeout,
-                    )
-                except asyncio.TimeoutError:
-                    shared = ApprovalDecision(approved=False, reason="Approval timed out")
-            return self._follow_leader(shared, request, tool_name, arguments, agent_name, scope_id)
-
         # Replay: a person is actually being asked (the fast paths above are not).
         from ..trace.context_events import _approval_begin, _approval_end
-        decision = None
         _trace = _approval_begin(request)
         try:
             try:
@@ -966,10 +864,8 @@ class ApprovalRegistry:
         except BaseException as exc:
             _approval_end(_trace, error=exc)
             _trace = None
-            decision = None
             raise
         finally:
-            self._settle_inflight(key, pending, decision)
             if _trace is not None:
                 _approval_end(_trace, decision)
 

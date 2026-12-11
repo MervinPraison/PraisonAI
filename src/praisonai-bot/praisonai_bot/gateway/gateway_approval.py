@@ -17,7 +17,10 @@ Design:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+from concurrent.futures import Future
+from threading import Lock
 from typing import Optional
 
 from praisonaiagents.approval.protocols import (
@@ -43,6 +46,8 @@ class GatewayApprovalBackend:
     3. Returns :class:`ApprovalDecision` to the agent.
 
     If the timeout is reached, the request is **denied** (fail-closed).
+    Concurrent identical requests in one Agent turn share a prompt. An
+    approval for one call covers only the first request.
 
     Args:
         manager: Optional :class:`ExecApprovalManager` instance.
@@ -72,6 +77,8 @@ class GatewayApprovalBackend:
         self._manager = manager
         self._timeout = timeout
         self._notify_url = notify_url
+        self._inflight: dict[tuple[int, str], Future[Optional[ApprovalDecision]]] = {}
+        self._inflight_lock = Lock()
 
     @property
     def manager(self) -> ExecApprovalManager:
@@ -84,6 +91,72 @@ class GatewayApprovalBackend:
 
         Satisfies :class:`praisonaiagents.approval.protocols.ApprovalProtocol`.
         """
+        key = self._pending_key(request)
+        if key is None:
+            return await self._request_approval(request)
+
+        with self._inflight_lock:
+            pending = self._inflight.get(key)
+            leader = pending is None
+            if leader:
+                pending = self._inflight[key] = Future()
+
+        if not leader:
+            try:
+                decision = await asyncio.wait_for(
+                    asyncio.shield(asyncio.wrap_future(pending)), self._timeout,
+                )
+            except asyncio.TimeoutError:
+                decision = None
+            if decision is None:
+                return ApprovalDecision(approved=False, reason="Approval request did not complete")
+            if decision.approved:
+                if self.manager._is_always_allowed(
+                    request.tool_name, request.arguments, request.agent_name or "",
+                ):
+                    return ApprovalDecision(
+                        approved=True, reason="allow-always", approver="gateway:human",
+                    )
+                return ApprovalDecision(
+                    approved=False,
+                    reason="Matching pending request handled by the first call. Do not retry the duplicate.",
+                )
+            return ApprovalDecision(approved=False, reason=decision.reason, approver=decision.approver)
+
+        decision = None
+        try:
+            decision = await self._request_approval(request)
+            return decision
+        finally:
+            with self._inflight_lock:
+                del self._inflight[key]
+            pending.set_result(decision)
+
+    def _pending_key(self, request: ApprovalRequest) -> Optional[tuple[int, str]]:
+        try:
+            from praisonaiagents.agent.tool_execution import _active_turn_cancel
+        except ImportError:
+            # Older supported core SDKs do not expose the per-turn context.
+            return None
+
+        turn = _active_turn_cancel.get()
+        if turn is None or getattr(turn[0], "_approval_backend", None) is not self:
+            return None
+        try:
+            identity = json.dumps(
+                (
+                    request.tool_name, request.arguments, request.risk_level,
+                    request.agent_name, request.session_id,
+                    sorted(set(request.authorized_reviewers or ())), request.context,
+                ),
+                sort_keys=True, allow_nan=False,
+            )
+        except (TypeError, ValueError, RecursionError):
+            return None
+        # The Agent binds a new tuple for each turn, even without a cancel token.
+        return id(turn), identity
+
+    async def _request_approval(self, request: ApprovalRequest) -> ApprovalDecision:
         # Bind this pending approval to the originating turn's liveness when the
         # caller stamped a session id / run generation (the latter travels in
         # ``context`` to avoid widening the core contract). Both optional and a
@@ -112,6 +185,9 @@ class GatewayApprovalBackend:
             resolution: Resolution = await asyncio.wait_for(
                 future, timeout=self._timeout,
             )
+        except asyncio.CancelledError:
+            self.manager.remove(request_id)
+            raise
         except asyncio.TimeoutError:
             # Clean up the dangling request from the manager
             self.manager.remove(request_id)
