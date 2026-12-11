@@ -7,10 +7,9 @@ directly — turning "run the agent K times, keep what passed, fine-tune on it,
 re-run to measure gain" into a supported pipeline instead of a hand-rolled
 script.
 
-The report's *serialised JSON* is the contract with the (sibling) core trials
-engine, so the loader is duck-typed over plain dicts: any report exposing
-``package`` and ``cases`` (each with ``case_id`` and ``attempts``) works, whether
-it comes from the core engine or an interim adapter.
+The exporter accepts the core trials engine's report object or serialised JSON
+(``package_name`` and an ``attempts`` mapping keyed by case name). It also
+accepts adapter reports with a ``cases`` list containing embedded attempts.
 
 Selection discipline (each skip is counted, never silent):
 
@@ -37,6 +36,7 @@ files.
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Optional
@@ -96,6 +96,34 @@ def _load_report(report: Any) -> Any:
     if isinstance(report, (str, Path)):
         return json.loads(Path(report).read_text())
     return report
+
+
+def _core_attempt(attempt: Any, index: int) -> dict[str, Any]:
+    """Adapt a core TrialAttempt without depending on the agents package."""
+    score = _get(attempt, "score")
+    record = _get(attempt, "record")
+    prompt = _get(record, "input")
+    return {
+        "attempt_index": _get(attempt, "attempt", index),
+        "score": _get(score, "value"),
+        "passed": _get(score, "passed"),
+        "input": prompt,
+        "output": _get(record, "output", _get(attempt, "output")) if prompt is not None else None,
+        "tool_calls": _get(record, "tool_calls"),
+    }
+
+
+def _cases_with_attempts(report: Any) -> Iterator[tuple[str, list[Any]]]:
+    core_attempts = _get(report, "attempts")
+    if isinstance(core_attempts, Mapping):
+        for case_name, attempts in core_attempts.items():
+            yield str(case_name), [
+                _core_attempt(attempt, index) for index, attempt in enumerate(attempts)
+            ]
+        return
+    for case in _get(report, "cases", []) or []:
+        case_id = str(_get(case, "case_id", _get(case, "id", "")))
+        yield case_id, list(_get(case, "attempts", []) or [])
 
 
 def _pass_threshold(attempt: Any) -> Optional[float]:
@@ -272,9 +300,7 @@ def export_trials(
     summary = ExportSummary()
     lines: list[_Line] = []
 
-    for case in _get(report, "cases", []) or []:
-        attempts = list(_get(case, "attempts", []) or [])
-        case_id = str(_get(case, "case_id", _get(case, "id", "")))
+    for case_id, attempts in _cases_with_attempts(report):
         if frontier_only:
             rate = _pass_rate(attempts)
             if rate is None or not (0.0 < rate < 1.0):
@@ -286,7 +312,7 @@ def export_trials(
                 continue
             row = {"conversations": turns} if format == "messages" else _to_alpaca(turns)
             lines.append(
-                _Line(row=row, case_id=case_id, attempt_index=idx,
+                _Line(row=row, case_id=case_id, attempt_index=_get(attempt, "attempt_index", idx),
                       score=_get(attempt, "score"))
             )
 

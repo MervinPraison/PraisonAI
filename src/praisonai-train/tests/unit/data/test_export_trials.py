@@ -33,6 +33,47 @@ def _read_jsonl(path):
     return [json.loads(ln) for ln in path.read_text().splitlines() if ln.strip()]
 
 
+@pytest.mark.parametrize("use_path", [False, True], ids=["dict", "saved-report"])
+def test_export_canonical_trial_report(tmp_path, use_path):
+    report = {
+        "package_name": "canonical",
+        "attempts": {
+            "arithmetic": [
+                {"attempt": 3, "output": "4",
+                 "score": {"value": 0.8, "passed": True, "reason": "verified"},
+                 "record": {"input": "2 + 2?", "output": "4", "tool_calls": []}},
+                {"attempt": 4, "output": "5",
+                 "score": {"value": 0.4, "passed": False},
+                 "record": {"input": "2 + 2?", "output": "5", "tool_calls": []}},
+                {"attempt": 5, "output": "4",
+                 "score": {"value": 1.0, "passed": True},
+                 "record": {"input": "2 + 2?", "output": "4", "tool_calls": ["calc"]}},
+                {"attempt": 6, "output": "4",
+                 "score": {"value": 1.0, "passed": True}, "record": None},
+            ],
+        },
+    }
+    if use_path:
+        report_path = tmp_path / "trials.json"
+        report_path.write_text(json.dumps(report))
+        report = report_path
+    out = tmp_path / "train.jsonl"
+
+    summary = export_trials(report, out)
+
+    assert summary.written == 1
+    assert summary.skipped_failed == 1
+    assert summary.skipped_tool_runs == 1
+    assert summary.skipped_no_text == 1
+    assert _read_jsonl(out) == [{"conversations": [
+        {"role": "user", "content": "2 + 2?"},
+        {"role": "assistant", "content": "4"},
+    ]}]
+    meta = json.loads((tmp_path / "train.jsonl.meta.json").read_text())
+    assert meta["package"] == "canonical"
+    assert meta["lines"] == [{"case_id": "arithmetic", "attempt_index": 3, "score": 0.8}]
+
+
 # ── selection: only_passed (default) ──────────────────────────────────────────
 
 def test_export_only_passed_default(tmp_path):
