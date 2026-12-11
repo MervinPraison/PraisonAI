@@ -5,6 +5,7 @@ from praisonai.cli.features.sandbox_cli import SandboxHandler
 
 def test_unavailable_backends_show_install_hint(monkeypatch, capsys):
     from praisonaiagents.sandbox import SandboxManager
+    from praisonaiagents.sandbox._sandbox_bridge import sandbox_install_hint
 
     monkeypatch.setattr(
         SandboxManager,
@@ -13,7 +14,7 @@ def test_unavailable_backends_show_install_hint(monkeypatch, capsys):
             "subprocess": {"available": True, "requires": []},
             "docker": {
                 "available": False,
-                "requires": ["pip install praisonai-sandbox[docker]"],
+                "requires": [sandbox_install_hint("docker")],
             },
             "custom": {"available": False, "requires": []},
         },
@@ -23,5 +24,5 @@ def test_unavailable_backends_show_install_hint(monkeypatch, capsys):
     out = capsys.readouterr().out
 
     assert "  subprocess: Available\n" in out
-    assert "  docker: Unavailable (pip install praisonai-sandbox[docker])" in out
+    assert '  docker: Unavailable (pip install "praisonai-sandbox[docker]")' in out
     assert "  custom: Unavailable\n" in out

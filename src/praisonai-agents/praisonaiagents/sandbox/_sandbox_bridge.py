@@ -11,13 +11,13 @@ T = TypeVar("T")
 _INSTALL_HINT = "Install sandbox backends: pip install praisonai-sandbox"
 
 _EXTRA_HINTS = {
-    "docker": "pip install praisonai-sandbox[docker]",
-    "e2b": "pip install praisonai-sandbox[e2b]",
-    "sandlock": "pip install praisonai-sandbox[sandlock]",
-    "ssh": "pip install praisonai-sandbox[ssh]",
-    "modal": "pip install praisonai-sandbox[modal]",
-    "daytona": "pip install praisonai-sandbox[daytona]",
-    "novita": "pip install praisonai-sandbox[novita]",
+    "docker": 'pip install "praisonai-sandbox[docker]"',
+    "e2b": 'pip install "praisonai-sandbox[e2b]"',
+    "sandlock": 'pip install "praisonai-sandbox[sandlock]"',
+    "ssh": 'pip install "praisonai-sandbox[ssh]"',
+    "modal": 'pip install "praisonai-sandbox[modal]"',
+    "daytona": 'pip install "praisonai-sandbox[daytona]"',
+    "novita": 'pip install "praisonai-sandbox[novita]"',
 }
 
 
