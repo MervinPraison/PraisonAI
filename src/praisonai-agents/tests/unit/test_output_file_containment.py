@@ -179,6 +179,51 @@ async def test_agent_astart_in_flight_write_cannot_overwrite_next_result(root, o
     assert (root / "report.txt").read_text(encoding="utf-8") == "second"
 
 
+@pytest.mark.asyncio
+async def test_agent_astart_nested_hard_timeout_keeps_write_order(root, output_agent, monkeypatch):
+    agent = output_agent
+    loop = asyncio.get_running_loop()
+    first_writing = asyncio.Event()
+    second_written = asyncio.Event()
+    release = threading.Event()
+    write = agent._save_output_to_file
+
+    async def respond(self, prompt, **kwargs):
+        return prompt
+
+    async def expire_after_write(tasks, *, timeout):
+        await first_writing.wait()
+        return set(), tasks
+
+    def pause_first_write(text):
+        if text == "first":
+            loop.call_soon_threadsafe(first_writing.set)
+            assert release.wait(timeout=5)
+        result = write(text)
+        if text == "second":
+            loop.call_soon_threadsafe(second_written.set)
+        return result
+
+    monkeypatch.setattr(Agent, "achat", respond)
+    monkeypatch.setattr(asyncio, "wait", expire_after_write)
+    monkeypatch.setattr(agent, "_save_output_to_file", pause_first_write)
+
+    @serial_aturn
+    async def enclosing_turn(agent):
+        return await agent.astart("first", stream=False, return_outcome=True, timeout=1)
+
+    try:
+        outcome = await asyncio.wait_for(enclosing_turn(agent), timeout=2)
+        assert outcome.reason == "hard_timeout"
+        second = asyncio.create_task(agent.astart("second", stream=False))
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(second_written.wait(), timeout=0.1)
+    finally:
+        release.set()
+    assert await second == "second"
+    assert (root / "report.txt").read_text(encoding="utf-8") == "second"
+
+
 def test_task_output_file_traversal_blocked(root):
     team, task = _team("../escaped/out.txt")
     team.save_output_to_file(task, "PWNED")

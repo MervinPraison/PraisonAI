@@ -367,16 +367,20 @@ class ExecutionMixin:
         if not result:
             return result
 
+        # A nested hard timeout can release its turn while the executor keeps
+        # writing. Serialize file writes even when that turn lock is released.
+        write_lock = self.__dict__.setdefault("_async_output_write_lock", threading.Lock())
         gate = threading.Lock()
         cancelled = started = False
 
         def write_output():
             nonlocal started
-            with gate:
-                if cancelled:
-                    return
-                started = True
-            self._save_output_to_file(str(result))
+            with write_lock:
+                with gate:
+                    if cancelled:
+                        return
+                    started = True
+                self._save_output_to_file(str(result))
 
         loop = asyncio.get_running_loop()
         write = loop.run_in_executor(None, contextvars.copy_context().run, write_output)
