@@ -199,12 +199,14 @@ def _cron_schedule(cron_expr: str, tz: str | None) -> Schedule:
     ("every day at 9am") arrives through this path.
     """
     try:
-        import croniter  # noqa: F401  # type: ignore[import-untyped]
+        from croniter import croniter  # type: ignore[import-untyped]
     except ImportError as exc:
         raise ValueError(
             f"Schedule {cron_expr!r} needs the cron engine, which is not "
             "installed. Install with: pip install croniter"
         ) from exc
+    if not croniter.is_valid(cron_expr):
+        raise ValueError(f"Invalid cron expression: {cron_expr!r}")
     return Schedule(kind="cron", cron_expr=cron_expr, tz=tz)
 
 
@@ -241,14 +243,17 @@ def parse_schedule(expr: str, tz: str | None = None) -> Schedule:
         at_str = expr[3:].strip()
         if not at_str:
             raise ValueError("Empty timestamp after 'at:' prefix")
+        # Python 3.10's fromisoformat() does not accept the UTC designator.
+        utc_designator = at_str.endswith("Z")
+        iso_value = at_str[:-1] + "+00:00" if utc_designator else at_str
         try:
-            parsed = datetime.fromisoformat(at_str)
-        except ValueError:
-            parsed = None  # unparseable: stored verbatim, is_due() logs it
-        if parsed is not None:
-            from .due import localize_wall_clock
-            at_str = localize_wall_clock(parsed, tz).isoformat()
-        return Schedule(kind="at", at=at_str, tz=tz)
+            parsed = datetime.fromisoformat(iso_value)
+            if utc_designator and parsed.tzinfo is None:
+                raise ValueError("UTC designator requires a time")
+        except ValueError as exc:
+            raise ValueError(f"Invalid ISO timestamp after 'at:' prefix: {at_str!r}") from exc
+        from .due import localize_wall_clock
+        return Schedule(kind="at", at=localize_wall_clock(parsed, tz).isoformat(), tz=tz)
 
     # Interval pattern: */30m, */6h, */10s
     m = _INTERVAL_RE.match(expr) or _EVERY_INTERVAL_RE.match(expr)
