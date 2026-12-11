@@ -8,7 +8,7 @@ import pytest
 
 from praisonaiagents import Agent
 from praisonaiagents.agent.execution_mixin import _TURN_PERSIST_OWNER
-from praisonaiagents.agent.turn_lock import _loop_lock, serial_aturn
+from praisonaiagents.agent.turn_lock import _keep_aturn_until, _loop_lock, serial_aturn
 from praisonaiagents.config import MemoryConfig, OutputConfig
 from praisonaiagents.session import DefaultSessionStore
 
@@ -161,6 +161,87 @@ async def test_next_turn_waits_for_async_persistence(
         ]
     else:
         assert (tmp_path / "out.txt").read_text() == "reply to second"
+
+
+@pytest.mark.asyncio
+async def test_detached_child_queues_after_its_turn_exits():
+    class AgentTurn:
+        @serial_aturn
+        async def nested(self):
+            entered.set()
+
+        @serial_aturn
+        async def outer(self):
+            writer = asyncio.create_task(release_write.wait())
+            _keep_aturn_until(self, writer)
+
+            async def child():
+                await resume_child.wait()
+                attempting.set()
+                await self.nested()
+
+            return writer, asyncio.create_task(child())
+
+    release_write = asyncio.Event()
+    resume_child = asyncio.Event()
+    attempting = asyncio.Event()
+    entered = asyncio.Event()
+    writer, child = await AgentTurn().outer()
+    try:
+        resume_child.set()
+        await asyncio.wait_for(attempting.wait(), timeout=5)
+        assert not entered.is_set()
+    finally:
+        release_write.set()
+        await asyncio.wait_for(asyncio.gather(writer, child), timeout=5)
+
+    assert entered.is_set()
+
+
+@pytest.mark.asyncio
+async def test_nested_timeout_keeps_output_writes_in_turn_order(monkeypatch):
+    agent = Agent(instructions="test", output=OutputConfig(output_file="out.txt"))
+    started_inner = asyncio.Event()
+    release_inner = threading.Event()
+    outer_ready = asyncio.Event()
+    writes = []
+    submissions = []
+    before_outer_save = []
+    loop = asyncio.get_running_loop()
+    run_in_executor = loop.run_in_executor
+
+    def observe_submission(*args):
+        submissions.append(1)
+        return run_in_executor(*args)
+
+    def write(output):
+        if output == "inner":
+            loop.call_soon_threadsafe(started_inner.set)
+            assert release_inner.wait(timeout=5)
+        writes.append(output)
+
+    async def respond(prompt, **kwargs):
+        if prompt == "outer":
+            inner = asyncio.create_task(agent.astart("inner"))
+            await asyncio.wait_for(started_inner.wait(), timeout=5)
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(inner, timeout=0.01)
+            before_outer_save.append(len(submissions))
+            outer_ready.set()
+        return prompt
+
+    monkeypatch.setattr(loop, "run_in_executor", observe_submission)
+    monkeypatch.setattr(agent, "_achat_impl", respond)
+    monkeypatch.setattr(agent, "_save_output_to_file", write)
+    outer = asyncio.create_task(agent.astart("outer"))
+    try:
+        await asyncio.wait_for(outer_ready.wait(), timeout=5)
+        assert len(submissions) == before_outer_save[0]
+    finally:
+        release_inner.set()
+        assert await asyncio.wait_for(outer, timeout=5) == "outer"
+
+    assert writes == ["inner", "outer"]
 
 
 @pytest.mark.asyncio

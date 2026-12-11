@@ -21,7 +21,7 @@ from dataclasses import dataclass
 
 # Shared lazy display helpers (cached, thread-safe; avoid circular imports)
 from ._lazy_display import _get_console, _get_live, _get_display_functions
-from .turn_lock import _keep_aturn_until, serial_aturn
+from .turn_lock import _aturn_persistence_gate, _keep_aturn_until, serial_aturn
 from ..llm.model_providers import DEFAULT_MODEL
 
 logger = logging.getLogger(__name__)
@@ -421,23 +421,25 @@ class ExecutionMixin:
             if output is not None:
                 self._save_output_to_file(output)
 
-        # Loop shutdown cancels Tasks. Keep the executor future shielded and
-        # copy context explicitly to match asyncio.to_thread().
-        loop = asyncio.get_running_loop()
-        pending = loop.run_in_executor(
-            None, functools.partial(contextvars.copy_context().run, persist),
-        )
-        started.append(True)
-        # Drain the worker under the lock even if shutdown cancels the owner.
-        cancelled = False
-        while not pending.done():
-            try:
-                await asyncio.shield(pending)
-            except asyncio.CancelledError:
-                cancelled = True
-        pending.result()
-        if cancelled:
-            raise asyncio.CancelledError()
+        # A nested writer can outlive its caller while the same turn continues.
+        async with _aturn_persistence_gate(self):
+            # Loop shutdown cancels Tasks. Keep the executor future shielded and
+            # copy context explicitly to match asyncio.to_thread().
+            loop = asyncio.get_running_loop()
+            pending = loop.run_in_executor(
+                None, functools.partial(contextvars.copy_context().run, persist),
+            )
+            started.append(True)
+            # Drain the worker under the lock even if shutdown cancels the owner.
+            cancelled = False
+            while not pending.done():
+                try:
+                    await asyncio.shield(pending)
+                except asyncio.CancelledError:
+                    cancelled = True
+            pending.result()
+            if cancelled:
+                raise asyncio.CancelledError()
         return result
 
     async def _aexecute_chat_or_plan(self, prompt, **kwargs):

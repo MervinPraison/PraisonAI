@@ -11,6 +11,7 @@ import contextvars
 import functools
 import threading
 import weakref
+from contextlib import nullcontext
 
 _create_guard = threading.Lock()
 _held = contextvars.ContextVar("praisonai_agent_turn_held", default=frozenset())
@@ -23,6 +24,13 @@ class _AsyncTurn:
         self.loop = asyncio.get_running_loop()
         self.tasks = set()
         self.exited = False
+        self.persistence_lock = None
+
+    def permits_reentry(self):
+        # A copied context can outlive the caller that acquired the lock.
+        return self.loop is asyncio.get_running_loop() and (
+            not self.exited or asyncio.current_task() in self.tasks
+        )
 
     def task_done(self, task):
         self.tasks.discard(task)
@@ -37,9 +45,19 @@ class _AsyncTurn:
 def _keep_aturn_until(agent, task):
     """Keep the owning async turn locked for detached work on the same loop."""
     turn = _async_turns.get().get(id(agent))
-    if turn is not None and turn.lock is not None and turn.loop is task.get_loop():
+    if turn is not None and turn.permits_reentry():
         turn.tasks.add(task)
         task.add_done_callback(turn.task_done)
+
+
+def _aturn_persistence_gate(agent):
+    turn = _async_turns.get().get(id(agent))
+    if turn is None:
+        # The call can inherit the synchronous reentry marker.
+        return nullcontext()
+    if turn.persistence_lock is None:
+        turn.persistence_lock = asyncio.Lock()
+    return turn.persistence_lock
 
 
 def _thread_lock(agent) -> threading.Lock:
@@ -88,7 +106,7 @@ def serial_aturn(method):
         held = _held.get()
         turns = _async_turns.get()
         current = turns.get(agent_id)
-        if agent_id in held and (current is None or current.lock is not None):
+        if agent_id in held and (current is None or current.permits_reentry()):
             return await method(self, *args, **kwargs)
         lock = _loop_lock(self)
         await lock.acquire()
