@@ -1260,13 +1260,35 @@ Your Role: {self.role}"""
         if persist:
             self._persist_message("assistant", text)
 
+    async def _acommit_assistant_messages(self, reply, persist, tool_turns=()):
+        for turn in tool_turns:
+            normalized = self._normalize_tool_turn(turn)
+            self._append_to_chat_history(normalized)
+            await self._apersist_message(
+                normalized["role"],
+                normalized.get("content") or "",
+                tool_calls=normalized.get("tool_calls"),
+                tool_call_id=normalized.get("tool_call_id"),
+            )
+        text = self._assistant_reply_text(reply)
+        self._append_to_chat_history({"role": "assistant", "content": text})
+        if persist:
+            await self._apersist_message("assistant", text)
+
     async def _acommit_assistant_reply(self, reply, persist=True, tool_turns=None):
         """Async twin of :meth:`_commit_assistant_reply` (DB write off-loop)."""
         if tool_turns:
             # A cancelled caller must not leave a tool call without its result.
-            pending = asyncio.create_task(asyncio.to_thread(
-                self._commit_assistant_reply, reply, persist=persist, tool_turns=tool_turns,
-            ))
+            if persist and self._db is not None and any(
+                self._async_db_hook(name)
+                for name in ("on_assistant_message", "on_tool_message", "on_agent_message")
+            ):
+                commit = self._acommit_assistant_messages(reply, persist, tool_turns)
+            else:
+                commit = asyncio.to_thread(
+                    self._commit_assistant_reply, reply, persist=persist, tool_turns=tool_turns,
+                )
+            pending = asyncio.create_task(commit)
             try:
                 await asyncio.shield(pending)
             except asyncio.CancelledError:
@@ -1278,10 +1300,7 @@ Your Role: {self.role}"""
                 pending.result()
                 raise
             return
-        text = self._assistant_reply_text(reply)
-        self._append_to_chat_history({"role": "assistant", "content": text})
-        if persist:
-            await self._apersist_message("assistant", text)
+        await self._acommit_assistant_messages(reply, persist)
 
     def _structured_output_from_message(self, message, schema_model, response_text: str, original_text=None):
         """Resolve a Pydantic ``output_pydantic`` from an LLM message or JSON text.
