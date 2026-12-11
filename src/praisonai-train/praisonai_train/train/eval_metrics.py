@@ -39,6 +39,7 @@ precision, recall, F1 and support.
 from __future__ import annotations
 
 import json
+import math
 import re
 import unicodedata
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -159,21 +160,34 @@ def token_f1(pred: Any, ref: Any) -> float:
     return 2 * precision * recall / (precision + recall)
 
 
+def _has_finite_numbers(value: Any) -> bool:
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if isinstance(value, dict):
+        return all(_has_finite_numbers(child) for child in value.values())
+    if isinstance(value, (list, tuple)):
+        return all(_has_finite_numbers(child) for child in value)
+    return True
+
+
 def parse_json(text: Any, allow_fence: bool = True) -> Tuple[bool, Any]:
-    """(parsed?, value). A ```json fence around the text is allowed unless
-    `allow_fence` is False."""
+    """(parsed?, value). Allow JSON fences unless disabled, and require finite numbers."""
     if isinstance(text, (dict, list)):
-        return True, text
-    if not isinstance(text, str):
+        value = text
+    elif isinstance(text, str):
+        s = text.strip()
+        m = _FENCE.match(s) if allow_fence else None
+        if m:
+            s = m.group(1).strip()
+        try:
+            value = json.loads(s)
+        except (ValueError, TypeError):
+            return False, None
+    else:
         return False, None
-    s = text.strip()
-    m = _FENCE.match(s) if allow_fence else None
-    if m:
-        s = m.group(1).strip()
-    try:
-        return True, json.loads(s)
-    except (ValueError, TypeError):
-        return False, None
+    # Python accepts NaN and infinities when decoding JSON (and overflows
+    # large exponents to infinity). None is the invalid-value sentinel.
+    return (True, value) if _has_finite_numbers(value) else (False, None)
 
 
 def flatten_fields(value: Any, prefix: str = "") -> Dict[str, Any]:

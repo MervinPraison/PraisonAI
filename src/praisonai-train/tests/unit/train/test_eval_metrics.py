@@ -188,3 +188,16 @@ def test_module_imports_nothing_heavy():
             "bad = [n for n in ('torch', 'transformers', 'unsloth', 'numpy') if n in sys.modules]; "
             "sys.exit(1 if bad else 0)")
     assert subprocess.run([sys.executable, "-c", code]).returncode == 0
+
+
+@pytest.mark.parametrize("prediction", [
+    '{"total": NaN}',
+    '```json\n{"total": Infinity}\n```',
+    '{"total": -Infinity}',
+    {"total": [float("inf")]},
+])
+def test_nonfinite_numbers_do_not_count_as_valid_json(prediction):
+    result = m.compute_metrics([prediction], ['{"total": 1}'])
+    assert result["json_valid"] == 0
+    assert result["json_exact"] == 0
+    assert result["field_accuracy"] == 0
