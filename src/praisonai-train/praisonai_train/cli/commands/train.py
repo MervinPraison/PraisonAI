@@ -419,7 +419,17 @@ def _print_resolved_config(config_path, overrides, remote_overrides=None):
     from ..output.console import get_output_controller
     from praisonai_train.remote import settings as remote_settings
 
+    from praisonai_train.train import tasks
+
     resolved = _resolve_config(config_path, overrides)
+
+    # Same check (and message) the live launch applies, so a typo such as
+    # `task: embeding` fails the preview instead of passing it.
+    try:
+        tasks.require(resolved.get("task"))
+    except ValueError as exc:
+        get_output_controller().print_error("Cannot start training", remediation=str(exc))
+        raise typer.Exit(1) from exc
 
     try:
         block = remote_settings.resolve(resolved, remote_overrides or {})
