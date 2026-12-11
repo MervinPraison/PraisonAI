@@ -61,11 +61,11 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Planning | 6 | 7 | 1846 |
 | ✅ Plugins | 8 | 7 | 4908 |
 | ✅ Prompts | 2 | 9 | 2046 |
-| ✅ Providers | 1 | 52 | 8706 |
+| ✅ Providers | 1 | 52 | 8715 |
 | ✅ Query | 1 | 2 | 736 |
 | ✅ RAG | 5 | 14 | 2949 |
 | ✅ Realtime | 2 | 5 | 705 |
-| ✅ Reflection | 3 | 3 | 736 |
+| ✅ Reflection | 3 | 3 | 740 |
 | ✅ Retrieval | 2 | 4 | 913 |
 | ✅ Routing | 1 | 2 | 430 |
 | ✅ Sandbox | 5 | 7 | 3719 |
