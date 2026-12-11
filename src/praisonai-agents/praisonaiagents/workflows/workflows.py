@@ -1725,6 +1725,9 @@ class AgentFlow:
                 if _run is not None and isinstance(result, dict) and result.get("status") == "failed":
                     _run["status"] = "failed"
                 return result
+        except Exception:
+            self.status = "failed"
+            raise
         finally:
             # Restore the generation the caller's context carried before this
             # run stamped its own, so a nested Workflow.run() (Include) does not

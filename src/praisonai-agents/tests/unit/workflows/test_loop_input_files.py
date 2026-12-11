@@ -28,6 +28,7 @@ def test_loop_input_failure_is_not_empty_success(tmp_path, monkeypatch, source, 
             asyncio.run(workflow.astart("input"))
         else:
             workflow.start("input")
+    assert workflow.status == "failed"
     assert seen == []
 
 
