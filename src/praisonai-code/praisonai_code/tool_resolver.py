@@ -22,6 +22,7 @@ Usage:
     tools = resolve_tools(["tavily_search", "internet_search"])
 """
 
+import contextvars
 import logging
 import os
 import importlib.util
@@ -107,6 +108,9 @@ class _ResolveResult:
 
 # Sentinel for cache - needed because None is a valid cached result (tool not found)
 _SENTINEL = object()
+_quiet_lookup: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "quiet_tool_lookup", default=False,
+)
 
 
 class ToolSource(Protocol):
@@ -686,7 +690,8 @@ class ToolResolver:
                 if cacheable:
                     self._resolve_cache[name] = tool
             elif allow_none_cache:
-                logger.warning(f"Tool '{name}' not found in any source")
+                if not _quiet_lookup.get():
+                    logger.warning("Tool %r not found in any source", name)
                 self._resolve_cache[name] = None
             else:
                 logger.debug(f"Tool '{name}' failed transiently; not caching None")
@@ -696,25 +701,34 @@ class ToolResolver:
         return tool
     
     def _resolve_with_name_variations(self, name: str) -> Optional[Callable]:
-        """Try the requested name first, then the legacy template spellings."""
-        tool = self.resolve(name)
-        if tool is not None or not name:
-            return tool
+        """Try exact and legacy spellings, leaving miss reporting to the caller."""
+        name = name.strip()
+        if not name:
+            return None
 
-        variations = (
-            name.lower(),
-            name.replace("-", "_"),
-            name.replace("_", "-"),
-            f"{name}_tool",
-            f"{name}Tool",
-        )
-        for variation in dict.fromkeys(variations):
-            if variation == name:
-                continue
-            tool = self.resolve(variation)
+        # Probe through resolve() so custom resolvers retain their behavior.
+        token = _quiet_lookup.set(True)
+        try:
+            tool = self.resolve(name)
             if tool is not None:
                 return tool
-        return None
+
+            variations = (
+                name.lower(),
+                name.replace("-", "_"),
+                name.replace("_", "-"),
+                f"{name}_tool",
+                f"{name}Tool",
+            )
+            for variation in dict.fromkeys(variations):
+                if variation == name:
+                    continue
+                tool = self.resolve(variation)
+                if tool is not None:
+                    return tool
+            return None
+        finally:
+            _quiet_lookup.reset(token)
 
     def _is_class(self, obj) -> bool:
         """Check if object is a class (not an instance)."""
@@ -1123,12 +1137,11 @@ class ToolResolver:
         contents. Returns a {name: callable} dict ready for the adapter.
         """
         tools_dict: Dict[str, Callable] = {}
-        for name in _yaml_tool_names(yaml_config):
+        tool_names = _yaml_tool_names(yaml_config)
+        for name in tool_names:
             resolved = self._resolve_with_name_variations(name)
-            if resolved is None:
-                logger.warning("Tool %r not found", name)
-                continue
-            tools_dict[name] = resolved() if inspect.isclass(resolved) else resolved
+            if resolved is not None:
+                tools_dict[name] = resolved() if inspect.isclass(resolved) else resolved
 
         # Local class-based tools (path B semantics) are layered on top of the
         # chain result. Surface any name collision so a silent override of a
@@ -1141,6 +1154,9 @@ class ToolResolver:
                         "the resolution chain", name,
                     )
             tools_dict.update(local_tools)
+
+        for name in sorted(tool_names - tools_dict.keys()):
+            logger.warning("Tool %r not found", name)
         return tools_dict
 
     def _yaml_local_tool_sources(self) -> List[Dict[str, Any]]:
@@ -1301,7 +1317,6 @@ class ToolResolver:
 
 # Context-local resolver for multi-project safety
 import contextlib
-import contextvars
 from collections import OrderedDict
 from typing import Iterator
 

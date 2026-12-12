@@ -1800,7 +1800,7 @@ if __name__ == "__main__":
     ],
 )
 def test_yaml_tool_names_match_template_overrides(
-    requested, registered, tmp_path, monkeypatch
+    requested, registered, tmp_path, monkeypatch, caplog
 ):
     from praisonai.templates.tool_override import resolve_tools
     from praisonai.tool_registry import ToolRegistry
@@ -1825,6 +1825,15 @@ def test_yaml_tool_names_match_template_overrides(
     assert resolve_tools([requested], registry={registered: fallback}) == [fallback]
     assert resolver.resolve_all_from_yaml(config) == {requested: fallback}
     assert resolver.validate_yaml_tools(config) == []
+    assert not [
+        record.getMessage()
+        for record in caplog.records
+        if record.name in {
+            "praisonai_code.tool_resolver",
+            "praisonai.templates.tool_override",
+        }
+        and "not found" in record.getMessage()
+    ]
 
     registry.register_function(requested, exact)
     assert resolver.resolve_all_from_yaml(config) == {requested: exact}

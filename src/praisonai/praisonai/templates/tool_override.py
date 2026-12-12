@@ -672,6 +672,8 @@ def resolve_tools(
             # Instantiate below to preserve classes that require arguments.
             if resolve_with_variations is not None:
                 fn = resolve_with_variations(tool_name)
+                if fn is None and tool_name:
+                    logger.warning("Tool %r not found", tool_name)
             else:
                 fn = resolver.resolve(tool_name, instantiate=False)
 
