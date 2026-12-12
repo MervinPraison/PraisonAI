@@ -143,6 +143,21 @@ class TestOptimizers:
         summary_msgs = [m for m in result if m.get("_summary")]
         assert len(summary_msgs) >= 1
     
+    def test_summary_keeps_parallel_results_with_their_calls(self):
+        from praisonaiagents.context.optimizer import SummarizeOptimizer
+
+        calls = [{"id": str(i), "type": "function"} for i in range(3)]
+        exchange = [
+            {"role": "assistant", "content": "", "tool_calls": calls},
+            *[{"role": "tool", "tool_call_id": call["id"], "content": "ok"} for call in calls],
+            {"role": "assistant", "content": "Done"},
+            {"role": "user", "content": "Next"},
+        ]
+        messages = [{"role": "user", "content": "old " * 1000}, *exchange]
+        result, _ = SummarizeOptimizer(preserve_recent=5).optimize(messages, target_tokens=200)
+        assert result[0].get("_summary")
+        assert result[1:] == exchange
+
     def test_smart_optimizer_combines_strategies(self):
         """Test smart optimizer applies multiple strategies."""
         from praisonaiagents.context.optimizer import SmartOptimizer
