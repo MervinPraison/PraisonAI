@@ -21,6 +21,7 @@ import collections
 import contextlib
 import contextvars
 import threading
+import time
 from praisonaiagents._logging import get_logger
 import os
 from typing import Callable, Dict, List, Optional, Set
@@ -138,12 +139,19 @@ def _human_wait_scope() -> object:
 _REGISTRY_TIMEOUT = object()
 
 
+def _approval_deadline(timeout) -> Optional[float]:
+    """Only an explicit positive per-call timeout bounds the backend's answer."""
+    if timeout is _REGISTRY_TIMEOUT or timeout is None or timeout <= 0:
+        return None
+    return time.monotonic() + timeout
+
+
 def _accepts_timeout(backend) -> bool:
     """True if ``backend.request_approval_sync`` takes a ``timeout`` keyword."""
     import inspect
     try:
         params = inspect.signature(backend.request_approval_sync).parameters
-    except (TypeError, ValueError):
+    except (AttributeError, TypeError, ValueError):
         return False
     return "timeout" in params or any(
         p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
@@ -769,8 +777,10 @@ class ApprovalRegistry:
 
         ``backend`` asks this backend instead of the registry's own (for
         example the agent's ``approval=`` backend). It applies to this call only.
-        ``backend_timeout`` is that backend's wait for this call (``None`` waits
-        indefinitely); left out, the registry's timeout applies.
+        A positive ``backend_timeout`` expires the answer even if a synchronous
+        backend ignores its timeout and keeps running. None removes the
+        registry deadline. A console without a terminal still bounds its read.
+        Omitting the timeout keeps backend or registry defaults.
         """
         auto_scope = auto_approve_scope or agent_name
         # Fast-path: not required (checks both global and this agent's scope)
@@ -821,6 +831,7 @@ class ApprovalRegistry:
         from ..trace.context_events import _approval_begin, _approval_end
         _trace = _approval_begin(request)
         try:
+            deadline = _approval_deadline(backend_timeout)
             with _human_wait_scope():
                 # Prefer sync method if available
                 wait = self.timeout if backend_timeout is _REGISTRY_TIMEOUT else backend_timeout
@@ -840,7 +851,7 @@ class ApprovalRegistry:
             # Live-authority gate: a resolution that lands after the originating
             # turn was stopped/superseded is dropped fail-closed — the tool does not
             # run and no durable session/always grant is persisted.
-            stale = self._reject_if_stale(request)
+            stale = self._reject_if_stale(request, deadline)
             if stale is not None:
                 decision = stale
                 return stale
@@ -922,6 +933,7 @@ class ApprovalRegistry:
         from ..trace.context_events import _approval_begin, _approval_end
         _trace = _approval_begin(request)
         try:
+            deadline = _approval_deadline(backend_timeout)
             try:
                 async with _human_wait_scope():
                     wait = self.timeout if backend_timeout is _REGISTRY_TIMEOUT else backend_timeout
@@ -932,7 +944,7 @@ class ApprovalRegistry:
             # Live-authority gate: a resolution that lands after the originating
             # turn was stopped/superseded is dropped fail-closed — the tool does not
             # run and no durable session/always grant is persisted.
-            stale = self._reject_if_stale(request)
+            stale = self._reject_if_stale(request, deadline)
             if stale is not None:
                 decision = stale
                 return stale
@@ -950,8 +962,8 @@ class ApprovalRegistry:
                 _approval_end(_trace, decision)
 
     @staticmethod
-    def _reject_if_stale(request: ApprovalRequest) -> Optional[ApprovalDecision]:
-        """Return a fail-closed denial when ``request.liveness`` reports stale.
+    def _reject_if_stale(request: ApprovalRequest, deadline: Optional[float] = None) -> Optional[ApprovalDecision]:
+        """Drop late answers before persisting grants, even if a backend ignored its timeout.
 
         A ``None`` liveness (the default) keeps today's behaviour by returning
         ``None`` (no rejection). A liveness probe that raises is treated as live
@@ -960,6 +972,8 @@ class ApprovalRegistry:
         originating turn was stopped or superseded while awaiting the human, so
         the decision is dropped and no grant is persisted.
         """
+        if deadline is not None and time.monotonic() >= deadline:
+            return ApprovalDecision(approved=False, reason="Approval timed out")
         live = getattr(request, "liveness", None)
         if live is None:
             return None

@@ -607,6 +607,9 @@ class CallbackBackend:
             result = await loop.run_in_executor(
                 None, self._callback, request.tool_name, request.arguments, request.risk_level,
             )
+            # Callable objects and decorated callbacks can return an awaitable too.
+            if inspect.isawaitable(result):
+                result = await result
         if isinstance(result, ApprovalDecision):
             return result
         if isinstance(result, bool):

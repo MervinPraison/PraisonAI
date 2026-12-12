@@ -166,13 +166,15 @@ def test_prompt_waiting_for_lock_does_not_mark_stdin_stalled(monkeypatch):
         assert not ConsoleBackend().request_approval_sync(_request(), timeout=0.02).approved
     assert not approval_backends._stdin_stalled.is_set()
 
-def test_loop_uses_backend_default_when_timeout_unset():
+
+@pytest.mark.parametrize("timeout", [0, -1])
+def test_loop_uses_backend_default_when_timeout_nonpositive(timeout):
     class DefaultTimeout(_Recorder):
         def request_approval_sync(self, request, timeout=7):
             return super().request_approval_sync(request, timeout)
 
     backend = DefaultTimeout(True)
-    agent = Agent(instructions="x", approval=backend, output="silent")
+    agent = Agent(instructions="x", approval=ApprovalConfig(backend=backend, timeout=timeout), output="silent")
     assert agent._doom_loop_approved("example", {}, _VERDICT)
     assert backend.timeouts == [7]
 
@@ -190,3 +192,39 @@ def test_sync_path_awaits_an_async_callback(answer):
         ApprovalRequest(tool_name="t", arguments={}, risk_level="high")
     )
     assert decision.approved is answer
+
+
+@pytest.mark.asyncio
+async def test_async_loop_awaits_callable_object():
+    class Deny:
+        async def __call__(self, tool_name, arguments, risk_level):
+            return False
+
+    backend = approval_backends.CallbackBackend(Deny())
+    agent = Agent(instructions="x", approval=backend, output="silent")
+    assert await agent._doom_loop_approved_async("example", {}, _VERDICT) is False
+
+
+def test_sync_loop_rejects_late_approval():
+    def delayed(tool_name, arguments, risk_level):
+        time.sleep(0.03)
+        return True
+
+    backend = approval_backends.CallbackBackend(delayed)
+    agent = Agent(instructions="x", approval=ApprovalConfig(backend=backend, timeout=0.01), output="silent")
+    assert agent._doom_loop_approved("example", {}, _VERDICT) is False
+
+
+@pytest.mark.asyncio
+async def test_async_loop_rejects_approval_after_timeout_suppressed():
+    import asyncio
+
+    class Late(_Recorder):
+        async def request_approval(self, request):
+            try:
+                await asyncio.sleep(5)
+            except asyncio.CancelledError:
+                return ApprovalDecision(approved=True)
+
+    agent = Agent(instructions="x", approval=ApprovalConfig(backend=Late(True), timeout=0.01), output="silent")
+    assert await agent._doom_loop_approved_async("example", {}, _VERDICT) is False

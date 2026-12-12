@@ -2996,7 +2996,7 @@ class ToolExecutionMixin:
         if isinstance(backend, AutoApproveBackend):
             return {}
         timeout = getattr(self, "_approval_timeout", 0)
-        if timeout == 0:
+        if timeout is not None and timeout <= 0:
             return {"backend": backend}  # Keep the backend or registry default.
         return {"backend": backend, "backend_timeout": timeout}
 
