@@ -223,6 +223,11 @@ _LAZY_IMPORTS = {
     "TurnPlacement": ("praisonaiagents.gateway.protocols", "TurnPlacement"),
     "TurnExecutorProtocol": ("praisonaiagents.gateway.protocols", "TurnExecutorProtocol"),
     "InProcessTurnExecutor": ("praisonaiagents.gateway.protocols", "InProcessTurnExecutor"),
+    # Conversation-ownership lease (Issue #7125)
+    "OwnershipLostError": ("praisonaiagents.gateway.protocols", "OwnershipLostError"),
+    "OwnershipLease": ("praisonaiagents.gateway.protocols", "OwnershipLease"),
+    "SessionOwnershipProtocol": ("praisonaiagents.gateway.protocols", "SessionOwnershipProtocol"),
+    "LocalSessionOwnership": ("praisonaiagents.gateway.protocols", "LocalSessionOwnership"),
     # Global operator emergency-stop / pause brake (Issue #4220)
     "EmergencyStopState": ("praisonaiagents.gateway.protocols", "EmergencyStopState"),
     "EmergencyStopProtocol": ("praisonaiagents.gateway.protocols", "EmergencyStopProtocol"),
@@ -595,6 +600,11 @@ __all__ = [
     "TurnPlacement",
     "TurnExecutorProtocol",
     "InProcessTurnExecutor",
+    # Conversation-ownership lease (Issue #7125)
+    "OwnershipLostError",
+    "OwnershipLease",
+    "SessionOwnershipProtocol",
+    "LocalSessionOwnership",
     # Global operator emergency-stop / pause brake (Issue #4220)
     "EmergencyStopState",
     "EmergencyStopProtocol",
