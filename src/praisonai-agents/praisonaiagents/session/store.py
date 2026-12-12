@@ -1159,6 +1159,9 @@ class DefaultSessionStore:
         clobbered by the next atomic write. Returns the quarantine path on
         success, else ``None``. Caller must hold the session ``FileLock``.
         """
+        if _strict_history_reads.get():
+            # A retry must see the same failure until the file is repaired.
+            raise ValueError(f"Invalid session file: {filepath}")
         try:
             base = f"{filepath}.corrupt-{int(time.time() * 1000)}"
             # Guard against clobbering an earlier quarantine that landed in the

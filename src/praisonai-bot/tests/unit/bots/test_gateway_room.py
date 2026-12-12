@@ -193,6 +193,119 @@ def test_switch_from_auto_to_mentions_keeps_original_recipients(tmp_path, monkey
     select.assert_awaited_once()
 
 
+@pytest.mark.parametrize("routing", ["auto", "mentions"])
+def test_room_does_not_replace_history_after_decryption_failure(tmp_path, monkeypatch, routing):
+    pytest.importorskip("cryptography")
+    from praisonaiagents.session.encrypted_store import EncryptedSessionStore, SessionEncryptionError, generate_session_key
+    from praisonaiagents.session.store import DefaultSessionStore
+    from praisonai_bot.bots._session import BotSessionManager
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    key = generate_session_key()
+
+    def restart():
+        backend = DefaultSessionStore(session_dir=str(tmp_path / "sessions"))
+        return BotSessionManager(platform="test", store=EncryptedSessionStore(backend, key))
+
+    restart().seed_history("alice", [{"role": "user", "content": "remember",
+                                     "metadata": {"room_routing": {"recipients": ["critic"]}}}])
+    path, = (tmp_path / "sessions").glob("*.json")
+    valid = path.read_bytes()
+    data = json.loads(valid)
+    data["messages"][0]["metadata"]["__enc__"] = EncryptedSessionStore.PREFIX + "invalid-token"
+    damaged = json.dumps(data).encode()
+    path.write_bytes(damaged)
+    manager = restart()
+    room, members = _room(routing=routing)
+    for _ in range(2):
+        with pytest.raises(SessionEncryptionError):
+            asyncio.run(manager.chat(room, "alice", "@critic continue"))
+        assert path.read_bytes() == damaged
+        assert not any(member.prompts for member in members.values())
+    path.write_bytes(valid)
+    asyncio.run(manager.chat(room, "alice", "@critic continue"))
+    assert restart().export_history("alice", preserve_room_routing=True)[0]["content"] == "remember"
+
+
+@pytest.mark.parametrize("filtered", [True, False], ids=["filtered", "stock"])
+def test_pending_room_retry_preserves_another_writers_turn(tmp_path, monkeypatch, filtered):
+    from praisonaiagents.session.store import DefaultSessionStore
+    from praisonai_bot.bots._session import BotSessionManager
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+
+    class Filter(DefaultSessionStore):
+        def get_chat_history(self, key, max_messages=None):
+            return [m for m in super().get_chat_history(key, max_messages) if m["role"] == "user"]
+
+    def manager():
+        store_type = Filter if filtered else DefaultSessionStore
+        return BotSessionManager(platform="test", store=store_type(session_dir=str(tmp_path / "sessions")))
+
+    local, peer = manager(), manager()
+    base = [{"role": "user", "content": "original"}]
+    pending = base + [{"role": "user", "content": "pending"}]
+    newer = base + [{"role": "user", "content": "separate turn"}]
+    local.seed_history("alice", base)
+    with monkeypatch.context() as unavailable:
+        unavailable.setattr(local._store, "set_chat_history", lambda *args: False)
+        local.seed_history("alice", pending)
+    peer.seed_history("alice", newer)
+    path, = (tmp_path / "sessions").glob("*.json")
+    durable = path.read_bytes()
+    room, members = _room(routing="mentions")
+    for _ in range(2):
+        with pytest.raises(OSError, match="reconcile"):
+            asyncio.run(local.chat(room, "alice", "@critic continue"))
+        assert local.export_history("alice") == pending
+        assert path.read_bytes() == durable and manager().export_history("alice") == newer
+        assert not members["critic"].prompts
+    # An explicit reconciliation by the owner makes the session usable again.
+    local.seed_history("alice", newer + pending[1:])
+    asyncio.run(local.chat(room, "alice", "@critic continue"))
+    assert "separate turn" in members["critic"].prompts[-1]
+    assert "pending" in members["critic"].prompts[-1]
+
+
+def test_room_retry_does_not_replay_a_partial_append_only_save(tmp_path, monkeypatch):
+    from praisonai_bot.bots._session import BotSessionManager
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+
+    class AppendStore:
+        def __init__(self):
+            self.rows = []
+            self.writes = 0
+
+        def clear_session(self, key):
+            self.writes += 1
+            self.rows.clear()
+
+        def add_message(self, key, role, content, metadata):
+            self.writes += 1
+            if self.writes == 3:
+                return False
+            self.rows.append({"role": role, "content": content})
+            return True
+
+        def get_chat_history(self, key):
+            return self.rows.copy()
+
+    store = AppendStore()
+    manager = BotSessionManager(platform="test", store=store)
+    pending = [{"role": "user", "content": text} for text in ("first", "second")]
+    manager.seed_history("alice", pending)
+    room, _ = _room(routing="mentions")
+    for _ in range(2):
+        with pytest.raises(OSError, match="reconcile"):
+            asyncio.run(manager.chat(room, "alice", "@critic continue"))
+        assert store.rows == pending[:1] and store.writes == 3
+        assert manager.export_history("alice") == pending
+
+
 @pytest.fixture
 def selector_config(tmp_path, monkeypatch):
     from praisonaiagents.config import loader
