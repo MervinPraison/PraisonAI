@@ -248,6 +248,11 @@ _LAZY_IMPORTS = {
     # First-class attachment contract (Issue #5207)
     "AttachmentRef": ("praisonaiagents.gateway.protocols", "AttachmentRef"),
     "AttachmentStoreProtocol": ("praisonaiagents.gateway.protocols", "AttachmentStoreProtocol"),
+    # Attachment download grants (Issue #7363)
+    "DownloadGrant": ("praisonaiagents.gateway.protocols", "DownloadGrant"),
+    "AttachmentDownloadGrantProtocol": ("praisonaiagents.gateway.protocols", "AttachmentDownloadGrantProtocol"),
+    "AttachmentDownloadGrants": ("praisonaiagents.gateway.attachment_grants", "AttachmentDownloadGrants"),
+    "AttachmentGrantError": ("praisonaiagents.gateway.attachment_grants", "AttachmentGrantError"),
     "LeaveParams": ("praisonaiagents.gateway.protocols", "LeaveParams"),
     "JoinParams": ("praisonaiagents.gateway.protocols", "JoinParams"),
     "FrameDecodeError": ("praisonaiagents.gateway.protocols", "FrameDecodeError"),
@@ -616,6 +621,10 @@ __all__ = [
     # First-class attachment contract (Issue #5207)
     "AttachmentRef",
     "AttachmentStoreProtocol",
+    "DownloadGrant",
+    "AttachmentDownloadGrantProtocol",
+    "AttachmentDownloadGrants",
+    "AttachmentGrantError",
     "LeaveParams",
     "JoinParams",
     "FrameDecodeError",
