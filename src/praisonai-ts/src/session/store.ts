@@ -5,6 +5,9 @@
  */
 
 import { randomUUID } from '../utils/uuid';
+import { getLogger } from '../utils/logger';
+
+const logger = getLogger('session.store');
 
 /**
  * Session data for storage
@@ -122,7 +125,13 @@ export class FileSessionStore implements ISessionStore {
 
         if (this.autoSaveInterval) {
             this.saveTimer = setInterval(() => {
-                if (this.dirty && this.pendingSaves === 0) this.save();
+                if (this.dirty && this.pendingSaves === 0) {
+                    // Only the background caller handles the rejection here.
+                    // save() keeps the snapshot dirty and still rejects to explicit callers.
+                    void this.save()
+                        .catch(error => logger.warn('Session autosave failed', { error }))
+                        .catch(() => { /* A custom log sink must not stop future autosaves. */ });
+                }
             }, this.autoSaveInterval);
         }
     }
