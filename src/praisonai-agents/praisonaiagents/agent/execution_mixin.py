@@ -816,8 +816,9 @@ class ExecutionMixin:
         """Plan with the OpenAI client when this agent is already on that path.
 
         ``LLM(model)`` needs the optional LiteLLM extra and does not receive
-        this agent's ``base_url`` or ``api_key``. A different planning model,
-        or a custom LLM, still goes through ``_fallback_llm_for``.
+        this agent's ``base_url`` or ``api_key``. A different planning model
+        or a custom LLM keeps ``PlanningAgent._get_llm`` unless this agent
+        has connection settings to copy through ``_fallback_llm_for``.
         """
         config = getattr(self, "_planning_config", None)
         configured = getattr(config, "llm", None) if config is not None else None
@@ -862,10 +863,14 @@ class ExecutionMixin:
                 reasoning=self.planning_reasoning,
                 verbose=1 if self.verbose else 0,
             )
-            # Private: PlanningAgent's constructor stays unchanged. The
-            # completer is the no-tool path; _connection is the tool Agent.
-            planner._completer = self._planning_text
+            # Private: PlanningAgent's constructor stays unchanged.
+            # _connection feeds the tool-enabled research agent. The completer
+            # replaces _get_llm only for the OpenAI client and for copying an
+            # endpoint. Any other model stays on praisonaiagents.llm.LLM, the
+            # symbol unit tests stub; building llm.llm.LLM instead calls out.
             planner._connection = self._planning_connection()
+            if self._planning_uses_openai_client() or planner._connection:
+                planner._completer = self._planning_text
             self._planning_agent = planner
         return self._planning_agent
 
