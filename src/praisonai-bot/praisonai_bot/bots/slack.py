@@ -285,7 +285,7 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             config=self._streaming_config,
             platform="slack",
         )
-        placeholder_message_id = await streamer.start()
+        await streamer.start()
         try:
             response = await self._session.chat(
                 self._agent, user_id, text,
@@ -297,10 +297,7 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             )
             send_result = self.fire_message_sending(channel_id, str(response))
             if send_result["cancel"]:
-                try:
-                    await self.delete_message(channel_id, placeholder_message_id)
-                except Exception:
-                    pass
+                await streamer.abort()
                 return ""
 
             # Extract any MEDIA: directives before finalizing so an audio
@@ -327,10 +324,7 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                         logger.error(f"Failed to upload audio to Slack: {e}")
             return send_result["content"]
         except Exception:
-            try:
-                await self.delete_message(channel_id, placeholder_message_id)
-            except Exception:
-                pass
+            await streamer.abort()
             raise
 
     def enable_stt(self, enabled: bool = True) -> None:

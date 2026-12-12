@@ -247,7 +247,12 @@ class StreamingConfig:
     # the ONLY text surfaced; tool args/commands/URLs are never interpolated.
     activity_phrases: Optional[Dict[str, str]] = None
     show_todos: bool = False  # Show tasks added during this turn.
-    
+    # DRAFT mode: hold the first post until this many answer characters exist,
+    # so fast turns send one final message and no empty "thinking" notification.
+    stream_min_initial_chars: int = 0
+    # Keep a posted preview visible at least this long before the final edit.
+    stream_min_preview_dwell_ms: int = 0
+
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "StreamingConfig":
         """Create config from dictionary (e.g., from YAML)."""
@@ -287,6 +292,8 @@ class StreamingConfig:
             strip_reasoning_tags=data.get("strip_reasoning_tags", True),
             activity_phrases=activity_phrases,
             show_todos=data.get("show_todos") is True,
+            stream_min_initial_chars=max(0, int(data.get("stream_min_initial_chars") or 0)),
+            stream_min_preview_dwell_ms=max(0, int(data.get("stream_min_preview_dwell_ms") or 0)),
         )
 
 
@@ -388,7 +395,9 @@ class DraftStreamer:
         self._is_finalized = False
         self._update_task: Optional[asyncio.Task] = None
         self._pending_update = False
-        
+        self._deferred = False  # First post held back by stream_min_initial_chars
+        self._preview_shown_at = 0.0
+
         # Flood-control state for progressive edits
         self._fail_streak = 0
         self._progressive = True  # When False, fall back to a single final send
@@ -467,7 +476,8 @@ class DraftStreamer:
         """Start streaming by sending initial placeholder message.
         
         Returns:
-            Message ID of the placeholder message
+            Message ID of the placeholder message ("" when there is no
+            placeholder: status-text mode or a deferred first post)
         """
         if self._config.mode == StreamingMode.OFF:
             raise ValueError("Cannot start streaming when mode is OFF")
@@ -482,13 +492,28 @@ class DraftStreamer:
                 self._handle_edit_failure(e)
             return self._message_id
 
+        if self._config.mode == StreamingMode.DRAFT and self._config.stream_min_initial_chars > 0:
+            # Defer the first post until there is something to read.
+            self._deferred = True
+            self._message_id = ""
+            return self._message_id
+
+        await self._post_initial(self._config.placeholder_text)
+        logger.debug("DraftStreamer started, placeholder sent with message_id=%s", self._message_id)
+        return self._message_id
+
+    async def _post_initial(self, content: str, *, buffer_length: int = 0) -> None:
+        """Send the first live message and record its id."""
         if self._rate_limiter:
             await self._rate_limiter.acquire(self._channel_id)
-        
-        # Send placeholder
-        placeholder = self._config.placeholder_text
-        message_info = await self._send_message(placeholder)
-        
+        from ._resilience import _sending_preview
+
+        token = _sending_preview.set(True)
+        try:
+            message_info = await self._send_message(content)
+        finally:
+            _sending_preview.reset(token)
+
         # Extract message ID - adapt to different bot adapter formats
         if hasattr(message_info, 'message_id'):
             self._message_id = message_info.message_id
@@ -499,11 +524,37 @@ class DraftStreamer:
         else:
             # Fallback - try to extract from string representation
             self._message_id = str(message_info)
-        
-        self._last_edit_time = time.monotonic()
-        logger.debug("DraftStreamer started, placeholder sent with message_id=%s", self._message_id)
-        return self._message_id
-    
+
+        self._deferred = False
+        self._last_edit_time = self._preview_shown_at = time.monotonic()
+        self._last_content_length = buffer_length
+
+    async def _post_deferred(self) -> None:
+        """Background first post once the deferred threshold is reached."""
+        try:
+            content, rendered_todos = self._render_content(), self._todo_lines
+            if content is not None:
+                await self._post_initial(content, buffer_length=len(self._content_buffer))
+                self._todo_dirty = self._todo_lines != rendered_todos
+        except Exception as e:  # noqa: BLE001 - finalize still delivers via fresh send
+            self._handle_edit_failure(e)
+        finally:
+            self._pending_update = False
+
+    async def _stop_update_task(self) -> None:
+        """Stop background updates; let an in-flight first post land so it is not orphaned."""
+        task = self._update_task
+        if not task or task.done():
+            return
+        if self._deferred:
+            await asyncio.gather(task, return_exceptions=True)
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
     async def _send_message(self, content: str) -> Any:
         if self._send_override is not None:
             return await self._send_override(self._channel_id, content)
@@ -527,7 +578,7 @@ class DraftStreamer:
     def _active(self) -> bool:
         """Whether a live surface (placeholder or status line) is in use."""
         return self._message_id is not None and (
-            bool(self._message_id) or self._status_text_only
+            bool(self._message_id) or self._status_text_only or self._deferred
         )
 
     @property
@@ -646,9 +697,19 @@ class DraftStreamer:
             return
         if self._pending_update:
             return  # Update already scheduled
-            
+
         now = time.monotonic()
         elapsed = now - self._last_edit_time
+        if self._deferred:
+            text = self._content_buffer
+            if self._config.strip_reasoning_tags:
+                text = strip_reasoning_tags(text)
+            if elapsed >= self._current_min_interval and (
+                len(text.strip()) >= self._config.stream_min_initial_chars or self._todo_dirty
+            ):
+                self._pending_update = True
+                self._update_task = asyncio.create_task(self._post_deferred())
+            return
         content_delta = len(self._content_buffer) - self._last_content_length
         
         # Check if we should update based on time and content thresholds
@@ -770,6 +831,7 @@ class DraftStreamer:
         if content is None:
             return
         rendered_todos = self._todo_lines
+        rendered_length = len(self._content_buffer)
 
         try:
             if self._status_text_only:
@@ -785,8 +847,8 @@ class DraftStreamer:
             
             # Success - reset failure streak and update state
             self._fail_streak = 0
-            self._last_edit_time = time.monotonic()
-            self._last_content_length = len(self._content_buffer)
+            self._last_edit_time = self._preview_shown_at = time.monotonic()
+            self._last_content_length = rendered_length
             self._progress_dirty = False
             
             logger.debug(
@@ -837,12 +899,7 @@ class DraftStreamer:
         if self._is_finalized:
             return
         self._is_finalized = True
-        if self._update_task and not self._update_task.done():
-            self._update_task.cancel()
-            try:
-                await self._update_task
-            except asyncio.CancelledError:
-                pass
+        await self._stop_update_task()
         try:
             if self._status_text_only and self._last_status_text:
                 await self._adapter.set_status_text(self._channel_id, "")
@@ -859,13 +916,8 @@ class DraftStreamer:
         self._is_finalized = True
         
         # Cancel any pending updates
-        if self._update_task and not self._update_task.done():
-            self._update_task.cancel()
-            try:
-                await self._update_task
-            except asyncio.CancelledError:
-                pass
-        
+        await self._stop_update_task()
+
         # Strip reasoning tags from the final answer too
         if final_content and self._config.strip_reasoning_tags:
             final_content = strip_reasoning_tags(final_content)
@@ -887,6 +939,13 @@ class DraftStreamer:
                 self._text_limit, length_unit=self._length_unit,
             )
 
+        # Keep a posted preview readable for the configured dwell before replacing it.
+        dwell = self._config.stream_min_preview_dwell_ms / 1000.0
+        if dwell > 0 and self._message_id and not self._status_text_only:
+            remaining = dwell - (time.monotonic() - self._preview_shown_at)
+            if remaining > 0:
+                await asyncio.sleep(remaining)
+
         if self._rate_limiter:
             await self._rate_limiter.acquire(self._channel_id)
 
@@ -896,7 +955,8 @@ class DraftStreamer:
         # (to avoid leaving a stale "🤔 Thinking..." draft) and fall back to a
         # new send below.
         delivered = False
-        if not self._status_text_only:  # status-text mode has no placeholder to edit
+        # Status-text mode and a never-posted deferred draft have nothing to edit.
+        if self._message_id and not self._status_text_only:
             try:
                 await self._adapter.edit_message(self._channel_id, self._message_id, chunks[0])
                 delivered = True

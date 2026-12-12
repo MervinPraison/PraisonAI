@@ -558,6 +558,10 @@ class ConnectionMonitor:
         }
 
 
+# A placeholder is obsolete as soon as the final message is delivered.
+_sending_preview = ContextVar("sending_preview", default=False)
+
+
 async def deliver_with_retry(
     send_func,
     *,
@@ -586,6 +590,8 @@ async def deliver_with_retry(
     Raises:
         The original exception if non-recoverable or max attempts exceeded
     """
+    if _sending_preview.get():
+        parked_store = None
     if policy is None:
         policy = BackoffPolicy(max_attempts=3)  # Default to 3 attempts for outbound
     

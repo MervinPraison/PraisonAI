@@ -886,8 +886,8 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                             send_message=topic_sender,
                         )
                         
-                        # Start streaming (send placeholder)
-                        placeholder_message_id = await streamer.start()
+                        # Start streaming (send placeholder unless deferred)
+                        await streamer.start()
                         
                         try:
                             # Get response with streaming callback - include message_id and account for durability
@@ -914,13 +914,8 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                                 reply_to=str(update.message.message_id),
                             )
                             if send_result["cancel"]:
-                                # Cancel: delete the placeholder message
-                                try:
-                                    await self.delete_message(
-                                        str(update.message.chat_id), placeholder_message_id
-                                    )
-                                except Exception:
-                                    pass  # Ignore deletion errors
+                                # Cancel: delete the live draft (best-effort)
+                                await streamer.abort()
                                 return
                             
                             # Handle media content before finalizing (extract MEDIA: markers)
@@ -990,12 +985,7 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                             
                         except Exception as agent_error:
                             # Agent failed: clean up placeholder message
-                            try:
-                                await self.delete_message(
-                                    str(update.message.chat_id), placeholder_message_id
-                                )
-                            except Exception:
-                                pass  # Ignore deletion errors
+                            await streamer.abort()
                             # Re-raise the original error to be handled below
                             raise agent_error
                         

@@ -1026,6 +1026,18 @@
           "description": "Show transient task text for Telegram, Discord, or Slack bot start.",
           "title": "Show Todos",
           "type": "boolean"
+        },
+        "stream_min_initial_chars": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Stream Min Initial Chars",
+          "type": "integer"
+        },
+        "stream_min_preview_dwell_ms": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Stream Min Preview Dwell Ms",
+          "type": "integer"
         }
       },
       "title": "StreamingConfigSchema",
