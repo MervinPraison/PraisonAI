@@ -82,3 +82,57 @@ def test_aimage_edit_opens_image_and_mask_off_loop(monkeypatch):
     )
     assert [p for p, _ in calls] == ["img.png", "mask.png"]
     assert all(tid != loop_id for _, tid in calls)
+
+
+def test_aimage_edit_closes_image_when_mask_cannot_open(monkeypatch):
+    from praisonai.capabilities import images
+
+    image = io.BytesIO(b"image")
+
+    def fake_open(path, mode):
+        if path == "mask.png":
+            raise FileNotFoundError(path)
+        return image
+
+    monkeypatch.setattr(images, "open", fake_open, raising=False)
+    with pytest.raises(FileNotFoundError, match="mask.png"):
+        asyncio.run(images.aimage_edit("img.png", "edit", mask="mask.png"))
+
+    assert image.closed
+
+
+def test_cancelled_atranscribe_closes_file_returned_by_worker(monkeypatch):
+    from praisonai.capabilities import audio
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        opened = asyncio.Event()
+        closed = asyncio.Event()
+        release = threading.Event()
+
+        class TrackedFile(io.BytesIO):
+            def close(self):
+                super().close()
+                closed.set()
+
+        handle = TrackedFile(b"audio")
+
+        def fake_open(path, mode):
+            loop.call_soon_threadsafe(opened.set)
+            assert release.wait(timeout=5)
+            return handle
+
+        monkeypatch.setattr(audio, "open", fake_open, raising=False)
+        request = asyncio.create_task(audio.atranscribe("clip.mp3"))
+        try:
+            await asyncio.wait_for(opened.wait(), timeout=5)
+            request.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await request
+        finally:
+            release.set()
+
+        await asyncio.wait_for(closed.wait(), timeout=5)
+        assert handle.closed
+
+    asyncio.run(run())

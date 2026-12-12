@@ -103,12 +103,12 @@ async def afile_create(
     
     See file_create() for full documentation.
     """
-    import asyncio
     import litellm
+    from ._file_io import open_binary_file
 
     file_obj = file
     if isinstance(file, str):
-        file_obj = await asyncio.to_thread(open, file, 'rb')
+        file_obj = await open_binary_file(file, open)
     
     try:
         call_kwargs = {
