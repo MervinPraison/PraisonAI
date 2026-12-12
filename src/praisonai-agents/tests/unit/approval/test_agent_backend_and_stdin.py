@@ -160,7 +160,18 @@ async def test_async_loop_console_receives_timeout(monkeypatch):
 def test_prompt_waiting_for_lock_does_not_mark_stdin_stalled(monkeypatch):
     import threading
 
+    monkeypatch.setattr(approval_backends, "_stdin_is_terminal", lambda: False)
     monkeypatch.setattr(approval_backends, "_stdin_stalled", threading.Event())
     with approval_backends._console_prompt_lock:
         assert not ConsoleBackend().request_approval_sync(_request(), timeout=0.02).approved
     assert not approval_backends._stdin_stalled.is_set()
+
+def test_loop_uses_backend_default_when_timeout_unset():
+    class DefaultTimeout(_Recorder):
+        def request_approval_sync(self, request, timeout=7):
+            return super().request_approval_sync(request, timeout)
+
+    backend = DefaultTimeout(True)
+    agent = Agent(instructions="x", approval=backend, output="silent")
+    assert agent._doom_loop_approved("example", {}, _VERDICT)
+    assert backend.timeouts == [7]

@@ -338,6 +338,7 @@ class ConsoleBackend:
         if not _console_prompt_lock.acquire(timeout=wait):
             return None
         box: dict = {}
+        finished = threading.Condition()
 
         def _ask() -> None:
             try:
@@ -349,21 +350,22 @@ class ConsoleBackend:
             except BaseException as exc:  # noqa: BLE001 - re-raised by the caller
                 box["error"] = exc
             finally:
-                _stdin_stalled.clear()
+                with finished:
+                    box["done"] = True
+                    _stdin_stalled.clear()
+                    finished.notify()
                 _console_prompt_lock.release()
 
-        reader = threading.Thread(target=_ask, name="praisonai-approval-stdin", daemon=True)
         try:
-            reader.start()
+            threading.Thread(target=_ask, name="praisonai-approval-stdin", daemon=True).start()
         except BaseException:
             _console_prompt_lock.release()
             raise
-        reader.join(max(0, deadline - time.monotonic()))
-        if reader.is_alive():
-            _stdin_stalled.set()
-            if not reader.is_alive():  # it finished just now
-                _stdin_stalled.clear()
-            return None
+        # Serialize timeout and completion so a late answer always clears the stall.
+        with finished:
+            if not finished.wait_for(lambda: "done" in box, max(0, deadline - time.monotonic())):
+                _stdin_stalled.set()
+                return None
         if "error" in box:
             raise box["error"]
         return box.get("result")
