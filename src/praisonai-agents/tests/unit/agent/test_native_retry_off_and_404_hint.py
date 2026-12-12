@@ -52,12 +52,19 @@ def _isolated(tmp_path, monkeypatch):
     budgeter._bundled_model_cost.cache_clear()
 
 
-def test_retry_false_is_one_attempt_on_the_env_route(monkeypatch):
+@pytest.mark.parametrize("stream", [False, True])
+def test_retry_false_is_one_attempt_on_the_env_route(monkeypatch, stream):
     server, root = _server(500)
     try:
         monkeypatch.setenv("OPENAI_BASE_URL", root + "/v1")  # the env route, no base_url=
         agent = Agent(instructions="x", model="gpt-4o-mini", retry=False, output="silent")
-        assert agent.start("hi") is None
+        with pytest.warns(FutureWarning, match="returning None") as caught:
+            if stream:
+                assert list(agent.start("hi", stream=True)) == []
+            else:
+                assert agent.start("hi") is None
+        assert len(caught) == 1
+        assert agent._last_error is not None
         assert len(HITS) == 1
     finally:
         server.shutdown()
@@ -154,6 +161,7 @@ def test_disabling_retries_does_not_change_another_native_client(monkeypatch, us
         assert agent._openai_client.sync_client.max_retries == expected
         assert agent._openai_client.async_client.max_retries == expected
         assert agent._endpoint_not_found_hint(type("Error", (), {"status_code": 404})()) == ""
+
 
 def test_post_tool_404_keeps_hint_without_enabling_replay(monkeypatch):
     monkeypatch.setitem(sys.modules, "litellm", None)

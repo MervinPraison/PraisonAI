@@ -7333,8 +7333,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     logger.error(f"OpenAI streaming error: {e}")
                     if not _tools_ran:
                         self._rollback_chat_history_to(chat_history_length)
-                    if _tools_ran or _yielded_text or self._native_endpoint_retries() == 0:
+                    if _tools_ran or _yielded_text:
                         raise
+                    if self._native_endpoint_retries() == 0:
+                        # Match chat's failed-turn contract without another request.
+                        self.verbose = original_verbose
+                        self._last_stop_reason = "error"
+                        if self._endpoint_not_found_hint(e) or _is_fatal_model_error(e):
+                            raise
+                        self._none_after_failed_turn(e)
+                        return
                     # Fall back to simulated streaming
                     response = self._stream_fallback_chat(prompt, kwargs, e)
                     if response:
