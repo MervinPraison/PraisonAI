@@ -21,11 +21,12 @@ import collections
 import contextlib
 import contextvars
 import threading
+import time
 from praisonaiagents._logging import get_logger
 import os
 from typing import Callable, Dict, List, Optional, Set
 
-from .protocols import ApprovalDecision, ApprovalRequest
+from .protocols import ApprovalDecision, ApprovalProtocol, ApprovalRequest
 
 logger = get_logger(__name__)
 
@@ -132,6 +133,38 @@ def _human_wait_scope() -> object:
         import contextlib
         return contextlib.nullcontext()
     return factory()
+
+
+# Marks "use the registry's own timeout" for a backend asked via ``backend=``.
+_REGISTRY_TIMEOUT = object()
+
+
+def _approval_deadline(timeout) -> Optional[float]:
+    """A positive wait bounds the answer even when a backend ignores cancellation."""
+    if timeout is _REGISTRY_TIMEOUT or timeout is None or timeout <= 0:
+        return None
+    return time.monotonic() + timeout
+
+
+def _accepts_timeout(backend) -> bool:
+    """True if ``backend.request_approval_sync`` takes a ``timeout`` keyword."""
+    import inspect
+    try:
+        params = inspect.signature(backend.request_approval_sync).parameters
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return "timeout" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+async def _ask_with_timeout(backend: ApprovalProtocol, request: ApprovalRequest, timeout):
+    """Bound the console worker too. Cancelling its future cannot stop a blocking read."""
+    from .backends import ConsoleBackend
+    if type(backend) is ConsoleBackend and timeout is not None:
+        pending = asyncio.to_thread(backend.request_approval_sync, request, timeout=timeout)
+    else:
+        pending = backend.request_approval(request)
+    return await asyncio.wait_for(pending, timeout=timeout)
 
 
 class ApprovalRegistry:
@@ -716,6 +749,8 @@ class ApprovalRegistry:
         liveness: Optional[Callable[[], bool]] = None,
         risk_level: Optional[str] = None,
         interactive: bool = True,
+        backend: Optional[ApprovalProtocol] = None,
+        backend_timeout: object = _REGISTRY_TIMEOUT,
     ) -> ApprovalDecision:
         """Synchronous approval — used by ``Agent._execute_tool_impl``.
 
@@ -739,6 +774,13 @@ class ApprovalRegistry:
         ``interactive=False`` tells the registry no terminal is attached: when
         no backend is configured, the call is denied after the standing grants
         are checked, instead of waiting on a console prompt.
+
+        ``backend`` asks this backend instead of the registry's own (for
+        example the agent's ``approval=`` backend). It applies to this call only.
+        A positive ``backend_timeout`` expires the answer even if a synchronous
+        backend ignores its timeout and keeps running. None removes the
+        registry deadline. A console without a terminal still bounds its read.
+        Omitting the timeout keeps backend or registry defaults.
         """
         auto_scope = auto_approve_scope or agent_name
         # Fast-path: not required (checks both global and this agent's scope)
@@ -769,12 +811,14 @@ class ApprovalRegistry:
             self.mark_approved(tool_name, arguments, agent_name, scope_id)
             return ApprovalDecision(approved=True, reason="Auto-approved (yaml)", approver="yaml")
 
-        unattended = self._unattended_denial(interactive, agent_name, tool_name)
+        unattended = (None if backend is not None
+                      else self._unattended_denial(interactive, agent_name, tool_name))
         if unattended is not None:
             return unattended
 
         # Delegate to backend
-        backend = self.get_backend(agent_name)
+        if backend is None:
+            backend = self.get_backend(agent_name)
         request = ApprovalRequest(
             tool_name=tool_name,
             arguments=arguments,
@@ -787,22 +831,28 @@ class ApprovalRegistry:
         from ..trace.context_events import _approval_begin, _approval_end
         _trace = _approval_begin(request)
         try:
+            sync = hasattr(backend, "request_approval_sync")
+            wait = self.timeout if backend_timeout is _REGISTRY_TIMEOUT else backend_timeout
+            # Sync methods keep their own default. The bridge enforces the registry wait.
+            deadline = _approval_deadline(backend_timeout if sync else wait)
             with _human_wait_scope():
-                # Prefer sync method if available
-                if hasattr(backend, "request_approval_sync"):
-                    decision = backend.request_approval_sync(request)
+                if sync:
+                    if backend_timeout is not _REGISTRY_TIMEOUT and _accepts_timeout(backend):
+                        decision = backend.request_approval_sync(request, timeout=wait)
+                    else:
+                        decision = backend.request_approval_sync(request)
                 else:
                     # Use shared utility for consistent async-to-sync bridging
                     from .utils import run_coroutine_safely
                     decision = run_coroutine_safely(
                         backend.request_approval(request),
-                        timeout=self.timeout
+                        timeout=wait
                     )
 
             # Live-authority gate: a resolution that lands after the originating
             # turn was stopped/superseded is dropped fail-closed — the tool does not
             # run and no durable session/always grant is persisted.
-            stale = self._reject_if_stale(request)
+            stale = self._reject_if_stale(request, deadline)
             if stale is not None:
                 decision = stale
                 return stale
@@ -830,12 +880,14 @@ class ApprovalRegistry:
         liveness: Optional[Callable[[], bool]] = None,
         risk_level: Optional[str] = None,
         interactive: bool = True,
+        backend: Optional[ApprovalProtocol] = None,
+        backend_timeout: object = _REGISTRY_TIMEOUT,
     ) -> ApprovalDecision:
         """Asynchronous approval — used by async tool execution path.
 
         See :meth:`approve_sync` for the ``force``, ``auto_approve_scope`` and
         ``scope_id`` semantics (per-call gate, no shared-state mutation,
-        per-instance session-grant keying), and for ``interactive``.
+        per-instance session-grant keying), and for ``interactive``, ``backend`` and ``backend_timeout``.
         """
         auto_scope = auto_approve_scope or agent_name
         # Fast-path: not required (checks both global and this agent's scope)
@@ -863,11 +915,13 @@ class ApprovalRegistry:
             self.mark_approved(tool_name, arguments, agent_name, scope_id)
             return ApprovalDecision(approved=True, reason="Auto-approved (yaml)", approver="yaml")
 
-        unattended = self._unattended_denial(interactive, agent_name, tool_name)
+        unattended = (None if backend is not None
+                      else self._unattended_denial(interactive, agent_name, tool_name))
         if unattended is not None:
             return unattended
 
-        backend = self.get_backend(agent_name)
+        if backend is None:
+            backend = self.get_backend(agent_name)
         request = ApprovalRequest(
             tool_name=tool_name,
             arguments=arguments,
@@ -880,19 +934,18 @@ class ApprovalRegistry:
         from ..trace.context_events import _approval_begin, _approval_end
         _trace = _approval_begin(request)
         try:
+            wait = self.timeout if backend_timeout is _REGISTRY_TIMEOUT else backend_timeout
+            deadline = _approval_deadline(wait)
             try:
                 async with _human_wait_scope():
-                    decision = await asyncio.wait_for(
-                        backend.request_approval(request),
-                        timeout=self.timeout,
-                    )
+                    decision = await _ask_with_timeout(backend, request, wait)
             except asyncio.TimeoutError:
                 decision = ApprovalDecision(approved=False, reason="Approval timed out")
 
             # Live-authority gate: a resolution that lands after the originating
             # turn was stopped/superseded is dropped fail-closed — the tool does not
             # run and no durable session/always grant is persisted.
-            stale = self._reject_if_stale(request)
+            stale = self._reject_if_stale(request, deadline)
             if stale is not None:
                 decision = stale
                 return stale
@@ -910,8 +963,8 @@ class ApprovalRegistry:
                 _approval_end(_trace, decision)
 
     @staticmethod
-    def _reject_if_stale(request: ApprovalRequest) -> Optional[ApprovalDecision]:
-        """Return a fail-closed denial when ``request.liveness`` reports stale.
+    def _reject_if_stale(request: ApprovalRequest, deadline: Optional[float] = None) -> Optional[ApprovalDecision]:
+        """Drop late answers before persisting grants, even if a backend ignored its timeout.
 
         A ``None`` liveness (the default) keeps today's behaviour by returning
         ``None`` (no rejection). A liveness probe that raises is treated as live
@@ -920,6 +973,8 @@ class ApprovalRegistry:
         originating turn was stopped or superseded while awaiting the human, so
         the decision is dropped and no grant is persisted.
         """
+        if deadline is not None and time.monotonic() >= deadline:
+            return ApprovalDecision(approved=False, reason="Approval timed out")
         live = getattr(request, "liveness", None)
         if live is None:
             return None
