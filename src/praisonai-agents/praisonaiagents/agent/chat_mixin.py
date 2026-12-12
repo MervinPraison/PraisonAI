@@ -5615,7 +5615,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     
                     # Apply guardrail validation for custom LLM response
                     try:
-                        validated_response = await self._aapply_guardrail_with_retry(response_text, prompt, temperature, tools, task_name, task_description, task_id, messages=[{"role": "system", "content": _custom_system_prompt}] + list(effective_history) if _custom_system_prompt else effective_history)
+                        validated_response = await self._aapply_guardrail_with_retry(
+                            response_text, prompt, temperature, tools, task_name,
+                            task_description, task_id,
+                            messages=self._custom_llm_hook_messages(llm_kwargs),
+                        )
                         # Commit + persist only the approved reply (matches sync chat()).
                         await self._acommit_assistant_reply(validated_response, tool_turns=replayed_turns)
                         # Coerce into the requested Pydantic model so callers
