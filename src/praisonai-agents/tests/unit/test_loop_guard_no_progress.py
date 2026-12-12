@@ -7,6 +7,8 @@ poll a changing status (e.g. IN_PROGRESS -> COMPLETE) must NOT be halted by the
 halts.
 """
 
+import pytest
+
 from praisonaiagents.escalation.loop_guard import (
     LoopGuard,
     LoopGuardConfig,
@@ -139,7 +141,12 @@ def test_mutating_tool_identical_args_still_halt():
     assert halted
 
 
-def test_agent_execute_tool_distinct_writes_complete(tmp_path, monkeypatch):
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("acknowledgement", ["ok", None])
+async def test_agent_execute_tool_distinct_writes_complete(
+    tmp_path, monkeypatch, use_async, acknowledgement,
+):
     """Through the Agent entry point, 12 distinct writes all run."""
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
@@ -148,17 +155,23 @@ def test_agent_execute_tool_distinct_writes_complete(tmp_path, monkeypatch):
 
     store = {}
 
-    def add_row(row: str) -> str:
+    def add_row(row: str) -> str | None:
         """Insert a row."""
         store[row] = 1
-        return "ok"
+        return acknowledgement
 
     agent = Agent(name="a", instructions="x", tools=[add_row])
-    agent._ensure_loop_guard().reset_turn()
+    guard = agent._ensure_loop_guard()
+    guard.reset_turn()
     for n in range(12):
-        agent.execute_tool("add_row", {"row": f"row-{n}"})
+        args = {"row": f"row-{n}"}
+        if use_async:
+            await agent.execute_tool_async("add_row", args)
+        else:
+            agent.execute_tool("add_row", args)
 
     assert len(store) == 12
+    assert all(action.success for action in guard.detector._actions)
 
 
 def test_failed_writes_with_distinct_args_still_halt():

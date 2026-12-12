@@ -1944,6 +1944,10 @@ class ToolExecutionMixin:
                         )
                         time.sleep(delay)
             
+            # A tool can complete successfully without a return value. Capture
+            # that before a guardrail or hook can redact a result to None.
+            tool_returned_none = result is None
+
             # Tool-result guardrail gate (protocol-driven). Runs on the raw
             # result before any middleware/trust-wrapping/hooks so a guardrail
             # can inspect or redact unsafe tool output (a leaked secret, a
@@ -2163,7 +2167,9 @@ class ToolExecutionMixin:
             # Record tool execution in loop guard
             if hasattr(self, '_ensure_loop_guard'):
                 loop_guard = self._ensure_loop_guard()
-                is_success = result is not None and not (isinstance(result, dict) and result.get('error'))
+                is_success = (tool_returned_none or result is not None) and not (
+                    isinstance(result, dict) and result.get("error")
+                )
                 loop_guard.record(function_name, arguments, is_success, result=result)
                 # Surface the loop-guard decision back to the model on this same
                 # iteration. Previously only WARN was injected, so a post-exec

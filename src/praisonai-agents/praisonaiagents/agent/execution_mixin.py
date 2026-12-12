@@ -2549,6 +2549,10 @@ Write the complete compiled report:"""
                     )
                     breaker_record(function_name, not is_breaker_failure)
 
+                # A tool can complete successfully without a return value. Capture
+                # that before a guardrail can redact a result to None.
+                tool_returned_none = result is None
+
                 # Tool-result guardrail gate (protocol-driven) — parity with the
                 # sync path in tool_execution.py. Runs on the raw result before it
                 # re-enters the LLM context so a guardrail can inspect or redact
@@ -2606,7 +2610,9 @@ Write the complete compiled report:"""
                 # the sync path in tool_execution.py so repeated failures accumulate
                 # toward the BLOCK/HALT thresholds instead of retrying unbounded.
                 if loop_guard is not None:
-                    is_success = result is not None and not (isinstance(result, dict) and result.get('error'))
+                    is_success = (tool_returned_none or result is not None) and not (
+                        isinstance(result, dict) and result.get("error")
+                    )
                     loop_guard.record(function_name, arguments, is_success, result=result)
                     decision = loop_guard.check(function_name, arguments, is_pre_execution=False)
                     if decision.action.value in ("warn", "block", "halt"):
