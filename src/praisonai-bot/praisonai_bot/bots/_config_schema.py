@@ -1199,10 +1199,12 @@ class GatewayConfigSchema(BaseModel):
         """Reject an unbuildable room at load time, naming it (Issue #5768)."""
         if v:
             from praisonaiagents.rooms import RoomConfig
+            from ._room import _validate_routing
 
             for name, data in v.items():
                 try:
                     RoomConfig.from_dict(str(name), data or {})
+                    _validate_routing((data or {}).get("routing", "mentions"))
                 except (TypeError, ValueError) as e:
                     raise ValueError(f"rooms.{name}: {e}") from e
         return v
