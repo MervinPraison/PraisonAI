@@ -1,12 +1,61 @@
 """base_url= with a bare model works on a base install (no litellm) through the built-in client."""
 
 import importlib.util
+import json
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
 from praisonaiagents import Agent
 
 _real_find_spec = importlib.util.find_spec
+
+
+@pytest.fixture(autouse=True)
+def _isolated(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+
+
+@pytest.fixture
+def endpoint():
+    """A loopback OpenAI-compatible endpoint that records each request."""
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            seen.append({"path": self.path, "auth": self.headers.get("Authorization"), "body": body})
+            msg = {"role": "assistant", "content": "Hello from the endpoint"}
+            if body.get("stream"):
+                chunk = {"id": "c", "object": "chat.completion.chunk", "created": 0, "model": body["model"],
+                         "choices": [{"index": 0, "delta": msg, "finish_reason": "stop"}]}
+                data = f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode()
+                ctype = "text/event-stream"
+            else:
+                data = json.dumps({"id": "c", "object": "chat.completion", "created": 0, "model": body["model"],
+                                   "choices": [{"index": 0, "message": msg, "finish_reason": "stop"}],
+                                   "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}}).encode()
+                ctype = "application/json"
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}/v1", seen
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def _litellm(monkeypatch, installed: bool):
@@ -24,6 +73,17 @@ def test_bare_model_with_base_url_uses_builtin_client_without_litellm(monkeypatc
     assert a.llm == "my-model"
     assert a.base_url == "http://127.0.0.1:9/v1"
     assert a.api_key == "k"
+
+
+def test_first_call_reaches_the_endpoint_without_litellm(monkeypatch, endpoint):
+    url, seen = endpoint
+    _litellm(monkeypatch, installed=False)
+    monkeypatch.setitem(sys.modules, "litellm", None)  # any import of litellm fails
+    a = Agent(instructions="x", llm="my-model", base_url=url, api_key="k", output="silent")
+    assert a.start("Say hello") == "Hello from the endpoint"
+    assert seen and seen[0]["path"] == "/v1/chat/completions"
+    assert seen[0]["auth"] == "Bearer k"
+    assert seen[0]["body"]["model"] == "my-model"
 
 
 def test_litellm_installed_keeps_the_llm_route(monkeypatch):
