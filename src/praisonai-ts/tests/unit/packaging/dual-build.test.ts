@@ -184,7 +184,8 @@ describe('praisonai dual ESM+CJS packaging', () => {
     const script = [
       `require(${JSON.stringify(path.join(PKG_ROOT, 'dist', 'index.js'))});`,
       'const heavy = Object.keys(require.cache).filter((k) =>',
-      "  /node_modules[\\/](@modelcontextprotocol[\\/]sdk|fast-xml-parser)[\\/]/.test(k));",
+      // Compare with forward slashes so the check also holds on Windows paths.
+      "  /node_modules\\/(@modelcontextprotocol\\/sdk|fast-xml-parser)\\//.test(k.split(String.fromCharCode(92)).join('/')));",
       'process.stdout.write(JSON.stringify(heavy));',
     ].join('\n');
     const out = execFileSync(process.execPath, ['-e', script], { cwd: os.tmpdir(), encoding: 'utf8' });
