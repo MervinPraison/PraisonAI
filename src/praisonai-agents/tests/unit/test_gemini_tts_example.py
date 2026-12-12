@@ -2,7 +2,6 @@
 
 import base64
 import io
-import logging
 import runpy
 import wave
 from contextlib import ExitStack
@@ -10,6 +9,8 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+
+from praisonaiagents._logging import get_logger
 
 
 def test_gemini_example_keeps_provider_wav(monkeypatch, tmp_path):
@@ -41,7 +42,7 @@ def test_gemini_example_keeps_provider_wav(monkeypatch, tmp_path):
     example = Path(__file__).resolve().parents[4] / "examples/python/audio/tts_gemini.py"
     with ExitStack() as cleanup:
         for name in ("litellm", "httpx"):
-            logger = logging.getLogger(name)
+            logger = get_logger(name)
             cleanup.callback(logger.setLevel, logger.level)
         runpy.run_path(str(example))
 
