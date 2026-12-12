@@ -913,6 +913,10 @@ def export_workspace_instructions(
 
 def scope_workspace_prompt(ctx, prompt, workspace_instructions, git_status, *, cwd=None):
     """Limit generated facts to the current Click invocation, including error exits."""
+    # Embedded callers can invoke the callback without Click. They have no
+    # cleanup hook and Typer's unresolved option defaults can be truthy.
+    if ctx is None:
+        return prompt
     enabled, include_git = resolve_workspace_instruction_flags(workspace_instructions, git_status)
     if not enabled:
         return prompt
