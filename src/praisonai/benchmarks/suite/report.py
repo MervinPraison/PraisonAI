@@ -276,11 +276,36 @@ def mann_whitney_p(a: list, b: list) -> float:
     r1 = sum(r for r, (_, g) in zip(ranks, allv) if g == 0)
     u = r1 - n1 * (n1 + 1) / 2
     n = n1 + n2
+    if ties == 0 and n <= 60:
+        # Exact two-sided p for small samples without ties (the normal
+        # approximation is too conservative there: 5 vs 5 fully separated
+        # gives 0.012 instead of the exact 2/252 = 0.0079).
+        return _mw_exact_p(n1, n2, u)
     sigma2 = n1 * n2 / 12 * ((n + 1) - ties / (n * (n - 1)))
     if sigma2 <= 0:
         return 1.0
     z = (abs(u - n1 * n2 / 2) - 0.5) / math.sqrt(sigma2)
     return max(0.0, min(1.0, math.erfc(max(z, 0) / math.sqrt(2))))
+
+
+def _mw_exact_p(n1: int, n2: int, u: float) -> float:
+    """Exact two-sided Mann-Whitney p-value from the null distribution of U."""
+    import math
+    # f[i][j][k]: number of arrangements of i x's and j y's with U = k.
+    prev = [[1] + [0] * (n1 * n2) for _ in range(n2 + 1)]  # i = 0: U is 0
+    for i in range(1, n1 + 1):
+        cur = [[0] * (n1 * n2 + 1) for _ in range(n2 + 1)]
+        cur[0][0] = 1
+        for j in range(1, n2 + 1):
+            for k in range(i * j + 1):
+                # the largest value is an x (adds j to U) or a y (adds 0)
+                cur[j][k] = (prev[j][k - j] if k >= j else 0) + cur[j - 1][k]
+        prev = cur
+    dist = prev[n2]
+    total = math.comb(n1 + n2, n1)
+    lo = min(u, n1 * n2 - u)
+    tail = sum(dist[k] for k in range(int(math.floor(lo + 1e-9)) + 1))
+    return min(1.0, 2 * tail / total)
 
 
 def bootstrap_ci(a: list, b: list, iters: int = 2000, seed: int = 0) -> tuple[float, float]:
