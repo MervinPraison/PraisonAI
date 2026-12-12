@@ -354,12 +354,17 @@ export class Task<TInput = any, TOutput = any> {
       return this.execute(input, context);
     }
 
-    return Promise.race([
-      this.execute(input, context),
-      new Promise<never>((_, reject) => {
-        setTimeout(() => reject(new Error(`Step ${this.name} timed out after ${this.timeout}ms`)), this.timeout);
-      }),
-    ]);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        this.execute(input, context),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`Step ${this.name} timed out after ${this.timeout}ms`)), this.timeout);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 }
 

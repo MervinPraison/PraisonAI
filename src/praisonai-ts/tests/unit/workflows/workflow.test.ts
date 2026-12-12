@@ -2,7 +2,7 @@
  * Workflow Unit Tests
  */
 
-import { describe, it, expect } from '@jest/globals';
+import { describe, it, expect, jest } from '@jest/globals';
 import { Workflow, Task, parallel, route, loop, repeat } from '../../../src/workflows';
 
 describe('Workflow', () => {
@@ -99,6 +99,29 @@ describe('Workflow', () => {
   });
 
   describe('Error Handling', () => {
+    it.each(['success', 'failure', 'timeout'] as const)('clears the step deadline after %s', async outcome => {
+      jest.useFakeTimers();
+      try {
+        const flow = new Workflow('deadline').addStep({
+          name: 'bounded',
+          timeout: 10_000,
+          execute: async () => {
+            if (outcome === 'failure') throw new Error('immediate');
+            if (outcome === 'timeout') return new Promise<string>(() => {});
+            return 'complete';
+          },
+        });
+        const running = flow.run('input');
+        if (outcome === 'timeout') await jest.advanceTimersByTimeAsync(10_000);
+        const { results } = await running;
+        expect(results[0].status).toBe(outcome === 'success' ? 'completed' : 'failed');
+        if (outcome === 'timeout') expect(results[0].error?.message).toContain('timed out');
+        expect(jest.getTimerCount()).toBe(0);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
     it('should stop on error by default', async () => {
       const workflow = new Workflow<number, number>('error-test')
         .step('fail', async () => { throw new Error('Test error'); })
