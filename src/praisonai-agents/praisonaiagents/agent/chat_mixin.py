@@ -2885,7 +2885,7 @@ Your Role: {self.role}"""
         )
 
     def _native_endpoint_retries(self):
-        """Keep SDK and display retries off when the agent owns the budget."""
+        """Use the configured budget on explicit native endpoints and zero on any native route with retries off."""
         if getattr(self, "_using_custom_llm", False):
             return None
         retries = getattr(self, "_llm_option_kwargs", {}).get("max_retries")
@@ -7365,8 +7365,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         except Exception as e:
             # Restore verbose mode on any error
             self.verbose = original_verbose
-            if (_tools_ran or _yielded_text
-                    or getattr(e, '_praisonai_stream_fallback_exhausted', False)):
+            if _tools_ran or _yielded_text:
+                # Preserve the provider exception after a committed stream.
+                hint = self._endpoint_not_found_hint(e)
+                if hint:
+                    if hasattr(e, "add_note"):
+                        e.add_note(hint.strip())
+                    else:
+                        logger.warning("%s", hint.strip())
+                raise
+            if getattr(e, '_praisonai_stream_fallback_exhausted', False):
                 raise
             if _no_replay:
                 # Match chat's failed-turn contract without another request.

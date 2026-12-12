@@ -47,6 +47,9 @@ def endpoint(request):
                     "function": {"name": "read_status", "arguments": "{}"},
                 }]}
             elif tool_followup and (len(seen) == 2 or tool_followup == "exhausted"):
+                if tool_followup == "missing-model":
+                    self.send_error(404, "model not found")
+                    return
                 self.send_response(429)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Retry-After", "0.01")
@@ -304,3 +307,25 @@ def test_overlapping_turns_have_separate_replay_guards(monkeypatch):
     finally:
         one.run(_exit_turn, agent, first)
         two.run(_exit_turn, agent, second)
+
+
+@pytest.mark.parametrize("endpoint", ["missing-model"], indirect=True)
+def test_stream_post_tool_404_keeps_original_error_and_does_not_replay(monkeypatch, endpoint):
+    from openai import NotFoundError
+
+    url, seen = endpoint
+    monkeypatch.setitem(sys.modules, "litellm", None)
+    calls = []
+
+    def read_status() -> str:
+        """Read current status."""
+        calls.append(1)
+        return "ready"
+
+    agent = Agent(instructions="x", model="my-model", base_url=url, api_key="k",
+                  tools=[read_status], retry=False, output="silent")
+    with pytest.raises(NotFoundError) as caught:
+        list(agent.start("check status", stream=True))
+    assert len(calls) == 1 and len(seen) == 2
+    if hasattr(caught.value, "add_note"):
+        assert any("model is available" in note for note in caught.value.__notes__)
