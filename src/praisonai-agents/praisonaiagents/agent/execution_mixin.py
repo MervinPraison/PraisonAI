@@ -1770,12 +1770,14 @@ Write the complete compiled report:"""
                     if res.output and res.output.modified_input:
                         arguments.update(res.output.modified_input)
 
+            started = time.monotonic()
             result = await self._execute_tool_async_dispatch(
                 function_name, arguments, tool_call_id, tools_override
             )
 
             if hook_runner.registry.has_hooks(HookEvent.AFTER_TOOL):
                 from ..hooks import AfterToolInput
+                error = result.get("error") if isinstance(result, dict) else None
                 after_tool_input = AfterToolInput(
                     session_id=getattr(self, '_session_id', 'default'),
                     cwd=os.getcwd(),
@@ -1785,6 +1787,8 @@ Write the complete compiled report:"""
                     tool_name=function_name,
                     tool_input=arguments,
                     tool_output=result,
+                    tool_error=str(error) if error else None,
+                    execution_time_ms=(time.monotonic() - started) * 1000,
                 )
                 after_results = await hook_runner.execute(
                     HookEvent.AFTER_TOOL, after_tool_input, target=function_name
