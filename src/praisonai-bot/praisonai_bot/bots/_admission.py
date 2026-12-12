@@ -522,7 +522,12 @@ class AdmissionGate:
                 decision = await asyncio.to_thread(pol.check, identity=identity, scope="ingress", now=now)
             else:
                 decision = pol.check(identity=identity, scope="ingress", now=now)
-        except Exception as e:  # pragma: no cover — never block on policy error
+        except Exception as e:
+            if isinstance(pol, SharedRateLimitPolicy):
+                logger.warning("AdmissionGate: shared rate check unavailable (%s)", e)
+                raise AdmissionRejected(
+                    "Rate check temporarily unavailable — please retry.", retry_after=1.0
+                ) from e
             logger.warning("AdmissionGate: rate-limit policy failed (%s); admitting", e)
             return
         finally:
@@ -689,7 +694,7 @@ _RATE_PRUNE_INTERVAL = 5.0
 
 
 class SharedRateLimitPolicy:
-    """Per-identity request budget shared by every gateway replica (#7061).
+    """Per-identity request budget shared by workers on one host (#7061).
 
     Implements core's ``RateLimitPolicyProtocol`` over a shared
     :class:`~praisonai_bot.bots._delivery_control_store.DeliveryControlStore`,
@@ -733,8 +738,9 @@ def build_admission_store(admission_cfg: object) -> Optional[object]:
     ``None`` or a mapping without a ``store`` key returns ``None``: state stays
     in-process, exactly as before. ``{store: {backend: sqlite, path: ...}}``
     (or the shorthand ``{store: "<path>"}``) returns a
-    :class:`DeliveryControlStore` on that file; point every replica at the
-    same file on a shared volume. Anything else raises ``ValueError``.
+    :class:`DeliveryControlStore` on that file; use the same local file for workers
+    on one host. SQLite WAL does not support multi-host network filesystems.
+    A failed store check rejects the turn until storage recovers.
     """
     if admission_cfg is None:
         return None
@@ -758,7 +764,7 @@ def build_admission_store(admission_cfg: object) -> Optional[object]:
     if backend != "sqlite":
         raise ValueError(
             f"gateway.admission.store.backend {backend!r} is not supported; "
-            "use 'sqlite' with a path on a volume shared by all replicas"
+            "use 'sqlite' with a path on local storage shared by workers on one host"
         )
     path = store_cfg.get("path")
     if not isinstance(path, str) or not path.strip():
@@ -849,7 +855,7 @@ def build_admission_gate(
     start per minute; ``0`` (the default) leaves ingress unlimited. Over the cap
     the turn is refused with a ``retry_after`` hint before any work starts.
     ``admission_store`` (Issue #7061, from :func:`build_admission_store`) makes
-    that budget shared across replicas; ``None`` keeps it in-process.
+    that budget shared across local workers; ``None`` keeps it in-process.
     """
     # Raises ValueError on a negative / non-integer value (fail fast).
     rate_limit_policy = build_rate_limit_policy(

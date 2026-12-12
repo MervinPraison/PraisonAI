@@ -164,3 +164,20 @@ def test_invalid_admission_config_fails_fast(cfg):
 def test_invalid_admission_database_surfaces_as_config_error(tmp_path):
     with pytest.raises(ValueError, match="gateway.admission.store"):
         build_admission_store({"store": str(tmp_path)})
+
+
+@pytest.mark.asyncio
+async def test_store_outage_refuses_work_and_recovers(tmp_path, monkeypatch):
+    store = DeliveryControlStore(tmp_path / "admission.sqlite")
+    gate = build_admission_gate(per_user_per_minute=1, admission_store=store)
+
+    def unavailable(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "rate_window_hit", unavailable)
+        with pytest.raises(AdmissionRejected, match="temporarily unavailable"):
+            await _turn(gate, "alice")
+    assert await _turn(gate, "alice") == "ran"
+    with pytest.raises(AdmissionRejected, match="Rate limit reached"):
+        await _turn(gate, "alice")
