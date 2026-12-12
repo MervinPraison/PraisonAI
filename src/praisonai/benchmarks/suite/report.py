@@ -238,10 +238,13 @@ def _samples(fw: dict, key: str):
         # peak including child processes.
         per = [[max(r.get("peak_rss_kernel_mib") or 0, r.get("peak_rss_sampled_mib") or 0) for r in okr(w)]
                for w in ("single", "tool", "multistep", "multiagent") if okr(w)]
-        xs = [max(col) for col in zip(*per)] if per else []
+        from itertools import zip_longest
+        xs = [max(v for v in col if v is not None) for col in zip_longest(*per)] if per else []
         return (xs, 0) if xs else (None, 0)
     if key in ("m07_install_time_uncached_s", "m07_install_time_cached_s", "x_install_time_uv_uncached_s"):
         xs = (m.get("runs") or {}).get("samples")
+        if not xs and isinstance(m.get("value"), (int, float)):
+            xs = [m["value"]]  # a single timing: reported as inconclusive, never judged by threshold
         return (xs, 0) if xs else (None, 0)
     return None, 0
 
@@ -316,13 +319,19 @@ def _verdict(lower_better: bool, base_val: float, a, b, oa: float, ob: float, to
     return out
 
 
-def _noise_pct(results: dict, base_id: str, key: str):
-    """Relative A/A difference for one metric, from the run's A/A repeat, if any."""
+def _noise_pct(results: dict, base_id: str, key: str, level=None):
+    """Relative A/A difference for one metric (one concurrency level for
+    throughput), from the run's A/A repeat, if any."""
     aa = (results.get("noise") or {}).get(base_id)
     base = (results.get("frameworks") or {}).get(base_id)
     if not aa or not base:
         return None
-    x, y = _num(base["metrics"].get(key)), _num(aa["metrics"].get(key))
+    if level is not None:
+        x = ((base["metrics"].get(key) or {}).get("value") or {}).get(level)
+        y = ((aa["metrics"].get(key) or {}).get("value") or {}).get(level)
+        x, y = (float(x) if x is not None else None), (float(y) if y is not None else None)
+    else:
+        x, y = _num(base["metrics"].get(key)), _num(aa["metrics"].get(key))
     if x is None or y is None or not x:
         return None
     return abs(100 * (y - x) / x)
@@ -376,6 +385,12 @@ def health(b: dict, c: dict) -> list[tuple[str, str, str, str]]:
     for lvl, x in tb.items():
         if (tc.get(lvl) or 0) > (x or 0):
             out.append(("14", f"Failed tasks at concurrency {lvl}", str(x), str(tc.get(lvl))))
+    vb = ((b.get("metrics") or {}).get("m14_throughput_tasks_per_s") or {}).get("value")
+    vc = ((c.get("metrics") or {}).get("m14_throughput_tasks_per_s") or {}).get("value")
+    if isinstance(vb, dict) and isinstance(vc, dict):
+        for lvl in vb:
+            if vc.get(lvl) is None:
+                out.append(("14", f"Throughput at concurrency {lvl}: no longer measured", "measured", "missing"))
     for key, num, name, *_ in COMPARED:
         mb, mc = (b.get("metrics") or {}).get(key), (c.get("metrics") or {}).get(key)
         if mb and mb.get("value") is not None and (not mc or mc.get("value") is None):
@@ -397,9 +412,9 @@ def compare(old: dict, new: dict, threshold: float, base_id=None, cand_id=None, 
     if base_id and cand_id:
         pairs.append((base_id, old["frameworks"].get(base_id), cand_id, new["frameworks"].get(cand_id)))
     else:
-        for fid, f in new["frameworks"].items():
-            if fid in old["frameworks"]:
-                pairs.append((fid, old["frameworks"][fid], fid, f))
+        # Pair from the baseline, so a target the candidate run lost is reported.
+        for fid, f in old["frameworks"].items():
+            pairs.append((fid, f, fid, new["frameworks"].get(fid)))
     L = []
     issues = comparability(old, new)
     if issues:
@@ -438,10 +453,11 @@ def compare(old: dict, new: dict, threshold: float, base_id=None, cand_id=None, 
                     for lvl in vb:
                         if lvl in vc:
                             rows.append((key, num, f"{name} @ {lvl}", unit, lower, determ,
-                                         float(vb[lvl]), float(vc[lvl])))
+                                         float(vb[lvl]), float(vc[lvl]), lvl))
                 continue
-            rows.append((key, num, name, unit, lower, determ, _num(b["metrics"].get(key)), _num(c["metrics"].get(key))))
-        for key, num, name, unit, lower, determ, x, y in rows:
+            rows.append((key, num, name, unit, lower, determ, _num(b["metrics"].get(key)), _num(c["metrics"].get(key)),
+                         None))
+        for key, num, name, unit, lower, determ, x, y, level in rows:
             if x is None or y is None:
                 continue
             change = (0.0 if y == 0 else float("inf")) if x == 0 else 100 * (y - x) / abs(x)
@@ -457,7 +473,7 @@ def compare(old: dict, new: dict, threshold: float, base_id=None, cand_id=None, 
                 tol_det = 1.0 if key in ("m02_install_size_bytes", "m17_container_image_bytes") else 0.0
                 verdict = ("REGRESSED" if worse else "improved") if abs(change) > tol_det else "same"
             else:
-                aa = _noise_pct(new, bid, key) if old is new else None
+                aa = _noise_pct(new, bid, key, level) if old is new else None
                 tol = max(min_effect, 2 * aa) if aa is not None else min_effect
                 noise = f"{tol:.1f}%" + (" (A/A)" if aa is not None else "")
                 (sa, oa), (sb, ob) = _samples(b, key), _samples(c, key)
