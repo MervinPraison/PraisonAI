@@ -22,6 +22,9 @@ def _isolated(tmp_path, monkeypatch):
     clear_config_cache()
     yield
     clear_config_cache()
+    # Tests here block litellm, so the cached bundled model data is empty: drop it.
+    from praisonaiagents.context import budgeter
+    budgeter._bundled_model_cost.cache_clear()
 
 
 @pytest.fixture
