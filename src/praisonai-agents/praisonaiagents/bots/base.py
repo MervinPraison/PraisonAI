@@ -21,6 +21,12 @@ Design goals:
 Adding a channel becomes: subclass, implement ~4 methods, declare
 capabilities — and inherit robust delivery/chunking/typing/retry.
 
+Inbound is symmetric: convert each native update into a ``BotMessage``, pass
+it to :meth:`BasePlatformAdapter.handle_inbound` and override
+``_inbound_run``. The base runs dedup → admission → bot-loop guard → commands
+→ debounce → agent run in that fixed order; each stage is an overridable
+``_inbound_*`` seam.
+
 Example::
 
     from praisonaiagents.bots import BasePlatformAdapter, PlatformCapabilities
@@ -56,11 +62,19 @@ import logging
 import re
 import time
 from abc import ABC, abstractmethod
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Literal, Optional, Union
 
-from .protocols import HealthResult, PlatformCapabilities, ProbeResult
+from .admission import (
+    GATE_ALLOWLIST,
+    REASON_NOT_IN_ALLOWLIST,
+    IngressDecision,
+    MentionFacts,
+    resolve_ingress_admission,
+)
+from .protocols import BotMessage, HealthResult, PlatformCapabilities, ProbeResult
 
 logger = logging.getLogger(__name__)
 
@@ -703,6 +717,173 @@ class BasePlatformAdapter(ABC):
         raw id unchanged when no canonical form is known, never raise.
         """
         return raw_user_id
+
+    # ------------------------------------------------------------------ #
+    # Inbound ingress pipeline (template method).                         #
+    #                                                                     #
+    # Mirrors what ``deliver`` does for outbound: the base owns the order #
+    # of the inbound guards so an adapter cannot skip or reorder them.    #
+    # An adapter converts a native update into a ``BotMessage`` and calls #
+    # ``handle_inbound``; it overrides a single ``_inbound_*`` stage to   #
+    # plug in a richer primitive (durable idempotency store, command      #
+    # registry, debouncer) rather than re-wiring the sequence.            #
+    # ------------------------------------------------------------------ #
+
+    #: Size of the default in-memory inbound dedup window (message ids).
+    inbound_dedup_window: int = 1024
+
+    async def handle_inbound(self, message: BotMessage) -> None:
+        """Run the canonical inbound pipeline for one native message.
+
+        Stages run in a fixed order; each is an overridable seam:
+
+        1. :meth:`_inbound_reserve` — drop provider redeliveries (idempotency);
+        2. :meth:`_inbound_admit` — block/allow-list, pairing, group policy;
+        3. :meth:`_inbound_loop_allows` — bot-authored message / loop guard;
+        4. :meth:`_inbound_command` — intercept commands (``/stop``, ``/new``)
+           before debouncing so they are never coalesced or delayed;
+        5. :meth:`_inbound_debounce` — coalesce bursts (``None`` = absorbed);
+        6. :meth:`_inbound_run` — hand the text to the agent turn.
+
+        Every drop is reported to :meth:`_inbound_dropped` with a reason code.
+        """
+        if not await self._inbound_reserve(message):
+            return await self._inbound_dropped(message, "duplicate")
+        decision = await self._inbound_admit(message)
+        if not decision.admit:
+            return await self._inbound_dropped(message, decision.reason_code, decision)
+        if not await self._inbound_loop_allows(message):
+            return await self._inbound_dropped(message, "bot_loop")
+        if await self._inbound_command(message):
+            return None
+        text = await self._inbound_debounce(message)
+        if text is None:
+            return None
+        await self._inbound_run(message, text)
+
+    def _inbound_config(self) -> Any:
+        """The adapter's ``BotConfig``; a default (deny-unknown) one if unset."""
+        config = getattr(self, "config", None)
+        if config is None:
+            from .config import BotConfig
+
+            config = BotConfig()
+        return config
+
+    @staticmethod
+    def _inbound_text(message: BotMessage) -> str:
+        content = message.content
+        if isinstance(content, dict):
+            content = content.get("text", "")
+        return content if isinstance(content, str) else str(content or "")
+
+    async def _inbound_reserve(self, message: BotMessage) -> bool:
+        """Return ``False`` if *message* was already seen (redelivery).
+
+        Default: a bounded in-memory window keyed on channel + message id.
+        Override to use a durable store (``reserve(key) -> bool``) so dedup
+        survives restarts.
+        """
+        seen = getattr(self, "_inbound_seen", None)
+        if seen is None:
+            seen = self._inbound_seen = OrderedDict()
+        channel_id = message.channel.channel_id if message.channel else ""
+        key = (channel_id, message.message_id)
+        if key in seen:
+            return False
+        seen[key] = None
+        while len(seen) > max(1, self.inbound_dedup_window):
+            seen.popitem(last=False)
+        return True
+
+    async def _inbound_admit(self, message: BotMessage) -> IngressDecision:
+        """Decide admission via :func:`resolve_ingress_admission`.
+
+        Reads ``allowed_users`` / ``allowed_channels`` / ``group_policy`` /
+        ``unknown_user_policy`` from the adapter's ``config``. Without a config
+        the ``BotConfig`` defaults apply, so unknown senders are denied (fail
+        closed). Mentions come from ``metadata["mention"]`` (a
+        :class:`MentionFacts`) or ``metadata["is_mention"]``.
+        """
+        config = self._inbound_config()
+        sender_id = message.sender.user_id if message.sender else None
+        channel = message.channel
+        if channel is not None and not config.is_channel_allowed(channel.channel_id):
+            return IngressDecision(
+                admit=False, reason_code=REASON_NOT_IN_ALLOWLIST, gate=GATE_ALLOWLIST
+            )
+        mention = message.metadata.get("mention")
+        prefix = getattr(config, "command_prefix", "/") or "/"
+        return resolve_ingress_admission(
+            chat_type=channel.channel_type if channel else "dm",
+            sender_id=sender_id,
+            is_mention=bool(message.metadata.get("is_mention")),
+            mention=mention if isinstance(mention, MentionFacts) else None,
+            is_command=self._inbound_text(message).startswith(prefix),
+            allowlist=config.allowed_users or None,
+            group_policy=config.group_policy,
+            paired=(
+                getattr(config, "unknown_user_policy", "deny") == "allow"
+                or (sender_id is not None and config.is_explicitly_allowed(sender_id))
+            ),
+        )
+
+    async def _inbound_loop_allows(self, message: BotMessage) -> bool:
+        """Drop bot-authored messages unless ``config.allow_bots``; then
+        apply the :class:`BotLoopGuard` budget. Human messages always pass."""
+        sender = message.sender
+        conversation_id = message.channel.channel_id if message.channel else None
+        if sender is None or not sender.is_bot:
+            guard = getattr(self, "_inbound_loop_guard", None)
+            if guard is not None and conversation_id:
+                guard.note_human(conversation_id)  # a human resets the bot chain
+            return True
+        config = self._inbound_config()
+        if not getattr(config, "allow_bots", False):
+            return False
+        guard = getattr(self, "_inbound_loop_guard", None)
+        if guard is None:
+            from .silence import BotLoopGuard, BotLoopPolicy
+
+            guard = self._inbound_loop_guard = BotLoopGuard(
+                BotLoopPolicy.from_dict(getattr(config, "bot_loop_protection", None))
+            )
+        return guard.observe(
+            self_bot_id=getattr(self, "platform_name", "") or type(self).__name__,
+            sender_bot_id=sender.user_id,
+            conversation_id=conversation_id,
+        )
+
+    async def _inbound_command(self, message: BotMessage) -> bool:
+        """Handle a command; return ``True`` if consumed. Default: none."""
+        return False
+
+    async def _inbound_debounce(self, message: BotMessage) -> Optional[str]:
+        """Coalesce bursts; return ``None`` when absorbed. Default: pass-through."""
+        return self._inbound_text(message)
+
+    async def _inbound_run(self, message: BotMessage, text: str) -> None:
+        """Run the agent turn for an admitted message. Adapters override."""
+        raise NotImplementedError(
+            f"{type(self).__name__} calls handle_inbound but does not override "
+            "_inbound_run to dispatch the admitted message to the agent."
+        )
+
+    async def _inbound_dropped(
+        self,
+        message: BotMessage,
+        reason: str,
+        decision: Optional[IngressDecision] = None,
+    ) -> None:
+        """Called for every dropped message. Default: debug log the reason.
+
+        Override to reply with a pairing prompt or record ``observe`` turns
+        (``decision.observe``) as passive context.
+        """
+        logger.debug(
+            "%s dropped inbound message %s: %s",
+            type(self).__name__, message.message_id, reason,
+        )
 
     # ------------------------------------------------------------------ #
     # Capability helpers                                                  #
