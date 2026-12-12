@@ -60,6 +60,7 @@ class _Handler(BaseHTTPRequestHandler):
 
 @pytest.fixture
 def stub(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
     HITS.clear()
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -111,3 +112,20 @@ def test_context_overflow_is_not_resent_unchanged(stub):
     result, _, agent = _turn("chat", retry=FAST_RETRY)
     assert result is None and agent._last_error is not None
     assert len(HITS) <= 1 + FAST_RETRY["max_retries"]
+
+
+@pytest.mark.parametrize("mode", ["chat", "achat"])
+@pytest.mark.parametrize("retry, attempts", [(False, 1), (FAST_RETRY, 3)])
+def test_explicit_endpoint_respects_retry_budget_without_litellm(stub, mode, retry, attempts):
+    import os
+    import sys
+
+    STATE["kind"] = "429"
+    base = os.environ["OPENAI_BASE_URL"]
+    stub.delenv("OPENAI_BASE_URL")
+    stub.delenv("OPENAI_API_BASE")
+    stub.setenv("OPENAI_MAX_RETRIES", "1")
+    stub.setitem(sys.modules, "litellm", None)
+    result, _, agent = _turn(mode, base_url=base, retry=retry)
+    assert result is None and agent._last_error is not None
+    assert len(HITS) == attempts

@@ -113,7 +113,7 @@ def _enter_turn(agent, cancel):
     """Mark a ``chat``/``achat`` turn in flight and bind its cancel token to this context."""
     with _turns_lock:
         agent._turns_in_flight = getattr(agent, "_turns_in_flight", 0) + 1
-    return _active_turn_cancel.set((agent, cancel)), _turn_loop_guard.set([agent, None])
+    return _active_turn_cancel.set((agent, cancel, {"tools": 0})), _turn_loop_guard.set([agent, None])
 
 
 def _exit_turn(agent, ctx_token):
@@ -2834,7 +2834,7 @@ Your Role: {self.role}"""
         to tool-free turns. LiteLLM tool turns recover inside the request loop
         instead (``LLM._shrink_on_context_overflow``).
         """
-        if tool_runs_at_start is not None and getattr(self, "_tool_run_count", 0) != tool_runs_at_start:
+        if tool_runs_at_start is not None and self._turn_tool_count() != tool_runs_at_start:
             return False
         return bool(self.context_manager) or not (tools or self.tools)
 
@@ -2884,6 +2884,35 @@ Your Role: {self.role}"""
             error_message=str(exc), operation=operation, delay_seconds=delay, attempt=retry_depth,
         )
 
+    def _native_endpoint_retries(self):
+        """Explicit retry budget for a bare model on a custom native endpoint."""
+        if getattr(self, "_openai_base_url", None) and not self._using_custom_llm:
+            return self._llm_option_kwargs.get("max_retries")
+        return None
+
+    def _followup_delay(self, error, attempt):
+        if not self._native_endpoint_retries() or isinstance(error, InterruptedError):
+            return None
+        from ..llm.error_classifier import classify_llm_error
+        classification = classify_llm_error(error, provider="openai", model=self.llm, retry_depth=attempt)
+        return self._retry_delay(error, classification, attempt)
+
+    async def _wait_for_followup(self, error, attempt, cancel_token):
+        delay = self._followup_delay(error, attempt)
+        if delay is None:
+            return False
+        if not await _abackoff(self, delay, cancel_token):
+            raise InterruptedError("Cancelled during tool follow-up backoff") from error
+        _check_chat_cancelled(cancel_token)
+        return True
+
+    def _prevent_endpoint_tool_replay(self, initial_count, error):
+        """After a tool runs, retry only the next request, never the whole turn."""
+        if (initial_count is not None and self._turn_tool_count() != initial_count
+                and getattr(self, "_openai_base_url", None) and not self._using_custom_llm):
+            from ..errors import LLMError
+            raise LLMError(str(error), model_name=self.llm, is_retryable=False) from error
+
     def _loop_usage_kwargs(self, *, sync_rate_limit=False):
         """OpenAI-client route: have the tool loop report each earlier call (F-07).
 
@@ -2894,6 +2923,8 @@ Your Role: {self.role}"""
         if getattr(self, "_using_custom_llm", False):
             return {}
         kwargs = {"usage_callback": lambda response: self._record_llm_usage(*self._extract_llm_usage(response))}
+        if self._native_endpoint_retries() is not None:
+            kwargs["_followup_backoff"] = self._wait_for_followup
         # The native loop accounts for each OpenAI request, including fallbacks.
         rate_limiter = getattr(self, "_rate_limiter", None)
         if rate_limiter is not None:
@@ -2987,7 +3018,7 @@ Your Role: {self.role}"""
 
     def _chat_completion(self, messages, temperature=None, tools=None, stream=None, reasoning_steps=False, task_name=None, task_description=None, task_id=None, response_format=None, _retry_depth=0, _fallback_index=0, cancel_token=None):
         start_time = time.time()
-        _tool_runs_at_start = getattr(self, "_tool_run_count", 0)
+        _tool_runs_at_start = self._turn_tool_count()
 
         # Reset the agent-level finish-reason classification at the start of each
         # OpenAI-native turn so a provider block/refusal recorded on a previous
@@ -3269,6 +3300,7 @@ Your Role: {self.role}"""
                 retry_depth=_retry_depth,
             )
             
+            self._prevent_endpoint_tool_replay(_tool_runs_at_start, e)
             # Execute recovery actions based on classification
             if classification.should_compress_context and self._can_restart_after_overflow(tools, _tool_runs_at_start):
                 try:
@@ -3461,6 +3493,7 @@ Your Role: {self.role}"""
             retry_depth=_retry_depth,
         )
         
+        self._prevent_endpoint_tool_replay(_tool_runs_at_start, exc)
         # Execute recovery actions based on classification (async-compatible)
         if classification.should_compress_context and self._can_restart_after_overflow(tools, _tool_runs_at_start):
             try:
@@ -3801,7 +3834,7 @@ Your Role: {self.role}"""
         the same Agent never observe another turn's fallback model.
         """
         from ..llm import create_llm_dispatcher
-        _tool_runs_at_start = getattr(self, "_tool_run_count", 0)
+        _tool_runs_at_start = self._turn_tool_count()
         messages = self._fit_overflow_ceiling(messages, tools)
         
         # Resolve the dispatcher for THIS call. A caller-supplied dispatcher
@@ -7164,9 +7197,22 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             _open_llm_call = (_stream_trace, _followup_started)
                             _followup_usage = None
                             _next_stream_calls = _StreamToolCalls()
-                            for followup_chunk in self._openai_client.sync_client.chat.completions.create(
-                                **followup_args
-                            ):
+                            # Retry only creation, never the tool or a partial stream.
+                            attempt = 0
+                            while True:
+                                _check_chat_cancelled(_stream_cancel_token)
+                                try:
+                                    followup = self._openai_client.sync_client.chat.completions.create(**followup_args)
+                                    break
+                                except Exception as exc:
+                                    delay = self._followup_delay(exc, attempt)
+                                    if delay is None:
+                                        raise
+                                    _sleep_unless_cancelled(delay, _stream_cancel_token)
+                                    if getattr(self, "_rate_limiter", None) is not None:
+                                        self._rate_limiter.acquire()
+                                    attempt += 1
+                            for followup_chunk in followup:
                                 if getattr(followup_chunk, "usage", None):
                                     _followup_usage = followup_chunk
                                 if not followup_chunk.choices:
