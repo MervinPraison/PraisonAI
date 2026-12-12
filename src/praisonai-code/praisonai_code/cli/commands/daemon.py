@@ -4,7 +4,9 @@ Daemon command group for PraisonAI CLI.
 Lifecycle for the opt-in warm local runtime that keeps provider clients, MCP
 connections and recent sessions warm so repeated ``praisonai run`` calls don't
 cold-start. ``run`` transparently attaches to a running daemon when present and
-falls back to in-process execution otherwise.
+falls back to in-process execution otherwise. With
+``PRAISONAI_DAEMON_AUTOSTART=1`` an eligible ``run`` that finds no runtime also
+spawns one (loopback, idle-bounded, shown as ``auto-started`` in ``status``).
 
     praisonai daemon start     # boot the warm runtime (foreground or background)
     praisonai daemon stop      # stop the running runtime
@@ -173,15 +175,17 @@ def daemon_status(
                 "base_url": descriptor.base_url,
                 "version": descriptor.version,
                 "compatible": descriptor.is_compatible(),
+                "origin": descriptor.origin or None,
             })
         print(json.dumps(payload))
         return
 
     if running:
         compat = "" if descriptor.is_compatible() else " [version mismatch]"
+        origin = ", auto-started" if descriptor.origin == "auto" else ""
         output.print_success(
             f"Warm runtime running at {descriptor.base_url} "
-            f"(pid {descriptor.pid}, v{descriptor.version or '?'}){compat}."
+            f"(pid {descriptor.pid}, v{descriptor.version or '?'}{origin}){compat}."
         )
     else:
         output.print_info("No warm runtime is running.")

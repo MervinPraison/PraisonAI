@@ -619,6 +619,7 @@ def serve_runtime(
     model: Optional[str] = None,
     idle_timeout: float = 1800.0,
     project_path: Optional[str] = None,
+    origin: str = "manual",
 ) -> None:
     """Start the warm runtime, write the lockfile, and serve until stopped.
 
@@ -628,6 +629,8 @@ def serve_runtime(
         model: Default model for warm agents.
         idle_timeout: Seconds of inactivity before auto-shutdown (``0`` disables).
         project_path: Project root for the lockfile location.
+        origin: How the runtime was started (``"manual"`` or ``"auto"``),
+            recorded in the descriptor for ``daemon status``.
     """
     runtime = WarmRuntime(model=model)
     token = secrets.token_urlsafe(32)
@@ -645,6 +648,7 @@ def serve_runtime(
         token=token,
         pid=os.getpid(),
         version=get_runtime_version(),
+        origin=origin,
     )
     descriptor.write(project_path)
 
