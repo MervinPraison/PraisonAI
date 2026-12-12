@@ -1006,7 +1006,10 @@ def vulnerabilities(t: PythonTarget, tools_py: Path) -> None:
             by_sev[sev] = by_sev.get(sev, 0) + 1
             findings.append({"package": dep["name"], "version": dep["version"], "id": v["id"],
                              "fix_versions": v.get("fix_versions"), "severity": sev})
+    # A local checkout is not on PyPI, so pip-audit skips it: only its dependencies are audited.
+    skipped = [d["name"] for d in data.get("dependencies", []) if d.get("skip_reason")]
     t.m("m19_dependency_vulnerabilities", len(findings), by_severity=by_sev, findings=findings,
+        skipped=skipped, note_local=bool(skipped),
         tool="pip-audit (PyPI/OSV advisories), severity from OSV")
 
 

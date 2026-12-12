@@ -63,7 +63,12 @@ def _cell(fw: dict, key: str, unit: str) -> str:
     if m.get("value") is None:
         st = m.get("status") or "–"
         return "n/a" if st.startswith("n/a") else st[:40]
-    return _fmt(m["value"], unit)
+    text = _fmt(m["value"], unit)
+    if "estimate" in json.dumps(m.get("detail", "")):
+        text += " (est.)"  # e.g. chars/4 when the tiktoken encoding is unavailable
+    if m.get("note_local"):
+        text += " †"
+    return text
 
 
 def render(res: dict) -> str:
@@ -90,6 +95,9 @@ def render(res: dict) -> str:
                  if (fws[i]["metrics"].get("m14_throughput_tasks_per_s") or {}).get("value")), None)
     if conc:
         L.append(f"Throughput cells list tasks/s at concurrency {' / '.join(conc['value'].keys())}.\n")
+    L.append("`(est.)` marks a token count estimated as characters / 4 because the tokenizer could not be "
+             "downloaded. `†` marks a vulnerability count where pip-audit skipped a package it could not look "
+             "up (a local checkout), so only its dependencies were audited.\n")
     L.append("## Added measurements\n")
     L.append("| Measurement | Unit | " + " | ".join(fws[i]["label"] for i in ids) + " |")
     L.append("|" + "---|" * (2 + len(ids)))
