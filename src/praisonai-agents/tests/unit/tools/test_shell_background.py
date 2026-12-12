@@ -1,6 +1,7 @@
 """Tests for non-blocking background commands in shell_tools (issue #5799)."""
 
 import platform
+import shlex
 import subprocess
 import sys
 import time
@@ -12,6 +13,8 @@ import pytest
 from praisonaiagents.tools.shell_tools import ShellTools
 
 pytestmark = pytest.mark.skipif(platform.system() == "Windows", reason="POSIX process groups")
+
+_PYTHON = shlex.quote(sys.executable)
 
 
 @pytest.fixture(autouse=True)
@@ -36,7 +39,7 @@ def _wait_exit(tools, process_id, timeout=10):
 def test_background_returns_immediately_and_captures_output():
     tools = ShellTools()
     start = time.monotonic()
-    result = _run(tools, f'{sys.executable} -c "import time; print(\'hello\', flush=True); time.sleep(0.3)"',
+    result = _run(tools, f'{_PYTHON} -c "import time; print(\'hello\', flush=True); time.sleep(0.3)"',
                   run_in_background=True)
     assert time.monotonic() - start < 2
     assert result["success"] is True
@@ -51,7 +54,7 @@ def test_background_returns_immediately_and_captures_output():
 
 def test_background_ignores_timeout_and_can_be_stopped():
     tools = ShellTools()
-    result = _run(tools, f'{sys.executable} -c "import time; time.sleep(60)"',
+    result = _run(tools, f'{_PYTHON} -c "import time; time.sleep(60)"',
                   timeout=1, run_in_background=True)
     time.sleep(1.2)
     assert tools.get_command_output(result["process_id"])["status"] == "running"
@@ -64,7 +67,7 @@ def test_background_ignores_timeout_and_can_be_stopped():
 
 def test_output_tail_is_bounded():
     tools = ShellTools()
-    result = _run(tools, f'{sys.executable} -c "[print(i) for i in range(50)]"', run_in_background=True)
+    result = _run(tools, f'{_PYTHON} -c "[print(i) for i in range(50)]"', run_in_background=True)
     final = _wait_exit(tools, result["process_id"])
     lines = tools.get_command_output(result["process_id"], tail=3)["output"].splitlines()
     assert final["exit_code"] == 0
@@ -73,7 +76,7 @@ def test_output_tail_is_bounded():
 
 def test_nonzero_exit_reports_failure():
     tools = ShellTools()
-    result = _run(tools, f'{sys.executable} -c "import sys; sys.exit(3)"', run_in_background=True)
+    result = _run(tools, f'{_PYTHON} -c "import sys; sys.exit(3)"', run_in_background=True)
     final = _wait_exit(tools, result["process_id"])
     assert final["exit_code"] == 3
     assert final["success"] is False
@@ -135,7 +138,7 @@ def test_stop_kills_children_that_ignore_sigterm(tmp_path):
         "time.sleep(60)\n"
     )
     tools = ShellTools()
-    result = _run(tools, f"{sys.executable} {script}", run_in_background=True)
+    result = _run(tools, shlex.join([sys.executable, str(script)]), run_in_background=True)
     deadline = time.monotonic() + 10
     while not (pid_file.exists() and pid_file.read_text()) and time.monotonic() < deadline:
         time.sleep(0.05)
@@ -251,7 +254,7 @@ def test_auto_background_honors_shorter_timeout():
     tools = ShellTools()
     result = _run(
         tools,
-        f'{sys.executable} -c "import time; time.sleep(5)"',
+        f'{_PYTHON} -c "import time; time.sleep(5)"',
         timeout=1,
         auto_background_after=5.0,
     )
@@ -275,7 +278,7 @@ def test_auto_background_honors_cancel_event(monkeypatch):
     t.start()
     result = _run(
         tools,
-        f'{sys.executable} -c "import time; time.sleep(10)"',
+        f'{_PYTHON} -c "import time; time.sleep(10)"',
         timeout=10,
         auto_background_after=5.0,
     )
@@ -289,7 +292,7 @@ def test_auto_background_foreground_retains_stderr():
     tools = ShellTools()
     result = _run(
         tools,
-        f'{sys.executable} -c "import sys; print(123); print(456, file=sys.stderr)"',
+        f'{_PYTHON} -c "import sys; print(123); print(456, file=sys.stderr)"',
         timeout=5,
         auto_background_after=2,
     )
@@ -316,7 +319,7 @@ def test_auto_background_equal_timeout_terminates_process():
     tools = ShellTools()
     result = _run(
         tools,
-        f'{sys.executable} -c "import time; time.sleep(10)"',
+        f'{_PYTHON} -c "import time; time.sleep(10)"',
         timeout=1,
         auto_background_after=1,
     )

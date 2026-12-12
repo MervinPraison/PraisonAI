@@ -5,6 +5,7 @@ cancellation Event fires (issue #4596), instead of running until its timeout.
 """
 
 import os
+import shlex
 import sys
 import threading
 import time
@@ -14,6 +15,8 @@ import pytest
 from praisonaiagents.tools.shell_tools import ShellTools
 from praisonaiagents.tools.injected import AgentState, with_injection_context
 from praisonaiagents.agent.interrupt import InterruptController
+
+_PYTHON = sys.executable if sys.platform == "win32" else shlex.quote(sys.executable)
 
 
 @pytest.fixture(autouse=True)
@@ -42,7 +45,7 @@ def test_interrupt_aborts_running_command_within_grace():
         state = _state_with(controller.event)
         with with_injection_context(state):
             result_holder["result"] = tools.execute_command(
-                f"{sys.executable} -c \"import time; time.sleep(30)\"",
+                f"{_PYTHON} -c \"import time; time.sleep(30)\"",
                 timeout=30,
             )
 
@@ -64,6 +67,6 @@ def test_interrupt_aborts_running_command_within_grace():
 def test_no_cancel_event_preserves_normal_behaviour():
     """Without a cancel_event a quick command still returns normally."""
     tools = ShellTools()
-    result = tools.execute_command(f"{sys.executable} -c \"print('hi')\"", timeout=10)
+    result = tools.execute_command(f"{_PYTHON} -c \"print('hi')\"", timeout=10)
     assert result.get("success") is True
     assert "hi" in result.get("stdout", "")
