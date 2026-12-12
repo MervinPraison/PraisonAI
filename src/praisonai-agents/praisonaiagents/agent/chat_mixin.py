@@ -7199,6 +7199,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             # Retry only creation, never the tool or a partial stream.
                             attempt = 0
                             while True:
+                                _check_chat_cancelled(_stream_cancel_token)
                                 try:
                                     followup = self._openai_client.sync_client.chat.completions.create(**followup_args)
                                     break

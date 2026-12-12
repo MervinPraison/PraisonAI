@@ -241,3 +241,26 @@ def test_native_tool_retry_never_replays_the_turn(monkeypatch, endpoint, retry, 
     if retry:
         assert seen[1]["body"]["messages"] == seen[2]["body"]["messages"]
     assert all(not any(key.startswith("_") for key in req["body"]) for req in seen)
+
+
+@pytest.mark.parametrize("endpoint", ["tool-followup"], indirect=True)
+def test_stream_cancellation_during_retry_slot_wait(monkeypatch, endpoint):
+    from unittest.mock import Mock
+
+    url, seen = endpoint
+    monkeypatch.setitem(sys.modules, "litellm", None)
+    stop = threading.Event()
+
+    def read_status() -> str:
+        """Read current status."""
+        return "ready"
+
+    agent = Agent(instructions="x", model="my-model", base_url=url, api_key="k",
+                  tools=[read_status], retry={"max_retries": 1, "base_delay": 0.01}, output="silent")
+    # The initial request gets its slot immediately. Stop while the retry waits.
+    agent._rate_limiter = Mock()
+    agent._rate_limiter.acquire.side_effect = lambda: stop.set() if len(seen) == 2 else None
+    with pytest.raises(InterruptedError):
+        list(agent.iter_stream("check status", cancel_token=stop))
+    assert stop.is_set()
+    assert len(seen) == 2
