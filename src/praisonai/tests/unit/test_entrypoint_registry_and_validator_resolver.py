@@ -79,3 +79,49 @@ def test_config_validator_defaults_to_shared_resolver(tmp_path, monkeypatch):
 
     explicit = ToolResolver()
     assert ConfigValidator(tool_resolver=explicit).tool_resolver is explicit
+
+
+def test_yaml_runner_accepts_tool_alias(tmp_path, monkeypatch):
+    import yaml
+
+    from praisonai.agents_generator import AgentsGenerator
+    from praisonai.framework_adapters.praisonai_adapter import PraisonAIAdapter
+    from praisonai.tool_registry import ToolRegistry
+    from praisonai.tool_resolver import ToolResolver, ToolSourceRegistry
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.delenv("PRAISONAI_ALLOW_LOCAL_TOOLS", raising=False)
+
+    def order_lookup():
+        return "looked up"
+
+    requested = "order-lookup"
+    registry = ToolRegistry()
+    registry.register_function("order_lookup", order_lookup)
+    resolver = ToolResolver(registry=registry, source_registry=ToolSourceRegistry())
+    config = {
+        "roles": {
+            "support": {
+                "role": "Support",
+                "goal": "Look up orders",
+                "backstory": "Helps customers",
+                "tools": [requested],
+            }
+        }
+    }
+
+    def run_adapter(self, config, config_list, topic, *, tools_dict, **kwargs):
+        assert tools_dict[requested] is order_lookup
+        return tools_dict[requested]()
+
+    monkeypatch.setattr(PraisonAIAdapter, "run", run_adapter)
+
+    with AgentsGenerator(
+        agent_file=None,
+        framework="praisonai",
+        config_list=[],
+        agent_yaml=yaml.safe_dump(config),
+        tool_resolver=resolver,
+    ) as generator:
+        assert generator.generate_crew_and_kickoff() == "looked up"

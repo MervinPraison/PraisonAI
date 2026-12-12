@@ -484,7 +484,9 @@ class TestYamlToolKeysShared:
 
         monkeypatch.chdir(tmp_path)
         resolver = ToolResolver()
-        monkeypatch.setattr(resolver, "has_tool", lambda name: name == "agent_tool")
+        monkeypatch.setattr(
+            resolver, "resolve", lambda name: len if name == "agent_tool" else None
+        )
         assert resolver.validate_yaml_tools(self.CONFIG) == ["task_tool"]
 
     def test_build_resolves_agent_and_task_tools(self, tmp_path, monkeypatch):
@@ -493,9 +495,31 @@ class TestYamlToolKeysShared:
         monkeypatch.chdir(tmp_path)
         resolver = ToolResolver()
         requested = []
-        monkeypatch.setattr(resolver, "resolve", lambda name: requested.append(name))
+        def resolve(name):
+            requested.append(name)
+            return len
+
+        monkeypatch.setattr(resolver, "resolve", resolve)
         resolver.resolve_all_from_yaml(self.CONFIG)
         assert sorted(requested) == ["agent_tool", "task_tool"]
+
+    def test_missing_yaml_tool_warns_once_after_trying_spellings(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        from praisonai_code.tool_resolver import ToolResolver
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+        monkeypatch.delenv("PRAISONAI_ALLOW_LOCAL_TOOLS", raising=False)
+        resolver = ToolResolver(sources=[])
+        config = {"agents": {"example": {"tools": ["missing-tool"]}}}
+
+        assert resolver.resolve_all_from_yaml(config) == {}
+        assert [
+            record.getMessage() for record in caplog.records
+            if record.name == "praisonai_code.tool_resolver"
+        ] == ["Tool 'missing-tool' not found"]
+        assert resolver.validate_yaml_tools(config) == ["missing-tool"]
 
     def test_validate_accepts_task_only_local_tool(self, tmp_path, monkeypatch):
         """A task tool the build supplies from local sources is not 'missing'."""
@@ -503,7 +527,9 @@ class TestYamlToolKeysShared:
 
         monkeypatch.chdir(tmp_path)
         resolver = ToolResolver()
-        monkeypatch.setattr(resolver, "has_tool", lambda name: name == "agent_tool")
+        monkeypatch.setattr(
+            resolver, "resolve", lambda name: len if name == "agent_tool" else None
+        )
         monkeypatch.setattr(
             resolver, "_discover_praisonai_dir_tools", lambda: {"task_tool": len}
         )
