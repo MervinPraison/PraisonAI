@@ -1560,6 +1560,22 @@ class BotOS:
         """
         return self._accepting
 
+    def _drain_inventory_kwargs(self, running: int) -> Dict[str, Any]:
+        """Optional ``in_flight`` kwarg for the drain policy (#7013).
+
+        Reports live agent turns as ``agent_run``; empty when the installed
+        core predates ``WorkInventory`` so older policies are called as before.
+        """
+        try:
+            from praisonaiagents.gateway.protocols import WorkInventory
+        except ImportError:
+            return {}
+        return {
+            "in_flight": WorkInventory(
+                by_kind={"agent_run": running} if running > 0 else {}
+            )
+        }
+
     async def drain(self, timeout: Optional[float] = None) -> int:
         """Stop accepting new inbound and wait for in-flight turns to finish.
 
@@ -1594,7 +1610,9 @@ class BotOS:
         start = time.monotonic()
         running, _ = self._probe_activity()
         decision = policy.should_keep_draining(
-            running_turns=running, seconds_elapsed=0.0
+            running_turns=running,
+            seconds_elapsed=0.0,
+            **self._drain_inventory_kwargs(running),
         )
         while decision.keep_draining:
             remaining = max(0.0, timeout - (time.monotonic() - start))
@@ -1603,6 +1621,7 @@ class BotOS:
             decision = policy.should_keep_draining(
                 running_turns=running,
                 seconds_elapsed=time.monotonic() - start,
+                **self._drain_inventory_kwargs(running),
             )
 
         # Flush any completed-but-undelivered replies before teardown.

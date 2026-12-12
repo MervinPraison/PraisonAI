@@ -74,6 +74,23 @@ def test_default_status_is_serializable():
     assert payload["run"] == "idle"
     assert payload["active_sessions"] == 0
     assert payload["degraded"] == []
+    assert payload["in_flight"] == {"by_kind": {}}
+
+
+def test_status_reports_in_flight_inventory():
+    """Issue #7013: gateway_status reports what kind of work is busy."""
+    from praisonaiagents.gateway import WorkInventory
+
+    status = GatewayStatus(
+        run="busy",
+        in_flight=WorkInventory(by_kind={"agent_run": 1, "background_job": 3}),
+    )
+    token = register_gateway_status(FakeStatusSource(status))
+    try:
+        payload = json.loads(gateway_status())
+    finally:
+        clear_gateway_status(token)
+    assert payload["in_flight"]["by_kind"] == {"agent_run": 1, "background_job": 3}
 
 
 def test_register_and_clear_restores_previous():

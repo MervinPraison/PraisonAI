@@ -4040,6 +4040,42 @@ class GatewayRequestChannelProtocol(Protocol):
 # visibility-scoped (no secrets, no cross-tenant leakage).
 # ---------------------------------------------------------------------------
 
+@dataclass(frozen=True)
+class WorkInventory:
+    """Read-only inventory of in-flight gateway work, by kind (Issue #7013).
+
+    Lets operators, the ``gateway_status`` tool and drain policies see *what*
+    is busy, not only how much. Kinds are free-form strings; common ones are
+    ``agent_run``, ``scheduled_run``, ``background_job``, ``outbox_flush``,
+    ``media_generation``, ``transcript_persist`` and ``pending_approval``.
+
+    Attributes:
+        by_kind: Count of in-flight work items keyed by kind.
+        oldest_age_s: Optional age in seconds of the oldest item per kind.
+    """
+
+    by_kind: Dict[str, int] = field(default_factory=dict)
+    oldest_age_s: Dict[str, float] = field(default_factory=dict)
+
+    @property
+    def total(self) -> int:
+        """Total in-flight items across all kinds."""
+        return sum(n for n in self.by_kind.values() if n > 0)
+
+    def count(self, kind: str) -> int:
+        """Return the in-flight count for ``kind`` (``0`` when absent)."""
+        return max(0, int(self.by_kind.get(kind, 0)))
+
+    def as_dict(self) -> Dict[str, Any]:
+        """Convert to a serializable dictionary, omitting empty kinds."""
+        out: Dict[str, Any] = {
+            "by_kind": {k: n for k, n in self.by_kind.items() if n > 0},
+        }
+        if self.oldest_age_s:
+            out["oldest_age_s"] = dict(self.oldest_age_s)
+        return out
+
+
 @dataclass
 class GatewayStatus:
     """Read-only snapshot of the gateway's live self-state (Issue #3688).
@@ -4058,6 +4094,8 @@ class GatewayStatus:
         degraded: Degraded owners as ``{"owner": ..., "reason": ...}`` entries
             (channels/capabilities/routes flagged configured-unavailable).
         detail: Optional free-form extra context for the model.
+        in_flight: Categorised :class:`WorkInventory` of in-flight work
+            (Issue #7013); empty when the binding does not report it.
     """
 
     run: str = "idle"
@@ -4067,6 +4105,7 @@ class GatewayStatus:
     delivery: Dict[str, Any] = field(default_factory=dict)
     degraded: List[Dict[str, Any]] = field(default_factory=list)
     detail: str = ""
+    in_flight: WorkInventory = field(default_factory=WorkInventory)
 
     def as_dict(self) -> Dict[str, Any]:
         """Convert to a serializable dictionary."""
@@ -4078,6 +4117,7 @@ class GatewayStatus:
             "delivery": dict(self.delivery),
             "degraded": list(self.degraded),
             "detail": self.detail,
+            "in_flight": self.in_flight.as_dict(),
         }
 
 
@@ -4545,6 +4585,10 @@ class GatewayDrainPolicyProtocol(Protocol):
 
     A config-driven default (:class:`DrainTimeoutPolicy`) is provided for
     the common "wait for in-flight turns up to N seconds" case.
+
+    ``in_flight`` (Issue #7013) optionally carries a categorised
+    :class:`WorkInventory` so a policy can decide per work kind (e.g. wait
+    for ``agent_run`` but not for ``background_job``).
     """
 
     def should_keep_draining(
@@ -4552,9 +4596,18 @@ class GatewayDrainPolicyProtocol(Protocol):
         *,
         running_turns: int,
         seconds_elapsed: float,
+        in_flight: Optional[WorkInventory] = None,
     ) -> DrainDecision:
         """Return a :class:`DrainDecision` for the supplied facts."""
         ...
+
+
+def _describe_inventory(in_flight: Optional[WorkInventory]) -> str:
+    """Render a compact ``kind=n`` breakdown for drain reasons."""
+    if in_flight is None:
+        return ""
+    parts = [f"{k}={n}" for k, n in sorted(in_flight.by_kind.items()) if n > 0]
+    return f" [{', '.join(parts)}]" if parts else ""
 
 
 class DrainTimeoutPolicy:
@@ -4600,7 +4653,10 @@ class DrainTimeoutPolicy:
         *,
         running_turns: int,
         seconds_elapsed: float,
+        in_flight: Optional[WorkInventory] = None,
     ) -> DrainDecision:
+        # The wait condition stays keyed on ``running_turns``; the optional
+        # inventory only makes the reason say what is still busy.
         if self.drain_timeout_seconds <= 0:
             return DrainDecision(keep_draining=False, reason="drain disabled")
         if running_turns <= 0:
@@ -4608,17 +4664,18 @@ class DrainTimeoutPolicy:
                 keep_draining=False,
                 reason="no agent turns in flight",
             )
+        detail = _describe_inventory(in_flight)
         if seconds_elapsed >= self.drain_timeout_seconds:
             return DrainDecision(
                 keep_draining=False,
                 reason=(
                     f"drain timeout: {running_turns} turn(s) still in flight "
-                    f"after {seconds_elapsed:.0f}s"
+                    f"after {seconds_elapsed:.0f}s{detail}"
                 ),
             )
         return DrainDecision(
             keep_draining=True,
-            reason=f"{running_turns} turn(s) in flight; draining",
+            reason=f"{running_turns} turn(s) in flight; draining{detail}",
         )
 
 
