@@ -1056,7 +1056,6 @@ def provider_llm_params(model: str, api_key: Any, auth: Any, options: Dict[str, 
     return params
 
 
-# Options only the LLM (litellm) route implements.
 # Keys of ``Agent._llm_option_kwargs`` (built by ``resolve_agent_llm_options``)
 # that only the LLM route acts on. Add any new LLM-only option here too, or a
 # base install would accept it and silently ignore it.
@@ -1088,6 +1087,7 @@ def _plain_endpoint_without_litellm(llm: Any, auth: Any, options: Dict[str, Any]
 
 def resolve_agent_llm_init_params(
     llm: Any, base_url: Any, api_key: Any, auth: Any, options: Dict[str, Any], default_model: Any,
+    *, has_failover: bool = False,
 ) -> Optional[Tuple[str, Dict[str, Any]]]:
     """``(model_name, llm_init_params)`` for the routes that build an LLM from
     settings: ``base_url=`` set, a dict with ``"model"``, or ``"provider/model"``.
@@ -1108,7 +1108,8 @@ def resolve_agent_llm_init_params(
         return config
 
     if base_url:
-        if _plain_endpoint_without_litellm(llm, auth, options, default_model):
+        # Profile rotation requires the LLM route, including on channel clones.
+        if not has_failover and _plain_endpoint_without_litellm(llm, auth, options, default_model):
             return None  # the built-in OpenAI-compatible client serves it
         if isinstance(llm, dict):
             config = llm.copy()

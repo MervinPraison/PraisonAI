@@ -1722,7 +1722,7 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         # settings (deferred; the instance is created on first use).
         elif (_resolved := resolve_agent_llm_init_params(
                 llm, base_url, api_key, auth, self._llm_option_kwargs,
-                Agent._get_default_model)) is not None:
+                Agent._get_default_model, has_failover=_cloned_failover_manager is not None)) is not None:
             self.llm, self._llm_init_params = _resolved
             self._using_custom_llm = True
             if tools and not base_url and isinstance(llm, str):  # "provider/model"

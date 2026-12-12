@@ -168,3 +168,16 @@ def test_every_llm_option_is_either_shared_or_llm_route_only():
     a = Agent(instructions="x", reasoning_effort="high", retry=False)
     unknown = set(a._llm_option_kwargs) - shared - set(_LLM_ROUTE_ONLY_OPTIONS)
     assert not unknown, f"classify these options: {sorted(unknown)}"
+
+
+def test_auth_profiles_keep_explicit_endpoint(monkeypatch):
+    from praisonaiagents.config import LLMConfig
+
+    _litellm(monkeypatch, installed=False)
+    url = "http://127.0.0.1:9/v1"
+    model = LLMConfig(model="my-model", base_url=url,
+                      auth_profiles=[{"provider": "openai", "api_key": "test"}])
+    agent = Agent(instructions="x", model=model, output="silent")
+    for instance in (agent, agent.clone_for_channel()):
+        assert instance._using_custom_llm is True
+        assert instance._llm_init_params["base_url"] == url
