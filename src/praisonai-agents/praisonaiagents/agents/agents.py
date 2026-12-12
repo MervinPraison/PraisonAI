@@ -1339,6 +1339,18 @@ class AgentTeam(SpawnAnnounceProtocol):
             
         # Set up sequential flow if needed
         if len(tasks) > 1 and (process == "sequential" or all(task.next_tasks == [] for task in tasks)):
+            # Inferred workflow edges route by name. Leave explicitly routed
+            # workflows alone so unnamed graph nodes keep their IDs and labels.
+            if process == "workflow":
+                used_names = {task.name for task in tasks if task.name}
+                for task in tasks:
+                    if not task.name:
+                        name = f"task_{task.id}"
+                        while name in used_names:
+                            name += "_"
+                        task.name = name
+                        used_names.add(name)
+
             # Only infer edges the user did not declare and stay idempotent
             # when the same Task objects are passed to another team.
             for prev, nxt in zip(tasks, tasks[1:]):
