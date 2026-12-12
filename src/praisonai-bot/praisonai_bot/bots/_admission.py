@@ -408,7 +408,7 @@ class AdmissionGate:
             yield
             return
 
-        self._check_rate_limit(rate_key or session_id)
+        await self._check_rate_limit(rate_key or session_id)
 
         # Issue #5168: the scope key is the caller-supplied session_id (the
         # per-user/per-tenant storage key at the call sites). Only tracked when
@@ -509,14 +509,19 @@ class AdmissionGate:
                     pass
             slot.close()
 
-    def _check_rate_limit(self, session_id: str) -> None:
+    async def _check_rate_limit(self, session_id: str) -> None:
         """Shed the turn if *session_id* is over its request-rate budget (#6215)."""
         if not self._rate_limit_enabled:
             return
         pol = self._rate_limit_policy
         now = time.monotonic()
+        identity = session_id or "-"
         try:
-            decision = pol.check(identity=session_id or "-", scope="ingress", now=now)
+            if isinstance(pol, SharedRateLimitPolicy):
+                # A SQLite transaction may wait for another process to release its lock.
+                decision = await asyncio.to_thread(pol.check, identity=identity, scope="ingress", now=now)
+            else:
+                decision = pol.check(identity=identity, scope="ingress", now=now)
         except Exception as e:  # pragma: no cover — never block on policy error
             logger.warning("AdmissionGate: rate-limit policy failed (%s); admitting", e)
             return
@@ -725,13 +730,13 @@ class SharedRateLimitPolicy:
 def build_admission_store(admission_cfg: object) -> Optional[object]:
     """Build the shared admission store from ``gateway.admission`` (#7061).
 
-    ``None``/empty (or no ``store`` key) returns ``None``: state stays
+    ``None`` or a mapping without a ``store`` key returns ``None``: state stays
     in-process, exactly as before. ``{store: {backend: sqlite, path: ...}}``
     (or the shorthand ``{store: "<path>"}``) returns a
     :class:`DeliveryControlStore` on that file; point every replica at the
     same file on a shared volume. Anything else raises ``ValueError``.
     """
-    if not admission_cfg:
+    if admission_cfg is None:
         return None
     if not isinstance(admission_cfg, dict):
         raise ValueError(
@@ -740,9 +745,9 @@ def build_admission_store(admission_cfg: object) -> Optional[object]:
     unknown = set(admission_cfg) - {"store"}
     if unknown:
         raise ValueError(f"gateway.admission: unknown keys {sorted(unknown)}")
-    store_cfg = admission_cfg.get("store")
-    if not store_cfg:
+    if "store" not in admission_cfg:
         return None
+    store_cfg = admission_cfg["store"]
     if isinstance(store_cfg, str):
         store_cfg = {"backend": "sqlite", "path": store_cfg}
     if not isinstance(store_cfg, dict):
@@ -756,11 +761,16 @@ def build_admission_store(admission_cfg: object) -> Optional[object]:
             "use 'sqlite' with a path on a volume shared by all replicas"
         )
     path = store_cfg.get("path")
-    if not path or not isinstance(path, str):
+    if not isinstance(path, str) or not path.strip():
         raise ValueError("gateway.admission.store.path is required for sqlite")
+    from sqlite3 import Error as SQLiteError
+
     from ._delivery_control_store import DeliveryControlStore
 
-    return DeliveryControlStore(path)
+    try:
+        return DeliveryControlStore(path)
+    except (OSError, SQLiteError) as exc:
+        raise ValueError(f"gateway.admission.store could not open the SQLite database: {exc}") from exc
 
 
 def build_rate_limit_policy(

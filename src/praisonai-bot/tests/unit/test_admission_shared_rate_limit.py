@@ -81,6 +81,25 @@ def test_rejection_carries_retry_after(tmp_path):
     assert rej.retry_after is not None and 1 <= rej.retry_after <= 60
 
 
+@pytest.mark.asyncio
+async def test_shared_store_check_runs_off_the_event_loop(tmp_path, monkeypatch):
+    store = DeliveryControlStore(tmp_path / "admission.sqlite")
+    gate = build_admission_gate(per_user_per_minute=1, admission_store=store)
+    checks = []
+    original = store.rate_window_hit
+
+    def record_thread(*args, **kwargs):
+        checks.append(threading.get_ident())
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(store, "rate_window_hit", record_thread)
+    assert await _turn(gate, "user") == "ran"
+    with pytest.raises(AdmissionRejected):
+        await _turn(gate, "user")
+    assert len(checks) == 2
+    assert all(thread_id != threading.get_ident() for thread_id in checks)
+
+
 def test_window_resets_and_expired_rows_are_reclaimed(tmp_path):
     store = DeliveryControlStore(tmp_path / "a.sqlite")
     hit = store.rate_window_hit
@@ -126,7 +145,12 @@ def test_budget_is_atomic_across_store_handles(tmp_path):
     "cfg",
     [
         "not-a-mapping",
+        False,
         {"bogus": 1},
+        {"store": None},
+        {"store": ""},
+        {"store": " "},
+        {"store": {}},
         {"store": {"backend": "redis", "url": "redis://x"}},
         {"store": {"backend": "sqlite"}},
         {"store": 5},
@@ -135,3 +159,8 @@ def test_budget_is_atomic_across_store_handles(tmp_path):
 def test_invalid_admission_config_fails_fast(cfg):
     with pytest.raises(ValueError):
         build_admission_store(cfg)
+
+
+def test_invalid_admission_database_surfaces_as_config_error(tmp_path):
+    with pytest.raises(ValueError, match="gateway.admission.store"):
+        build_admission_store({"store": str(tmp_path)})
