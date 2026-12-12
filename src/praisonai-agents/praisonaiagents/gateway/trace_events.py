@@ -5,8 +5,12 @@
 stage the gateway wraps with ``trace.stage(...)`` is published to an
 :class:`~praisonaiagents.bus.EventBus` as a ``gateway.stage.started`` /
 ``gateway.stage.ended`` pair. The events carry only metadata: W3C ids, timing,
-outcome and primitive attributes. Message text and exception messages are not
-included.
+outcome and primitive attributes. Pass only non-sensitive metadata as attributes.
+String values, including session identifiers, are published verbatim.
+Subscribers run inline and should enqueue work instead of performing I/O.
+
+This diagnostics adapter continues version 00 traceparent IDs and flags.
+Vendor-specific tracestate handling belongs to the exporter plugin.
 
 An exporter, such as an OpenTelemetry/OTLP plugin, subscribes to these two
 event types and maps each pair to a span. No OpenTelemetry import lives here.
@@ -14,6 +18,7 @@ Pass the hook as ``WebSocketGateway(trace_hook=...)``. When no hook is passed,
 the gateway keeps the zero-cost no-op default.
 """
 
+import asyncio
 import re
 import secrets
 import time
@@ -32,22 +37,19 @@ _TRACEPARENT_RE = re.compile(r"^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$"
 _ZERO_TRACE = "0" * 32
 _ZERO_SPAN = "0" * 16
 
-# (trace_id, span_id) of the innermost open stage in the current context.
-_active_span: "ContextVar[Optional[Tuple[str, str]]]" = ContextVar(
-    "praisonai_gateway_active_span", default=None
-)
+_Span = Tuple[str, str, str]  # trace ID, span ID, trace flags
 
 
-def _parse_traceparent(value: Any) -> "Optional[Tuple[str, str]]":
+def _parse_traceparent(value: Any) -> Optional[_Span]:
     if not isinstance(value, str):
         return None
     match = _TRACEPARENT_RE.match(value.strip().lower())
     if not match:
         return None
-    trace_id, span_id, _flags = match.groups()
+    trace_id, span_id, flags = match.groups()
     if trace_id == _ZERO_TRACE or span_id == _ZERO_SPAN:
         return None
-    return trace_id, span_id
+    return trace_id, span_id, flags
 
 
 def _safe_attrs(attrs: Mapping[str, Any]) -> Dict[str, Any]:
@@ -89,6 +91,9 @@ class EventBusGatewayTraceHook:
             bus = get_default_bus()
         self._bus = bus
         self._source = source
+        self._active_span: ContextVar[Optional[_Span]] = ContextVar(
+            "praisonai_gateway_active_span", default=None
+        )
 
     def _publish(self, event_type: str, data: Dict[str, Any]) -> None:
         # Tracing must never break a turn: a failed publish is only logged.
@@ -112,9 +117,10 @@ class EventBusGatewayTraceHook:
         stage is open, a valid ``traceparent`` in ``parent_carrier`` is used.
         Otherwise the stage starts a new trace.
         """
-        parent = _active_span.get()
+        parent = self._active_span.get()
         if parent is None and parent_carrier:
-            parent = _parse_traceparent(parent_carrier.get("traceparent"))
+            parent = _parse_traceparent(self._traceparent(parent_carrier))
+        flags = parent[2] if parent else "01"
         trace_id = parent[0] if parent else secrets.token_hex(16)
         span_id = secrets.token_hex(8)
         base: Dict[str, Any] = {
@@ -129,18 +135,18 @@ class EventBusGatewayTraceHook:
         start = time.perf_counter()
         self._publish(GATEWAY_STAGE_STARTED, {**base, "start_time": start_wall})
 
-        token = _active_span.set((trace_id, span_id))
+        token = self._active_span.set((trace_id, span_id, flags))
         outcome, error_type = "ok", None
         try:
             yield base
-        except Exception as exc:
-            outcome, error_type = "error", type(exc).__name__
-            raise
-        except BaseException as exc:  # e.g. asyncio.CancelledError
+        except asyncio.CancelledError as exc:
             outcome, error_type = "cancelled", type(exc).__name__
             raise
+        except BaseException as exc:
+            outcome, error_type = "error", type(exc).__name__
+            raise
         finally:
-            _active_span.reset(token)
+            self._active_span.reset(token)
             self._publish(
                 GATEWAY_STAGE_ENDED,
                 {
@@ -154,25 +160,25 @@ class EventBusGatewayTraceHook:
 
     def inject_context(self, carrier: "MutableMapping[str, str]") -> None:
         """Write the open stage's W3C ``traceparent`` into ``carrier``."""
-        active = _active_span.get()
+        active = self._active_span.get()
         if active is not None:
-            carrier["traceparent"] = f"00-{active[0]}-{active[1]}-01"
+            for key in list(carrier):
+                if key.lower() in ("traceparent", "tracestate"):
+                    del carrier[key]
+            carrier["traceparent"] = f"00-{active[0]}-{active[1]}-{active[2]}"
+
+    @staticmethod
+    def _traceparent(carrier: Mapping[str, str]) -> Optional[str]:
+        return next((v for k, v in carrier.items() if k.lower() == "traceparent"), None)
 
     def extract_carrier(
         self, carrier: "Mapping[str, str]"
     ) -> "Optional[Mapping[str, str]]":
-        """Return the W3C trace context from ``carrier``, or ``None`` if it is invalid."""
-        if not carrier:
+        """Extract a valid traceparent only, without forwarding vendor state."""
+        value = self._traceparent(carrier) if carrier else None
+        if value is None or _parse_traceparent(value) is None:
             return None
-        lowered = {str(k).lower(): v for k, v in carrier.items()}
-        traceparent = lowered.get("traceparent")
-        if _parse_traceparent(traceparent) is None:
-            return None
-        out = {"traceparent": traceparent.strip().lower()}
-        tracestate = lowered.get("tracestate")
-        if isinstance(tracestate, str) and tracestate:
-            out["tracestate"] = tracestate
-        return out
+        return {"traceparent": value.strip().lower()}
 
 
 __all__ = [

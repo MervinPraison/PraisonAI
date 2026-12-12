@@ -105,7 +105,7 @@ def test_parent_carrier_continues_upstream_trace_and_inject_round_trips():
     carrier = hook.extract_carrier(
         {"Traceparent": f"00-{trace_id}-{parent_id}-01", "tracestate": "k=v"}
     )
-    assert carrier == {"traceparent": f"00-{trace_id}-{parent_id}-01", "tracestate": "k=v"}
+    assert carrier == {"traceparent": f"00-{trace_id}-{parent_id}-01"}
 
     with hook.stage("agent.run", parent_carrier=carrier) as span:
         headers = {}
@@ -139,3 +139,62 @@ def test_publish_failure_never_breaks_the_stage():
     with hook.stage("delivery"):
         result = "delivered"
     assert result == "delivered"
+
+
+def test_nested_stages_keep_sampling_and_replace_stale_headers():
+    hook = EventBusGatewayTraceHook(EventBus())
+    trace_id = "a" * 32
+    inbound = {"TraceParent": f"00-{trace_id}-{'b' * 16}-00", "TraceState": "vendor=in"}
+    outbound = {"TraceParent": "old", "tracestate": "vendor=old", "X-Other": "keep"}
+
+    with hook.stage("agent.run", parent_carrier=inbound) as turn:
+        with hook.stage("tool.call") as tool:
+            hook.inject_context(outbound)
+            assert outbound == {
+                "traceparent": f"00-{trace_id}-{tool['span_id']}-00",
+                "X-Other": "keep",
+            }
+        hook.inject_context(outbound)
+        assert outbound["traceparent"] == f"00-{trace_id}-{turn['span_id']}-00"
+
+
+def test_new_trace_clears_vendor_state_only_during_stage():
+    hook = EventBusGatewayTraceHook(EventBus())
+    headers = {"TraceState": "stale=value"}
+    hook.inject_context(headers)
+    assert headers == {"TraceState": "stale=value"}
+    with hook.stage("run"):
+        hook.inject_context(headers)
+    assert set(headers) == {"traceparent"}
+
+
+def test_separate_hooks_do_not_inherit_each_others_context():
+    one, two = EventBusGatewayTraceHook(EventBus()), EventBusGatewayTraceHook(EventBus())
+    with one.stage("first") as first:
+        with two.stage("second") as second:
+            assert second["parent_span_id"] is None
+            assert first["trace_id"] != second["trace_id"]
+
+
+def test_concurrent_turns_have_independent_roots():
+    hook = EventBusGatewayTraceHook(EventBus())
+
+    async def run_turn():
+        with hook.stage("run") as turn:
+            await asyncio.sleep(0)
+            with hook.stage("tool") as child:
+                assert child["parent_span_id"] == turn["span_id"]
+                return child["trace_id"]
+
+    async def run_both():
+        return await asyncio.gather(run_turn(), run_turn())
+
+    assert len(set(asyncio.run(run_both()))) == 2
+
+
+def test_system_exit_is_not_task_cancellation():
+    bus, events = _recording_bus()
+    with pytest.raises(SystemExit):
+        with EventBusGatewayTraceHook(bus).stage("run"):
+            raise SystemExit(1)
+    assert events[-1].data["outcome"] == "error"
