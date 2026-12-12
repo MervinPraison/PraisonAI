@@ -161,6 +161,20 @@ def test_agent_execute_tool_distinct_writes_complete(tmp_path, monkeypatch):
     assert len(store) == 12
 
 
+def test_failed_writes_with_distinct_args_still_halt():
+    guard = LoopGuard(LoopGuardConfig())
+    guard.reset_turn()
+    failed = {"error": "Storage unavailable"}
+
+    for n in range(guard.config.no_progress_halt):
+        args = {"row": f"row-{n}"}
+        guard.record("add_row", args, False, result=failed)
+
+    decision = guard.check("add_row", args, is_pre_execution=False)
+    assert decision.action == GuardAction.HALT
+    assert decision.code == "no_progress_halt"
+
+
 def test_mark_progress_resets_streak():
     """An explicit progress marker resets the no-progress streak."""
     guard = LoopGuard(LoopGuardConfig())
