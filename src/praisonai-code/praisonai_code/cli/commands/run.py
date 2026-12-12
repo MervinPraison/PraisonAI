@@ -1366,34 +1366,36 @@ def _maybe_autostart_runtime(output_mode: Optional[str]) -> bool:
     try:
         from praisonai_code.runtime import get_runtime_descriptor
         from praisonai_code.runtime.descriptor import get_runtime_lock_path
+        from praisonaiagents.session.store import FileLock
     except ImportError:
-        return False
-    if get_runtime_descriptor() is not None:
         return False
 
     import subprocess
     import sys
     import time
 
-    # One spawn at a time per project: concurrent runs race on an O_EXCL marker.
-    # A marker older than the child's readiness window is treated as stale.
+    # Serialize stale-marker recovery too. The guard covers the launch, while
+    # the marker covers the child's readiness window after the guard is released.
     marker = get_runtime_lock_path().with_name("autostart.lock")
     try:
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        if marker.exists() and time.time() - marker.stat().st_mtime > 30:
-            marker.unlink()
-        os.close(os.open(str(marker), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-    except OSError:
-        return False
-    try:
-        subprocess.Popen(
-            [sys.executable, "-m", "praisonai_code.runtime",
-             "--host", "127.0.0.1", "--port", "0", "--origin", "auto"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        with FileLock(str(marker.with_suffix(".guard")), timeout=0):
+            if get_runtime_descriptor() is not None:
+                return False
+            if marker.exists() and time.time() - marker.stat().st_mtime <= 30:
+                return False
+            marker.touch(mode=0o600)
+            try:
+                subprocess.Popen(
+                    [sys.executable, "-m", "praisonai_code.runtime",
+                     "--host", "127.0.0.1", "--port", "0", "--origin", "auto"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            except OSError:
+                marker.unlink(missing_ok=True)
+                return False
     except OSError:
         return False
     return True
@@ -2679,7 +2681,7 @@ def _run_prompt(
             and not durable
             and not any([
                 mcp, mcp_servers, tools, toolset, approval, approve_all_tools,
-                memory, permissions_config, fork, instructions,
+                memory, permissions_config, fork, instructions, allow_local_tools,
             ])
         )
         # Keep the two identities separate:

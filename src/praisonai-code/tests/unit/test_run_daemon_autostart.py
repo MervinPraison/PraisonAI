@@ -66,3 +66,48 @@ def test_descriptor_origin_round_trips(monkeypatch, tmp_path):
     assert RuntimeDescriptor.read().origin == "auto"
     lock.write_text('{"host": "127.0.0.1", "port": 1, "token": "t", "pid": 1}')
     assert RuntimeDescriptor.read().origin == ""
+
+
+def test_concurrent_stale_marker_recovery(monkeypatch, spawn_env):
+    """A second caller arrives while the first is deciding to renew a stale marker."""
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+
+    monkeypatch.setenv(run_cmd._DAEMON_AUTOSTART_ENV, "1")
+    marker = descriptor_mod.get_runtime_lock_path().with_name("autostart.lock")
+    marker.parent.mkdir()
+    marker.touch()
+    os.utime(marker, (1, 1))
+    original_stat = Path.stat
+    competing = []
+    reads = 0
+
+    def stat(path, *args, **kwargs):
+        nonlocal reads
+        result = original_stat(path, *args, **kwargs)
+        if path == marker:
+            reads += 1
+        if reads == 2:  # exists() followed by the timestamp check
+            # Let the other caller finish before returning the stale snapshot.
+            monkeypatch.setattr(Path, "stat", original_stat)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                competing.append(pool.submit(run_cmd._maybe_autostart_runtime, None).result())
+        return result
+
+    monkeypatch.setattr(Path, "stat", stat)
+    launched = run_cmd._maybe_autostart_runtime(None)
+    assert len(spawn_env) == 1
+    assert launched and competing == [False]
+
+
+def test_failed_spawn_allows_retry(monkeypatch, spawn_env):
+    def fail(*args, **kwargs):
+        raise OSError("cannot start runtime")
+
+    monkeypatch.setenv(run_cmd._DAEMON_AUTOSTART_ENV, "1")
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, "Popen", fail)
+        assert not run_cmd._maybe_autostart_runtime(None)
+    assert run_cmd._maybe_autostart_runtime(None)
+    assert len(spawn_env) == 1
