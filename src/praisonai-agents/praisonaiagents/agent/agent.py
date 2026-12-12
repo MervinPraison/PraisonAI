@@ -3360,9 +3360,14 @@ Summary:"""
         """Lazily initialize OpenAI client only when needed."""
         if self.__openai_client is None:
             try:
+                # On the native base_url route, chat and achat already enforce
+                # an explicit retry budget. SDK retries would multiply attempts.
+                agent_retries = (self._openai_base_url and not self._using_custom_llm
+                                 and "max_retries" in self._llm_option_kwargs)
                 self.__openai_client = _get_llm_functions()['get_openai_client'](
-                    api_key=self._openai_api_key, 
-                    base_url=self._openai_base_url
+                    api_key=self._openai_api_key,
+                    base_url=self._openai_base_url,
+                    max_retries=0 if agent_retries else None,
                 )
             except ValueError as e:
                 # If we're using a custom LLM, we might not need the OpenAI client
