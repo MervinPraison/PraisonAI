@@ -36,6 +36,20 @@ def _wait_exit(tools, process_id, timeout=10):
     raise AssertionError("background command did not exit")
 
 
+@pytest.mark.parametrize("quote", ["'", '"'])
+def test_separately_quoted_interpreter_and_script(tmp_path, monkeypatch, quote):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    (tmp_path / "my python").symlink_to(sys.executable)
+    (tmp_path / "print message.py").write_text("print('ready')")
+    command = f"{quote}./my python{quote} {quote}print message.py{quote}"
+
+    result = ShellTools().execute_command(command)
+
+    assert result["success"], result
+    assert result["stdout"].strip() == "ready"
+
+
 def test_background_returns_immediately_and_captures_output():
     tools = ShellTools()
     start = time.monotonic()
