@@ -2,6 +2,8 @@
 Tests for EvalSuite - orchestrator for running multiple evaluations.
 """
 
+import json
+
 import pytest
 from unittest.mock import Mock, patch
 from praisonaiagents.eval.suite import EvalSuite, EvalSuiteResult
@@ -55,12 +57,35 @@ class TestEvalSuiteResult:
         result_dict = result.to_dict()
         
         assert result_dict["suite_name"] == "test_suite"
+        assert result_dict["evaluator_results"] == {"eval1": {"score": 8.0}}
         assert result_dict["duration"] == 3.5
         assert result_dict["overall_score"] == 8.0
         assert "summary" in result_dict
 
 class TestEvalSuite:
     """Test the EvalSuite class."""
+
+    def test_saved_suite_preserves_individual_evaluator_fields(self, tmp_path, monkeypatch):
+        from praisonaiagents.eval import HarnessEvaluator
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+        single_path = tmp_path / "harness.json"
+        suite_path = tmp_path / "suite.json"
+        harness = HarnessEvaluator(
+            trace={"tool_calls": ["lookup"]},
+            required_artifacts=["report.txt"],
+            save_results_path=str(single_path),
+        )
+        result = EvalSuite(
+            evaluators=[harness], save_results_path=str(suite_path)
+        ).run(print_summary=False)
+
+        saved = json.loads(suite_path.read_text())["evaluator_results"]["HarnessEvaluator_0"]
+        assert saved == json.loads(single_path.read_text())
+        assert saved["tool_call_count"] == 1
+        assert saved["missing_artifacts"] == ["report.txt"]
+        assert result.evaluator_results["HarnessEvaluator_0"].passed is False
     
     def test_init_basic(self):
         """Test basic initialization."""
