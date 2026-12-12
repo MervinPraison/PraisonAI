@@ -219,6 +219,25 @@ def test_load_prunes_removed_config_job():
     assert len(store.jobs) == 1
 
 
+def test_failed_update_keeps_declared_schedule_and_prunes_only_removed_jobs(monkeypatch):
+    from praisonai_bot.scheduler import load_schedules_into_store
+
+    store = _FakeStore()
+    load_schedules_into_store({"schedules": {"keep": _spec(), "remove": _spec()}}, store)
+    old = next(job for job in store.jobs.values() if job.name == "keep")
+    old.last_run_at = 1000.0
+
+    def fail_update(job):
+        raise OSError("temporary update failure")
+
+    monkeypatch.setattr(store, "update", fail_update)
+    assert load_schedules_into_store(
+        {"schedules": {"keep": _spec(prompt="New prompt")}}, store
+    ) == 0
+    assert list(store.jobs.values()) == [old]
+    assert old.last_run_at == 1000.0
+
+
 def test_prune_leaves_chat_created_jobs_untouched():
     """Reconciliation only prunes config-owned (cfg-*) jobs (#4913)."""
     from praisonai_bot.scheduler import load_schedules_into_store
