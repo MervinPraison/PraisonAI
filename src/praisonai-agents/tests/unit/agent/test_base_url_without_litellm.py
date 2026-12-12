@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import pytest
 
 from praisonaiagents import Agent
+from praisonaiagents.config.loader import clear_config_cache
 
 _real_find_spec = importlib.util.find_spec
 
@@ -18,6 +19,9 @@ def _isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    clear_config_cache()
+    yield
+    clear_config_cache()
 
 
 @pytest.fixture
