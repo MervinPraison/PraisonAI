@@ -143,6 +143,10 @@ class TestGoalEngineer:
             "95th percentile under 200ms",
         ]
 
+    def test_parse_criteria_skips_marker_only_lines(self):
+        parsed = EngineerClass._parse_criteria("- \n-\n* \n1.\n2) \n- Valid criterion")
+        assert parsed == ["Valid criterion"]
+
     def test_verify_with_mocked_judge(self, monkeypatch):
         engineer = GoalEngineer(auto_decompose=False, threshold=8.0)
         goal = engineer.engineer("Answer correctly", criteria=["Correct"])

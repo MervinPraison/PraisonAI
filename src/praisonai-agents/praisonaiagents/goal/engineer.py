@@ -141,7 +141,7 @@ class GoalEngineer:
         for line in text.splitlines():
             # Drop one list marker ("-", "*", "1." or "2)"), not the digits or
             # symbols that belong to the criterion itself ("100% coverage").
-            cleaned = re.sub(r"^(?:[-*]|\d+[.)])\s+", "", line.strip()).strip()
+            cleaned = re.sub(r"^(?:[-*]|\d+[.)])(?:\s+|$)", "", line.strip()).strip()
             if cleaned:
                 lines.append(cleaned)
         return lines
