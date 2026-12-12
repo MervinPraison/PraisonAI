@@ -406,6 +406,7 @@ def process_stream_chunks(chunks):
         
         content_list = []
         reasoning_list = []
+        refusal_list = []
         stream_tool_calls = _StreamToolCalls()
         finish_reason = None
 
@@ -436,9 +437,14 @@ def process_stream_chunks(chunks):
             if not delta:
                 continue
 
-            # Handle content and reasoning
+            # Handle content, refusal and reasoning. A safety refusal arrives
+            # on delta.refusal with content left null (including the synthetic
+            # chunk from a non-streaming completion).
             if hasattr(delta, "content") and delta.content:
                 content_list.append(delta.content)
+            refusal_delta = getattr(delta, "refusal", None)
+            if refusal_delta:
+                refusal_list.append(refusal_delta)
             if hasattr(delta, "reasoning_content") and delta.reasoning_content:
                 reasoning_list.append(delta.reasoning_content)
             
@@ -449,6 +455,7 @@ def process_stream_chunks(chunks):
 
         combined_content = "".join(content_list) if content_list else ""
         combined_reasoning = "".join(reasoning_list) if reasoning_list else None
+        combined_refusal = "".join(refusal_list) if refusal_list else None
 
         # Create ToolCall objects
         processed_tool_calls = []
@@ -470,6 +477,7 @@ def process_stream_chunks(chunks):
         message = ChatCompletionMessage(
             content=combined_content,
             role="assistant",
+            refusal=combined_refusal,
             reasoning_content=combined_reasoning,
             tool_calls=processed_tool_calls if processed_tool_calls else None
         )
