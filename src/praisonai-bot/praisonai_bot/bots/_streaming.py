@@ -502,7 +502,7 @@ class DraftStreamer:
         logger.debug("DraftStreamer started, placeholder sent with message_id=%s", self._message_id)
         return self._message_id
 
-    async def _post_initial(self, content: str) -> None:
+    async def _post_initial(self, content: str, *, buffer_length: int = 0) -> None:
         """Send the first live message and record its id."""
         if self._rate_limiter:
             await self._rate_limiter.acquire(self._channel_id)
@@ -521,14 +521,14 @@ class DraftStreamer:
 
         self._deferred = False
         self._last_edit_time = self._preview_shown_at = time.monotonic()
-        self._last_content_length = len(self._content_buffer)
+        self._last_content_length = buffer_length
 
     async def _post_deferred(self) -> None:
         """Background first post once the deferred threshold is reached."""
         try:
             content, rendered_todos = self._render_content(), self._todo_lines
             if content is not None:
-                await self._post_initial(content)
+                await self._post_initial(content, buffer_length=len(self._content_buffer))
                 self._todo_dirty = self._todo_lines != rendered_todos
         except Exception as e:  # noqa: BLE001 - finalize still delivers via fresh send
             self._handle_edit_failure(e)

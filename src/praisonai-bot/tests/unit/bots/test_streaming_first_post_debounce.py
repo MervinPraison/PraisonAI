@@ -6,6 +6,7 @@ send one final message and never an empty "thinking" placeholder.
 final edit replaces it. Both default to 0 (unchanged behaviour).
 """
 
+import asyncio
 from unittest.mock import AsyncMock
 
 import pytest
@@ -19,6 +20,7 @@ from praisonai_bot.bots._streaming import DraftStreamer, StreamingConfig, Stream
 def _adapter():
     adapter = AsyncMock()
     adapter.capabilities = {}
+    adapter._outbound_redactor = None
     adapter.send_message = AsyncMock(return_value={"message_id": "m1"})
     adapter.edit_message = AsyncMock(return_value=None)
     adapter.delete_message = AsyncMock(return_value=True)
@@ -66,6 +68,38 @@ async def test_threshold_posts_content_then_final_edits_it():
     assert await streamer.finalize("Hello wonderful world!") is True
     adapter.edit_message.assert_awaited_with("c", "m1", "Hello wonderful world!")
     assert adapter.send_message.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_tokens_buffered_during_first_post_are_counted_as_new():
+    started = asyncio.Event()
+    release = asyncio.Event()
+    adapter = _adapter()
+
+    async def send(channel_id, text):
+        started.set()
+        await release.wait()
+        return {"message_id": "m1"}
+
+    adapter.send_message.side_effect = send
+    cfg = StreamingConfig(mode=StreamingMode.DRAFT, stream_min_initial_chars=5, min_delta=5)
+    streamer = DraftStreamer(adapter, "c", cfg)
+    streamer._current_min_interval = 0
+    await streamer.start()
+    await streamer.on_event(_delta("first"))
+    first_post = streamer._update_task
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        await streamer.on_event(_delta(" second"))
+    finally:
+        release.set()
+        await first_post
+
+    await streamer.on_event(_delta("!"))
+    await streamer._update_task
+
+    adapter.send_message.assert_awaited_once_with("c", "first")
+    adapter.edit_message.assert_awaited_once_with("c", "m1", "first second!")
 
 
 @pytest.mark.asyncio
