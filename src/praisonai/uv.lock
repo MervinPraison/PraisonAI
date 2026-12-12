@@ -11375,7 +11375,7 @@ requires-dist = [
     { name = "langgraph", marker = "extra == 'langgraph'", specifier = ">=0.2.0,<2" },
     { name = "langgraph-prebuilt", marker = "extra == 'langgraph'", specifier = ">=0.2.0,<2" },
     { name = "libsql-experimental", marker = "extra == 'turso'", specifier = ">=0.0.50" },
-    { name = "litellm", specifier = ">=1.101.0,<1.106" },
+    { name = "litellm", specifier = ">=1.101.0,<1.114" },
     { name = "markdown", specifier = ">=3.5" },
     { name = "mcp", specifier = ">=1.20.0,<2" },
     { name = "playwright", marker = "extra == 'all'", specifier = ">=1.47.0" },
@@ -11479,7 +11479,7 @@ provides-extras = ["ui", "diagram", "gradio", "api", "os", "gateway", "agentops"
 
 [[package]]
 name = "praisonai-bot"
-version = "0.2.11"
+version = "0.3.0"
 source = { editable = "../praisonai-bot" }
 dependencies = [
     { name = "aiohttp" },
@@ -11548,7 +11548,7 @@ provides-extras = ["gateway", "bot", "bot-whatsapp-web", "all"]
 
 [[package]]
 name = "praisonai-browser"
-version = "0.2.11"
+version = "0.3.0"
 source = { editable = "../praisonai-browser" }
 dependencies = [
     { name = "click" },
@@ -11584,7 +11584,7 @@ provides-extras = ["server", "playwright", "all"]
 
 [[package]]
 name = "praisonai-code"
-version = "0.2.11"
+version = "0.3.0"
 source = { editable = "../praisonai-code" }
 dependencies = [
     { name = "click" },
@@ -11605,7 +11605,7 @@ dependencies = [
 requires-dist = [
     { name = "aiui", marker = "extra == 'ui'", specifier = ">=0.3.194" },
     { name = "click", specifier = ">=8.4.2" },
-    { name = "litellm", specifier = ">=1.101.0,<1.106" },
+    { name = "litellm", specifier = ">=1.101.0,<1.114" },
     { name = "mcp", specifier = ">=1.20.0,<2" },
     { name = "praisonaiagents", directory = "../praisonai-agents" },
     { name = "pydantic", specifier = ">=2.0.0" },
@@ -11620,7 +11620,7 @@ provides-extras = ["ui"]
 
 [[package]]
 name = "praisonai-deploy"
-version = "0.2.11"
+version = "0.3.0"
 source = { editable = "../praisonai-deploy" }
 dependencies = [
     { name = "click" },
@@ -11680,7 +11680,7 @@ pydantic-ai = [
 
 [[package]]
 name = "praisonai-mcp"
-version = "0.2.11"
+version = "0.3.0"
 source = { editable = "../praisonai-mcp" }
 dependencies = [
     { name = "click" },
@@ -11715,7 +11715,7 @@ provides-extras = ["server", "auth", "all"]
 
 [[package]]
 name = "praisonai-sandbox"
-version = "0.2.11"
+version = "0.3.0"
 source = { editable = "../praisonai-sandbox" }
 dependencies = [
     { name = "click" },
@@ -11788,7 +11788,7 @@ wheels = [
 
 [[package]]
 name = "praisonai-train"
-version = "0.2.17"
+version = "0.3.0"
 source = { editable = "../praisonai-train" }
 dependencies = [
     { name = "click" },
@@ -11844,7 +11844,7 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.27.0" },
     { name = "huggingface-hub", marker = "extra == 'llm'", specifier = ">=0.34.0" },
     { name = "huggingface-hub", marker = "extra == 'mlx'", specifier = ">=0.34.0" },
-    { name = "litellm", specifier = ">=1.101.0,<1.106" },
+    { name = "litellm", specifier = ">=1.101.0,<1.114" },
     { name = "peft", marker = "extra == 'audio'", specifier = ">=0.18.0" },
     { name = "peft", marker = "extra == 'classification'", specifier = ">=0.18.0" },
     { name = "peft", marker = "extra == 'embedding'", specifier = ">=0.18.0" },
@@ -11892,7 +11892,7 @@ provides-extras = ["llm", "vision", "mlx", "vllm", "sglang", "embedding", "audio
 
 [[package]]
 name = "praisonaiagents"
-version = "1.8.13"
+version = "1.9.0"
 source = { directory = "../praisonai-agents" }
 dependencies = [
     { name = "aiohttp" },
@@ -11976,8 +11976,8 @@ requires-dist = [
     { name = "fastapi", marker = "extra == 'api'", specifier = ">=0.115.0" },
     { name = "fastapi", marker = "extra == 'mcp'", specifier = ">=0.115.0" },
     { name = "fastapi", marker = "extra == 'os'", specifier = ">=0.115.0" },
-    { name = "litellm", marker = "extra == 'llm'", specifier = ">=1.101.0,<1.106" },
-    { name = "litellm", marker = "extra == 'memory'", specifier = ">=1.101.0,<1.106" },
+    { name = "litellm", marker = "extra == 'llm'", specifier = ">=1.101.0,<1.114" },
+    { name = "litellm", marker = "extra == 'memory'", specifier = ">=1.101.0,<1.114" },
     { name = "markitdown", extras = ["all"], marker = "extra == 'knowledge'", specifier = ">=0.1.0" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = ">=1.20.0,<2" },
     { name = "mcp", marker = "extra == 'parallel-search'", specifier = ">=1.30.0,<2" },
