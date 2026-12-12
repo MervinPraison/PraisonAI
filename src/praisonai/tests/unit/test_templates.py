@@ -1789,6 +1789,62 @@ if __name__ == "__main__":
 
 
 
+@pytest.mark.parametrize(
+    ("requested", "registered"),
+    [
+        ("Issue7506Tool", "issue7506tool"),
+        ("issue-7506-tool", "issue_7506_tool"),
+        ("issue_7506_tool", "issue-7506-tool"),
+        ("issue7506", "issue7506_tool"),
+        ("issue7506", "issue7506Tool"),
+    ],
+)
+def test_yaml_tool_names_match_template_overrides(
+    requested, registered, tmp_path, monkeypatch
+):
+    from praisonai.templates.tool_override import resolve_tools
+    from praisonai.tool_registry import ToolRegistry
+    from praisonai.tool_resolver import ToolResolver, ToolSourceRegistry
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.delenv("PRAISONAI_ALLOW_LOCAL_TOOLS", raising=False)
+    monkeypatch.delenv("PRAISONAI_ALLOW_TEMPLATE_TOOLS", raising=False)
+
+    def fallback():
+        return "fallback"
+
+    def exact():
+        return "exact"
+
+    config = {"agents": {"example": {"tools": [requested]}}}
+    registry = ToolRegistry()
+    registry.register_function(registered, fallback)
+    resolver = ToolResolver(registry=registry, source_registry=ToolSourceRegistry())
+
+    assert resolve_tools([requested], registry={registered: fallback}) == [fallback]
+    assert resolver.resolve_all_from_yaml(config) == {requested: fallback}
+    assert resolver.validate_yaml_tools(config) == []
+
+    registry.register_function(requested, exact)
+    assert resolver.resolve_all_from_yaml(config) == {requested: exact}
+    assert resolve_tools(
+        [requested], registry={registered: fallback, requested: exact}
+    ) == [exact]
+
+
+def test_template_tool_variations_with_older_code_resolver(monkeypatch):
+    from praisonai.templates import tool_override
+
+    class OlderResolver:
+        def resolve(self, name, instantiate=False):
+            return len if name == "issue_7506_tool" else None
+
+    monkeypatch.setattr(tool_override, "_get_resolver", lambda *args: OlderResolver())
+
+    assert tool_override.resolve_tools(["issue-7506-tool"]) == [len]
+
+
 def test_tool_override_extract_callables_delegates_to_canonical_walk():
     """_extract_callables keeps public non-class callables via the canonical walk (#6862)."""
     import types

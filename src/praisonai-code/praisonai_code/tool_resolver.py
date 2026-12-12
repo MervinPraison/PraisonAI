@@ -695,6 +695,27 @@ class ToolResolver:
             return tool()
         return tool
     
+    def _resolve_with_name_variations(self, name: str) -> Optional[Callable]:
+        """Try the requested name first, then the legacy template spellings."""
+        tool = self.resolve(name)
+        if tool is not None or not name:
+            return tool
+
+        variations = (
+            name.lower(),
+            name.replace("-", "_"),
+            name.replace("_", "-"),
+            f"{name}_tool",
+            f"{name}Tool",
+        )
+        for variation in dict.fromkeys(variations):
+            if variation == name:
+                continue
+            tool = self.resolve(variation)
+            if tool is not None:
+                return tool
+        return None
+
     def _is_class(self, obj) -> bool:
         """Check if object is a class (not an instance)."""
         import inspect
@@ -859,7 +880,10 @@ class ToolResolver:
         Returns:
             List of tool/toolset names that could not be resolved (empty if all valid)
         """
-        missing = [name for name in _yaml_tool_names(yaml_config) if not self.has_tool(name)]
+        missing = [
+            name for name in _yaml_tool_names(yaml_config)
+            if self._resolve_with_name_variations(name) is None
+        ]
         if missing:
             # Accept the same local sources the build merges in, so a tool that
             # only lives in tools.py / tools/ / .praisonai/tools/ is not
@@ -1094,13 +1118,13 @@ class ToolResolver:
     def resolve_all_from_yaml(self, yaml_config: Dict[str, Any]) -> Dict[str, Callable]:
         """Resolve every tool name referenced in a parsed YAML config.
 
-        Walks roles[*].tools and roles[*].tasks[*].tools, resolves each via
-        self.resolve(), instantiates classes, and merges in local tools.py /
-        tools/ contents. Returns a {name: callable} dict ready for the adapter.
+        Walks the tool-bearing YAML keys, tries exact names and legacy template
+        spellings, instantiates classes, and merges in local tools.py / tools/
+        contents. Returns a {name: callable} dict ready for the adapter.
         """
         tools_dict: Dict[str, Callable] = {}
         for name in _yaml_tool_names(yaml_config):
-            resolved = self.resolve(name)
+            resolved = self._resolve_with_name_variations(name)
             if resolved is None:
                 logger.warning("Tool %r not found", name)
                 continue

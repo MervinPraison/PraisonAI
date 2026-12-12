@@ -484,7 +484,9 @@ class TestYamlToolKeysShared:
 
         monkeypatch.chdir(tmp_path)
         resolver = ToolResolver()
-        monkeypatch.setattr(resolver, "has_tool", lambda name: name == "agent_tool")
+        monkeypatch.setattr(
+            resolver, "resolve", lambda name: len if name == "agent_tool" else None
+        )
         assert resolver.validate_yaml_tools(self.CONFIG) == ["task_tool"]
 
     def test_build_resolves_agent_and_task_tools(self, tmp_path, monkeypatch):
@@ -493,7 +495,11 @@ class TestYamlToolKeysShared:
         monkeypatch.chdir(tmp_path)
         resolver = ToolResolver()
         requested = []
-        monkeypatch.setattr(resolver, "resolve", lambda name: requested.append(name))
+        def resolve(name):
+            requested.append(name)
+            return len
+
+        monkeypatch.setattr(resolver, "resolve", resolve)
         resolver.resolve_all_from_yaml(self.CONFIG)
         assert sorted(requested) == ["agent_tool", "task_tool"]
 
@@ -503,7 +509,9 @@ class TestYamlToolKeysShared:
 
         monkeypatch.chdir(tmp_path)
         resolver = ToolResolver()
-        monkeypatch.setattr(resolver, "has_tool", lambda name: name == "agent_tool")
+        monkeypatch.setattr(
+            resolver, "resolve", lambda name: len if name == "agent_tool" else None
+        )
         monkeypatch.setattr(
             resolver, "_discover_praisonai_dir_tools", lambda: {"task_tool": len}
         )
