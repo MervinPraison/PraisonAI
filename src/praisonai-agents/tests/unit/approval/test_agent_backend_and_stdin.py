@@ -64,6 +64,13 @@ def test_loop_verdict_uses_the_agents_approval_timeout():
     assert backend.timeouts == [5]
 
 
+def test_loop_approval_from_a_stopped_turn_is_dropped(monkeypatch):
+    backend = _Recorder(True)
+    agent = Agent(name="stopped-turn", instructions="x", model="gpt-4o-mini", approval=backend, output="silent")
+    monkeypatch.setattr(agent, "_current_turn_liveness", lambda: (lambda: False))
+    assert agent._doom_loop_approved("get_weather", {"city": "Paris"}, _VERDICT) is False
+
+
 def test_approval_true_does_not_switch_off_the_loop_check():
     agent = Agent(name="auto", instructions="x", model="gpt-4o-mini", approval=True, output="silent")
     assert agent._doom_loop_approved("get_weather", {"city": "Paris"}, _VERDICT) is False

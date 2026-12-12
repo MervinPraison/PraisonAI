@@ -2946,6 +2946,7 @@ class ToolExecutionMixin:
                 interactive=self._doom_loop_interactive(),
                 backend=self._doom_loop_backend(),
                 **self._doom_loop_backend_timeout(),
+                liveness=self._current_turn_liveness(),
             )
             return bool(getattr(decision, "approved", False))
         except Exception as e:  # noqa: BLE001 — fail closed to the block path
@@ -3004,6 +3005,7 @@ class ToolExecutionMixin:
                 interactive=self._doom_loop_interactive(),
                 backend=self._doom_loop_backend(),
                 **self._doom_loop_backend_timeout(),
+                liveness=self._current_turn_liveness(),
             )
             return bool(getattr(decision, "approved", False))
         except Exception as e:  # noqa: BLE001 — fail closed to the block path
