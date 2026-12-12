@@ -831,7 +831,10 @@ class ExecutionMixin:
         options.pop("response_format", None)
         if model != primary:
             provider = resolve_provider(primary)
-            if provider is None or resolve_provider(model) != provider:
+            # Unqualified models with no known provider can share an explicit server.
+            if resolve_provider(model) != provider or (
+                provider is None and not options.get("base_url")
+            ):
                 return {}
         if self._llm_init_params:
             return options

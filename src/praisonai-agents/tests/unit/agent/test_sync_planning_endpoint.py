@@ -139,10 +139,19 @@ def test_tool_planning_agent_receives_owner_endpoint(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("use_tools", [False, True], ids=["bare", "research"])
-def test_start_planning_keeps_answer_schema_on_execution_only(monkeypatch, tmp_path, use_tools):
+@pytest.mark.parametrize(
+    "owner_model, planning_model, request_model",
+    [
+        ("anthropic/claude-sonnet-4-6", None, "anthropic/claude-sonnet-4-6"),
+        ("qwen2.5:7b", "qwen2.5:3b", "openai/qwen2.5:3b"),
+    ],
+    ids=["provider", "server-local"],
+)
+def test_start_planning_keeps_endpoint_and_uses_its_own_output(
+    monkeypatch, tmp_path, use_tools, owner_model, planning_model, request_model
+):
     _isolate(monkeypatch, tmp_path)
     litellm = pytest.importorskip("litellm")
-    model = "anthropic/claude-sonnet-4-6"
     endpoint = "http://127.0.0.1:9/v1"
     answer_format = {
         "type": "json_schema",
@@ -167,11 +176,11 @@ def test_start_planning_keeps_answer_schema_on_execution_only(monkeypatch, tmp_p
         content = answer if params.get("response_format") == answer_format else plan
         message = {"role": "assistant", "content": content}
         if params.get("stream"):
-            return iter([litellm.ModelResponseStream(model=model, choices=[{
+            return iter([litellm.ModelResponseStream(model=params["model"], choices=[{
                 "finish_reason": "stop",
                 "delta": message,
             }])])
-        return litellm.ModelResponse(model=model, choices=[{
+        return litellm.ModelResponse(model=params["model"], choices=[{
             "finish_reason": "stop",
             "message": message,
         }])
@@ -185,10 +194,15 @@ def test_start_planning_keeps_answer_schema_on_execution_only(monkeypatch, tmp_p
 
     monkeypatch.setattr(litellm, "completion", complete)
     monkeypatch.setattr(litellm, "acompletion", acomplete)
+    unexpected_native_client = PropertyMock(side_effect=AssertionError("Expected the configured LiteLLM route"))
+    monkeypatch.setattr(OpenAIClient, "sync_client", unexpected_native_client)
+    monkeypatch.setattr(OpenAIClient, "async_client", unexpected_native_client)
     agent = Agent(
-        model={"model": model, "base_url": endpoint, "response_format": answer_format},
+        model={"model": owner_model, "response_format": answer_format},
+        base_url=endpoint,
+        api_key="sk-test",
         instructions="Verify",
-        planning=PlanningConfig(tools=[search] if use_tools else None),
+        planning=PlanningConfig(llm=planning_model, tools=[search] if use_tools else None),
         output="silent",
         rules=False,
     )
@@ -197,6 +211,8 @@ def test_start_planning_keeps_answer_schema_on_execution_only(monkeypatch, tmp_p
     planning, execution = calls
     assert planning.get("response_format") is None
     assert planning["base_url"] == endpoint
+    assert planning["api_key"] == "sk-test"
+    assert planning["model"] == request_model
     assert execution["response_format"] == answer_format
     assert execution["messages"][-1]["content"] == "Check the source"
 
@@ -209,6 +225,8 @@ def test_start_planning_keeps_answer_schema_on_execution_only(monkeypatch, tmp_p
         ("gpt-4o-mini", "openai/gpt-4o", True),
         ("gpt-4o-mini", "anthropic/claude-sonnet-4-6", False),
         ("gpt-4o-mini", "claude-sonnet-4-6", False),
+        ("qwen2.5:7b", "claude-sonnet-4-6", False),
+        ("gpt-4o-mini", "qwen2.5:3b", False),
         ("azure/my-deployment", None, True),
         ("azure/my-deployment", "gpt-4o-mini", False),
     ],
