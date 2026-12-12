@@ -68,8 +68,6 @@ class ThreadRef:
     carries the :meth:`DeliveryRouter.create_thread` outcome
     (``"unsupported"`` / ``"failed"`` / ``"no_route"``) so a caller/chat
     command can report *why* a handoff could not happen without exceptions.
-    A source read failure returns ``"history_read_failed"`` so the caller can
-    retry. A non-empty ``thread_id`` means the thread was already created.
     ``session_key`` is the resolved destination session key subsequent turns
     on ``platform`` route to.
     """
@@ -1442,7 +1440,7 @@ class BotOS:
         continue on another". It orchestrates existing gateway primitives —
         it does **not** add new per-platform behaviour:
 
-        1. Reads the source transcript, then creates a fresh thread via the existing
+        1. Creates a fresh thread on the ``to`` target via the existing
            :meth:`DeliveryRouter.create_thread` (capability-gated per adapter).
         2. Seeds that thread's session with the **current** transcript of
            ``session_key`` via the session store, so the same conversation
@@ -1465,21 +1463,13 @@ class BotOS:
             name: Optional thread name; defaults to a handoff label.
             seed_text: Optional first message posted into the new thread.
             announce: When True (default) leave a breadcrumb in ``origin``.
-            origin: Source platform for the transcript and optional breadcrumb.
-                Required when registered bots have distinct session managers.
+            origin: Optional source of the original request (for breadcrumb /
+                target resolution).
 
         Returns:
             A :class:`ThreadRef` describing the destination thread and the
             destination session key subsequent turns route to.
         """
-        try:
-            source = self._handoff_source(origin)
-            self._export_session_history(source, session_key)
-        except Exception as e:
-            logger.warning("Handoff could not read the source history. Retry the handoff: %s", e)
-            platform, _, channel = to.partition(":")
-            return ThreadRef(platform, channel, "", "", status="history_read_failed")
-
         thread_name = name or "Handoff"
         status, resolved, thread_id = await self._delivery_router.create_thread(
             to, thread_name, origin
@@ -1499,13 +1489,8 @@ class BotOS:
         # by reusing the existing session-manager discovery; a missing manager
         # or empty transcript is non-fatal (the thread is still created).
         dest_session_key = f"{platform}:{channel}:{thread_id}"
-        # Creating a remote thread can take long enough for another turn to finish.
         try:
-            history = self._export_session_history(source, session_key)
-        except Exception as e:
-            logger.warning("Handoff could not read the source history. Retry the handoff: %s", e)
-            return ThreadRef(platform, channel, thread_id, dest_session_key, status="history_read_failed")
-        try:
+            history = self._export_session_history(session_key)
             if history:
                 dest_bot = self.get_bot(platform)
                 dest_session = (
@@ -1540,32 +1525,32 @@ class BotOS:
             status="ok",
         )
 
-    def _handoff_source(self, origin: Optional[SessionSource]):
-        """A storage key is local to its manager. Pin both reads to its owner."""
-        bots = (self.get_bot(origin.platform),) if origin is not None else self._bots.values()
-        source = None
-        for bot in bots:
-            manager = self._find_session_manager(bot)
-            if manager is None:
-                continue
-            if source is not None and manager is not source:
-                raise LookupError("Handoff needs an origin platform when session managers differ")
-            source = manager
-        if source is None:
-            raise LookupError("No session manager for the handoff source")
-        return source
+    def _export_session_history(self, session_key: str) -> List[Dict[str, Any]]:
+        """Read a session's transcript from whichever bot owns *session_key*.
 
-    @staticmethod
-    def _export_session_history(source, session_key: str) -> List[Dict[str, Any]]:
+        Scans registered bots' session managers for the transcript stored under
+        ``session_key`` (its resolved storage key). Returns the first non-empty
+        transcript, or an empty list when no session manager holds it — so a
+        handoff of an unknown/empty session still creates the thread cleanly.
+        """
         from ._session import BotSessionManager
 
-        if isinstance(source, BotSessionManager):
-            history = source._export_for_handoff(session_key)
-        else:
-            history = source.export_history(session_key)
-        if not isinstance(history, list):
-            raise ValueError("Session export did not return a transcript")
-        return history
+        for bot in self._bots.values():
+            session = self._find_session_manager(bot)
+            if session is None or not hasattr(session, "export_history"):
+                continue
+            try:
+                export = session.export_history
+                if getattr(export, "__func__", None) is BotSessionManager.export_history:
+                    history = export(session_key, preserve_room_routing=True)
+                else:
+                    history = export(session_key)
+            except Exception as e:  # pragma: no cover — defensive
+                logger.debug("export_history probe failed: %s", e)
+                continue
+            if history:
+                return history
+        return []
 
     @property
     def is_draining(self) -> bool:

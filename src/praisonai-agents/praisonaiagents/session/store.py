@@ -24,8 +24,6 @@ try:
 except ImportError:
     _HAS_FCNTL = False
 from collections import OrderedDict
-from contextlib import contextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
@@ -34,17 +32,6 @@ from ..paths import get_sessions_dir
 
 logger = get_logger(__name__)
 
-_strict_history_reads = ContextVar("strict_session_history_reads", default=False)
-
-
-@contextmanager
-def strict_history_reads():
-    """Propagate session-file read errors when a caller must distinguish failure from empty history."""
-    token = _strict_history_reads.set(True)
-    try:
-        yield
-    finally:
-        _strict_history_reads.reset(token)
 
 
 def _legacy_session_filename(session_id: str) -> str:
@@ -1043,8 +1030,6 @@ class DefaultSessionStore:
                 try:
                     session = self._load_session_from_disk(session_id, filepath)
                 except OSError:
-                    if _strict_history_reads.get():
-                        raise
                     # Read-only path: a transient failure must not raise into
                     # callers. Prefer any cached copy over an empty session so
                     # existing history stays visible; nothing is written here.
@@ -1137,8 +1122,6 @@ class DefaultSessionStore:
             try:
                 session = self._load_session_from_disk(session_id, filepath)
             except OSError:
-                if _strict_history_reads.get():
-                    raise
                 # Read-only path: fall back to any cached copy on a transient
                 # failure rather than raising or caching an empty session.
                 with self._lock:
@@ -1159,9 +1142,6 @@ class DefaultSessionStore:
         clobbered by the next atomic write. Returns the quarantine path on
         success, else ``None``. Caller must hold the session ``FileLock``.
         """
-        if _strict_history_reads.get():
-            # A retry must see the same failure until the file is repaired.
-            raise ValueError(f"Invalid session file: {filepath}")
         try:
             base = f"{filepath}.corrupt-{int(time.time() * 1000)}"
             # Guard against clobbering an earlier quarantine that landed in the
