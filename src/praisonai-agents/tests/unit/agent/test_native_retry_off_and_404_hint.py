@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from praisonaiagents import Agent
+from praisonaiagents.errors import LLMError
 
 HITS = []
 
@@ -36,6 +37,9 @@ def _server(code, body=b""):
 
 @pytest.fixture(autouse=True)
 def _isolated(tmp_path, monkeypatch):
+    from praisonaiagents.llm import openai_client
+    monkeypatch.setattr(openai_client, "_global_client", None)
+    monkeypatch.setattr(openai_client, "_global_client_params", None)
     HITS.clear()
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
@@ -53,13 +57,11 @@ def test_retry_false_is_one_attempt_on_the_env_route(monkeypatch):
     try:
         monkeypatch.setenv("OPENAI_BASE_URL", root + "/v1")  # the env route, no base_url=
         agent = Agent(instructions="x", model="gpt-4o-mini", retry=False, output="silent")
-        try:
-            agent.start("hi")
-        except Exception:
-            pass
+        assert agent.start("hi") is None
         assert len(HITS) == 1
     finally:
         server.shutdown()
+        server.server_close()
 
 
 def test_default_retries_unchanged_without_retry_false(monkeypatch):
@@ -83,6 +85,7 @@ def test_base_url_404_on_the_built_in_client_names_what_to_check(monkeypatch):
         assert "/v1" in text and "praisonaiagents[llm]" in text
     finally:
         server.shutdown()
+        server.server_close()
 
 
 def test_other_errors_get_no_hint(monkeypatch):
@@ -94,10 +97,12 @@ def test_other_errors_get_no_hint(monkeypatch):
         assert "praisonaiagents[llm]" not in text
     finally:
         server.shutdown()
+        server.server_close()
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-def test_missing_model_hint_does_not_echo_endpoint(monkeypatch, asynchronous):
+@pytest.mark.parametrize("stream", [False, True])
+def test_missing_model_hint_does_not_echo_endpoint(monkeypatch, asynchronous, stream):
     import asyncio
 
     server, root = _server(404, b'{"error":{"code":"model_not_found","message":"missing model"}}')
@@ -105,10 +110,11 @@ def test_missing_model_hint_does_not_echo_endpoint(monkeypatch, asynchronous):
         monkeypatch.setitem(sys.modules, "litellm", None)
         agent = Agent(instructions="x", model="missing", base_url=root + "/private-route/v1",
                       retry=False, output="silent")
-        from praisonaiagents.errors import LLMError
         with pytest.raises(LLMError) as caught:
             if asynchronous:
-                asyncio.run(agent.astart("hi"))
+                asyncio.run(agent.astart("hi", stream=stream))
+            elif stream:
+                list(agent.start("hi", stream=True))
             else:
                 agent.start("hi")
         message = str(caught.value)
@@ -148,3 +154,14 @@ def test_disabling_retries_does_not_change_another_native_client(monkeypatch, us
         assert agent._openai_client.sync_client.max_retries == expected
         assert agent._openai_client.async_client.max_retries == expected
         assert agent._endpoint_not_found_hint(type("Error", (), {"status_code": 404})()) == ""
+
+def test_post_tool_404_keeps_hint_without_enabling_replay(monkeypatch):
+    monkeypatch.setitem(sys.modules, "litellm", None)
+    agent = Agent(instructions="x", model="my-model", base_url="http://127.0.0.1:9", output="silent")
+    agent._record_turn_tool("read_status")
+    error = RuntimeError("not found")
+    error.status_code = 404
+    with pytest.raises(LLMError, match="/v1") as caught:
+        agent._prevent_endpoint_tool_replay(0, error)
+    assert caught.value.__cause__ is error
+    assert not caught.value.is_retryable

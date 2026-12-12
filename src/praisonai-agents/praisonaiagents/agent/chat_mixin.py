@@ -2926,7 +2926,8 @@ Your Role: {self.role}"""
         if (initial_count is not None and self._turn_tool_count() != initial_count
                 and getattr(self, "_openai_base_url", None) and not self._using_custom_llm):
             from ..errors import LLMError
-            raise LLMError(str(error), model_name=self.llm, is_retryable=False) from error
+            raise LLMError(str(error) + self._endpoint_not_found_hint(error),
+                           model_name=self.llm, is_retryable=False) from error
 
     def _loop_usage_kwargs(self, *, sync_rate_limit=False):
         """OpenAI-client route: have the tool loop report each earlier call (F-07).
@@ -7332,7 +7333,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     logger.error(f"OpenAI streaming error: {e}")
                     if not _tools_ran:
                         self._rollback_chat_history_to(chat_history_length)
-                    if _tools_ran or _yielded_text:
+                    if _tools_ran or _yielded_text or self._native_endpoint_retries() == 0:
                         raise
                     # Fall back to simulated streaming
                     response = self._stream_fallback_chat(prompt, kwargs, e)
@@ -7355,8 +7356,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         except Exception as e:
             # Restore verbose mode on any error
             self.verbose = original_verbose
-            if (_tools_ran or _yielded_text
+            # A non-streaming fallback would send another provider request.
+            if (_tools_ran or _yielded_text or self._native_endpoint_retries() == 0
                     or getattr(e, '_praisonai_stream_fallback_exhausted', False)):
+                hint = self._endpoint_not_found_hint(e)
+                if hint:
+                    from ..errors import LLMError
+                    raise LLMError(str(e) + hint, model_name=self.llm, is_retryable=False) from e
                 raise
             # Graceful fallback to non-streaming if streaming fails
             logger.warning(f"Streaming failed, falling back to regular response: {e}")
