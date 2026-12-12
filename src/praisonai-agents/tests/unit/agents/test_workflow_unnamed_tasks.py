@@ -22,6 +22,8 @@ def test_unnamed_workflow_tasks_run_once_in_order(monkeypatch, tmp_path, entry):
 
     monkeypatch.setattr(Agent, "chat", reply)
     monkeypatch.setattr(Agent, "achat", areply)
+    monkeypatch.setattr(Agent, "_default_model", "gpt-4o-mini")
+    monkeypatch.setattr(Agent, "_default_model_checked", True)
     agents = [Agent(name=name, instructions="Follow the task.") for name in ("first", "second", "third")]
     tasks = [
         Task(description="First task", agent=agents[0]),
