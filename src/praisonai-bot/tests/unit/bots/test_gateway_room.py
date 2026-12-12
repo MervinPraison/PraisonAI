@@ -111,7 +111,8 @@ def test_custom_encrypted_store_controls_session_history(tmp_path, monkeypatch, 
     assert mgr._load_history("alice", preserve_room_routing=routing == "auto") == []
     assert mgr.export_history("alice") == []
     monkeypatch.setattr(store, "get_chat_history", Mock(side_effect=OSError("unavailable")))
-    assert mgr.export_history("alice", preserve_room_routing=True) == []
+    with pytest.raises(OSError, match="unavailable"):
+        mgr.export_history("alice", preserve_room_routing=True)
 
 
 @pytest.mark.parametrize("backend", ["plain", "encrypted", "legacy-encrypted"])

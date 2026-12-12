@@ -21,7 +21,7 @@ import logging
 import re
 import time
 import weakref
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime, timezone
 from functools import partial
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
@@ -866,24 +866,68 @@ class BotSessionManager:
         except Exception as e:
             logger.debug("SESSION_END emit error (non-fatal): %s", e)
 
-    def _read_store_history(self, key: str, *, preserve_room_routing: bool) -> List[Dict[str, Any]]:
+    @staticmethod
+    def _read_legacy_session_for_export(store, backend, key):
+        """Read a stock JSON session on SDKs predating strict_history_reads."""
+        from copy import copy
+
+        from praisonaiagents.session.encrypted_store import EncryptedSessionStore
+        from praisonaiagents.session.hierarchy import HierarchicalSessionStore
+        from praisonaiagents.session.store import DefaultSessionStore, FileLock
+
+        get_session = getattr(store.get_session, "__func__", None)
+        file_readers = (DefaultSessionStore._read_session_fresh, HierarchicalSessionStore._read_session_fresh)
+        if (get_session not in (DefaultSessionStore.get_session, EncryptedSessionStore.get_session)
+                or getattr(backend.get_session, "__func__", None) is not DefaultSessionStore.get_session
+                or getattr(backend._read_session_fresh, "__func__", None) not in file_readers):
+            return store.get_session(key)
+
+        # Keep the file lock and spill recovery, but propagate the disk error
+        # that the 1.8.13 get_session() would turn into a cached or empty row.
+        path = backend._get_session_path(key)
+        with FileLock(path, backend.lock_timeout):
+            session = backend._load_session_from_disk(key, path)
+            backend._reingest_spill(key, session)
+            with backend._lock:
+                backend._cache[key] = session
+                if isinstance(backend, HierarchicalSessionStore):
+                    # The loader registers a fingerprint; the extended LRU owns its eviction.
+                    backend._extended_cache[key] = session
+        if store is not backend:
+            # Decrypt detached messages so the backend retains the on-disk representation.
+            session = copy(session)
+            session.messages = [copy(message) for message in session.messages]
+            for message in session.messages:
+                store._decrypt_message_obj(message)
+        return session
+
+    def _read_store_history(
+        self, key: str, *, preserve_room_routing: bool, strict: bool = False,
+    ) -> List[Dict[str, Any]]:
         store = self._store
         if not preserve_room_routing:
             return store.get_chat_history(key)
 
+        from praisonaiagents.session import store as session_store
+        from praisonaiagents.session.encrypted_store import EncryptedSessionStore
         from praisonaiagents.session.store import DefaultSessionStore
 
         # A wrapper or its backend may define a custom history view. Only
         # reconstruct the native projection when both use the stock reader.
         reader = getattr(store.get_chat_history, "__func__", None)
-        if reader is not DefaultSessionStore.get_chat_history:
-            from praisonaiagents.session.encrypted_store import EncryptedSessionStore
-            if reader is EncryptedSessionStore.get_chat_history:
-                reader = getattr(store._store.get_chat_history, "__func__", None)
-        if reader is not DefaultSessionStore.get_chat_history:
-            return store.get_chat_history(key)
+        backend = store
+        if reader is EncryptedSessionStore.get_chat_history:
+            backend = store._store
+            reader = getattr(backend.get_chat_history, "__func__", None)
+        strict_reads = getattr(session_store, "strict_history_reads", None)
+        with strict_reads() if strict and strict_reads else nullcontext():
+            if reader is not DefaultSessionStore.get_chat_history:
+                return store.get_chat_history(key)
+            if strict and strict_reads is None:
+                session = self._read_legacy_session_for_export(store, backend, key)
+            else:
+                session = store.get_session(key)
         # Pair the visible rows and any recorded decisions from one snapshot.
-        session = store.get_session(key)
         history = session.get_chat_history()
         for row, message in zip(history, session.messages):
             metadata = message.metadata or {}
@@ -2544,14 +2588,14 @@ class BotSessionManager:
         :meth:`warm_sessions` / :meth:`get_user_ids` — no user-id resolution is
         applied here, so the caller controls exactly which session moves.
         Handoffs request room routing so a resumed room can replay its turns.
+        In that mode, propagate read errors so the caller can report a failed transfer.
         """
+        if preserve_room_routing:
+            return self._read_exported_history(storage_key, preserve_room_routing=True)
         try:
-            return self._read_exported_history(storage_key, preserve_room_routing=preserve_room_routing)
+            return self._read_exported_history(storage_key)
         except Exception as e:  # pragma: no cover — defensive
             logger.warning("export_history store read failed: %s", e)
-            if preserve_room_routing:
-                # A failed handoff read must not expose a filtered store's raw cache.
-                return []
             return list(self._histories.get(storage_key, []))
 
     def _read_exported_history(
@@ -2562,6 +2606,7 @@ class BotSessionManager:
         if self._store is not None:
             history = self._read_store_history(
                 self._persist_key(storage_key), preserve_room_routing=preserve_room_routing,
+                strict=preserve_room_routing,
             )
             if history is not None:
                 return list(history)

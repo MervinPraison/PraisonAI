@@ -149,6 +149,11 @@ class TestHonestLimits:
 class TestAgainstTheRealStore:
     """The claim that matters is about bytes on disk, not about a fake."""
 
+    @pytest.fixture(autouse=True)
+    def isolate_session_environment(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+        monkeypatch.chdir(tmp_path)
+
     def test_replacing_transcript_encrypts_and_round_trips(self, key, tmp_path):
         from praisonaiagents.session.store import DefaultSessionStore
 

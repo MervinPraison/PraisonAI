@@ -68,6 +68,8 @@ class ThreadRef:
     carries the :meth:`DeliveryRouter.create_thread` outcome
     (``"unsupported"`` / ``"failed"`` / ``"no_route"``) so a caller/chat
     command can report *why* a handoff could not happen without exceptions.
+    A source read failure returns ``"history_read_failed"`` so the caller can
+    retry. A non-empty ``thread_id`` means the thread was already created.
     ``session_key`` is the resolved destination session key subsequent turns
     on ``platform`` route to.
     """
@@ -1440,7 +1442,7 @@ class BotOS:
         continue on another". It orchestrates existing gateway primitives —
         it does **not** add new per-platform behaviour:
 
-        1. Creates a fresh thread on the ``to`` target via the existing
+        1. Reads the source transcript, then creates a fresh thread via the existing
            :meth:`DeliveryRouter.create_thread` (capability-gated per adapter).
         2. Seeds that thread's session with the **current** transcript of
            ``session_key`` via the session store, so the same conversation
@@ -1470,6 +1472,13 @@ class BotOS:
             A :class:`ThreadRef` describing the destination thread and the
             destination session key subsequent turns route to.
         """
+        try:
+            self._export_session_history(session_key)
+        except Exception as e:
+            logger.warning("Handoff could not read the source history. Retry the handoff: %s", e)
+            platform, _, channel = to.partition(":")
+            return ThreadRef(platform, channel, "", "", status="history_read_failed")
+
         thread_name = name or "Handoff"
         status, resolved, thread_id = await self._delivery_router.create_thread(
             to, thread_name, origin
@@ -1489,8 +1498,13 @@ class BotOS:
         # by reusing the existing session-manager discovery; a missing manager
         # or empty transcript is non-fatal (the thread is still created).
         dest_session_key = f"{platform}:{channel}:{thread_id}"
+        # Creating a remote thread can take long enough for another turn to finish.
         try:
             history = self._export_session_history(session_key)
+        except Exception as e:
+            logger.warning("Handoff could not read the source history. Retry the handoff: %s", e)
+            return ThreadRef(platform, channel, thread_id, dest_session_key, status="history_read_failed")
+        try:
             if history:
                 dest_bot = self.get_bot(platform)
                 dest_session = (
@@ -1535,6 +1549,7 @@ class BotOS:
         """
         from ._session import BotSessionManager
 
+        read_error = None
         for bot in self._bots.values():
             session = self._find_session_manager(bot)
             if session is None or not hasattr(session, "export_history"):
@@ -1545,11 +1560,14 @@ class BotOS:
                     history = export(session_key, preserve_room_routing=True)
                 else:
                     history = export(session_key)
-            except Exception as e:  # pragma: no cover — defensive
+            except Exception as e:
                 logger.debug("export_history probe failed: %s", e)
+                read_error = e
                 continue
             if history:
                 return history
+        if read_error is not None:
+            raise read_error
         return []
 
     @property
