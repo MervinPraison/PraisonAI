@@ -44,8 +44,9 @@ python recipe_optimization_loop.py "research AI trends"
 
 ## Read a saved suite report
 
-Each built-in evaluator writes the same fields in a suite report as it does
-in its own JSON file. This example checks a recorded tool call without a model.
+When an evaluator result provides `to_dict()`, the suite report includes the
+fields returned by that method. This example reads the tool call count from
+a recorded trace without running a model.
 
 ```python
 import json
