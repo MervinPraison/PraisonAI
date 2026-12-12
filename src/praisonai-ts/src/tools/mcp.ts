@@ -96,17 +96,22 @@ export class MCP implements Iterable<MCPTool> {
   }
 
   async close(): Promise<void> {
+    // A lazy import may still be creating the client. Failed connects clean up themselves.
+    const pending = this.initializing;
+    if (!pending) return;
+    try { await pending; } catch { return; }
+    if (this.initializing !== pending) return;
     this.initializing = null;
-    if (this.client) {
+    const client = this.client;
+    this.client = null;
+    this.tools = [];
+    if (client) {
       try {
-        await this.client.close();
+        await client.close();
       } catch (error) {
         if (this.debug) {
           console.warn('Error closing MCP client:', error);
         }
-      } finally {
-        this.client = null;
-        this.tools = [];
       }
     }
   }

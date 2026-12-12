@@ -82,6 +82,21 @@ describe('MCP tools/list pagination', () => {
     expect([...client].map(tool => tool.name)).toEqual(['a', 'b', 'c']);
   });
 
+  it.each([
+    ['MCP', () => new MCP('http://localhost/sse')],
+    ['MCPSse', () => new MCPSse('http://localhost/sse')],
+    ['MCPHttpStreaming', () => new MCPHttpStreaming('http://localhost/mcp')],
+  ])('%s closes even while its first import is pending', async (_label, create) => {
+    const client = create();
+    const close = jest.spyOn(Client.prototype, 'close').mockResolvedValue(undefined);
+    await Promise.all([client.initialize(), client.close()]);
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(client.isConnected).toBe(false);
+    expect([...client]).toEqual([]);
+    await client.initialize();
+    expect(Client.prototype.connect).toHaveBeenCalledTimes(2);
+  });
+
   it('MCPClient loads tools from every page', async () => {
     const client = new MCPClient();
     const send = jest.fn(async (method: string, params?: Request['params']) => readPage({ method, params }));
