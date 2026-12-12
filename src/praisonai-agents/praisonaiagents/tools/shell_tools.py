@@ -221,15 +221,15 @@ class ShellTools:
                 escaped_apostrophe = """'"'"'"""
                 while command.startswith(escaped_apostrophe, next_quote):
                     next_quote = command.find("'", next_quote + len(escaped_apostrophe))
-                if (
-                    next_quote in (-1, len(command) - 1)
-                    # A whole-command wrapper adds an extra closing quote
-                    # after the quoted argument. A path may itself end in a space.
-                    or (command[next_quote - 1].isspace()
-                        and command.endswith(command[0] * 2)
-                        and command[next_quote + 1:].strip() != command[0] * 2)
-                    or not command[next_quote + 1].isspace()
-                ):
+                # A path can end in whitespace. Preserve it when the next
+                # token is separately quoted. Otherwise a quote surrounded
+                # by spaces may open a padded argument inside a wrapper.
+                rest = command[next_quote + 1:]
+                separate_argument = rest[:1].isspace() and (
+                    not command[next_quote - 1].isspace()
+                    or rest.lstrip().startswith(("'", '"'))
+                )
+                if next_quote == -1 or not separate_argument:
                     command = command[1:-1]
             # Treat empty-string cwd same as None to avoid subprocess failure
             if not cwd:
