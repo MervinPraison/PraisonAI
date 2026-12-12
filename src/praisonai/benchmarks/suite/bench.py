@@ -756,9 +756,18 @@ def cmd_run(args) -> Path:
         cfg["container"] = True
     spec = json.loads((HERE / "frameworks.json").read_text())
     wanted = (args.frameworks or cfg["frameworks"])
-    pool = spec["frameworks"]
     names = set(wanted.split(","))
-    chosen = pool if wanted == "all" else [f for f in pool if f["id"] in names]
+    comp = json.loads((HERE / "competitors.json").read_text())["frameworks"]
+    comp_ids = {f["id"] for f in comp}
+    # Other frameworks are opt-in: --competitors, or naming one in --frameworks.
+    with_comp = args.competitors or bool(names & comp_ids)
+    pool = spec["frameworks"] + comp
+    for f in comp:
+        f.setdefault("group", "comparison")
+    if wanted == "all":
+        chosen = [f for f in pool if with_comp or f["id"] not in comp_ids]
+    else:
+        chosen = [f for f in pool if f["id"] in names or (args.competitors and f["id"] in comp_ids)]
     do_rust = not args.no_rust and not args.live and (
         "praisonai-rust" in names or (wanted == "all" and cfg.get("rust")))
     do_npm = not args.no_npm and not args.live and (
@@ -1297,7 +1306,9 @@ def main() -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", help="run the suite")
     r.add_argument("--profile", choices=sorted(PROFILES), default="standard")
-    r.add_argument("--frameworks", help="comma-separated ids from frameworks.json, or 'all'")
+    r.add_argument("--frameworks", help="comma-separated ids from frameworks.json / competitors.json, or 'all'")
+    r.add_argument("--competitors", action="store_true",
+                   help="also measure the other frameworks in competitors.json (off by default)")
     r.add_argument("--out", help="results directory (default results/<timestamp>-<profile>)")
     r.add_argument("--work", help="scratch directory for venvs (default: a temp dir)")
     r.add_argument("--keep", action="store_true", help="keep the scratch directory")

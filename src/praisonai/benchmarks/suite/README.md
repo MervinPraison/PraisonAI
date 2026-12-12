@@ -7,9 +7,10 @@ against a deterministic local mock of the OpenAI API.
 - **A** = the published release (`praisonaiagents` / `praisonai` from PyPI)
 - **B** = this checkout (`src/praisonai-agents`)
 - **C** = future Rust-assisted builds
-- Competitors: raw `openai` SDK (the floor), CrewAI, LangChain, LangGraph,
-  Agno, OpenAI Agents SDK, Pydantic AI, GraphBit
-- Extras: the Rust SDK (`src/praisonai-rust`) and the npm package `praisonai`
+- Reference floor: the raw `openai` SDK (no framework), always measured
+- Also PraisonAI's Rust SDK (`src/praisonai-rust`) and the npm package `praisonai`
+- Optional comparison (`--competitors`): other agent frameworks listed in
+  `competitors.json`. Off by default.
 
 ## Run
 
@@ -18,17 +19,20 @@ to fetch Python 3.12. Optional: `cloc`, `node`/`npx` (for #21 and npm),
 `cargo` (Rust), `docker` (#17).
 
 ```bash
-# PR-sized check: A vs B only (~10 min)
+# Before/after check: A vs B, plus an A/A noise repeat (~15 min)
 python src/praisonai/benchmarks/suite/bench.py run --profile quick
 
-# Current status, every framework (~1 h)
+# Current status of every PraisonAI target: Python, wrapper, npm, Rust (~45 min)
 python src/praisonai/benchmarks/suite/bench.py run --profile standard --out results/today
+
+# The same, compared with the other frameworks in competitors.json (~1.5 h)
+python src/praisonai/benchmarks/suite/bench.py run --profile standard --competitors
 
 # Release run: more repeats, rigorous pyperf, container images
 python src/praisonai/benchmarks/suite/bench.py run --profile full
 
-# A subset
-python src/praisonai/benchmarks/suite/bench.py run --frameworks praisonaiagents-B,crewai,agno
+# A subset (naming an id from competitors.json includes it)
+python src/praisonai/benchmarks/suite/bench.py run --frameworks praisonaiagents-B,openai-direct
 
 # Live suite with a real model (tokens and calls counted through the relay)
 OPENAI_API_KEY=... python src/praisonai/benchmarks/suite/bench.py run --frameworks praisonaiagents-A,openai-direct \
@@ -103,7 +107,8 @@ laptop, and on Linux run `sudo python -m pyperf system tune` first.
 | `report.py` | Markdown report and regression comparison |
 | `node/worker.cjs`, `node/adapters/` | The Node twin of `worker.py` for the npm SDK, with the raw `openai` npm SDK as its floor |
 | `extras.py`, `rust/praisonai_harness` | Rust target and npm install/footprint |
-| `frameworks.json` | Pinned versions and import statements |
+| `frameworks.json` | PraisonAI targets and the raw-SDK reference: pinned versions and import statements |
+| `competitors.json` | Other frameworks, used only with `--competitors` |
 
 Workloads (from the plan's protocol): import, init, single-turn, one tool
 call, multi-step (3 tasks), multi-agent (3 agents), history growth,
@@ -114,9 +119,18 @@ Fairness rules: telemetry is disabled for every framework, all outbound
 traffic goes to a proxy sink on the mock, workers run from an empty working
 directory with stdin closed, and runs are interleaved by round.
 
+## Comparing with other frameworks
+
+Comparisons are opt-in and kept apart from the PraisonAI targets. Every
+framework gets the same treatment: a pinned version, the install that gives it
+OpenAI support, the way its own docs build an agent, the same mock model, the
+same workloads and the same statistics. A result describes one version on one
+machine, not the project as a whole. If an adapter does not reflect how a
+framework is meant to be used, fix the adapter rather than the numbers.
+
 ## Adding a framework
 
-Add an entry to `frameworks.json` (pinned `install`, `import_pkg`,
+Add an entry to `frameworks.json` (or `competitors.json` for another project) (pinned `install`, `import_pkg`,
 `import_agent`, `adapter`) and an adapter in `adapters/`. Point the
 framework at `BASE_URL` (set by the worker) and use `model="gpt-4o-mini"`.
 

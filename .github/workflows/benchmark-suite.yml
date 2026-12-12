@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       profile:
-        description: 'quick (A vs B with A/A noise check, ~15 min) | standard (all frameworks) | full'
+        description: 'quick (A vs B with A/A noise check, ~15 min) | standard (all PraisonAI targets) | full'
         type: choice
         options: [quick, standard, full]
         default: quick
@@ -17,6 +17,10 @@ on:
         description: "Comma-separated ids from frameworks.json, or 'all' (empty = the profile's default)"
         required: false
         default: ''
+      competitors:
+        description: 'Also measure the other frameworks in competitors.json'
+        type: boolean
+        default: false
       runner:
         description: 'Runner to measure on'
         type: choice
@@ -49,9 +53,11 @@ jobs:
         env:
           PROFILE: ${{ inputs.profile }}
           FRAMEWORKS: ${{ inputs.frameworks }}
+          COMPETITORS: ${{ inputs.competitors }}
         run: |
           args=(run --profile "$PROFILE" --out bench-results)
           if [ -n "$FRAMEWORKS" ]; then args+=(--frameworks "$FRAMEWORKS"); fi
+          if [ "$COMPETITORS" = "true" ]; then args+=(--competitors); fi
           # The Rust harness reads /proc, so Rust runs on Linux only.
           if [ "$RUNNER_OS" != "Linux" ]; then args+=(--no-rust); fi
           python src/praisonai/benchmarks/suite/bench.py "${args[@]}"
