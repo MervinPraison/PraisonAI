@@ -55,6 +55,30 @@ async def test_discard_health_result_if_channel_changes_during_probe(change):
     assert "channel" not in monitor._last_check_time
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wake", ["resume", "reconnect"])
+async def test_supervisor_pause_during_probe_stays_paused_until_woken(wake):
+    from praisonai_bot.gateway.supervisor import ChannelState, ChannelStatus, ChannelSupervisor
+
+    supervisor = ChannelSupervisor()
+    supervisor._channels["a"] = ChannelStatus(state=ChannelState.RUNNING)
+    monitor = supervisor._health_monitor
+    bot = _FakeBot()
+    monitor.register_channel("a", bot)
+    health = bot.health
+
+    async def pause_during_probe():
+        assert supervisor.pause("a")
+        return await health()
+
+    bot.health = pause_during_probe
+    await monitor._check_all_channels()
+    assert supervisor.get_status("a").manual_pause
+    assert "a" not in monitor._last_check_time
+    assert getattr(supervisor, wake)("a")
+    assert "a" not in monitor._suspended_channels
+
+
 # --- Core policy ---------------------------------------------------------
 
 
