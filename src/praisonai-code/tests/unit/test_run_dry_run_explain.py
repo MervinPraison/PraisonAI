@@ -104,15 +104,10 @@ def test_model_source_follows_run_precedence(env):
     }
 
 
-def test_session_fork_plan(env):
-    report = effective.resolve_effective_config("x", session="abc", fork=True)
-    assert report["session"] == {"mode": "fork", "id": "abc"}
-
-
 @pytest.mark.parametrize("flag", ["--dry-run", "--explain"])
 def test_cli_flag_prints_json_and_skips_execution(env, flag):
     result = CliRunner().invoke(
-        run_cmd.app, ["do it", flag, "--tools", "github", "-o", "json"]
+        run_cmd.app, [flag, "--tools", "github", "-o", "json", "do it"]
     )
 
     assert result.exit_code == 0, result.output
@@ -122,10 +117,29 @@ def test_cli_flag_prints_json_and_skips_execution(env, flag):
 
 
 def test_cli_flag_human_output(env):
-    result = CliRunner().invoke(run_cmd.app, ["do it", "--explain", "--plan"])
+    result = CliRunner().invoke(run_cmd.app, ["--explain", "--plan", "do it"])
 
     assert result.exit_code == 0, result.output
     text = "\n".join(env.output.lines)
     assert "gpt-4o-mini" in text
     assert "permission mode: plan" in text
     assert "mcp servers: fs" in text
+
+@pytest.mark.parametrize("options", [
+    ["--restore", "last"], ["--revert", "last"], ["--durable"], ["--resume", "last"],
+    ["--worktree"], ["--pick"], ["--agent", "researcher"], ["--command", "test"],
+    ["agents.yaml"], ["--session", "missing", "hello"], ["--continue", "hello"],
+    ["--session", "abc", "--fork", "hello"],
+])
+def test_preview_rejects_unsupported_modes_before_dispatch(env, monkeypatch, tmp_path, options):
+    (tmp_path / "agents.yaml").write_text("agents: []")
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("dry run attempted a side effect")
+
+    monkeypatch.setattr(run_cmd, "_restore_checkpoint", unexpected)
+    monkeypatch.setattr(run_cmd, "_revert_checkpoint", unexpected)
+    monkeypatch.setattr(run_cmd, "_durable_journal_path", unexpected)
+    result = CliRunner().invoke(run_cmd.app, ["--dry-run", *options])
+    assert result.exit_code == 2
+    assert "direct prompt" in result.output
