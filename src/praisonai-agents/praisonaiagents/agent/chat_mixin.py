@@ -2884,6 +2884,19 @@ Your Role: {self.role}"""
             error_message=str(exc), operation=operation, delay_seconds=delay, attempt=retry_depth,
         )
 
+    def _native_endpoint_retries(self):
+        """Explicit retry budget for a bare model on a custom native endpoint."""
+        if getattr(self, "_openai_base_url", None) and not self._using_custom_llm:
+            return self._llm_option_kwargs.get("max_retries")
+        return None
+
+    def _prevent_endpoint_tool_replay(self, initial_count, error):
+        """After a tool runs, retry only the next request, never the whole turn."""
+        if (initial_count is not None and getattr(self, "_tool_run_count", 0) != initial_count
+                and self._openai_base_url and not self._using_custom_llm):
+            from ..errors import LLMError
+            raise LLMError(str(error), model_name=self.llm, is_retryable=False) from error
+
     def _loop_usage_kwargs(self, *, sync_rate_limit=False):
         """OpenAI-client route: have the tool loop report each earlier call (F-07).
 
@@ -2894,6 +2907,8 @@ Your Role: {self.role}"""
         if getattr(self, "_using_custom_llm", False):
             return {}
         kwargs = {"usage_callback": lambda response: self._record_llm_usage(*self._extract_llm_usage(response))}
+        if retries := self._native_endpoint_retries():
+            kwargs["_followup_retries"] = retries
         # The native loop accounts for each OpenAI request, including fallbacks.
         rate_limiter = getattr(self, "_rate_limiter", None)
         if rate_limiter is not None:
@@ -3269,6 +3284,7 @@ Your Role: {self.role}"""
                 retry_depth=_retry_depth,
             )
             
+            self._prevent_endpoint_tool_replay(_tool_runs_at_start, e)
             # Execute recovery actions based on classification
             if classification.should_compress_context and self._can_restart_after_overflow(tools, _tool_runs_at_start):
                 try:
@@ -3461,6 +3477,7 @@ Your Role: {self.role}"""
             retry_depth=_retry_depth,
         )
         
+        self._prevent_endpoint_tool_replay(_tool_runs_at_start, exc)
         # Execute recovery actions based on classification (async-compatible)
         if classification.should_compress_context and self._can_restart_after_overflow(tools, _tool_runs_at_start):
             try:
@@ -7167,7 +7184,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             # Once tools ran we cannot replay the turn through chat().
                             # Retry just the follow-up request, keeping the shared client unchanged.
                             followup_client = self._openai_client.sync_client
-                            if self._openai_base_url and (retries := self._llm_option_kwargs.get("max_retries")):
+                            if retries := self._native_endpoint_retries():
                                 followup_client = followup_client.with_options(max_retries=retries)
                             for followup_chunk in followup_client.chat.completions.create(**followup_args):
                                 if getattr(followup_chunk, "usage", None):

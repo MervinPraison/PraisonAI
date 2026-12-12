@@ -28,7 +28,7 @@ def _isolated(tmp_path, monkeypatch):
 def endpoint(request):
     """A loopback OpenAI-compatible endpoint that records each request."""
     seen = []
-    tool_followup = getattr(request, "param", None) == "tool-followup"
+    tool_followup = getattr(request, "param", None)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -43,19 +43,22 @@ def endpoint(request):
                     "index": 0, "id": "t1", "type": "function",
                     "function": {"name": "read_status", "arguments": "{}"},
                 }]}
-            elif tool_followup and len(seen) == 2:
+            elif tool_followup and (len(seen) == 2 or tool_followup == "exhausted"):
                 self.send_response(429)
+                self.send_header("Content-Type", "application/json")
                 self.send_header("Retry-After", "0.01")
                 self.end_headers()
+                self.wfile.write(b'{"error":{"message":"rate limit","type":"server_error","code":"429"}}')
                 return
+            finish = "tool_calls" if "tool_calls" in msg else "stop"
             if body.get("stream"):
                 chunk = {"id": "c", "object": "chat.completion.chunk", "created": 0, "model": body["model"],
-                         "choices": [{"index": 0, "delta": msg, "finish_reason": "tool_calls" if "tool_calls" in msg else "stop"}]}
+                         "choices": [{"index": 0, "delta": msg, "finish_reason": finish}]}
                 data = f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode()
                 ctype = "text/event-stream"
             else:
                 data = json.dumps({"id": "c", "object": "chat.completion", "created": 0, "model": body["model"],
-                                   "choices": [{"index": 0, "message": msg, "finish_reason": "stop"}],
+                                   "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
                                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}}).encode()
                 ctype = "application/json"
             self.send_response(200)
@@ -194,9 +197,16 @@ def test_auth_profiles_keep_explicit_endpoint(monkeypatch):
         assert instance._llm_init_params["base_url"] == url
 
 
-@pytest.mark.parametrize("endpoint", ["tool-followup"], indirect=True)
-@pytest.mark.parametrize("retry", [False, {"max_retries": 1}])
-def test_stream_retries_followup_without_replaying_tool(monkeypatch, endpoint, retry):
+@pytest.mark.parametrize("endpoint,retry,recovers", [
+    ("tool-followup", {"max_retries": 1}, True),
+    ("exhausted", {"max_retries": 1}, False),
+    ("tool-followup", False, False),
+], indirect=["endpoint"])
+@pytest.mark.parametrize("mode", ["sync", "async", "sync-stream", "async-stream"])
+def test_native_tool_retry_never_replays_the_turn(monkeypatch, endpoint, retry, recovers, mode):
+    import asyncio
+    from openai import RateLimitError
+
     url, seen = endpoint
     monkeypatch.setitem(sys.modules, "litellm", None)
     calls = []
@@ -208,14 +218,19 @@ def test_stream_retries_followup_without_replaying_tool(monkeypatch, endpoint, r
 
     agent = Agent(instructions="x", model="my-model", base_url=url, api_key="k",
                   tools=[read_status], retry=retry, output="silent")
-    if retry:
-        assert "".join(agent.start("check status", stream=True)) == "Hello from the endpoint"
-        assert len(seen) == 3
-        assert seen[1]["body"]["messages"] == seen[2]["body"]["messages"]
-    else:
-        from openai import RateLimitError
-
+    if mode == "sync-stream" and not recovers:
         with pytest.raises(RateLimitError):
             list(agent.start("check status", stream=True))
-        assert len(seen) == 2
+    else:
+        if mode == "sync-stream":
+            result = "".join(agent.start("check status", stream=True))
+        elif mode == "sync":
+            result = agent.start("check status")
+        else:
+            result = asyncio.run(agent.astart("check status", stream=mode == "async-stream"))
+        assert result == ("Hello from the endpoint" if recovers else None)
     assert len(calls) == 1
+    assert len(seen) == (3 if retry else 2)
+    if retry:
+        assert seen[1]["body"]["messages"] == seen[2]["body"]["messages"]
+    assert all(not any(key.startswith("_") for key in req["body"]) for req in seen)
