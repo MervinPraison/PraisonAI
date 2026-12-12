@@ -28,12 +28,17 @@ def _split_url(url: str) -> Tuple[str, Optional[int], bool]:
     port = parts.port
     if port == 0:
         raise ValueError("Weaviate port must be greater than zero")
-    return parts.hostname or "localhost", port, parts.scheme == "https"
+    host = parts.hostname or "localhost"
+    if ":" in host:
+        host = f"[{host}]"
+    return host, port, parts.scheme == "https"
 
 
 class WeaviateKnowledgeStore(KnowledgeStore):
     """
     Weaviate-based knowledge store for vector search.
+
+    Self-hosted instances can override the separate gRPC port with ``grpc_port``.
     
     Example:
         store = WeaviateKnowledgeStore(
@@ -46,6 +51,8 @@ class WeaviateKnowledgeStore(KnowledgeStore):
         url: Optional[str] = None,
         api_key: Optional[str] = None,
         additional_headers: Optional[Dict[str, str]] = None,
+        *,
+        grpc_port: int = _DEFAULT_GRPC_PORT,
     ):
         try:
             import weaviate
@@ -70,7 +77,7 @@ class WeaviateKnowledgeStore(KnowledgeStore):
                 http_port=port if port is not None else _DEFAULT_PORT,
                 http_secure=secure,
                 grpc_host=host,
-                grpc_port=443 if secure else _DEFAULT_GRPC_PORT,
+                grpc_port=grpc_port,
                 grpc_secure=secure,
                 auth_credentials=auth,
                 headers=additional_headers,
