@@ -15,6 +15,7 @@ from .base import KnowledgeStore, KnowledgeDocument
 logger = logging.getLogger(__name__)
 
 _DEFAULT_PORT = 8080
+_DEFAULT_GRPC_PORT = 50051
 
 
 def _split_url(url: str) -> Tuple[str, int, bool]:
@@ -24,7 +25,8 @@ def _split_url(url: str) -> Tuple[str, int, bool]:
     a path, neither of which changes the port.
     """
     parts = urlsplit(url if "://" in url else f"//{url}")
-    return parts.hostname or "localhost", parts.port or _DEFAULT_PORT, url.startswith("https")
+    secure = parts.scheme == "https"
+    return parts.hostname or "localhost", parts.port or (443 if secure else _DEFAULT_PORT), secure
 
 
 class WeaviateKnowledgeStore(KnowledgeStore):
@@ -56,13 +58,21 @@ class WeaviateKnowledgeStore(KnowledgeStore):
         
         auth = weaviate.auth.AuthApiKey(api_key) if api_key else None
         host, port, secure = _split_url(url)
-        self._client = weaviate.connect_to_custom(
-            http_host=host,
-            http_port=port,
-            http_secure=secure,
-            auth_credentials=auth,
-            additional_headers=additional_headers,
-        )
+        if secure and port == 443 and host.endswith(".weaviate.cloud"):
+            self._client = weaviate.connect_to_weaviate_cloud(
+                cluster_url=host, auth_credentials=auth, headers=additional_headers,
+            )
+        else:
+            self._client = weaviate.connect_to_custom(
+                http_host=host,
+                http_port=port,
+                http_secure=secure,
+                grpc_host=host,
+                grpc_port=443 if secure else _DEFAULT_GRPC_PORT,
+                grpc_secure=secure,
+                auth_credentials=auth,
+                headers=additional_headers,
+            )
         logger.info(f"Connected to Weaviate at {url}")
     
     def create_collection(
