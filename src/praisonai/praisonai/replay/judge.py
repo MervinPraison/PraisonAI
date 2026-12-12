@@ -392,7 +392,10 @@ def chunk_split(
             chunk_index += 1
         
         # Move start position, accounting for overlap
-        start = end - overlap if overlap > 0 and end < len(text) else end
+        next_start = end - overlap if overlap > 0 and end < len(text) else end
+        # An overlap as large as the chunk would move start back to (or before) where
+        # this chunk began, so the loop never advances: drop the overlap in that case.
+        start = next_start if next_start > start else end
     
     # If we hit max_chunks but have remaining text, append it to last chunk
     if start < len(text) and chunks:

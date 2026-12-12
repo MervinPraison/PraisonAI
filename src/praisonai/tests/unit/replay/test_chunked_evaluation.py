@@ -61,6 +61,29 @@ class TestChunkSplitter:
             # Chunks shouldn't start/end mid-word
             assert not chunk.startswith(" ")
     
+    def test_chunk_split_terminates_when_overlap_exceeds_chunk_size(self):
+        """An overlap at least as large as a chunk must not stall the splitter."""
+        import threading
+
+        from praisonai.replay.judge import chunk_split
+
+        text = " ".join(f"word{n}" for n in range(200))
+        result = {}
+
+        def run():
+            result["chunks"] = chunk_split(text, max_chars=100, max_chunks=5, overlap=200)
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        worker.join(timeout=5)
+
+        assert not worker.is_alive(), "chunk_split never returned"
+        chunks = result["chunks"]
+        assert 1 < len(chunks) <= 5
+        assert chunks[0].startswith("word0 word1")
+        # The first chunks advance through the text instead of repeating it.
+        assert len(set(chunks)) == len(chunks)
+
     def test_chunk_split_with_overlap(self):
         """Chunk split should support overlap for context continuity."""
         from praisonai.replay.judge import chunk_split
