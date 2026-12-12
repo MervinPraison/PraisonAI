@@ -267,8 +267,8 @@ def test_resume_with_cache_from_before_output_variable_keys(
 
     original_keys = step_cache._step_cache_keys
 
-    def legacy_keys(*args):
-        _, legacy_key = original_keys(*args)
+    def legacy_keys(*args, **kwargs):
+        _, legacy_key = original_keys(*args, **kwargs)
         return legacy_key, legacy_key
 
     with monkeypatch.context() as old_version:
@@ -283,3 +283,45 @@ def test_resume_with_cache_from_before_output_variable_keys(
     assert changed["variables"]["new_result"] == "ready"
     assert old_name not in changed["variables"]
     assert calls == ["produce", "produce"]
+
+
+def test_equivalent_output_variable_bindings_share_key():
+    from praisonaiagents.task.task import Task
+    from praisonaiagents.workflows.step_cache import make_step_key
+
+    implied = Task(name="produce", description="Produce a result")
+    explicit = Task(name="produce", description="Produce a result", output_variable="produce_output")
+    assert make_step_key(implied, None, "same", {}) == make_step_key(explicit, None, "same", {})
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_nested_step_does_not_reuse_linear_stop_entry(tmp_path, monkeypatch, legacy):
+    from praisonaiagents.task.task import Task
+    from praisonaiagents.workflows import step_cache
+    from praisonaiagents.workflows.workflows import Parallel, StepResult
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    path = str(tmp_path / "run.json")
+    calls = []
+
+    def stop(ctx):
+        calls.append("stop")
+        return StepResult(output="ready", stop_workflow=True)
+
+    original_keys = step_cache._step_cache_keys
+
+    def legacy_keys(*args, **kwargs):
+        _, old_key = original_keys(*args, **kwargs)
+        return old_key, old_key
+
+    with monkeypatch.context() as writer:
+        if legacy:
+            writer.setattr(step_cache, "_step_cache_keys", legacy_keys)
+        linear = Task(name="produce", handler=stop)
+        AgentFlow(steps=[linear], cache=FileStepCache(path)).run("same", verbose=False)
+
+    nested = Task(name="produce", handler=stop)
+    flow = AgentFlow(steps=[Parallel(steps=[nested])], cache=FileStepCache(path))
+    flow.run("same", verbose=False)
+    assert calls == ["stop", "stop"]

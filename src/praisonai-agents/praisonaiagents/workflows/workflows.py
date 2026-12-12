@@ -2173,14 +2173,16 @@ class AgentFlow:
             if _step_cache is not None:
                 from .step_cache import _read_step_cache, _step_cache_keys
                 if step.handler:
-                    cache_keys = _step_cache_keys(step, context.previous_result, context.input, context.variables)
+                    cache_keys = _step_cache_keys(
+                        step, context.previous_result, context.input, context.variables, linear=True
+                    )
                 else:
                     # Agent prompts and attachments consume workflow inputs,
                     # not the handler context prepared by lifecycle hooks.
-                    cache_keys = _step_cache_keys(step, previous_output, input, all_variables)
+                    cache_keys = _step_cache_keys(step, previous_output, input, all_variables, linear=True)
                 _cache_key = cache_keys[0]
                 try:
-                    _cached = _read_step_cache(_step_cache, cache_keys, step)
+                    _cached = _read_step_cache(_step_cache, cache_keys, step, linear=True)
                 except Exception:
                     _cached = None
                     logger.warning("Could not restore cached workflow step '%s'", step.name)

@@ -163,10 +163,16 @@ def make_step_key(step: Any, previous_output: Any, input_text: str, variables: D
     prompt but different variables are different calls, and sharing a cache
     entry between them would serve one run's answer to another.
     """
-    return _step_cache_keys(step, previous_output, input_text, variables)[0]
+    return _step_cache_keys(step, previous_output, input_text, variables, linear=True)[0]
 
 
-def _step_cache_keys(step: Any, previous_output: Any, input_text: str, variables: Dict[str, Any]) -> tuple[str, str]:
+def _step_output_name(step: Any) -> str:
+    return getattr(step, "output_variable", None) or f"{_identify(step)}_output"
+
+
+def _step_cache_keys(
+    step: Any, previous_output: Any, input_text: str, variables: Dict[str, Any], *, linear: bool = False,
+) -> tuple[str, str]:
     payload = {
         "step": _identify(step),
         "definition": _definition(step),
@@ -181,12 +187,15 @@ def _step_cache_keys(step: Any, previous_output: Any, input_text: str, variables
     }
     blob = json.dumps(payload, sort_keys=True, default=str)
     legacy_key = hashlib.sha256(blob.encode("utf-8")).hexdigest()[:32]
-    output_variable = getattr(step, "output_variable", None)
-    key = hashlib.sha256(f"{legacy_key}:{output_variable or ''}".encode("utf-8")).hexdigest()[:32]
+    # Linear execution stores a variable delta and nested execution stores
+    # the branch state. Even identical inputs must keep those envelopes apart.
+    key = hashlib.sha256(f"{legacy_key}:{linear}:{_step_output_name(step)}".encode("utf-8")).hexdigest()[:32]
     return key, legacy_key
 
 
-def _read_step_cache(cache: Any, keys: tuple[str, str], step: Any) -> Optional[Dict[str, Any]]:
+def _read_step_cache(
+    cache: Any, keys: tuple[str, str], step: Any, *, linear: bool = False,
+) -> Optional[Dict[str, Any]]:
     key, legacy_key = keys
     hit = cache.get(key)
     if hit is not None:
@@ -196,17 +205,16 @@ def _read_step_cache(cache: Any, keys: tuple[str, str], step: Any) -> Optional[D
     # unambiguous. In particular, a handler may set other variables to the
     # same value, so merely finding the expected key does not establish a hit.
     legacy = cache.get(legacy_key)
-    if legacy is None:
+    if legacy is None or ("step" not in legacy) != linear:
         return None
-    if legacy.get("step_record") and legacy.get("stop"):
+    if linear and legacy.get("step_record") and legacy.get("stop"):
         return _snapshot(legacy)
     output = legacy.get("output")
     bindings = [
         name for name, value in (legacy.get("variables") or {}).items()
         if type(value) is type(output) and value == output
     ]
-    expected = getattr(step, "output_variable", None) or f"{_identify(step)}_output"
-    return _snapshot(legacy) if bindings == [expected] else None
+    return _snapshot(legacy) if bindings == [_step_output_name(step)] else None
 
 
 class StepCacheProtocol:
