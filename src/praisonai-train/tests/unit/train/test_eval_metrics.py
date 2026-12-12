@@ -201,3 +201,15 @@ def test_nonfinite_numbers_do_not_count_as_valid_json(prediction):
     assert result["json_valid"] == 0
     assert result["json_exact"] == 0
     assert result["field_accuracy"] == 0
+
+
+@pytest.mark.parametrize("literal", ["NaN", "Infinity", "1e999"])
+def test_duplicate_key_cannot_hide_nonfinite_number(literal):
+    assert m.parse_json('{"total": ' + literal + ', "total": 1}') == (False, None)
+
+
+def test_deeply_nested_finite_json_remains_valid():
+    depth = 500
+    parsed, value = m.parse_json("[" * depth + "1.0" + "]" * depth)
+    assert parsed
+    assert m.parse_json(value)[0]

@@ -161,33 +161,41 @@ def token_f1(pred: Any, ref: Any) -> float:
 
 
 def _has_finite_numbers(value: Any) -> bool:
-    if isinstance(value, float):
-        return math.isfinite(value)
-    if isinstance(value, dict):
-        return all(_has_finite_numbers(child) for child in value.values())
-    if isinstance(value, (list, tuple)):
-        return all(_has_finite_numbers(child) for child in value)
+    pending = [value]
+    visited = set()
+    while pending:
+        item = pending.pop()
+        if isinstance(item, float) and not math.isfinite(item):
+            return False
+        if isinstance(item, (dict, list, tuple)) and id(item) not in visited:
+            visited.add(id(item))
+            pending.extend(item.values() if isinstance(item, dict) else item)
     return True
+
+
+def _parse_finite_float(literal: str) -> float:
+    value = float(literal)
+    if not math.isfinite(value):
+        raise ValueError("JSON numbers must be finite")
+    return value
 
 
 def parse_json(text: Any, allow_fence: bool = True) -> Tuple[bool, Any]:
     """(parsed?, value). Allow JSON fences unless disabled, and require finite numbers."""
     if isinstance(text, (dict, list)):
-        value = text
-    elif isinstance(text, str):
-        s = text.strip()
-        m = _FENCE.match(s) if allow_fence else None
-        if m:
-            s = m.group(1).strip()
-        try:
-            value = json.loads(s)
-        except (ValueError, TypeError):
-            return False, None
-    else:
+        return (True, text) if _has_finite_numbers(text) else (False, None)
+    if not isinstance(text, str):
         return False, None
-    # Python accepts NaN and infinities when decoding JSON (and overflows
-    # large exponents to infinity). None is the invalid-value sentinel.
-    return (True, value) if _has_finite_numbers(value) else (False, None)
+    s = text.strip()
+    m = _FENCE.match(s) if allow_fence else None
+    if m:
+        s = m.group(1).strip()
+    try:
+        # Check tokens before the decoder can discard an earlier duplicate key.
+        value = json.loads(s, parse_float=_parse_finite_float, parse_constant=_parse_finite_float)
+    except (ValueError, TypeError, RecursionError):
+        return False, None
+    return True, value
 
 
 def flatten_fields(value: Any, prefix: str = "") -> Dict[str, Any]:
