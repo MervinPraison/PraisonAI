@@ -5403,22 +5403,21 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # Use agent's stream setting if not explicitly provided
         if stream is None:
             stream = self.stream
-        # Process ephemeral attachments (DRY - builds multimodal prompt)
-        # IMPORTANT: Original text 'prompt' is stored in history, attachments are NOT
-        llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments and cli_backend is None else prompt
-        
-        allowed, hooked_prompt = await self._aprepare_before_agent_prompt(prompt, tools)
+        allowed, prompt = await self._aprepare_before_agent_prompt(prompt, tools)
         if not allowed:
             return None
-        if hooked_prompt is not prompt:
-            prompt = hooked_prompt
-            llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments and cli_backend is None else prompt
 
         if cli_backend is not None:
             return await self._chat_via_cli_backend(
                 prompt, attachments=attachments, cancel_token=_cancel,
                 output_pydantic=output_pydantic,
             )
+
+        # Resolve attachments off-loop once. Keep them out of persisted history.
+        llm_prompt = (
+            await asyncio.to_thread(self._build_multimodal_prompt, prompt, attachments)
+            if attachments else prompt
+        )
         
         # Track execution via telemetry
         if hasattr(self, '_telemetry') and self._telemetry:
@@ -5471,6 +5470,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 )
                 if knowledge_context:
                     prompt = f"{prompt}\n\nKnowledge: {knowledge_context}"
+                    if attachments:
+                        llm_prompt[0] = {"type": "text", "text": prompt}
+                    else:
+                        llm_prompt = prompt
 
             if self._using_custom_llm:
                 # Store chat history length for potential rollback
@@ -5552,7 +5555,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     )
                     # C1 - per-call seed forwarding (async path)  
                     llm_kwargs = {
-                        'prompt': prompt,
+                        'prompt': llm_prompt,
                         'system_prompt': _custom_system_prompt,
                         'chat_history': self._history_before_turn(effective_history, normalized_content),
                         'temperature': temperature,
@@ -5614,7 +5617,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     
                     # Apply guardrail validation for custom LLM response
                     try:
-                        validated_response = await self._aapply_guardrail_with_retry(response_text, prompt, temperature, tools, task_name, task_description, task_id, messages=[{"role": "system", "content": _custom_system_prompt}] + list(effective_history) if _custom_system_prompt else effective_history)
+                        validated_response = await self._aapply_guardrail_with_retry(
+                            response_text, prompt, temperature, tools, task_name,
+                            task_description, task_id,
+                            messages=self._custom_llm_hook_messages(llm_kwargs),
+                        )
                         # Commit + persist only the approved reply (matches sync chat()).
                         await self._acommit_assistant_reply(validated_response, tool_turns=replayed_turns)
                         # Coerce into the requested Pydantic model so callers
@@ -5647,7 +5654,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             # For OpenAI client
             # Use the new _build_messages helper method
             messages, original_prompt = self._build_messages(
-                prompt,
+                llm_prompt,
                 temperature,
                 output_json,
                 output_pydantic,
@@ -5655,6 +5662,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 restore_durable=False,
                 memory_prefetch_context=memory_prefetch_context,
             )
+            if attachments:
+                original_prompt = prompt
             durable_context = self._get_durable_run_context()
             if durable_context is not None:
                 messages = await durable_context.arestore_messages(messages)
