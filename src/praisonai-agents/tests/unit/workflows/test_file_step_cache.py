@@ -201,3 +201,42 @@ def test_agent_wrapped_in_task_keys_on_agent_config():
     assert key("be brief") == key("be brief")
     assert key("be brief") != key("be verbose")
     assert key("be brief") != key("be brief", llm="gpt-4o")
+
+
+@pytest.mark.parametrize("cache_kind", ["memory", "file"])
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("original_variable", [None, "old_result"])
+def test_changed_output_variable_does_not_restore_old_assignment(
+    tmp_path, monkeypatch, cache_kind, nested, original_variable,
+):
+    from praisonaiagents.task.task import Task
+    from praisonaiagents.workflows.step_cache import InMemoryStepCache
+    from praisonaiagents.workflows.workflows import Parallel
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    path = str(tmp_path / "run.json")
+    memory_cache = InMemoryStepCache()
+    calls = []
+
+    def produce(ctx):
+        calls.append("produce")
+        return "ready"
+
+    def run(output_variable):
+        task = Task(name="produce", handler=produce, output_variable=output_variable)
+        steps = [Parallel(steps=[task])] if nested else [task]
+        cache = FileStepCache(path) if cache_kind == "file" else memory_cache
+        return AgentFlow(steps=steps, cache=cache).run("same", verbose=False)
+
+    old_name = original_variable or "produce_output"
+    assert run(original_variable)["variables"][old_name] == "ready"
+
+    changed = run("new_result")
+    assert changed["variables"].get("new_result") == "ready"
+    assert old_name not in changed["variables"]
+    assert calls == ["produce", "produce"]
+
+    # An unchanged assignment must still reuse the newly cached result.
+    assert run("new_result")["variables"]["new_result"] == "ready"
+    assert calls == ["produce", "produce"]

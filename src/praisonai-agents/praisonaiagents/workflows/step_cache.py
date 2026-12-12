@@ -166,6 +166,9 @@ def make_step_key(step: Any, previous_output: Any, input_text: str, variables: D
     payload = {
         "step": _identify(step),
         "definition": _definition(step),
+        # Cached entries replay variable assignments as well as the output.
+        # A renamed output variable must not restore the old assignment.
+        "output_variable": getattr(step, "output_variable", None),
         "previous": previous_output if isinstance(previous_output, str) else str(previous_output),
         "input": input_text,
         # Tag each variable with its type so True and "True" (or 1 and "1") do
