@@ -2906,6 +2906,20 @@ Your Role: {self.role}"""
         _check_chat_cancelled(cancel_token)
         return True
 
+    def _endpoint_not_found_hint(self, error) -> str:
+        """Say what to check when an explicit ``base_url=`` answers 404 on the built-in client.
+
+        Without litellm, ``base_url=`` goes straight to the OpenAI-compatible
+        path, so a server root such as ``http://localhost:11434`` (no ``/v1``)
+        returns 404, where the litellm route would have used a provider adapter.
+        """
+        if (getattr(error, "status_code", None) != 404
+                or not getattr(self, "_openai_base_url", None) or self._using_custom_llm):
+            return ""
+        return (f" (base_url {self._openai_base_url!r} has no OpenAI-compatible chat endpoint. "
+                "Check that it ends with the API path, usually /v1, or install "
+                "praisonaiagents[llm] so provider adapters such as Ollama's are used.)")
+
     def _prevent_endpoint_tool_replay(self, initial_count, error):
         """After a tool runs, retry only the next request, never the whole turn."""
         if (initial_count is not None and self._turn_tool_count() != initial_count
@@ -3415,7 +3429,7 @@ Your Role: {self.role}"""
             
             # Create LLMError with classification context
             error = LLMError(
-                str(e),
+                str(e) + self._endpoint_not_found_hint(e),
                 model_name=model_name,
                 agent_id=self.name,
                 is_retryable=classification.is_retryable,
@@ -3608,7 +3622,7 @@ Your Role: {self.role}"""
         
         # Create LLMError with classification context
         error = LLMError(
-            str(exc),
+            str(exc) + self._endpoint_not_found_hint(exc),
             model_name=model_name,
             agent_id=self.name,
             # As on sync (``_retry_delay``): an overflow compression did not fix

@@ -3363,7 +3363,11 @@ Summary:"""
             try:
                 # On the native base_url route, chat and achat already enforce
                 # an explicit retry budget. SDK retries would multiply attempts.
-                agent_retries = self._native_endpoint_retries() is not None
+                # retry=False means one attempt on every native agent, so the SDK
+                # must not retry on its own either.
+                agent_retries = (self._native_endpoint_retries() is not None
+                                 or (not self._using_custom_llm
+                                     and self._llm_option_kwargs.get("max_retries") == 0))
                 self.__openai_client = _get_llm_functions()['get_openai_client'](
                     api_key=self._openai_api_key,
                     base_url=self._openai_base_url,
