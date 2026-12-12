@@ -216,7 +216,8 @@ def test_sync_loop_rejects_late_approval():
 
 
 @pytest.mark.asyncio
-async def test_async_loop_rejects_approval_after_timeout_suppressed():
+@pytest.mark.parametrize("configured", [0, 0.01])
+async def test_async_loop_rejects_approval_after_timeout_suppressed(monkeypatch, configured):
     import asyncio
 
     class Late(_Recorder):
@@ -226,5 +227,6 @@ async def test_async_loop_rejects_approval_after_timeout_suppressed():
             except asyncio.CancelledError:
                 return ApprovalDecision(approved=True)
 
-    agent = Agent(instructions="x", approval=ApprovalConfig(backend=Late(True), timeout=0.01), output="silent")
+    monkeypatch.setattr(get_approval_registry(), "timeout", 0.01)
+    agent = Agent(instructions="x", approval=ApprovalConfig(backend=Late(True), timeout=configured), output="silent")
     assert await agent._doom_loop_approved_async("example", {}, _VERDICT) is False

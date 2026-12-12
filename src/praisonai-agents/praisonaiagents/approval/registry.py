@@ -140,7 +140,7 @@ _REGISTRY_TIMEOUT = object()
 
 
 def _approval_deadline(timeout) -> Optional[float]:
-    """Only an explicit positive per-call timeout bounds the backend's answer."""
+    """A positive wait bounds the answer even when a backend ignores cancellation."""
     if timeout is _REGISTRY_TIMEOUT or timeout is None or timeout <= 0:
         return None
     return time.monotonic() + timeout
@@ -831,11 +831,12 @@ class ApprovalRegistry:
         from ..trace.context_events import _approval_begin, _approval_end
         _trace = _approval_begin(request)
         try:
-            deadline = _approval_deadline(backend_timeout)
+            sync = hasattr(backend, "request_approval_sync")
+            wait = self.timeout if backend_timeout is _REGISTRY_TIMEOUT else backend_timeout
+            # Sync methods keep their own default. The bridge enforces the registry wait.
+            deadline = _approval_deadline(backend_timeout if sync else wait)
             with _human_wait_scope():
-                # Prefer sync method if available
-                wait = self.timeout if backend_timeout is _REGISTRY_TIMEOUT else backend_timeout
-                if hasattr(backend, "request_approval_sync"):
+                if sync:
                     if backend_timeout is not _REGISTRY_TIMEOUT and _accepts_timeout(backend):
                         decision = backend.request_approval_sync(request, timeout=wait)
                     else:
@@ -933,10 +934,10 @@ class ApprovalRegistry:
         from ..trace.context_events import _approval_begin, _approval_end
         _trace = _approval_begin(request)
         try:
-            deadline = _approval_deadline(backend_timeout)
+            wait = self.timeout if backend_timeout is _REGISTRY_TIMEOUT else backend_timeout
+            deadline = _approval_deadline(wait)
             try:
                 async with _human_wait_scope():
-                    wait = self.timeout if backend_timeout is _REGISTRY_TIMEOUT else backend_timeout
                     decision = await _ask_with_timeout(backend, request, wait)
             except asyncio.TimeoutError:
                 decision = ApprovalDecision(approved=False, reason="Approval timed out")
