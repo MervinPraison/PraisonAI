@@ -111,6 +111,56 @@ def test_distinct_tools_same_value_not_halted():
     assert decision is None
 
 
+def test_mutating_tool_distinct_args_constant_result_not_halted():
+    """Inserting distinct rows that each return "ok" is progress (#7537)."""
+    guard = LoopGuard(LoopGuardConfig())
+    guard.reset_turn()
+
+    for n in range(12):
+        args = {"row": f"row-{n}"}
+        pre = guard.check("add_row", args, is_pre_execution=True)
+        assert pre.action != GuardAction.HALT, pre.message
+        guard.record("add_row", args, True, result="ok")
+
+
+def test_mutating_tool_identical_args_still_halt():
+    """The same write repeated with the same arguments is still a loop."""
+    guard = LoopGuard(LoopGuardConfig())
+    guard.reset_turn()
+
+    halted = False
+    for _ in range(12):
+        args = {"row": "same"}
+        if guard.check("add_row", args, is_pre_execution=True).action == GuardAction.HALT:
+            halted = True
+            break
+        guard.record("add_row", args, True, result="ok")
+
+    assert halted
+
+
+def test_agent_execute_tool_distinct_writes_complete(tmp_path, monkeypatch):
+    """Through the Agent entry point, 12 distinct writes all run."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    from praisonaiagents import Agent
+
+    store = {}
+
+    def add_row(row: str) -> str:
+        """Insert a row."""
+        store[row] = 1
+        return "ok"
+
+    agent = Agent(name="a", instructions="x", tools=[add_row])
+    agent._ensure_loop_guard().reset_turn()
+    for n in range(12):
+        agent.execute_tool("add_row", {"row": f"row-{n}"})
+
+    assert len(store) == 12
+
+
 def test_mark_progress_resets_streak():
     """An explicit progress marker resets the no-progress streak."""
     guard = LoopGuard(LoopGuardConfig())

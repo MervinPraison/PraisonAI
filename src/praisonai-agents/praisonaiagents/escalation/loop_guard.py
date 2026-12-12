@@ -460,12 +460,20 @@ class LoopGuard:
         if last.result_hash is None:
             return 0
 
+        # A mutating tool (insert/write/send) called with different arguments
+        # has a different effect each time even when it returns a constant
+        # ("ok", None, True), so distinct arguments break its streak. Read-style
+        # tools still match on result alone: retrying a search with new queries
+        # that keeps returning nothing is a genuine no-progress loop.
+        compare_args = not self._is_idempotent_tool(last.action_type)
+
         run = 0
         for idx in range(len(actions) - 1, limit - 1, -1):
             action = actions[idx]
             if (
                 action.result_hash == last.result_hash
                 and action.action_type == last.action_type
+                and (not compare_args or action.args_hash == last.args_hash)
             ):
                 run += 1
             else:
