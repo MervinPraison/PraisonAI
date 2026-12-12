@@ -1835,6 +1835,20 @@
           "default": null,
           "title": "Per User Per Minute"
         },
+        "admission": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Share per_user_per_minute across workers on one host using a local SQLite file. Store errors temporarily reject new turns.",
+          "title": "Admission"
+        },
         "preauth_max_connections_per_ip": {
           "anyOf": [
             {

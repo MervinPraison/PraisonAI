@@ -941,6 +941,10 @@ class GatewayServerSchema(BaseModel):
     overflow_policy: Optional[str] = None
     # Per-user inbound request budget (#6215). 0 = unlimited (default).
     per_user_per_minute: Optional[int] = Field(None, ge=0)
+    # Shared admission state (#7061): ``{store: {backend: sqlite, path: ...}}``
+    admission: Optional[Dict[str, Any]] = Field(
+        None, description="Share per_user_per_minute across workers on one host using a local SQLite file. Store errors temporarily reject new turns.",
+    )
     preauth_max_connections_per_ip: Optional[int] = Field(None, ge=0)
     max_unauthorized_frames: Optional[int] = Field(None, ge=0)
     # Graceful-drain windows (#2375 / #2533)

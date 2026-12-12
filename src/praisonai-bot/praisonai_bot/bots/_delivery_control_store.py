@@ -150,7 +150,70 @@ class DeliveryControlStore:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_dead_ts ON dead_targets(ts)"
             )
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS admission_rate_window (
+                    scope TEXT NOT NULL,
+                    identity TEXT NOT NULL,
+                    window_start REAL NOT NULL,
+                    count INTEGER NOT NULL,
+                    PRIMARY KEY (scope, identity)
+                )
+            """)
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_admission_window_start "
+                "ON admission_rate_window(window_start)"
+            )
             conn.commit()
+
+    # ── Per-identity admission budget (atomic across workers, #7061) ─
+    def rate_window_hit(
+        self,
+        scope: str,
+        identity: str,
+        *,
+        now: float,
+        max_requests: int,
+        window_seconds: float,
+    ) -> Optional[float]:
+        """Count one request for ``(scope, identity)``; return ``None`` if allowed.
+
+        Fixed-window semantics identical to core's
+        ``SlidingWindowRateLimitPolicy`` without a lockout: up to
+        ``max_requests`` per ``window_seconds``; over that, returns the seconds
+        until the window resets. One ``BEGIN IMMEDIATE`` transaction makes the
+        budget shared by every worker using this file. ``now`` is wall-clock.
+        """
+        with self._lock, closing(self._connect()) as conn:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                # Reclaim expired windows so an open bot's table stays bounded.
+                conn.execute(
+                    "DELETE FROM admission_rate_window WHERE window_start <= ?",
+                    (now - window_seconds,),
+                )
+                row = conn.execute(
+                    "SELECT window_start, count FROM admission_rate_window "
+                    "WHERE scope = ? AND identity = ?",
+                    (scope, identity),
+                ).fetchone()
+                if row is None or (now - float(row[0])) >= window_seconds:
+                    start, count = now, 1
+                else:
+                    start, count = float(row[0]), int(row[1]) + 1
+                conn.execute(
+                    "INSERT INTO admission_rate_window(scope, identity, "
+                    "window_start, count) VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(scope, identity) DO UPDATE SET "
+                    "window_start=excluded.window_start, count=excluded.count",
+                    (scope, identity, start, count),
+                )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+        if count > max_requests:
+            return max(0.0, window_seconds - (now - start))
+        return None
 
     # ── Rate-limit token reservation (atomic across workers) ────────
     def reserve_tokens(

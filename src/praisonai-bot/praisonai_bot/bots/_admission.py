@@ -408,7 +408,7 @@ class AdmissionGate:
             yield
             return
 
-        self._check_rate_limit(rate_key or session_id)
+        await self._check_rate_limit(rate_key or session_id)
 
         # Issue #5168: the scope key is the caller-supplied session_id (the
         # per-user/per-tenant storage key at the call sites). Only tracked when
@@ -509,15 +509,25 @@ class AdmissionGate:
                     pass
             slot.close()
 
-    def _check_rate_limit(self, session_id: str) -> None:
+    async def _check_rate_limit(self, session_id: str) -> None:
         """Shed the turn if *session_id* is over its request-rate budget (#6215)."""
         if not self._rate_limit_enabled:
             return
         pol = self._rate_limit_policy
         now = time.monotonic()
+        identity = session_id or "-"
         try:
-            decision = pol.check(identity=session_id or "-", scope="ingress", now=now)
-        except Exception as e:  # pragma: no cover — never block on policy error
+            if isinstance(pol, SharedRateLimitPolicy):
+                # A SQLite transaction may wait for another process to release its lock.
+                decision = await asyncio.to_thread(pol.check, identity=identity, scope="ingress", now=now)
+            else:
+                decision = pol.check(identity=identity, scope="ingress", now=now)
+        except Exception as e:
+            if isinstance(pol, SharedRateLimitPolicy):
+                logger.warning("AdmissionGate: shared rate check unavailable (%s)", e)
+                raise AdmissionRejected(
+                    "Rate check temporarily unavailable — please retry.", retry_after=1.0
+                ) from e
             logger.warning("AdmissionGate: rate-limit policy failed (%s); admitting", e)
             return
         finally:
@@ -683,12 +693,104 @@ def build_memory_pressure_policy(
 _RATE_PRUNE_INTERVAL = 5.0
 
 
-def build_rate_limit_policy(per_user_per_minute: object) -> Optional[object]:
+class SharedRateLimitPolicy:
+    """Per-identity request budget shared by workers on one host (#7061).
+
+    Implements core's ``RateLimitPolicyProtocol`` over a shared
+    :class:`~praisonai_bot.bots._delivery_control_store.DeliveryControlStore`,
+    so ``per_user_per_minute`` is one budget per user across all workers that
+    point at the same SQLite file instead of one budget per process. The
+    caller's ``now`` (a per-process monotonic clock) is ignored in favour of
+    wall-clock time, which all processes agree on.
+    """
+
+    def __init__(
+        self, store: object, max_requests: int, window_seconds: float = 60.0
+    ) -> None:
+        self._store = store
+        self.max_requests = int(max_requests)
+        self.window_seconds = float(window_seconds)
+
+    @property
+    def enabled(self) -> bool:
+        return self.max_requests > 0
+
+    def check(self, *, identity: str, scope: str, now: float) -> object:
+        from praisonaiagents.gateway import RateLimitDecision
+
+        if self.max_requests <= 0:
+            return RateLimitDecision(allowed=True)
+        retry = self._store.rate_window_hit(
+            scope,
+            identity,
+            now=time.time(),
+            max_requests=self.max_requests,
+            window_seconds=self.window_seconds,
+        )
+        if retry is None:
+            return RateLimitDecision(allowed=True)
+        return RateLimitDecision(allowed=False, retry_after_seconds=retry)
+
+
+def build_admission_store(admission_cfg: object) -> Optional[object]:
+    """Build the shared admission store from ``gateway.admission`` (#7061).
+
+    ``None`` or a mapping without a ``store`` key returns ``None``: state stays
+    in-process, exactly as before. ``{store: {backend: sqlite, path: ...}}``
+    (or the shorthand ``{store: "<path>"}``) returns a
+    :class:`DeliveryControlStore` on that file; use the same local file for workers
+    on one host. SQLite WAL does not support multi-host network filesystems.
+    A failed store check rejects the turn until storage recovers.
+    """
+    if admission_cfg is None:
+        return None
+    if not isinstance(admission_cfg, dict):
+        raise ValueError(
+            f"gateway.admission must be a mapping, got {admission_cfg!r}"
+        )
+    unknown = set(admission_cfg) - {"store"}
+    if unknown:
+        raise ValueError(f"gateway.admission: unknown keys {sorted(unknown)}")
+    if "store" not in admission_cfg:
+        return None
+    store_cfg = admission_cfg["store"]
+    if isinstance(store_cfg, str):
+        store_cfg = {"backend": "sqlite", "path": store_cfg}
+    if not isinstance(store_cfg, dict):
+        raise ValueError(
+            f"gateway.admission.store must be a mapping or path, got {store_cfg!r}"
+        )
+    backend = str(store_cfg.get("backend", "sqlite")).lower()
+    if backend != "sqlite":
+        raise ValueError(
+            f"gateway.admission.store.backend {backend!r} is not supported; "
+            "use 'sqlite' with a path on local storage shared by workers on one host"
+        )
+    path = store_cfg.get("path")
+    if not isinstance(path, str) or not path.strip():
+        raise ValueError("gateway.admission.store.path is required for sqlite")
+    from sqlite3 import Error as SQLiteError
+
+    from ._delivery_control_store import DeliveryControlStore
+
+    try:
+        return DeliveryControlStore(path)
+    except (OSError, SQLiteError) as exc:
+        raise ValueError(f"gateway.admission.store could not open the SQLite database: {exc}") from exc
+
+
+def build_rate_limit_policy(
+    per_user_per_minute: object, store: Optional[object] = None
+) -> Optional[object]:
     """Return a per-user request budget policy, or ``None`` when unlimited.
 
     Accepts a non-negative whole number (``0``/``None`` = unlimited). Fractional,
     boolean, negative or non-numeric values raise ``ValueError`` so a typo never
     silently disables the budget the operator asked for.
+
+    With a shared ``store`` (see :func:`build_admission_store`) the budget is
+    enforced across every replica using that store (#7061); without one it is
+    the in-process ``SlidingWindowRateLimitPolicy`` as before.
     """
     value = per_user_per_minute
     if value is None:
@@ -715,6 +817,8 @@ def build_rate_limit_policy(per_user_per_minute: object) -> Optional[object]:
         )
     if value == 0:
         return None
+    if store is not None:
+        return SharedRateLimitPolicy(store, max_requests=value, window_seconds=60.0)
     from praisonaiagents.gateway import SlidingWindowRateLimitPolicy
 
     return SlidingWindowRateLimitPolicy(max_requests=value, window_seconds=60.0)
@@ -728,6 +832,7 @@ def build_admission_gate(
     resource_policy: Optional[object] = None,
     max_concurrent_runs_per_scope: int = 0,
     per_user_per_minute: int = 0,
+    admission_store: Optional[object] = None,
 ) -> Optional[AdmissionGate]:
     """Construct an :class:`AdmissionGate` from config, or return ``None``.
 
@@ -749,9 +854,13 @@ def build_admission_gate(
     ``per_user_per_minute`` (Issue #6215) caps how many turns one identity may
     start per minute; ``0`` (the default) leaves ingress unlimited. Over the cap
     the turn is refused with a ``retry_after`` hint before any work starts.
+    ``admission_store`` (Issue #7061, from :func:`build_admission_store`) makes
+    that budget shared across local workers; ``None`` keeps it in-process.
     """
     # Raises ValueError on a negative / non-integer value (fail fast).
-    rate_limit_policy = build_rate_limit_policy(per_user_per_minute)
+    rate_limit_policy = build_rate_limit_policy(
+        per_user_per_minute, store=admission_store
+    )
     if policy is None:
         # Only an explicit ``0`` (or ``None``) disables admission control. A
         # *negative* ceiling is a misconfiguration, not "disabled": fall through
