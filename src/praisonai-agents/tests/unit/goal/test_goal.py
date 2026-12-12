@@ -132,6 +132,21 @@ class TestGoalEngineer:
         parsed = EngineerClass._parse_criteria("- first\n- second\n1. third")
         assert parsed == ["first", "second", "third"]
 
+    def test_parse_criteria_keeps_leading_digits_of_the_criterion(self):
+        parsed = EngineerClass._parse_criteria(
+            "- 100% of tests pass\n* 3 retries at most\n1. 2024 report is filed\n2) 95th percentile under 200ms"
+        )
+        assert parsed == [
+            "100% of tests pass",
+            "3 retries at most",
+            "2024 report is filed",
+            "95th percentile under 200ms",
+        ]
+
+    def test_parse_criteria_skips_marker_only_lines(self):
+        parsed = EngineerClass._parse_criteria("- \n-\n* \n1.\n2) \n- Valid criterion")
+        assert parsed == ["Valid criterion"]
+
     def test_verify_with_mocked_judge(self, monkeypatch):
         engineer = GoalEngineer(auto_decompose=False, threshold=8.0)
         goal = engineer.engineer("Answer correctly", criteria=["Correct"])

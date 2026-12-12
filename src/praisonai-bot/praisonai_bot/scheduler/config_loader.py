@@ -162,6 +162,9 @@ def load_schedules_into_store(config: Dict[str, Any], store) -> int:
         except Exception as e:
             logger.warning("Skipping invalid schedule %r: %s", job_key, e)
             continue
+        # A valid declaration is still present when its storage write fails.
+        # Do not mistake a transient upsert failure for a config deletion.
+        wanted_ids.add(job.id)
         try:
             existing = store.get(job.id) if hasattr(store, "get") else None
             if existing is not None:
@@ -175,7 +178,6 @@ def load_schedules_into_store(config: Dict[str, Any], store) -> int:
                 store.update(job)
             else:
                 store.add(job)
-            wanted_ids.add(job.id)
             loaded += 1
         except Exception as e:  # pragma: no cover - defensive
             logger.warning("Failed to load schedule %r into store: %s", job_key, e)

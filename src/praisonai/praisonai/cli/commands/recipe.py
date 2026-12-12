@@ -395,7 +395,7 @@ def recipe_judge(
     goal: str = typer.Option(None, "--goal", "-g", help="Override recipe goal for evaluation (extracted from YAML if not provided)"),
     chunked: bool = typer.Option(False, "--chunked", help="Use chunked evaluation for large outputs (preserves all content)"),
     no_auto_chunk: bool = typer.Option(False, "--no-auto-chunk", help="Disable automatic chunking (auto-chunk is enabled by default)"),
-    chunk_size: int = typer.Option(8000, "--chunk-size", help="Max characters per chunk (default: 8000)"),
+    chunk_size: int = typer.Option(8000, "--chunk-size", min=1, help="Max characters per chunk (default: 8000)"),
     max_chunks: int = typer.Option(5, "--max-chunks", help="Max chunks per agent (default: 5)"),
     aggregation: str = typer.Option("weighted_average", "--aggregation", help="Score aggregation: weighted_average, average, min, max"),
 ):

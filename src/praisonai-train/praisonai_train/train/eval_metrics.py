@@ -39,6 +39,7 @@ precision, recall, F1 and support.
 from __future__ import annotations
 
 import json
+import math
 import re
 import unicodedata
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -159,11 +160,30 @@ def token_f1(pred: Any, ref: Any) -> float:
     return 2 * precision * recall / (precision + recall)
 
 
+def _has_finite_numbers(value: Any) -> bool:
+    pending = [value]
+    visited = set()
+    while pending:
+        item = pending.pop()
+        if isinstance(item, float) and not math.isfinite(item):
+            return False
+        if isinstance(item, (dict, list, tuple)) and id(item) not in visited:
+            visited.add(id(item))
+            pending.extend(item.values() if isinstance(item, dict) else item)
+    return True
+
+
+def _parse_finite_float(literal: str) -> float:
+    value = float(literal)
+    if not math.isfinite(value):
+        raise ValueError("JSON numbers must be finite")
+    return value
+
+
 def parse_json(text: Any, allow_fence: bool = True) -> Tuple[bool, Any]:
-    """(parsed?, value). A ```json fence around the text is allowed unless
-    `allow_fence` is False."""
+    """(parsed?, value). Allow JSON fences unless disabled, and require finite numbers."""
     if isinstance(text, (dict, list)):
-        return True, text
+        return (True, text) if _has_finite_numbers(text) else (False, None)
     if not isinstance(text, str):
         return False, None
     s = text.strip()
@@ -171,9 +191,11 @@ def parse_json(text: Any, allow_fence: bool = True) -> Tuple[bool, Any]:
     if m:
         s = m.group(1).strip()
     try:
-        return True, json.loads(s)
-    except (ValueError, TypeError):
+        # Check tokens before the decoder can discard an earlier duplicate key.
+        value = json.loads(s, parse_float=_parse_finite_float, parse_constant=_parse_finite_float)
+    except (ValueError, TypeError, RecursionError):
         return False, None
+    return True, value
 
 
 def flatten_fields(value: Any, prefix: str = "") -> Dict[str, Any]:

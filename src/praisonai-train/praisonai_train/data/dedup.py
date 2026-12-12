@@ -219,6 +219,15 @@ def near_dedup(rows: Iterable[dict], cfg: dict | None = None,
     return _sliding_dedup(rows, threshold, cfg.get("near_dup_window", 3000))
 
 
+def _jsonl_rows(path: str) -> Iterator[dict]:
+    import json
+
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            if line.strip():
+                yield json.loads(line)
+
+
 def global_dedup(sources: Iterable, cfg: dict | None = None) -> Iterator[dict]:
     """Deduplicate rows ACROSS many batch files with one shared index.
 
@@ -230,7 +239,6 @@ def global_dedup(sources: Iterable, cfg: dict | None = None) -> Iterator[dict]:
     only). This is what the per-file ``score()`` cannot do — its exact/near state
     is rebuilt per call, so cross-file duplicates survive.
     """
-    import json
     import os
 
     cfg = dict(cfg or {})
@@ -252,8 +260,7 @@ def global_dedup(sources: Iterable, cfg: dict | None = None) -> Iterator[dict]:
         if isinstance(src, str):
             if not os.path.exists(src):
                 raise FileNotFoundError(f"dedup source not found: {src}")
-            with open(src, encoding="utf-8") as fh:
-                rows = [json.loads(ln) for ln in fh if ln.strip()]
+            rows = _jsonl_rows(src)
         else:
             rows = src
         for r in rows:

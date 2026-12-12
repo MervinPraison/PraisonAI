@@ -201,3 +201,127 @@ def test_agent_wrapped_in_task_keys_on_agent_config():
     assert key("be brief") == key("be brief")
     assert key("be brief") != key("be verbose")
     assert key("be brief") != key("be brief", llm="gpt-4o")
+
+
+@pytest.mark.parametrize("cache_kind", ["memory", "file"])
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("original_variable", [None, "old_result"])
+def test_changed_output_variable_does_not_restore_old_assignment(
+    tmp_path, monkeypatch, cache_kind, nested, original_variable,
+):
+    from praisonaiagents.task.task import Task
+    from praisonaiagents.workflows.step_cache import InMemoryStepCache
+    from praisonaiagents.workflows.workflows import Parallel
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    path = str(tmp_path / "run.json")
+    memory_cache = InMemoryStepCache()
+    calls = []
+
+    def produce(ctx):
+        calls.append("produce")
+        return "ready"
+
+    def run(output_variable):
+        task = Task(name="produce", handler=produce, output_variable=output_variable)
+        steps = [Parallel(steps=[task])] if nested else [task]
+        cache = FileStepCache(path) if cache_kind == "file" else memory_cache
+        return AgentFlow(steps=steps, cache=cache).run("same", verbose=False)
+
+    old_name = original_variable or "produce_output"
+    assert run(original_variable)["variables"][old_name] == "ready"
+
+    changed = run("new_result")
+    assert changed["variables"].get("new_result") == "ready"
+    assert old_name not in changed["variables"]
+    assert calls == ["produce", "produce"]
+
+    # An unchanged assignment must still reuse the newly cached result.
+    assert run("new_result")["variables"]["new_result"] == "ready"
+    assert calls == ["produce", "produce"]
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("original_variable", [None, "old_result"])
+def test_resume_with_cache_from_before_output_variable_keys(
+    tmp_path, monkeypatch, nested, original_variable,
+):
+    from praisonaiagents.task.task import Task
+    from praisonaiagents.workflows import step_cache
+    from praisonaiagents.workflows.workflows import Parallel
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    path = str(tmp_path / "run.json")
+    calls = []
+
+    def produce(ctx):
+        calls.append("produce")
+        return "ready"
+
+    def run(output_variable):
+        task = Task(name="produce", handler=produce, output_variable=output_variable)
+        steps = [Parallel(steps=[task])] if nested else [task]
+        return AgentFlow(steps=steps, cache=FileStepCache(path)).run("same", verbose=False)
+
+    original_keys = step_cache._step_cache_keys
+
+    def legacy_keys(*args, **kwargs):
+        _, legacy_key = original_keys(*args, **kwargs)
+        return legacy_key, legacy_key
+
+    with monkeypatch.context() as old_version:
+        old_version.setattr(step_cache, "_step_cache_keys", legacy_keys)
+        run(original_variable)
+
+    old_name = original_variable or "produce_output"
+    assert run(original_variable)["variables"][old_name] == "ready"
+    assert calls == ["produce"]
+
+    changed = run("new_result")
+    assert changed["variables"]["new_result"] == "ready"
+    assert old_name not in changed["variables"]
+    assert calls == ["produce", "produce"]
+
+
+def test_equivalent_output_variable_bindings_share_key():
+    from praisonaiagents.task.task import Task
+    from praisonaiagents.workflows.step_cache import make_step_key
+
+    implied = Task(name="produce", description="Produce a result")
+    explicit = Task(name="produce", description="Produce a result", output_variable="produce_output")
+    assert make_step_key(implied, None, "same", {}) == make_step_key(explicit, None, "same", {})
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_nested_step_does_not_reuse_linear_stop_entry(tmp_path, monkeypatch, legacy):
+    from praisonaiagents.task.task import Task
+    from praisonaiagents.workflows import step_cache
+    from praisonaiagents.workflows.workflows import Parallel, StepResult
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    path = str(tmp_path / "run.json")
+    calls = []
+
+    def stop(ctx):
+        calls.append("stop")
+        return StepResult(output="ready", stop_workflow=True)
+
+    original_keys = step_cache._step_cache_keys
+
+    def legacy_keys(*args, **kwargs):
+        _, old_key = original_keys(*args, **kwargs)
+        return old_key, old_key
+
+    with monkeypatch.context() as writer:
+        if legacy:
+            writer.setattr(step_cache, "_step_cache_keys", legacy_keys)
+        linear = Task(name="produce", handler=stop)
+        AgentFlow(steps=[linear], cache=FileStepCache(path)).run("same", verbose=False)
+
+    nested = Task(name="produce", handler=stop)
+    flow = AgentFlow(steps=[Parallel(steps=[nested])], cache=FileStepCache(path))
+    flow.run("same", verbose=False)
+    assert calls == ["stop", "stop"]

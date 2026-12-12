@@ -4159,6 +4159,17 @@ Your Role: {self.role}"""
                 logger.debug(f"Emergency truncation fallback skipped: {inner}")
             return messages, None
 
+    def _apply_context_to_native_messages(self, messages, tools):
+        if not self.context_manager or not messages:
+            return messages
+        system = messages[:1] if messages[0].get("role") == "system" else []
+        history, _ = self._apply_context_management(
+            messages=messages[len(system):],
+            system_prompt=system[0].get("content", "") if system else "",
+            tools=tools,
+        )
+        return system + list(history)
+
     def _estimate_request_overhead_tokens(
         self,
         system_prompt: str = "",
@@ -4871,16 +4882,7 @@ Your Role: {self.role}"""
                 reflection_count = 0
                 start_time = time.time()
 
-                # Apply context management before LLM call (auto-compaction)
-                # Zero overhead when context=False
-                system_prompt_content = messages[0].get("content", "") if messages and messages[0].get("role") == "system" else ""
-                processed_messages, context_result = self._apply_context_management(
-                    messages=messages,
-                    system_prompt=system_prompt_content,
-                    tools=tools,
-                )
-                # Use processed messages for the LLM call
-                messages = processed_messages
+                messages = self._apply_context_to_native_messages(messages, tools)
 
                 while True:
                     try:
@@ -5548,19 +5550,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         tools,
                         memory_prefetch_context=memory_prefetch_context,
                     )
-                    request_history = effective_history
-                    if self.context_manager:
-                        request_history, _ = await asyncio.to_thread(
-                            self._apply_context_management,
-                            list(effective_history),
-                            _custom_system_prompt,
-                            tools,
-                        )
                     # C1 - per-call seed forwarding (async path)
                     llm_kwargs = {
                         'prompt': prompt,
                         'system_prompt': _custom_system_prompt,
-                        'chat_history': self._history_before_turn(request_history, normalized_content),
+                        'chat_history': self._history_before_turn(effective_history, normalized_content),
                         'temperature': temperature,
                         'tools': tools,
                         'output_json': output_json,
@@ -5605,6 +5599,20 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     if hasattr(self, '_drain_steering_messages') and getattr(self, '_message_steering', None) is not None:
                         llm_kwargs['steering_drain'] = self._drain_steering_messages
 
+                    if self.context_manager:
+                        # Budget the actual request, then split off the possibly
+                        # shortened prompt before the backend appends it again.
+                        request = self._custom_llm_hook_messages(llm_kwargs)
+                        history, _ = await asyncio.to_thread(
+                            self._apply_context_management,
+                            request[1:] if _custom_system_prompt else request,
+                            _custom_system_prompt, tools,
+                        )
+                        if history and history[-1].get("role") == "user":
+                            llm_kwargs["prompt"] = history[-1]["content"]
+                            history = history[:-1]
+                        llm_kwargs["chat_history"] = history
+
                     response_text = await self._custom_llm_get_response_async(llm_kwargs)
 
                     # Retain native session turns after a declined checkpoint so
@@ -5620,7 +5628,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     
                     # Apply guardrail validation for custom LLM response
                     try:
-                        validated_response = await self._aapply_guardrail_with_retry(response_text, prompt, temperature, tools, task_name, task_description, task_id, messages=[{"role": "system", "content": _custom_system_prompt}] + list(request_history) if _custom_system_prompt else request_history)
+                        validated_response = await self._aapply_guardrail_with_retry(
+                            response_text, prompt, temperature, tools, task_name,
+                            task_description, task_id,
+                            messages=self._custom_llm_hook_messages(llm_kwargs),
+                        )
                         # Commit + persist only the approved reply (matches sync chat()).
                         await self._acommit_assistant_reply(validated_response, tool_turns=replayed_turns)
                         # Coerce into the requested Pydantic model so callers
@@ -5709,9 +5721,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             from ..hooks import HookEvent as _HE2
             await self._apply_context_compaction_async(messages, _HE2)
             if self.context_manager:
-                # These messages already include the system prompt.
-                messages, _ = await asyncio.to_thread(
-                    self._apply_context_management, messages, tools=tools,
+                messages = await asyncio.to_thread(
+                    self._apply_context_to_native_messages, messages, tools,
                 )
 
             reflection_count = 0
@@ -6722,27 +6733,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                                                tools=tool_param,
                                                                memory_prefetch_context=memory_prefetch_context)
                 
-                # Apply context management so the streaming path compacts long
-                # histories the same way the non-streaming path does (Issue #4714).
-                # The system prompt is embedded as messages[0]; split it out so the
-                # token ledger accounts for it, then reattach after optimization.
-                if self.context_manager and messages:
-                    if messages[0].get("role") == "system":
-                        stream_system_prompt = messages[0].get("content", "")
-                        optimized_history, _ = self._apply_context_management(
-                            messages=messages[1:],
-                            system_prompt=stream_system_prompt,
-                            tools=tool_param,
-                        )
-                        messages = [messages[0]] + list(optimized_history)
-                    else:
-                        optimized_history, _ = self._apply_context_management(
-                            messages=messages,
-                            system_prompt="",
-                            tools=tool_param,
-                        )
-                        messages = list(optimized_history)
-                
+                messages = self._apply_context_to_native_messages(messages, tool_param)
+
                 # Store chat history length for potential rollback
                 chat_history_length = len(self.chat_history)
                 

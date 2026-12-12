@@ -1281,6 +1281,15 @@ class YAMLWorkflowParser:
         Returns:
             Callable condition function
         """
+        if "{{" in condition_str:
+            from ..conditions.evaluator import evaluate_condition
+
+            def expression(ctx) -> bool:
+                return evaluate_condition(
+                    condition_str, ctx.variables, previous_output=ctx.previous_result
+                )
+            return expression
+
         def condition(ctx) -> bool:
             result = str(ctx.previous_result).lower()
             return condition_str.lower() in result

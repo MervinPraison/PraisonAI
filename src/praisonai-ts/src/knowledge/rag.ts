@@ -60,11 +60,14 @@ export class KnowledgeBase {
   async addBatch(docs: Array<Omit<Document, 'embedding'>>): Promise<Document[]> {
     if (this.embeddingProvider && docs.length > 0) {
       const embeddings = await this.embeddingProvider.embedBatch(docs.map(d => d.content));
-      return Promise.all(docs.map(async (doc, i) => {
+      if (embeddings.length !== docs.length) {
+        throw new Error(`Expected ${docs.length} embeddings, received ${embeddings.length}`);
+      }
+      return docs.map((doc, i) => {
         const document: Document = { ...doc, embedding: embeddings[i] };
         this.documents.set(doc.id, document);
         return document;
-      }));
+      });
     }
     
     return Promise.all(docs.map(doc => this.add(doc)));

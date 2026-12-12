@@ -669,9 +669,11 @@ class FileMemory:
             return item.id
     
     def get_long_term(self, limit: Optional[int] = None) -> List[MemoryItem]:
-        """Get long-term memories, sorted by importance."""
+        """Get long-term memories, sorted by importance, newest first on ties."""
         with self._lock:
-            items = sorted(self._long_term, key=lambda x: x.importance, reverse=True)
+            items = sorted(
+                self._long_term, key=lambda x: (x.importance, x.created_at), reverse=True
+            )
             if limit:
                 items = items[:limit]
             return items
@@ -1386,7 +1388,10 @@ class FileMemory:
         **kwargs
     ) -> str:
         """Protocol-compliant alias for add_short_term."""
-        return self.add_short_term(text, metadata)
+        importance = kwargs.get("importance")
+        return self.add_short_term(
+            text, metadata, importance=0.5 if importance is None else float(importance)
+        )
     
     def store_long_term(
         self,
@@ -1395,7 +1400,10 @@ class FileMemory:
         **kwargs
     ) -> str:
         """Protocol-compliant alias for add_long_term."""
-        return self.add_long_term(text, metadata)
+        importance = kwargs.get("importance")
+        return self.add_long_term(
+            text, metadata, importance=0.8 if importance is None else float(importance)
+        )
     
     def search_short_term(
         self,

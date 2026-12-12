@@ -21,7 +21,7 @@ from dataclasses import dataclass
 # Shared lazy display helpers (cached, thread-safe; avoid circular imports)
 from ._lazy_display import _get_console, _get_live, _get_display_functions
 from .turn_lock import _loop_lock, serial_aturn
-from ..llm.model_providers import DEFAULT_MODEL
+from ..llm.model_providers import DEFAULT_MODEL, resolve_provider
 
 logger = logging.getLogger(__name__)
 _PLANNING_FAILED = "planning_failed"
@@ -803,20 +803,59 @@ class ExecutionMixin:
             logger.warning(f"Backend streaming failed, falling back to non-streaming: {e}")
             return self._execute_backend_sync(prompt, **kwargs)
 
+    def _planning_model_name(self):
+        config = getattr(self, "_planning_config", None)
+        model = getattr(config, "llm", None) if config is not None else None
+        if model:
+            return model
+        return self.llm if hasattr(self, "llm") else (
+            self.llm_instance.model if hasattr(self, "llm_instance") else DEFAULT_MODEL
+        )
+
+    def _planning_text(self, prompt):
+        """Plan through the same native client as a normal turn."""
+        completion = self._chat_completion_with_retry(
+            messages=[{"role": "user", "content": prompt}],
+            tools=[],
+            stream=False,
+            emit_events=False,
+        )
+        if isinstance(completion, str):
+            return completion
+        return self._extract_llm_response_content(completion) or ""
+
+    def _planning_model_options(self, model):
+        options = dict(self._llm_init_params or {})
+        primary = options.pop("model", None) or self.llm
+        # The planner emits steps, independent of the answer schema.
+        options.pop("response_format", None)
+        if model != primary:
+            provider = resolve_provider(primary)
+            # Unqualified models with no known provider can share an explicit server.
+            if resolve_provider(model) != provider or (
+                provider is None and not options.get("base_url")
+            ):
+                return {}
+        if self._llm_init_params:
+            return options
+        return {key: value for key in ("base_url", "api_key", "auth") if (value := getattr(self, key, None))}
+
     def _get_planning_agent(self):
         """Lazy load PlanningAgent for planning mode."""
         if self._planning_agent is None and self.planning:
             from ..planning import PlanningAgent
-            config = getattr(self, "_planning_config", None)
-            model = getattr(config, "llm", None)
-            if not model:
-                model = self.llm if hasattr(self, 'llm') else (self.llm_instance.model if hasattr(self, 'llm_instance') else DEFAULT_MODEL)
-            self._planning_agent = PlanningAgent(
+
+            model = self._planning_model_name()
+            planner = PlanningAgent(
                 llm=model,
                 tools=self.planning_tools,
                 reasoning=self.planning_reasoning,
-                verbose=1 if self.verbose else 0
+                verbose=1 if self.verbose else 0,
             )
+            planner._model_options = self._planning_model_options(model)
+            if not self._using_custom_llm and model == self.llm:
+                planner._completer = self._planning_text
+            self._planning_agent = planner
         return self._planning_agent
 
     @serial_aturn
@@ -1770,12 +1809,14 @@ Write the complete compiled report:"""
                     if res.output and res.output.modified_input:
                         arguments.update(res.output.modified_input)
 
+            started = time.monotonic()
             result = await self._execute_tool_async_dispatch(
                 function_name, arguments, tool_call_id, tools_override
             )
 
             if hook_runner.registry.has_hooks(HookEvent.AFTER_TOOL):
                 from ..hooks import AfterToolInput
+                error = result.get("error") if isinstance(result, dict) else None
                 after_tool_input = AfterToolInput(
                     session_id=getattr(self, '_session_id', 'default'),
                     cwd=os.getcwd(),
@@ -1785,6 +1826,8 @@ Write the complete compiled report:"""
                     tool_name=function_name,
                     tool_input=arguments,
                     tool_output=result,
+                    tool_error=str(error) if error else None,
+                    execution_time_ms=(time.monotonic() - started) * 1000,
                 )
                 after_results = await hook_runner.execute(
                     HookEvent.AFTER_TOOL, after_tool_input, target=function_name
@@ -2549,6 +2592,10 @@ Write the complete compiled report:"""
                     )
                     breaker_record(function_name, not is_breaker_failure)
 
+                # A tool can complete successfully without a return value. Capture
+                # that before a guardrail can redact a result to None.
+                tool_returned_none = result is None
+
                 # Tool-result guardrail gate (protocol-driven) — parity with the
                 # sync path in tool_execution.py. Runs on the raw result before it
                 # re-enters the LLM context so a guardrail can inspect or redact
@@ -2606,7 +2653,9 @@ Write the complete compiled report:"""
                 # the sync path in tool_execution.py so repeated failures accumulate
                 # toward the BLOCK/HALT thresholds instead of retrying unbounded.
                 if loop_guard is not None:
-                    is_success = result is not None and not (isinstance(result, dict) and result.get('error'))
+                    is_success = (tool_returned_none or result is not None) and not (
+                        isinstance(result, dict) and result.get("error")
+                    )
                     loop_guard.record(function_name, arguments, is_success, result=result)
                     decision = loop_guard.check(function_name, arguments, is_pre_execution=False)
                     if decision.action.value in ("warn", "block", "halt"):

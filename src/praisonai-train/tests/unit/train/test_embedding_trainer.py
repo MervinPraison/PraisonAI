@@ -304,3 +304,33 @@ def test_tiny_run_with_eval_files_trains_on_every_row(tmp_path, monkeypatch):
     assert report["train_rows"] == 20 and report["eval_rows"] == 0
     assert report["eval_queries"] == 5 and report["eval_corpus"] == 30
     assert "eval_cosine_accuracy@1" in report["tuned"]
+
+
+def test_eval_corpus_rejects_duplicate_normalized_ids(tmp_path):
+    path = _jsonl(tmp_path / "corpus.jsonl", [
+        {"id": 1, "text": "First document"},
+        {"id": "1", "text": "Second document"},
+    ])
+    with pytest.raises(ValueError, match="duplicate.*1"):
+        emb.load_eval_corpus(path)
+
+
+def test_eval_queries_rejects_duplicate_explicit_ids(tmp_path):
+    path = _jsonl(tmp_path / "queries.jsonl", [
+        {"id": 1, "query": "First query", "relevant": ["a"]},
+        {"id": "1", "query": "Second query", "relevant": ["a"]},
+    ])
+    with pytest.raises(ValueError, match="duplicate.*1"):
+        emb.load_eval_queries(path, {"a": "answer"})
+
+
+def test_implicit_query_ids_cannot_overwrite_explicit_ids(tmp_path):
+    path = _jsonl(tmp_path / "queries.jsonl", [
+        {"query": "First query", "relevant": ["a"]},
+        {"id": "q0", "query": "Second query", "relevant": ["b"]},
+    ])
+    queries, relevant = emb.load_eval_queries(path, {"a": "first", "b": "second"})
+    assert queries["q0"] == "Second query"
+    assert {query: relevant[qid] for qid, query in queries.items()} == {
+        "First query": {"a"}, "Second query": {"b"},
+    }
