@@ -190,20 +190,24 @@ def npm_footprint(spec, work: Path, cfg, tools_py, log, repo: Path):
         res["errors"].append({"where": "npm", "error": "node/npm not found"})
         return res, None
     d = work / "npm"
-    shutil.rmtree(d, ignore_errors=True)
-    d.mkdir(parents=True)
-    _run([npm, "init", "-y"], cwd=d)
     cache = work / "npm-cache"
-    shutil.rmtree(cache, ignore_errors=True)
     flags = ["--no-audit", "--no-fund", "--silent", "--cache", cache]
-    t = time.perf_counter()
-    _run([npm, "install", *flags, spec["package"]], cwd=d, timeout=3600)
-    M["m07_install_time_uncached_s"] = {"value": time.perf_counter() - t, "unit": "s", "tool": "npm"}
-    shutil.rmtree(d / "node_modules")
-    (d / "package-lock.json").unlink(missing_ok=True)
-    t = time.perf_counter()
-    _run([npm, "install", *flags, "--prefer-offline", spec["package"]], cwd=d, timeout=3600)
-    M["m07_install_time_cached_s"] = {"value": time.perf_counter() - t, "unit": "s", "tool": "npm"}
+    try:
+        shutil.rmtree(d, ignore_errors=True)
+        d.mkdir(parents=True)
+        _run([npm, "init", "-y"], cwd=d)
+        shutil.rmtree(cache, ignore_errors=True)
+        t = time.perf_counter()
+        _run([npm, "install", *flags, spec["package"]], cwd=d, timeout=3600)
+        M["m07_install_time_uncached_s"] = {"value": time.perf_counter() - t, "unit": "s", "tool": "npm"}
+        shutil.rmtree(d / "node_modules")
+        (d / "package-lock.json").unlink(missing_ok=True)
+        t = time.perf_counter()
+        _run([npm, "install", *flags, "--prefer-offline", spec["package"]], cwd=d, timeout=3600)
+        M["m07_install_time_cached_s"] = {"value": time.perf_counter() - t, "unit": "s", "tool": "npm"}
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        res["errors"].append({"where": "npm install", "error": str(exc)[:500]})
+        return res, None
     nm = d / "node_modules"
     M["m02_install_size_bytes"] = {"value": _dir_size(nm), "unit": "bytes",
                                    "note": "npm install defaults (optional and peer dependencies included)"}
@@ -215,9 +219,9 @@ def npm_footprint(spec, work: Path, cfg, tools_py, log, repo: Path):
                                        "optional": len(pj.get("optionalDependencies") or {}),
                                        "peer": len(pj.get("peerDependencies") or {})}
     M["m08_transitive_dependencies"] = {"value": count - 1 - len(direct), "total_installed": count}
-    view = json.loads(_run([npm, "view", spec["package"], "dist", "--json"]).stdout)
     try:
         import urllib.request
+        view = json.loads(_run([npm, "view", spec["package"], "dist", "--json"]).stdout)
         # GET and count bytes: registry CDNs often omit Content-Length on HEAD.
         with urllib.request.urlopen(view["tarball"], timeout=60) as r:
             size = 0
