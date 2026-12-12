@@ -1337,20 +1337,20 @@ class AgentTeam(SpawnAnnounceProtocol):
             self.add_task(task)
             task.status = "not started"
             
-        # Workflow edges refer to task names. Give unnamed tasks distinct
-        # names before inferring edges, keeping explicitly named routes intact.
-        if process == "workflow":
-            used_names = {task.name for task in tasks if task.name}
-            for task in tasks:
-                if not task.name:
-                    name = f"task_{task.id}"
-                    while name in used_names:
-                        name += "_"
-                    task.name = name
-                    used_names.add(name)
-
         # Set up sequential flow if needed
         if len(tasks) > 1 and (process == "sequential" or all(task.next_tasks == [] for task in tasks)):
+            # Inferred workflow edges route by name. Leave explicitly routed
+            # workflows alone so unnamed graph nodes keep their IDs and labels.
+            if process == "workflow":
+                used_names = {task.name for task in tasks if task.name}
+                for task in tasks:
+                    if not task.name:
+                        name = f"task_{task.id}"
+                        while name in used_names:
+                            name += "_"
+                        task.name = name
+                        used_names.add(name)
+
             # Only infer edges the user did not declare and stay idempotent
             # when the same Task objects are passed to another team.
             for prev, nxt in zip(tasks, tasks[1:]):
