@@ -134,6 +134,21 @@ def _human_wait_scope() -> object:
     return factory()
 
 
+# Marks "use the registry's own timeout" for a backend asked via ``backend=``.
+_REGISTRY_TIMEOUT = object()
+
+
+def _accepts_timeout(backend) -> bool:
+    """True if ``backend.request_approval_sync`` takes a ``timeout`` keyword."""
+    import inspect
+    try:
+        params = inspect.signature(backend.request_approval_sync).parameters
+    except (TypeError, ValueError):
+        return False
+    return "timeout" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 class ApprovalRegistry:
     """Per-agent approval configuration.
 
@@ -717,6 +732,7 @@ class ApprovalRegistry:
         risk_level: Optional[str] = None,
         interactive: bool = True,
         backend: Optional[object] = None,
+        backend_timeout: object = _REGISTRY_TIMEOUT,
     ) -> ApprovalDecision:
         """Synchronous approval — used by ``Agent._execute_tool_impl``.
 
@@ -743,6 +759,8 @@ class ApprovalRegistry:
 
         ``backend`` asks this backend instead of the registry's own (for
         example the agent's ``approval=`` backend). It applies to this call only.
+        ``backend_timeout`` is that backend's wait for this call (``None`` waits
+        indefinitely); left out, the registry's timeout applies.
         """
         auto_scope = auto_approve_scope or agent_name
         # Fast-path: not required (checks both global and this agent's scope)
@@ -795,14 +813,18 @@ class ApprovalRegistry:
         try:
             with _human_wait_scope():
                 # Prefer sync method if available
+                wait = self.timeout if backend_timeout is _REGISTRY_TIMEOUT else backend_timeout
                 if hasattr(backend, "request_approval_sync"):
-                    decision = backend.request_approval_sync(request)
+                    if backend_timeout is not _REGISTRY_TIMEOUT and _accepts_timeout(backend):
+                        decision = backend.request_approval_sync(request, timeout=wait)
+                    else:
+                        decision = backend.request_approval_sync(request)
                 else:
                     # Use shared utility for consistent async-to-sync bridging
                     from .utils import run_coroutine_safely
                     decision = run_coroutine_safely(
                         backend.request_approval(request),
-                        timeout=self.timeout
+                        timeout=wait
                     )
 
             # Live-authority gate: a resolution that lands after the originating
@@ -837,12 +859,13 @@ class ApprovalRegistry:
         risk_level: Optional[str] = None,
         interactive: bool = True,
         backend: Optional[object] = None,
+        backend_timeout: object = _REGISTRY_TIMEOUT,
     ) -> ApprovalDecision:
         """Asynchronous approval — used by async tool execution path.
 
         See :meth:`approve_sync` for the ``force``, ``auto_approve_scope`` and
         ``scope_id`` semantics (per-call gate, no shared-state mutation,
-        per-instance session-grant keying), and for ``interactive`` and ``backend``.
+        per-instance session-grant keying), and for ``interactive``, ``backend`` and ``backend_timeout``.
         """
         auto_scope = auto_approve_scope or agent_name
         # Fast-path: not required (checks both global and this agent's scope)
@@ -893,7 +916,8 @@ class ApprovalRegistry:
                 async with _human_wait_scope():
                     decision = await asyncio.wait_for(
                         backend.request_approval(request),
-                        timeout=self.timeout,
+                        timeout=(self.timeout if backend_timeout is _REGISTRY_TIMEOUT
+                                 else backend_timeout),
                     )
             except asyncio.TimeoutError:
                 decision = ApprovalDecision(approved=False, reason="Approval timed out")

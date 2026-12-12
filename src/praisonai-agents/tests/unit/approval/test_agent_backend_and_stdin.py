@@ -8,8 +8,9 @@ import pytest
 
 from praisonaiagents import Agent
 from praisonaiagents.approval import get_approval_registry
+from praisonaiagents.approval import backends as approval_backends
 from praisonaiagents.approval.backends import ConsoleBackend
-from praisonaiagents.approval.protocols import ApprovalDecision, ApprovalRequest
+from praisonaiagents.approval.protocols import ApprovalConfig, ApprovalDecision, ApprovalRequest
 
 
 @pytest.fixture(autouse=True)
@@ -29,6 +30,7 @@ class _Recorder:
 
     def request_approval_sync(self, request, timeout=None):
         self.requests.append(request)
+        self.timeouts = getattr(self, "timeouts", []) + [timeout]
         return ApprovalDecision(approved=self.approved, reason="recorder")
 
     async def request_approval(self, request):
@@ -54,6 +56,14 @@ async def test_async_loop_verdict_asks_the_agents_own_backend():
     assert len(backend.requests) == 1
 
 
+def test_loop_verdict_uses_the_agents_approval_timeout():
+    backend = _Recorder(True)
+    agent = Agent(name="own-timeout", instructions="x", model="gpt-4o-mini",
+                  approval=ApprovalConfig(backend=backend, timeout=5), output="silent")
+    assert agent._doom_loop_approved("get_weather", {"city": "Paris"}, _VERDICT) is True
+    assert backend.timeouts == [5]
+
+
 def test_approval_true_does_not_switch_off_the_loop_check():
     agent = Agent(name="auto", instructions="x", model="gpt-4o-mini", approval=True, output="silent")
     assert agent._doom_loop_approved("get_weather", {"city": "Paris"}, _VERDICT) is False
@@ -71,35 +81,52 @@ def test_global_backend_still_used_when_the_agent_has_none():
         registry._agent_backends.pop("global-only", None)
 
 
-def _pipe_stdin(monkeypatch, data=None):
+@pytest.fixture
+def pipe_stdin(monkeypatch):
+    """Point stdin at a pipe; yields a writer. Waits for any stalled reader to finish afterwards."""
     read_fd, write_fd = os.pipe()
-    if data is not None:
-        os.write(write_fd, data)
     stdin = os.fdopen(read_fd, "r")
     monkeypatch.setattr(sys, "stdin", stdin)
-    return write_fd
+    open_fds = [write_fd]
+    yield lambda data: os.write(write_fd, data)
+    for fd in open_fds:
+        os.close(fd)  # EOF releases a reader still blocked on the pipe
+    deadline = time.monotonic() + 5
+    while approval_backends._stdin_stalled.is_set() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    stdin.close()
 
 
 def _request():
     return ApprovalRequest(tool_name="write_file", arguments={"path": "a.txt"}, risk_level="high", agent_name="a")
 
 
-def test_console_prompt_on_a_silent_pipe_denies_after_the_wait(monkeypatch):
-    write_fd = _pipe_stdin(monkeypatch)  # open, never written to
-    try:
-        started = time.monotonic()
-        decision = ConsoleBackend().request_approval_sync(_request(), timeout=0.3)
-        assert decision.approved is False
-        assert "no terminal" in decision.reason
-        assert time.monotonic() - started < 5
-    finally:
-        os.close(write_fd)
+def test_console_prompt_on_a_silent_pipe_denies_after_the_wait(pipe_stdin):
+    started = time.monotonic()
+    decision = ConsoleBackend().request_approval_sync(_request(), timeout=0.3)
+    assert decision.approved is False
+    assert "no terminal" in decision.reason
+    assert time.monotonic() - started < 5
 
 
-def test_console_prompt_still_reads_a_piped_answer(monkeypatch):
-    write_fd = _pipe_stdin(monkeypatch, b"o\n")
-    try:
-        decision = ConsoleBackend().request_approval_sync(_request(), timeout=5)
-        assert decision.approved is True
-    finally:
-        os.close(write_fd)
+def test_later_prompts_on_a_stalled_pipe_deny_at_once(pipe_stdin):
+    ConsoleBackend().request_approval_sync(_request(), timeout=0.3)
+    started = time.monotonic()
+    decision = ConsoleBackend().request_approval_sync(_request(), timeout=30)
+    assert decision.approved is False
+    assert time.monotonic() - started < 1
+
+
+def test_a_late_answer_frees_stdin_for_the_next_prompt(pipe_stdin):
+    ConsoleBackend().request_approval_sync(_request(), timeout=0.3)
+    pipe_stdin(b"o\n")  # the expired prompt takes this line and lets go of stdin
+    deadline = time.monotonic() + 5
+    while approval_backends._stdin_stalled.is_set() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    pipe_stdin(b"o\n")
+    assert ConsoleBackend().request_approval_sync(_request(), timeout=5).approved is True
+
+
+def test_console_prompt_still_reads_a_piped_answer(pipe_stdin):
+    pipe_stdin(b"o\n")
+    assert ConsoleBackend().request_approval_sync(_request(), timeout=5).approved is True

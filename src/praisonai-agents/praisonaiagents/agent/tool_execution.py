@@ -2945,6 +2945,7 @@ class ToolExecutionMixin:
                 scope_id=getattr(self, "_approval_scope_id", None),
                 interactive=self._doom_loop_interactive(),
                 backend=self._doom_loop_backend(),
+                **self._doom_loop_backend_timeout(),
             )
             return bool(getattr(decision, "approved", False))
         except Exception as e:  # noqa: BLE001 — fail closed to the block path
@@ -3002,6 +3003,7 @@ class ToolExecutionMixin:
                 scope_id=getattr(self, "_approval_scope_id", None),
                 interactive=self._doom_loop_interactive(),
                 backend=self._doom_loop_backend(),
+                **self._doom_loop_backend_timeout(),
             )
             return bool(getattr(decision, "approved", False))
         except Exception as e:  # noqa: BLE001 — fail closed to the block path
@@ -3010,6 +3012,21 @@ class ToolExecutionMixin:
                 function_name, e,
             )
             return False
+
+    def _doom_loop_backend_timeout(self) -> dict:
+        """The agent's approval timeout for its own backend, as the tool gate uses it.
+
+        ``None`` waits indefinitely, a positive number is the wait, and ``0``
+        (the default) keeps the backend's own default. Empty when no agent
+        backend is asked, so the registry's timeout applies.
+        """
+        backend = self._doom_loop_backend()
+        if backend is None:
+            return {}
+        cfg = getattr(self, "_approval_timeout", 0)
+        if cfg is None or (isinstance(cfg, (int, float)) and cfg > 0):
+            return {"backend_timeout": cfg}
+        return {"backend_timeout": getattr(backend, "_timeout", 60)}
 
     def _doom_loop_backend(self):
         """The agent's own ``approval=`` backend for a loop verdict, if it has one.

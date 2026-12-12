@@ -27,6 +27,10 @@ _console_prompt_lock = threading.Lock()
 # Without a terminal (a pipe, a service, CI), wait this long for an answer on
 # stdin, then deny. ``echo y | script`` still answers at once.
 _OFF_TERMINAL_WAIT_SECONDS = 300.0
+# Set while an off-terminal prompt has timed out but its reader is still
+# blocked on stdin. Later prompts deny at once instead of each waiting again;
+# it clears when that reader finally gets a line or EOF.
+_stdin_stalled = threading.Event()
 
 
 def _stdin_is_terminal() -> bool:
@@ -325,6 +329,8 @@ class ConsoleBackend:
         An open pipe that never sends a line would otherwise block forever.
         Returns ``None`` when no answer arrives in time.
         """
+        if _stdin_stalled.is_set():
+            return None  # an earlier prompt is still waiting on this stdin
         wait = timeout if timeout and timeout > 0 else _OFF_TERMINAL_WAIT_SECONDS
         box: dict = {}
 
@@ -336,11 +342,16 @@ class ConsoleBackend:
             except BaseException as exc:  # noqa: BLE001 - re-raised by the caller
                 box["error"] = exc
             finally:
+                _stdin_stalled.clear()
                 _console_prompt_lock.release()
 
         reader = threading.Thread(target=_ask, name="praisonai-approval-stdin", daemon=True)
         reader.start()
         reader.join(wait)
+        if reader.is_alive():
+            _stdin_stalled.set()
+            if not reader.is_alive():  # it finished just now
+                _stdin_stalled.clear()
         if "error" in box:
             raise box["error"]
         return box.get("result")
