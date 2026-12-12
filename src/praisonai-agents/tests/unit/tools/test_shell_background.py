@@ -10,6 +10,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from praisonaiagents.approval import get_approval_registry
 from praisonaiagents.tools.shell_tools import ShellTools
 
 pytestmark = pytest.mark.skipif(platform.system() == "Windows", reason="POSIX process groups")
@@ -20,6 +21,12 @@ _PYTHON = shlex.quote(sys.executable)
 @pytest.fixture(autouse=True)
 def _auto_approve(monkeypatch):
     monkeypatch.setenv("PRAISONAI_AUTO_APPROVE", "true")
+    registry = get_approval_registry()
+    token = registry._approved_context.set(None)
+    try:
+        yield
+    finally:
+        registry._approved_context.reset(token)
 
 
 def _run(tools, command, **kwargs):
@@ -36,13 +43,16 @@ def _wait_exit(tools, process_id, timeout=10):
     raise AssertionError("background command did not exit")
 
 
-@pytest.mark.parametrize("quote", ["'", '"'])
-def test_separately_quoted_interpreter_and_script(tmp_path, monkeypatch, quote):
+@pytest.mark.parametrize(("executable", "command"), [
+    ("my python", "'./my python' 'print message.py'"),
+    ("my python", '"./my python" "print message.py"'),
+    ("O'Brien", shlex.join(["./O'Brien", "print message.py"])),
+])
+def test_separately_quoted_interpreter_and_script(tmp_path, monkeypatch, executable, command):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
-    (tmp_path / "my python").symlink_to(sys.executable)
+    (tmp_path / executable).symlink_to(sys.executable)
     (tmp_path / "print message.py").write_text("print('ready')")
-    command = f"{quote}./my python{quote} {quote}print message.py{quote}"
 
     result = ShellTools().execute_command(command)
 
