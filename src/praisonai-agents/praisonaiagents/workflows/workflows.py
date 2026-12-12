@@ -2171,15 +2171,18 @@ class AgentFlow:
             _step_cache = getattr(self, "_step_cache", None)
             _cache_key = None
             if _step_cache is not None:
-                from .step_cache import make_step_key
+                from .step_cache import _read_step_cache, _step_cache_keys
                 if step.handler:
-                    _cache_key = make_step_key(step, context.previous_result, context.input, context.variables)
+                    cache_keys = _step_cache_keys(
+                        step, context.previous_result, context.input, context.variables, linear=True
+                    )
                 else:
                     # Agent prompts and attachments consume workflow inputs,
                     # not the handler context prepared by lifecycle hooks.
-                    _cache_key = make_step_key(step, previous_output, input, all_variables)
+                    cache_keys = _step_cache_keys(step, previous_output, input, all_variables, linear=True)
+                _cache_key = cache_keys[0]
                 try:
-                    _cached = copy.deepcopy(_step_cache.get(_cache_key))
+                    _cached = _read_step_cache(_step_cache, cache_keys, step, linear=True)
                 except Exception:
                     _cached = None
                     logger.warning("Could not restore cached workflow step '%s'", step.name)
@@ -5289,10 +5292,10 @@ def _with_step_cache(cache, step, key_args, run_uncached, *, verbose=False, on_h
     """
     if cache is None:
         return run_uncached()
-    from .step_cache import make_step_key
-    key = make_step_key(step, *key_args)
+    from .step_cache import _read_step_cache, _step_cache_keys
+    keys = _step_cache_keys(step, *key_args)
     try:
-        hit = copy.deepcopy(cache.get(key))
+        hit = _read_step_cache(cache, keys, step)
     except Exception:
         hit = None
         logger.warning("Could not restore cached workflow step")
@@ -5306,7 +5309,7 @@ def _with_step_cache(cache, step, key_args, run_uncached, *, verbose=False, on_h
     result = run_uncached()
     if isinstance(result, dict) and not result.get("error"):
         try:
-            cache.set(key, copy.deepcopy(result))
+            cache.set(keys[0], copy.deepcopy(result))
         except Exception:
             logger.warning("Could not cache workflow step")
     return result
