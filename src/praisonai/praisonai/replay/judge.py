@@ -344,6 +344,9 @@ def chunk_split(
     Returns:
         List of text chunks (or dicts with metadata if include_metadata=True)
     """
+    if max_chars <= 0:
+        raise ValueError("max_chars must be positive")
+
     if not text or len(text) <= max_chars:
         if include_metadata:
             return [{"content": text, "chunk_index": 0, "total_chunks": 1}]

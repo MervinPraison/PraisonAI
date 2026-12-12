@@ -48,3 +48,10 @@ def test_list_propagates_handler_failure(monkeypatch):
     result = CliRunner().invoke(app, ["list"])
 
     assert result.exit_code == 2
+
+
+def test_judge_rejects_nonpositive_chunk_size():
+    result = CliRunner().invoke(app, ["judge", "run-test", "--chunk-size", "0"])
+
+    assert result.exit_code == 2, result.output
+    assert "--chunk-size" in result.output
