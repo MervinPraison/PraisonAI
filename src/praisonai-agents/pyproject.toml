@@ -73,7 +73,7 @@ parallel-search = [
 
 memory = [
     "chromadb>=1.0.0",
-    "litellm>=1.101.0,<1.106",  # 1.106 requires mcp>=2.2; mcp is pinned <2
+    "litellm>=1.101.0,<1.114",  # litellm imports mcp>=2 types only in its own MCP client and proxy, which PraisonAI does not use
 ]
 
 knowledge = [
@@ -94,7 +94,7 @@ graph = [
 
 # Add LLM dependencies
 llm = [
-    "litellm>=1.101.0,<1.106",  # 1.106 requires mcp>=2.2; mcp is pinned <2
+    "litellm>=1.101.0,<1.114",  # litellm imports mcp>=2 types only in its own MCP client and proxy, which PraisonAI does not use
     "pydantic>=2.10.0"
 ]
 
