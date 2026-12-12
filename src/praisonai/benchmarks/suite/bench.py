@@ -304,7 +304,7 @@ class PythonTarget:
         pip_flags = ["--disable-pip-version-check", "--no-input", "--progress-bar", "off"]
         # Baseline: an empty venv with the same pip (subtracted from install size).
         base = self.tc.make_venv(self.dir / "base-venv")
-        base_size, _ = dir_size(site_packages(base))
+        base_size, _ = dir_size(base)  # the whole environment, minus an empty one
         # A local source tree (B) is built into a wheel first, so its install is timed
         # and sized from a wheel exactly like the published release (A) is.
         built = []
@@ -348,16 +348,20 @@ class PythonTarget:
                 self.m("x_install_time_uv_uncached_s", t, unit="s", tool="uv")
                 shutil.rmtree(v, ignore_errors=True)
 
-        size, files = dir_size(site_packages(self.venv))
-        self.m("m02_install_size_bytes", size - base_size, unit="bytes", files=files)
+        size, files = dir_size(self.venv)
+        self.m("m02_install_size_bytes", size - base_size, unit="bytes", files=files,
+               note="whole virtual environment (packages, scripts, data) minus an empty venv with the same pip")
         run([self.py, "-m", "pip", "freeze", "--exclude-editable"], check=False)
         freeze = run([self.py, "-m", "pip", "freeze"]).stdout
         (self.dir / "freeze.txt").write_text(freeze)
 
-        inv = json.loads(run([self.py, HERE / "helpers" / "inventory.py", ",".join(self.spec["primary"])]).stdout)
+        inv = json.loads(run([self.py, HERE / "helpers" / "inventory.py", ",".join(self.spec["primary"]),
+                              *self.spec["install"]]).stdout)
         self.inventory = inv
         self.result["versions"] = {n: inv["versions"].get(n) for n in inv["top_level"]}
-        self.m("m01_mandatory_dependencies", len(inv["mandatory"]), names=inv["mandatory"])
+        self.m("m01_mandatory_dependencies", len(inv["mandatory"]), names=inv["mandatory"],
+               selected_extras=inv.get("selected_extras") or None,
+               with_selected_extras=inv.get("direct_requirements_with_selected_extras") or None)
         self.m("m08_transitive_dependencies", len(inv["transitive"]), names=inv["transitive"],
                total_installed=len(inv["installed"]))
         self._wheel_sizes(report)
@@ -485,7 +489,8 @@ class PythonTarget:
         for k, v in params.items():
             cmd += ["--param", f"{k}={v}"]
         t = time.perf_counter()
-        r = run(cmd, env=env_with(proxy_port=self.mock.port), timeout=timeout, check=False, cwd=cwd or self.cwd)
+        r = run(cmd, env=env_with({"BENCH_LIVE": "1"} if self.live else None, proxy_port=self.mock.port),
+                timeout=timeout, check=False, cwd=cwd or self.cwd)
         wall = time.perf_counter() - t
         if not out.exists():
             return {"status": "error", "error": f"worker exited {r.returncode} without output",
@@ -561,7 +566,7 @@ class NodeTarget(PythonTarget):
         for k, v in params.items():
             cmd += ["--param", f"{k}={v}"]
         t = time.perf_counter()
-        r = run(cmd, env=self.env(), timeout=timeout, check=False, cwd=cwd or self.cwd)
+        r = run(cmd, env=self.env(), timeout=timeout, check=False, cwd=cwd or self.cwd)  # npm targets never run live
         wall = time.perf_counter() - t
         if not out.exists():
             return {"status": "error", "error": f"node worker exited {r.returncode} without output",
@@ -1067,9 +1072,11 @@ def derive_runtime_metrics(t: PythonTarget, ref: PythonTarget | None, counter) -
         M("m04_runtime_memory_mib", mem.get("uss_mib", mem.get("rss_mib")), unit="MiB",
           metric="USS" if "uss_mib" in mem else "RSS", rss_mib=mem.get("rss_mib"), pss_mib=mem.get("pss_mib"),
           detail="steady state after warm-up of the single-task workload; includes child processes")
-        M("m12_peak_memory_mib", max(v.get("peak_rss_mib", 0) for v in per.values() if isinstance(v, dict)),
+        M("m12_peak_memory_mib", max(max(v.get("peak_rss_mib") or 0, v.get("peak_rss_sampled_incl_children_mib") or 0)
+                                     for v in per.values() if isinstance(v, dict)),
           unit="MiB", per_workload={k: v.get("peak_rss_mib") for k, v in per.items()},
-          detail="kernel peak RSS of each workload process; max across single/tool/multistep/multiagent")
+          detail="max of the kernel peak RSS and the sampled peak including child processes, "
+                 "across single/tool/multistep/multiagent")
         M("m16_api_calls_per_task", s["requests_per_successful_task"], unit="requests per successful task",
           expected={"single": 1, "tool": 2, "multistep": 3, "multiagent": 3},
           observed={k: v.get("requests_per_successful_task") for k, v in per.items()},
@@ -1223,13 +1230,13 @@ DOCKER_BASE = "python:3.12-slim"
 def _image_sizes(tag: str) -> tuple[int, int]:
     local = int(run(["docker", "image", "inspect", "-f", "{{.Size}}", tag]).stdout.strip())
     p = subprocess.Popen(["docker", "save", tag], stdout=subprocess.PIPE)
-    n = 0
-    comp = gzip.GzipFile(fileobj=_Counter(), mode="wb", compresslevel=6)
+    counter = _Counter()  # GzipFile.close() drops its fileobj, so keep our own reference
+    comp = gzip.GzipFile(fileobj=counter, mode="wb", compresslevel=6)
     while chunk := p.stdout.read(1 << 20):
         comp.write(chunk)
     comp.close()
     p.wait()
-    return local, comp.fileobj.n
+    return local, counter.n
 
 
 class _Counter:
@@ -1255,8 +1262,11 @@ def container_metrics(t: PythonTarget, work: Path, base: tuple[int, int]) -> Non
     specs = []
     for s in t.install:
         p = Path(s)
-        if p.exists():
+        if p.is_dir():
             shutil.copytree(p, ctx / p.name, ignore=shutil.ignore_patterns(".git", "__pycache__", "tests"))
+            specs.append(f"./{p.name}")
+        elif p.is_file():  # e.g. B's checkout, already built into a wheel
+            shutil.copy2(p, ctx / p.name)
             specs.append(f"./{p.name}")
         else:
             specs.append(s)

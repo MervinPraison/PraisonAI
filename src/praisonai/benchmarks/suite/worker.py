@@ -191,7 +191,13 @@ def load_adapter(path: str):
     return mod
 
 
+LIVE = os.environ.get("BENCH_LIVE") == "1"
+
+
 def ok(text) -> bool:
+    """Task success: the mock always answers "Hello world"; a real model just has to answer."""
+    if LIVE:
+        return isinstance(text, str) and bool(text.strip())
     return isinstance(text, str) and "Hello world" in text
 
 

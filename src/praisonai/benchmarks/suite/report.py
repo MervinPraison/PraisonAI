@@ -182,7 +182,7 @@ def _num(m):
     v = m.get("value")
     if isinstance(v, dict):
         try:
-            return min(float(x) for x in v.values())  # throughput: worst level
+            return min(float(x) for x in v.values())  # throughput: worst level (compare() checks each level)
         except ValueError:
             return None
     return v if isinstance(v, (int, float)) else None
@@ -233,7 +233,15 @@ def _samples(fw: dict, key: str):
         xs = [r["memory_after_warmup"].get("uss_mib", r["memory_after_warmup"].get("rss_mib")) for r in okr("single")]
         return (xs, 0) if xs else (None, 0)
     if key == "m12_peak_memory_mib":
-        xs = [r.get("peak_rss_kernel_mib") for r in okr("single") if r.get("peak_rss_kernel_mib")]
+        # Same measurements as the headline value: for each process round, the
+        # max over the four task workloads of the kernel peak and the sampled
+        # peak including child processes.
+        per = [[max(r.get("peak_rss_kernel_mib") or 0, r.get("peak_rss_sampled_mib") or 0) for r in okr(w)]
+               for w in ("single", "tool", "multistep", "multiagent") if okr(w)]
+        xs = [max(col) for col in zip(*per)] if per else []
+        return (xs, 0) if xs else (None, 0)
+    if key in ("m07_install_time_uncached_s", "m07_install_time_cached_s", "x_install_time_uv_uncached_s"):
+        xs = (m.get("runs") or {}).get("samples")
         return (xs, 0) if xs else (None, 0)
     return None, 0
 
@@ -332,6 +340,50 @@ def comparability(old: dict, new: dict) -> list[str]:
     return out
 
 
+# Rows compared: the 21 metrics plus extras that catch work moved elsewhere
+# (first task after start catches deferred imports or lazy set-up).
+COMPARED = []
+for _row in METRICS:
+    COMPARED.append(_row)
+    if _row[0] == "m05_agent_init_ms":
+        COMPARED.append(("x_first_task_cold_ms", "+", "First task after process start", "ms", True, False))
+COMPARED.append(("x_install_time_uv_uncached_s", "+", "Installation time, uncached (uv)", "s", True, False))
+
+TASK_WORKLOADS = ("first_task", "init", "single", "tool", "multistep", "multiagent", "history", "concurrent", "soak",
+                  "tokens")
+
+
+def health(b: dict, c: dict) -> list[tuple[str, str, str, str]]:
+    """Ways the candidate is broken where the baseline worked: (#, what, before, after).
+
+    Checked before any speed comparison, so a candidate that fails to install,
+    loses a workload, a metric or task success cannot pass by having fewer rows.
+    """
+    out = []
+    wb, wc = b.get("workloads") or {}, c.get("workloads") or {}
+    okn = lambda wl, name: sum(1 for r in wl.get(name, []) if r.get("status") == "ok")  # noqa: E731
+    for name in TASK_WORKLOADS:
+        if okn(wb, name) and not okn(wc, name):
+            out.append(("", f"Workload `{name}` no longer runs", f"{okn(wb, name)} ok", "0 ok"))
+    sb = ((b.get("metrics") or {}).get("m16_api_calls_per_task") or {}).get("success_rate") or {}
+    sc = ((c.get("metrics") or {}).get("m16_api_calls_per_task") or {}).get("success_rate") or {}
+    for name, x in sb.items():
+        y = sc.get(name)
+        if x is not None and y is not None and y < x:
+            out.append(("16", f"Task success rate, {name}", f"{x:.1%}", f"{y:.1%}"))
+    tb = ((b.get("metrics") or {}).get("m14_throughput_tasks_per_s") or {}).get("failures") or {}
+    tc = ((c.get("metrics") or {}).get("m14_throughput_tasks_per_s") or {}).get("failures") or {}
+    for lvl, x in tb.items():
+        if (tc.get(lvl) or 0) > (x or 0):
+            out.append(("14", f"Failed tasks at concurrency {lvl}", str(x), str(tc.get(lvl))))
+    for key, num, name, *_ in COMPARED:
+        mb, mc = (b.get("metrics") or {}).get(key), (c.get("metrics") or {}).get(key)
+        if mb and mb.get("value") is not None and (not mc or mc.get("value") is None):
+            out.append((str(num), f"{name}: no longer measured", "measured",
+                        ((mc or {}).get("status") or "missing")[:40]))
+    return out
+
+
 def compare(old: dict, new: dict, threshold: float, base_id=None, cand_id=None, min_effect: float = 3.0) -> tuple[str, bool]:
     """Before/after comparison with significance tests and a noise floor.
 
@@ -362,10 +414,34 @@ def compare(old: dict, new: dict, threshold: float, base_id=None, cand_id=None, 
     flagged = False
     counts = {"improved": 0, "REGRESSED": 0, "unchanged": 0, "inconclusive": 0}
     for bid, b, cid, c in pairs:
-        if not b or not c:
+        label = cid if bid == cid else f"{bid} → {cid}"
+        if not b:
+            L.append(f"| {label} | | Baseline target not in the baseline run | – | – | | | | | not compared |")
+            counts["inconclusive"] += 1
             continue
-        for key, num, name, unit, lower, determ in METRICS:
-            x, y = _num(b["metrics"].get(key)), _num(c["metrics"].get(key))
+        if not c:
+            L.append(f"| {label} | | Target missing from the candidate run | present | missing | | | | | REGRESSED |")
+            counts["REGRESSED"] += 1
+            flagged = True
+            continue
+        for num, what, before, after in health(b, c):
+            L.append(f"| {label} | {num} | {what} | {before} | {after} | | | | | REGRESSED |")
+            counts["REGRESSED"] += 1
+            flagged = True
+        rows = []
+        for key, num, name, unit, lower, determ in COMPARED:
+            if key == "m14_throughput_tasks_per_s":
+                # One row per concurrency level, so a slowdown at any level shows.
+                vb = (b["metrics"].get(key) or {}).get("value") or {}
+                vc = (c["metrics"].get(key) or {}).get("value") or {}
+                if isinstance(vb, dict) and isinstance(vc, dict):
+                    for lvl in vb:
+                        if lvl in vc:
+                            rows.append((key, num, f"{name} @ {lvl}", unit, lower, determ,
+                                         float(vb[lvl]), float(vc[lvl])))
+                continue
+            rows.append((key, num, name, unit, lower, determ, _num(b["metrics"].get(key)), _num(c["metrics"].get(key))))
+        for key, num, name, unit, lower, determ, x, y in rows:
             if x is None or y is None:
                 continue
             change = (0.0 if y == 0 else float("inf")) if x == 0 else 100 * (y - x) / abs(x)
@@ -405,12 +481,13 @@ def compare(old: dict, new: dict, threshold: float, base_id=None, cand_id=None, 
                 counts["inconclusive"] += 1
             else:
                 counts["unchanged"] += 1
-            label = cid if bid == cid else f"{bid} → {cid}"
             L.append(f"| {label} | {num} | {name} | {_fmt(x, unit)} | {_fmt(y, unit)} | {change:+.1f}% | {ci} | {p} | "
                      f"{noise} | {verdict} |")
     head = (f"**{counts['improved']} improved, {counts['REGRESSED']} regressed, {counts['unchanged']} unchanged, "
             f"{counts['inconclusive']} inconclusive.** Timing and memory verdicts need p < {ALPHA} and a change "
-            "larger than the noise floor; `?` marks metrics without raw samples, judged by threshold only.\n")
+            "larger than the noise floor; `?` marks metrics without raw samples, judged by threshold only. "
+            "A workload, metric, target or task success that the baseline had and the candidate lost counts "
+            "as a regression.\n")
     return head + "\n" + "\n".join(L) + "\n", flagged
 
 
