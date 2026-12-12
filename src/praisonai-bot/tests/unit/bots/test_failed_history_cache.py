@@ -125,7 +125,11 @@ async def test_pending_rewrite_cannot_replace_another_writers_turn(tmp_path, mon
 
 
 @pytest.mark.asyncio
-async def test_pending_rewrite_retries_when_durable_history_is_unchanged(tmp_path, monkeypatch):
+@pytest.mark.parametrize("operation", ["passive", "chat", "seed"])
+@pytest.mark.parametrize("changed", [False, True])
+async def test_pending_rewrite_checks_the_original_durable_history(
+    tmp_path, monkeypatch, operation, changed,
+):
     store = DefaultSessionStore(session_dir=str(tmp_path))
     manager = BotSessionManager(store=store, platform="test", max_history=3)
     key = manager._session_key("user")
@@ -134,8 +138,29 @@ async def test_pending_rewrite_retries_when_durable_history_is_unchanged(tmp_pat
 
     with monkeypatch.context() as failed:
         failed.setattr(store, "_atomic_write_json", lambda *args: False)
-        assert manager.record_passive("user", "pending")
+        if operation == "passive":
+            assert manager.record_passive("user", "pending")
+        elif operation == "chat":
+            agent = MagicMock()
+            agent.chat_history = []
+
+            def chat(prompt):
+                agent.chat_history.append({"role": "user", "content": prompt})
+                return "answer"
+
+            agent.chat.side_effect = chat
+            assert await manager.chat(agent, "user", "pending") == "answer"
+        else:
+            manager.seed_history("user", [{"role": "user", "content": "pending"}])
     assert not manager.warm_sessions()[0].flushed
+    if changed:
+        another_writer = DefaultSessionStore(session_dir=str(tmp_path))
+        assert another_writer.add_user_message(key, "later turn")
+        with pytest.raises(OSError, match="changed"):
+            await manager._append_delivered_exchange("user", "question", "reply")
+        assert another_writer.get_chat_history(key)[-1]["content"] == "later turn"
+        assert manager._histories["user"][-1]["content"] == "pending"
+        return
     await manager._append_delivered_exchange("user", "question", "reply")
     assert manager.warm_sessions()[0].flushed
     assert [m["content"] for m in store.get_chat_history(key)] == ["pending", "question", "reply"]

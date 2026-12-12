@@ -269,8 +269,8 @@ class BotSessionManager:
         # failed/partial persist leaves the key absent and the memory-pressure
         # sweep never evicts the only current copy (would lose data).
         self._flushed: set[str] = set()
-        # Remember the durable snapshot behind a local transcript rewrite.
-        self._rewrite_bases: Dict[str, bytes] = {}
+        # Keep the durable revision and whether its view included routing metadata.
+        self._rewrite_bases: Dict[str, tuple[bytes, bool]] = {}
         # N4: optional inbound DLQ — when set, failed agent.chat() calls
         # are persisted for later replay. Default ``None`` preserves
         # legacy behaviour (exception bubbles up untouched).
@@ -870,7 +870,7 @@ class BotSessionManager:
         except Exception as e:
             logger.debug("SESSION_END emit error (non-fatal): %s", e)
 
-    def _read_store_history(self, key: str) -> List[Dict[str, Any]]:
+    def _read_store_history(self, key: str, *, include_routing: bool = True) -> List[Dict[str, Any]]:
         store = self._store
 
         from praisonaiagents.session.encrypted_store import EncryptedSessionStore
@@ -906,22 +906,31 @@ class BotSessionManager:
             session = store.get_session(key)
 
         history = session.get_chat_history()
+        if not include_routing:
+            return history
         for row, message in zip(history, session.messages):
             metadata = message.metadata or {}
             if "room_routing" in metadata:
                 row["metadata"] = {"room_routing": metadata["room_routing"]}
         return history
 
+    @staticmethod
+    def _history_revision(history: List[Dict[str, Any]]) -> bytes:
+        return hashlib.sha256(json.dumps(history, sort_keys=True, default=str).encode()).digest()
+
     def _read_rewrite_history(self, storage_key: str) -> List[Dict[str, Any]]:
-        history = self._read_store_history(self._persist_key(storage_key))
+        pending = storage_key in self._histories and storage_key not in self._flushed
+        base = self._rewrite_bases.get(storage_key) if pending else None
+        include_routing = base[1] if base else True
+        history = self._read_store_history(self._persist_key(storage_key), include_routing=include_routing)
         if history is None:
             raise OSError("Session store did not return history")
-        revision = hashlib.sha256(json.dumps(history, sort_keys=True, default=str).encode()).digest()
-        if storage_key in self._histories and storage_key not in self._flushed:
-            if self._rewrite_bases.get(storage_key) != revision:
+        revision = self._history_revision(history)
+        if pending:
+            if base is None or base[0] != revision:
                 raise OSError("Stored session history changed while a local write was pending")
             return list(self._histories[storage_key])
-        self._rewrite_bases[storage_key] = revision
+        self._rewrite_bases[storage_key] = (revision, True)
         return list(history)
 
     def _load_history(
@@ -954,6 +963,7 @@ class BotSessionManager:
             try:
                 history = self._store.get_chat_history(key)
                 if history is not None:
+                    self._rewrite_bases[storage_key] = (self._history_revision(history), False)
                     return list(history)
             except Exception as e:
                 logger.warning("Failed to load session from store: %s", e)
@@ -2649,6 +2659,12 @@ class BotSessionManager:
             key = self._persist_key(storage_key)
             self._flushed.discard(storage_key)
             try:
+                durable = self._read_store_history(key)
+                if durable is not None:
+                    self._rewrite_bases[storage_key] = (self._history_revision(durable), True)
+            except Exception as e:
+                logger.debug("Could not read a baseline before seeding session: %s", e)
+            try:
                 if hasattr(self._store, "set_chat_history"):
                     saved = self._store.set_chat_history(key, history) is not False
                 else:
@@ -2667,6 +2683,7 @@ class BotSessionManager:
             else:
                 if saved:
                     self._flushed.add(storage_key)
+                    self._rewrite_bases.pop(storage_key, None)
                 else:
                     logger.warning("seed_history store write returned False")
         self._last_active[storage_key] = time.monotonic()
