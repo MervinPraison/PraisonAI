@@ -62,6 +62,25 @@ def test_progress_is_not_projected():
         assert not guard.check("read_file", ARGS).should_block()
 
 
+def test_parallel_writes_only_project_matching_arguments():
+    guard = LoopGuard()
+    first = {"row": 0}
+    guard.record("add_row", first, True, result="ok")
+    pending = [{"row": row} for row in range(1, guard.config.no_progress_halt + 1)]
+    for args in pending:
+        assert not guard.check("add_row", args).should_block()
+
+    for _ in range(guard.config.no_progress_halt - 1):
+        assert not guard.check("add_row", first).should_block()
+    assert guard.check("add_row", first).code == "no_progress_halt"
+    assert not guard.check("add_row", {"row": -1}).should_block()
+
+    guard.record("add_row", pending[-1], True, result="ok")
+    for _ in range(guard.config.no_progress_halt - 1):
+        assert not guard.check("add_row", pending[-1]).should_block()
+    assert guard.check("add_row", pending[-1]).code == "no_progress_halt"
+
+
 def test_record_releases_reservation_and_reset_clears():
     guard = LoopGuard()
     guard.check("read_file", ARGS)

@@ -7,6 +7,8 @@ poll a changing status (e.g. IN_PROGRESS -> COMPLETE) must NOT be halted by the
 halts.
 """
 
+import pytest
+
 from praisonaiagents.escalation.loop_guard import (
     LoopGuard,
     LoopGuardConfig,
@@ -109,6 +111,81 @@ def test_distinct_tools_same_value_not_halted():
             break
 
     assert decision is None
+
+
+def test_mutating_tool_distinct_args_constant_result_not_halted():
+    """Inserting distinct rows that each return "ok" is progress (#7537)."""
+    guard = LoopGuard(LoopGuardConfig())
+    guard.reset_turn()
+
+    for n in range(12):
+        args = {"row": f"row-{n}"}
+        pre = guard.check("add_row", args, is_pre_execution=True)
+        assert pre.action != GuardAction.HALT, pre.message
+        guard.record("add_row", args, True, result="ok")
+
+
+def test_mutating_tool_identical_args_still_halt():
+    """The same write repeated with the same arguments is still a loop."""
+    guard = LoopGuard(LoopGuardConfig())
+    guard.reset_turn()
+
+    halted = False
+    for _ in range(12):
+        args = {"row": "same"}
+        if guard.check("add_row", args, is_pre_execution=True).action == GuardAction.HALT:
+            halted = True
+            break
+        guard.record("add_row", args, True, result="ok")
+
+    assert halted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("acknowledgement", ["ok", None])
+async def test_agent_execute_tool_distinct_writes_complete(
+    tmp_path, monkeypatch, use_async, acknowledgement,
+):
+    """Through the Agent entry point, 12 distinct writes all run."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    from praisonaiagents import Agent
+
+    store = {}
+
+    def add_row(row: str) -> str | None:
+        """Insert a row."""
+        store[row] = 1
+        return acknowledgement
+
+    agent = Agent(name="a", instructions="x", tools=[add_row])
+    guard = agent._ensure_loop_guard()
+    guard.reset_turn()
+    for n in range(12):
+        args = {"row": f"row-{n}"}
+        if use_async:
+            await agent.execute_tool_async("add_row", args)
+        else:
+            agent.execute_tool("add_row", args)
+
+    assert len(store) == 12
+    assert all(action.success for action in guard.detector._actions)
+
+
+def test_failed_writes_with_distinct_args_still_halt():
+    guard = LoopGuard(LoopGuardConfig())
+    guard.reset_turn()
+    failed = {"error": "Storage unavailable"}
+
+    for n in range(guard.config.no_progress_halt):
+        args = {"row": f"row-{n}"}
+        guard.record("add_row", args, False, result=failed)
+
+    decision = guard.check("add_row", args, is_pre_execution=False)
+    assert decision.action == GuardAction.HALT
+    assert decision.code == "no_progress_halt"
 
 
 def test_mark_progress_resets_streak():

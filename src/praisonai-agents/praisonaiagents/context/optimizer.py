@@ -153,13 +153,20 @@ class SlidingWindowOptimizer(BaseOptimizer):
         # Add messages from end until target reached
         non_system = [m for m in messages if m.get("role") != "system"]
         
+        kept_any = False
         for msg in reversed(non_system):
             test_result = result + [msg]
             if estimate_messages_tokens(test_result) <= target_tokens:
                 result.insert(len([m for m in result if m.get("role") == "system"]), msg)
+                kept_any = True
             else:
                 break
-        
+
+        # Never return an empty tail: an oversized newest message (e.g. the
+        # user's current prompt) is kept rather than silently dropped.
+        if not kept_any and non_system:
+            result.append(non_system[-1])
+
         # Ensure order (skip a leading orphaned tool result in the tail).
         system_msgs = [m for m in result if m.get("role") == "system"]
         other_msgs = _skip_leading_tool_messages(

@@ -296,6 +296,11 @@ class ContextManager:
         
         # Budget allocation
         self._budget = self._budgeter.allocate()
+        # The fixed segment budgets total ~27k tokens, so the dynamic history
+        # remainder is 0 for small-window models. Floor it at history_ratio.
+        history_floor = int(self._budget.usable * self.config.history_ratio)
+        if self._budget.history_budget < history_floor:
+            self._budget.history = history_floor
         self._ledger.set_budget(self._budget)
         
         # Optimization history
@@ -460,7 +465,21 @@ class ContextManager:
         
         # Try optimization
         optimized, result = optimizer.optimize(messages, target_tokens, self._ledger.get_ledger())
-        
+
+        # Invariant: never send a request without the current user prompt.
+        last_user = next((m for m in reversed(messages) if m.get("role") == "user"), None)
+        if last_user is not None and not any(
+            m.get("role") == "user" and m.get("content") == last_user.get("content")
+            for m in optimized
+        ):
+            self._add_history_event(
+                OptimizationEventType.REVERT,
+                tokens_before=result.optimized_tokens,
+                tokens_after=original_tokens,
+                details={"reason": "dropped_latest_user_message"},
+            )
+            return messages, None
+
         # Benefit check
         min_gain = self.config.compression_min_gain_pct / 100.0
         actual_gain = (original_tokens - result.optimized_tokens) / original_tokens if original_tokens > 0 else 0
@@ -508,22 +527,29 @@ class ContextManager:
         Remove duplicate content from messages.
         
         Detects and removes messages with identical content hashes,
-        keeping only the first occurrence. Preserves message order.
+        keeping only the most recent occurrence. Preserves message order.
+        The latest user message is never removed.
         Uses session-level cache for cross-agent deduplication if available.
-        
+
         Args:
             messages: List of messages to deduplicate
-            
+
         Returns:
             Deduplicated list of messages
         """
         if not messages:
             return messages
-        
+
         seen_hashes: set = set()
         result: List[Dict[str, Any]] = []
-        
-        for msg in messages:
+        last_user_idx = next(
+            (i for i in range(len(messages) - 1, -1, -1) if messages[i].get("role") == "user"),
+            -1,
+        )
+
+        # Walk newest-to-oldest so the latest occurrence is the one kept.
+        for idx in range(len(messages) - 1, -1, -1):
+            msg = messages[idx]
             role = msg.get("role", "")
             content = msg.get("content", "")
             
@@ -539,10 +565,20 @@ class ContextManager:
             
             # For user/assistant content, check for duplicates
             if isinstance(content, str) and len(content) > 100:
-                # Hash the content (first 2000 chars to avoid hashing huge content)
-                content_key = content[:2000]
-                content_hash = hashlib.sha256(content_key.encode()).hexdigest()[:16]
-                
+                # Hash the whole content: a shared prefix is not a duplicate.
+                content_hash = hashlib.sha256(content.encode()).hexdigest()[:16]
+
+                # The current prompt is always kept.
+                if idx == last_user_idx:
+                    if self._session_cache:
+                        # Register for cross-agent dedup, but never skip it here.
+                        self._session_cache.check_and_add(
+                            content_hash, self.agent_name, estimate_message_tokens(msg)
+                        )
+                    seen_hashes.add(content_hash)
+                    result.append(msg)
+                    continue
+
                 # Check local seen hashes first
                 if content_hash in seen_hashes:
                     logger.debug(f"[Context] Dedup: skipping local duplicate (hash={content_hash[:8]}, agent={self.agent_name})")
@@ -557,9 +593,10 @@ class ContextManager:
                         continue
                 
                 seen_hashes.add(content_hash)
-            
+
             result.append(msg)
-        
+
+        result.reverse()
         return result
     
     def _take_snapshot(
@@ -846,6 +883,7 @@ class ContextManager:
         # Separate system and non-system messages
         system_msgs = [m for m in messages if m.get("role") == "system"]
         other_msgs = [m for m in messages if m.get("role") != "system"]
+        latest_user = next((m for m in reversed(other_msgs) if m.get("role") == "user"), None)
         
         # Keep system messages (they're usually small)
         result = list(system_msgs)
@@ -854,22 +892,28 @@ class ContextManager:
         
         if remaining_budget <= 0:
             # Even system messages exceed budget - truncate system content
-            for msg in result:
+            for index, msg in enumerate(result):
                 if isinstance(msg.get("content"), str) and len(msg["content"]) > 500:
                     content = msg["content"]
                     tail_size = min(50, len(content) // 10)
-                    msg["content"] = f"{content[:450]}\n...[{len(content):,} chars, showing first/last portions]...\n{content[-tail_size:] if tail_size > 0 else ''}"
-            return result
+                    shortened = (
+                        f"{content[:450]}\n...[{len(content):,} chars, showing first/last portions]...\n"
+                        f"{content[-tail_size:]}"
+                    )
+                    result[index] = {**msg, "content": shortened}
+            remaining_budget = target_tokens - estimate_messages_tokens(result)
         
         # Keep most recent messages that fit
         kept_msgs = []
         tokens_used = 0
+        kept_latest_user = latest_user is None
         
         for msg in reversed(other_msgs):
             msg_tokens = estimate_message_tokens(msg)
             if tokens_used + msg_tokens <= remaining_budget:
                 kept_msgs.insert(0, msg)
                 tokens_used += msg_tokens
+                kept_latest_user |= msg is latest_user
             else:
                 # Try to fit a truncated version
                 if msg.get("role") == "user" and isinstance(msg.get("content"), str):
@@ -882,8 +926,14 @@ class ContextManager:
                         tail_size = min(max_chars // 10, 100)
                         truncated_msg["content"] = f"{content[:max_chars - tail_size]}\n...[{len(content):,} chars, showing first/last portions]...\n{content[-tail_size:] if tail_size > 0 else ''}"
                         kept_msgs.insert(0, truncated_msg)
+                        kept_latest_user |= msg is latest_user
                 break
         
+        # Keep the current request if the system prompt or a recent tool turn
+        # consumed the history budget.
+        if not kept_latest_user:
+            kept_msgs = [latest_user]
+
         # The budget cut can leave a tool result without its tool_calls message.
         result.extend(_skip_leading_tool_messages(kept_msgs))
         
