@@ -66,13 +66,16 @@ class EvalSuiteResult:
         }
     
     def to_dict(self) -> Dict[str, Any]:
-        """Convert result to dictionary."""
+        """Export the suite using each evaluator result's own dictionary format."""
         return {
             "suite_name": self.suite_name,
             "start_time": self.start_time,
             "end_time": self.end_time,
             "duration": self.duration,
-            "evaluator_results": self.evaluator_results,
+            "evaluator_results": {
+                name: result.to_dict() if callable(getattr(result, "to_dict", None)) else result
+                for name, result in self.evaluator_results.items()
+            },
             "overall_score": self.overall_score,
             "success": self.success,
             "errors": self.errors,
