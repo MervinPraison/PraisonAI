@@ -17,7 +17,6 @@ import glob as _glob
 import logging
 import os
 import platform
-import re
 import stat as _stat
 import subprocess
 from datetime import datetime
@@ -885,18 +884,6 @@ def append_workspace_instructions(
     return f"{prompt}\n\n{block}" if prompt else block
 
 
-_last_generated_workspace_block: Optional[str] = None
-
-
-def _without_workspace_block(prompt: str, block: Optional[str]) -> str:
-    """Remove the exact block an earlier in-process invocation appended."""
-    if not block:
-        return prompt
-    if prompt.endswith(block):
-        return prompt[: -len(block)].rstrip()
-    return prompt
-
-
 def export_workspace_instructions(
     prompt: Optional[str],
     workspace_instructions: bool = False,
@@ -913,51 +900,30 @@ def export_workspace_instructions(
     off). Only :data:`APPEND_SYSTEM_PROMPT_ENV` is written, the same variable
     ``--append-system-prompt`` uses, so every construction path picks it up.
     """
-    # The env var outlives one `run_main` call in an in-process host. Remove only
-    # the exact block this module appended last time: a user prompt that happens
-    # to contain a literal <workspace> element is their text, not ours.
-    global _last_generated_workspace_block
-    enabled, _ = resolve_workspace_instruction_flags(workspace_instructions, git_status)
-    if not enabled:
-        if prompt:
-            os.environ[APPEND_SYSTEM_PROMPT_ENV] = prompt
-        else:
-            os.environ.pop(APPEND_SYSTEM_PROMPT_ENV, None)
-        _last_generated_workspace_block = None
-        return prompt
-    cleaned = _without_workspace_block(prompt, _last_generated_workspace_block) if prompt else prompt
     merged = append_workspace_instructions(
-        cleaned,
-        workspace_instructions,
-        git_status,
-        cwd=cwd,
-        now=now,
-        system=system,
-        machine=machine,
+        prompt, workspace_instructions, git_status, cwd=cwd,
+        now=now, system=system, machine=machine,
     )
-    block = workspace_instructions_block(workspace_instructions, git_status, cwd=cwd, now=now, system=system, machine=machine)
-    _last_generated_workspace_block = block or None
     if merged:
         os.environ[APPEND_SYSTEM_PROMPT_ENV] = merged
-    elif cleaned is None or cleaned == "":
+    else:
         os.environ.pop(APPEND_SYSTEM_PROMPT_ENV, None)
-    elif prompt is not None:
-        os.environ[APPEND_SYSTEM_PROMPT_ENV] = cleaned
     return merged
 
 
-def refresh_workspace_instructions_for_cwd(cwd: str) -> None:
-    """Rebuild the generated block for a directory selected after export.
-
-    Worktree isolation chdirs after the CLI has already exported the prompt;
-    this replaces only the block this module generated, leaving user text alone.
-    """
-    global _last_generated_workspace_block
-    enabled, include_git = resolve_workspace_instruction_flags()
+def scope_workspace_prompt(ctx, prompt, workspace_instructions, git_status, *, cwd=None):
+    """Limit generated facts to the current Click invocation, including error exits."""
+    enabled, include_git = resolve_workspace_instruction_flags(workspace_instructions, git_status)
     if not enabled:
-        return
-    prompt = os.environ.get(APPEND_SYSTEM_PROMPT_ENV) or ""
-    base = _without_workspace_block(prompt, _last_generated_workspace_block)
-    block = build_workspace_instructions_block(cwd=cwd, include_git=include_git)
-    _last_generated_workspace_block = block
-    os.environ[APPEND_SYSTEM_PROMPT_ENV] = f"{base}\n\n{block}" if base else block
+        return prompt
+
+    previous = os.environ.get(APPEND_SYSTEM_PROMPT_ENV)
+
+    def restore():
+        if previous is None:
+            os.environ.pop(APPEND_SYSTEM_PROMPT_ENV, None)
+        else:
+            os.environ[APPEND_SYSTEM_PROMPT_ENV] = previous
+
+    ctx.call_on_close(restore)
+    return export_workspace_instructions(prompt, enabled, include_git, cwd=cwd)

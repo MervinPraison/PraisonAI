@@ -198,9 +198,9 @@ def chat_main(
 
     # Opt-in workspace facts ride the same invocation-scoped append channel the
     # core Agent already reads, so no execution branch or tool selection moves.
-    from ...integration.context_files import export_workspace_instructions
-    resolved_append_prompt = export_workspace_instructions(
-        resolved_append_prompt,
+    from ...integration.context_files import scope_workspace_prompt
+    scope_workspace_prompt(
+        ctx, resolved_append_prompt,
         workspace_instructions,
         git_status,
         cwd=workspace or os.environ.get("PRAISONAI_WORKSPACE") or os.getcwd(),

@@ -18,7 +18,11 @@ WHEN = datetime(2026, 12, 9, 10, 30)
 
 
 @pytest.fixture(autouse=True)
-def _clear_env(monkeypatch):
+def _clear_env(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv(context_files.APPEND_SYSTEM_PROMPT_ENV, raising=False)
+    monkeypatch.setenv(context_files.APPEND_SYSTEM_PROMPT_ENV, "")
     monkeypatch.delenv(context_files.WORKSPACE_INSTRUCTIONS_ENV, raising=False)
     monkeypatch.delenv(context_files.GIT_STATUS_ENV, raising=False)
 
@@ -163,3 +167,41 @@ def test_git_output_survives_undecodable_text(monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", fail)
     assert context_files._git_output("/work", ["status"]) is None
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_run_uses_selected_worktree_once_and_restores_prompt(tmp_path, monkeypatch, fail):
+    from contextlib import contextmanager
+    from typer.testing import CliRunner
+    from praisonai_code.cli.commands import run
+
+    selected = tmp_path / "isolated"
+    selected.mkdir()
+    seen = []
+    lookups = []
+    monkeypatch.setenv(context_files.APPEND_SYSTEM_PROMPT_ENV, "caller text")
+    monkeypatch.setattr(context_files, "_git_summary", lambda cwd: lookups.append(cwd) or "main")
+    monkeypatch.setattr("praisonai_code.llm.credentials.ensure_configured_or_onboard",
+                        lambda *args, **kwargs: "gpt-4o-mini")
+
+    @contextmanager
+    def isolate(enabled, name, **kwargs):
+        assert enabled
+        with monkeypatch.context() as patch:
+            patch.chdir(selected)
+            yield str(selected)
+
+    def capture(*args, **kwargs):
+        seen.append((kwargs["append_system_prompt"], os.environ[context_files.APPEND_SYSTEM_PROMPT_ENV]))
+        if fail:
+            raise RuntimeError("test failure")
+
+    monkeypatch.setattr(run, "_worktree_isolation", isolate)
+    monkeypatch.setattr(run, "_run_prompt", capture)
+    result = CliRunner().invoke(run.app, ["--worktree", "--git-status", "--model", "gpt-4o-mini", "test"])
+    assert bool(result.exit_code) == fail, result.exception
+    assert len(seen) == 1
+    prompt, exported = seen[0]
+    assert prompt == exported
+    assert f"Working directory: {selected}" in prompt
+    assert lookups == [str(selected)]
+    assert os.environ[context_files.APPEND_SYSTEM_PROMPT_ENV] == "caller text"

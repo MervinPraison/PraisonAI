@@ -1421,11 +1421,6 @@ def _worktree_isolation(enabled: bool, name: str, *, keep: bool = False):
     if not output.is_json_mode:
         output.print_info(f"Isolated run on branch '{branch}' ({path})")
     os.chdir(path)
-    # The workspace block was exported before this chdir; rebuild it for the
-    # selected worktree so it reports that directory and its Git state.
-    from ...integration.context_files import refresh_workspace_instructions_for_cwd
-
-    refresh_workspace_instructions_for_cwd(path)
     try:
         yield path
     finally:
@@ -1633,12 +1628,14 @@ def run_main(
     from ..utils.append_prompt import apply_append_system_prompt
     resolved_append_prompt = apply_append_system_prompt(append_system_prompt)
 
-    # Opt-in workspace facts ride the same invocation-scoped append channel every
-    # agent-construction path already reads, so no branch or tool selection moves.
-    from ...integration.context_files import export_workspace_instructions
-    resolved_append_prompt = export_workspace_instructions(
-        resolved_append_prompt, workspace_instructions, git_status
-    )
+    from ...integration.context_files import scope_workspace_prompt
+
+    def workspace_prompt():
+        return scope_workspace_prompt(ctx, resolved_append_prompt, workspace_instructions, git_status)
+
+    # With isolation the effective directory is known only inside the worktree.
+    if not worktree:
+        resolved_append_prompt = workspace_prompt()
 
     # Merge config-declared instruction sources (layered global→project) with
     # repeatable ``--instructions`` flags so both the prompt and profiled run
@@ -2181,6 +2178,8 @@ def run_main(
     if is_file:
         def run_yaml(file_path, **kwargs):
             with _worktree_isolation(worktree, target, keep=keep):
+                if worktree:
+                    workspace_prompt()
                 file_permissions = _parse_permissions(allow, deny, permissions, permission_default)
                 _, _, file_permissions, _ = _apply_config_defaults(None, None, file_permissions)
                 return _run_from_file(file_path, permissions_config=file_permissions, **kwargs)
@@ -2209,6 +2208,8 @@ def run_main(
         return
 
     with _worktree_isolation(worktree, target, keep=keep):
+        if worktree:
+            resolved_append_prompt = workspace_prompt()
         # Run as prompt
         permissions_config = _parse_permissions(allow, deny, permissions, permission_default)
         mcp_command, mcp_env, permissions_config, mcp_servers = _apply_config_defaults(
