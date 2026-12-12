@@ -25,9 +25,10 @@ def _isolated(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def endpoint():
+def endpoint(request):
     """A loopback OpenAI-compatible endpoint that records each request."""
     seen = []
+    tool_followup = getattr(request, "param", None) == "tool-followup"
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -37,9 +38,19 @@ def endpoint():
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             seen.append({"path": self.path, "auth": self.headers.get("Authorization"), "body": body})
             msg = {"role": "assistant", "content": "Hello from the endpoint"}
+            if tool_followup and len(seen) == 1:
+                msg = {"role": "assistant", "tool_calls": [{
+                    "index": 0, "id": "t1", "type": "function",
+                    "function": {"name": "read_status", "arguments": "{}"},
+                }]}
+            elif tool_followup and len(seen) == 2:
+                self.send_response(429)
+                self.send_header("Retry-After", "0.01")
+                self.end_headers()
+                return
             if body.get("stream"):
                 chunk = {"id": "c", "object": "chat.completion.chunk", "created": 0, "model": body["model"],
-                         "choices": [{"index": 0, "delta": msg, "finish_reason": "stop"}]}
+                         "choices": [{"index": 0, "delta": msg, "finish_reason": "tool_calls" if "tool_calls" in msg else "stop"}]}
                 data = f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode()
                 ctype = "text/event-stream"
             else:
@@ -181,3 +192,30 @@ def test_auth_profiles_keep_explicit_endpoint(monkeypatch):
     for instance in (agent, agent.clone_for_channel()):
         assert instance._using_custom_llm is True
         assert instance._llm_init_params["base_url"] == url
+
+
+@pytest.mark.parametrize("endpoint", ["tool-followup"], indirect=True)
+@pytest.mark.parametrize("retry", [False, {"max_retries": 1}])
+def test_stream_retries_followup_without_replaying_tool(monkeypatch, endpoint, retry):
+    url, seen = endpoint
+    monkeypatch.setitem(sys.modules, "litellm", None)
+    calls = []
+
+    def read_status() -> str:
+        """Read current status."""
+        calls.append(1)
+        return "ready"
+
+    agent = Agent(instructions="x", model="my-model", base_url=url, api_key="k",
+                  tools=[read_status], retry=retry, output="silent")
+    if retry:
+        assert "".join(agent.start("check status", stream=True)) == "Hello from the endpoint"
+        assert len(seen) == 3
+        assert seen[1]["body"]["messages"] == seen[2]["body"]["messages"]
+    else:
+        from openai import RateLimitError
+
+        with pytest.raises(RateLimitError):
+            list(agent.start("check status", stream=True))
+        assert len(seen) == 2
+    assert len(calls) == 1

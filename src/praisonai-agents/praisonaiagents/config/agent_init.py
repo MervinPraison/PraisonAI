@@ -1097,6 +1097,7 @@ def resolve_agent_llm_init_params(
     ``max_iter`` added; with ``base_url=`` an explicit ``api_key`` replaces the
     dict's own, without it the dict's own wins; ``retry=`` never overrides a
     dict's ``max_retries``. *default_model* is called only when no model is named.
+    *has_failover* keeps profile rotation on the LLM route for explicit endpoints.
     """
     retry = {'max_retries': options['max_retries']} if 'max_retries' in options else {}
 

@@ -7164,9 +7164,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             _open_llm_call = (_stream_trace, _followup_started)
                             _followup_usage = None
                             _next_stream_calls = _StreamToolCalls()
-                            for followup_chunk in self._openai_client.sync_client.chat.completions.create(
-                                **followup_args
-                            ):
+                            # Once tools ran we cannot replay the turn through chat().
+                            # Retry just the follow-up request, keeping the shared client unchanged.
+                            followup_client = self._openai_client.sync_client
+                            if self._openai_base_url and (retries := self._llm_option_kwargs.get("max_retries")):
+                                followup_client = followup_client.with_options(max_retries=retries)
+                            for followup_chunk in followup_client.chat.completions.create(**followup_args):
                                 if getattr(followup_chunk, "usage", None):
                                     _followup_usage = followup_chunk
                                 if not followup_chunk.choices:
