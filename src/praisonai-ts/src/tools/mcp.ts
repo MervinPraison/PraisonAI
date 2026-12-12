@@ -1,5 +1,5 @@
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
+// Types only: the SDK (and the zod/ajv it pulls in) is loaded when a client connects.
+import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { MCPTool, MCPToolInfo, MCP as SSEMCP } from './mcpSse';
 import { HTTPStreamingTransport, MCPHttpStreaming } from './mcpHttpStreaming';
 import { createToolDiscoveryClient } from '../utils/mcp-pagination';
@@ -40,11 +40,13 @@ export class MCP implements Iterable<MCPTool> {
     }
     
     try {
+      const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
       this.client = createToolDiscoveryClient(Client, { name: 'praisonai-ts-mcp', version: '1.0.0' });
       
       // Create transport based on selection
       let transport;
       if (this.actualTransport === 'sse') {
+        const { SSEClientTransport } = await import('@modelcontextprotocol/sdk/client/sse.js');
         transport = new SSEClientTransport(new URL(this.url));
       } else if (this.actualTransport === 'http-streaming') {
         transport = new HTTPStreamingTransport(new URL(this.url));
