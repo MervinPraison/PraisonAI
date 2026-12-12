@@ -32,7 +32,8 @@ def weaviate_module(monkeypatch):
         ("http://weaviate.example:9090/", "weaviate.example", 9090, False),
         ("http://weaviate.example:9090/v1", "weaviate.example", 9090, False),
         ("https://weaviate.example:8443/", "weaviate.example", 8443, True),
-        ("HTTPS://weaviate.example/", "weaviate.example", 443, True),
+        ("HTTPS://weaviate.example/", "weaviate.example", 8080, True),
+        ("https://demo.example.weaviate.cloud:8443/", "demo.example.weaviate.cloud", 8443, True),
         ("weaviate.example:9090", "weaviate.example", 9090, False),
         ("http://weaviate.example", "weaviate.example", 8080, False),
         ("http://[::1]:9090", "::1", 9090, False),
@@ -61,6 +62,13 @@ def test_cloud_uses_client_cluster_connection(weaviate_module):
         auth_credentials=None,
         headers=None,
     )
+
+
+def test_zero_port_is_rejected(weaviate_module):
+    with pytest.raises(ValueError, match="port must be greater than zero"):
+        WeaviateKnowledgeStore(url="http://localhost:0")
+
+    weaviate_module.connect_to_custom.assert_not_called()
 
 
 def test_installed_client_accepts_connection_arguments(monkeypatch):

@@ -18,15 +18,17 @@ _DEFAULT_PORT = 8080
 _DEFAULT_GRPC_PORT = 50051
 
 
-def _split_url(url: str) -> Tuple[str, int, bool]:
+def _split_url(url: str) -> Tuple[str, Optional[int], bool]:
     """Return ``(host, port, secure)`` for a Weaviate URL.
 
     The URL may omit the scheme (``host:9090``) and may carry a trailing slash or
     a path, neither of which changes the port.
     """
     parts = urlsplit(url if "://" in url else f"//{url}")
-    secure = parts.scheme == "https"
-    return parts.hostname or "localhost", parts.port or (443 if secure else _DEFAULT_PORT), secure
+    port = parts.port
+    if port == 0:
+        raise ValueError("Weaviate port must be greater than zero")
+    return parts.hostname or "localhost", port, parts.scheme == "https"
 
 
 class WeaviateKnowledgeStore(KnowledgeStore):
@@ -58,14 +60,14 @@ class WeaviateKnowledgeStore(KnowledgeStore):
         
         auth = weaviate.auth.AuthApiKey(api_key) if api_key else None
         host, port, secure = _split_url(url)
-        if secure and port == 443 and host.endswith(".weaviate.cloud"):
+        if secure and port in (None, 443) and host.endswith(".weaviate.cloud"):
             self._client = weaviate.connect_to_weaviate_cloud(
                 cluster_url=host, auth_credentials=auth, headers=additional_headers,
             )
         else:
             self._client = weaviate.connect_to_custom(
                 http_host=host,
-                http_port=port,
+                http_port=port if port is not None else _DEFAULT_PORT,
                 http_secure=secure,
                 grpc_host=host,
                 grpc_port=443 if secure else _DEFAULT_GRPC_PORT,
