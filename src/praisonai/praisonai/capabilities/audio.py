@@ -148,12 +148,13 @@ async def atranscribe(
     
     See transcribe() for full documentation.
     """
+    import asyncio
     import litellm
-    
-    # Handle file path
+
+    # Handle file path (opened off the event loop)
     file_obj = audio
     if isinstance(audio, str):
-        file_obj = open(audio, 'rb')
+        file_obj = await asyncio.to_thread(open, audio, 'rb')
     
     try:
         # Build kwargs for litellm

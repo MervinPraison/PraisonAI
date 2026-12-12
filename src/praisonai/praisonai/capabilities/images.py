@@ -366,15 +366,17 @@ async def aimage_edit(
     See image_edit() for full documentation.
     """
     _reject_markup(kwargs)
+    import asyncio
     import litellm
-    
+
+    # Open paths off the event loop
     image_file = image
     if isinstance(image, str):
-        image_file = open(image, 'rb')
-    
+        image_file = await asyncio.to_thread(open, image, 'rb')
+
     mask_file = mask
     if mask and isinstance(mask, str):
-        mask_file = open(mask, 'rb')
+        mask_file = await asyncio.to_thread(open, mask, 'rb')
     
     try:
         call_kwargs = {
