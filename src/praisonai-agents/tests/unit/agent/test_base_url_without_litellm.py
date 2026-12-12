@@ -144,3 +144,23 @@ def test_auth_and_llm_only_options_keep_the_llm_route(monkeypatch, auth, option)
     resolved = resolve_agent_llm_init_params(
         "my-model", "http://127.0.0.1:9/v1", None, auth, options, lambda: "unused")
     assert resolved is not None and resolved[0] == "my-model"
+
+
+@pytest.mark.asyncio
+async def test_first_async_call_reaches_the_endpoint_without_litellm(monkeypatch, endpoint):
+    url, seen = endpoint
+    _litellm(monkeypatch, installed=False)
+    monkeypatch.setitem(sys.modules, "litellm", None)
+    a = Agent(instructions="x", llm="my-model", base_url=url, api_key="k", output="silent")
+    assert await a.astart("Say hello") == "Hello from the endpoint"
+    assert seen and seen[0]["auth"] == "Bearer k"
+
+
+def test_every_llm_option_is_either_shared_or_llm_route_only():
+    """A new LLM-only option must join _LLM_ROUTE_ONLY_OPTIONS, or a base install
+    would accept it and silently ignore it."""
+    from praisonaiagents.config.agent_init import _LLM_ROUTE_ONLY_OPTIONS
+    shared = {"metrics", "max_iter", "max_retries"}  # honoured by both routes
+    a = Agent(instructions="x", reasoning_effort="high", retry=False)
+    unknown = set(a._llm_option_kwargs) - shared - set(_LLM_ROUTE_ONLY_OPTIONS)
+    assert not unknown, f"classify these options: {sorted(unknown)}"
