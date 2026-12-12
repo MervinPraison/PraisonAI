@@ -50,6 +50,23 @@ def test_separately_quoted_interpreter_and_script(tmp_path, monkeypatch, quote):
     assert result["stdout"].strip() == "ready"
 
 
+@pytest.mark.parametrize(("command", "expected"), [
+    ('"./python -c "print(123)""', "123"),
+    ("'./python -c 'print(123)''", "123"),
+    ('"./python report.py "  alpha beta  ""', "['  alpha beta  ']"),
+])
+def test_wrapped_command_with_quoted_argument(tmp_path, monkeypatch, command, expected):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    (tmp_path / "python").symlink_to(sys.executable)
+    (tmp_path / "report.py").write_text("import sys\nprint(sys.argv[1:])")
+
+    result = ShellTools().execute_command(command)
+
+    assert result["success"], result
+    assert result["stdout"].strip() == expected
+
+
 def test_background_returns_immediately_and_captures_output():
     tools = ShellTools()
     start = time.monotonic()

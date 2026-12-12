@@ -212,11 +212,16 @@ class ShellTools:
             Dictionary with execution results
         """
         try:
-            # Keep separately quoted arguments intact, e.g. "my python" "my script.py".
             if command and len(command) >= 2 and command[0] == command[-1] and command[0] in ("'", '"'):
-                inner = command[1:-1]
-                if command[0] not in inner:
-                    command = inner
+                # In "my python" "my script.py" the next quote ends a token.
+                # In "python -c "print(123)"" it starts a quoted argument.
+                next_quote = command.index(command[0], 1)
+                if (
+                    next_quote == len(command) - 1
+                    or command[next_quote - 1].isspace()
+                    or not command[next_quote + 1].isspace()
+                ):
+                    command = command[1:-1]
             # Treat empty-string cwd same as None to avoid subprocess failure
             if not cwd:
                 cwd = None
