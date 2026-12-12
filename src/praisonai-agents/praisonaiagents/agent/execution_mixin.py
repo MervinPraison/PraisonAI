@@ -21,7 +21,7 @@ from dataclasses import dataclass
 # Shared lazy display helpers (cached, thread-safe; avoid circular imports)
 from ._lazy_display import _get_console, _get_live, _get_display_functions
 from .turn_lock import _loop_lock, serial_aturn
-from ..llm.model_providers import DEFAULT_MODEL
+from ..llm.model_providers import DEFAULT_MODEL, resolve_provider
 
 logger = logging.getLogger(__name__)
 _PLANNING_FAILED = "planning_failed"
@@ -803,20 +803,59 @@ class ExecutionMixin:
             logger.warning(f"Backend streaming failed, falling back to non-streaming: {e}")
             return self._execute_backend_sync(prompt, **kwargs)
 
+    def _planning_model_name(self):
+        config = getattr(self, "_planning_config", None)
+        model = getattr(config, "llm", None) if config is not None else None
+        if model:
+            return model
+        return self.llm if hasattr(self, "llm") else (
+            self.llm_instance.model if hasattr(self, "llm_instance") else DEFAULT_MODEL
+        )
+
+    def _planning_text(self, prompt):
+        """Plan through the same native client as a normal turn."""
+        completion = self._chat_completion_with_retry(
+            messages=[{"role": "user", "content": prompt}],
+            tools=[],
+            stream=False,
+            emit_events=False,
+        )
+        if isinstance(completion, str):
+            return completion
+        return self._extract_llm_response_content(completion) or ""
+
+    def _planning_model_options(self, model):
+        options = dict(self._llm_init_params or {})
+        primary = options.pop("model", None) or self.llm
+        # The planner emits steps, independent of the answer schema.
+        options.pop("response_format", None)
+        if model != primary:
+            provider = resolve_provider(primary)
+            # Unqualified models with no known provider can share an explicit server.
+            if resolve_provider(model) != provider or (
+                provider is None and not options.get("base_url")
+            ):
+                return {}
+        if self._llm_init_params:
+            return options
+        return {key: value for key in ("base_url", "api_key", "auth") if (value := getattr(self, key, None))}
+
     def _get_planning_agent(self):
         """Lazy load PlanningAgent for planning mode."""
         if self._planning_agent is None and self.planning:
             from ..planning import PlanningAgent
-            config = getattr(self, "_planning_config", None)
-            model = getattr(config, "llm", None)
-            if not model:
-                model = self.llm if hasattr(self, 'llm') else (self.llm_instance.model if hasattr(self, 'llm_instance') else DEFAULT_MODEL)
-            self._planning_agent = PlanningAgent(
+
+            model = self._planning_model_name()
+            planner = PlanningAgent(
                 llm=model,
                 tools=self.planning_tools,
                 reasoning=self.planning_reasoning,
-                verbose=1 if self.verbose else 0
+                verbose=1 if self.verbose else 0,
             )
+            planner._model_options = self._planning_model_options(model)
+            if not self._using_custom_llm and model == self.llm:
+                planner._completer = self._planning_text
+            self._planning_agent = planner
         return self._planning_agent
 
     @serial_aturn
