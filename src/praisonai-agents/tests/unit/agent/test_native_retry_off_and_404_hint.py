@@ -48,7 +48,7 @@ def _isolated(tmp_path, monkeypatch):
     budgeter._bundled_model_cost.cache_clear()
 
 
-def test_retry_false_is_one_attempt_on_the_default_route(monkeypatch):
+def test_retry_false_is_one_attempt_on_the_env_route(monkeypatch):
     server, root = _server(500)
     try:
         monkeypatch.setenv("OPENAI_BASE_URL", root + "/v1")  # the env route, no base_url=
@@ -94,3 +94,57 @@ def test_other_errors_get_no_hint(monkeypatch):
         assert "praisonaiagents[llm]" not in text
     finally:
         server.shutdown()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_missing_model_hint_does_not_echo_endpoint(monkeypatch, asynchronous):
+    import asyncio
+
+    server, root = _server(404, b'{"error":{"code":"model_not_found","message":"missing model"}}')
+    try:
+        monkeypatch.setitem(sys.modules, "litellm", None)
+        agent = Agent(instructions="x", model="missing", base_url=root + "/private-route/v1",
+                      retry=False, output="silent")
+        from praisonaiagents.errors import LLMError
+        with pytest.raises(LLMError) as caught:
+            if asynchronous:
+                asyncio.run(agent.astart("hi"))
+            else:
+                agent.start("hi")
+        message = str(caught.value)
+        assert "model is available" in message
+        assert "private-route" not in message
+        assert len(HITS) == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_no_verbose_retry_on_env_endpoint(monkeypatch, asynchronous):
+    import asyncio
+
+    server, root = _server(500)
+    try:
+        monkeypatch.setenv("OPENAI_BASE_URL", root + "/v1")
+        agent = Agent(instructions="x", model="gpt-4o-mini", retry=False, output="verbose")
+        if asynchronous:
+            asyncio.run(agent.astart("hi", stream=False))
+        else:
+            agent.start("hi", stream=False)
+        assert len(HITS) == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("use_env", [True, False])
+def test_disabling_retries_does_not_change_another_native_client(monkeypatch, use_env):
+    if use_env:
+        monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:9/v1")
+    monkeypatch.setenv("OPENAI_MAX_RETRIES", "4")
+    for options, expected in [({}, 4), ({"retry": False}, 0), ({}, 4)]:
+        agent = Agent(instructions="x", model="gpt-4o-mini", output="silent", **options)
+        assert agent._openai_client.sync_client.max_retries == expected
+        assert agent._openai_client.async_client.max_retries == expected
+        assert agent._endpoint_not_found_hint(type("Error", (), {"status_code": 404})()) == ""

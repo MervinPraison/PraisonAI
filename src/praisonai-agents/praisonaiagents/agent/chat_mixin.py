@@ -2885,10 +2885,12 @@ Your Role: {self.role}"""
         )
 
     def _native_endpoint_retries(self):
-        """Explicit retry budget for a bare model on a custom native endpoint."""
-        if getattr(self, "_openai_base_url", None) and not self._using_custom_llm:
-            return self._llm_option_kwargs.get("max_retries")
-        return None
+        """Keep SDK and display retries off when the agent owns the budget."""
+        if getattr(self, "_using_custom_llm", False):
+            return None
+        retries = getattr(self, "_llm_option_kwargs", {}).get("max_retries")
+        # retry=False also covers the default and environment-only routes.
+        return retries if retries == 0 or getattr(self, "_openai_base_url", None) else None
 
     def _followup_delay(self, error, attempt):
         if not self._native_endpoint_retries() or isinstance(error, InterruptedError):
@@ -2916,9 +2918,8 @@ Your Role: {self.role}"""
         if (getattr(error, "status_code", None) != 404
                 or not getattr(self, "_openai_base_url", None) or self._using_custom_llm):
             return ""
-        return (f" (base_url {self._openai_base_url!r} has no OpenAI-compatible chat endpoint. "
-                "Check that it ends with the API path, usually /v1, or install "
-                "praisonaiagents[llm] so provider adapters such as Ollama's are used.)")
+        return (" (Check that the model is available and base_url includes the API path, "
+                "usually /v1. For provider adapters such as Ollama, install praisonaiagents[llm].)")
 
     def _prevent_endpoint_tool_replay(self, initial_count, error):
         """After a tool runs, retry only the next request, never the whole turn."""
