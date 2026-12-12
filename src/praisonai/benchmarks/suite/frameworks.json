@@ -1,0 +1,67 @@
+{
+  "_comment": "Pinned framework set. 'install' is the feature-equivalent install (OpenAI-capable); 'primary' are the framework's own distributions (wheel size, LOC, duplication). Paths starting with {repo} are installed from this checkout. Update versions deliberately and record why in the PR.",
+  "python": "3.12",
+  "frameworks": [
+    {
+      "id": "praisonaiagents-A",
+      "label": "PraisonAI Agents 1.9.0 (A: PyPI baseline)",
+      "install": ["praisonaiagents==1.9.0"],
+      "primary": ["praisonaiagents"],
+      "adapter": "ad_praisonai.py",
+      "import_pkg": "import praisonaiagents",
+      "import_agent": "from praisonaiagents import Agent",
+      "group": "praisonai"
+    },
+    {
+      "id": "praisonaiagents-B",
+      "label": "PraisonAI Agents (B: this checkout)",
+      "install": ["{repo}/src/praisonai-agents"],
+      "primary": ["praisonaiagents"],
+      "adapter": "ad_praisonai.py",
+      "import_pkg": "import praisonaiagents",
+      "import_agent": "from praisonaiagents import Agent",
+      "group": "praisonai"
+    },
+    {
+      "id": "praisonai-A",
+      "label": "PraisonAI wrapper 4.9.0 (A: PyPI baseline)",
+      "install": ["praisonai==4.9.0"],
+      "primary": ["praisonai"],
+      "adapter": "ad_praisonai.py",
+      "import_pkg": "import praisonai",
+      "import_agent": "from praisonai import PraisonAI",
+      "cli": [["praisonai", "--version"], ["praisonai", "--help"]],
+      "workloads": ["import", "cold", "first_task", "init", "single", "tokens"],
+      "group": "praisonai"
+    },
+    {
+      "id": "openai-direct",
+      "label": "Direct openai SDK (no framework; reference floor)",
+      "install": ["openai==3.68.0"],
+      "primary": ["openai"],
+      "adapter": "ad_openai_direct.py",
+      "import_pkg": "import openai",
+      "import_agent": "from openai import OpenAI",
+      "group": "reference"
+    }
+  ],
+  "rust": [
+    {
+      "id": "praisonai-rust",
+      "label": "PraisonAI Rust SDK (this checkout)",
+      "crate": "{repo}/src/praisonai-rust",
+      "harness": "rust/praisonai_harness"
+    }
+  ],
+  "npm": [
+    {
+      "id": "praisonai-ts",
+      "label": "PraisonAI TypeScript (npm praisonai 1.9.0)",
+      "package": "praisonai@1.9.0",
+      "adapter": "praisonai.cjs",
+      "import_agent": "require('praisonai')",
+      "group": "praisonai",
+      "require": "praisonai"
+    }
+  ]
+}

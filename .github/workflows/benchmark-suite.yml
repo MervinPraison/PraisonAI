@@ -1,0 +1,78 @@
+name: Benchmark Suite (21 metrics)
+
+# Manual only: run it from the Actions tab when you want numbers. It never runs
+# on pull requests or on a schedule. Results (results.json, REPORT.md and, when
+# both A and B are measured, COMPARE.md) are uploaded as an artifact and shown
+# in the job summary.
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: 'quick (A vs B with A/A noise check, ~15 min) | standard (all PraisonAI targets) | full'
+        type: choice
+        options: [quick, standard, full]
+        default: quick
+      frameworks:
+        description: "Comma-separated ids from frameworks.json, or 'all' (empty = the profile's default)"
+        required: false
+        default: ''
+      competitors:
+        description: 'Also measure the other frameworks in competitors.json'
+        type: boolean
+        default: false
+      runner:
+        description: 'Runner to measure on'
+        type: choice
+        options: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+        default: ubuntu-latest
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a  # v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install cloc (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -y -q cloc
+      - name: Run suite
+        shell: bash
+        env:
+          PROFILE: ${{ inputs.profile }}
+          FRAMEWORKS: ${{ inputs.frameworks }}
+          COMPETITORS: ${{ inputs.competitors }}
+        run: |
+          args=(run --profile "$PROFILE" --out bench-results)
+          if [ -n "$FRAMEWORKS" ]; then args+=(--frameworks "$FRAMEWORKS"); fi
+          if [ "$COMPETITORS" = "true" ]; then args+=(--competitors); fi
+          # The Rust harness reads /proc, so Rust runs on Linux only.
+          if [ "$RUNNER_OS" != "Linux" ]; then args+=(--no-rust); fi
+          python src/praisonai/benchmarks/suite/bench.py "${args[@]}"
+          cat bench-results/REPORT.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Compare A vs B
+        shell: bash
+        run: |
+          if python -c "import json,sys; f=json.load(open('bench-results/results.json'))['frameworks']; sys.exit(0 if {'praisonaiagents-A','praisonaiagents-B'} <= set(f) else 1)"; then
+            python src/praisonai/benchmarks/suite/bench.py compare bench-results/results.json bench-results/results.json \
+              --baseline-id praisonaiagents-A --candidate-id praisonaiagents-B --out bench-results/COMPARE.md
+            cat bench-results/COMPARE.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: benchmark-${{ inputs.profile }}-${{ inputs.runner }}-${{ github.run_id }}
+          path: bench-results/
+          retention-days: 90
