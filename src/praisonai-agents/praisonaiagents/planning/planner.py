@@ -164,12 +164,14 @@ Provide a concise analysis that will help in creating an implementation plan.'''
         self.allowed_tools = READ_ONLY_TOOLS.copy() if read_only else []
         self._llm = None
         self._agent = None
+        self._connection = {}
+        self._completer = None
         
     def _get_llm(self):
         """Lazy load LLM instance."""
         if self._llm is None:
             from ..llm import LLM
-            self._llm = LLM(model=self.llm_model)
+            self._llm = LLM(model=self.llm_model, **self._connection)
         return self._llm
     
     def _get_agent(self):
@@ -191,19 +193,10 @@ Provide a concise analysis that will help in creating an implementation plan.'''
                 llm=self.llm_model,
                 tools=self.tools,
                 output="verbose" if self.verbose > 0 else "silent",
-                **self._connection_kwargs(),
+                **self._connection,
             )
         return self._agent
 
-    def _connection_kwargs(self):
-        """Endpoint settings copied from the owning agent, if it set any."""
-        raw = getattr(self, "_connection", None) or {}
-        return {
-            key: raw[key]
-            for key in ("base_url", "api_key", "auth")
-            if raw.get(key)
-        }
-    
     def _format_agents_info(self, agents: List['Agent']) -> str:
         """
         Format agent information for the prompt.
@@ -389,19 +382,13 @@ Provide a concise analysis that will help in creating an implementation plan.'''
         if self.verbose >= 2:
             logger.info(f"Creating plan for: {request[:100]}...")
         
-        # Use Agent with tools if available, otherwise the owning agent's
-        # client when one was supplied, otherwise a bare LLM.
         agent = self._get_agent()
         if agent is not None:
-            # Use Agent.chat() for tool-enabled planning
             response = agent.chat(prompt)
+        elif self._completer is not None:
+            response = self._completer(prompt)
         else:
-            completer = getattr(self, "_completer", None)
-            if completer is not None:
-                response = completer(prompt)
-            else:
-                llm = self._get_llm()
-                response = llm.get_response(prompt)
+            response = self._get_llm().get_response(prompt)
         
         # Parse response into Plan
         plan = self._parse_plan_response(response)

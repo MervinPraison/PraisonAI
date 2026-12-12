@@ -10,7 +10,9 @@ import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, PropertyMock
 
-from praisonaiagents import Agent
+import pytest
+
+from praisonaiagents import Agent, PlanningConfig
 from praisonaiagents.llm.openai_client import OpenAIClient
 
 
@@ -134,3 +136,65 @@ def test_tool_planning_agent_receives_owner_endpoint(monkeypatch, tmp_path):
     assert researcher.base_url == "http://127.0.0.1:9/v1"
     assert researcher.api_key == "sk-private"
     assert researcher.llm == "gpt-4o-mini"
+
+
+@pytest.mark.parametrize("use_tools", [False, True], ids=["bare", "research"])
+@pytest.mark.parametrize(
+    "planning_model, inherits_connection",
+    [
+        (None, True),
+        ("openai/gpt-4o", True),
+        ("anthropic/claude-sonnet-4-6", False),
+        ("claude-sonnet-4-6", False),
+    ],
+)
+def test_start_planning_resolves_model_connection(
+    monkeypatch, tmp_path, use_tools, planning_model, inherits_connection
+):
+    _isolate(monkeypatch, tmp_path)
+    plan = '{"name": "Build", "steps": [{"description": "Check the source"}]}'
+    planning_params = []
+
+    class PlanningLLM:
+        def __init__(self, **kwargs):
+            self.params = kwargs
+
+        def get_response(self, prompt):
+            assert "build a thing" in prompt
+            planning_params.append(self.params)
+            return plan
+
+    def search(query: str) -> str:
+        """Search for the source."""
+        return query
+
+    monkeypatch.setattr("praisonaiagents.llm.LLM", PlanningLLM)
+    monkeypatch.setattr("praisonaiagents.llm.llm.LLM", PlanningLLM)
+
+    def chat(researcher, prompt, **kwargs):
+        assert "build a thing" in prompt
+        planning_params.append(researcher._llm_init_params or {"model": researcher.llm})
+        return plan
+
+    monkeypatch.setattr(Agent, "chat", chat)
+    agent = Agent(
+        model={
+            "model": "gpt-4o-mini",
+            "base_url": "http://127.0.0.1:9/v1",
+            "api_key": "sk-planning-test",
+        },
+        instructions="Verify",
+        planning=PlanningConfig(llm=planning_model, tools=[search] if use_tools else None),
+        output="silent",
+        rules=False,
+    )
+    monkeypatch.setattr(agent, "chat", lambda prompt, **kwargs: "checked source")
+
+    assert agent.start("build a thing", stream=False) == "checked source"
+    (params,) = planning_params
+    assert params["model"] == (planning_model or "gpt-4o-mini")
+    if inherits_connection:
+        assert params["base_url"] == "http://127.0.0.1:9/v1"
+        assert params["api_key"] == "sk-planning-test"
+    else:
+        assert not any(params.get(key) for key in ("base_url", "api_key", "auth"))

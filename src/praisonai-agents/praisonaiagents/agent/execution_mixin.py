@@ -21,7 +21,7 @@ from dataclasses import dataclass
 # Shared lazy display helpers (cached, thread-safe; avoid circular imports)
 from ._lazy_display import _get_console, _get_live, _get_display_functions
 from .turn_lock import _loop_lock, serial_aturn
-from ..llm.model_providers import DEFAULT_MODEL
+from ..llm.model_providers import DEFAULT_MODEL, resolve_provider
 
 logger = logging.getLogger(__name__)
 _PLANNING_FAILED = "planning_failed"
@@ -812,64 +812,45 @@ class ExecutionMixin:
             self.llm_instance.model if hasattr(self, "llm_instance") else DEFAULT_MODEL
         )
 
-    def _planning_uses_openai_client(self):
-        """Plan with the OpenAI client when this agent is already on that path.
-
-        ``LLM(model)`` needs the optional LiteLLM extra and does not receive
-        this agent's ``base_url`` or ``api_key``. A different planning model
-        or a custom LLM keeps ``PlanningAgent._get_llm`` unless this agent
-        has connection settings to copy through ``_fallback_llm_for``.
-        """
-        config = getattr(self, "_planning_config", None)
-        configured = getattr(config, "llm", None) if config is not None else None
-        return (
-            not getattr(self, "_using_custom_llm", False)
-            and configured in (None, "", getattr(self, "llm", None))
-        )
-
     def _planning_text(self, prompt):
-        """One planning completion on this agent's client and endpoint."""
-        if self._planning_uses_openai_client():
-            completion = self._chat_completion_with_retry(
-                messages=[{"role": "user", "content": prompt}],
-                tools=[],
-                stream=False,
-                emit_events=False,
-            )
-            if isinstance(completion, str):
-                return completion
-            return self._extract_llm_response_content(completion) or ""
-        response = self._fallback_llm_for(self._planning_model_name()).get_response(prompt)
-        if isinstance(response, tuple):
-            response = response[0]
-        if isinstance(response, str):
-            return response
-        return "" if response is None else str(response)
+        """Plan through the same native client as a normal turn."""
+        completion = self._chat_completion_with_retry(
+            messages=[{"role": "user", "content": prompt}],
+            tools=[],
+            stream=False,
+            emit_events=False,
+        )
+        if isinstance(completion, str):
+            return completion
+        return self._extract_llm_response_content(completion) or ""
 
-    def _planning_connection(self):
-        return {
-            key: value
-            for key in ("base_url", "api_key", "auth")
-            if (value := getattr(self, key, None))
-        }
+    def _planning_connection(self, model):
+        params = self._llm_init_params or {}
+        primary = params.get("model") or self.llm
+        if model != primary:
+            provider = resolve_provider(primary)
+            if provider is None or resolve_provider(model) != provider:
+                return {}
+        source = params if params else vars(self)
+        settings = {key: source[key] for key in ("base_url", "api_key", "auth") if source.get(key)}
+        if "base_url" not in settings and source.get("api_base"):
+            settings["base_url"] = source["api_base"]
+        return settings
 
     def _get_planning_agent(self):
         """Lazy load PlanningAgent for planning mode."""
         if self._planning_agent is None and self.planning:
             from ..planning import PlanningAgent
+
+            model = self._planning_model_name()
             planner = PlanningAgent(
-                llm=self._planning_model_name(),
+                llm=model,
                 tools=self.planning_tools,
                 reasoning=self.planning_reasoning,
                 verbose=1 if self.verbose else 0,
             )
-            # Private: PlanningAgent's constructor stays unchanged.
-            # _connection feeds the tool-enabled research agent. The completer
-            # replaces _get_llm only for the OpenAI client and for copying an
-            # endpoint. Any other model stays on praisonaiagents.llm.LLM, the
-            # symbol unit tests stub; building llm.llm.LLM instead calls out.
-            planner._connection = self._planning_connection()
-            if self._planning_uses_openai_client() or planner._connection:
+            planner._connection = self._planning_connection(model)
+            if not self._using_custom_llm and model == self.llm:
                 planner._completer = self._planning_text
             self._planning_agent = planner
         return self._planning_agent
