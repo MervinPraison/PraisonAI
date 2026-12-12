@@ -21,6 +21,70 @@ from praisonai_bot.gateway.health_monitor import (
 )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["suspend", "replace", "unregister", "resume", "reregister"])
+async def test_discard_health_result_if_channel_changes_during_probe(change):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    bot = _FakeBot()
+
+    async def probe(name, current_bot):
+        assert current_bot is bot
+        entered.set()
+        await release.wait()
+        return await bot.health()
+
+    restart = AsyncMock()
+    monitor = ChannelHealthMonitor(health_check_fn=probe, restart_fn=restart)
+    monitor.register_channel("channel", bot)
+    sweep = asyncio.create_task(monitor._check_all_channels())
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    if change == "suspend":
+        monitor.suspend_channel("channel")
+    elif change == "resume":
+        monitor.suspend_channel("channel")
+        monitor.resume_channel("channel")
+    elif change == "reregister":
+        monitor.unregister_channel("channel")
+        monitor.register_channel("channel", bot)
+    elif change == "replace":
+        monitor.register_channel("channel", _FakeBot())
+    else:
+        monitor.unregister_channel("channel")
+    release.set()
+    await asyncio.wait_for(sweep, timeout=1)
+
+    restart.assert_not_awaited()
+    assert "channel" not in monitor._last_check_time
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wake", ["resume", "reconnect"])
+async def test_supervisor_pause_during_probe_stays_paused_until_woken(wake):
+    from praisonai_bot.gateway.supervisor import ChannelState, ChannelStatus, ChannelSupervisor
+
+    supervisor = ChannelSupervisor()
+    supervisor._channels["a"] = ChannelStatus(state=ChannelState.RUNNING)
+    monitor = supervisor._health_monitor
+    bot = _FakeBot()
+    monitor.register_channel("a", bot)
+    health = bot.health
+
+    async def pause_during_probe():
+        assert supervisor.pause("a")
+        return await health()
+
+    bot.health = pause_during_probe
+    await monitor._check_all_channels()
+    assert supervisor.get_status("a").manual_pause
+    assert "a" not in monitor._last_check_time
+    assert getattr(supervisor, wake)("a")
+    assert "a" not in monitor._suspended_channels
+
+
 # --- Core policy ---------------------------------------------------------
 
 
