@@ -198,6 +198,9 @@ _LAZY_IMPORTS = {
     "CapabilityDescriptor": ("praisonaiagents.gateway.protocols", "CapabilityDescriptor"),
     "RelayTransport": ("praisonaiagents.gateway.protocols", "RelayTransport"),
     "RelayTransportProtocol": ("praisonaiagents.gateway.protocols", "RelayTransportProtocol"),
+    # Remote reachability for a loopback-bound gateway (Issue #7292)
+    "PublicEndpoint": ("praisonaiagents.gateway.protocols", "PublicEndpoint"),
+    "PublicEndpointProviderProtocol": ("praisonaiagents.gateway.protocols", "PublicEndpointProviderProtocol"),
     # Gateway pipeline span-tracing seam (Issue #2716)
     "GATEWAY_TRACE_STAGES": ("praisonaiagents.gateway.protocols", "GATEWAY_TRACE_STAGES"),
     "GatewayTraceHook": ("praisonaiagents.gateway.protocols", "GatewayTraceHook"),
@@ -570,6 +573,9 @@ __all__ = [
     "CapabilityDescriptor",
     "RelayTransport",
     "RelayTransportProtocol",
+    # Remote reachability for a loopback-bound gateway (Issue #7292)
+    "PublicEndpoint",
+    "PublicEndpointProviderProtocol",
     # Gateway pipeline span-tracing seam (Issue #2716)
     "GATEWAY_TRACE_STAGES",
     "GatewayTraceHook",
