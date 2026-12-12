@@ -1056,6 +1056,25 @@ def provider_llm_params(model: str, api_key: Any, auth: Any, options: Dict[str, 
     return params
 
 
+# Options only the LLM (litellm) route implements.
+_LLM_ROUTE_ONLY_OPTIONS = ("reasoning_effort", "web_search", "web_fetch", "prompt_caching", "claude_memory")
+
+
+def _plain_endpoint_without_litellm(llm: Any, auth: Any, options: Dict[str, Any]) -> bool:
+    """``base_url=`` with a bare model name, when litellm is not installed.
+
+    The LLM route would fail on its first call with an ImportError, while the
+    built-in OpenAI-compatible client (the one ``OPENAI_BASE_URL`` already
+    uses) can serve the endpoint. With litellm installed nothing changes.
+    """
+    if llm is not None and not (isinstance(llm, str) and "/" not in llm):
+        return False
+    if auth or any(options.get(k) for k in _LLM_ROUTE_ONLY_OPTIONS):
+        return False
+    import importlib.util
+    return importlib.util.find_spec("litellm") is None
+
+
 def resolve_agent_llm_init_params(
     llm: Any, base_url: Any, api_key: Any, auth: Any, options: Dict[str, Any], default_model: Any,
 ) -> Optional[Tuple[str, Dict[str, Any]]]:
@@ -1078,6 +1097,8 @@ def resolve_agent_llm_init_params(
         return config
 
     if base_url:
+        if _plain_endpoint_without_litellm(llm, auth, options):
+            return None  # the built-in OpenAI-compatible client serves it
         if isinstance(llm, dict):
             config = llm.copy()
             config['base_url'] = base_url
