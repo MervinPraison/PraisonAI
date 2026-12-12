@@ -2885,10 +2885,12 @@ Your Role: {self.role}"""
         )
 
     def _native_endpoint_retries(self):
-        """Explicit retry budget for a bare model on a custom native endpoint."""
-        if getattr(self, "_openai_base_url", None) and not self._using_custom_llm:
-            return self._llm_option_kwargs.get("max_retries")
-        return None
+        """Use the configured budget on explicit native endpoints and zero on any native route with retries off."""
+        if getattr(self, "_using_custom_llm", False):
+            return None
+        retries = getattr(self, "_llm_option_kwargs", {}).get("max_retries")
+        # retry=False also covers the default and environment-only routes.
+        return retries if retries == 0 or getattr(self, "_openai_base_url", None) else None
 
     def _followup_delay(self, error, attempt):
         if not self._native_endpoint_retries() or isinstance(error, InterruptedError):
@@ -2906,12 +2908,26 @@ Your Role: {self.role}"""
         _check_chat_cancelled(cancel_token)
         return True
 
+    def _endpoint_not_found_hint(self, error) -> str:
+        """Say what to check when an explicit ``base_url=`` answers 404 on the built-in client.
+
+        Without litellm, ``base_url=`` goes straight to the OpenAI-compatible
+        path, so a server root such as ``http://localhost:11434`` (no ``/v1``)
+        returns 404, where the litellm route would have used a provider adapter.
+        """
+        if (getattr(error, "status_code", None) != 404
+                or not getattr(self, "_openai_base_url", None) or self._using_custom_llm):
+            return ""
+        return (" (Check that the model is available and base_url includes the API path, "
+                "usually /v1. For provider adapters such as Ollama, install praisonaiagents[llm].)")
+
     def _prevent_endpoint_tool_replay(self, initial_count, error):
         """After a tool runs, retry only the next request, never the whole turn."""
         if (initial_count is not None and self._turn_tool_count() != initial_count
                 and getattr(self, "_openai_base_url", None) and not self._using_custom_llm):
             from ..errors import LLMError
-            raise LLMError(str(error), model_name=self.llm, is_retryable=False) from error
+            raise LLMError(str(error) + self._endpoint_not_found_hint(error),
+                           model_name=self.llm, is_retryable=False) from error
 
     def _loop_usage_kwargs(self, *, sync_rate_limit=False):
         """OpenAI-client route: have the tool loop report each earlier call (F-07).
@@ -3415,7 +3431,7 @@ Your Role: {self.role}"""
             
             # Create LLMError with classification context
             error = LLMError(
-                str(e),
+                str(e) + self._endpoint_not_found_hint(e),
                 model_name=model_name,
                 agent_id=self.name,
                 is_retryable=classification.is_retryable,
@@ -3608,7 +3624,7 @@ Your Role: {self.role}"""
         
         # Create LLMError with classification context
         error = LLMError(
-            str(exc),
+            str(exc) + self._endpoint_not_found_hint(exc),
             model_name=model_name,
             agent_id=self.name,
             # As on sync (``_retry_delay``): an overflow compression did not fix
@@ -6447,6 +6463,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             raise
         except BaseException:
             status = "failed"
+            # The turn body may raise before it sets the field (or be replaced).
+            if getattr(self, "_last_stop_reason", "completed") == "completed":
+                self._last_stop_reason = "error"
             raise
         finally:
             if _trace_emitter._enabled:
@@ -6456,7 +6475,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             except (ValueError, LookupError):
                 _turn_loop_guard.set(None)
 
-    def _start_stream_turn(self, prompt: str, **kwargs) -> Generator[str, None, None]:
+    def _start_stream_turn(self, prompt: str, **kwargs) -> Generator[str, None, Optional[str]]:
+        self._last_stop_reason = "completed"
+        self._last_error = None
         # Tools go to their sandbox before the first model call, once per
         # agent. Placed on chat/achat/_start_stream rather than run/start
         # because AgentTeam and AgentFlow call these three directly -- an
@@ -6497,10 +6518,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 from .durable import begin_durable_run
 
                 durable_context, durable_token = begin_durable_run(self, prompt)
-            yield from self._start_stream_impl(prompt, **kwargs)
+            status = yield from self._start_stream_impl(prompt, **kwargs)
             if durable_context is not None:
-                durable_context.finalize("succeeded")
+                durable_context.finalize(status or "succeeded")
                 self.execution.resume_run_id = None
+            return status
         except ToolExecutionError as exc:
             if durable_context is not None and not exc.is_retryable:
                 durable_context.finalize("failed")
@@ -6518,7 +6540,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 end_durable_run(durable_token)
                 durable_context.close()
 
-    def _start_stream_impl(self, prompt: str, **kwargs) -> Generator[str, None, None]:
+    def _start_stream_impl(self, prompt: str, **kwargs) -> Generator[str, None, Optional[str]]:
         """Stream generator for real-time response chunks."""
         # Warn if an output guardrail is configured: token-level streaming
         # yields chunks before a full response exists to validate, so the
@@ -6549,6 +6571,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # Once the caller sees text or a local tool starts, replay is unsafe.
         _yielded_text = False
         _tools_ran = False
+        _no_replay = False
         # Final text of a completed stream; the after-turn pipeline runs once,
         # outside the try below, so its failure never triggers the fallback.
         _turn_started = time.time()
@@ -6866,7 +6889,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         model=self.llm if isinstance(self.llm, str) else None, messages=messages,
                     )
                     _open_llm_call = (_stream_trace, request_start_perf)
-                    completion =self._openai_client.sync_client.chat.completions.create(**completion_args)
+                    # Local setup errors can still fall back before this first request.
+                    _no_replay = self._native_endpoint_retries() == 0
+                    completion = self._openai_client.sync_client.chat.completions.create(**completion_args)
                     
                     # Emit HEADERS_RECEIVED event
                     self.stream_emitter.emit(StreamEvent(
@@ -7317,7 +7342,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     logger.error(f"OpenAI streaming error: {e}")
                     if not _tools_ran:
                         self._rollback_chat_history_to(chat_history_length)
-                    if _tools_ran or _yielded_text:
+                    if _tools_ran or _yielded_text or _no_replay:
                         raise
                     # Fall back to simulated streaming
                     response = self._stream_fallback_chat(prompt, kwargs, e)
@@ -7340,9 +7365,28 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         except Exception as e:
             # Restore verbose mode on any error
             self.verbose = original_verbose
-            if (_tools_ran or _yielded_text
-                    or getattr(e, '_praisonai_stream_fallback_exhausted', False)):
+            if _tools_ran or _yielded_text:
+                # Preserve the provider exception after a committed stream.
+                hint = self._endpoint_not_found_hint(e)
+                if hint:
+                    if hasattr(e, "add_note"):
+                        e.add_note(hint.strip())
+                    else:
+                        logger.warning("%s", hint.strip())
                 raise
+            if getattr(e, '_praisonai_stream_fallback_exhausted', False):
+                raise
+            if _no_replay:
+                # Match chat's failed-turn contract without another request.
+                self._last_stop_reason = "error"
+                if _is_fatal_model_error(e):
+                    from ..errors import LLMError
+                    if isinstance(e, LLMError):
+                        raise
+                    raise LLMError(str(e) + self._endpoint_not_found_hint(e),
+                                   model_name=self.llm, agent_id=self.name, is_retryable=False) from e
+                self._none_after_failed_turn(e)
+                return "failed"
             # Graceful fallback to non-streaming if streaming fails
             logger.warning(f"Streaming failed, falling back to regular response: {e}")
             response = self._stream_fallback_chat(prompt, kwargs, e)
