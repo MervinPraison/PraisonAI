@@ -114,6 +114,23 @@ def test_export_uses_the_append_prompt_variable(monkeypatch):
     assert os.environ[context_files.APPEND_SYSTEM_PROMPT_ENV] == merged
 
 
+def test_export_keeps_a_literal_workspace_block_when_disabled(monkeypatch):
+    from praisonai_code.integration.context_files import export_workspace_instructions
+
+    prompt = "Before <workspace>keep this</workspace> after"
+    assert export_workspace_instructions(prompt) == prompt
+    assert os.environ[context_files.APPEND_SYSTEM_PROMPT_ENV] == prompt
+
+
+def test_export_reports_the_selected_workspace(monkeypatch):
+    from praisonai_code.integration.context_files import export_workspace_instructions
+
+    merged = export_workspace_instructions(
+        "existing", True, False, cwd="/selected/worktree", now=WHEN, system="Linux", machine="x86_64"
+    )
+    assert "Working directory: /selected/worktree" in merged
+
+
 def test_export_does_not_leave_stale_blocks_between_calls(monkeypatch):
     from praisonai_code.integration.context_files import export_workspace_instructions
 
