@@ -166,3 +166,31 @@ def test_yaml_parsing_through_schema():
     defaults = StreamingConfig.from_dict({"mode": "draft"})
     assert defaults.stream_min_initial_chars == 0
     assert defaults.stream_min_preview_dwell_ms == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recoverable", [False, True])
+async def test_failed_preview_never_replays_but_final_delivery_can(recoverable):
+    from praisonai_bot.bots._resilience import BackoffPolicy, deliver_with_retry
+
+    parked = AsyncMock()
+    adapter = _adapter()
+
+    async def send(channel, text):
+        return await deliver_with_retry(
+            AsyncMock(side_effect=RuntimeError("offline")),
+            policy=BackoffPolicy(max_attempts=1),
+            is_recoverable=lambda exc: recoverable,
+            parked_store=parked,
+            reply_data={"channel_id": channel, "reply_text": text},
+        )
+
+    adapter.send_message = send
+    streamer = DraftStreamer(adapter, "c", StreamingConfig(mode=StreamingMode.DRAFT))
+    with pytest.raises(RuntimeError, match="offline"):
+        await streamer.start()
+    parked.enqueue_outbound.assert_not_awaited()
+    with pytest.raises(RuntimeError, match="offline"):
+        await send("c", "final")
+    parked.enqueue_outbound.assert_awaited_once()
+    assert parked.enqueue_outbound.await_args.kwargs["reply_text"] == "final"

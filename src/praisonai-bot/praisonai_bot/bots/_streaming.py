@@ -506,7 +506,13 @@ class DraftStreamer:
         """Send the first live message and record its id."""
         if self._rate_limiter:
             await self._rate_limiter.acquire(self._channel_id)
-        message_info = await self._send_message(content)
+        from ._resilience import _sending_preview
+
+        token = _sending_preview.set(True)
+        try:
+            message_info = await self._send_message(content)
+        finally:
+            _sending_preview.reset(token)
 
         # Extract message ID - adapt to different bot adapter formats
         if hasattr(message_info, 'message_id'):
