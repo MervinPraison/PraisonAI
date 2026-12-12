@@ -36,6 +36,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+import uuid
 from enum import Enum
 from typing import Callable, Dict, Optional, Any, TYPE_CHECKING
 from .._lockmap import LockMap
@@ -113,6 +114,7 @@ class SessionRunState:
         self.last_activity: float = time.time()  # Always track activity for cleanup
         self.agent: Optional[Any] = None  # Live agent handle for STEER mode
         self.interrupt_deferred = False  # Last busy message was queued, not interrupting
+        self.store_run_id: Optional[str] = None  # Claim held in the shared store
 
 
 class SessionRunControl:
@@ -128,6 +130,7 @@ class SessionRunControl:
         busy_mode: str = "queue",
         busy_ack_template: str = "⏳ {action} — will be considered next",
         on_supersede: Optional[Callable[[str, int], Any]] = None,
+        store: Optional[Any] = None,
     ):
         """Initialize session run control.
         
@@ -141,7 +144,14 @@ class SessionRunControl:
                 superseding message) unblocks an approval-parked turn and drops
                 a resolution that arrives after the turn is gone. ``None``
                 (default) keeps today's behaviour (no approval cancellation).
+            store: Optional ``RunControlStoreProtocol`` (e.g.
+                ``SqliteRunControlStore``) shared by every worker. A run is
+                started only after claiming the user in the store, so a run
+                held by another worker queues/merges the message into the
+                store's durable pending slot instead of double-running.
+                ``None`` (default) keeps the in-process behaviour.
         """
+        self._store = store
         try:
             self._busy_mode = BusyMode(busy_mode)
         except ValueError:
@@ -169,6 +179,12 @@ class SessionRunControl:
                 user_id, generation,
             )
 
+    def _release_store_claim(self, user_id: str, session: SessionRunState) -> None:
+        """Release this worker's claim on ``user_id`` in the shared store."""
+        if self._store is not None and session.store_run_id is not None:
+            self._store.clear(user_id, session.store_run_id)
+            session.store_run_id = None
+
     def _get_lock(self, user_id: str) -> asyncio.Lock:
         """Get or create lock for user."""
         return self._locks.get(user_id)
@@ -195,6 +211,14 @@ class SessionRunControl:
             session.last_activity = time.time()  # Update activity timestamp
             
             if not session.is_running:
+                if self._store is not None:
+                    run_id = uuid.uuid4().hex
+                    if not self._store.mark_running(user_id, run_id):
+                        # Another worker is running this user's turn.
+                        session.interrupt_deferred = False
+                        merged = self._store.append_pending(user_id, text)
+                        return RunDecision.MERGED if merged else RunDecision.QUEUED
+                    session.store_run_id = run_id
                 # No active run, start immediately
                 session.is_running = True
                 session.run_generation += 1
@@ -231,6 +255,8 @@ class SessionRunControl:
                 self._notify_supersede(user_id, session.run_generation)
 
                 session.pending_message = None  # Clear any pending
+                if self._store is not None:
+                    self._store.take_pending(user_id)
                 session.run_generation += 1
                 session.start_time = time.time()
                 
@@ -265,6 +291,11 @@ class SessionRunControl:
                 # Safe fallback: queue the message below.
                 
             # Default to queue mode (or steer fallback)
+            if self._store is not None:
+                merged = self._store.append_pending(user_id, text)
+                local = session.pending_message
+                session.pending_message = text if local is None else f"{local}\n{text}"
+                return RunDecision.MERGED if merged else RunDecision.QUEUED
             if session.pending_message is None:
                 session.pending_message = text
                 return RunDecision.QUEUED
@@ -335,6 +366,9 @@ class SessionRunControl:
             self._notify_supersede(user_id, session.run_generation)
 
             # Clear state
+            self._release_store_claim(user_id, session)
+            if self._store is not None:
+                self._store.take_pending(user_id)
             session.is_running = False
             session.pending_message = None
             session.interrupt_controller = None
@@ -355,6 +389,9 @@ class SessionRunControl:
         session = self._get_session(user_id)
         pending = session.pending_message
         session.pending_message = None
+        if self._store is not None:
+            # The store holds merges from every worker, including this one.
+            return self._store.take_pending(user_id)
         return pending
 
     async def finish_run(self, user_id: str, run_generation: Optional[int] = None):
@@ -371,6 +408,7 @@ class SessionRunControl:
             
             # Race protection: only clear if this is the current generation
             if run_generation is None or run_generation == session.run_generation:
+                self._release_store_claim(user_id, session)
                 session.is_running = False
                 session.interrupt_controller = None
                 session.start_time = None
@@ -456,7 +494,7 @@ class SessionRunControl:
                 stale_users.append(user_id)
                 
         for user_id in stale_users:
-            del self._sessions[user_id]
+            self._release_store_claim(user_id, self._sessions.pop(user_id))
             self._locks.drop(user_id)
             
         if stale_users:
