@@ -2890,6 +2890,21 @@ Your Role: {self.role}"""
             return self._llm_option_kwargs.get("max_retries")
         return None
 
+    def _followup_delay(self, error, attempt):
+        if not self._native_endpoint_retries() or isinstance(error, InterruptedError):
+            return None
+        from ..llm.error_classifier import classify_llm_error
+        classification = classify_llm_error(error, provider="openai", model=self.llm, retry_depth=attempt)
+        return self._retry_delay(error, classification, attempt)
+
+    async def _wait_for_followup(self, error, attempt, cancel_token):
+        delay = self._followup_delay(error, attempt)
+        if delay is None:
+            return False
+        if not await _abackoff(self, delay, cancel_token):
+            raise InterruptedError("Cancelled during tool follow-up backoff") from error
+        return True
+
     def _prevent_endpoint_tool_replay(self, initial_count, error):
         """After a tool runs, retry only the next request, never the whole turn."""
         if (initial_count is not None and getattr(self, "_tool_run_count", 0) != initial_count
@@ -2907,8 +2922,8 @@ Your Role: {self.role}"""
         if getattr(self, "_using_custom_llm", False):
             return {}
         kwargs = {"usage_callback": lambda response: self._record_llm_usage(*self._extract_llm_usage(response))}
-        if retries := self._native_endpoint_retries():
-            kwargs["_followup_retries"] = retries
+        if self._native_endpoint_retries():
+            kwargs["_followup_backoff"] = self._wait_for_followup
         # The native loop accounts for each OpenAI request, including fallbacks.
         rate_limiter = getattr(self, "_rate_limiter", None)
         if rate_limiter is not None:
@@ -7181,12 +7196,21 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             _open_llm_call = (_stream_trace, _followup_started)
                             _followup_usage = None
                             _next_stream_calls = _StreamToolCalls()
-                            # Once tools ran we cannot replay the turn through chat().
-                            # Retry just the follow-up request, keeping the shared client unchanged.
-                            followup_client = self._openai_client.sync_client
-                            if retries := self._native_endpoint_retries():
-                                followup_client = followup_client.with_options(max_retries=retries)
-                            for followup_chunk in followup_client.chat.completions.create(**followup_args):
+                            # Retry only creation, never the tool or a partial stream.
+                            attempt = 0
+                            while True:
+                                try:
+                                    followup = self._openai_client.sync_client.chat.completions.create(**followup_args)
+                                    break
+                                except Exception as exc:
+                                    delay = self._followup_delay(exc, attempt)
+                                    if delay is None:
+                                        raise
+                                    _sleep_unless_cancelled(delay, _stream_cancel_token)
+                                    if getattr(self, "_rate_limiter", None) is not None:
+                                        self._rate_limiter.acquire()
+                                    attempt += 1
+                            for followup_chunk in followup:
                                 if getattr(followup_chunk, "usage", None):
                                     _followup_usage = followup_chunk
                                 if not followup_chunk.choices:

@@ -198,14 +198,19 @@ def test_auth_profiles_keep_explicit_endpoint(monkeypatch):
 
 
 @pytest.mark.parametrize("endpoint,retry,recovers", [
-    ("tool-followup", {"max_retries": 1}, True),
+    ("tool-followup", {"max_retries": 1, "base_delay": 2, "max_delay": 4, "jitter_ratio": 0.25}, True),
     ("exhausted", {"max_retries": 1}, False),
     ("tool-followup", False, False),
 ], indirect=["endpoint"])
 @pytest.mark.parametrize("mode", ["sync", "async", "sync-stream", "async-stream"])
 def test_native_tool_retry_never_replays_the_turn(monkeypatch, endpoint, retry, recovers, mode):
     import asyncio
+    from unittest.mock import Mock
     from openai import RateLimitError
+    from praisonaiagents.agent import retry_utils
+
+    backoff = Mock(return_value=0.01)
+    monkeypatch.setattr(retry_utils, "jittered_backoff", backoff)
 
     url, seen = endpoint
     monkeypatch.setitem(sys.modules, "litellm", None)
@@ -229,6 +234,8 @@ def test_native_tool_retry_never_replays_the_turn(monkeypatch, endpoint, retry, 
         else:
             result = asyncio.run(agent.astart("check status", stream=mode == "async-stream"))
         assert result == ("Hello from the endpoint" if recovers else None)
+    if recovers:
+        backoff.assert_called_once_with(0, base_delay=2, max_delay=4, jitter_ratio=0.25)
     assert len(calls) == 1
     assert len(seen) == (3 if retry else 2)
     if retry:

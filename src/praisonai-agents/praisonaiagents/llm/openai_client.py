@@ -1721,11 +1721,6 @@ class OpenAIClient:
             self.logger.error(f"Error in stream processing: {e}")
             return None
     
-    def _async_request_client(self, retries):
-        """Apply the follow-up budget to this request without mutating a shared client."""
-        client = self.async_client
-        return client.with_options(max_retries=retries) if retries else client
-
     async def process_stream_response_async(
         self,
         messages: List[Dict],
@@ -1760,7 +1755,7 @@ class OpenAIClient:
             ChatCompletion object or None if error
         """
         before_request = kwargs.pop("_before_request", None)
-        request_retries = kwargs.pop("_request_retries", None)
+        wrap_create = kwargs.pop("_wrap_create", lambda create: create)
         raw = None
         # Lazy import StreamEvent types only when needed
         _emit = emit_events and stream_callback is not None
@@ -1794,7 +1789,7 @@ class OpenAIClient:
                         messages, model, temperature, tools, **kwargs
                     )
                     raw = await self._astream_or_fallback(
-                        self._async_request_client(request_retries).responses.create,
+                        wrap_create(self.async_client.responses.create),
                         resp_params,
                         model,
                         wrap=False,
@@ -1850,7 +1845,7 @@ class OpenAIClient:
             stream_options = kwargs.pop("stream_options", {"include_usage": True})
             # Create the response stream
             response_stream = await self._astream_or_fallback(
-                self._async_request_client(request_retries).chat.completions.create,
+                wrap_create(self.async_client.chat.completions.create),
                 _normalize_chat_params(dict(
                     model=model,
                     messages=messages,
@@ -2175,7 +2170,7 @@ class OpenAIClient:
             ChatCompletion object or async stream iterator
         """
         before_request = kwargs.pop("_before_request", None)
-        request_retries = kwargs.pop("_request_retries", None)
+        wrap_create = kwargs.pop("_wrap_create", lambda create: create)
         # ── Responses API path (non-streaming only) ────────────────────
         if not stream and self._use_responses_api(model):
             raw = None
@@ -2186,7 +2181,7 @@ class OpenAIClient:
                 )
                 if before_request is not None:
                     await before_request()
-                raw = await self._async_request_client(request_retries).responses.create(**resp_params)
+                raw = await wrap_create(self.async_client.responses.create)(**resp_params)
                 return self._responses_to_chat_completion(raw)
             except (FileNotFoundError, InterruptedError, ValueError):
                 raise
@@ -2218,7 +2213,7 @@ class OpenAIClient:
         try:
             if before_request is not None:
                 await before_request()
-            return await self._async_request_client(request_retries).chat.completions.create(**_normalize_chat_params(params))
+            return await wrap_create(self.async_client.chat.completions.create)(**_normalize_chat_params(params))
         except InterruptedError:
             raise
         except Exception as e:
@@ -2321,7 +2316,22 @@ class OpenAIClient:
         usage_callback = kwargs.pop("usage_callback", None)
         rate_limiter = kwargs.pop("rate_limiter", None)
         use_sync_rate_limiter = kwargs.pop("_use_sync_rate_limiter", False)
-        followup_retries = kwargs.pop("_followup_retries", None)
+        followup_backoff = kwargs.pop("_followup_backoff", None)
+
+        def _wrap_followup(create):
+            # Only retry opening the request. Never replay tools or a partial stream.
+            async def send(**params):
+                attempt = 0
+                while True:
+                    try:
+                        return await create(**params)
+                    except Exception as exc:
+                        if not await followup_backoff(exc, attempt, cancel_token):
+                            raise
+                        if rate_limiter is not None:
+                            await _before_request()
+                        attempt += 1
+            return send
 
         # The verbose display streams even when the caller requested a regular
         # response. Keep its options out of the non-streaming fallback.
@@ -2698,8 +2708,8 @@ class OpenAIClient:
                 if kwargs.get("tool_choice") not in (None, "auto", "none"):
                     kwargs["tool_choice"] = "auto"
 
-                if followup_retries:
-                    kwargs["_request_retries"] = followup_retries
+                if followup_backoff:
+                    kwargs["_wrap_create"] = _wrap_followup
                 iteration_count += 1
                 if iteration_count >= max_iterations:
                     self._last_stop_reason = "max_steps"
