@@ -1,11 +1,14 @@
 """Timeout/interrupt keep output printed before the cut-off (issue #5990)."""
 
+import shlex
 import sys
 import threading
 
 import pytest
 
 from praisonaiagents.tools.shell_tools import ShellTools
+
+_PYTHON = sys.executable if sys.platform == "win32" else shlex.quote(sys.executable)
 
 
 @pytest.fixture(autouse=True)
@@ -20,7 +23,7 @@ _SCRIPT = (
 
 
 def _cmd():
-    return f'{sys.executable} -c "{_SCRIPT}"'
+    return f'{_PYTHON} -c "{_SCRIPT}"'
 
 
 def test_timeout_keeps_partial_output():
@@ -46,6 +49,6 @@ def test_interrupt_keeps_partial_output(monkeypatch):
 def test_timeout_keeps_unterminated_line():
     # Flushed text without a trailing newline must survive the timeout too.
     script = "import time,sys;sys.stdout.write('progress');sys.stdout.flush();time.sleep(30)"
-    result = ShellTools().execute_command(f'{sys.executable} -c "{script}"', timeout=2)
+    result = ShellTools().execute_command(f'{_PYTHON} -c "{script}"', timeout=2)
     assert result["timed_out"] is True
     assert "progress" in result["stdout"]

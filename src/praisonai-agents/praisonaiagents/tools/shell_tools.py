@@ -212,9 +212,25 @@ class ShellTools:
             Dictionary with execution results
         """
         try:
-            # Strip wrapping quotes the LLM sometimes adds around the whole command string
             if command and len(command) >= 2 and command[0] == command[-1] and command[0] in ("'", '"'):
-                command = command[1:-1]
+                # In "my python" "my script.py" the next quote ends a token.
+                # In "python -c "print(123)"" it starts a quoted argument.
+                next_quote = command.index(command[0], 1)
+                # Skip apostrophes escaped by shlex.join inside a quoted path.
+                # Parsing the whole command can succeed even with an extra wrapper.
+                escaped_apostrophe = """'"'"'"""
+                while command.startswith(escaped_apostrophe, next_quote):
+                    next_quote = command.find("'", next_quote + len(escaped_apostrophe))
+                # A path can end in whitespace. A following option or
+                # quoted token still belongs to that executable. Otherwise
+                # a quote between spaces can open a padded argument.
+                rest = command[next_quote + 1:]
+                separate_argument = rest[:1].isspace() and (
+                    not command[next_quote - 1].isspace()
+                    or rest.lstrip().startswith(("-", "'", '"'))
+                )
+                if next_quote == -1 or not separate_argument:
+                    command = command[1:-1]
             # Treat empty-string cwd same as None to avoid subprocess failure
             if not cwd:
                 cwd = None
@@ -249,8 +265,12 @@ class ShellTools:
             # Always split command for safety (no shell execution)
             # Use shlex.split with appropriate posix flag
             if platform.system() == 'Windows':
-                # Use shlex with posix=False for Windows to handle quotes properly
-                command = shlex.split(command, posix=False)
+                # Non-POSIX shlex preserves backslashes and surrounding quotes.
+                # Popen quotes the argv list itself, so remove the delimiters.
+                command = [
+                    arg[1:-1] if len(arg) >= 2 and arg[0] in ("'", '"') and arg[-1] == arg[0] else arg
+                    for arg in shlex.split(command, posix=False)
+                ]
             else:
                 command = shlex.split(command)
             # Guard against empty command list (e.g. LLM passed empty string)
