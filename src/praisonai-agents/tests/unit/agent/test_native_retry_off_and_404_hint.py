@@ -173,3 +173,22 @@ def test_post_tool_404_keeps_hint_without_enabling_replay(monkeypatch):
         agent._prevent_endpoint_tool_replay(0, error)
     assert caught.value.__cause__ is error
     assert not caught.value.is_retryable
+
+
+def test_retry_false_allows_first_request_after_stream_setup_failure(monkeypatch):
+    """A local setup error has not spent the single provider attempt."""
+    from unittest.mock import Mock
+
+    server, root = _server(500)
+    try:
+        monkeypatch.setenv("OPENAI_BASE_URL", root + "/v1")
+        agent = Agent(instructions="x", model="gpt-4o-mini", retry=False, output="silent")
+        setup = Mock(side_effect=[RuntimeError("stream setup"), [{"role": "user", "content": "hi"}]])
+        monkeypatch.setattr(agent, "_apply_context_to_native_messages", setup)
+        with pytest.warns(FutureWarning, match="returning None"):
+            assert list(agent.start("hi", stream=True)) == []
+        assert agent._last_error is not None
+        assert len(HITS) == 1
+    finally:
+        server.shutdown()
+        server.server_close()

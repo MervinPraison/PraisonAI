@@ -6565,6 +6565,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # Once the caller sees text or a local tool starts, replay is unsafe.
         _yielded_text = False
         _tools_ran = False
+        _no_replay = False
         # Final text of a completed stream; the after-turn pipeline runs once,
         # outside the try below, so its failure never triggers the fallback.
         _turn_started = time.time()
@@ -6882,7 +6883,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         model=self.llm if isinstance(self.llm, str) else None, messages=messages,
                     )
                     _open_llm_call = (_stream_trace, request_start_perf)
-                    completion =self._openai_client.sync_client.chat.completions.create(**completion_args)
+                    # Local setup errors can still fall back before this first request.
+                    _no_replay = self._native_endpoint_retries() == 0
+                    completion = self._openai_client.sync_client.chat.completions.create(**completion_args)
                     
                     # Emit HEADERS_RECEIVED event
                     self.stream_emitter.emit(StreamEvent(
@@ -7333,16 +7336,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     logger.error(f"OpenAI streaming error: {e}")
                     if not _tools_ran:
                         self._rollback_chat_history_to(chat_history_length)
-                    if _tools_ran or _yielded_text:
+                    if _tools_ran or _yielded_text or _no_replay:
                         raise
-                    if self._native_endpoint_retries() == 0:
-                        # Match chat's failed-turn contract without another request.
-                        self.verbose = original_verbose
-                        self._last_stop_reason = "error"
-                        if self._endpoint_not_found_hint(e) or _is_fatal_model_error(e):
-                            raise
-                        self._none_after_failed_turn(e)
-                        return
                     # Fall back to simulated streaming
                     response = self._stream_fallback_chat(prompt, kwargs, e)
                     if response:
@@ -7364,14 +7359,21 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         except Exception as e:
             # Restore verbose mode on any error
             self.verbose = original_verbose
-            # A non-streaming fallback would send another provider request.
-            if (_tools_ran or _yielded_text or self._native_endpoint_retries() == 0
+            if (_tools_ran or _yielded_text
                     or getattr(e, '_praisonai_stream_fallback_exhausted', False)):
+                raise
+            if _no_replay:
+                # Match chat's failed-turn contract without another request.
+                self._last_stop_reason = "error"
                 hint = self._endpoint_not_found_hint(e)
                 if hint:
                     from ..errors import LLMError
-                    raise LLMError(str(e) + hint, model_name=self.llm, is_retryable=False) from e
-                raise
+                    raise LLMError(str(e) + hint, model_name=self.llm, agent_id=self.name,
+                                   is_retryable=False) from e
+                if _is_fatal_model_error(e):
+                    raise
+                self._none_after_failed_turn(e)
+                return
             # Graceful fallback to non-streaming if streaming fails
             logger.warning(f"Streaming failed, falling back to regular response: {e}")
             response = self._stream_fallback_chat(prompt, kwargs, e)
