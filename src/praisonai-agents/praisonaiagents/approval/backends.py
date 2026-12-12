@@ -11,6 +11,7 @@ Provides lightweight backends that ship with the core SDK:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import re
 import threading
 from praisonaiagents._logging import get_logger
@@ -582,6 +583,15 @@ class CallbackBackend:
 
     def request_approval_sync(self, request: ApprovalRequest, timeout: Optional[float] = None) -> ApprovalDecision:
         result = self._callback(request.tool_name, request.arguments, request.risk_level)
+        if inspect.isawaitable(result):
+            # An ``async def`` callback returns a coroutine, which is always truthy.
+            # Await it so the callback's own answer decides; deny if it cannot finish.
+            from .utils import run_coroutine_safely
+            try:
+                result = run_coroutine_safely(result, timeout=timeout)
+            except Exception as e:  # noqa: BLE001 — fail closed
+                logger.debug("Async approval callback failed: %s", e)
+                return ApprovalDecision(approved=False, reason="Approval callback failed")
         if isinstance(result, ApprovalDecision):
             return result
         # Legacy callbacks may return dict-like or bool

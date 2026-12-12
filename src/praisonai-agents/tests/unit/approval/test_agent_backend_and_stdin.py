@@ -175,3 +175,18 @@ def test_loop_uses_backend_default_when_timeout_unset():
     agent = Agent(instructions="x", approval=backend, output="silent")
     assert agent._doom_loop_approved("example", {}, _VERDICT)
     assert backend.timeouts == [7]
+
+
+@pytest.mark.parametrize("answer", [True, False])
+def test_sync_path_awaits_an_async_callback(answer):
+    """An ``async def`` callback must decide on the sync path too, not its truthy coroutine."""
+    from praisonaiagents.approval.backends import CallbackBackend
+    from praisonaiagents.approval.protocols import ApprovalRequest
+
+    async def callback(tool_name, arguments, risk_level):
+        return answer
+
+    decision = CallbackBackend(callback).request_approval_sync(
+        ApprovalRequest(tool_name="t", arguments={}, risk_level="high")
+    )
+    assert decision.approved is answer
