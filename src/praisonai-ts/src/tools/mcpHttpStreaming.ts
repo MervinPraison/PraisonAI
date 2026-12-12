@@ -2,7 +2,7 @@
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { MCPTool, MCPToolInfo } from './mcpSse';
-import { createMcpLifecycle, createToolDiscoveryClient } from '../utils/mcp-pagination';
+import { createMcpLifecycle, createToolDiscoveryClient, discoverMcpTools } from '../utils/mcp-pagination';
 
 interface ToolDefinition {
   name: string;
@@ -96,19 +96,18 @@ export class MCPHttpStreaming implements Iterable<MCPTool> {
     }
   }
 
-  private readonly setConnected = createMcpLifecycle(() => this.openClient(), () => this.closeClient());
+  private readonly setConnected = createMcpLifecycle(signal => this.openClient(signal), () => this.closeClient());
 
   initialize(): Promise<void> {
     return this.setConnected(true);
   }
 
-  private async openClient(): Promise<void> {
+  private async openClient(signal: AbortSignal): Promise<void> {
     try {
       const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
       this.client = createToolDiscoveryClient(Client, { name: 'praisonai-ts-mcp', version: '1.0.0' });
       const transport = new HTTPStreamingTransport(new URL(this.url));
-      await this.client.connect(transport);
-      const { tools } = await this.client.listTools();
+      const { tools } = await discoverMcpTools(this.client, transport, signal);
       this.tools = tools.map((t: ToolDefinition) => new MCPTool({
         name: t.name,
         description: t.description,

@@ -48,20 +48,40 @@ export function createToolDiscoveryClient(
   return client;
 }
 
+/** Let close interrupt both connection setup and tool discovery. */
+export async function discoverMcpTools(
+  client: Client, transport: Parameters<Client['connect']>[0], signal: AbortSignal,
+) {
+  signal.throwIfAborted();
+  let cancel!: () => void;
+  const closed = new Promise<never>((_, reject) => {
+    cancel = () => reject(signal.reason);
+    signal.addEventListener('abort', cancel, { once: true });
+  });
+  try {
+    await Promise.race([client.connect(transport), closed]);
+    signal.throwIfAborted();
+    return await Promise.race([client.listTools(), closed]);
+  } finally {
+    signal.removeEventListener('abort', cancel);
+  }
+}
+
 /** Share duplicate transitions and order close/reopen across lazy SDK imports. */
-export function createMcpLifecycle(connect: () => Promise<void>, disconnect: () => Promise<void>) {
-  let opening = false;
+export function createMcpLifecycle(connect: (signal: AbortSignal) => Promise<void>, disconnect: () => Promise<void>) {
+  let current: AbortController | undefined;
   let pending = Promise.resolve();
   return (open: boolean): Promise<void> => {
-    if (open === opening) return pending;
-    opening = open;
-    const run = open ? connect : disconnect;
-    // Each caller sees its own error. A failed connection has already cleaned up.
+    if (open === Boolean(current)) return pending;
+    if (!open) current?.abort(new Error('MCP client closed'));
+    const next = open ? new AbortController() : undefined;
+    current = next;
+    const run = next ? () => connect(next.signal) : disconnect;
     const attempt = pending.then(run, run);
     pending = attempt;
     attempt.catch(() => {
       if (pending === attempt) {
-        opening = false;
+        current = undefined;
         pending = Promise.resolve();
       }
     });

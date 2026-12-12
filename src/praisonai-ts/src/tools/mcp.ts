@@ -2,7 +2,7 @@
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { MCPTool, MCPToolInfo, MCP as SSEMCP } from './mcpSse';
 import { HTTPStreamingTransport, MCPHttpStreaming } from './mcpHttpStreaming';
-import { createMcpLifecycle, createToolDiscoveryClient } from '../utils/mcp-pagination';
+import { createMcpLifecycle, createToolDiscoveryClient, discoverMcpTools } from '../utils/mcp-pagination';
 
 export type TransportType = 'auto' | 'sse' | 'http-streaming';
 
@@ -33,13 +33,13 @@ export class MCP implements Iterable<MCPTool> {
     }
   }
 
-  private readonly setConnected = createMcpLifecycle(() => this.openClient(), () => this.closeClient());
+  private readonly setConnected = createMcpLifecycle(signal => this.openClient(signal), () => this.closeClient());
 
   initialize(): Promise<void> {
     return this.setConnected(true);
   }
 
-  private async openClient(): Promise<void> {
+  private async openClient(signal: AbortSignal): Promise<void> {
     try {
       const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
       this.client = createToolDiscoveryClient(Client, { name: 'praisonai-ts-mcp', version: '1.0.0' });
@@ -55,8 +55,7 @@ export class MCP implements Iterable<MCPTool> {
         throw new Error(`Invalid transport type: ${this.actualTransport}`);
       }
       
-      await this.client.connect(transport);
-      const { tools } = await this.client.listTools();
+      const { tools } = await discoverMcpTools(this.client, transport, signal);
       this.tools = tools.map((t: any) => new MCPTool({
         name: t.name,
         description: t.description,

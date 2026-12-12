@@ -89,12 +89,12 @@ describe('MCP tools/list pagination', () => {
   ])('%s closes even while its first import is pending', async (_label, create) => {
     const client = create();
     const close = jest.spyOn(Client.prototype, 'close').mockResolvedValue(undefined);
-    await Promise.all([client.initialize(), client.close()]);
+    await Promise.all([expect(client.initialize()).rejects.toThrow('closed'), client.close()]);
     expect(close).toHaveBeenCalledTimes(1);
     expect(client.isConnected).toBe(false);
     expect([...client]).toEqual([]);
     await client.initialize();
-    expect(Client.prototype.connect).toHaveBeenCalledTimes(2);
+    expect(Client.prototype.connect).toHaveBeenCalledTimes(1);
   });
 
   it.each([
@@ -109,12 +109,33 @@ describe('MCP tools/list pagination', () => {
     expect(client.isConnected).toBe(false);
     expect(close).toHaveBeenCalledTimes(1);
 
-    await Promise.all([client.initialize(), client.close(), client.initialize()]);
+    await Promise.all([expect(client.initialize()).rejects.toThrow('closed'), client.close(), client.initialize()]);
     expect(client.isConnected).toBe(true);
     expect([...client].map(tool => tool.name)).toEqual(['a', 'b', 'c']);
-    expect(Client.prototype.connect).toHaveBeenCalledTimes(3);
+    expect(Client.prototype.connect).toHaveBeenCalledTimes(2);
     await Promise.all([client.close(), client.close()]);
     expect(close).toHaveBeenCalledTimes(3);
+  });
+
+  it('can close a stalled handshake and reconnect', async () => {
+    const client = new MCP('http://localhost/sse');
+    const close = jest.spyOn(Client.prototype, 'close').mockResolvedValue(undefined);
+    let started!: () => void;
+    const connecting = new Promise<void>(resolve => { started = resolve; });
+    jest.mocked(Client.prototype.connect).mockImplementationOnce(() => {
+      started();
+      return new Promise<void>(() => {});
+    });
+    const opening = client.initialize();
+    await connecting;
+    const rejected = expect(opening).rejects.toThrow('closed');
+    await client.close();
+    await rejected;
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(client.isConnected).toBe(false);
+    await client.initialize();
+    expect(client.isConnected).toBe(true);
+    await client.close();
   });
 
   it('MCPClient loads tools from every page', async () => {
