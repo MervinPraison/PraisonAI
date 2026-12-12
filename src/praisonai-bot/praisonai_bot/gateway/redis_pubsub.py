@@ -336,8 +336,8 @@ class RedisPubSubAdapter:
                 # counted as dropped (rather than calling a closed client) and
                 # ``redis_connected`` reports the outage while we reconnect
                 # (Issue #3913). Release both before starting the retry loop.
-                await self._close_stale_connections()
                 self._mark_degraded(str(e))
+                await self._close_stale_connections()
                 recovered = await self._reconnect_with_backoff()
                 if not recovered:
                     # Adapter was disconnected/cancelled while retrying; exit.
@@ -373,15 +373,22 @@ class RedisPubSubAdapter:
                 delay = min(delay * 2, max_delay)
 
     async def _close_stale_connections(self) -> None:
-        handles = (self._pubsub, self._client)
+        pubsub, client = self._pubsub, self._client
         self._pubsub = self._client = None
-        for handle in handles:
+
+        async def close(handle):
             if handle is None:
-                continue
+                return
             try:
                 await handle.close()
             except Exception as exc:
                 logger.debug("Failed to close stale Redis push connection: %s", exc)
+
+        # Shutdown may cancel the listener while the subscription is closing.
+        try:
+            await close(pubsub)
+        finally:
+            await close(client)
 
     async def _reconnect(self) -> None:
         """Rebuild the client + pub/sub handle and re-subscribe channels."""

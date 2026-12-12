@@ -63,6 +63,28 @@ class TestDegradedMarking:
 
 class TestOutageBookkeeping:
     @pytest.mark.asyncio
+    async def test_shutdown_during_outage_closes_detached_client(self):
+        adapter = _adapter(DegradedCapabilityRegistry())
+        adapter._client = client = AsyncMock()
+        adapter._pubsub = pubsub = AsyncMock()
+        pubsub.get_message.side_effect = ConnectionError("dropped")
+        closing = asyncio.Event()
+
+        async def slow_close():
+            closing.set()
+            await asyncio.Event().wait()
+
+        pubsub.close.side_effect = slow_close
+        adapter._listener_task = asyncio.create_task(adapter._run_listener())
+        try:
+            await asyncio.wait_for(closing.wait(), timeout=2)
+            assert adapter.is_degraded
+            assert adapter._client is None
+        finally:
+            await asyncio.wait_for(adapter.disconnect(), timeout=2)
+        client.close.assert_awaited_once()
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("close_fails", [False, True])
     async def test_listener_drops_client_on_outage_so_writes_are_counted(
         self, monkeypatch, close_fails,
