@@ -992,36 +992,32 @@ export class AgentFlow<TInput = any, TOutput = any> {
     if (state.visitedIncludes.has(cycleKey)) {
       throw new Error(`Circular include detected: ${label} was already included in this execution chain`);
     }
-    state.visitedIncludes.add(cycleKey);
+    const includeChain = new Set(state.visitedIncludes).add(cycleKey);
 
-    try {
-      let recipeInput: any = includeStep.input || previousOutput || state.originalInput;
-      if (recipeInput && typeof recipeInput !== 'string') {
-        recipeInput = JSON.stringify(recipeInput);
-      }
-      if (typeof recipeInput === 'string') {
-        recipeInput = substituteWorkflowVariables(recipeInput, context.metadata, previousOutput, state.originalInput);
-      }
-
-      const nested = await workflow.run(recipeInput ?? '', {
-        variables: { ...context.metadata, previous_output: previousOutput },
-        includeChain: state.visitedIncludes,
-      });
-
-      // Merge nested variables back into the parent (Python: {**all_variables, **result.variables}).
-      Object.assign(context.metadata, nested.context?.metadata ?? {});
-
-      const failed = nested.results.find(r => r.status === 'failed');
-      return {
-        output: nested.output,
-        results: nested.results,
-        stop: failed !== undefined && nested.output === undefined,
-        passthrough: false,
-        error: failed?.error,
-      };
-    } finally {
-      state.visitedIncludes.delete(cycleKey);
+    let recipeInput: any = includeStep.input || previousOutput || state.originalInput;
+    if (recipeInput && typeof recipeInput !== 'string') {
+      recipeInput = JSON.stringify(recipeInput);
     }
+    if (typeof recipeInput === 'string') {
+      recipeInput = substituteWorkflowVariables(recipeInput, context.metadata, previousOutput, state.originalInput);
+    }
+
+    const nested = await workflow.run(recipeInput ?? '', {
+      variables: { ...context.metadata, previous_output: previousOutput },
+      includeChain,
+    });
+
+    // Merge nested variables back into the parent (Python: {**all_variables, **result.variables}).
+    Object.assign(context.metadata, nested.context?.metadata ?? {});
+
+    const failed = nested.results.find(r => r.status === 'failed');
+    return {
+      output: nested.output,
+      results: nested.results,
+      stop: failed !== undefined && nested.output === undefined,
+      passthrough: false,
+      error: failed?.error,
+    };
   }
 }
 
