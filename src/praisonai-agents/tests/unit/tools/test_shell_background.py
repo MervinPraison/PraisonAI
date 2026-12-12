@@ -45,6 +45,7 @@ def _wait_exit(tools, process_id, timeout=10):
 
 @pytest.mark.parametrize(("executable", "command"), [
     ("my python", "'./my python' 'print message.py'"),
+    ("my python ", "'./my python ' 'print message.py'"),
     ("my python", '"./my python" "print message.py"'),
     ("O'Brien", shlex.join(["./O'Brien", "print message.py"])),
     ("O 'Brien", shlex.join(["./O 'Brien", "print message.py"])),

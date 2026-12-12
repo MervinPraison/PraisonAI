@@ -223,7 +223,11 @@ class ShellTools:
                     next_quote = command.find("'", next_quote + len(escaped_apostrophe))
                 if (
                     next_quote in (-1, len(command) - 1)
-                    or command[next_quote - 1].isspace()
+                    # A whole-command wrapper adds an extra closing quote
+                    # after the quoted argument. A path may itself end in a space.
+                    or (command[next_quote - 1].isspace()
+                        and command.endswith(command[0] * 2)
+                        and command[next_quote + 1:].strip() != command[0] * 2)
                     or not command[next_quote + 1].isspace()
                 ):
                     command = command[1:-1]
@@ -261,8 +265,12 @@ class ShellTools:
             # Always split command for safety (no shell execution)
             # Use shlex.split with appropriate posix flag
             if platform.system() == 'Windows':
-                # Use shlex with posix=False for Windows to handle quotes properly
-                command = shlex.split(command, posix=False)
+                # Non-POSIX shlex preserves backslashes and surrounding quotes.
+                # Popen quotes the argv list itself, so remove the delimiters.
+                command = [
+                    arg[1:-1] if len(arg) >= 2 and arg[0] in ("'", '"') and arg[-1] == arg[0] else arg
+                    for arg in shlex.split(command, posix=False)
+                ]
             else:
                 command = shlex.split(command)
             # Guard against empty command list (e.g. LLM passed empty string)
