@@ -1,0 +1,108 @@
+name: Benchmark Suite (21 metrics)
+
+# PRs: quick profile, published release (A) vs this checkout (B), interleaved
+# in one job so runner noise hits both equally. Flags changes for review and
+# does not fail the PR. Scheduled/dispatch: the standard or full profile
+# across all frameworks and platforms, with results kept as artifacts.
+
+on:
+  pull_request:
+    paths:
+      - 'src/praisonai-agents/praisonaiagents/**'
+      - 'src/praisonai-agents/pyproject.toml'
+      - 'benchmarks/suite/**'
+      - '.github/workflows/benchmark-suite.yml'
+  schedule:
+    - cron: '0 3 * * 1'   # Mondays 03:00 UTC
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: 'quick | standard | full'
+        required: false
+        default: 'standard'
+      frameworks:
+        description: "Comma-separated ids from frameworks.json, or 'all'"
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmark-suite-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pr-a-vs-b:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a  # v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install cloc
+        run: sudo apt-get update -q && sudo apt-get install -y -q cloc
+      - name: Run quick profile (A vs B)
+        run: python benchmarks/suite/bench.py run --profile quick --out bench-results
+      - name: Compare A vs B
+        run: |
+          python benchmarks/suite/bench.py compare bench-results/results.json bench-results/results.json \
+            --baseline-id praisonaiagents-A --candidate-id praisonaiagents-B --out bench-results/COMPARE.md
+          cat bench-results/COMPARE.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: benchmark-pr-${{ github.event.pull_request.number }}
+          path: bench-results/
+          retention-days: 30
+
+  full-suite:
+    if: github.event_name != 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    # Linux is the reference platform; the others are informative.
+    continue-on-error: ${{ !startsWith(matrix.os, 'ubuntu') }}
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a  # v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install cloc (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -y -q cloc
+      - name: Run suite
+        shell: bash
+        env:
+          PROFILE: ${{ inputs.profile || 'standard' }}
+          FRAMEWORKS: ${{ inputs.frameworks }}
+        run: |
+          args=(run --profile "$PROFILE" --out bench-results)
+          if [ -n "$FRAMEWORKS" ]; then args+=(--frameworks "$FRAMEWORKS"); fi
+          # The Rust harness reads /proc, so Rust runs on Linux only.
+          if [ "$RUNNER_OS" != "Linux" ]; then args+=(--no-rust); fi
+          python benchmarks/suite/bench.py "${args[@]}"
+          cat bench-results/REPORT.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: benchmark-${{ matrix.os }}-${{ github.run_id }}
+          path: bench-results/
+          retention-days: 90

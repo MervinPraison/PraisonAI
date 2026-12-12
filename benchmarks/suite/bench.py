@@ -1,0 +1,1142 @@
+#!/usr/bin/env python3
+"""PraisonAI performance benchmark suite: orchestrator.
+
+Measures the 21 agreed metrics (see METRICS.md) for PraisonAI and competitor
+frameworks, each in its own clean virtual environment, against an instant
+mock LLM server (and optionally a real model with --live).
+
+    python benchmarks/suite/bench.py run --profile standard
+    python benchmarks/suite/bench.py run --profile quick --frameworks praisonaiagents-A,praisonaiagents-B
+    python benchmarks/suite/bench.py report results/<run>/results.json
+    python benchmarks/suite/bench.py compare old/results.json new/results.json
+
+Needs: Python 3.10+, network access to PyPI, and either ``uv`` (preferred, to
+provision the pinned Python) or the pinned Python on PATH. Optional: docker
+(#17), cloc (#20), node/npx (#21 jscpd and the npm target), cargo (Rust).
+The orchestrator itself uses only the standard library; its measurement
+tools (pyperf, pip-audit, tiktoken, psutil) live in a separate tools venv.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import datetime as dt
+import gzip
+import json
+import os
+import platform
+import shutil
+import socket
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent.parent
+IS_WIN = os.name == "nt"
+
+PROFILES = {
+    # PR gate: PraisonAI A vs B only, interleaved, fast settings.
+    "quick": dict(frameworks="praisonaiagents-A,praisonaiagents-B", rounds=2, pyperf="--fast",
+                  install_repeats=1, single_n=100, tool_n=50, flow_n=20, warmup=10,
+                  conc_levels="1,4,16,32", conc_per_slot=10, soak_n=1000, history_turns=100,
+                  first_task_runs=5, container=False, static=True, vulns=True, rust=False, npm=False),
+    # Baseline: every framework, everything except containers.
+    "standard": dict(frameworks="all", rounds=3, pyperf="--fast",
+                     install_repeats=1, single_n=200, tool_n=100, flow_n=30, warmup=20,
+                     conc_levels="1,4,16,32", conc_per_slot=25, soak_n=3000, history_turns=200,
+                     first_task_runs=10, container=False, static=True, vulns=True, rust=True, npm=True),
+    # Release / scheduled: more repeats, containers, rigorous pyperf.
+    "full": dict(frameworks="all", rounds=5, pyperf="--rigorous",
+                 install_repeats=3, single_n=500, tool_n=200, flow_n=50, warmup=50,
+                 conc_levels="1,4,16,32,128", conc_per_slot=50, soak_n=10000, history_turns=200,
+                 first_task_runs=20, container=True, static=True, vulns=True, rust=True, npm=True),
+}
+
+BENCH_ENV = {
+    # Telemetry and update checks off for every framework, so the comparison is
+    # fair and no run phones home. Anything still trying is caught by the
+    # mock's proxy sink and reported as outbound attempts.
+    "PRAISONAI_TELEMETRY_DISABLED": "true",
+    "CREWAI_DISABLE_TELEMETRY": "true",
+    "CREWAI_TRACING_ENABLED": "false",
+    "OTEL_SDK_DISABLED": "true",
+    "AGNO_TELEMETRY": "false",
+    "LANGCHAIN_TRACING_V2": "false",
+    "LANGSMITH_TRACING": "false",
+    "PYDANTIC_AI_NO_VERSION_CHECK": "1",
+    "ANONYMIZED_TELEMETRY": "false",
+    "DO_NOT_TRACK": "1",
+    "OPENAI_API_KEY": "sk-bench-0000000000000000000000000000000000000000",
+    "PYTHONHASHSEED": "0",
+    "PYTHONDONTWRITEBYTECODE": "",
+}
+
+
+# ------------------------------------------------------------------ utils
+
+def log(msg: str) -> None:
+    print(f"[{dt.datetime.now():%H:%M:%S}] {msg}", flush=True)
+
+
+def run(cmd, *, env=None, timeout=1800, cwd=None, check=True, capture=True) -> subprocess.CompletedProcess:
+    r = subprocess.run([str(c) for c in cmd], env=env, timeout=timeout, cwd=cwd, text=True,
+                       stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE if capture else None,
+                       stderr=subprocess.PIPE if capture else None)
+    if check and r.returncode != 0:
+        raise RuntimeError(f"command failed ({r.returncode}): {' '.join(map(str, cmd))}\n"
+                           f"{(r.stderr or '')[-3000:]}")
+    return r
+
+
+def timed(cmd, **kw) -> float:
+    t = time.perf_counter()
+    run(cmd, **kw)
+    return time.perf_counter() - t
+
+
+def dir_size(p: Path) -> tuple[int, int]:
+    total = files = 0
+    for root, _, fs in os.walk(p):
+        for f in fs:
+            fp = os.path.join(root, f)
+            if not os.path.islink(fp):
+                try:
+                    total += os.path.getsize(fp)
+                    files += 1
+                except OSError:
+                    pass
+    return total, files
+
+
+def venv_python(v: Path) -> Path:
+    return v / ("Scripts/python.exe" if IS_WIN else "bin/python")
+
+
+def venv_bin(v: Path, name: str) -> Path:
+    return v / ("Scripts" if IS_WIN else "bin") / (name + (".exe" if IS_WIN else ""))
+
+
+def site_packages(v: Path) -> Path:
+    out = run([venv_python(v), "-c", "import sysconfig;print(sysconfig.get_paths()['purelib'])"]).stdout
+    return Path(out.strip())
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def http_json(url: str, method: str = "GET", timeout: int = 30):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(urllib.request.Request(url, method=method), timeout=timeout) as r:
+        return json.loads(r.read() or b"null")
+
+
+def pypi_json(name: str, version: str | None = None) -> dict | None:
+    url = f"https://pypi.org/pypi/{name}/{version}/json" if version else f"https://pypi.org/pypi/{name}/json"
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(url, timeout=30) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None
+        except Exception:
+            time.sleep(1 + attempt)
+    return None
+
+
+def summarize(values: list[float]) -> dict:
+    v = sorted(x for x in values if x is not None)
+    if not v:
+        return {"n": 0}
+    def pct(p):
+        k = (len(v) - 1) * p
+        lo, hi = int(k), min(int(k) + 1, len(v) - 1)
+        return v[lo] + (v[hi] - v[lo]) * (k - lo)
+    med = statistics.median(v)
+    sd = statistics.stdev(v) if len(v) > 1 else 0.0
+    return {"n": len(v), "median": med, "p95": pct(0.95), "min": v[0], "max": v[-1],
+            "mean": statistics.fmean(v), "stdev": sd, "cv_pct": (100 * sd / statistics.fmean(v)) if statistics.fmean(v) else None}
+
+
+def env_with(extra: dict | None = None, proxy_port: int | None = None) -> dict:
+    e = dict(os.environ)
+    e.update(BENCH_ENV)
+    e.pop("PYTHONDONTWRITEBYTECODE", None)
+    for k in ("OPENAI_BASE_URL", "OPENAI_API_BASE"):
+        e.pop(k, None)
+    if proxy_port:
+        sink = f"http://127.0.0.1:{proxy_port}"
+        for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"):
+            e[k] = sink
+        e["NO_PROXY"] = e["no_proxy"] = "127.0.0.1,localhost"
+    if extra:
+        e.update(extra)
+    return e
+
+
+# --------------------------------------------------------------- toolchain
+
+class Toolchain:
+    """Locates uv / the pinned Python and builds the tools venv."""
+
+    def __init__(self, work: Path, py_version: str):
+        self.work = work
+        self.uv = shutil.which("uv")
+        self.py_version = py_version
+        self.python = self._find_python()
+        self.tools = work / "tools-venv"
+
+    def _find_python(self) -> str:
+        if self.uv:
+            r = run([self.uv, "python", "find", self.py_version], check=False)
+            if r.returncode != 0:
+                run([self.uv, "python", "install", self.py_version])
+                r = run([self.uv, "python", "find", self.py_version])
+            return r.stdout.strip()
+        cand = shutil.which(f"python{self.py_version}") or sys.executable
+        return cand
+
+    def make_venv(self, path: Path) -> Path:
+        if path.exists():
+            shutil.rmtree(path)
+        run([self.python, "-m", "venv", path])
+        # same pip in every venv, so install-time numbers compare like for like
+        run([venv_python(path), "-m", "pip", "install", "-q", "--disable-pip-version-check",
+             "--upgrade", "pip==26.3.1"], check=False)
+        return path
+
+    def ensure_tools(self) -> Path:
+        if not venv_python(self.tools).exists():
+            log("creating tools venv (pyperf, pip-audit, tiktoken, psutil)")
+            self.make_venv(self.tools)
+            run([venv_python(self.tools), "-m", "pip", "install", "-q", "--disable-pip-version-check",
+                 "pyperf==2.11.0", "pip-audit==2.10.1", "tiktoken==0.14.0", "psutil==7.2.2"], check=False)
+        return venv_python(self.tools)
+
+
+# -------------------------------------------------------------- mock server
+
+class Mock:
+    def __init__(self, live_upstream: str | None = None):
+        self.port = free_port()
+        args = [sys.executable, "-I", HERE / "mockllm.py", "--port", str(self.port)]
+        if live_upstream:
+            args += ["--upstream", live_upstream]
+        self.proc = subprocess.Popen([str(a) for a in args], stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+        for _ in range(100):
+            try:
+                http_json(self.root + "/stats", timeout=2)
+                return
+            except Exception:
+                time.sleep(0.05)
+        raise RuntimeError("mock server did not start")
+
+    @property
+    def root(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    @property
+    def base_url(self) -> str:
+        return self.root + "/v1"
+
+    def stats(self) -> dict:
+        return http_json(self.root + "/stats")
+
+    def reset(self) -> None:
+        http_json(self.root + "/reset", "POST")
+
+    def close(self) -> None:
+        self.proc.terminate()
+        with contextlib.suppress(Exception):
+            self.proc.wait(5)
+
+
+# ------------------------------------------------------------ python target
+
+class PythonTarget:
+    def __init__(self, spec: dict, tc: Toolchain, work: Path, cfg: dict, live: str | None):
+        self.spec, self.tc, self.cfg, self.live = spec, tc, cfg, live
+        self.id = spec["id"]
+        self.dir = work / self.id
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.venv = self.dir / "venv"
+        self.install = [s.replace("{repo}", str(REPO)) for s in spec["install"]]
+        self.adapter = HERE / "adapters" / spec["adapter"]
+        self.result: dict = {"id": self.id, "label": spec["label"], "group": spec.get("group"),
+                             "install_spec": spec["install"], "metrics": {}, "workloads": {},
+                             "notes": [], "errors": []}
+        self.mock: Mock | None = None
+        # Every benchmarked process runs in an empty directory: some frameworks
+        # read project files from the working directory (PraisonAI loads
+        # AGENTS.md / CLAUDE.md rules into the system prompt), which would make
+        # results depend on where the suite was started.
+        self.cwd = self.dir / "cwd"
+        self.cwd.mkdir(exist_ok=True)
+
+    @property
+    def py(self) -> Path:
+        return venv_python(self.venv)
+
+    def m(self, key: str, value, **extra) -> None:
+        self.result["metrics"][key] = {"value": value, **extra}
+
+    def err(self, where: str, e: Exception) -> None:
+        log(f"  ! {self.id} {where}: {str(e).splitlines()[0][:200]}")
+        self.result["errors"].append({"where": where, "error": str(e)[:2000]})
+
+    # ---------------------------------------------------- install & footprint
+    def install_and_footprint(self) -> None:
+        cfg = self.cfg
+        pip_flags = ["--disable-pip-version-check", "--no-input", "--progress-bar", "off"]
+        # Baseline: an empty venv with the same pip (subtracted from install size).
+        base = self.tc.make_venv(self.dir / "base-venv")
+        base_size, _ = dir_size(site_packages(base))
+        shutil.rmtree(base, ignore_errors=True)
+
+        uncached, cached = [], []
+        report = self.dir / "pip-report.json"
+        for i in range(cfg["install_repeats"]):
+            cache = self.dir / f"pip-cache-{i}"
+            shutil.rmtree(cache, ignore_errors=True)
+            self.tc.make_venv(self.venv)
+            env = env_with({"PIP_CACHE_DIR": str(cache)})
+            uncached.append(timed([self.py, "-m", "pip", "install", *pip_flags, "--report", report, *self.install],
+                                  env=env, timeout=3600))
+            warm = self.tc.make_venv(self.dir / "cached-venv")
+            cached.append(timed([venv_python(warm), "-m", "pip", "install", *pip_flags, *self.install],
+                                env=env, timeout=3600))
+            shutil.rmtree(warm, ignore_errors=True)
+            shutil.rmtree(cache, ignore_errors=True)
+        self.m("m07_install_time_uncached_s", summarize(uncached)["median"], unit="s", tool="pip",
+               runs=summarize(uncached), note="fresh venv and empty pip cache; network-dependent")
+        self.m("m07_install_time_cached_s", summarize(cached)["median"], unit="s", tool="pip",
+               runs=summarize(cached), note="fresh venv, warm pip cache from the uncached run")
+        if self.tc.uv:
+            with contextlib.suppress(Exception):
+                v = self.dir / "uv-venv"
+                run([self.tc.uv, "venv", "-q", "-p", self.tc.python, v])
+                t = timed([self.tc.uv, "pip", "install", "-q", "--no-cache", "-p", venv_python(v), *self.install])
+                self.m("x_install_time_uv_uncached_s", t, unit="s", tool="uv")
+                shutil.rmtree(v, ignore_errors=True)
+
+        size, files = dir_size(site_packages(self.venv))
+        self.m("m02_install_size_bytes", size - base_size, unit="bytes", files=files)
+        run([self.py, "-m", "pip", "freeze", "--exclude-editable"], check=False)
+        freeze = run([self.py, "-m", "pip", "freeze"]).stdout
+        (self.dir / "freeze.txt").write_text(freeze)
+
+        inv = json.loads(run([self.py, HERE / "helpers" / "inventory.py", ",".join(self.spec["primary"])]).stdout)
+        self.inventory = inv
+        self.result["versions"] = {n: inv["versions"].get(n) for n in inv["top_level"]}
+        self.m("m01_mandatory_dependencies", len(inv["mandatory"]), names=inv["mandatory"])
+        self.m("m08_transitive_dependencies", len(inv["transitive"]), names=inv["transitive"],
+               total_installed=len(inv["installed"]))
+        self._wheel_sizes(report)
+
+    def _wheel_sizes(self, report_path: Path) -> None:
+        rep = json.loads(report_path.read_text())
+        primary = {p.lower().replace("_", "-") for p in self.spec["primary"]}
+        wheel_primary, total, sdist_primary, unknown = 0, 0, 0, []
+        wheel_files = {}
+        for item in rep.get("install", []):
+            md = item["metadata"]
+            name = md["name"].lower().replace("_", "-")
+            url = (item.get("download_info") or {}).get("url", "")
+            fname = url.rsplit("/", 1)[-1]
+            size = None
+            if url.startswith("file:"):
+                path = Path(urllib.request.url2pathname(url[5:]))
+                if path.is_dir():  # local source tree: build the wheel to measure it
+                    out = self.dir / "built-wheel"
+                    shutil.rmtree(out, ignore_errors=True)
+                    run([self.py, "-m", "pip", "wheel", "-q", "--no-deps", "-w", out, path], timeout=900)
+                    whl = next(out.glob("*.whl"))
+                    size, fname = whl.stat().st_size, whl.name
+                    wheel_files[name] = whl
+                elif path.exists():
+                    size = path.stat().st_size
+            else:
+                meta = pypi_json(md["name"], md["version"])
+                if meta:
+                    for u in meta.get("urls", []):
+                        if u["filename"] == fname:
+                            size = u["size"]
+                        if name in primary and u["packagetype"] == "sdist":
+                            sdist_primary += u["size"]
+            if size is None:
+                unknown.append(name)
+                continue
+            total += size
+            if name in primary:
+                wheel_primary += size
+                wheel_files.setdefault(name, url)
+        self.m("m06_wheel_download_bytes", wheel_primary, unit="bytes",
+               note="framework's own wheel(s) only, from PyPI metadata (or built from source)")
+        self.m("x_total_download_bytes", total, unit="bytes", note="all resolved wheels incl. dependencies",
+               unknown=unknown)
+        if sdist_primary:
+            self.m("x_source_archive_bytes", sdist_primary, unit="bytes")
+        # wheel contents ranking for the primary wheel(s)
+        rank = {}
+        for name, src in wheel_files.items():
+            try:
+                if isinstance(src, Path):
+                    whl = src
+                else:
+                    d = self.dir / "dl"
+                    d.mkdir(exist_ok=True)
+                    whl = d / src.rsplit("/", 1)[-1]
+                    if not whl.exists():
+                        urllib.request.urlretrieve(src, whl)
+                rank[name] = json.loads(run([sys.executable, HERE / "helpers" / "wheel_contents.py", whl, "15"]).stdout)
+            except Exception as e:
+                self.err("wheel_contents", e)
+        self.result["wheel_contents"] = rank
+
+    def add_measurement_deps(self) -> None:
+        run([self.py, "-m", "pip", "install", "-q", "--disable-pip-version-check", "psutil==7.2.2"])
+
+    # ---------------------------------------------------------------- static
+    def static(self, tools_py: Path) -> None:
+        files = [f for fs in self.inventory["files"].values() for f in fs
+                 if "/tests/" not in f.replace("\\", "/") and "/test/" not in f.replace("\\", "/")
+                 and not os.path.basename(f).startswith("test_")]
+        listing = self.dir / "source-files.txt"
+        listing.write_text("\n".join(files))
+        # 20. Lines of code
+        cloc = shutil.which("cloc")
+        if cloc and files:
+            try:
+                out = json.loads(run([cloc, "--json", "--quiet", f"--list-file={listing}"]).stdout)
+                py = out.get("Python", {})
+                self.m("m20_lines_of_code", py.get("code"), unit="lines", tool="cloc",
+                       comment=py.get("comment"), blank=py.get("blank"), files=py.get("nFiles"))
+            except Exception as e:
+                self.err("cloc", e)
+        elif files:
+            n = 0
+            for f in files:
+                with contextlib.suppress(Exception), open(f, encoding="utf-8", errors="ignore") as fh:
+                    n += sum(1 for line in fh if line.strip() and not line.strip().startswith("#"))
+            self.m("m20_lines_of_code", n, unit="lines", tool="builtin (non-blank, non-comment lines)")
+        # 21. Code duplication
+        value, extra = self._duplication(files)
+        self.m("m21_code_duplication_pct", value, **extra)
+
+    def _duplication(self, files: list[str]) -> tuple[float | None, dict]:
+        """jscpd with fixed thresholds (70 tokens, 6 lines), the same for every framework."""
+        npx = shutil.which("npx")
+        if npx and files:
+            try:
+                src = self.dir / "dup-src"
+                shutil.rmtree(src, ignore_errors=True)
+                common = os.path.commonpath(files)
+                for f in files:
+                    dst = src / os.path.relpath(f, common)
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(f, dst)
+                outd = self.dir / "jscpd"
+                run([npx, "--yes", "jscpd@5.4.3", "--silent", "--format", "python", "--min-tokens", "70",
+                     "--min-lines", "6", "--reporters", "json", "--output", outd, src], timeout=1800, check=False)
+                rep = json.loads((outd / "jscpd-report.json").read_text())
+                tot = rep["statistics"]["total"]
+                return round(tot["percentage"], 2), {
+                    "unit": "% of lines", "tool": "jscpd 5.4.3 (min 70 tokens, 6 lines)",
+                    "clones": tot.get("clones"), "duplicated_lines": tot.get("duplicatedLines"),
+                    "lines": tot.get("lines")}
+            except Exception as e:
+                self.err("jscpd", e)
+        return None, {"status": "n/a: npx (Node.js) not available" if not npx else "error"}
+
+    # -------------------------------------------------------------- runtime
+    def worker(self, workload: str, params: dict, timeout: int = 3600, cwd: Path | None = None) -> dict:
+        out = self.dir / f"w-{workload}-{time.time_ns()}.json"
+        cmd = [self.py, HERE / "worker.py", "--adapter", self.adapter, "--workload", workload,
+               "--base-url", self.mock.base_url, "--out", out, "--log", self.dir / f"log-{workload}.txt"]
+        for k, v in params.items():
+            cmd += ["--param", f"{k}={v}"]
+        t = time.perf_counter()
+        r = run(cmd, env=env_with(proxy_port=self.mock.port), timeout=timeout, check=False, cwd=cwd or self.cwd)
+        wall = time.perf_counter() - t
+        if not out.exists():
+            return {"status": "error", "error": f"worker exited {r.returncode} without output",
+                    "stderr": (r.stderr or "")[-1500:]}
+        res = json.loads(out.read_text())
+        res["process_wall_s"] = wall
+        out.unlink()
+        return res
+
+    def wants(self, workload: str) -> bool:
+        return workload in self.spec.get("workloads", WORKLOAD_ORDER)
+
+    def pyperf_command(self, tools_py: Path, name: str, argv: list) -> dict | None:
+        out = self.dir / f"pyperf-{name}.json"
+        out.unlink(missing_ok=True)
+        cmd = [tools_py, "-m", "pyperf", "command", *self.cfg["pyperf"].split(), "--copy-env", "-q",
+               "--name", name, "-o", out, *argv]
+        try:
+            run(cmd, env=env_with(proxy_port=self.mock.port if self.mock else None), timeout=3600, cwd=self.cwd)
+            data = json.loads(out.read_text())
+            vals = [v for r in data["benchmarks"][0]["runs"] for v in r.get("values", [])]
+            s = summarize([v * 1e3 for v in vals])
+            s["unit"] = "ms"
+            return s
+        except Exception as e:
+            self.err(f"pyperf {name}", e)
+            return None
+
+
+WORKLOAD_ORDER = ["import", "cold", "first_task", "init", "single", "tool", "multistep", "multiagent",
+                  "history", "concurrent", "soak", "tokens"]
+
+
+# ------------------------------------------------------------ token counting
+
+def make_counter(tools_py: Path):
+    """Returns a function counting tokens in a list of request bodies.
+
+    Uses tiktoken o200k_base in the tools venv (approximating the provider's
+    chat formatting per the OpenAI cookbook); falls back to chars/4, flagged
+    as an estimate.
+    """
+    script = r'''
+import json, sys
+bodies = json.load(sys.stdin)
+try:
+    import tiktoken
+    enc = tiktoken.get_encoding("o200k_base"); method = "tiktoken o200k_base (cookbook chat formula)"
+    count = lambda s: len(enc.encode(s))
+except Exception as e:
+    method = "estimate: characters / 4 (tiktoken unavailable)"; count = lambda s: (len(s) + 3) // 4
+out = []
+for b in bodies:
+    n = 3
+    for m in b.get("messages") or []:
+        n += 3
+        c = m.get("content")
+        if isinstance(c, list):
+            c = " ".join(p.get("text", "") for p in c if isinstance(p, dict))
+        n += count(str(m.get("role", ""))) + count(c or "")
+        if m.get("tool_calls"):
+            n += count(json.dumps(m["tool_calls"]))
+        if m.get("name"):
+            n += 1 + count(m["name"])
+    if b.get("tools"):
+        n += count(json.dumps(b["tools"]))
+    if b.get("response_format"):
+        n += count(json.dumps(b["response_format"]))
+    out.append(n)
+print(json.dumps({"method": method, "tokens": out}))
+'''
+    def counter(bodies: list) -> dict:
+        r = subprocess.run([str(tools_py), "-c", script], input=json.dumps(bodies), text=True,
+                           capture_output=True, timeout=300)
+        return json.loads(r.stdout)
+    return counter
+
+
+# ---------------------------------------------------------------- the run
+
+def environment_metadata(tc: Toolchain, profile: str, cfg: dict) -> dict:
+    meta = {
+        "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+        "profile": profile, "config": cfg,
+        "platform": platform.platform(), "machine": platform.machine(),
+        "processor": platform.processor(), "cpu_count": os.cpu_count(),
+        "orchestrator_python": sys.version.split()[0], "benchmark_python": tc.python,
+        "uv": shutil.which("uv") is not None, "argv": sys.argv,
+    }
+    with contextlib.suppress(Exception):
+        meta["benchmark_python_version"] = run([tc.python, "-c", "import sys;print(sys.version)"]).stdout.strip()
+    with contextlib.suppress(Exception):
+        meta["git_sha"] = run(["git", "-C", REPO, "rev-parse", "HEAD"]).stdout.strip()
+        meta["git_dirty"] = bool(run(["git", "-C", REPO, "status", "--porcelain"]).stdout.strip())
+    with contextlib.suppress(Exception):
+        meta["load_avg"] = os.getloadavg()
+    if sys.platform.startswith("linux"):
+        with contextlib.suppress(Exception):
+            for line in open("/proc/cpuinfo"):
+                if line.startswith("model name"):
+                    meta["cpu_model"] = line.split(":", 1)[1].strip()
+                    break
+            meta["mem_total_kb"] = int(next(l for l in open("/proc/meminfo") if l.startswith("MemTotal")).split()[1])
+            gov = Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
+            if gov.exists():
+                meta["cpu_governor"] = gov.read_text().strip()
+    for tool in ("cloc", "docker", "npx", "cargo"):
+        meta[f"has_{tool}"] = shutil.which(tool) is not None
+    return meta
+
+
+def cmd_run(args) -> Path:
+    cfg = dict(PROFILES[args.profile])
+    for k in ("rounds", "single_n", "soak_n"):
+        if getattr(args, k, None):
+            cfg[k] = getattr(args, k)
+    if args.container:
+        cfg["container"] = True
+    spec = json.loads((HERE / "frameworks.json").read_text())
+    wanted = (args.frameworks or cfg["frameworks"])
+    pool = spec["frameworks"]
+    names = set(wanted.split(","))
+    chosen = pool if wanted == "all" else [f for f in pool if f["id"] in names]
+    do_rust = not args.no_rust and not args.live and (
+        "praisonai-rust" in names or (wanted == "all" and cfg.get("rust")))
+    do_npm = not args.no_npm and not args.live and (
+        "praisonai-ts" in names or (wanted == "all" and cfg.get("npm")))
+    known = {f["id"] for f in pool} | {"praisonai-rust", "praisonai-ts", "all"}
+    if names - known:
+        sys.exit(f"unknown framework ids: {sorted(names - known)}")
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    out_dir = Path(args.out or HERE / "results" / f"{stamp}-{args.profile}")
+    work = Path(args.work or tempfile.mkdtemp(prefix="praison-bench-"))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tc = Toolchain(work, spec.get("python", "3.12"))
+    tools_py = tc.ensure_tools()
+    meta = environment_metadata(tc, args.profile, cfg)
+    meta["live"] = bool(args.live)
+    log(f"profile={args.profile} frameworks={[f['id'] for f in chosen]} work={work}")
+
+    targets = [PythonTarget(f, tc, work, cfg, args.live) for f in chosen]
+    if "openai-direct" not in [t.id for t in targets]:
+        # always needed as the token-overhead and execution-overhead reference
+        ref = next(f for f in pool if f["id"] == "openai-direct")
+        t = PythonTarget(ref, tc, work, cfg, args.live)
+        t.reference_only = True
+        targets.append(t)
+
+    # Phase 1: install, footprint, static analysis (sequential; network-bound)
+    for t in targets:
+        log(f"[{t.id}] install + footprint")
+        try:
+            t.install_and_footprint()
+            if cfg["vulns"] and not getattr(t, "reference_only", False):
+                vulnerabilities(t, tools_py)
+            t.add_measurement_deps()
+            if cfg["static"] and not getattr(t, "reference_only", False):
+                t.static(tools_py)
+        except Exception as e:
+            t.err("install", e)
+            t.broken = True
+
+    live_up = args.live if args.live else None
+    for t in targets:
+        if not getattr(t, "broken", False):
+            t.mock = Mock(live_up)
+
+    runnable = [t for t in targets if not getattr(t, "broken", False)]
+    rounds = cfg["rounds"]
+    # Phase 2: startup metrics via pyperf, external timing (interleaved by target)
+    log("startup metrics (pyperf)")
+    for t in runnable:
+        base = t.pyperf_command(tools_py, "python-startup", [t.py, "-c", "import os; os._exit(0)"])
+        imp_pkg = t.pyperf_command(tools_py, "import-pkg", [t.py, "-c", f"{t.spec['import_pkg']}; import os; os._exit(0)"])
+        imp_agent = t.pyperf_command(tools_py, "import-agent", [t.py, "-c", f"{t.spec['import_agent']}; import os; os._exit(0)"])
+        if base and imp_agent:
+            t.m("m03_import_time_ms", imp_agent["median"] - base["median"], unit="ms",
+                statement=t.spec["import_agent"], raw=imp_agent, interpreter_startup=base,
+                method="pyperf command of the statement a user writes to get an agent, minus bare interpreter startup")
+        if base and imp_pkg:
+            t.m("x_import_pkg_ms", imp_pkg["median"] - base["median"], unit="ms", statement=t.spec["import_pkg"],
+                raw=imp_pkg, note="bare top-level package import; misleading alone for lazy or namespace packages")
+        if t.wants("cold") and "cold" not in getattr_unsupported(t):
+            cold = t.pyperf_command(tools_py, "cold-start", [t.py, HERE / "helpers" / "cold.py", t.adapter, t.mock.base_url])
+            if cold:
+                t.m("m09_cold_start_ms", cold["median"], unit="ms", raw=cold,
+                    method="pyperf command: process launch to agent ready, no model call",
+                    minus_interpreter_ms=(cold["median"] - base["median"]) if base else None)
+        # import-time attribution (one run of -X importtime)
+        with contextlib.suppress(Exception):
+            r = run([t.py, "-X", "importtime", "-c", t.spec["import_agent"]], env=env_with(), check=False, cwd=t.cwd)
+            rows = []
+            for line in r.stderr.splitlines():
+                if line.startswith("import time:") and "|" in line:
+                    parts = [p.strip() for p in line[12:].split("|")]
+                    if parts[0].isdigit():
+                        rows.append((int(parts[1]), parts[2]))
+            t.result["import_attribution_top"] = [{"cumulative_us": c, "module": m.strip()} for c, m in sorted(rows, reverse=True)[:20]]
+
+    # Phase 3: in-process workloads, interleaved: round r runs every target once.
+    params = {
+        "import": {}, "cold": {}, "first_task": {},
+        "init": {"n": 200},
+        "single": {"n": cfg["single_n"], "warmup": cfg["warmup"]},
+        "tool": {"n": cfg["tool_n"], "warmup": cfg["warmup"]},
+        "multistep": {"n": cfg["flow_n"], "warmup": max(2, cfg["warmup"] // 5)},
+        "multiagent": {"n": cfg["flow_n"], "warmup": max(2, cfg["warmup"] // 5)},
+        "history": {"turns": cfg["history_turns"], "bucket": max(10, cfg["history_turns"] // 5)},
+        "concurrent": {"levels": cfg["conc_levels"], "per_slot": cfg["conc_per_slot"], "min_tasks": 100},
+        "soak": {"n": cfg["soak_n"], "warmup": 200, "every": max(50, cfg["soak_n"] // 20)},
+        "tokens": {},
+    }
+    repeated = {"import": rounds, "init": rounds, "single": rounds, "tool": rounds, "multistep": rounds,
+                "multiagent": rounds, "first_task": cfg["first_task_runs"]}
+    if args.live:
+        # Live: fewer, smaller runs (real tokens cost money); no soak/history/concurrency sweep.
+        for k in ("single", "tool", "multistep", "multiagent"):
+            params[k] = {"n": args.live_n, "warmup": 1}
+        for k in ("soak", "history", "concurrent"):
+            params.pop(k)
+    for wl in [w for w in WORKLOAD_ORDER if w in params and w != "cold"]:
+        reps = 1 if args.live else repeated.get(wl, 1)
+        log(f"workload {wl} x{reps}")
+        for r_i in range(reps):
+            for t in runnable:
+                if not t.wants(wl) or (getattr(t, "reference_only", False) and wl not in ("single", "tool", "tokens", "first_task", "concurrent")):
+                    continue
+                if args.live:
+                    t.mock.reset()
+                res = t.worker(wl, params[wl])
+                if args.live:
+                    with contextlib.suppress(Exception):
+                        res["live_stats"] = t.mock.stats()
+                t.result["workloads"].setdefault(wl, []).append(res)
+                if res.get("status") == "error":
+                    t.err(f"workload {wl}", Exception(res.get("error", "")))
+                if wl == "tokens" and not args.live:
+                    # same task, run from a folder holding a typical AGENTS.md
+                    # (copied outside this repo: frameworks may also walk up to a git root)
+                    proj = t.dir / "project"
+                    if not proj.exists():
+                        shutil.copytree(HERE / "fixtures" / "project", proj)
+                    t.result["workloads"].setdefault("tokens_project_dir", []).append(
+                        t.worker("tokens", {}, cwd=proj))
+    for t in runnable:
+        with contextlib.suppress(Exception):
+            t.result["outbound_attempts"] = t.mock.stats().get("outbound", {})
+        if args.live:
+            t.result["live"] = True
+
+    # CLI startup for targets that declare it
+    for t in runnable:
+        for argv in t.spec.get("cli", []):
+            exe = venv_bin(t.venv, argv[0])
+            s = t.pyperf_command(tools_py, "cli-" + "-".join(argv[1:]).strip("-"), [exe, *argv[1:]])
+            if s:
+                t.m("x_cli_" + "_".join(a.strip("-") for a in argv[1:]) + "_ms", s["median"], unit="ms", raw=s)
+
+    # Phase 4: derive metrics
+    ref = next((t for t in targets if t.id == "openai-direct"), None)
+    counter = make_counter(tools_py)
+    for t in runnable:
+        derive_runtime_metrics(t, ref, counter)
+
+    if cfg["container"] and shutil.which("docker"):
+        log("container images")
+        base_sizes = docker_base_sizes(work)
+        for t in [t for t in targets if not getattr(t, "reference_only", False)]:
+            container_metrics(t, work, base_sizes)
+
+    for t in runnable:
+        t.mock.close()
+
+    results = {"meta": meta, "frameworks": {t.id: t.result for t in targets if not getattr(t, "reference_only", False)},
+               "reference": {t.id: t.result for t in targets if getattr(t, "reference_only", False)}}
+    if do_rust:
+        from extras import rust_target  # noqa: E402
+        for rs in spec.get("rust", []):
+            results["frameworks"][rs["id"]] = rust_target(rs, work, cfg, tools_py, Mock, log, REPO, HERE)
+    if do_npm:
+        from extras import npm_target  # noqa: E402
+        for ns in spec.get("npm", []):
+            results["frameworks"][ns["id"]] = npm_target(ns, work, cfg, tools_py, log)
+    path = out_dir / "results.json"
+    path.write_text(json.dumps(results, indent=1, default=str))
+    from report import render  # noqa: E402
+    (out_dir / "REPORT.md").write_text(render(results))
+    log(f"done: {path} and {out_dir / 'REPORT.md'}")
+    if not args.keep:
+        shutil.rmtree(work, ignore_errors=True)
+    return path
+
+
+def getattr_unsupported(t: PythonTarget) -> dict:
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("ad_probe_" + t.id.replace("-", "_"), t.adapter)
+    mod = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(mod)  # adapters import frameworks lazily, so this is safe
+    except Exception:
+        return {}
+    return getattr(mod, "UNSUPPORTED", {})
+
+
+def _ok_runs(t: PythonTarget, wl: str) -> list[dict]:
+    return [r for r in t.result["workloads"].get(wl, []) if r.get("status") == "ok"]
+
+
+def _status(t: PythonTarget, wl: str) -> str | None:
+    runs = t.result["workloads"].get(wl, [])
+    if not runs:
+        return None
+    if any(r.get("status") == "not_applicable" for r in runs):
+        return "n/a: " + runs[0].get("reason", "")
+    if not _ok_runs(t, wl):
+        return "error: " + runs[0].get("error", "")[:200]
+    return None
+
+
+def derive_runtime_metrics(t: PythonTarget, ref: PythonTarget | None, counter) -> None:
+    M = t.m
+
+    def na(key, wl):
+        s = _status(t, wl)
+        if s:
+            M(key, None, status=s)
+        return s
+
+    # 18. Module loading count (worker import, median across fresh processes)
+    imp = _ok_runs(t, "import")
+    if imp:
+        M("m18_modules_loaded", int(statistics.median(r["modules_added_by_import"] for r in imp)),
+          unit="modules", after="import of the package (sys.modules delta, fresh interpreter)")
+    ini = _ok_runs(t, "init")
+    if ini:
+        M("m05_agent_init_ms", statistics.median(r["cold_init_ms"] for r in ini), unit="ms",
+          detail="first agent after import (cold); includes any lazy imports it triggers",
+          warm_median_ms=statistics.median(r["warm_init_ms"]["median"] for r in ini),
+          modules_added_by_first_init=statistics.median(r["modules_added_by_first_init"] for r in ini))
+    else:
+        na("m05_agent_init_ms", "init")
+    ft = _ok_runs(t, "first_task")
+    if ft:
+        M("x_first_task_cold_ms", summarize([r["ready_to_done_ms_since_interpreter_start"] for r in ft])["median"],
+          unit="ms", detail="interpreter start to first completed task against the mock (catches deferred imports)",
+          first_call_only_ms=summarize([r["first_task_ms"] for r in ft]),
+          modules_after_first_task=statistics.median(r["modules_total_after_first_task"] for r in ft),
+          success=all(r.get("success") for r in ft))
+    else:
+        na("x_first_task_cold_ms", "first_task")
+
+    # Task workloads: 10, 11, 4, 12, 16
+    ref_single = None
+    if ref is not None and _ok_runs(ref, "single"):
+        ref_single = statistics.median(r["task_ms"]["median"] for r in _ok_runs(ref, "single"))
+    ref_tool = None
+    if ref is not None and _ok_runs(ref, "tool"):
+        ref_tool = statistics.median(r["task_ms"]["median"] for r in _ok_runs(ref, "tool"))
+    per = {}
+    for wl in ("single", "tool", "multistep", "multiagent"):
+        runs = _ok_runs(t, wl)
+        if not runs:
+            per[wl] = {"status": _status(t, wl) or "not run"}
+            continue
+        meds = [r["task_ms"]["median"] for r in runs]
+        per[wl] = {
+            "task_ms_median": statistics.median(meds),
+            "task_ms_p95": statistics.median(r["task_ms"]["p95"] for r in runs),
+            "between_process_cv_pct": summarize(meds)["cv_pct"],
+            "cpu_s_per_task": statistics.median(r["cpu_s_per_task"] for r in runs),
+            "cpu_util_pct_of_one_core": statistics.median(r["cpu_util_pct_of_one_core"] for r in runs),
+            "requests_per_task": statistics.median(r["requests_per_task"] for r in runs),
+            "requests_per_successful_task": statistics.median(
+                [r["requests_per_successful_task"] for r in runs if r["requests_per_successful_task"]] or [0]),
+            "success_rate": sum(r["success"] for r in runs) / max(1, sum(r["tasks"] for r in runs)),
+            "peak_rss_mib": max((r.get("peak_rss_kernel_mib") or 0) for r in runs),
+            "peak_rss_sampled_incl_children_mib": max(r["peak_rss_sampled_mib"] for r in runs),
+            "memory_after_warmup": runs[0]["memory_after_warmup"],
+            "processes": len(runs),
+            "mode": getattr_modes(t).get(wl, "native"),
+        }
+        if live := [r.get("live_stats") for r in runs if r.get("live_stats")]:
+            per[wl]["live_usage"] = live[0].get("usage")
+    t.result["tasks"] = per
+    if "task_ms_median" in per.get("single", {}):
+        s = per["single"]
+        M("m10_execution_overhead_ms", s["task_ms_median"] - (ref_single or 0) if ref_single is not None else s["task_ms_median"],
+          unit="ms per task", single_task_ms=s["task_ms_median"], direct_sdk_task_ms=ref_single,
+          tool_task_ms=per.get("tool", {}).get("task_ms_median"), direct_sdk_tool_task_ms=ref_tool,
+          multistep_ms=per.get("multistep", {}).get("task_ms_median"),
+          multiagent_ms=per.get("multiagent", {}).get("task_ms_median"),
+          method="median task time against the instant mock, minus the direct openai SDK doing the same task")
+        M("m11_cpu_seconds_per_task", s["cpu_s_per_task"], unit="CPU s per task",
+          utilisation_pct_of_one_core=s["cpu_util_pct_of_one_core"],
+          tool=per.get("tool", {}).get("cpu_s_per_task"))
+        mem = s["memory_after_warmup"]
+        M("m04_runtime_memory_mib", mem.get("uss_mib", mem.get("rss_mib")), unit="MiB",
+          metric="USS" if "uss_mib" in mem else "RSS", rss_mib=mem.get("rss_mib"), pss_mib=mem.get("pss_mib"),
+          detail="steady state after warm-up of the single-task workload; includes child processes")
+        M("m12_peak_memory_mib", max(v.get("peak_rss_mib", 0) for v in per.values() if isinstance(v, dict)),
+          unit="MiB", per_workload={k: v.get("peak_rss_mib") for k, v in per.items()},
+          detail="kernel peak RSS of each workload process; max across single/tool/multistep/multiagent")
+        M("m16_api_calls_per_task", s["requests_per_successful_task"], unit="requests per successful task",
+          expected={"single": 1, "tool": 2, "multistep": 3, "multiagent": 3},
+          observed={k: v.get("requests_per_successful_task") for k, v in per.items()},
+          success_rate={k: v.get("success_rate") for k, v in per.items()},
+          retries="the mock never fails, so retries are 0 by construction; the live suite records them")
+    else:
+        for k in ("m10_execution_overhead_ms", "m11_cpu_seconds_per_task", "m04_runtime_memory_mib",
+                  "m12_peak_memory_mib", "m16_api_calls_per_task"):
+            M(k, None, status=per.get("single", {}).get("status"))
+
+    # 13. Memory growth
+    soak = _ok_runs(t, "soak")
+    if soak:
+        r = soak[0]
+        M("m13_memory_growth_mib_per_1000", r.get("uss_mib_per_1000_tasks") if r.get("uss_mib_per_1000_tasks") is not None else r.get("rss_mib_per_1000_tasks"),
+          unit="MiB per 1,000 tasks", rss_slope=r.get("rss_mib_per_1000_tasks"), uss_slope=r.get("uss_mib_per_1000_tasks"),
+          tasks=r.get("tasks"), samples=r.get("samples"), method="least-squares slope after warm-up, gc.collect() before each sample")
+    else:
+        na("m13_memory_growth_mib_per_1000", "soak")
+
+    # 14. Concurrent throughput
+    conc = _ok_runs(t, "concurrent")
+    if conc:
+        lv = conc[0]["levels"]
+        M("m14_throughput_tasks_per_s", {str(l["concurrency"]): round(l["tasks_per_s"], 1) for l in lv},
+          unit="tasks/s by concurrency", mode=conc[0]["mode"],
+          failures={str(l["concurrency"]): l["failures"] for l in lv},
+          p95_latency_ms={str(l["concurrency"]): round(l["latency_ms"].get("p95", 0), 2) for l in lv},
+          cpu_util_pct_of_one_core={str(l["concurrency"]): round(l["cpu_util_pct_of_one_core"], 1) for l in lv})
+    else:
+        na("m14_throughput_tasks_per_s", "concurrent")
+
+    # History growth (added)
+    hist = _ok_runs(t, "history")
+    if hist:
+        M("x_overhead_vs_history", [(b["history_messages_at_start"], round(b["median_ms"], 2)) for b in hist[0]["buckets"]],
+          unit="(history messages, median ms per turn)")
+    else:
+        na("x_overhead_vs_history", "history")
+
+    # 15. Token overhead vs the direct SDK reference
+    tok = _ok_runs(t, "tokens")
+    rtok = _ok_runs(ref, "tokens") if ref is not None else []
+    if tok and rtok:
+        out = {}
+        for kind in ("single", "tool"):
+            mine = counter(tok[0][kind]["requests"])
+            base = counter(rtok[0][kind]["requests"])
+            out[kind] = {"framework_input_tokens": sum(mine["tokens"]), "direct_input_tokens": sum(base["tokens"]),
+                         "overhead_tokens": sum(mine["tokens"]) - sum(base["tokens"]),
+                         "requests": len(mine["tokens"]), "method": mine["method"]}
+        M("m15_token_overhead_tokens", out["single"]["overhead_tokens"], unit="input tokens per task vs direct SDK",
+          detail=out, output_tokens="fixed by the mock; measured only in the live suite")
+        t.result["captured_first_request"] = tok[0]["single"]["requests"][:1]
+        proj = _ok_runs(t, "tokens_project_dir")
+        if proj:
+            mine = counter(proj[0]["single"]["requests"])
+            M("x_token_overhead_in_project_dir", sum(mine["tokens"]) - out["single"]["direct_input_tokens"],
+              unit="input tokens per task vs direct SDK", method=mine["method"],
+              detail="same single task, run from a folder containing a 1 KB AGENTS.md "
+                     "(benchmarks/suite/fixtures/project); shows project files a framework loads on its own")
+    else:
+        na("m15_token_overhead_tokens", "tokens")
+
+
+def getattr_modes(t: PythonTarget) -> dict:
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("ad_modes_" + t.id.replace("-", "_"), t.adapter)
+    mod = importlib.util.module_from_spec(spec)
+    with contextlib.suppress(Exception):
+        spec.loader.exec_module(mod)
+    return getattr(mod, "MODES", {})
+
+
+# ---------------------------------------------------------- vulnerabilities
+
+OSV_CACHE: dict = {}
+
+
+def osv_severity(vid: str) -> str:
+    if vid in OSV_CACHE:
+        return OSV_CACHE[vid]
+    sev = "UNKNOWN"
+    try:
+        with urllib.request.urlopen(f"https://api.osv.dev/v1/vulns/{vid}", timeout=30) as r:
+            d = json.load(r)
+        ds = (d.get("database_specific") or {}).get("severity")
+        if ds:
+            sev = ds.upper()
+        else:
+            for s in d.get("severity") or []:
+                if s.get("type", "").startswith("CVSS"):
+                    sev = cvss_bucket(s.get("score", ""))
+                    break
+            if sev == "UNKNOWN":
+                for alias in d.get("aliases") or []:
+                    if alias.startswith("GHSA-") and alias != vid:
+                        sev = osv_severity(alias)
+                        break
+    except Exception:
+        pass
+    OSV_CACHE[vid] = sev
+    return sev
+
+
+def cvss_bucket(vector: str) -> str:
+    """Rough CVSS v3 base-score bucket from the impact metrics in the vector."""
+    try:
+        parts = dict(p.split(":") for p in vector.split("/")[1:])
+        impact = sum({"H": 2, "L": 1, "N": 0}.get(parts.get(k, "N"), 0) for k in ("C", "I", "A"))
+        net = parts.get("AV") == "N"
+        if impact >= 5 and net:
+            return "CRITICAL"
+        if impact >= 4 or (impact >= 2 and net):
+            return "HIGH"
+        return "MODERATE" if impact >= 1 else "LOW"
+    except Exception:
+        return "UNKNOWN"
+
+
+def vulnerabilities(t: PythonTarget, tools_py: Path) -> None:
+    freeze = t.dir / "freeze.txt"
+    r = run([tools_py, "-m", "pip_audit", "-r", freeze, "--no-deps", "--disable-pip", "-f", "json",
+             "--progress-spinner", "off"], check=False, timeout=1800)
+    try:
+        data = json.loads(r.stdout)
+    except Exception:
+        t.err("pip-audit", Exception((r.stderr or "")[-500:]))
+        return
+    findings, by_sev = [], {}
+    for dep in data.get("dependencies", []):
+        for v in dep.get("vulns", []):
+            sev = osv_severity(v["id"])
+            by_sev[sev] = by_sev.get(sev, 0) + 1
+            findings.append({"package": dep["name"], "version": dep["version"], "id": v["id"],
+                             "fix_versions": v.get("fix_versions"), "severity": sev})
+    t.m("m19_dependency_vulnerabilities", len(findings), by_severity=by_sev, findings=findings,
+        tool="pip-audit (PyPI/OSV advisories), severity from OSV")
+
+
+# ---------------------------------------------------------------- containers
+
+DOCKER_BASE = "python:3.12-slim"
+
+
+def _image_sizes(tag: str) -> tuple[int, int]:
+    local = int(run(["docker", "image", "inspect", "-f", "{{.Size}}", tag]).stdout.strip())
+    p = subprocess.Popen(["docker", "save", tag], stdout=subprocess.PIPE)
+    n = 0
+    comp = gzip.GzipFile(fileobj=_Counter(), mode="wb", compresslevel=6)
+    while chunk := p.stdout.read(1 << 20):
+        comp.write(chunk)
+    comp.close()
+    p.wait()
+    return local, comp.fileobj.n
+
+
+class _Counter:
+    def __init__(self):
+        self.n = 0
+
+    def write(self, b):
+        self.n += len(b)
+
+    def flush(self):
+        pass
+
+
+def docker_base_sizes(work: Path) -> tuple[int, int]:
+    run(["docker", "pull", "-q", DOCKER_BASE], timeout=1800)
+    return _image_sizes(DOCKER_BASE)
+
+
+def container_metrics(t: PythonTarget, work: Path, base: tuple[int, int]) -> None:
+    ctx = t.dir / "docker"
+    shutil.rmtree(ctx, ignore_errors=True)
+    ctx.mkdir()
+    specs = []
+    for s in t.install:
+        p = Path(s)
+        if p.exists():
+            shutil.copytree(p, ctx / p.name, ignore=shutil.ignore_patterns(".git", "__pycache__", "tests"))
+            specs.append(f"./{p.name}")
+        else:
+            specs.append(s)
+    (ctx / "Dockerfile").write_text(
+        f"FROM {DOCKER_BASE}\nWORKDIR /src\nCOPY . /src\n"
+        f"RUN pip install --no-cache-dir --disable-pip-version-check {' '.join(repr(s) for s in specs)} \\\n"
+        f" && rm -rf /src\n")
+    tag = f"praison-bench/{t.id.lower()}:latest"
+    try:
+        run(["docker", "build", "-q", "-t", tag, ctx], timeout=3600)
+        local, comp = _image_sizes(tag)
+        t.m("m17_container_image_bytes", local - base[0], unit="bytes over base image",
+            compressed_over_base=comp - base[1], image_local_bytes=local, image_compressed_bytes=comp,
+            base_image=DOCKER_BASE, base_local_bytes=base[0], base_compressed_bytes=base[1])
+    except Exception as e:
+        t.err("container", e)
+    finally:
+        run(["docker", "image", "rm", "-f", tag], check=False)
+
+
+# ------------------------------------------------------------------ CLI
+
+def cmd_report(args) -> None:
+    from report import render
+    res = json.loads(Path(args.results).read_text())
+    out = Path(args.out) if args.out else Path(args.results).with_name("REPORT.md")
+    out.write_text(render(res))
+    print(out)
+
+
+def cmd_compare(args) -> int:
+    from report import compare
+    old = json.loads(Path(args.old).read_text())
+    new = json.loads(Path(args.new).read_text())
+    text, flagged = compare(old, new, args.threshold, args.baseline_id, args.candidate_id)
+    print(text)
+    if args.out:
+        Path(args.out).write_text(text)
+    return 1 if (flagged and args.fail) else 0
+
+
+def main() -> int:
+    sys.path.insert(0, str(HERE))
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run", help="run the suite")
+    r.add_argument("--profile", choices=sorted(PROFILES), default="standard")
+    r.add_argument("--frameworks", help="comma-separated ids from frameworks.json, or 'all'")
+    r.add_argument("--out", help="results directory (default results/<timestamp>-<profile>)")
+    r.add_argument("--work", help="scratch directory for venvs (default: a temp dir)")
+    r.add_argument("--keep", action="store_true", help="keep the scratch directory")
+    r.add_argument("--rounds", type=int)
+    r.add_argument("--single-n", dest="single_n", type=int)
+    r.add_argument("--soak-n", dest="soak_n", type=int)
+    r.add_argument("--container", action="store_true", help="also build images for #17 (needs docker)")
+    r.add_argument("--no-rust", action="store_true")
+    r.add_argument("--no-npm", action="store_true")
+    r.add_argument("--live", metavar="BASE_URL", help="live suite: relay to a real OpenAI-compatible API "
+                   "(uses $OPENAI_API_KEY); e.g. https://api.openai.com/v1")
+    r.add_argument("--live-n", dest="live_n", type=int, default=5)
+    rp = sub.add_parser("report", help="render REPORT.md from results.json")
+    rp.add_argument("results")
+    rp.add_argument("--out")
+    c = sub.add_parser("compare", help="compare two results.json files")
+    c.add_argument("old")
+    c.add_argument("new")
+    c.add_argument("--threshold", type=float, default=10.0, help="percent; default 10 per the plan")
+    c.add_argument("--baseline-id", help="compare this framework id in OLD ...")
+    c.add_argument("--candidate-id", help="... against this framework id in NEW (e.g. A vs B in one run)")
+    c.add_argument("--out")
+    c.add_argument("--fail", action="store_true", help="exit 1 when anything is flagged")
+    a = ap.parse_args()
+    if a.cmd == "run":
+        if a.live:
+            os.environ.setdefault("OPENAI_API_KEY", "")
+            if not os.environ.get("OPENAI_API_KEY"):
+                sys.exit("--live needs OPENAI_API_KEY")
+            BENCH_ENV.pop("OPENAI_API_KEY", None)
+        cmd_run(a)
+        return 0
+    if a.cmd == "report":
+        cmd_report(a)
+        return 0
+    return cmd_compare(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
