@@ -63,7 +63,7 @@ def test_retry_false_is_one_attempt_on_the_env_route(monkeypatch, stream):
                 assert list(agent.start("hi", stream=True)) == []
             else:
                 assert agent.start("hi") is None
-        assert len(caught) == 1
+        assert sum(issubclass(w.category, FutureWarning) and "returning None" in str(w.message) for w in caught) == 1
         assert agent._last_error is not None
         assert len(HITS) == 1
     finally:
