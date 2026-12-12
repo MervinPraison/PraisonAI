@@ -96,7 +96,20 @@ export class MCPHttpStreaming implements Iterable<MCPTool> {
     }
   }
 
-  async initialize(): Promise<void> {
+  private initializing: Promise<void> | null = null;
+
+  /** Concurrent callers share one connection attempt; a failed attempt can be retried. */
+  initialize(): Promise<void> {
+    if (!this.initializing) {
+      this.initializing = this.connect().catch((error) => {
+        this.initializing = null;
+        throw error;
+      });
+    }
+    return this.initializing;
+  }
+
+  private async connect(): Promise<void> {
     if (this.client) {
       if (this.debug) console.log('MCP HTTP-Streaming client already initialized');
       return;
@@ -133,6 +146,7 @@ export class MCPHttpStreaming implements Iterable<MCPTool> {
   }
 
   async close(): Promise<void> {
+    this.initializing = null;
     if (this.client) {
       try {
         await this.client.close();
