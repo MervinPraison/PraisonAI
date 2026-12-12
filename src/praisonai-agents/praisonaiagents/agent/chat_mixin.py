@@ -6463,7 +6463,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             raise
         except BaseException:
             status = "failed"
-            if self._last_stop_reason == "completed":
+            # The turn body may raise before it sets the field (or be replaced).
+            if getattr(self, "_last_stop_reason", "completed") == "completed":
                 self._last_stop_reason = "error"
             raise
         finally:
