@@ -19,7 +19,10 @@ def _isolated(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("PRAISONAI_AUTO_APPROVE", raising=False)
     monkeypatch.setattr(Agent, "_is_interactive_session", staticmethod(lambda: False))
-    get_approval_registry().clear_approved()
+    registry = get_approval_registry()
+    monkeypatch.setattr(registry, "_agent_backends", {})
+    monkeypatch.setattr(registry, "_global_backend", None)
+    registry.clear_approved()
     yield
     get_approval_registry().clear_approved()
 
@@ -85,7 +88,7 @@ def test_global_backend_still_used_when_the_agent_has_none():
         assert agent._doom_loop_approved("get_weather", {"city": "Paris"}, _VERDICT) is True
         assert len(backend.requests) == 1
     finally:
-        registry._agent_backends.pop("global-only", None)
+        registry.remove_backend("global-only")
 
 
 @pytest.fixture
@@ -137,3 +140,27 @@ def test_a_late_answer_frees_stdin_for_the_next_prompt(pipe_stdin):
 def test_console_prompt_still_reads_a_piped_answer(pipe_stdin):
     pipe_stdin(b"o\n")
     assert ConsoleBackend().request_approval_sync(_request(), timeout=5).approved is True
+
+
+@pytest.mark.asyncio
+async def test_async_loop_console_receives_timeout(monkeypatch):
+    backend = ConsoleBackend()
+    received = []
+
+    def prompt(request, timeout=None):
+        received.append(timeout)
+        return ApprovalDecision(approved=False, reason="no")
+
+    monkeypatch.setattr(backend, "request_approval_sync", prompt)
+    agent = Agent(instructions="x", approval=ApprovalConfig(backend=backend, timeout=2), output="silent")
+    assert not await agent._doom_loop_approved_async("example", {}, _VERDICT)
+    assert received == [2]
+
+
+def test_prompt_waiting_for_lock_does_not_mark_stdin_stalled(monkeypatch):
+    import threading
+
+    monkeypatch.setattr(approval_backends, "_stdin_stalled", threading.Event())
+    with approval_backends._console_prompt_lock:
+        assert not ConsoleBackend().request_approval_sync(_request(), timeout=0.02).approved
+    assert not approval_backends._stdin_stalled.is_set()

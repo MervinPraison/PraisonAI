@@ -2586,30 +2586,6 @@ class ToolExecutionMixin:
         tail = text[-tail_limit:] if tail_limit > 0 else ""
         return f"{head}\n...[{len(text):,} chars, showing first/last portions]...\n{tail}"
 
-    @staticmethod
-    def _approval_backend_accepts_timeout(backend) -> bool:
-        """Return True if ``backend.request_approval_sync`` accepts a ``timeout`` kwarg.
-
-        Determined by signature introspection so the caller can route the
-        per-call timeout without a call-and-catch that would re-invoke a
-        backend whose *own* body raised ``TypeError``. Backends that accept
-        ``**kwargs`` are treated as accepting ``timeout``. On any introspection
-        failure we conservatively return False (call without ``timeout``).
-        """
-        method = getattr(backend, 'request_approval_sync', None)
-        if method is None:
-            return False
-        try:
-            sig = inspect.signature(method)
-        except (TypeError, ValueError):
-            return False
-        params = sig.parameters
-        if 'timeout' in params:
-            return True
-        return any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-        )
-
     def _resolve_approval_decision(self, tool_name: str, tool_args: dict, is_async: bool = False):
         """Shared approval logic for both sync and async paths.
         
@@ -2775,11 +2751,8 @@ class ToolExecutionMixin:
                         if cfg_timeout is None:
                             decision = await backend.request_approval(request)
                         elif cfg_timeout > 0:
-                            import asyncio
-                            decision = await asyncio.wait_for(
-                                backend.request_approval(request),
-                                timeout=cfg_timeout,
-                            )
+                            from ..approval.registry import _ask_with_timeout
+                            decision = await _ask_with_timeout(backend, request, cfg_timeout)
                         else:
                             decision = await backend.request_approval(request)
                         return _remember(decision)
@@ -2815,7 +2788,8 @@ class ToolExecutionMixin:
                         # inside it raised its own ``TypeError`` — duplicating
                         # side effects and masking the real error. Signature
                         # introspection is side-effect free.
-                        if self._approval_backend_accepts_timeout(backend):
+                        from ..approval.registry import _accepts_timeout
+                        if _accepts_timeout(backend):
                             return _remember(backend.request_approval_sync(
                                 request, timeout=effective_timeout
                             ))
@@ -2944,8 +2918,7 @@ class ToolExecutionMixin:
                 force=True,
                 scope_id=getattr(self, "_approval_scope_id", None),
                 interactive=self._doom_loop_interactive(),
-                backend=self._doom_loop_backend(),
-                **self._doom_loop_backend_timeout(),
+                **self._doom_loop_backend_kwargs(),
                 liveness=self._current_turn_liveness(),
             )
             return bool(getattr(decision, "approved", False))
@@ -3003,8 +2976,7 @@ class ToolExecutionMixin:
                 force=True,
                 scope_id=getattr(self, "_approval_scope_id", None),
                 interactive=self._doom_loop_interactive(),
-                backend=self._doom_loop_backend(),
-                **self._doom_loop_backend_timeout(),
+                **self._doom_loop_backend_kwargs(),
                 liveness=self._current_turn_liveness(),
             )
             return bool(getattr(decision, "approved", False))
@@ -3015,36 +2987,18 @@ class ToolExecutionMixin:
             )
             return False
 
-    def _doom_loop_backend_timeout(self) -> dict:
-        """The agent's approval timeout for its own backend, as the tool gate uses it.
-
-        ``None`` waits indefinitely, a positive number is the wait, and ``0``
-        (the default) keeps the backend's own default. Empty when no agent
-        backend is asked, so the registry's timeout applies.
-        """
-        backend = self._doom_loop_backend()
-        if backend is None:
-            return {}
-        cfg = getattr(self, "_approval_timeout", 0)
-        if cfg is None or (isinstance(cfg, (int, float)) and cfg > 0):
-            return {"backend_timeout": cfg}
-        return {"backend_timeout": getattr(backend, "_timeout", 60)}
-
-    def _doom_loop_backend(self):
-        """The agent's own ``approval=`` backend for a loop verdict, if it has one.
-
-        ``Agent(approval=backend)`` keeps its backend on the agent rather than in
-        the global registry, so without this the loop check would skip it and
-        fall back to the console. ``approval=True`` (auto-approve every tool) is
-        not used here: like YAML grants, it doesn't cover this critical check,
-        so the loop safety net stays on. Use ``PRAISONAI_AUTO_APPROVE`` or a
-        ``doom_loop: allow`` permission to turn it off.
-        """
+    def _doom_loop_backend_kwargs(self) -> dict:
+        """Use the agent backend for this verdict only. Auto-approval does not cover loops."""
         backend = getattr(self, "_approval_backend", None)
         if backend is None:
-            return None
+            return {}
         from ..approval.backends import AutoApproveBackend
-        return None if isinstance(backend, AutoApproveBackend) else backend
+        if isinstance(backend, AutoApproveBackend):
+            return {}
+        timeout = getattr(self, "_approval_timeout", 0)
+        if timeout == 0:
+            timeout = getattr(backend, "_timeout", 60)
+        return {"backend": backend, "backend_timeout": timeout}
 
     def _doom_loop_interactive(self) -> bool:
         """Whether a person at a terminal can answer a loop prompt.

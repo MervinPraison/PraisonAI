@@ -25,7 +25,7 @@ from praisonaiagents._logging import get_logger
 import os
 from typing import Callable, Dict, List, Optional, Set
 
-from .protocols import ApprovalDecision, ApprovalRequest
+from .protocols import ApprovalDecision, ApprovalProtocol, ApprovalRequest
 
 logger = get_logger(__name__)
 
@@ -147,6 +147,16 @@ def _accepts_timeout(backend) -> bool:
         return False
     return "timeout" in params or any(
         p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+async def _ask_with_timeout(backend: ApprovalProtocol, request: ApprovalRequest, timeout):
+    """Bound the console worker too. Cancelling its future cannot stop a blocking read."""
+    from .backends import ConsoleBackend
+    if type(backend) is ConsoleBackend and timeout is not None:
+        pending = asyncio.to_thread(backend.request_approval_sync, request, timeout=timeout)
+    else:
+        pending = backend.request_approval(request)
+    return await asyncio.wait_for(pending, timeout=timeout)
 
 
 class ApprovalRegistry:
@@ -731,7 +741,7 @@ class ApprovalRegistry:
         liveness: Optional[Callable[[], bool]] = None,
         risk_level: Optional[str] = None,
         interactive: bool = True,
-        backend: Optional[object] = None,
+        backend: Optional[ApprovalProtocol] = None,
         backend_timeout: object = _REGISTRY_TIMEOUT,
     ) -> ApprovalDecision:
         """Synchronous approval — used by ``Agent._execute_tool_impl``.
@@ -858,7 +868,7 @@ class ApprovalRegistry:
         liveness: Optional[Callable[[], bool]] = None,
         risk_level: Optional[str] = None,
         interactive: bool = True,
-        backend: Optional[object] = None,
+        backend: Optional[ApprovalProtocol] = None,
         backend_timeout: object = _REGISTRY_TIMEOUT,
     ) -> ApprovalDecision:
         """Asynchronous approval — used by async tool execution path.
@@ -914,11 +924,8 @@ class ApprovalRegistry:
         try:
             try:
                 async with _human_wait_scope():
-                    decision = await asyncio.wait_for(
-                        backend.request_approval(request),
-                        timeout=(self.timeout if backend_timeout is _REGISTRY_TIMEOUT
-                                 else backend_timeout),
-                    )
+                    wait = self.timeout if backend_timeout is _REGISTRY_TIMEOUT else backend_timeout
+                    decision = await _ask_with_timeout(backend, request, wait)
             except asyncio.TimeoutError:
                 decision = ApprovalDecision(approved=False, reason="Approval timed out")
 

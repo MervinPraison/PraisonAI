@@ -25,7 +25,7 @@ logger = get_logger(__name__)
 _console_prompt_lock = threading.Lock()
 
 # Without a terminal (a pipe, a service, CI), wait this long for an answer on
-# stdin, then deny. ``echo y | script`` still answers at once.
+# stdin, then deny. ``echo o | script`` still answers at once.
 _OFF_TERMINAL_WAIT_SECONDS = 300.0
 # Set while an off-terminal prompt has timed out but its reader is still
 # blocked on stdin. Later prompts deny at once instead of each waiting again;
@@ -332,13 +332,20 @@ class ConsoleBackend:
         if _stdin_stalled.is_set():
             return None  # an earlier prompt is still waiting on this stdin
         wait = timeout if timeout and timeout > 0 else _OFF_TERMINAL_WAIT_SECONDS
+        import time
+        deadline = time.monotonic() + wait
+        # Acquire before spawning. A queued prompt must never start after its deadline.
+        if not _console_prompt_lock.acquire(timeout=wait):
+            return None
         box: dict = {}
 
         def _ask() -> None:
-            if not _console_prompt_lock.acquire(timeout=wait):
-                return  # an earlier unanswered prompt still holds stdin
             try:
-                box["result"] = self._prompt_user(request)
+                if time.monotonic() >= deadline:
+                    return
+                result = self._prompt_user(request)
+                if time.monotonic() < deadline:
+                    box["result"] = result
             except BaseException as exc:  # noqa: BLE001 - re-raised by the caller
                 box["error"] = exc
             finally:
@@ -346,12 +353,17 @@ class ConsoleBackend:
                 _console_prompt_lock.release()
 
         reader = threading.Thread(target=_ask, name="praisonai-approval-stdin", daemon=True)
-        reader.start()
-        reader.join(wait)
+        try:
+            reader.start()
+        except BaseException:
+            _console_prompt_lock.release()
+            raise
+        reader.join(max(0, deadline - time.monotonic()))
         if reader.is_alive():
             _stdin_stalled.set()
             if not reader.is_alive():  # it finished just now
                 _stdin_stalled.clear()
+            return None
         if "error" in box:
             raise box["error"]
         return box.get("result")
