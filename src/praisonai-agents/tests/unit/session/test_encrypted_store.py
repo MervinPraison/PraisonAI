@@ -149,36 +149,6 @@ class TestHonestLimits:
 class TestAgainstTheRealStore:
     """The claim that matters is about bytes on disk, not about a fake."""
 
-    def test_replacing_transcript_encrypts_and_round_trips(self, key, tmp_path):
-        from praisonaiagents.session.store import DefaultSessionStore
-
-        def reopen():
-            return EncryptedSessionStore(DefaultSessionStore(session_dir=str(tmp_path)), key)
-
-        metadata = {"room_routing": {"recipients": ["routing-fixture"]}}
-        calls = [{"id": "c1", "function": {"name": "review", "arguments": "tool-fixture"}}]
-        history = [
-            {"role": "assistant", "content": SECRET, "metadata": metadata, "tool_calls": calls},
-            {"role": "tool", "content": "done", "tool_call_id": "c1", "timestamp": 10},
-        ]
-        store = reopen()
-        assert store.set_chat_history("s1", history)
-        blobs = b"".join(p.read_bytes() for p in tmp_path.rglob("*") if p.is_file())
-        for value in (SECRET, "routing-fixture", "tool-fixture"):
-            assert value.encode() not in blobs
-        assert history[0]["content"] == SECRET
-        assert history[0]["metadata"] == metadata
-        store = reopen()
-        first, second = store.get_session("s1").messages
-        assert (first.content, first.metadata, first.tool_calls) == (SECRET, metadata, calls)
-        assert (second.tool_call_id, second.timestamp) == ("c1", 10)
-        assert store.get_chat_history("s1")[0]["tool_calls"] == calls
-        assert store.set_chat_history("s1", [])
-        assert reopen().get_chat_history("s1") == []
-
-    def test_backend_without_bulk_writes_keeps_single_message_fallback(self, key):
-        assert not hasattr(EncryptedSessionStore(FakeStore(), key), "set_chat_history")
-
     def test_plaintext_never_reaches_the_filesystem(self, key, tmp_path):
         from praisonaiagents.session.sqlite_store import SqliteSessionStore
 

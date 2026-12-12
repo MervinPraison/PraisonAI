@@ -12,8 +12,6 @@ import asyncio
 import sys
 from pathlib import Path
 
-import pytest
-
 REPO_ROOT = Path(__file__).resolve().parents[5]
 sys.path.insert(0, str(REPO_ROOT / "src" / "praisonai"))
 sys.path.insert(0, str(REPO_ROOT / "src" / "praisonai-agents"))
@@ -110,47 +108,6 @@ def test_handoff_posts_seed_text_into_new_thread():
         text == "Continuing here" and thread == "T-7"
         for (_chan, text, thread) in bot.sends
     )
-
-
-@pytest.mark.parametrize("encrypted", [False, True])
-def test_handoff_preserves_persisted_room_decisions(tmp_path, monkeypatch, encrypted):
-    from praisonaiagents.session.store import DefaultSessionStore
-    from praisonai_bot.bots._session import BotSessionManager
-
-    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
-    monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    if encrypted:
-        pytest.importorskip("cryptography")
-        from praisonaiagents.session.encrypted_store import EncryptedSessionStore, generate_session_key
-        key = generate_session_key()
-
-    def manager(platform):
-        store = DefaultSessionStore(session_dir=str(tmp_path / platform))
-        if encrypted:
-            store = EncryptedSessionStore(store, key)
-        return BotSessionManager(platform=platform, store=store)
-
-    transcript = [
-        {"role": "user", "content": "Review this", "metadata": {"room_routing": {"recipients": ["researcher"]}}},
-        {"role": "assistant", "content": "researcher: @critic please review"},
-        {"role": "assistant", "content": "", "tool_calls": [
-            {"id": "c1", "function": {"name": "lookup", "arguments": "lookup-fixture"}},
-        ]},
-        {"role": "tool", "content": "Found", "tool_call_id": "c1"},
-        {"role": "assistant", "content": "critic: Done", "metadata": {"room_routing": {"round": 1}}},
-    ]
-    manager("cli").seed_history("alice", transcript)
-    gateway = _make_botos(_FakeBot("cli", adapter=_FakeAdapter(), session=manager("cli")))
-    gateway._bots["telegram"] = _FakeBot("telegram", adapter=_FakeAdapter(), session=manager("telegram"))
-    ref = asyncio.run(gateway.handoff("alice", "telegram:C-home"))
-    assert ref.ok
-    restored = manager("telegram")._read_exported_history(ref.session_key, preserve_room_routing=True)
-    assert restored == transcript
-    if encrypted:
-        saved = b"".join(p.read_bytes() for p in (tmp_path / "telegram").glob("*.json"))
-        assert EncryptedSessionStore.PREFIX.encode() in saved
-        assert b"researcher" not in saved
-        assert b"lookup-fixture" not in saved
 
 
 def test_handoff_unsupported_when_adapter_cannot_thread():

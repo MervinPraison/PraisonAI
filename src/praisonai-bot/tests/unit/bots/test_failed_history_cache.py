@@ -42,6 +42,39 @@ def test_failed_seed_write_keeps_live_history(tmp_path, monkeypatch):
     assert manager.export_history("user") == [{"role": "user", "content": "new"}]
 
 
+@pytest.mark.parametrize("append", ["passive", "mirror"])
+def test_transient_disk_read_failure_does_not_replace_session(
+    tmp_path, monkeypatch, append,
+):
+    from praisonaiagents.session.store import DefaultSessionStore
+
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    manager = BotSessionManager(store=store, platform="test")
+    key = manager._session_key("user")
+    original = [{"role": "user", "content": "existing turn"}]
+    assert store.set_chat_history(key, original)
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    manager = BotSessionManager(store=store, platform="test")
+    load = store._load_session_from_disk
+    reads = 0
+
+    def fail_once(*args):
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            raise OSError("temporarily unavailable")
+        return load(*args)
+
+    monkeypatch.setattr(store, "_load_session_from_disk", fail_once)
+    if append == "passive":
+        assert not manager.record_passive("user", "new turn")
+    else:
+        assert not manager._add_mirror_entry_sync(
+            "user", {"role": "assistant", "content": "new turn"},
+        )
+    assert store.get_chat_history(key) == original
+
+
 @pytest.mark.parametrize("failed_operation", ["clear", "add"])
 def test_legacy_store_false_stops_fallback_write(failed_operation):
     class LegacyStore:

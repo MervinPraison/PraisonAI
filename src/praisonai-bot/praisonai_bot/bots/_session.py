@@ -871,19 +871,38 @@ class BotSessionManager:
         if not preserve_room_routing:
             return store.get_chat_history(key)
 
-        from praisonaiagents.session.store import DefaultSessionStore
+        from praisonaiagents.session.encrypted_store import EncryptedSessionStore
+        from praisonaiagents.session.store import DefaultSessionStore, FileLock
 
         # A wrapper or its backend may define a custom history view. Only
         # reconstruct the native projection when both use the stock reader.
+        backend = store
         reader = getattr(store.get_chat_history, "__func__", None)
-        if reader is not DefaultSessionStore.get_chat_history:
-            from praisonaiagents.session.encrypted_store import EncryptedSessionStore
-            if reader is EncryptedSessionStore.get_chat_history:
-                reader = getattr(store._store.get_chat_history, "__func__", None)
+        if reader is EncryptedSessionStore.get_chat_history:
+            backend = store._store
+            reader = getattr(backend.get_chat_history, "__func__", None)
         if reader is not DefaultSessionStore.get_chat_history:
             return store.get_chat_history(key)
+
         # Pair the visible rows and any recorded decisions from one snapshot.
-        session = store.get_session(key)
+        if (
+            type(backend) is DefaultSessionStore
+            and getattr(backend.get_session, "__func__", None) is DefaultSessionStore.get_session
+            and (backend is store or type(store) is EncryptedSessionStore)
+        ):
+            # The ordinary disk reader can substitute a stale snapshot on an
+            # I/O error. A caller about to replace or move history needs a
+            # current snapshot. Use the SDK's existing locked storage read.
+            path = backend._get_session_path(key)
+            with FileLock(path, backend.lock_timeout):
+                session = backend._load_session_from_disk(key, path)
+                backend._reingest_spill(key, session)
+            if backend is not store:
+                for message in session.messages:
+                    store._decrypt_message_obj(message)
+        else:
+            session = store.get_session(key)
+
         history = session.get_chat_history()
         for row, message in zip(history, session.messages):
             metadata = message.metadata or {}
@@ -919,7 +938,11 @@ class BotSessionManager:
                 history = self._read_store_history(key, preserve_room_routing=preserve_room_routing)
                 if history is not None:
                     return list(history)
+                if preserve_room_routing:
+                    raise OSError("Session store did not return history")
             except Exception as e:
+                if preserve_room_routing:
+                    raise
                 logger.warning("Failed to load session from store: %s", e)
         return list(self._histories.get(storage_key, []))
 
@@ -1494,11 +1517,15 @@ class BotSessionManager:
                     # thread — ``run_in_executor`` does not copy ContextVars, so
                     # without this the history key would drop the tenant prefix.
                     _load_ctx = contextvars.copy_context()
-                    auto_room = False
-                    if getattr(agent, "routing", None) == "auto":
+                    room_turn = False
+                    if getattr(agent, "routing", None) in ("auto", "mentions"):
                         from ._room import GatewayRoom
-                        auto_room = isinstance(agent, GatewayRoom)
-                    load = partial(self._load_history, user_id, preserve_room_routing=auto_room, **route)
+
+                        room_turn = isinstance(agent, GatewayRoom)
+                    load = partial(
+                        self._load_history, user_id,
+                        preserve_room_routing=room_turn, **route,
+                    )
                     user_history = await loop.run_in_executor(
                         None, _load_ctx.run, load
                     )
@@ -2339,7 +2366,7 @@ class BotSessionManager:
                 lock = sync_locks[storage_key] = threading.Lock()
             with lock:
                 # This append rewrites the transcript, including any completed room turns.
-                history = list(self._load_history(user_id, preserve_room_routing=True, **route))
+                history = self._load_history(user_id, preserve_room_routing=True, **route)
                 history.append(entry)
                 self._save_history(user_id, history, **route)
                 self._last_active[storage_key] = time.monotonic()
@@ -2453,7 +2480,7 @@ class BotSessionManager:
                     user_sync_lock[storage_key] = threading.Lock()
                 
                 with user_sync_lock[storage_key]:
-                    history = list(self._load_history(user_id, preserve_room_routing=True))
+                    history = self._load_history(user_id, preserve_room_routing=True)
                     history.append(entry)
                     self._save_history(user_id, history)
                 return True
@@ -2531,9 +2558,7 @@ class BotSessionManager:
         """List user IDs with active sessions."""
         return list(self._histories.keys())
 
-    def export_history(
-        self, storage_key: str, *, preserve_room_routing: bool = False,
-    ) -> List[Dict[str, Any]]:
+    def export_history(self, storage_key: str) -> List[Dict[str, Any]]:
         """Return a copy of the transcript for a resolved *storage_key*.
 
         Used by the gateway's live-session handoff (Issue #4660) to read the
@@ -2543,16 +2568,24 @@ class BotSessionManager:
         to the in-memory cache. Keys are the resolved storage keys reported by
         :meth:`warm_sessions` / :meth:`get_user_ids` — no user-id resolution is
         applied here, so the caller controls exactly which session moves.
-        Handoffs request room routing so a resumed room can replay its turns.
         """
         try:
-            return self._read_exported_history(storage_key, preserve_room_routing=preserve_room_routing)
+            history = self._read_exported_history(storage_key)
         except Exception as e:  # pragma: no cover — defensive
             logger.warning("export_history store read failed: %s", e)
-            if preserve_room_routing:
-                # A failed handoff read must not expose a filtered store's raw cache.
-                return []
-            return list(self._histories.get(storage_key, []))
+            history = list(self._histories.get(storage_key, []))
+        # Room replay metadata is local to a room's roster. Keep it out of
+        # portable transcripts, including when only the warm cache exists.
+        for index, row in enumerate(history):
+            metadata = row.get("metadata")
+            if isinstance(metadata, dict) and "room_routing" in metadata:
+                row = dict(row)
+                row.pop("metadata")
+                remaining = {key: value for key, value in metadata.items() if key != "room_routing"}
+                if remaining:
+                    row["metadata"] = remaining
+                history[index] = row
+        return history
 
     def _read_exported_history(
         self, storage_key: str, *, preserve_room_routing: bool = False,
@@ -2565,6 +2598,8 @@ class BotSessionManager:
             )
             if history is not None:
                 return list(history)
+            if preserve_room_routing:
+                raise OSError("Session store did not return history")
         return list(self._histories.get(storage_key, []))
 
     async def _append_delivered_exchange(
@@ -2599,7 +2634,7 @@ class BotSessionManager:
             self._flushed.discard(storage_key)
             try:
                 if hasattr(self._store, "set_chat_history"):
-                    saved = self._replace_stored_history(key, history)
+                    saved = self._store.set_chat_history(key, history) is not False
                 else:
                     saved = self._store.clear_session(key) is not False
                     for msg in history:

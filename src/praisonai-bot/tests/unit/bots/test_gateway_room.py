@@ -89,7 +89,7 @@ def test_custom_encrypted_store_controls_session_history(tmp_path, monkeypatch, 
     store.add_user_message(key, "visible question")
     store.add_assistant_message(key, "critic: filtered reply")
     exported = mgr.export_history("alice")
-    assert mgr.export_history("alice", preserve_room_routing=True) == exported
+    assert mgr._read_exported_history("alice", preserve_room_routing=True) == exported
     if routing is None:
         class Reader:
             chat_history = []
@@ -111,7 +111,8 @@ def test_custom_encrypted_store_controls_session_history(tmp_path, monkeypatch, 
     assert mgr._load_history("alice", preserve_room_routing=routing == "auto") == []
     assert mgr.export_history("alice") == []
     monkeypatch.setattr(store, "get_chat_history", Mock(side_effect=OSError("unavailable")))
-    assert mgr.export_history("alice", preserve_room_routing=True) == []
+    with pytest.raises(OSError, match="unavailable"):
+        mgr._read_exported_history("alice", preserve_room_routing=True)
 
 
 @pytest.mark.parametrize("backend", ["plain", "encrypted", "legacy-encrypted"])
@@ -232,6 +233,12 @@ def test_auto_room_routes_and_replays_after_store_restart(tmp_path, monkeypatch,
     assert planner.plan_next(list(agents), events) is None
     select.assert_awaited_once()
 
+    mentions = build_rooms({"desk": {**cfg["desk"], "routing": "mentions"}}, agents)["room:desk"]
+    mgr = BotSessionManager(platform="test", store=DefaultSessionStore(session_dir=store_dir))
+    asyncio.run(mgr.chat(mentions, "alice", "@critic continue in mentions mode"))
+    restored = mgr._load_history("alice", preserve_room_routing=True)
+    assert restored[0]["metadata"]["room_routing"]["recipients"] == ["researcher"]
+
     # The delivery mirror and a member reply can be combined by the session
     # manager. The member's original text must survive into the next prompt.
     mgr = BotSessionManager(platform="test")
@@ -241,6 +248,44 @@ def test_auto_room_routes_and_replays_after_store_restart(tmp_path, monkeypatch,
     assert "critic: critic says hi\n\nJob finished" in fresh.agents["critic"].prompts[-1]
     assert "researcher: researcher says hi" in fresh.agents["critic"].prompts[-1]
     select.assert_awaited_once()
+
+
+def test_failed_room_read_keeps_history(tmp_path, monkeypatch):
+    from praisonaiagents.session.store import DefaultSessionStore
+    from praisonai_bot.bots._session import BotSessionManager
+
+    def restart():
+        store = DefaultSessionStore(session_dir=str(tmp_path))
+        return BotSessionManager(platform="test", store=store)
+
+    room, _ = _room(routing="mentions")
+    asyncio.run(restart().chat(room, "alice", "@critic first turn"))
+    mgr = restart()
+    old_history = mgr.export_history("alice")
+    load = mgr._store._load_session_from_disk
+    monkeypatch.setattr(
+        mgr._store, "_load_session_from_disk", Mock(side_effect=OSError("unavailable")),
+    )
+    with pytest.raises(OSError, match="unavailable"):
+        asyncio.run(mgr.chat(room, "alice", "@critic second turn"))
+    monkeypatch.setattr(mgr._store, "_load_session_from_disk", load)
+    assert mgr.export_history("alice") == old_history
+
+
+def test_export_keeps_room_routing_metadata_local():
+    from praisonai_bot.bots._session import BotSessionManager
+
+    mgr = BotSessionManager(platform="test")
+    history = [{
+        "role": "user", "content": "question",
+        "metadata": {"room_routing": {"recipients": ["critic"]}, "custom": True},
+    }]
+    mgr.seed_history("alice", history)
+
+    assert mgr.export_history("alice") == [
+        {"role": "user", "content": "question", "metadata": {"custom": True}},
+    ]
+    assert mgr._load_history("alice", preserve_room_routing=True) == history
 
 
 @pytest.mark.parametrize(("prompt", "options", "expected"), [
