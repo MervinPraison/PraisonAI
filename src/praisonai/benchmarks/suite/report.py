@@ -371,9 +371,14 @@ def health(b: dict, c: dict) -> list[tuple[str, str, str, str]]:
     out = []
     wb, wc = b.get("workloads") or {}, c.get("workloads") or {}
     okn = lambda wl, name: sum(1 for r in wl.get(name, []) if r.get("status") == "ok")  # noqa: E731
+    badn = lambda wl, name: sum(1 for r in wl.get(name, []) if r.get("status") != "ok")  # noqa: E731
     for name in TASK_WORKLOADS:
         if okn(wb, name) and not okn(wc, name):
             out.append(("", f"Workload `{name}` no longer runs", f"{okn(wb, name)} ok", "0 ok"))
+        elif okn(wb, name) and not badn(wb, name) and badn(wc, name):
+            # Failed rounds are left out of the derived metrics, so flag them here.
+            out.append(("", f"Workload `{name}` has failed rounds", f"{okn(wb, name)} ok, 0 failed",
+                        f"{okn(wc, name)} ok, {badn(wc, name)} failed"))
     sb = ((b.get("metrics") or {}).get("m16_api_calls_per_task") or {}).get("success_rate") or {}
     sc = ((c.get("metrics") or {}).get("m16_api_calls_per_task") or {}).get("success_rate") or {}
     for name, x in sb.items():
@@ -473,7 +478,7 @@ def compare(old: dict, new: dict, threshold: float, base_id=None, cand_id=None, 
                 tol_det = 1.0 if key in ("m02_install_size_bytes", "m17_container_image_bytes") else 0.0
                 verdict = ("REGRESSED" if worse else "improved") if abs(change) > tol_det else "same"
             else:
-                aa = _noise_pct(new, bid, key, level) if old is new else None
+                aa = _noise_pct(new if old is new else old, bid, key, level)  # A/A of this run, or of the baseline run
                 tol = max(min_effect, 2 * aa) if aa is not None else min_effect
                 noise = f"{tol:.1f}%" + (" (A/A)" if aa is not None else "")
                 (sa, oa), (sb, ob) = _samples(b, key), _samples(c, key)
