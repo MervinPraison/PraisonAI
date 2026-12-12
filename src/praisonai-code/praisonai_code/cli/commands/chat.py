@@ -142,6 +142,8 @@ def chat_main(
     theme: str = typer.Option("default", "--theme", help="UI theme: default, dark, light, minimal"),
     compact: bool = typer.Option(False, "--compact", help="Compact output mode"),
     no_rules: bool = typer.Option(False, "--no-rules", help="Disable auto-injection of project instruction files"),
+    workspace_instructions: bool = typer.Option(False, "--workspace-instructions", help="Opt-in: add workspace facts (date, working directory, platform) to the system prompt. Env fallback: PRAISON_WORKSPACE_INSTRUCTIONS"),
+    git_status: bool = typer.Option(False, "--git-status", help="Opt-in: include Git branch/dirty state in workspace instructions; implies --workspace-instructions. Env fallback: PRAISON_GIT_STATUS"),
     pure: bool = typer.Option(False, "--pure", "--no-plugins", help="Skip discovery/loading of external plugins for this run only (equivalent to PRAISONAI_NO_PLUGINS=1); persisted enable/disable state is unchanged"),
 ):
     """
@@ -187,11 +189,22 @@ def chat_main(
     # Resolve --append-system-prompt (literal text or @file) and export it so
     # every downstream agent-construction path appends it to the system prompt.
     from praisonai_code.cli.utils.append_prompt import apply_append_system_prompt
-    apply_append_system_prompt(append_system_prompt)
+    resolved_append_prompt = apply_append_system_prompt(append_system_prompt)
 
-    # Set workspace if provided
+    # Set workspace before the block is built so it reports the selected
+    # directory, and pass that path to the Git lookup.
     if workspace:
         os.environ["PRAISONAI_WORKSPACE"] = workspace
+
+    # Opt-in workspace facts ride the same invocation-scoped append channel the
+    # core Agent already reads, so no execution branch or tool selection moves.
+    from ...integration.context_files import export_workspace_instructions
+    resolved_append_prompt = export_workspace_instructions(
+        resolved_append_prompt,
+        workspace_instructions,
+        git_status,
+        cwd=workspace or os.environ.get("PRAISONAI_WORKSPACE") or os.getcwd(),
+    )
 
     # First-run credential gate (issue #4024): route a keyless newcomer to the
     # `setup` wizard (or a detected keyless local endpoint) instead of dead-

@@ -16,7 +16,12 @@ from __future__ import annotations
 import glob as _glob
 import logging
 import os
+import platform
+import re
 import stat as _stat
+import subprocess
+from datetime import datetime
+from html import escape
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
@@ -655,3 +660,304 @@ def build_subtree_context_hook(
 def file_tool_matcher() -> str:
     """Regex matching file-touching tool names for the subtree-context hook."""
     return _FILE_TOOL_MATCHER
+
+
+# ============================================================================
+# Opt-in workspace instructions
+# ============================================================================
+
+# The two switches are independent opt-ins: the first adds the workspace facts
+# (date, working directory, platform), the second adds Git branch/dirty state.
+# Both are read from an explicit CLI flag or the environment, and both default
+# off so a plain ``run``/``chat``/``code`` prompt is byte-identical to today.
+# The append-prompt variable the core Agent reads when it assembles its system prompt.
+APPEND_SYSTEM_PROMPT_ENV = "PRAISONAI_APPEND_SYSTEM_PROMPT"
+WORKSPACE_INSTRUCTIONS_ENV = "PRAISON_WORKSPACE_INSTRUCTIONS"
+GIT_STATUS_ENV = "PRAISON_GIT_STATUS"
+
+# A Git lookup must never make a turn wait: a repository on a slow mount, or a
+# PATH without git, answers "no repository" after this bound.
+GIT_TIMEOUT_SECONDS = 1.0
+
+# ``git -C`` still reads these from the environment, and they point git at a
+# different repository than the one being reported. Dropped from the child env
+# so the block describes the directory it names.
+_GIT_LOCATION_VARIABLES = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+)
+
+_WORKSPACE_START = "<workspace>"
+_WORKSPACE_END = "</workspace>"
+_TRUTHY = ("1", "true", "yes", "on")
+
+
+def _env_opt_in(name: str) -> bool:
+    """Whether the environment opted into ``name`` with a truthy value."""
+    return os.environ.get(name, "").strip().lower() in _TRUTHY
+
+
+def resolve_workspace_instruction_flags(
+    workspace_instructions: bool = False, git_status: bool = False
+) -> Tuple[bool, bool]:
+    """Resolve the two opt-in switches from CLI flags and the environment.
+
+    Returns ``(enabled, include_git)``. Asking for Git status implies the
+    workspace block it annotates, so ``--git-status`` alone is still useful;
+    neither switch is ever turned on implicitly.
+    """
+    enabled = bool(workspace_instructions) or _env_opt_in(WORKSPACE_INSTRUCTIONS_ENV)
+    include_git = bool(git_status) or _env_opt_in(GIT_STATUS_ENV)
+    return enabled or include_git, include_git
+
+
+def _git_env() -> Dict[str, str]:
+    """The process environment without the variables that relocate the repo."""
+    return {
+        name: value
+        for name, value in os.environ.items()
+        if name not in _GIT_LOCATION_VARIABLES
+    }
+
+
+def _git_output(cwd: str, args: List[str]) -> Optional[str]:
+    """stdout of one ``git -C cwd`` call, or None when git is absent or says no."""
+    try:
+        completed = subprocess.run(
+            [
+                "git",
+                "--no-optional-locks",
+                "-c",
+                "core.fsmonitor=false",
+                "-C",
+                cwd,
+                *args,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=GIT_TIMEOUT_SECONDS,
+            check=False,
+            env=_git_env(),
+            errors="replace",
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        # A branch name Git can return but Python cannot decode must not stop
+        # the turn; `errors="replace"` already keeps it readable, and this
+        # covers a caller/module that raises before decoding.
+        return None
+    if completed.returncode != 0:
+        return None
+    return completed.stdout
+
+
+def _git_summary(cwd: str) -> Optional[str]:
+    """``repo (branch main, 3 modified, 1 untracked)``, or None outside a repo."""
+    status = _git_output(
+        cwd, ["status", "--porcelain=v2", "--branch", "--untracked-files=all"]
+    )
+    if status is None:
+        return None
+    lines = status.splitlines()
+    prefix = "# branch.head "
+    branch_line = next((line for line in lines if line.startswith(prefix)), None)
+    if branch_line is None:
+        # The status succeeded but did not report a branch. That is missing
+        # information, not the detached-HEAD case.
+        parts = ["branch unknown"]
+    else:
+        branch = branch_line[len(prefix) :].strip()
+        # A successful empty branch (or Git's explicit marker) is detached;
+        # only a failed lookup is unknown.
+        if branch in ("", "(detached)"):
+            parts = ["detached HEAD"]
+        else:
+            parts = [f"branch {escape(branch)}"]
+    modified = sum(line.startswith(("1 ", "2 ", "u ")) for line in lines)
+    untracked = sum(line.startswith("? ") for line in lines)
+    if modified:
+        parts.append(f"{modified} modified")
+    if untracked:
+        parts.append(f"{untracked} untracked")
+    return "repo (" + ", ".join(parts) + ")"
+
+
+def build_workspace_instructions_block(
+    *,
+    cwd: Optional[str] = None,
+    now: Optional[datetime] = None,
+    system: Optional[str] = None,
+    machine: Optional[str] = None,
+    include_git: bool = False,
+) -> str:
+    """Return the ``<workspace>`` block for the current run.
+
+    Args:
+        cwd: Working directory to report (defaults to the process cwd).
+        now: Clock to read the date from (defaults to ``datetime.now()``).
+        system: OS name to report (defaults to ``platform.system()``).
+        machine: Architecture to report (defaults to ``platform.machine()``).
+        include_git: When True, collect Git branch/dirty state. Off by default
+            so a workspace block alone never runs a subprocess.
+
+    The date is local, without a time zone: the block states the calendar day
+    the user is working in, which is what "today" means to them.
+    """
+    workdir = cwd or os.getcwd()
+    displayed_path = escape(workdir.replace("\r", r"\r").replace("\n", r"\n"))
+    lines = [
+        _WORKSPACE_START,
+        f"Date: {(now or datetime.now()).strftime('%Y-%m-%d')}",
+        f"Working directory: {displayed_path}",
+    ]
+
+    if include_git:
+        git = _git_summary(workdir)
+        if git:
+            lines.append(f"Git: {git}")
+
+    os_name = system or platform.system() or "unknown"
+    arch = machine or platform.machine()
+    lines.append(f"Platform: {os_name} ({arch})" if arch else f"Platform: {os_name}")
+    lines.append(_WORKSPACE_END)
+    return "\n".join(lines)
+
+
+def workspace_instructions_block(
+    workspace_instructions: bool = False,
+    git_status: bool = False,
+    *,
+    cwd: Optional[str] = None,
+    now: Optional[datetime] = None,
+    system: Optional[str] = None,
+    machine: Optional[str] = None,
+) -> str:
+    """Return the opt-in workspace block for this invocation, or ``""``.
+
+    The block is appended to ``--append-system-prompt``, the invocation-scoped
+    channel every agent-construction path already reads. Nothing here touches
+    agent kwargs, tool selection or the execution branch.
+    """
+    enabled, include_git = resolve_workspace_instruction_flags(
+        workspace_instructions, git_status
+    )
+    if not enabled:
+        return ""
+    return build_workspace_instructions_block(
+        cwd=cwd,
+        now=now,
+        system=system,
+        machine=machine,
+        include_git=include_git,
+    )
+
+
+def append_workspace_instructions(
+    prompt: Optional[str],
+    workspace_instructions: bool = False,
+    git_status: bool = False,
+    *,
+    cwd: Optional[str] = None,
+    now: Optional[datetime] = None,
+    system: Optional[str] = None,
+    machine: Optional[str] = None,
+) -> Optional[str]:
+    """``prompt`` with the opt-in workspace block appended, or ``prompt`` as is.
+
+    ``prompt`` is the resolved ``--append-system-prompt`` value. Keeping the
+    merge here means the command only sets the environment variable the core
+    Agent already reads; no constructor, tool or branch is touched.
+    """
+    block = workspace_instructions_block(
+        workspace_instructions,
+        git_status,
+        cwd=cwd,
+        now=now,
+        system=system,
+        machine=machine,
+    )
+    if not block:
+        return prompt
+    return f"{prompt}\n\n{block}" if prompt else block
+
+
+_last_generated_workspace_block: Optional[str] = None
+
+
+def _without_workspace_block(prompt: str, block: Optional[str]) -> str:
+    """Remove the exact block an earlier in-process invocation appended."""
+    if not block:
+        return prompt
+    if prompt.endswith(block):
+        return prompt[: -len(block)].rstrip()
+    return prompt
+
+
+def export_workspace_instructions(
+    prompt: Optional[str],
+    workspace_instructions: bool = False,
+    git_status: bool = False,
+    *,
+    cwd: Optional[str] = None,
+    now: Optional[datetime] = None,
+    system: Optional[str] = None,
+    machine: Optional[str] = None,
+) -> Optional[str]:
+    """Append the opt-in block to ``prompt`` and export it to the Agent.
+
+    Returns the merged prompt (or ``prompt`` unchanged when both switches are
+    off). Only :data:`APPEND_SYSTEM_PROMPT_ENV` is written, the same variable
+    ``--append-system-prompt`` uses, so every construction path picks it up.
+    """
+    # The env var outlives one `run_main` call in an in-process host. Remove only
+    # the exact block this module appended last time: a user prompt that happens
+    # to contain a literal <workspace> element is their text, not ours.
+    global _last_generated_workspace_block
+    enabled, _ = resolve_workspace_instruction_flags(workspace_instructions, git_status)
+    if not enabled:
+        if prompt:
+            os.environ[APPEND_SYSTEM_PROMPT_ENV] = prompt
+        else:
+            os.environ.pop(APPEND_SYSTEM_PROMPT_ENV, None)
+        _last_generated_workspace_block = None
+        return prompt
+    cleaned = _without_workspace_block(prompt, _last_generated_workspace_block) if prompt else prompt
+    merged = append_workspace_instructions(
+        cleaned,
+        workspace_instructions,
+        git_status,
+        cwd=cwd,
+        now=now,
+        system=system,
+        machine=machine,
+    )
+    block = workspace_instructions_block(workspace_instructions, git_status, cwd=cwd, now=now, system=system, machine=machine)
+    _last_generated_workspace_block = block or None
+    if merged:
+        os.environ[APPEND_SYSTEM_PROMPT_ENV] = merged
+    elif cleaned is None or cleaned == "":
+        os.environ.pop(APPEND_SYSTEM_PROMPT_ENV, None)
+    elif prompt is not None:
+        os.environ[APPEND_SYSTEM_PROMPT_ENV] = cleaned
+    return merged
+
+
+def refresh_workspace_instructions_for_cwd(cwd: str) -> None:
+    """Rebuild the generated block for a directory selected after export.
+
+    Worktree isolation chdirs after the CLI has already exported the prompt;
+    this replaces only the block this module generated, leaving user text alone.
+    """
+    global _last_generated_workspace_block
+    enabled, include_git = resolve_workspace_instruction_flags()
+    if not enabled:
+        return
+    prompt = os.environ.get(APPEND_SYSTEM_PROMPT_ENV) or ""
+    base = _without_workspace_block(prompt, _last_generated_workspace_block)
+    block = build_workspace_instructions_block(cwd=cwd, include_git=include_git)
+    _last_generated_workspace_block = block
+    os.environ[APPEND_SYSTEM_PROMPT_ENV] = f"{base}\n\n{block}" if base else block

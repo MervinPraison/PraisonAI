@@ -4,6 +4,7 @@ Run command group for PraisonAI CLI.
 Provides agent execution commands.
 """
 
+import os
 from contextlib import contextmanager
 from typing import Any, Dict, Optional, List
 
@@ -298,7 +299,6 @@ def _is_yaml_file(target: Optional[str]) -> bool:
     are recognised as file targets. Shared by the stdin-ingestion gate and the
     downstream file/prompt routing so both decisions stay in lockstep.
     """
-    import os
     return bool(
         target
         and os.path.exists(target)
@@ -1066,7 +1066,6 @@ def _auto_checkpoint(label: str, *, no_checkpoint: bool, workspace_dir: Optional
         return
 
     import asyncio
-    import os
 
     output = get_output_controller()
     try:
@@ -1085,7 +1084,6 @@ def _auto_checkpoint(label: str, *, no_checkpoint: bool, workspace_dir: Optional
 def _durable_journal_path() -> str:
     """Scope replay to the original checkout and working directory."""
     import hashlib
-    import os
     from pathlib import Path
 
     from praisonaiagents.paths import get_runs_dir
@@ -1120,7 +1118,6 @@ def _resolve_resume_run(ref: str) -> tuple:
 def _restore_checkpoint(ref: str, workspace_dir: Optional[str] = None) -> None:
     """Restore the workspace to a checkpoint reference ('last' or an id)."""
     import asyncio
-    import os
 
     from praisonai_code.cli.features.checkpoints import CheckpointsHandler
 
@@ -1172,7 +1169,6 @@ def _revert_checkpoint(
     sync).
     """
     import asyncio
-    import os
 
     from praisonai_code.cli.features.checkpoints import CheckpointsHandler
 
@@ -1372,7 +1368,6 @@ def _worktree_isolation(enabled: bool, name: str, *, keep: bool = False):
         yield None
         return
 
-    import os
     import subprocess
     import uuid
 
@@ -1426,6 +1421,11 @@ def _worktree_isolation(enabled: bool, name: str, *, keep: bool = False):
     if not output.is_json_mode:
         output.print_info(f"Isolated run on branch '{branch}' ({path})")
     os.chdir(path)
+    # The workspace block was exported before this chdir; rebuild it for the
+    # selected worktree so it reports that directory and its Git state.
+    from ...integration.context_files import refresh_workspace_instructions_for_cwd
+
+    refresh_workspace_instructions_for_cwd(path)
     try:
         yield path
     finally:
@@ -1497,6 +1497,8 @@ def run_main(
     approve_all_tools: bool = typer.Option(False, "--approve-all-tools", help="Require approval for ALL tool calls, not just dangerous tools"),
     approval_timeout: Optional[str] = typer.Option(None, "--approval-timeout", help="Seconds to wait for approval. Use 'none' for indefinite wait"),
     no_rules: bool = typer.Option(False, "--no-rules", help="Disable auto-injection of project instruction files"),
+    workspace_instructions: bool = typer.Option(False, "--workspace-instructions", help="Opt-in: add workspace facts (date, working directory, platform) to the system prompt. Env fallback: PRAISON_WORKSPACE_INSTRUCTIONS"),
+    git_status: bool = typer.Option(False, "--git-status", help="Opt-in: include Git branch/dirty state in workspace instructions; implies --workspace-instructions. Env fallback: PRAISON_GIT_STATUS"),
     pure: bool = typer.Option(False, "--pure", "--no-plugins", help="Skip discovery/loading of external plugins for this run only (equivalent to PRAISONAI_NO_PLUGINS=1); persisted enable/disable state is unchanged"),
     instructions: Optional[List[str]] = typer.Option(None, "--instructions", help="Extra instruction/context source (file path, glob, or http(s):// URL) to load alongside AGENTS.md/CLAUDE.md. Repeatable; merges on top of config-declared 'instructions'."),
     # Permission flags for CI-safe declarative policies
@@ -1630,6 +1632,13 @@ def run_main(
     # every downstream agent-construction path appends it to the system prompt.
     from ..utils.append_prompt import apply_append_system_prompt
     resolved_append_prompt = apply_append_system_prompt(append_system_prompt)
+
+    # Opt-in workspace facts ride the same invocation-scoped append channel every
+    # agent-construction path already reads, so no branch or tool selection moves.
+    from ...integration.context_files import export_workspace_instructions
+    resolved_append_prompt = export_workspace_instructions(
+        resolved_append_prompt, workspace_instructions, git_status
+    )
 
     # Merge config-declared instruction sources (layered global→project) with
     # repeatable ``--instructions`` flags so both the prompt and profiled run
@@ -3301,7 +3310,6 @@ def _wire_subtree_context_hook(
     ``praisonai`` packages. Honours the existing ``PRAISON_CONTEXT_BUDGET``
     character budget shared with the interactive path.
     """
-    import os
 
     if no_rules or os.environ.get("PRAISON_NO_RULES", "").strip().lower() in (
         "1",
