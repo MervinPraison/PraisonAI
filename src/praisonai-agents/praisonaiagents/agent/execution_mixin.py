@@ -824,18 +824,16 @@ class ExecutionMixin:
             return completion
         return self._extract_llm_response_content(completion) or ""
 
-    def _planning_connection(self, model):
-        params = self._llm_init_params or {}
-        primary = params.get("model") or self.llm
+    def _planning_model_options(self, model):
+        options = dict(self._llm_init_params or {})
+        primary = options.pop("model", None) or self.llm
         if model != primary:
             provider = resolve_provider(primary)
             if provider is None or resolve_provider(model) != provider:
                 return {}
-        source = params if params else vars(self)
-        settings = {key: source[key] for key in ("base_url", "api_key", "auth") if source.get(key)}
-        if "base_url" not in settings and source.get("api_base"):
-            settings["base_url"] = source["api_base"]
-        return settings
+        if self._llm_init_params:
+            return options
+        return {key: value for key in ("base_url", "api_key", "auth") if (value := getattr(self, key, None))}
 
     def _get_planning_agent(self):
         """Lazy load PlanningAgent for planning mode."""
@@ -849,7 +847,7 @@ class ExecutionMixin:
                 reasoning=self.planning_reasoning,
                 verbose=1 if self.verbose else 0,
             )
-            planner._connection = self._planning_connection(model)
+            planner._model_options = self._planning_model_options(model)
             if not self._using_custom_llm and model == self.llm:
                 planner._completer = self._planning_text
             self._planning_agent = planner

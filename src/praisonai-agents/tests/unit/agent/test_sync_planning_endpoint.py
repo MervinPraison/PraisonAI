@@ -127,7 +127,7 @@ def test_tool_planning_agent_receives_owner_endpoint(monkeypatch, tmp_path):
     from praisonaiagents.planning import PlanningAgent
 
     planner = PlanningAgent(llm="gpt-4o-mini", tools=[search])
-    planner._connection = {
+    planner._model_options = {
         "base_url": "http://127.0.0.1:9/v1",
         "api_key": "sk-private",
     }
@@ -140,16 +140,18 @@ def test_tool_planning_agent_receives_owner_endpoint(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("use_tools", [False, True], ids=["bare", "research"])
 @pytest.mark.parametrize(
-    "planning_model, inherits_connection",
+    "owner_model, planning_model, inherits_connection",
     [
-        (None, True),
-        ("openai/gpt-4o", True),
-        ("anthropic/claude-sonnet-4-6", False),
-        ("claude-sonnet-4-6", False),
+        ("gpt-4o-mini", None, True),
+        ("gpt-4o-mini", "openai/gpt-4o", True),
+        ("gpt-4o-mini", "anthropic/claude-sonnet-4-6", False),
+        ("gpt-4o-mini", "claude-sonnet-4-6", False),
+        ("azure/my-deployment", None, True),
+        ("azure/my-deployment", "gpt-4o-mini", False),
     ],
 )
 def test_start_planning_resolves_model_connection(
-    monkeypatch, tmp_path, use_tools, planning_model, inherits_connection
+    monkeypatch, tmp_path, owner_model, use_tools, planning_model, inherits_connection
 ):
     _isolate(monkeypatch, tmp_path)
     plan = '{"name": "Build", "steps": [{"description": "Check the source"}]}'
@@ -177,12 +179,15 @@ def test_start_planning_resolves_model_connection(
         return plan
 
     monkeypatch.setattr(Agent, "chat", chat)
+    model = {
+        "model": owner_model,
+        "base_url": "http://127.0.0.1:9/v1",
+        "api_key": "sk-planning-test",
+    }
+    if owner_model.startswith("azure/"):
+        model["api_version"] = "2024-10-21"
     agent = Agent(
-        model={
-            "model": "gpt-4o-mini",
-            "base_url": "http://127.0.0.1:9/v1",
-            "api_key": "sk-planning-test",
-        },
+        model=model,
         instructions="Verify",
         planning=PlanningConfig(llm=planning_model, tools=[search] if use_tools else None),
         output="silent",
@@ -192,9 +197,10 @@ def test_start_planning_resolves_model_connection(
 
     assert agent.start("build a thing", stream=False) == "checked source"
     (params,) = planning_params
-    assert params["model"] == (planning_model or "gpt-4o-mini")
+    assert params["model"] == (planning_model or owner_model)
     if inherits_connection:
         assert params["base_url"] == "http://127.0.0.1:9/v1"
         assert params["api_key"] == "sk-planning-test"
+        assert params.get("api_version") == model.get("api_version")
     else:
-        assert not any(params.get(key) for key in ("base_url", "api_key", "auth"))
+        assert not any(params.get(key) for key in ("base_url", "api_key", "auth", "api_version"))

@@ -164,14 +164,14 @@ Provide a concise analysis that will help in creating an implementation plan.'''
         self.allowed_tools = READ_ONLY_TOOLS.copy() if read_only else []
         self._llm = None
         self._agent = None
-        self._connection = {}
+        self._model_options = {}
         self._completer = None
         
     def _get_llm(self):
         """Lazy load LLM instance."""
         if self._llm is None:
             from ..llm import LLM
-            self._llm = LLM(model=self.llm_model, **self._connection)
+            self._llm = LLM(model=self.llm_model, **self._model_options)
         return self._llm
     
     def _get_agent(self):
@@ -186,14 +186,23 @@ Provide a concise analysis that will help in creating an implementation plan.'''
             
         if self._agent is None:
             from ..agent.agent import Agent
+
+            connection = {
+                key: self._model_options[key]
+                for key in ("base_url", "api_key", "auth")
+                if key in self._model_options
+            }
+            model = self.llm_model
+            if self._model_options.keys() - connection.keys():
+                model = {"model": model, **self._model_options}
             self._agent = Agent(
                 name="Planning Research Agent",
                 role="Research and Planning Specialist",
                 goal="Research information and create detailed implementation plans",
-                llm=self.llm_model,
+                model=model,
                 tools=self.tools,
                 output="verbose" if self.verbose > 0 else "silent",
-                **self._connection,
+                **connection,
             )
         return self._agent
 
