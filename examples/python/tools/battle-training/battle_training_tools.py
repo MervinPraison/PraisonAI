@@ -27,6 +27,7 @@ No third-party dependencies: standard library only.
 
 from __future__ import annotations
 
+import http.client
 import json
 import urllib.error
 import urllib.parse
@@ -52,7 +53,12 @@ def _fetch_json(path: str, timeout: float = 15.0) -> Any:
             return json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         raise BattleTrainingError(f"GET {path} -> HTTP {exc.code}") from exc
-    except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+    except (
+        urllib.error.URLError,
+        http.client.HTTPException,
+        TimeoutError,
+        ValueError,
+    ) as exc:
         raise BattleTrainingError(f"GET {path} failed: {exc}") from exc
 
 

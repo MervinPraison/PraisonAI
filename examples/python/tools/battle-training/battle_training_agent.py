@@ -20,7 +20,7 @@ Usage:
     python battle_training_agent.py
 """
 
-from praisonaiagents import Agent, Process, Task
+from praisonaiagents import Agent, AgentTeam, Task
 
 from battle_training_tools import battle_training_tools
 
@@ -71,8 +71,9 @@ brief_task = Task(
 )
 
 if __name__ == "__main__":
-    process = Process(
+    team = AgentTeam(
         agents=[scout, analyst],
         tasks=[scout_task, brief_task],
+        process="sequential",
     )
-    print(process.run())
+    print(team.start())

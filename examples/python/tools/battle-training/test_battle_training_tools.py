@@ -7,7 +7,9 @@ recorded 2026-12-12).
     python3 -m unittest -v test_battle_training_tools.py
 """
 
+import http.client
 import unittest
+from unittest import mock
 
 import battle_training_tools as bt
 
@@ -103,6 +105,28 @@ class BattleTrainingToolsTest(unittest.TestCase):
         out = bt.battle_training_status()
         self.assertIn("bots=1057", out)
         self.assertIn("#1 hiii", out)
+
+    def test_incomplete_read_becomes_error_text(self):
+        # A truncated response body raises http.client.IncompleteRead
+        # (an HTTPException, not a URLError) from response.read(); the
+        # fetcher must convert it so tools return "Error: ..." text.
+        class TruncatedResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc_info):
+                return False
+
+            def read(self):
+                raise http.client.IncompleteRead(b"partial", 100)
+
+        bt.FETCHER = bt._fetch_json
+        with mock.patch.object(
+            bt.urllib.request, "urlopen", return_value=TruncatedResponse()
+        ):
+            out = bt.battle_training_status()
+        self.assertTrue(out.startswith("Error:"))
+        self.assertIn("/api/status", out)
 
     def test_factory_returns_three_named_tools(self):
         tools = bt.battle_training_tools()
