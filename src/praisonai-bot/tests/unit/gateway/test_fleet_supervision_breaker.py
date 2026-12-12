@@ -22,7 +22,7 @@ from praisonai_bot.gateway.health_monitor import (
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["suspend", "replace", "unregister"])
+@pytest.mark.parametrize("change", ["suspend", "replace", "unregister", "resume", "reregister"])
 async def test_discard_health_result_if_channel_changes_during_probe(change):
     import asyncio
     from unittest.mock import AsyncMock
@@ -44,6 +44,12 @@ async def test_discard_health_result_if_channel_changes_during_probe(change):
     await asyncio.wait_for(entered.wait(), timeout=1)
     if change == "suspend":
         monitor.suspend_channel("channel")
+    elif change == "resume":
+        monitor.suspend_channel("channel")
+        monitor.resume_channel("channel")
+    elif change == "reregister":
+        monitor.unregister_channel("channel")
+        monitor.register_channel("channel", bot)
     elif change == "replace":
         monitor.register_channel("channel", _FakeBot())
     else:
