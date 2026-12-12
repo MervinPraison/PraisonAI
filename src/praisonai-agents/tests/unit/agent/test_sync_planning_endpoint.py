@@ -96,8 +96,8 @@ def test_start_planning_keeps_configured_endpoint(monkeypatch, tmp_path):
                 return plan
             return "checked source"
 
-    monkeypatch.setattr("praisonaiagents.llm.llm.LLM", FakeLLM)
     monkeypatch.setattr("praisonaiagents.llm.LLM", FakeLLM)
+    monkeypatch.setattr("praisonaiagents.llm.llm.LLM", FakeLLM)
     agent = Agent(
         model="gpt-4o-mini",
         instructions="Verify",
@@ -136,6 +136,69 @@ def test_tool_planning_agent_receives_owner_endpoint(monkeypatch, tmp_path):
     assert researcher.base_url == "http://127.0.0.1:9/v1"
     assert researcher.api_key == "sk-private"
     assert researcher.llm == "gpt-4o-mini"
+
+
+@pytest.mark.parametrize("use_tools", [False, True], ids=["bare", "research"])
+def test_start_planning_keeps_answer_schema_on_execution_only(monkeypatch, tmp_path, use_tools):
+    _isolate(monkeypatch, tmp_path)
+    litellm = pytest.importorskip("litellm")
+    model = "anthropic/claude-sonnet-4-6"
+    endpoint = "http://127.0.0.1:9/v1"
+    answer_format = {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "final_answer",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "properties": {"answer": {"type": "string"}},
+                "required": ["answer"],
+                "additionalProperties": False,
+            },
+        },
+    }
+    plan = '{"name": "Build", "steps": [{"description": "Check the source"}]}'
+    answer = '{"answer": "checked source"}'
+    calls = []
+
+    def complete(**params):
+        calls.append(params)
+        # A provider honoring this schema cannot return a plan.
+        content = answer if params.get("response_format") == answer_format else plan
+        message = {"role": "assistant", "content": content}
+        if params.get("stream"):
+            return iter([litellm.ModelResponseStream(model=model, choices=[{
+                "finish_reason": "stop",
+                "delta": message,
+            }])])
+        return litellm.ModelResponse(model=model, choices=[{
+            "finish_reason": "stop",
+            "message": message,
+        }])
+
+    async def acomplete(**params):
+        return complete(**params)
+
+    def search(query: str) -> str:
+        """Search for the source."""
+        return query
+
+    monkeypatch.setattr(litellm, "completion", complete)
+    monkeypatch.setattr(litellm, "acompletion", acomplete)
+    agent = Agent(
+        model={"model": model, "base_url": endpoint, "response_format": answer_format},
+        instructions="Verify",
+        planning=PlanningConfig(tools=[search] if use_tools else None),
+        output="silent",
+        rules=False,
+    )
+
+    assert agent.start("build a thing", stream=False) == answer
+    planning, execution = calls
+    assert planning.get("response_format") is None
+    assert planning["base_url"] == endpoint
+    assert execution["response_format"] == answer_format
+    assert execution["messages"][-1]["content"] == "Check the source"
 
 
 @pytest.mark.parametrize("use_tools", [False, True], ids=["bare", "research"])

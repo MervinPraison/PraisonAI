@@ -827,6 +827,8 @@ class ExecutionMixin:
     def _planning_model_options(self, model):
         options = dict(self._llm_init_params or {})
         primary = options.pop("model", None) or self.llm
+        # The planner emits steps, independent of the answer schema.
+        options.pop("response_format", None)
         if model != primary:
             provider = resolve_provider(primary)
             if provider is None or resolve_provider(model) != provider:
