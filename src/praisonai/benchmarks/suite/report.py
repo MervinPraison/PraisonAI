@@ -218,7 +218,9 @@ def _samples(fw: dict, key: str):
             base = ((fw["metrics"].get("m03_import_time_ms") or {}).get("interpreter_startup") or {}).get("median", 0)
         return (raw, base) if raw else (None, 0)
     if key == "m10_execution_overhead_ms":
-        xs = [x for r in okr("single") for x in (r["task_ms"].get("samples") or [])]
+        # Tasks within a worker share its runtime state. Compare one median per
+        # worker round, which is also the basis for the reported overhead.
+        xs = [r["task_ms"]["median"] for r in okr("single")]
         return (xs, m.get("direct_sdk_task_ms") or 0) if xs else (None, 0)
     if key == "x_first_task_cold_ms":
         xs = [r["ready_to_done_ms_since_interpreter_start"] for r in okr("first_task")]
