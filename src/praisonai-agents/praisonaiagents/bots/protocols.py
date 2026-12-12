@@ -1288,6 +1288,20 @@ class BotProtocol(Protocol):
         ...
 
 
+class CommandBusyPolicy(str, Enum):
+    """How a chat command behaves when a turn is already running.
+
+    Declared per command in the bot command registry so the mid-run behaviour
+    is identical on every surface. ``SESSION_DEFAULT`` defers to the session
+    ``busy_mode`` (queue/interrupt/steer), preserving legacy behaviour.
+    """
+
+    SESSION_DEFAULT = "session_default"
+    DISPATCH = "dispatch"
+    REJECT = "reject"
+    INTERRUPT_THEN_DISPATCH = "interrupt_then_dispatch"
+
+
 @dataclass
 class ChatCommandInfo:
     """Metadata for a registered chat command.
