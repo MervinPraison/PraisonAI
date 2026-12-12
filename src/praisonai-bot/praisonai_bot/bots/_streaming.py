@@ -831,6 +831,7 @@ class DraftStreamer:
         if content is None:
             return
         rendered_todos = self._todo_lines
+        rendered_length = len(self._content_buffer)
 
         try:
             if self._status_text_only:
@@ -847,7 +848,7 @@ class DraftStreamer:
             # Success - reset failure streak and update state
             self._fail_streak = 0
             self._last_edit_time = self._preview_shown_at = time.monotonic()
-            self._last_content_length = len(self._content_buffer)
+            self._last_content_length = rendered_length
             self._progress_dirty = False
             
             logger.debug(

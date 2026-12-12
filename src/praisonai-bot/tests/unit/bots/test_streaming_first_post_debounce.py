@@ -194,3 +194,22 @@ async def test_failed_preview_never_replays_but_final_delivery_can(recoverable):
         await send("c", "final")
     parked.enqueue_outbound.assert_awaited_once()
     assert parked.enqueue_outbound.await_args.kwargs["reply_text"] == "final"
+
+
+@pytest.mark.asyncio
+async def test_tokens_buffered_during_an_edit_count_toward_next_delta():
+    adapter = _adapter()
+    cfg = StreamingConfig(mode=StreamingMode.DRAFT, min_delta=5, min_interval=0)
+    streamer = DraftStreamer(adapter, "c", cfg)
+    await streamer.start()
+
+    async def edit(channel_id, message_id, text):
+        if text == "first":
+            await streamer.on_event(_delta(" second"))
+
+    adapter.edit_message.side_effect = edit
+    await streamer.on_event(_delta("first"))
+    await streamer._update_task
+    await streamer.on_event(_delta("!"))
+    await streamer._update_task
+    adapter.edit_message.assert_awaited_with("c", "m1", "first second!")
