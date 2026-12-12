@@ -254,6 +254,32 @@ def past_until(job: Any, now: float, default_timezone: str | None = None) -> boo
     return now >= until_ts
 
 
+DEFAULT_IDLE_THRESHOLD_SECONDS = 60.0
+
+
+def is_session_idle(job: Any, probe: Any) -> bool:
+    """Return ``False`` when an ``idle_only`` job's target session is active.
+
+    A session is active when a turn is in flight or the last activity was
+    less than ``idle_threshold_seconds`` ago (default 60s). Jobs without
+    ``idle_only``, jobs without a ``delivery.session_id``, and callers without
+    a probe always return ``True``: busy cannot be proven, so the job runs.
+    """
+    if not getattr(job, "idle_only", False) or probe is None:
+        return True
+    delivery = getattr(job, "delivery", None)
+    session_id = getattr(delivery, "session_id", None) if delivery else None
+    if not session_id:
+        return True
+    if probe.is_session_busy(session_id):
+        return False
+    gap = probe.seconds_since_activity(session_id)
+    threshold = getattr(job, "idle_threshold_seconds", None)
+    if threshold is None:
+        threshold = DEFAULT_IDLE_THRESHOLD_SECONDS
+    return gap is None or gap >= threshold
+
+
 def is_due(
     job: Any,
     now: float,
