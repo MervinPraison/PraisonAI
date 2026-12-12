@@ -71,6 +71,73 @@ describe('MCP tools/list pagination', () => {
     expect([...client].map(tool => tool.name)).toEqual(['a', 'b', 'c']);
   });
 
+  it.each([
+    ['MCP', () => new MCP('http://localhost/sse')],
+    ['MCPSse', () => new MCPSse('http://localhost/sse')],
+    ['MCPHttpStreaming', () => new MCPHttpStreaming('http://localhost/mcp')],
+  ])('%s connects once when initialize() is called concurrently', async (_label, create) => {
+    const client = create();
+    await Promise.all([client.initialize(), client.initialize(), client.initialize()]);
+    expect(Client.prototype.connect).toHaveBeenCalledTimes(1);
+    expect([...client].map(tool => tool.name)).toEqual(['a', 'b', 'c']);
+  });
+
+  it.each([
+    ['MCP', () => new MCP('http://localhost/sse')],
+    ['MCPSse', () => new MCPSse('http://localhost/sse')],
+    ['MCPHttpStreaming', () => new MCPHttpStreaming('http://localhost/mcp')],
+  ])('%s closes even while its first import is pending', async (_label, create) => {
+    const client = create();
+    const close = jest.spyOn(Client.prototype, 'close').mockResolvedValue(undefined);
+    await Promise.all([expect(client.initialize()).rejects.toThrow('closed'), client.close()]);
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(client.isConnected).toBe(false);
+    expect([...client]).toEqual([]);
+    await client.initialize();
+    expect(Client.prototype.connect).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['MCP', () => new MCP('http://localhost/sse')],
+    ['MCPSse', () => new MCPSse('http://localhost/sse')],
+    ['MCPHttpStreaming', () => new MCPHttpStreaming('http://localhost/mcp')],
+  ])('%s handles rejected and overlapping connection attempts in order', async (_label, create) => {
+    const client = create();
+    const close = jest.spyOn(Client.prototype, 'close').mockResolvedValue(undefined);
+    jest.mocked(Client.prototype.connect).mockRejectedValueOnce(new Error('unavailable'));
+    await expect(client.initialize()).rejects.toThrow('unavailable');
+    expect(client.isConnected).toBe(false);
+    expect(close).toHaveBeenCalledTimes(1);
+
+    await Promise.all([expect(client.initialize()).rejects.toThrow('closed'), client.close(), client.initialize()]);
+    expect(client.isConnected).toBe(true);
+    expect([...client].map(tool => tool.name)).toEqual(['a', 'b', 'c']);
+    expect(Client.prototype.connect).toHaveBeenCalledTimes(2);
+    await Promise.all([client.close(), client.close()]);
+    expect(close).toHaveBeenCalledTimes(3);
+  });
+
+  it('can close a stalled handshake and reconnect', async () => {
+    const client = new MCP('http://localhost/sse');
+    const close = jest.spyOn(Client.prototype, 'close').mockResolvedValue(undefined);
+    let started!: () => void;
+    const connecting = new Promise<void>(resolve => { started = resolve; });
+    jest.mocked(Client.prototype.connect).mockImplementationOnce(() => {
+      started();
+      return new Promise<void>(() => {});
+    });
+    const opening = client.initialize();
+    await connecting;
+    const rejected = expect(opening).rejects.toThrow('closed');
+    await client.close();
+    await rejected;
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(client.isConnected).toBe(false);
+    await client.initialize();
+    expect(client.isConnected).toBe(true);
+    await client.close();
+  });
+
   it('MCPClient loads tools from every page', async () => {
     const client = new MCPClient();
     const send = jest.fn(async (method: string, params?: Request['params']) => readPage({ method, params }));
