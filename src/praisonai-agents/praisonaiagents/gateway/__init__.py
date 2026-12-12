@@ -33,6 +33,11 @@ _LAZY_IMPORTS = {
     "SessionVisibility": ("praisonaiagents.gateway.protocols", "SessionVisibility"),
     "SessionSharingRole": ("praisonaiagents.gateway.protocols", "SessionSharingRole"),
     "SessionObserverProtocol": ("praisonaiagents.gateway.protocols", "SessionObserverProtocol"),
+    # Named gateway roles (Issue #7075)
+    "RoleGrant": ("praisonaiagents.gateway.protocols", "RoleGrant"),
+    "GatewayRolePolicyProtocol": ("praisonaiagents.gateway.protocols", "GatewayRolePolicyProtocol"),
+    "StaticRolePolicy": ("praisonaiagents.gateway.roles", "StaticRolePolicy"),
+    "RoleLockoutError": ("praisonaiagents.gateway.roles", "RoleLockoutError"),
     # Session-projection reducer (Issue #5324)
     "SessionProjection": ("praisonaiagents.gateway.session_projection", "SessionProjection"),
     "SessionProjectionState": ("praisonaiagents.gateway.session_projection", "SessionProjectionState"),
@@ -413,6 +418,11 @@ __all__ = [
     "SessionVisibility",
     "SessionSharingRole",
     "SessionObserverProtocol",
+    # Named gateway roles (Issue #7075)
+    "RoleGrant",
+    "GatewayRolePolicyProtocol",
+    "StaticRolePolicy",
+    "RoleLockoutError",
     # Session-projection reducer (Issue #5324)
     "SessionProjection",
     "SessionProjectionState",

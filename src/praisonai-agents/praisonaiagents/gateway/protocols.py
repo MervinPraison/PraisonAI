@@ -315,6 +315,37 @@ class SessionSharingRole(str, Enum):
     VIEWER = "viewer"
 
 
+@dataclass(frozen=True)
+class RoleGrant:
+    """What a named gateway role allows (Issue #7075).
+
+    ``scopes`` is the role's scope ceiling. ``agents`` lists the agent ids
+    the role may reach; ``None`` means every agent. The remaining fields are
+    per-role defaults for the runtime to apply.
+    """
+
+    scopes: frozenset[OperatorScope] = frozenset()
+    agents: Optional[frozenset[str]] = None
+    default_visibility: SessionVisibility = SessionVisibility.PRIVATE
+    sandbox_required: bool = False
+    model_policy: Optional[str] = None
+
+
+@runtime_checkable
+class GatewayRolePolicyProtocol(Protocol):
+    """Maps an identity (operator id or ``platform:user_id``) to a role.
+
+    The scopes it returns go to :func:`authorize_method` as ``client_scopes``.
+    An identity without a role gets no scopes, so access is denied.
+    """
+
+    def resolve_identity(self, identity: str) -> Optional[str]: ...
+
+    def grant_for_role(self, role: str) -> Optional[RoleGrant]: ...
+
+    def effective_scopes(self, identity: str) -> frozenset[OperatorScope]: ...
+
+
 @runtime_checkable
 class SessionObserverProtocol(Protocol):
     """Protocol for attaching multiple observers to one live session.
