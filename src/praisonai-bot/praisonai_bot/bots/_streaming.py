@@ -421,6 +421,13 @@ class DraftStreamer:
             and callable(getattr(adapter, 'set_status_text', None))
         )
         self._last_status_text: Optional[str] = None
+        # Native "stream-is-the-message" surface: the streamed message is the
+        # delivered reply, so frames must be prefix-stable and the final must
+        # reconcile by edit rather than a duplicate send.
+        self._stream_is_message = (
+            getattr(pcaps, 'draft_stream_is_message', False) is True
+        )
+        self._last_frame: Optional[str] = None  # last frame that landed
         if self._status_text_only:
             logger.info(
                 "Channel %s can't edit; routing streaming mode '%s' to status text",
@@ -529,6 +536,29 @@ class DraftStreamer:
         return self._message_id is not None and (
             bool(self._message_id) or self._status_text_only
         )
+
+    @property
+    def _native_draft(self) -> bool:
+        """Whether draft frames feed a native stream that IS the final message."""
+        return self._stream_is_message and self._config.mode == StreamingMode.DRAFT
+
+    def _render_native_frame(self, buffer: str) -> Optional[str]:
+        """Render a prefix-stable frame, or ``None`` when nothing new is settled.
+
+        Only completed lines are emitted (the unfinished tail is held back so a
+        half-typed directive or secret is never sealed), with no ellipsis or
+        cursor suffix. A frame that is not an extension of the last landed frame
+        (e.g. a reasoning-tag reflow) is skipped instead of re-appending a
+        snapshot onto the live message.
+        """
+        settled = buffer[: buffer.rfind("\n") + 1]
+        frame = redact_outbound_text(settled, self._adapter).rstrip()
+        if self._text_limit > 0:
+            frame = _fit_prefix(frame, self._text_limit, self._length_unit)
+        last = self._last_frame or ""
+        if not frame or frame == last or not frame.startswith(last):
+            return None
+        return frame
 
     @property
     def _feed_style(self) -> bool:
@@ -712,7 +742,10 @@ class DraftStreamer:
         buffer = self._content_buffer
         if buffer and self._config.strip_reasoning_tags:
             buffer = strip_reasoning_tags(buffer)
-        
+
+        if self._native_draft:
+            return self._render_native_frame(buffer)
+
         # Prepare content based on mode
         if self._config.mode == StreamingMode.DRAFT:
             content = buffer or self._config.placeholder_text
@@ -784,6 +817,8 @@ class DraftStreamer:
                 await self._adapter.edit_message(self._channel_id, self._message_id, content)
             
             # Success - reset failure streak and update state
+            if self._native_draft:
+                self._last_frame = content
             self._fail_streak = 0
             self._last_edit_time = time.monotonic()
             self._last_content_length = len(self._content_buffer)
@@ -897,11 +932,18 @@ class DraftStreamer:
         # new send below.
         delivered = False
         if not self._status_text_only:  # status-text mode has no placeholder to edit
-            try:
-                await self._adapter.edit_message(self._channel_id, self._message_id, chunks[0])
+            # A native stream IS the message: reconcile by edit (one retry)
+            # before any fresh send, which would duplicate the sealed reply.
+            for _attempt in range(2 if self._native_draft else 1):
+                try:
+                    await self._adapter.edit_message(self._channel_id, self._message_id, chunks[0])
+                    delivered = True
+                    break
+                except Exception as e:  # noqa: BLE001 - adapter boundary; preserve final delivery
+                    logger.warning("DraftStreamer final edit failed: %s", e)
+            if not delivered and self._native_draft and self._last_frame == chunks[0].rstrip():
+                # The sealed stream already holds the full answer.
                 delivered = True
-            except Exception as e:  # noqa: BLE001 - adapter boundary; preserve final delivery
-                logger.warning("DraftStreamer final edit failed: %s", e)
 
         # Fallback: if the edit failed (or progressive editing was disabled by
         # flooding), deliver the full answer as a fresh send so the user ALWAYS
