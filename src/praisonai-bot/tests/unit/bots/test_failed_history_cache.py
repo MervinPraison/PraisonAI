@@ -194,3 +194,42 @@ async def test_unreadable_room_metadata_blocks_transcript_rewrite(tmp_path, monk
     with pytest.raises(SessionEncryptionError):
         await manager._append_delivered_exchange("user", "question", "reply")
     assert store.get_chat_history(key) == [{"role": "user", "content": "stored question"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encrypted", [False, True])
+async def test_regular_chat_waits_for_a_current_store_read(tmp_path, monkeypatch, encrypted):
+    raw_store = DefaultSessionStore(session_dir=str(tmp_path))
+    store = raw_store
+    if encrypted:
+        pytest.importorskip("cryptography")
+        from praisonaiagents.session.encrypted_store import EncryptedSessionStore, generate_session_key
+
+        store = EncryptedSessionStore(raw_store, generate_session_key())
+    manager = BotSessionManager(store=store, platform="test")
+    key = manager._session_key("user")
+    assert store.add_user_message(key, "original", {"room_routing": {"recipients": ["room-agent"]}})
+    raw_store.invalidate_cache(key)
+
+    agent = MagicMock()
+    agent.chat_history = []
+
+    def chat(prompt):
+        assert agent.chat_history == [{"role": "user", "content": "original"}]
+        agent.chat_history.append({"role": "user", "content": prompt})
+        return "answer"
+
+    agent.chat.side_effect = chat
+
+    def unavailable(*args):
+        raise OSError("temporarily unavailable")
+
+    with monkeypatch.context() as failed:
+        failed.setattr(raw_store, "_load_session_from_disk", unavailable)
+        with pytest.raises(OSError, match="temporarily unavailable"):
+            await manager.chat(agent, "user", "question")
+
+    agent.chat.assert_not_called()
+    assert not manager.warm_sessions()
+    assert await manager.chat(agent, "user", "question") == "answer"
+    assert [m["content"] for m in store.get_chat_history(key)] == ["original", "question"]

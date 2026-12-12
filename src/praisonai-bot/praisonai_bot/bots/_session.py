@@ -888,7 +888,7 @@ class BotSessionManager:
 
         # Pair the visible rows and any recorded decisions from one snapshot.
         if (
-            type(backend) is DefaultSessionStore
+            getattr(backend._read_session_fresh, "__func__", None) is DefaultSessionStore._read_session_fresh
             and getattr(backend.get_session, "__func__", None) is DefaultSessionStore.get_session
             and (backend is store or type(store) is EncryptedSessionStore)
         ):
@@ -900,8 +900,12 @@ class BotSessionManager:
                 session = backend._load_session_from_disk(key, path)
                 backend._reingest_spill(key, session)
             if backend is not store:
+                if not include_routing:
+                    return [store._decrypt_row(row) for row in session.get_chat_history()]
                 for message in session.messages:
                     store._decrypt_message_obj(message)
+        elif not include_routing:
+            return store.get_chat_history(key)
         else:
             session = store.get_session(key)
 
@@ -959,14 +963,10 @@ class BotSessionManager:
                 return self._read_rewrite_history(storage_key)
             if pending:
                 return list(self._histories[storage_key])
-            key = self._persist_key(storage_key)
-            try:
-                history = self._store.get_chat_history(key)
-                if history is not None:
-                    self._rewrite_bases[storage_key] = (self._history_revision(history), False)
-                    return list(history)
-            except Exception as e:
-                logger.warning("Failed to load session from store: %s", e)
+            history = self._read_store_history(self._persist_key(storage_key), include_routing=False)
+            if history is not None:
+                self._rewrite_bases[storage_key] = (self._history_revision(history), False)
+                return list(history)
         return list(self._histories.get(storage_key, []))
 
     def _save_history(
