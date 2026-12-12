@@ -2944,6 +2944,7 @@ class ToolExecutionMixin:
                 force=True,
                 scope_id=getattr(self, "_approval_scope_id", None),
                 interactive=self._doom_loop_interactive(),
+                backend=self._doom_loop_backend(),
             )
             return bool(getattr(decision, "approved", False))
         except Exception as e:  # noqa: BLE001 — fail closed to the block path
@@ -3000,6 +3001,7 @@ class ToolExecutionMixin:
                 force=True,
                 scope_id=getattr(self, "_approval_scope_id", None),
                 interactive=self._doom_loop_interactive(),
+                backend=self._doom_loop_backend(),
             )
             return bool(getattr(decision, "approved", False))
         except Exception as e:  # noqa: BLE001 — fail closed to the block path
@@ -3008,6 +3010,22 @@ class ToolExecutionMixin:
                 function_name, e,
             )
             return False
+
+    def _doom_loop_backend(self):
+        """The agent's own ``approval=`` backend for a loop verdict, if it has one.
+
+        ``Agent(approval=backend)`` keeps its backend on the agent rather than in
+        the global registry, so without this the loop check would skip it and
+        fall back to the console. ``approval=True`` (auto-approve every tool) is
+        not used here: like YAML grants, it doesn't cover this critical check,
+        so the loop safety net stays on. Use ``PRAISONAI_AUTO_APPROVE`` or a
+        ``doom_loop: allow`` permission to turn it off.
+        """
+        backend = getattr(self, "_approval_backend", None)
+        if backend is None:
+            return None
+        from ..approval.backends import AutoApproveBackend
+        return None if isinstance(backend, AutoApproveBackend) else backend
 
     def _doom_loop_interactive(self) -> bool:
         """Whether a person at a terminal can answer a loop prompt.
