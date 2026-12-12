@@ -45,6 +45,13 @@ TOOL_PROMPT = "What is the weather in Paris?"
 
 # ---------------------------------------------------------------- helpers
 
+def _thin(values: list[float], cap: int = 2000) -> list[float]:
+    if len(values) <= cap:
+        return [round(x, 4) for x in values]
+    step = len(values) / cap
+    return [round(values[int(i * step)], 4) for i in range(cap)]
+
+
 def stats(values: list[float]) -> dict:
     v = sorted(values)
     if not v:
@@ -58,6 +65,8 @@ def stats(values: list[float]) -> dict:
         "p95": pct(0.95), "p99": pct(0.99), "min": v[0], "max": v[-1],
         "stdev": statistics.stdev(v) if len(v) > 1 else 0.0,
         "iqr": pct(0.75) - pct(0.25),
+        # Raw samples (capped, evenly thinned) so `bench.py compare` can test significance.
+        "samples": _thin(values),
     }
 
 

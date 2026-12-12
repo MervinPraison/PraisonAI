@@ -1,5 +1,5 @@
 //! Runs one workload against the mock LLM server and writes JSON to --out.
-//! Mirrors benchmarks/suite/worker.py so numbers line up with the Python targets.
+//! Mirrors ../../worker.py so numbers line up with the Python targets.
 use praisonai::Agent;
 use serde_json::{json, Value};
 use std::collections::HashMap;

@@ -179,15 +179,16 @@ def rust_target(spec, work: Path, cfg, tools_py, Mock, log, REPO: Path, HERE: Pa
     return res
 
 
-def npm_target(spec, work: Path, cfg, tools_py, log) -> dict:
+def npm_footprint(spec, work: Path, cfg, tools_py, log, repo: Path):
+    """Install the npm package and take the footprint metrics. Runtime metrics come
+    from node/worker.cjs through bench.NodeTarget. Returns (result, node_modules)."""
     res = {"id": spec["id"], "label": spec["label"], "group": "praisonai", "metrics": {}, "workloads": {},
-           "errors": [], "notes": ["runtime workloads not yet implemented for the TypeScript SDK"]}
+           "errors": [], "notes": []}
     M = res["metrics"]
     npm, node = shutil.which("npm"), shutil.which("node")
     if not npm or not node:
         res["errors"].append({"where": "npm", "error": "node/npm not found"})
-        return res
-    log(f"[{spec['id']}] npm install")
+        return res, None
     d = work / "npm"
     shutil.rmtree(d, ignore_errors=True)
     d.mkdir(parents=True)
@@ -229,17 +230,6 @@ def npm_target(spec, work: Path, cfg, tools_py, log) -> dict:
                                          "file_count": view.get("fileCount"), "note": "npm tarball"}
     except Exception as e:
         res["errors"].append({"where": "tarball size", "error": str(e)[:200]})
-    req = spec["require"]
-    base = _pyperf(tools_py, "node-startup", [node, "-e", "process.exit(0)"], cfg["pyperf"], work, env=dict(os.environ, NODE_PATH=str(nm)))
-    imp = _pyperf(tools_py, "node-require", [node, "-e", f"require('{req}');process.exit(0)"], cfg["pyperf"], work,
-                  env=dict(os.environ, NODE_PATH=str(nm)))
-    if base.get("median") and imp.get("median"):
-        M["m03_import_time_ms"] = {"value": imp["median"] - base["median"], "unit": "ms",
-                                   "statement": f"require('{req}')", "raw": imp, "node_startup": base}
-    mods = _run([node, "-e", f"const b=Object.keys(require.cache).length;require('{req}');"
-                             f"console.log(Object.keys(require.cache).length-b)"], cwd=d, check=False).stdout.strip()
-    if mods.isdigit():
-        M["m18_modules_loaded"] = {"value": int(mods), "unit": "modules (require.cache delta)"}
     try:
         aud = json.loads(_run([npm, "audit", "--json"], cwd=d, check=False).stdout or "{}")
         v = (aud.get("metadata") or {}).get("vulnerabilities") or {}
@@ -248,9 +238,45 @@ def npm_target(spec, work: Path, cfg, tools_py, log) -> dict:
                                                "tool": "npm audit"}
     except Exception as e:
         res["errors"].append({"where": "npm audit", "error": str(e)[:200]})
-    for key in ("m04_runtime_memory_mib", "m05_agent_init_ms", "m09_cold_start_ms", "m10_execution_overhead_ms",
-                "m11_cpu_seconds_per_task", "m12_peak_memory_mib", "m13_memory_growth_mib_per_1000",
-                "m14_throughput_tasks_per_s", "m15_token_overhead_tokens", "m16_api_calls_per_task",
-                "m17_container_image_bytes", "m20_lines_of_code", "m21_code_duplication_pct"):
-        M.setdefault(key, NA("TypeScript runtime adapter not built yet"))
-    return res
+    # 20/21: the published package ships compiled JS (CommonJS and ESM copies), which
+    # would double-count; measure the TypeScript source in this checkout instead.
+    src = repo / spec.get("source", "src/praisonai-ts/src")
+    if src.exists():
+        if shutil.which("cloc"):
+            with __import__("contextlib").suppress(Exception):
+                out = json.loads(_run(["cloc", "--json", "--quiet", "--exclude-dir=__tests__,tests",
+                                       "--not-match-f=\\.(test|spec)\\.ts$", src]).stdout)
+                M["m20_lines_of_code"] = {"value": out.get("TypeScript", {}).get("code"), "unit": "lines",
+                                          "tool": "cloc", "source": "this checkout's src/praisonai-ts/src (TypeScript)"}
+        if shutil.which("npx"):
+            try:
+                outd = work / "ts-jscpd"
+                _run(["npx", "--yes", "jscpd@5.4.3", "--silent", "--format", "typescript", "--min-tokens", "70",
+                      "--min-lines", "6", "--ignore", "**/*.test.ts,**/*.spec.ts,**/__tests__/**",
+                      "--reporters", "json", "--output", outd, src], check=False, timeout=1800)
+                tot = json.loads((outd / "jscpd-report.json").read_text())["statistics"]["total"]
+                M["m21_code_duplication_pct"] = {"value": round(tot["percentage"], 2), "unit": "% of lines",
+                                                 "source": "this checkout's TypeScript source"}
+            except Exception as e:
+                res["errors"].append({"where": "jscpd", "error": str(e)[:300]})
+    return res, nm
+
+
+def npm_direct(work: Path, nm: Path, log):
+    """The raw `openai` npm SDK, at the version the PraisonAI package resolved, as the Node floor."""
+    npm = shutil.which("npm")
+    try:
+        ver = json.loads((nm / "openai" / "package.json").read_text())["version"]
+    except Exception:
+        ver = "latest"
+    d = work / "npm-direct"
+    shutil.rmtree(d, ignore_errors=True)
+    d.mkdir(parents=True)
+    try:
+        _run([npm, "init", "-y"], cwd=d)
+        _run([npm, "install", "--no-audit", "--no-fund", "--silent", "--cache", work / "npm-cache", f"openai@{ver}"],
+             cwd=d, timeout=1800)
+        return d / "node_modules"
+    except Exception as e:
+        log(f"  ! npm direct reference install failed: {str(e)[:200]}")
+        return None

@@ -94,17 +94,22 @@ harder to game and closer to what users feel.
 They are reported, but improvements to them only matter when they show up in
 #2, #3, #7, #9 or #17.
 
-## Regression policy (CI)
+## Regression policy
 
-Based on how noisy shared CI runners are (wall-clock variation of 1.5-5%,
-and only relative comparisons inside one job are trustworthy):
+Shared machines (CI runners especially) vary 1.5-5% in wall-clock time, and
+only comparisons inside one run are trustworthy, so:
 
-- Deterministic counts (#1, #2, #6, #8, #15, #16, #17, #18, #19, #20, #21):
-  any worsening is flagged.
-- Timing and memory: baseline (A, the published release) and candidate (B,
-  the checkout) run **interleaved in the same job**; a change beyond 10% is
-  flagged for review, not failed. Thresholds should be tightened once a few
-  weeks of history give the real variance.
+- The benchmark is run on demand (locally, or the manual GitHub workflow), never
+  automatically. The quick profile measures the release (A), the change (B) and
+  A again (A/A) in one run, interleaved.
+- Counts (#2, #15, #16, #17, #18, #19) flag any worsening (sizes allow 1%).
+  Indicators (#1, #6, #8, #20, #21) are reported as changes only.
+- Timing and memory are judged on raw samples: Mann-Whitney U (p < 0.01) plus a
+  bootstrap 95% confidence interval, and the change must exceed the noise floor
+  (2x the A/A difference, minimum 3%). Too few samples is reported as
+  inconclusive.
+- `compare --fail` exits non-zero on a regression, for anyone who wants to gate
+  on it; by default it only reports.
 - Task correctness must not drop.
 
 ## Sources

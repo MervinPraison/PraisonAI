@@ -1,0 +1,419 @@
+"""Render results.json as Markdown, and compare two runs for regressions."""
+
+from __future__ import annotations
+
+import json
+
+METRICS = [
+    # (key, number, name, unit/format, lower_is_better, deterministic)
+    ("m01_mandatory_dependencies", 1, "Mandatory dependencies", "count", True, True),
+    ("m02_install_size_bytes", 2, "Total installation size", "MB", True, True),
+    ("m03_import_time_ms", 3, "Import time (agent API)", "ms", True, False),
+    ("m04_runtime_memory_mib", 4, "Runtime memory (USS, steady state)", "MiB", True, False),
+    ("m05_agent_init_ms", 5, "Agent initialisation (first agent)", "ms", True, False),
+    ("m06_wheel_download_bytes", 6, "Wheel download size (own wheel)", "MB", True, True),
+    ("m07_install_time_uncached_s", 7, "Installation time, uncached (pip)", "s", True, False),
+    ("m07_install_time_cached_s", 7, "Installation time, cached (pip)", "s", True, False),
+    ("m08_transitive_dependencies", 8, "Transitive dependencies", "count", True, True),
+    ("m09_cold_start_ms", 9, "Cold start (launch to agent ready)", "ms", True, False),
+    ("m10_execution_overhead_ms", 10, "Execution overhead vs direct SDK", "ms/task", True, False),
+    ("m11_cpu_seconds_per_task", 11, "CPU per task", "ms CPU", True, False),
+    ("m12_peak_memory_mib", 12, "Peak memory (RSS)", "MiB", True, False),
+    ("m13_memory_growth_mib_per_1000", 13, "Memory growth", "MiB/1k tasks", True, False),
+    ("m14_throughput_tasks_per_s", 14, "Concurrent throughput", "tasks/s", False, False),
+    ("m15_token_overhead_tokens", 15, "Framework token overhead", "tokens/task", True, True),
+    ("m16_api_calls_per_task", 16, "API calls per successful task", "calls", True, True),
+    ("m17_container_image_bytes", 17, "Container image size (over base)", "MB", True, True),
+    ("m18_modules_loaded", 18, "Modules loaded by import", "count", True, True),
+    ("m19_dependency_vulnerabilities", 19, "Dependency vulnerabilities", "count", True, True),
+    ("m20_lines_of_code", 20, "Lines of code", "lines", True, True),
+    ("m21_code_duplication_pct", 21, "Code duplication", "%", True, True),
+]
+
+EXTRAS = [
+    ("x_first_task_cold_ms", "Process start to first completed task (added)", "ms"),
+    ("x_import_pkg_ms", "Import time of the bare top-level package", "ms"),
+    ("x_token_overhead_in_project_dir", "Token overhead when run from a folder with AGENTS.md", "tokens/task"),
+    ("x_total_download_bytes", "Total download incl. dependencies", "MB"),
+    ("x_source_archive_bytes", "Source archive size", "MB"),
+    ("x_install_time_uv_uncached_s", "Installation time, uncached (uv)", "s"),
+    ("x_cli_version_ms", "CLI `--version`", "ms"),
+    ("x_cli_help_ms", "CLI `--help`", "ms"),
+]
+
+
+def _fmt(value, unit: str) -> str:
+    if value is None:
+        return "–"
+    if isinstance(value, dict):  # throughput by concurrency
+        return " / ".join(f"{v:,.0f}" for v in value.values())
+    if unit == "MB":
+        return f"{value / 1e6:,.2f}"
+    if unit == "ms CPU":
+        return f"{value * 1e3:,.2f}"
+    if isinstance(value, float):
+        return f"{value:,.2f}" if abs(value) < 100 else f"{value:,.0f}"
+    return f"{value:,}" if isinstance(value, int) else str(value)
+
+
+def _cell(fw: dict, key: str, unit: str) -> str:
+    m = fw.get("metrics", {}).get(key)
+    if m is None:
+        return "not run"
+    if m.get("value") is None:
+        st = m.get("status") or "–"
+        return "n/a" if st.startswith("n/a") else st[:40]
+    text = _fmt(m["value"], unit)
+    if "estimate" in json.dumps(m.get("detail", "")):
+        text += " (est.)"  # e.g. chars/4 when the tiktoken encoding is unavailable
+    if m.get("note_local"):
+        text += " †"
+    return text
+
+
+def render(res: dict) -> str:
+    meta = res["meta"]
+    fws = res["frameworks"]
+    ids = list(fws)
+    L = []
+    L.append("# PraisonAI benchmark results\n")
+    L.append(f"Run {meta.get('timestamp_utc')} · profile `{meta.get('profile')}` · "
+             f"commit `{(meta.get('git_sha') or '')[:10]}`{' (dirty)' if meta.get('git_dirty') else ''} · "
+             f"{'LIVE model' if meta.get('live') else 'mock LLM (framework overhead only)'}\n")
+    L.append(f"Machine: {meta.get('platform')} · {meta.get('cpu_model', meta.get('processor'))} · "
+             f"{meta.get('cpu_count')} CPUs · Python {str(meta.get('benchmark_python_version', '')).split()[0]}\n")
+    L.append("Every value is measured on this machine in this run. Medians across fresh processes unless "
+             "stated; `n/a` means the framework cannot run that workload as specified (reason in results.json).\n")
+    for w in meta.get("warnings") or []:
+        L.append(f"> Environment warning: {w}\n")
+    L.append("## The 21 metrics\n")
+    head = "| # | Metric | Unit | " + " | ".join(fws[i]["label"] for i in ids) + " |"
+    L.append(head)
+    L.append("|" + "---|" * (3 + len(ids)))
+    for key, num, name, unit, _, _ in METRICS:
+        L.append(f"| {num} | {name} | {unit} | " + " | ".join(_cell(fws[i], key, unit) for i in ids) + " |")
+    L.append("")
+    conc = next((fws[i]["metrics"].get("m14_throughput_tasks_per_s") for i in ids
+                 if (fws[i]["metrics"].get("m14_throughput_tasks_per_s") or {}).get("value")), None)
+    if conc:
+        L.append(f"Throughput cells list tasks/s at concurrency {' / '.join(conc['value'].keys())}.\n")
+    L.append("`(est.)` marks a token count estimated as characters / 4 because the tokenizer could not be "
+             "downloaded. `†` marks a vulnerability count where pip-audit skipped a package it could not look "
+             "up (a local checkout), so only its dependencies were audited.\n")
+    L.append("## Added measurements\n")
+    L.append("| Measurement | Unit | " + " | ".join(fws[i]["label"] for i in ids) + " |")
+    L.append("|" + "---|" * (2 + len(ids)))
+    for key, name, unit in EXTRAS:
+        if any(key in fws[i].get("metrics", {}) for i in ids):
+            L.append(f"| {name} | {unit} | " + " | ".join(_cell(fws[i], key, unit) for i in ids) + " |")
+    L.append("")
+    noise = res.get("noise") or {}
+    for base_id, aa in noise.items():
+        base = fws.get(base_id)
+        if not base:
+            continue
+        L.append(f"## Run-to-run noise (A/A: {base['label']} measured twice)\n")
+        L.append("The same package installed and measured twice in this run. Any difference is noise; "
+                 "`bench.py compare` treats twice this difference (or 3%, if larger) as the smallest real change.\n")
+        L.append("| # | Metric | First | Repeat | Difference |")
+        L.append("|---|---|---|---|---|")
+        for key, num, name, unit, _, determ in METRICS:
+            if determ:
+                continue
+            x, y = _num(base["metrics"].get(key)), _num(aa["metrics"].get(key))
+            if x is None or y is None:
+                continue
+            d = f"{100 * (y - x) / x:+.1f}%" if x else "–"
+            L.append(f"| {num} | {name} | {_fmt(x, unit)} | {_fmt(y, unit)} | {d} |")
+        L.append("")
+    L.append("## Workload detail (median ms per task, requests per task, success rate)\n")
+    L.append("| Framework | Single | Tool | Multi-step | Multi-agent |")
+    L.append("|---|---|---|---|---|")
+    for i in ids:
+        tasks = fws[i].get("tasks") or {}
+        cells = []
+        for wl in ("single", "tool", "multistep", "multiagent"):
+            t = tasks.get(wl) or {}
+            if "task_ms_median" in t:
+                mode = "" if t.get("mode", "native") == "native" else f" ({t['mode']})"
+                cells.append(f"{t['task_ms_median']:.2f} ms · {t['requests_per_task']:.1f} req · "
+                             f"{100 * t['success_rate']:.0f}%{mode}")
+            else:
+                cells.append(str(t.get("status", "–"))[:60])
+        L.append(f"| {fws[i]['label']} | " + " | ".join(cells) + " |")
+    L.append("")
+    hist = [(i, fws[i]["metrics"].get("x_overhead_vs_history", {}).get("value")) for i in ids]
+    if any(v for _, v in hist):
+        L.append("## Per-turn cost as one conversation grows (median ms per turn)\n")
+        points = next(v for _, v in hist if v)
+        L.append("| Framework | " + " | ".join(f"{p[0]} msgs" for p in points) + " |")
+        L.append("|---|" + "---|" * len(points))
+        for i, v in hist:
+            if v:
+                L.append(f"| {fws[i]['label']} | " + " | ".join(f"{p[1]:.2f}" for p in v) + " |")
+        L.append("")
+    L.append("## Notes per framework\n")
+    for i in ids:
+        f = fws[i]
+        bits = []
+        if f.get("versions"):
+            bits.append("versions " + ", ".join(f"{k} {v}" for k, v in f["versions"].items()))
+        if f.get("outbound_attempts"):
+            bits.append("outbound connection attempts blocked during the run: " +
+                        ", ".join(f"{h} ×{n}" for h, n in f["outbound_attempts"].items()))
+        vul = f.get("metrics", {}).get("m19_dependency_vulnerabilities", {})
+        if vul.get("findings"):
+            bits.append("advisories: " + ", ".join(f"{x['package']} {x['version']} {x['id']} ({x['severity']})"
+                                                   for x in vul["findings"][:8]))
+        top = (f.get("import_attribution_top") or [])[:3]
+        if top:
+            bits.append("slowest imports: " + ", ".join(f"{x['module']} {x['cumulative_us'] / 1000:.0f} ms" for x in top))
+        for e in f.get("errors", [])[:3]:
+            bits.append(f"error in {e['where']}: {e['error'].splitlines()[0][:160]}")
+        if bits:
+            L.append(f"- **{f['label']}**: " + "; ".join(bits))
+    L.append("")
+    return "\n".join(L)
+
+
+def _num(m):
+    if not m:
+        return None
+    v = m.get("value")
+    if isinstance(v, dict):
+        try:
+            return min(float(x) for x in v.values())  # throughput: worst level
+        except ValueError:
+            return None
+    return v if isinstance(v, (int, float)) else None
+
+
+# ---------------------------------------------------------------- statistics
+#
+# A before/after verdict needs more than a percentage: two runs of the same code
+# differ too. For every timing or memory metric we keep the raw samples behind
+# it, then ask (1) is the difference statistically real (Mann-Whitney U test and
+# a bootstrap confidence interval of the difference in medians), and (2) is it
+# bigger than the noise floor (an A/A repeat of the baseline in the same run, or
+# a minimum effect size). Only a change that passes both is called improved or
+# regressed. Counts (dependencies, sizes, tokens, calls, modules) are exact and
+# compared directly.
+
+MIN_SAMPLES = 3
+# Footprint indicators (#1, #6, #8, #20, #21): reported, never a regression by themselves.
+INDICATORS = {"m01_mandatory_dependencies", "m06_wheel_download_bytes", "m08_transitive_dependencies",
+              "m20_lines_of_code", "m21_code_duplication_pct"}
+ALPHA = 0.01
+
+
+def _samples(fw: dict, key: str):
+    """(samples, offset): metric value ~= median(samples) - offset. None if not kept."""
+    m = (fw.get("metrics") or {}).get(key) or {}
+    wl = fw.get("workloads") or {}
+    okr = lambda name: [r for r in wl.get(name, []) if r.get("status") == "ok"]  # noqa: E731
+    if key in ("m03_import_time_ms", "x_import_pkg_ms", "m09_cold_start_ms"):
+        raw = (m.get("raw") or {}).get("samples")
+        base = (m.get("interpreter_startup") or {}).get("median", 0) if key == "m03_import_time_ms" else 0
+        if key == "x_import_pkg_ms":
+            base = ((fw["metrics"].get("m03_import_time_ms") or {}).get("interpreter_startup") or {}).get("median", 0)
+        return (raw, base) if raw else (None, 0)
+    if key == "m10_execution_overhead_ms":
+        xs = [x for r in okr("single") for x in (r["task_ms"].get("samples") or [])]
+        return (xs, m.get("direct_sdk_task_ms") or 0) if xs else (None, 0)
+    if key == "x_first_task_cold_ms":
+        xs = [r["ready_to_done_ms_since_interpreter_start"] for r in okr("first_task")]
+        return (xs, 0) if xs else (None, 0)
+    if key == "m05_agent_init_ms":
+        xs = [r["cold_init_ms"] for r in okr("init")]
+        return (xs, 0) if xs else (None, 0)
+    if key == "m11_cpu_seconds_per_task":
+        xs = [r["cpu_s_per_task"] for r in okr("single")]
+        return (xs, 0) if xs else (None, 0)
+    if key == "m04_runtime_memory_mib":
+        xs = [r["memory_after_warmup"].get("uss_mib", r["memory_after_warmup"].get("rss_mib")) for r in okr("single")]
+        return (xs, 0) if xs else (None, 0)
+    if key == "m12_peak_memory_mib":
+        xs = [r.get("peak_rss_kernel_mib") for r in okr("single") if r.get("peak_rss_kernel_mib")]
+        return (xs, 0) if xs else (None, 0)
+    return None, 0
+
+
+def _median(v):
+    v = sorted(v)
+    n = len(v)
+    return (v[n // 2] if n % 2 else (v[n // 2 - 1] + v[n // 2]) / 2) if n else None
+
+
+def mann_whitney_p(a: list, b: list) -> float:
+    """Two-sided Mann-Whitney U p-value (normal approximation with tie correction)."""
+    import math
+    n1, n2 = len(a), len(b)
+    allv = sorted([(x, 0) for x in a] + [(x, 1) for x in b])
+    ranks, i, ties = [0.0] * len(allv), 0, 0.0
+    while i < len(allv):
+        j = i
+        while j + 1 < len(allv) and allv[j + 1][0] == allv[i][0]:
+            j += 1
+        r = (i + j) / 2 + 1
+        for k in range(i, j + 1):
+            ranks[k] = r
+        t = j - i + 1
+        ties += t ** 3 - t
+        i = j + 1
+    r1 = sum(r for r, (_, g) in zip(ranks, allv) if g == 0)
+    u = r1 - n1 * (n1 + 1) / 2
+    n = n1 + n2
+    sigma2 = n1 * n2 / 12 * ((n + 1) - ties / (n * (n - 1)))
+    if sigma2 <= 0:
+        return 1.0
+    z = (abs(u - n1 * n2 / 2) - 0.5) / math.sqrt(sigma2)
+    return max(0.0, min(1.0, math.erfc(max(z, 0) / math.sqrt(2))))
+
+
+def bootstrap_ci(a: list, b: list, iters: int = 2000, seed: int = 0) -> tuple[float, float]:
+    """95% CI of median(b) - median(a), percentile bootstrap, deterministic seed."""
+    import random
+    rng = random.Random(seed)
+    if len(a) > 600:  # keep it fast; evenly thinned
+        a = a[:: len(a) // 600 + 1]
+    if len(b) > 600:
+        b = b[:: len(b) // 600 + 1]
+    d = sorted(_median(rng.choices(b, k=len(b))) - _median(rng.choices(a, k=len(a))) for _ in range(iters))
+    return d[int(0.025 * iters)], d[int(0.975 * iters) - 1]
+
+
+def _verdict(lower_better: bool, base_val: float, a, b, oa: float, ob: float, tol_pct: float) -> dict:
+    a = [x - oa for x in a]
+    b = [x - ob for x in b]
+    out = {"n": (len(a), len(b))}
+    import math
+    # With very few samples no difference can reach p < ALPHA at all (3 vs 3 can
+    # never go below p = 0.1), so say so instead of "no change".
+    if len(a) < MIN_SAMPLES or len(b) < MIN_SAMPLES or 2 / math.comb(len(a) + len(b), len(a)) >= ALPHA:
+        out["verdict"] = f"inconclusive ({len(a)} vs {len(b)} samples)"
+        return out
+    p = mann_whitney_p(a, b)
+    lo, hi = bootstrap_ci(a, b)
+    scale = abs(base_val) if base_val else (abs(_median(a)) or 1.0)
+    diff_pct = 100 * (_median(b) - _median(a)) / scale
+    out.update(p=p, ci_pct=(100 * lo / scale, 100 * hi / scale), change_pct=diff_pct)
+    better = diff_pct < 0 if lower_better else diff_pct > 0
+    significant = p < ALPHA and (lo > 0 or hi < 0)
+    if not significant:
+        out["verdict"] = "no detectable change"
+    elif abs(diff_pct) < tol_pct:
+        out["verdict"] = f"real but under {tol_pct:.0f}% (negligible)"
+    else:
+        out["verdict"] = "improved" if better else "REGRESSED"
+    return out
+
+
+def _noise_pct(results: dict, base_id: str, key: str):
+    """Relative A/A difference for one metric, from the run's A/A repeat, if any."""
+    aa = (results.get("noise") or {}).get(base_id)
+    base = (results.get("frameworks") or {}).get(base_id)
+    if not aa or not base:
+        return None
+    x, y = _num(base["metrics"].get(key)), _num(aa["metrics"].get(key))
+    if x is None or y is None or not x:
+        return None
+    return abs(100 * (y - x) / x)
+
+
+def comparability(old: dict, new: dict) -> list[str]:
+    """Reasons two runs are not directly comparable (different machine or setup)."""
+    if old is new:
+        return []
+    out = []
+    for k in ("cpu_model", "cpu_count", "platform", "benchmark_python_version", "profile", "live"):
+        a, b = old["meta"].get(k), new["meta"].get(k)
+        if a != b:
+            out.append(f"{k}: {a} vs {b}")
+    return out
+
+
+def compare(old: dict, new: dict, threshold: float, base_id=None, cand_id=None, min_effect: float = 3.0) -> tuple[str, bool]:
+    """Before/after comparison with significance tests and a noise floor.
+
+    Counts: any worsening is a REGRESSION. Timing and memory: improved or
+    REGRESSED only when the change is statistically significant (p < 0.01 and
+    the 95% CI of the difference excludes zero) AND larger than the noise
+    floor (the A/A difference times two, or `min_effect`%, whichever is larger).
+    Metrics without raw samples fall back to the `threshold`% rule, marked so.
+    """
+    pairs = []
+    if base_id and cand_id:
+        pairs.append((base_id, old["frameworks"].get(base_id), cand_id, new["frameworks"].get(cand_id)))
+    else:
+        for fid, f in new["frameworks"].items():
+            if fid in old["frameworks"]:
+                pairs.append((fid, old["frameworks"][fid], fid, f))
+    L = []
+    issues = comparability(old, new)
+    if issues:
+        L.append("> **Warning: these runs are not directly comparable** (" + "; ".join(issues) + "). "
+                 "Timing differences may come from the machine, not the code. Compare A and B inside one run instead.\n")
+    for w in (new.get("meta") or {}).get("warnings") or []:
+        L.append(f"> Environment: {w}")
+    if (new.get("meta") or {}).get("warnings"):
+        L.append("")
+    L.append("| Framework | # | Metric | Before | After | Change | 95% CI | p | Noise floor | Verdict |")
+    L.append("|---|---|---|---|---|---|---|---|---|---|")
+    flagged = False
+    counts = {"improved": 0, "REGRESSED": 0, "unchanged": 0, "inconclusive": 0}
+    for bid, b, cid, c in pairs:
+        if not b or not c:
+            continue
+        for key, num, name, unit, lower, determ in METRICS:
+            x, y = _num(b["metrics"].get(key)), _num(c["metrics"].get(key))
+            if x is None or y is None:
+                continue
+            change = (0.0 if y == 0 else float("inf")) if x == 0 else 100 * (y - x) / abs(x)
+            worse = (change > 0) if lower else (change < 0)
+            ci = p = noise = ""
+            if key == "m19_dependency_vulnerabilities" and any(
+                    (f["metrics"].get(key) or {}).get("note_local") for f in (b, c)):
+                verdict = "not comparable (a local build is not audited itself)"
+            elif key in INDICATORS:
+                # Footprint indicators: report the change, never call it a regression on its own.
+                verdict = "same" if change == 0 else f"changed ({'worse' if worse else 'better'})"
+            elif determ:
+                tol_det = 1.0 if key in ("m02_install_size_bytes", "m17_container_image_bytes") else 0.0
+                verdict = ("REGRESSED" if worse else "improved") if abs(change) > tol_det else "same"
+            else:
+                aa = _noise_pct(new, bid, key) if old is new else None
+                tol = max(min_effect, 2 * aa) if aa is not None else min_effect
+                noise = f"{tol:.1f}%" + (" (A/A)" if aa is not None else "")
+                (sa, oa), (sb, ob) = _samples(b, key), _samples(c, key)
+                if sa and sb:
+                    v = _verdict(lower, x, sa, sb, oa, ob, tol)
+                    verdict = v["verdict"]
+                    if "ci_pct" in v:
+                        change = v["change_pct"]  # median of all samples, consistent with the CI
+                        ci = f"{v['ci_pct'][0]:+.1f}% to {v['ci_pct'][1]:+.1f}%"
+                        p = f"{v['p']:.3g}"
+                else:
+                    tol = max(tol, threshold)
+                    noise = f"{tol:.0f}% (no samples)"
+                    verdict = ("REGRESSED?" if worse else "improved?") if abs(change) > tol else "no change beyond threshold"
+            if verdict.startswith("REGRESSED"):
+                flagged = True
+                counts["REGRESSED"] += 1
+            elif verdict.startswith("improved"):
+                counts["improved"] += 1
+            elif verdict.startswith("inconclusive"):
+                counts["inconclusive"] += 1
+            else:
+                counts["unchanged"] += 1
+            label = cid if bid == cid else f"{bid} → {cid}"
+            L.append(f"| {label} | {num} | {name} | {_fmt(x, unit)} | {_fmt(y, unit)} | {change:+.1f}% | {ci} | {p} | "
+                     f"{noise} | {verdict} |")
+    head = (f"**{counts['improved']} improved, {counts['REGRESSED']} regressed, {counts['unchanged']} unchanged, "
+            f"{counts['inconclusive']} inconclusive.** Timing and memory verdicts need p < {ALPHA} and a change "
+            "larger than the noise floor; `?` marks metrics without raw samples, judged by threshold only.\n")
+    return head + "\n" + "\n".join(L) + "\n", flagged
+
+
+if __name__ == "__main__":
+    import sys
+    print(render(json.load(open(sys.argv[1]))))

@@ -3,10 +3,10 @@ name = "praisonai_harness"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "Benchmark harness for the PraisonAI Rust SDK (same workloads as benchmarks/suite/worker.py)"
+description = "Benchmark harness for the PraisonAI Rust SDK (same workloads as src/praisonai/benchmarks/suite/worker.py)"
 
 [dependencies]
-praisonai = { path = "../../../../src/praisonai-rust/praisonai" }
+praisonai = { path = "../../../../../praisonai-rust/praisonai" }
 tokio = { version = "1", features = ["full"] }
 futures = "0.3"
 serde_json = "1"
