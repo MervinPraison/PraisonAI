@@ -50,8 +50,13 @@ def test_list_propagates_handler_failure(monkeypatch):
     assert result.exit_code == 2
 
 
-def test_judge_rejects_nonpositive_chunk_size():
+def test_judge_rejects_nonpositive_chunk_size(monkeypatch):
+    from praisonai import replay
+
+    reader = Mock()
+    monkeypatch.setattr(replay, "ContextTraceReader", reader)
+
     result = CliRunner().invoke(app, ["judge", "run-test", "--chunk-size", "0"])
 
     assert result.exit_code == 2, result.output
-    assert "--chunk-size" in result.output
+    reader.assert_not_called()
