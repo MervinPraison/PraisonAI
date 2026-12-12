@@ -192,3 +192,36 @@ def test_retry_false_allows_first_request_after_stream_setup_failure(monkeypatch
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_next_stream_clears_failed_turn(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from praisonaiagents import ExecutionConfig
+    from praisonaiagents.runtime import RunJournal
+
+    server, root = _server(500)
+    try:
+        monkeypatch.setenv("OPENAI_BASE_URL", root + "/v1")
+        path = str(tmp_path / "turns.db")
+        agent = Agent(name="turns", instructions="x", model="gpt-4o-mini", retry=False, output="silent",
+                      execution=ExecutionConfig(durable=True, journal_path=path))
+        with pytest.warns(FutureWarning, match="returning None"):
+            assert list(agent.iter_stream("first")) == []
+        assert agent.last_stop_reason == "error"
+        assert agent._last_error is not None
+        first_run = agent.last_durable_run_id
+        delta = SimpleNamespace(content="ok", tool_calls=None)
+        chunk = SimpleNamespace(choices=[SimpleNamespace(delta=delta, finish_reason="stop")])
+        monkeypatch.setattr(agent._openai_client.sync_client.chat.completions, "create", lambda **kw: iter([chunk]))
+        assert list(agent.iter_stream("second")) == ["ok"]
+        assert agent.last_stop_reason == "completed"
+        assert agent._last_error is None
+        journal = RunJournal(path)
+        try:
+            assert journal.run_meta(first_run).status == "failed"
+            assert journal.run_meta(agent.last_durable_run_id).status == "succeeded"
+        finally:
+            journal.close()
+    finally:
+        server.shutdown()
+        server.server_close()

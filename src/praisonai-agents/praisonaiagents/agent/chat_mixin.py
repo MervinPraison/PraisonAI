@@ -6472,7 +6472,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             except (ValueError, LookupError):
                 _turn_loop_guard.set(None)
 
-    def _start_stream_turn(self, prompt: str, **kwargs) -> Generator[str, None, None]:
+    def _start_stream_turn(self, prompt: str, **kwargs) -> Generator[str, None, Optional[str]]:
+        self._last_stop_reason = "completed"
+        self._last_error = None
         # Tools go to their sandbox before the first model call, once per
         # agent. Placed on chat/achat/_start_stream rather than run/start
         # because AgentTeam and AgentFlow call these three directly -- an
@@ -6513,10 +6515,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 from .durable import begin_durable_run
 
                 durable_context, durable_token = begin_durable_run(self, prompt)
-            yield from self._start_stream_impl(prompt, **kwargs)
+            status = yield from self._start_stream_impl(prompt, **kwargs)
             if durable_context is not None:
-                durable_context.finalize("succeeded")
+                durable_context.finalize(status or "succeeded")
                 self.execution.resume_run_id = None
+            return status
         except ToolExecutionError as exc:
             if durable_context is not None and not exc.is_retryable:
                 durable_context.finalize("failed")
@@ -6534,7 +6537,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 end_durable_run(durable_token)
                 durable_context.close()
 
-    def _start_stream_impl(self, prompt: str, **kwargs) -> Generator[str, None, None]:
+    def _start_stream_impl(self, prompt: str, **kwargs) -> Generator[str, None, Optional[str]]:
         """Stream generator for real-time response chunks."""
         # Warn if an output guardrail is configured: token-level streaming
         # yields chunks before a full response exists to validate, so the
@@ -7373,7 +7376,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 if _is_fatal_model_error(e):
                     raise
                 self._none_after_failed_turn(e)
-                return
+                return "failed"
             # Graceful fallback to non-streaming if streaming fails
             logger.warning(f"Streaming failed, falling back to regular response: {e}")
             response = self._stream_fallback_chat(prompt, kwargs, e)
