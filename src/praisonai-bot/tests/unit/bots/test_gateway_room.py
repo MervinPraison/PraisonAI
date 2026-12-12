@@ -89,7 +89,7 @@ def test_custom_encrypted_store_controls_session_history(tmp_path, monkeypatch, 
     store.add_user_message(key, "visible question")
     store.add_assistant_message(key, "critic: filtered reply")
     exported = mgr.export_history("alice")
-    assert mgr._read_exported_history("alice", preserve_room_routing=True) == exported
+    assert mgr._read_rewrite_history("alice") == exported
     if routing is None:
         class Reader:
             chat_history = []
@@ -112,7 +112,7 @@ def test_custom_encrypted_store_controls_session_history(tmp_path, monkeypatch, 
     assert mgr.export_history("alice") == []
     monkeypatch.setattr(store, "get_chat_history", Mock(side_effect=OSError("unavailable")))
     with pytest.raises(OSError, match="unavailable"):
-        mgr._read_exported_history("alice", preserve_room_routing=True)
+        mgr._read_rewrite_history("alice")
 
 
 @pytest.mark.parametrize("backend", ["plain", "encrypted", "legacy-encrypted"])

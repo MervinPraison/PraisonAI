@@ -2,7 +2,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from praisonaiagents.session import SqliteTranscriptStore
+from praisonaiagents.session import DefaultSessionStore, SqliteTranscriptStore
 from praisonai_bot.bots._session import BotSessionManager
 
 
@@ -46,8 +46,6 @@ def test_failed_seed_write_keeps_live_history(tmp_path, monkeypatch):
 def test_transient_disk_read_failure_does_not_replace_session(
     tmp_path, monkeypatch, append,
 ):
-    from praisonaiagents.session.store import DefaultSessionStore
-
     store = DefaultSessionStore(session_dir=str(tmp_path))
     manager = BotSessionManager(store=store, platform="test")
     key = manager._session_key("user")
@@ -93,3 +91,81 @@ def test_legacy_store_false_stops_fallback_write(failed_operation):
     manager._save_history("user", [{"role": "user", "content": "one"}, {"role": "assistant", "content": "two"}])
     assert manager.warm_sessions()[0].flushed is False
     assert store.added == ([] if failed_operation == "clear" else ["one"])
+
+
+@pytest.mark.asyncio
+async def test_pending_rewrite_cannot_replace_another_writers_turn(tmp_path, monkeypatch):
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    manager = BotSessionManager(store=store, platform="test")
+    key = manager._session_key("user")
+    assert store.add_user_message(key, "original question")
+
+    with monkeypatch.context() as failed:
+        failed.setattr(store, "_atomic_write_json", lambda *args: False)
+        await manager._append_delivered_exchange("user", "local question", "local reply")
+    assert not manager.warm_sessions()[0].flushed
+
+    other_store = DefaultSessionStore(session_dir=str(tmp_path))
+    assert other_store.add_assistant_message(key, "another writer's reply")
+    assert not manager.record_passive("user", "new passive message")
+    assert not await manager._add_mirror_entry_async(
+        "user", {"role": "assistant", "content": "new mirror message"},
+    )
+    with pytest.raises(OSError, match="changed"):
+        await manager._append_delivered_exchange("user", "next question", "next reply")
+
+    assert [m["content"] for m in other_store.get_chat_history(key)] == [
+        "original question", "another writer's reply",
+    ]
+    with pytest.raises(OSError, match="changed"):
+        manager._load_history("user")
+    assert [m["content"] for m in manager._histories["user"]] == [
+        "original question", "local question", "local reply",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_pending_rewrite_retries_when_durable_history_is_unchanged(tmp_path, monkeypatch):
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    manager = BotSessionManager(store=store, platform="test", max_history=3)
+    key = manager._session_key("user")
+    for message in ("one", "two", "three"):
+        assert store.add_user_message(key, message)
+
+    with monkeypatch.context() as failed:
+        failed.setattr(store, "_atomic_write_json", lambda *args: False)
+        assert manager.record_passive("user", "pending")
+    assert not manager.warm_sessions()[0].flushed
+    await manager._append_delivered_exchange("user", "question", "reply")
+    assert manager.warm_sessions()[0].flushed
+    assert [m["content"] for m in store.get_chat_history(key)] == ["pending", "question", "reply"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pending", [False, True])
+async def test_unreadable_room_metadata_blocks_transcript_rewrite(tmp_path, monkeypatch, pending):
+    pytest.importorskip("cryptography")
+    from praisonaiagents.session.encrypted_store import (
+        EncryptedSessionStore,
+        SessionEncryptionError,
+        generate_session_key,
+    )
+
+    raw_store = DefaultSessionStore(session_dir=str(tmp_path))
+    store = EncryptedSessionStore(raw_store, generate_session_key())
+    manager = BotSessionManager(store=store, platform="test")
+    key = manager._session_key("user")
+    assert store.add_user_message(key, "stored question", {"room_routing": {"recipients": ["agent"]}})
+    if pending:
+        with monkeypatch.context() as failed:
+            failed.setattr(raw_store, "_atomic_write_json", lambda *args: False)
+            assert manager.record_passive("user", "pending")
+    message = raw_store.get_session(key).messages[0].to_llm_message()
+    message["metadata"] = {"__enc__": EncryptedSessionStore.PREFIX + "unreadable"}
+    assert raw_store.set_chat_history(key, [message])
+
+    assert not manager.record_passive("user", "passive")
+    assert not await manager._add_mirror_entry_async("user", {"role": "assistant", "content": "mirror"})
+    with pytest.raises(SessionEncryptionError):
+        await manager._append_delivered_exchange("user", "question", "reply")
+    assert store.get_chat_history(key) == [{"role": "user", "content": "stored question"}]
