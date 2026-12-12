@@ -424,6 +424,13 @@ class ScheduleJob:
                  clears it on the first run that reaches the model (proof the
                  window reopened). ``None`` (default) keeps today's behaviour,
                  so jobs that never hit a quota wall are unchanged.
+        idle_only: When ``True`` the tick fires only if the target session
+                 (``delivery.session_id``) is idle; otherwise it is recorded
+                 as ``skipped`` with reason ``"session_active"`` (no tokens,
+                 no delivery). The executor's ``session_activity`` probe
+                 supplies the activity. Default ``False`` (unchanged).
+        idle_threshold_seconds: Minimum seconds since the last session
+                 activity for ``idle_only``. ``None`` means 60s.
     """
 
     name: str = ""
@@ -458,6 +465,8 @@ class ScheduleJob:
     backend: Optional[str] = None
     backend_options: Dict[str, Any] = field(default_factory=dict)
     hold_until: Optional[float] = None
+    idle_only: bool = False
+    idle_threshold_seconds: Optional[float] = None
 
     # ── bounded-run retirement ───────────────────────────────────────
 
@@ -591,6 +600,11 @@ class ScheduleJob:
         # survive a restart so a benched job stays parked across processes.
         if self.hold_until is not None:
             d["hold_until"] = self.hold_until
+        # Idle-only gate. Persisted only when enabled so other jobs are unchanged.
+        if self.idle_only:
+            d["idle_only"] = True
+            if self.idle_threshold_seconds is not None:
+                d["idle_threshold_seconds"] = self.idle_threshold_seconds
         # Atomic-claim lease metadata (set dynamically by stores that support
         # ``claim_due``). Persisted so a lease is visible across processes and
         # survives a restart; omitted when no lease is held.
@@ -662,6 +676,10 @@ class ScheduleJob:
                 else {}
             ),
             hold_until=d.get("hold_until"),
+            idle_only=bool(d.get("idle_only", False)),
+            idle_threshold_seconds=_coerce_optional_float(
+                d.get("idle_threshold_seconds")
+            ),
         )
         # Restore atomic-claim lease metadata if present (see ``to_dict``).
         job._lease_until = d.get("lease_until", 0.0) or 0.0

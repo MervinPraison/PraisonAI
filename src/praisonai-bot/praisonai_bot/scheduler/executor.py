@@ -154,6 +154,10 @@ class ScheduledAgentExecutor:
             (or a resolver returning ``None``) to disable gating entirely.
             This is a *cost/efficiency* gate, complementary to the *safety*
             ``run_policy``.
+        session_activity: Optional ``SessionActivityProtocol`` consulted for
+            jobs with ``idle_only``. When the target session is busy or was
+            recently active, the tick is recorded as ``skipped`` with reason
+            ``"session_active"``. ``None`` (default) never skips.
     """
 
     def __init__(
@@ -168,8 +172,10 @@ class ScheduledAgentExecutor:
         condition_resolver: Any = None,
         owner_id: Optional[str] = None,
         lease_seconds: float = 300.0,
+        session_activity: Any = None,
     ) -> None:
         self._runner = runner
+        self._session_activity = session_activity
         self._resolve = agent_resolver
         self._deliver = delivery_handler
         self._on_success = on_success
@@ -338,6 +344,18 @@ class ScheduledAgentExecutor:
                 duration=duration,
             )
 
+        # Idle-only gate: do not start a proactive turn while the target
+        # session has a turn in flight or recent activity.
+        if not self._session_is_idle(job):
+            logger.info("Job '%s' skipped: target session is active", job.id)
+            duration = time.time() - started
+            self._runner.mark_run(
+                job, status="skipped", error="session_active", duration=duration,
+            )
+            return JobResult(
+                job=job, status="skipped", error="session_active", duration=duration,
+            )
+
         # Model-free external-backend action: when the job names a CLI
         # backend, the message runs as one headless turn through that backend
         # — no native agent is resolved and no in-process model turn is taken.
@@ -406,6 +424,27 @@ class ScheduledAgentExecutor:
         finally:
             if _restore_pin is not None:
                 _restore_pin()
+
+    def _session_is_idle(self, job: "ScheduleJob") -> bool:
+        """Apply the core idle-only rule; fail open when it cannot be evaluated."""
+        if self._session_activity is None or not getattr(job, "idle_only", False):
+            return True
+        try:
+            from praisonaiagents.scheduler.due import is_session_idle
+        except ImportError:
+            logger.warning(
+                "Job '%s' sets idle_only but praisonaiagents is too old to "
+                "enforce it; running anyway", job.id,
+            )
+            return True
+        try:
+            return is_session_idle(job, self._session_activity)
+        except Exception as e:
+            logger.warning(
+                "Session activity probe failed for job '%s': %s; running anyway",
+                job.id, e,
+            )
+            return True
 
     async def _run_pinned(
         self, job: "ScheduleJob", agent: Any, message: str, started: float,
