@@ -41,6 +41,7 @@ For TS/JS issues and PRs, always read the TypeScript SDK guide. Implement fixes 
 
 ## Reviewing a pull request
 
+- Use the [PR maintenance runbook](.github/PR_MAINTENANCE.md) for hourly queue reviews and merge verification.
 - Use the review instructions from `main` and record the PR head SHA you reviewed. Read the full diff and the guides for each package it affects.
 - Trace changes to public APIs, dependencies, entry points or shared protocols into the packages and legacy paths that consume them.
 - Report actionable findings with file and line references. List which tests ran, their results and any unavailable checks. A green shard establishes coverage only for the tests it collects.
