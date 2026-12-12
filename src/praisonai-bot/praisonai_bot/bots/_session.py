@@ -928,6 +928,29 @@ class BotSessionManager:
     ) -> None:
         self._save_history_for_key(self._storage_key(user_id, **route), history)
 
+    def _replace_stored_history(self, key: str, history: List[Dict[str, Any]]) -> bool:
+        from praisonaiagents.session.encrypted_store import EncryptedSessionStore
+
+        store = self._store
+        write = store.set_chat_history
+        # Older SDKs delegate bulk writes directly to the inner store. Apply
+        # its normal field encryption only when the writer is that raw method.
+        if isinstance(store, EncryptedSessionStore) and write == getattr(store._store, "set_chat_history", None):
+            encoders = (
+                ("content", store._encrypt),
+                ("metadata", store._encrypt_metadata),
+                ("tool_calls", store._encrypt_tool_calls),
+            )
+            encrypted = []
+            for message in history:
+                row = dict(message)
+                for field, encode in encoders:
+                    if field in row:
+                        row[field] = encode(row[field])
+                encrypted.append(row)
+            history = encrypted
+        return write(key, history) is not False
+
     def _save_history_for_key(
         self, storage_key: str, history: List[Dict[str, Any]],
     ) -> None:
@@ -987,7 +1010,7 @@ class BotSessionManager:
             key = self._persist_key(storage_key)
             try:
                 if hasattr(self._store, "set_chat_history"):
-                    if self._store.set_chat_history(key, history) is False:
+                    if not self._replace_stored_history(key, history):
                         logger.warning("Failed to persist session to store: write returned False")
                         return
                 else:
@@ -2508,7 +2531,9 @@ class BotSessionManager:
         """List user IDs with active sessions."""
         return list(self._histories.keys())
 
-    def export_history(self, storage_key: str) -> List[Dict[str, Any]]:
+    def export_history(
+        self, storage_key: str, *, preserve_room_routing: bool = False,
+    ) -> List[Dict[str, Any]]:
         """Return a copy of the transcript for a resolved *storage_key*.
 
         Used by the gateway's live-session handoff (Issue #4660) to read the
@@ -2518,11 +2543,15 @@ class BotSessionManager:
         to the in-memory cache. Keys are the resolved storage keys reported by
         :meth:`warm_sessions` / :meth:`get_user_ids` — no user-id resolution is
         applied here, so the caller controls exactly which session moves.
+        Handoffs request room routing so a resumed room can replay its turns.
         """
         try:
-            return self._read_exported_history(storage_key)
+            return self._read_exported_history(storage_key, preserve_room_routing=preserve_room_routing)
         except Exception as e:  # pragma: no cover — defensive
             logger.warning("export_history store read failed: %s", e)
+            if preserve_room_routing:
+                # A failed handoff read must not expose a filtered store's raw cache.
+                return []
             return list(self._histories.get(storage_key, []))
 
     def _read_exported_history(
@@ -2570,7 +2599,7 @@ class BotSessionManager:
             self._flushed.discard(storage_key)
             try:
                 if hasattr(self._store, "set_chat_history"):
-                    saved = self._store.set_chat_history(key, history) is not False
+                    saved = self._replace_stored_history(key, history)
                 else:
                     saved = self._store.clear_session(key) is not False
                     for msg in history:

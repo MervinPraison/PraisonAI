@@ -1533,12 +1533,18 @@ class BotOS:
         transcript, or an empty list when no session manager holds it — so a
         handoff of an unknown/empty session still creates the thread cleanly.
         """
+        from ._session import BotSessionManager
+
         for bot in self._bots.values():
             session = self._find_session_manager(bot)
             if session is None or not hasattr(session, "export_history"):
                 continue
             try:
-                history = session.export_history(session_key)
+                export = session.export_history
+                if getattr(export, "__func__", None) is BotSessionManager.export_history:
+                    history = export(session_key, preserve_room_routing=True)
+                else:
+                    history = export(session_key)
             except Exception as e:  # pragma: no cover — defensive
                 logger.debug("export_history probe failed: %s", e)
                 continue

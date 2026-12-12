@@ -10,7 +10,7 @@ praisonai-bot bot start --config bot.yaml
 
 Protocols live in `praisonaiagents`; this package holds platform adapters and the WebSocket gateway server.
 
-This package requires `praisonaiagents>=1.9.0`. With `allow_bots: true`,
+This package requires `praisonaiagents>=1.8.13`. With `allow_bots: true`,
 the bot applies pair-based loop protection. A positive
 `bot_loop_protection.max_hops` also caps consecutive bot turns per conversation
 when the installed core supports that budget.

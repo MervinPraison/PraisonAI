@@ -72,7 +72,7 @@ def test_room_resumes_from_persisted_history():
 
 
 @pytest.mark.parametrize("routing", [None, "mentions", "auto"])
-def test_custom_encrypted_store_controls_session_history(tmp_path, routing):
+def test_custom_encrypted_store_controls_session_history(tmp_path, monkeypatch, routing):
     pytest.importorskip("cryptography")
     from praisonaiagents.session.encrypted_store import EncryptedSessionStore, generate_session_key
     from praisonaiagents.session.store import DefaultSessionStore
@@ -89,6 +89,7 @@ def test_custom_encrypted_store_controls_session_history(tmp_path, routing):
     store.add_user_message(key, "visible question")
     store.add_assistant_message(key, "critic: filtered reply")
     exported = mgr.export_history("alice")
+    assert mgr.export_history("alice", preserve_room_routing=True) == exported
     if routing is None:
         class Reader:
             chat_history = []
@@ -109,14 +110,28 @@ def test_custom_encrypted_store_controls_session_history(tmp_path, routing):
     mgr.seed_history("alice", [{"role": "assistant", "content": "filtered reply"}])
     assert mgr._load_history("alice", preserve_room_routing=routing == "auto") == []
     assert mgr.export_history("alice") == []
+    monkeypatch.setattr(store, "get_chat_history", Mock(side_effect=OSError("unavailable")))
+    assert mgr.export_history("alice", preserve_room_routing=True) == []
 
 
-def test_deliveries_preserve_completed_room_decision_after_restart(tmp_path, monkeypatch):
+@pytest.mark.parametrize("backend", ["plain", "encrypted", "legacy-encrypted"])
+def test_deliveries_preserve_completed_room_decision_after_restart(tmp_path, monkeypatch, backend):
     from praisonaiagents.session.store import DefaultSessionStore
     from praisonai_bot.bots._session import BotSessionManager
 
+    if backend != "plain":
+        pytest.importorskip("cryptography")
+        from praisonaiagents.session.encrypted_store import EncryptedSessionStore, generate_session_key
+        key = generate_session_key()
+        if backend == "legacy-encrypted":
+            # Older SDK wrappers delegate optional writes to their backend.
+            monkeypatch.setattr(EncryptedSessionStore, "__getattr__", lambda self, name: getattr(self._store, name))
+
     def restart():
-        return BotSessionManager(platform="test", store=DefaultSessionStore(session_dir=str(tmp_path)))
+        store = DefaultSessionStore(session_dir=str(tmp_path))
+        if backend != "plain":
+            store = EncryptedSessionStore(store, key)
+        return BotSessionManager(platform="test", store=store)
 
     select = AsyncMock(return_value=["critic"])
     monkeypatch.setattr("praisonai_bot.bots._room._select_recipients", select)
@@ -126,6 +141,12 @@ def test_deliveries_preserve_completed_room_decision_after_restart(tmp_path, mon
     assert mgr.record_passive("alice", "group update")
     assert mgr._add_mirror_entry_sync("alice", {"role": "assistant", "content": "notification", "mirror": True})
     asyncio.run(mgr._append_delivered_exchange("alice", "scheduled question", "scheduled reply"))
+
+    if backend != "plain":
+        raw_store = DefaultSessionStore(session_dir=str(tmp_path))
+        messages = raw_store.get_session(mgr._session_key("alice")).messages
+        assert set(messages[0].metadata) == {"__enc__"}
+        assert all(m.content.startswith(EncryptedSessionStore.PREFIX) for m in messages)
 
     fresh, _ = _room(routing="auto")
     restore = Mock(wraps=fresh._to_events)

@@ -29,6 +29,7 @@ What it does NOT do, stated plainly rather than discovered later:
 """
 
 import json
+from functools import partial
 from typing import Any, Dict, List, Optional
 
 from ..errors import PraisonAIError
@@ -222,6 +223,20 @@ class EncryptedSessionStore:
             return tool_calls
         return self._encrypt(json.dumps(tool_calls, default=str))
 
+    def _set_chat_history(self, write, session_id, messages):
+        """Encrypt a replacement transcript before the backend's atomic write."""
+        encrypted = []
+        for message in messages:
+            row = dict(message)
+            if "content" in row:
+                row["content"] = self._encrypt(row["content"])
+            if "metadata" in row:
+                row["metadata"] = self._encrypt_metadata(row["metadata"])
+            if "tool_calls" in row:
+                row["tool_calls"] = self._encrypt_tool_calls(row["tool_calls"])
+            encrypted.append(row)
+        return write(session_id, encrypted)
+
     def _decrypt_tool_calls(self, tool_calls):
         if not isinstance(tool_calls, str) or not tool_calls.startswith(self.PREFIX):
             return tool_calls
@@ -269,5 +284,8 @@ class EncryptedSessionStore:
         )
 
     def __getattr__(self, name: str) -> Any:
-        """Forward anything not wrapped above to the underlying store."""
-        return getattr(self._store, name)
+        """Expose optional operations only when the backend supports them."""
+        operation = getattr(self._store, name)
+        if name == "set_chat_history":
+            return partial(self._set_chat_history, operation)
+        return operation
