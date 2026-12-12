@@ -1,7 +1,7 @@
 // Types only: the SDK (and the zod/ajv it pulls in) is loaded when a client connects.
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { BaseTool } from './base';
-import { createToolDiscoveryClient } from '../utils/mcp-pagination';
+import { createMcpLifecycle, createToolDiscoveryClient } from '../utils/mcp-pagination';
 
 export interface MCPToolInfo {
   name: string;
@@ -65,25 +65,13 @@ export class MCP implements Iterable<MCPTool> {
     }
   }
 
-  private initializing: Promise<void> | null = null;
+  private readonly setConnected = createMcpLifecycle(() => this.openClient(), () => this.closeClient());
 
-  /** Concurrent callers share one connection attempt; a failed attempt can be retried. */
   initialize(): Promise<void> {
-    if (!this.initializing) {
-      this.initializing = this.connect().catch((error) => {
-        this.initializing = null;
-        throw error;
-      });
-    }
-    return this.initializing;
+    return this.setConnected(true);
   }
 
-  private async connect(): Promise<void> {
-    if (this.client) {
-      if (this.debug) console.log('MCP client already initialized');
-      return;
-    }
-    
+  private async openClient(): Promise<void> {
     try {
       const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
       const { SSEClientTransport } = await import('@modelcontextprotocol/sdk/client/sse.js');
@@ -115,13 +103,11 @@ export class MCP implements Iterable<MCPTool> {
     return this.tools.map(t => t.toOpenAITool());
   }
 
-  async close(): Promise<void> {
-    // A lazy import may still be creating the client. Failed connects clean up themselves.
-    const pending = this.initializing;
-    if (!pending) return;
-    try { await pending; } catch { return; }
-    if (this.initializing !== pending) return;
-    this.initializing = null;
+  close(): Promise<void> {
+    return this.setConnected(false);
+  }
+
+  private async closeClient(): Promise<void> {
     const client = this.client;
     this.client = null;
     this.tools = [];

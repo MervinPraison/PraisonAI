@@ -97,6 +97,26 @@ describe('MCP tools/list pagination', () => {
     expect(Client.prototype.connect).toHaveBeenCalledTimes(2);
   });
 
+  it.each([
+    ['MCP', () => new MCP('http://localhost/sse')],
+    ['MCPSse', () => new MCPSse('http://localhost/sse')],
+    ['MCPHttpStreaming', () => new MCPHttpStreaming('http://localhost/mcp')],
+  ])('%s handles rejected and overlapping connection attempts in order', async (_label, create) => {
+    const client = create();
+    const close = jest.spyOn(Client.prototype, 'close').mockResolvedValue(undefined);
+    jest.mocked(Client.prototype.connect).mockRejectedValueOnce(new Error('unavailable'));
+    await expect(client.initialize()).rejects.toThrow('unavailable');
+    expect(client.isConnected).toBe(false);
+    expect(close).toHaveBeenCalledTimes(1);
+
+    await Promise.all([client.initialize(), client.close(), client.initialize()]);
+    expect(client.isConnected).toBe(true);
+    expect([...client].map(tool => tool.name)).toEqual(['a', 'b', 'c']);
+    expect(Client.prototype.connect).toHaveBeenCalledTimes(3);
+    await Promise.all([client.close(), client.close()]);
+    expect(close).toHaveBeenCalledTimes(3);
+  });
+
   it('MCPClient loads tools from every page', async () => {
     const client = new MCPClient();
     const send = jest.fn(async (method: string, params?: Request['params']) => readPage({ method, params }));

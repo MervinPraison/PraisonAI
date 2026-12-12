@@ -47,3 +47,24 @@ export function createToolDiscoveryClient(
   };
   return client;
 }
+
+/** Share duplicate transitions and order close/reopen across lazy SDK imports. */
+export function createMcpLifecycle(connect: () => Promise<void>, disconnect: () => Promise<void>) {
+  let opening = false;
+  let pending = Promise.resolve();
+  return (open: boolean): Promise<void> => {
+    if (open === opening) return pending;
+    opening = open;
+    const run = open ? connect : disconnect;
+    // Each caller sees its own error. A failed connection has already cleaned up.
+    const attempt = pending.then(run, run);
+    pending = attempt;
+    attempt.catch(() => {
+      if (pending === attempt) {
+        opening = false;
+        pending = Promise.resolve();
+      }
+    });
+    return attempt;
+  };
+}
