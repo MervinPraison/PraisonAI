@@ -191,16 +191,20 @@ def chat_main(
     from praisonai_code.cli.utils.append_prompt import apply_append_system_prompt
     resolved_append_prompt = apply_append_system_prompt(append_system_prompt)
 
+    # Set workspace before the block is built so it reports the selected
+    # directory, and pass that path to the Git lookup.
+    if workspace:
+        os.environ["PRAISONAI_WORKSPACE"] = workspace
+
     # Opt-in workspace facts ride the same invocation-scoped append channel the
     # core Agent already reads, so no execution branch or tool selection moves.
     from ...integration.context_files import export_workspace_instructions
     resolved_append_prompt = export_workspace_instructions(
-        resolved_append_prompt, workspace_instructions, git_status
+        resolved_append_prompt,
+        workspace_instructions,
+        git_status,
+        cwd=workspace or os.environ.get("PRAISONAI_WORKSPACE") or os.getcwd(),
     )
-
-    # Set workspace if provided
-    if workspace:
-        os.environ["PRAISONAI_WORKSPACE"] = workspace
 
     # First-run credential gate (issue #4024): route a keyless newcomer to the
     # `setup` wizard (or a detected keyless local endpoint) instead of dead-

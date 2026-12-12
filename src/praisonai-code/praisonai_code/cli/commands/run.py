@@ -1421,6 +1421,11 @@ def _worktree_isolation(enabled: bool, name: str, *, keep: bool = False):
     if not output.is_json_mode:
         output.print_info(f"Isolated run on branch '{branch}' ({path})")
     os.chdir(path)
+    # The workspace block was exported before this chdir; rebuild it for the
+    # selected worktree so it reports that directory and its Git state.
+    from ...integration.context_files import refresh_workspace_instructions_for_cwd
+
+    refresh_workspace_instructions_for_cwd(path)
     try:
         yield path
     finally:
