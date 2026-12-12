@@ -15,16 +15,17 @@ export interface ArxivPaper {
 export class ArxivSearchTool extends BaseTool<{ query: string; maxResults?: number }, ArxivPaper[]> {
   name = 'arxiv-search';
   description = 'Search for academic papers on arXiv';
-  private _parser: XMLParser | null = null;
+  private _parser: Promise<XMLParser> | null = null;
 
   /** The XML parser is loaded on the first search, not when the package is imported. */
-  private async getParser(): Promise<XMLParser> {
+  private getParser(): Promise<XMLParser> {
     if (!this._parser) {
-      const { XMLParser: Parser } = await import('fast-xml-parser');
-      this._parser = new Parser({
+      this._parser = import('fast-xml-parser').then(({ XMLParser: Parser }) => new Parser({
         ignoreAttributes: false,
         attributeNamePrefix: '@_'
-      });
+      }));
+      // A failed load is retried on the next search instead of being cached.
+      this._parser.catch(() => { this._parser = null; });
     }
     return this._parser;
   }
