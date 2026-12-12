@@ -99,6 +99,24 @@ def classify_final(text: str | None) -> str:
     return "text"
 
 
+def deliver_machinery_notice_to(sender_is_bot: bool) -> bool:
+    """Decide whether an automatic gateway notice may go to this sender.
+
+    Machinery notices (busy acknowledgements, cancel/supersede notices,
+    status text) are gateway-authored, so :class:`BotLoopGuard` never sees
+    them. Delivered to a bot peer, each one starts a fresh turn there and can
+    ignite a bot-to-bot loop. Only the agent's own reply, which the guard
+    governs, should reach a bot peer.
+
+    Examples:
+        >>> deliver_machinery_notice_to(False)
+        True
+        >>> deliver_machinery_notice_to(True)
+        False
+    """
+    return not sender_is_bot
+
+
 @dataclass
 class BotLoopPolicy:
     """Sliding-window pair budget for bot-to-bot loop protection.
