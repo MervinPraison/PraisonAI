@@ -7,11 +7,24 @@ Install: pip install weaviate-client
 
 import logging
 import os
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
 
 from .base import KnowledgeStore, KnowledgeDocument
 
 logger = logging.getLogger(__name__)
+
+_DEFAULT_PORT = 8080
+
+
+def _split_url(url: str) -> Tuple[str, int, bool]:
+    """Return ``(host, port, secure)`` for a Weaviate URL.
+
+    The URL may omit the scheme (``host:9090``) and may carry a trailing slash or
+    a path, neither of which changes the port.
+    """
+    parts = urlsplit(url if "://" in url else f"//{url}")
+    return parts.hostname or "localhost", parts.port or _DEFAULT_PORT, url.startswith("https")
 
 
 class WeaviateKnowledgeStore(KnowledgeStore):
@@ -42,10 +55,11 @@ class WeaviateKnowledgeStore(KnowledgeStore):
         api_key = api_key or os.getenv("WEAVIATE_API_KEY")
         
         auth = weaviate.auth.AuthApiKey(api_key) if api_key else None
+        host, port, secure = _split_url(url)
         self._client = weaviate.connect_to_custom(
-            http_host=url.replace("http://", "").replace("https://", "").split(":")[0],
-            http_port=int(url.split(":")[-1]) if ":" in url.split("/")[-1] else 8080,
-            http_secure=url.startswith("https"),
+            http_host=host,
+            http_port=port,
+            http_secure=secure,
             auth_credentials=auth,
             additional_headers=additional_headers,
         )
