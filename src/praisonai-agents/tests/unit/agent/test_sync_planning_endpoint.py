@@ -16,6 +16,16 @@ from praisonaiagents import Agent, PlanningConfig
 from praisonaiagents.llm.openai_client import OpenAIClient
 
 
+@pytest.fixture
+def litellm_installed(monkeypatch):
+    """These cases pin the litellm route; with litellm absent a bare model with
+    base_url= takes the built-in client instead (test_base_url_without_litellm)."""
+    import importlib.util
+    real = importlib.util.find_spec
+    monkeypatch.setattr(importlib.util, "find_spec",
+                        lambda name, *a, **k: object() if name == "litellm" else real(name, *a, **k))
+
+
 def _completion(content):
     return SimpleNamespace(
         choices=[SimpleNamespace(
@@ -75,7 +85,7 @@ def test_start_planning_without_litellm_uses_the_agent_client(monkeypatch, tmp_p
     assert create.await_args_list[1].kwargs["messages"][-1]["content"] == "Check the source"
 
 
-def test_start_planning_keeps_configured_endpoint(monkeypatch, tmp_path):
+def test_start_planning_keeps_configured_endpoint(monkeypatch, tmp_path, litellm_installed):
     _isolate(monkeypatch, tmp_path)
     plan = json.dumps({
         "name": "Build",

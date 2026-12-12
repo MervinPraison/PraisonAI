@@ -1057,22 +1057,33 @@ def provider_llm_params(model: str, api_key: Any, auth: Any, options: Dict[str, 
 
 
 # Options only the LLM (litellm) route implements.
+# Keys of ``Agent._llm_option_kwargs`` (built by ``resolve_agent_llm_options``)
+# that only the LLM route acts on. Add any new LLM-only option here too, or a
+# base install would accept it and silently ignore it.
 _LLM_ROUTE_ONLY_OPTIONS = ("reasoning_effort", "web_search", "web_fetch", "prompt_caching", "claude_memory")
 
 
-def _plain_endpoint_without_litellm(llm: Any, auth: Any, options: Dict[str, Any]) -> bool:
+def _plain_endpoint_without_litellm(llm: Any, auth: Any, options: Dict[str, Any], default_model: Any) -> bool:
     """``base_url=`` with a bare model name, when litellm is not installed.
 
     The LLM route would fail on its first call with an ImportError, while the
     built-in OpenAI-compatible client (the one ``OPENAI_BASE_URL`` already
     uses) can serve the endpoint. With litellm installed nothing changes.
+    A ``provider/model`` name (the model that will be used, default included)
+    keeps the LLM route, since only litellm knows what the prefix means.
     """
-    if llm is not None and not (isinstance(llm, str) and "/" not in llm):
+    if llm is not None and not isinstance(llm, str):
         return False
     if auth or any(options.get(k) for k in _LLM_ROUTE_ONLY_OPTIONS):
         return False
     import importlib.util
-    return importlib.util.find_spec("litellm") is None
+    if importlib.util.find_spec("litellm") is not None:
+        return False
+    model = llm if llm is not None else default_model()
+    if not isinstance(model, str) or "/" in model:
+        return False
+    logger.debug("base_url= with model %r and no litellm installed: using the built-in OpenAI-compatible client", model)
+    return True
 
 
 def resolve_agent_llm_init_params(
@@ -1097,7 +1108,7 @@ def resolve_agent_llm_init_params(
         return config
 
     if base_url:
-        if _plain_endpoint_without_litellm(llm, auth, options):
+        if _plain_endpoint_without_litellm(llm, auth, options, default_model):
             return None  # the built-in OpenAI-compatible client serves it
         if isinstance(llm, dict):
             config = llm.copy()

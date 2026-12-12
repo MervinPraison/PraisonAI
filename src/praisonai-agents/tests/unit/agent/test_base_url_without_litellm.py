@@ -101,3 +101,46 @@ def test_llm_route_only_settings_keep_the_llm_route(monkeypatch, kwargs):
     _litellm(monkeypatch, installed=False)
     a = Agent(instructions="x", base_url="http://127.0.0.1:9/v1", **kwargs)
     assert a._using_custom_llm is True
+
+
+def test_first_call_without_an_api_key(monkeypatch, endpoint):
+    url, seen = endpoint
+    _litellm(monkeypatch, installed=False)
+    monkeypatch.setitem(sys.modules, "litellm", None)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    a = Agent(instructions="x", llm="my-model", base_url=url, output="silent")
+    assert a.start("Say hello") == "Hello from the endpoint"
+    assert seen[0]["body"]["model"] == "my-model"
+
+
+def test_no_llm_uses_a_bare_default_model(monkeypatch):
+    _litellm(monkeypatch, installed=False)
+    monkeypatch.setattr(Agent, "_get_default_model", classmethod(lambda cls: "my-default"))
+    a = Agent(instructions="x", base_url="http://127.0.0.1:9/v1")
+    assert a._using_custom_llm is False
+    assert a.llm == "my-default"
+
+
+def test_no_llm_with_a_provider_default_keeps_the_llm_route(monkeypatch):
+    _litellm(monkeypatch, installed=False)
+    monkeypatch.setattr(Agent, "_get_default_model", classmethod(lambda cls: "anthropic/claude-x"))
+    a = Agent(instructions="x", base_url="http://127.0.0.1:9/v1")
+    assert a._using_custom_llm is True
+
+
+@pytest.mark.parametrize("auth, option", [
+    ("codex", None),
+    (None, "web_search"),
+    (None, "web_fetch"),
+    (None, "prompt_caching"),
+    (None, "claude_memory"),
+])
+def test_auth_and_llm_only_options_keep_the_llm_route(monkeypatch, auth, option):
+    from praisonaiagents.config.agent_init import resolve_agent_llm_init_params
+    _litellm(monkeypatch, installed=False)
+    options = {"metrics": False, "max_iter": 10}
+    if option:
+        options[option] = True
+    resolved = resolve_agent_llm_init_params(
+        "my-model", "http://127.0.0.1:9/v1", None, auth, options, lambda: "unused")
+    assert resolved is not None and resolved[0] == "my-model"
