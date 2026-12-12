@@ -109,14 +109,18 @@ def test_other_errors_get_no_hint(monkeypatch):
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("stream", [False, True])
-def test_missing_model_hint_does_not_echo_endpoint(monkeypatch, asynchronous, stream):
+@pytest.mark.parametrize("explicit", [False, True])
+def test_missing_model_hint_does_not_echo_endpoint(monkeypatch, asynchronous, stream, explicit):
     import asyncio
 
     server, root = _server(404, b'{"error":{"code":"model_not_found","message":"missing model"}}')
     try:
         monkeypatch.setitem(sys.modules, "litellm", None)
-        agent = Agent(instructions="x", model="missing", base_url=root + "/private-route/v1",
-                      retry=False, output="silent")
+        endpoint = root + "/private-route/v1"
+        if not explicit:
+            monkeypatch.setenv("OPENAI_BASE_URL", endpoint)
+        agent = Agent(instructions="x", model="missing" if explicit else "gpt-4o-mini",
+                      base_url=endpoint if explicit else None, retry=False, output="silent")
         with pytest.raises(LLMError) as caught:
             if asynchronous:
                 asyncio.run(agent.astart("hi", stream=stream))
@@ -125,7 +129,8 @@ def test_missing_model_hint_does_not_echo_endpoint(monkeypatch, asynchronous, st
             else:
                 agent.start("hi")
         message = str(caught.value)
-        assert "model is available" in message
+        assert message.count("model is available") == int(explicit)
+        assert not caught.value.is_retryable
         assert "private-route" not in message
         assert len(HITS) == 1
     finally:

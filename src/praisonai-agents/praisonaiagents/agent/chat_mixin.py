@@ -6463,6 +6463,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             raise
         except BaseException:
             status = "failed"
+            if self._last_stop_reason == "completed":
+                self._last_stop_reason = "error"
             raise
         finally:
             if _trace_emitter._enabled:
@@ -7368,13 +7370,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             if _no_replay:
                 # Match chat's failed-turn contract without another request.
                 self._last_stop_reason = "error"
-                hint = self._endpoint_not_found_hint(e)
-                if hint:
-                    from ..errors import LLMError
-                    raise LLMError(str(e) + hint, model_name=self.llm, agent_id=self.name,
-                                   is_retryable=False) from e
                 if _is_fatal_model_error(e):
-                    raise
+                    from ..errors import LLMError
+                    if isinstance(e, LLMError):
+                        raise
+                    raise LLMError(str(e) + self._endpoint_not_found_hint(e),
+                                   model_name=self.llm, agent_id=self.name, is_retryable=False) from e
                 self._none_after_failed_turn(e)
                 return "failed"
             # Graceful fallback to non-streaming if streaming fails
