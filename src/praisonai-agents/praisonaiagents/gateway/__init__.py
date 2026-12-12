@@ -226,6 +226,9 @@ _LAZY_IMPORTS = {
     # Global operator emergency-stop / pause brake (Issue #4220)
     "EmergencyStopState": ("praisonaiagents.gateway.protocols", "EmergencyStopState"),
     "EmergencyStopProtocol": ("praisonaiagents.gateway.protocols", "EmergencyStopProtocol"),
+    # Portals: expose an agent-created local service (Issue #6892)
+    "Portal": ("praisonaiagents.gateway.protocols", "Portal"),
+    "PortalProtocol": ("praisonaiagents.gateway.protocols", "PortalProtocol"),
     "NullEmergencyStop": ("praisonaiagents.gateway.protocols", "NullEmergencyStop"),
     "FileEmergencyStop": ("praisonaiagents.gateway.protocols", "FileEmergencyStop"),
     # Per-session stop scope (Issue #5129)
@@ -598,6 +601,8 @@ __all__ = [
     # Global operator emergency-stop / pause brake (Issue #4220)
     "EmergencyStopState",
     "EmergencyStopProtocol",
+    "Portal",
+    "PortalProtocol",
     "NullEmergencyStop",
     "FileEmergencyStop",
     "StopScope",

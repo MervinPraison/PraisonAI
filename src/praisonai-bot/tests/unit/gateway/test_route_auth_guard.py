@@ -53,6 +53,10 @@ ROUTE_POLICY = {
     ("/api/channels/{name}/resume", "POST"): "admin",
     ("/api/channels/{name}/reconnect", "POST"): "admin",
     ("/_wake", "POST"): "admin",
+    # No gateway credential: the per-portal path token is checked instead
+    # (test_portals.py covers missing and wrong tokens).
+    ("/portal/{portal_id}/{token}/{path:path}", "GET"): "public",
+    ("/portal/{portal_id}/{token}/{path:path}", "POST"): "public",
     ("/v1/chat/completions", "POST"): "write",
     ("/v1/responses", "POST"): "write",
     ("/v1/responses/{id}", "GET"): "read",
