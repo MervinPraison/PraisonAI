@@ -161,6 +161,38 @@ def test_deliveries_preserve_completed_room_decision_after_restart(tmp_path, mon
     select.assert_awaited_once()
 
 
+@pytest.mark.parametrize("encrypted", [False, True], ids=["plain", "encrypted"])
+def test_switch_from_auto_to_mentions_keeps_original_recipients(tmp_path, monkeypatch, encrypted):
+    from praisonaiagents.session.store import DefaultSessionStore
+    from praisonai_bot.bots._session import BotSessionManager
+
+    if encrypted:
+        pytest.importorskip("cryptography")
+        from praisonaiagents.session.encrypted_store import EncryptedSessionStore, generate_session_key
+        key = generate_session_key()
+
+    def restart():
+        store = DefaultSessionStore(session_dir=str(tmp_path / "sessions"))
+        if encrypted:
+            store = EncryptedSessionStore(store, key)
+        return BotSessionManager(platform="test", store=store)
+
+    select = AsyncMock(return_value=["researcher"])
+    monkeypatch.setattr("praisonai_bot.bots._room._select_recipients", select)
+    auto, _ = _room(routing="auto")
+    asyncio.run(restart().chat(auto, "alice", "review this"))
+    original = restart().export_history("alice", preserve_room_routing=True)
+    assert original[0]["metadata"]["room_routing"]["recipients"] == ["researcher"]
+
+    mentions, members = _room(routing="mentions", max_rounds=1)
+    asyncio.run(restart().chat(mentions, "alice", "continue"))
+    saved = restart().export_history("alice", preserve_room_routing=True)
+    assert saved[:len(original)] == original
+    assert saved[len(original)]["content"] == "continue"
+    assert all(member.prompts for member in members.values())
+    select.assert_awaited_once()
+
+
 @pytest.fixture
 def selector_config(tmp_path, monkeypatch):
     from praisonaiagents.config import loader

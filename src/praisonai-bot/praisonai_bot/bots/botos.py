@@ -1544,31 +1544,37 @@ class BotOS:
 
         Scans registered bots' session managers for the transcript stored under
         ``session_key`` (its resolved storage key). Returns the first non-empty
-        transcript, or an empty list when no session manager holds it — so a
-        handoff of an unknown/empty session still creates the thread cleanly.
+        transcript, or an empty list if the available readers all returned an
+        empty transcript. Raise if no reader supplied a transcript and a
+        probe failed, or if there are no readers at all.
         """
         from ._session import BotSessionManager
 
+        read_empty_history = False
         read_error = None
         for bot in self._bots.values():
             session = self._find_session_manager(bot)
             if session is None or not hasattr(session, "export_history"):
                 continue
+            export = session.export_history
             try:
-                export = session.export_history
                 if getattr(export, "__func__", None) is BotSessionManager.export_history:
                     history = export(session_key, preserve_room_routing=True)
                 else:
                     history = export(session_key)
-            except Exception as e:
-                logger.debug("export_history probe failed: %s", e)
-                read_error = e
+                if not isinstance(history, list):
+                    raise ValueError("Session export did not return a transcript")
+            except Exception as error:
+                read_error = error
                 continue
             if history:
                 return history
+            read_empty_history = True
         if read_error is not None:
             raise read_error
-        return []
+        if read_empty_history:
+            return []
+        raise LookupError("No session manager could read the source history")
 
     @property
     def is_draining(self) -> bool:

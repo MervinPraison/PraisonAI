@@ -230,6 +230,164 @@ def test_failed_history_read_reports_failure_and_allows_retry(tmp_path, monkeypa
     retry = asyncio.run(gateway.handoff("alice", "telegram:C-home"))
     assert retry.ok and destination.seeded[retry.session_key] == history
     assert len(bot.adapter.created) == 1
+    with monkeypatch.context() as patch:
+        patch.setattr(builtins, "open", unavailable)
+        assert asyncio.run(gateway.handoff("alice", "telegram:C-home")).status == "history_read_failed"
+        assert len(bot.adapter.created) == 1
+
+
+@pytest.mark.parametrize("filter_on", ["file", "encrypted", "wrapped_file"])
+@pytest.mark.parametrize("visible_role", ["user", "tool"])
+def test_filtered_handoff_requires_successful_read(tmp_path, monkeypatch, filter_on, visible_role):
+    import builtins
+
+    from praisonaiagents.session.store import DefaultSessionStore
+    from praisonai_bot.bots._session import BotSessionManager
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+    class Filter:
+        def get_chat_history(self, session_id, max_messages=None):
+            rows = super().get_chat_history(session_id, max_messages)
+            return [row for row in rows if row["role"] == visible_role]
+
+    class FilteredFile(Filter, DefaultSessionStore):
+        pass
+
+    if filter_on != "file":
+        pytest.importorskip("cryptography")
+        from praisonaiagents.session.encrypted_store import EncryptedSessionStore, generate_session_key
+        key = generate_session_key()
+
+        class FilteredEncrypted(Filter, EncryptedSessionStore):
+            pass
+
+    def restart():
+        backend = DefaultSessionStore if filter_on == "encrypted" else FilteredFile
+        store = backend(session_dir=str(tmp_path / "sessions"))
+        if filter_on != "file":
+            wrapper = FilteredEncrypted if filter_on == "encrypted" else EncryptedSessionStore
+            store = wrapper(store, key)
+        return BotSessionManager(platform="cli", store=store)
+
+    question = {"role": "user", "content": "question"}
+    restart().seed_history("alice", [question, {"role": "assistant", "content": "private reply"}])
+    source = restart()
+    gateway = _make_botos(_FakeBot("cli", adapter=_FakeAdapter(), session=source))
+    destination = _FakeSession()
+    bot = _FakeBot("telegram", adapter=_FakeAdapter(), session=destination)
+    gateway._bots["telegram"] = bot
+    source_file, = (tmp_path / "sessions").glob("*.json")
+    real_open = builtins.open
+
+    def unavailable(path, mode="r", *args, **kwargs):
+        if path == str(source_file) and "r" in mode:
+            raise PermissionError("session file cannot be read")
+        return real_open(path, mode, *args, **kwargs)
+
+    with monkeypatch.context() as denied:
+        denied.setattr(builtins, "open", unavailable)
+        for _ in range(2):
+            assert asyncio.run(gateway.handoff("alice", "telegram:C-home")).status == "history_read_failed"
+            assert not bot.adapter.created and not destination.seeded
+
+    ref = asyncio.run(gateway.handoff("alice", "telegram:C-home"))
+    assert ref.ok
+    assert len(bot.adapter.created) == 1
+    assert destination.seeded == ({ref.session_key: [question]} if visible_role == "user" else {})
+    # A warm SDK cache must not turn a later failed disk read into success.
+    with monkeypatch.context() as denied:
+        denied.setattr(builtins, "open", unavailable)
+        assert asyncio.run(gateway.handoff("alice", "telegram:C-home")).status == "history_read_failed"
+        assert len(bot.adapter.created) == 1
+
+    # A failed write leaves raw, unfiltered rows in the manager's cache.
+    with monkeypatch.context() as unsaved:
+        unsaved.setattr(source._store, "set_chat_history", lambda *args: False)
+        source.seed_history("alice", [{"role": "assistant", "content": "unsaved private reply"}])
+        assert asyncio.run(gateway.handoff("alice", "telegram:C-home")).status == "history_read_failed"
+        assert len(bot.adapter.created) == 1
+    source.seed_history("alice", [question])
+    assert asyncio.run(gateway.handoff("alice", "telegram:C-home")).ok
+
+
+def test_overlapping_legacy_reads_keep_failures_local(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from praisonaiagents.session import store as session_store
+    from praisonai_bot.bots._session import BotSessionManager
+
+    monkeypatch.delattr(session_store, "strict_history_reads", raising=False)
+    started, release = Event(), Event()
+
+    class FilteredStore(session_store.DefaultSessionStore):
+        def get_chat_history(self, key, max_messages=None):
+            rows = super().get_chat_history(key, max_messages)
+            if key.endswith("slow"):
+                started.set()
+                assert release.wait(10)
+            return rows
+
+    store = FilteredStore(session_dir=str(tmp_path))
+    manager = BotSessionManager(platform="cli", store=store)
+    load = store._load_session_from_disk
+
+    def read(key, path):
+        if key.endswith(("slow", "ordinary")):
+            raise PermissionError(key)
+        return load(key, path)
+
+    monkeypatch.setattr(store, "_load_session_from_disk", read)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        slow = pool.submit(manager.export_history, "slow", preserve_room_routing=True)
+        try:
+            assert started.wait(10)
+            assert manager.export_history("ordinary") == []
+            assert manager.export_history("healthy", preserve_room_routing=True) == []
+        finally:
+            release.set()
+        with pytest.raises(PermissionError, match="slow"):
+            slow.result(timeout=10)
+    assert store._load_session_from_disk is read
+
+
+@pytest.mark.parametrize("has_reader", [True, False])
+def test_handoff_requires_a_history_result(tmp_path, monkeypatch, has_reader):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    session = _FakeSession() if has_reader else object()
+    if has_reader:
+        monkeypatch.setattr(session, "export_history", lambda key: None)
+    bot = _FakeBot("telegram", adapter=_FakeAdapter(), session=session)
+    ref = asyncio.run(_make_botos(bot).handoff("alice", "telegram"))
+    assert ref.status == "history_read_failed"
+    assert not bot.adapter.created
+
+
+@pytest.mark.parametrize("found", [True, False])
+def test_handoff_probes_other_managers_after_read_error(tmp_path, monkeypatch, found):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+    class Unavailable(_FakeSession):
+        def export_history(self, key):
+            raise OSError("reader unavailable")
+
+    rows = [{"role": "user", "content": "source"}] if found else []
+    session = _FakeSession({"alice": rows})
+    bot = _FakeBot("telegram", adapter=_FakeAdapter(), session=session)
+    gateway = _make_botos(_FakeBot("cli", adapter=_FakeAdapter(), session=Unavailable()))
+    gateway._bots["telegram"] = bot
+    result = asyncio.run(gateway.handoff("alice", "telegram:C-home"))
+    if found:
+        assert result.ok and session.seeded[result.session_key] == rows
+    else:
+        assert result.status == "history_read_failed" and not bot.adapter.created
 
 
 def test_legacy_hierarchical_exports_keep_cache_bounded(tmp_path, monkeypatch):
