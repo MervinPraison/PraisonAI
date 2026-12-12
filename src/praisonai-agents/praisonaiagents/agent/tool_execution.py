@@ -66,7 +66,7 @@ def _loaded_mcp_class():
 _MAX_ORPHANED_TOOL_EXECUTORS = 4
 
 # Effective cancel token of the turn running in *this* context, as
-# ``(agent, token)``. ``self._active_turn_token`` is a single slot overwritten by
+# ``(agent, token, counters)``. ``self._active_turn_token`` is a single slot overwritten by
 # whichever concurrent turn started last; this ContextVar (copied into tool
 # executor threads and asyncio tasks) lets each turn's tools/approvals see their
 # own token. Set/reset by ``chat``/``achat``.
@@ -1372,6 +1372,13 @@ class ToolExecutionMixin:
         with self._get_turn_tools_lock().sync():
             self._turn_tools_used = []
 
+    def _turn_tool_count(self):
+        """Only this turn's tools prevent replay. Sync and async turns can overlap."""
+        current = _active_turn_cancel.get()
+        if current and current[0] is self and len(current) > 2:
+            return current[2]["tools"]
+        return getattr(self, "_tool_run_count", 0)
+
     def _record_turn_tool(self, function_name):
         """Append a tool name to the per-turn buffer under lock.
 
@@ -1380,6 +1387,9 @@ class ToolExecutionMixin:
         """
         with self._get_turn_tools_lock().sync():
             self._tool_run_count = getattr(self, "_tool_run_count", 0) + 1
+            current = _active_turn_cancel.get()
+            if current and current[0] is self and len(current) > 2:
+                current[2]["tools"] += 1
             if getattr(self, "_in_skill_review", False):
                 return
             turn_tools = getattr(self, "_turn_tools_used", None)

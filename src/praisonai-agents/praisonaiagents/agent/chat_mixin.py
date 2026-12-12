@@ -113,7 +113,7 @@ def _enter_turn(agent, cancel):
     """Mark a ``chat``/``achat`` turn in flight and bind its cancel token to this context."""
     with _turns_lock:
         agent._turns_in_flight = getattr(agent, "_turns_in_flight", 0) + 1
-    return _active_turn_cancel.set((agent, cancel)), _turn_loop_guard.set([agent, None])
+    return _active_turn_cancel.set((agent, cancel, {"tools": 0})), _turn_loop_guard.set([agent, None])
 
 
 def _exit_turn(agent, ctx_token):
@@ -2834,7 +2834,7 @@ Your Role: {self.role}"""
         to tool-free turns. LiteLLM tool turns recover inside the request loop
         instead (``LLM._shrink_on_context_overflow``).
         """
-        if tool_runs_at_start is not None and getattr(self, "_tool_run_count", 0) != tool_runs_at_start:
+        if tool_runs_at_start is not None and self._turn_tool_count() != tool_runs_at_start:
             return False
         return bool(self.context_manager) or not (tools or self.tools)
 
@@ -2903,12 +2903,13 @@ Your Role: {self.role}"""
             return False
         if not await _abackoff(self, delay, cancel_token):
             raise InterruptedError("Cancelled during tool follow-up backoff") from error
+        _check_chat_cancelled(cancel_token)
         return True
 
     def _prevent_endpoint_tool_replay(self, initial_count, error):
         """After a tool runs, retry only the next request, never the whole turn."""
-        if (initial_count is not None and getattr(self, "_tool_run_count", 0) != initial_count
-                and self._openai_base_url and not self._using_custom_llm):
+        if (initial_count is not None and self._turn_tool_count() != initial_count
+                and getattr(self, "_openai_base_url", None) and not self._using_custom_llm):
             from ..errors import LLMError
             raise LLMError(str(error), model_name=self.llm, is_retryable=False) from error
 
@@ -2922,7 +2923,7 @@ Your Role: {self.role}"""
         if getattr(self, "_using_custom_llm", False):
             return {}
         kwargs = {"usage_callback": lambda response: self._record_llm_usage(*self._extract_llm_usage(response))}
-        if self._native_endpoint_retries():
+        if self._native_endpoint_retries() is not None:
             kwargs["_followup_backoff"] = self._wait_for_followup
         # The native loop accounts for each OpenAI request, including fallbacks.
         rate_limiter = getattr(self, "_rate_limiter", None)
@@ -3017,7 +3018,7 @@ Your Role: {self.role}"""
 
     def _chat_completion(self, messages, temperature=None, tools=None, stream=None, reasoning_steps=False, task_name=None, task_description=None, task_id=None, response_format=None, _retry_depth=0, _fallback_index=0, cancel_token=None):
         start_time = time.time()
-        _tool_runs_at_start = getattr(self, "_tool_run_count", 0)
+        _tool_runs_at_start = self._turn_tool_count()
 
         # Reset the agent-level finish-reason classification at the start of each
         # OpenAI-native turn so a provider block/refusal recorded on a previous
@@ -3833,7 +3834,7 @@ Your Role: {self.role}"""
         the same Agent never observe another turn's fallback model.
         """
         from ..llm import create_llm_dispatcher
-        _tool_runs_at_start = getattr(self, "_tool_run_count", 0)
+        _tool_runs_at_start = self._turn_tool_count()
         messages = self._fit_overflow_ceiling(messages, tools)
         
         # Resolve the dispatcher for THIS call. A caller-supplied dispatcher

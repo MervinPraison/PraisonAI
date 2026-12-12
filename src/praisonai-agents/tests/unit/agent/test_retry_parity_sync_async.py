@@ -60,6 +60,7 @@ class _Handler(BaseHTTPRequestHandler):
 
 @pytest.fixture
 def stub(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
     HITS.clear()
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()

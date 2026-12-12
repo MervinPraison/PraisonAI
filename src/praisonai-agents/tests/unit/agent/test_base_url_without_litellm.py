@@ -205,7 +205,7 @@ def test_auth_profiles_keep_explicit_endpoint(monkeypatch):
     ("exhausted", {"max_retries": 1}, False),
     ("tool-followup", False, False),
 ], indirect=["endpoint"])
-@pytest.mark.parametrize("mode", ["sync", "async", "sync-stream", "async-stream"])
+@pytest.mark.parametrize("mode", ["sync", "async", "sync-stream", "async-stream", "verbose"])
 def test_native_tool_retry_never_replays_the_turn(monkeypatch, endpoint, retry, recovers, mode):
     import asyncio
     from unittest.mock import Mock
@@ -225,15 +225,15 @@ def test_native_tool_retry_never_replays_the_turn(monkeypatch, endpoint, retry, 
         return "ready"
 
     agent = Agent(instructions="x", model="my-model", base_url=url, api_key="k",
-                  tools=[read_status], retry=retry, output="silent")
+                  tools=[read_status], retry=retry, output="verbose" if mode == "verbose" else "silent")
     if mode == "sync-stream" and not recovers:
         with pytest.raises(RateLimitError):
             list(agent.start("check status", stream=True))
     else:
         if mode == "sync-stream":
             result = "".join(agent.start("check status", stream=True))
-        elif mode == "sync":
-            result = agent.start("check status")
+        elif mode in ("sync", "verbose"):
+            result = agent.start("check status", stream=False)
         else:
             result = asyncio.run(agent.astart("check status", stream=mode == "async-stream"))
         assert result == ("Hello from the endpoint" if recovers else None)
@@ -267,3 +267,40 @@ def test_stream_cancellation_during_retry_slot_wait(monkeypatch, endpoint):
         list(agent.iter_stream("check status", cancel_token=stop))
     assert stop.is_set()
     assert len(seen) == 2
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_final_backoff_sleep(monkeypatch):
+    import asyncio
+
+    stop = threading.Event()
+
+    async def cancel_on_sleep(_seconds):
+        stop.set()
+
+    agent = Agent(instructions="x", model="my-model", base_url="http://127.0.0.1:9/v1",
+                  retry={"max_retries": 1}, output="silent")
+    monkeypatch.setattr(agent, "_followup_delay", lambda *_: 0.01)
+    monkeypatch.setattr(asyncio, "sleep", cancel_on_sleep)
+    with pytest.raises(InterruptedError):
+        await agent._wait_for_followup(RuntimeError("retry"), 0, stop)
+
+
+def test_overlapping_turns_have_separate_replay_guards(monkeypatch):
+    from contextvars import copy_context
+    from praisonaiagents.agent.chat_mixin import _enter_turn, _exit_turn
+    from praisonaiagents.errors import LLMError
+
+    _litellm(monkeypatch, installed=False)
+    agent = Agent(instructions="x", model="my-model", base_url="http://127.0.0.1:9/v1", output="silent")
+    one, two = copy_context(), copy_context()
+    first = one.run(_enter_turn, agent, None)
+    second = two.run(_enter_turn, agent, None)
+    try:
+        one.run(agent._record_turn_tool, "read_status")
+        with pytest.raises(LLMError):
+            one.run(agent._prevent_endpoint_tool_replay, 0, RuntimeError("failed"))
+        two.run(agent._prevent_endpoint_tool_replay, 0, RuntimeError("failed"))
+    finally:
+        one.run(_exit_turn, agent, first)
+        two.run(_exit_turn, agent, second)

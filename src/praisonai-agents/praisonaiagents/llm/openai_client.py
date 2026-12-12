@@ -2445,7 +2445,9 @@ class OpenAIClient:
                 )
             else:
                 # Process as regular non-streaming response
-                if display_fn and console:
+                # An explicit non-streaming request has its own request budget.
+                # A display fallback must not open a second retry loop.
+                if display_fn and console and not followup_backoff:
                     # When verbose (display_fn provided), use streaming for better UX
                     try:
                         Live = _get_rich_live()
