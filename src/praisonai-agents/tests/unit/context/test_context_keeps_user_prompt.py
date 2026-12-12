@@ -1,5 +1,7 @@
 """Context management must never drop the current user prompt (issue #7537)."""
 
+from types import SimpleNamespace
+
 import pytest
 
 from praisonaiagents.context import ContextManager
@@ -89,3 +91,42 @@ def test_dedup_keeps_latest_occurrence_of_current_prompt():
 
     assert result == messages[1:]
     assert result[-1] is messages[-1]
+
+
+def test_emergency_truncation_preserves_the_user_and_does_not_mutate_input():
+    manager = _manager("gpt-3.5-turbo")
+    system = "Instructions. " * 1000
+    latest = {"role": "user", "content": "What should I do next?"}
+    messages = [{"role": "system", "content": system}, latest]
+
+    truncated = manager.emergency_truncate(messages, target_tokens=160)
+
+    assert truncated[-1] is latest
+    assert messages[0]["content"] == system
+
+
+def test_chat_counts_the_embedded_system_prompt_once(monkeypatch):
+    from praisonaiagents import Agent
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    agent = Agent(
+        model="gpt-3.5-turbo",
+        instructions="word " * 6700,
+        context=True,
+        output="silent",
+        rules=False,
+    )
+    sent = []
+    prompt = "What should I do next?"
+
+    def complete(messages, **kwargs):
+        sent.extend(messages)
+        return SimpleNamespace(choices=[
+            SimpleNamespace(message=SimpleNamespace(content="Check the source."))
+        ])
+
+    monkeypatch.setattr(agent, "_chat_completion", complete)
+
+    assert agent.chat(prompt, stream=False) == "Check the source."
+    assert sent[0]["content"].count("word ") >= 6700
+    assert sent[-1] == {"role": "user", "content": prompt}

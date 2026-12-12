@@ -883,6 +883,7 @@ class ContextManager:
         # Separate system and non-system messages
         system_msgs = [m for m in messages if m.get("role") == "system"]
         other_msgs = [m for m in messages if m.get("role") != "system"]
+        latest_user = next((m for m in reversed(other_msgs) if m.get("role") == "user"), None)
         
         # Keep system messages (they're usually small)
         result = list(system_msgs)
@@ -891,22 +892,28 @@ class ContextManager:
         
         if remaining_budget <= 0:
             # Even system messages exceed budget - truncate system content
-            for msg in result:
+            for index, msg in enumerate(result):
                 if isinstance(msg.get("content"), str) and len(msg["content"]) > 500:
                     content = msg["content"]
                     tail_size = min(50, len(content) // 10)
-                    msg["content"] = f"{content[:450]}\n...[{len(content):,} chars, showing first/last portions]...\n{content[-tail_size:] if tail_size > 0 else ''}"
-            return result
+                    shortened = (
+                        f"{content[:450]}\n...[{len(content):,} chars, showing first/last portions]...\n"
+                        f"{content[-tail_size:]}"
+                    )
+                    result[index] = {**msg, "content": shortened}
+            remaining_budget = target_tokens - estimate_messages_tokens(result)
         
         # Keep most recent messages that fit
         kept_msgs = []
         tokens_used = 0
+        kept_latest_user = latest_user is None
         
         for msg in reversed(other_msgs):
             msg_tokens = estimate_message_tokens(msg)
             if tokens_used + msg_tokens <= remaining_budget:
                 kept_msgs.insert(0, msg)
                 tokens_used += msg_tokens
+                kept_latest_user |= msg is latest_user
             else:
                 # Try to fit a truncated version
                 if msg.get("role") == "user" and isinstance(msg.get("content"), str):
@@ -919,8 +926,14 @@ class ContextManager:
                         tail_size = min(max_chars // 10, 100)
                         truncated_msg["content"] = f"{content[:max_chars - tail_size]}\n...[{len(content):,} chars, showing first/last portions]...\n{content[-tail_size:] if tail_size > 0 else ''}"
                         kept_msgs.insert(0, truncated_msg)
+                        kept_latest_user |= msg is latest_user
                 break
         
+        # Keep the current request if the system prompt or a recent tool turn
+        # consumed the history budget.
+        if not kept_latest_user:
+            kept_msgs = [latest_user]
+
         # The budget cut can leave a tool result without its tool_calls message.
         result.extend(_skip_leading_tool_messages(kept_msgs))
         

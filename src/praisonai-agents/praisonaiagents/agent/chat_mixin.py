@@ -4159,6 +4159,17 @@ Your Role: {self.role}"""
                 logger.debug(f"Emergency truncation fallback skipped: {inner}")
             return messages, None
 
+    def _apply_context_to_native_messages(self, messages, tools):
+        if not self.context_manager or not messages:
+            return messages
+        system = messages[:1] if messages[0].get("role") == "system" else []
+        history, _ = self._apply_context_management(
+            messages=messages[len(system):],
+            system_prompt=system[0].get("content", "") if system else "",
+            tools=tools,
+        )
+        return system + list(history)
+
     def _estimate_request_overhead_tokens(
         self,
         system_prompt: str = "",
@@ -4871,16 +4882,7 @@ Your Role: {self.role}"""
                 reflection_count = 0
                 start_time = time.time()
 
-                # Apply context management before LLM call (auto-compaction)
-                # Zero overhead when context=False
-                system_prompt_content = messages[0].get("content", "") if messages and messages[0].get("role") == "system" else ""
-                processed_messages, context_result = self._apply_context_management(
-                    messages=messages,
-                    system_prompt=system_prompt_content,
-                    tools=tools,
-                )
-                # Use processed messages for the LLM call
-                messages = processed_messages
+                messages = self._apply_context_to_native_messages(messages, tools)
 
                 while True:
                     try:
@@ -6709,27 +6711,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                                                tools=tool_param,
                                                                memory_prefetch_context=memory_prefetch_context)
                 
-                # Apply context management so the streaming path compacts long
-                # histories the same way the non-streaming path does (Issue #4714).
-                # The system prompt is embedded as messages[0]; split it out so the
-                # token ledger accounts for it, then reattach after optimization.
-                if self.context_manager and messages:
-                    if messages[0].get("role") == "system":
-                        stream_system_prompt = messages[0].get("content", "")
-                        optimized_history, _ = self._apply_context_management(
-                            messages=messages[1:],
-                            system_prompt=stream_system_prompt,
-                            tools=tool_param,
-                        )
-                        messages = [messages[0]] + list(optimized_history)
-                    else:
-                        optimized_history, _ = self._apply_context_management(
-                            messages=messages,
-                            system_prompt="",
-                            tools=tool_param,
-                        )
-                        messages = list(optimized_history)
-                
+                messages = self._apply_context_to_native_messages(messages, tool_param)
+
                 # Store chat history length for potential rollback
                 chat_history_length = len(self.chat_history)
                 
