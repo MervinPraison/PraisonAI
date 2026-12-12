@@ -264,10 +264,19 @@ def tools_search(
         name: desc for name, desc in available.items() if needle in name.lower()
     }
 
+    from praisonai_code.cli.extension_catalogue import search_catalogue
+
+    catalogue = search_catalogue(query, "tool")
+
     safe_query = escape(query)
-    if not matches:
+    if not matches and not catalogue:
         console.print(f"[yellow]No tools matching '{safe_query}'.[/yellow]")
         console.print("[dim]Run 'praisonai tools list' to see all available tools.[/dim]")
+        return
+
+    if catalogue:
+        _print_catalogue(catalogue, f"Installable tools matching '{safe_query}'")
+    if not matches:
         return
 
     table = Table(title=f"Tools matching '{safe_query}'", show_header=True, header_style="bold cyan")
@@ -286,6 +295,43 @@ def tools_search(
 
     console.print(table)
     console.print(f"\n[dim]Total: {len(matches)} match(es)[/dim]")
+
+
+def _print_catalogue(entries, title: str) -> None:
+    """Render catalogue entries with their capability record and trust tier."""
+    table = Table(title=title, show_header=True, header_style="bold cyan")
+    for column in ("Name", "Provides", "Requires env", "Trust"):
+        table.add_column(column)
+    for e in entries:
+        provides = ", ".join(e.provides_tools + e.provides_hooks) or "-"
+        table.add_row(escape(e.name), escape(provides), escape(", ".join(e.requires_env) or "-"), e.trust_tier)
+    console.print(table)
+
+
+@app.command("install")
+def tools_install(
+    name: str = typer.Argument(..., help="Catalogue name of the tool (see 'tools search')"),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip the trust confirmation"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Resolve and verify only, do not install"),
+    upgrade: bool = typer.Option(False, "--upgrade", "-U", help="Upgrade if already installed"),
+    global_env: bool = typer.Option(False, "--global", help="Install into the ambient/system environment"),
+):
+    """Install a tool by catalogue name after showing what it needs and provides.
+
+    Examples:
+        praisonai tools install jira
+    """
+    from praisonai_code.cli.extension_catalogue import confirm_install, get_entry
+
+    entry = get_entry(name, "tool")
+    if entry is None:
+        console.print(f"[red]No catalogue tool named '{escape(name)}'.[/red]")
+        console.print("[dim]Run 'praisonai tools search <query>', or 'praisonai tools add <package>'.[/dim]")
+        raise typer.Exit(1)
+    if not confirm_install(entry, yes, lambda line: console.print(line, markup=False)):
+        console.print("Cancelled.")
+        raise typer.Exit(1)
+    tools_add(entry.requirement, dry_run=dry_run, upgrade=upgrade, global_env=global_env)
 
 
 @app.command("validate")
