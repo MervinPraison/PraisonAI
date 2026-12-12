@@ -61,9 +61,11 @@ __all__ = [
     'AnthropicManagedAgent',
     'LocalManagedAgent',           # backward compat alias
     'LocalManagedConfig',          # backward compat alias
-    # Deprecated duplicates (SandboxedAgent, SandboxedAgentConfig,
-    # ManagedAgentIntegration, ManagedBackendConfig) still resolve via
-    # __getattr__ with a DeprecationWarning; see _DEPRECATED_ALIASES.
+    # Keep wildcard imports compatible throughout the deprecation period.
+    'SandboxedAgent',
+    'SandboxedAgentConfig',
+    'ManagedAgentIntegration',
+    'ManagedBackendConfig',
     # New canonical agent backends
     'HostedAgent',
     'HostedAgentConfig',

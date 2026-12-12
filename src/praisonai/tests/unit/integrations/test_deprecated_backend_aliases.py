@@ -71,11 +71,14 @@ def test_live_names_do_not_warn(name):
                     and name in str(w.message)]
 
 
-def test_deprecated_names_not_advertised_in_all():
+def test_wildcard_import_preserves_existing_aliases():
     import praisonai
-    import praisonai.integrations as integrations
 
-    for name, _, _ in _CASES:
-        assert name not in integrations.__all__
-    assert "SandboxedAgent" not in praisonai.__all__
-    assert "SandboxedAgentConfig" not in praisonai.__all__
+    # Importing every top-level export also requires the optional deployment package.
+    assert _SANDBOXED.issubset(praisonai.__all__)
+    namespace = {}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        exec("from praisonai.integrations import *", namespace)
+    for name, expected, _ in _CASES:
+        assert namespace[name] is expected
