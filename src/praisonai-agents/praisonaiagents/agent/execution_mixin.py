@@ -803,20 +803,70 @@ class ExecutionMixin:
             logger.warning(f"Backend streaming failed, falling back to non-streaming: {e}")
             return self._execute_backend_sync(prompt, **kwargs)
 
+    def _planning_model_name(self):
+        config = getattr(self, "_planning_config", None)
+        model = getattr(config, "llm", None) if config is not None else None
+        if model:
+            return model
+        return self.llm if hasattr(self, "llm") else (
+            self.llm_instance.model if hasattr(self, "llm_instance") else DEFAULT_MODEL
+        )
+
+    def _planning_uses_openai_client(self):
+        """Plan with the OpenAI client when this agent is already on that path.
+
+        ``LLM(model)`` needs the optional LiteLLM extra and does not receive
+        this agent's ``base_url`` or ``api_key``. A different planning model,
+        or a custom LLM, still goes through ``_fallback_llm_for``.
+        """
+        config = getattr(self, "_planning_config", None)
+        configured = getattr(config, "llm", None) if config is not None else None
+        return (
+            not getattr(self, "_using_custom_llm", False)
+            and configured in (None, "", getattr(self, "llm", None))
+        )
+
+    def _planning_text(self, prompt):
+        """One planning completion on this agent's client and endpoint."""
+        if self._planning_uses_openai_client():
+            completion = self._chat_completion_with_retry(
+                messages=[{"role": "user", "content": prompt}],
+                tools=[],
+                stream=False,
+                emit_events=False,
+            )
+            if isinstance(completion, str):
+                return completion
+            return self._extract_llm_response_content(completion) or ""
+        response = self._fallback_llm_for(self._planning_model_name()).get_response(prompt)
+        if isinstance(response, tuple):
+            response = response[0]
+        if isinstance(response, str):
+            return response
+        return "" if response is None else str(response)
+
+    def _planning_connection(self):
+        return {
+            key: value
+            for key in ("base_url", "api_key", "auth")
+            if (value := getattr(self, key, None))
+        }
+
     def _get_planning_agent(self):
         """Lazy load PlanningAgent for planning mode."""
         if self._planning_agent is None and self.planning:
             from ..planning import PlanningAgent
-            config = getattr(self, "_planning_config", None)
-            model = getattr(config, "llm", None)
-            if not model:
-                model = self.llm if hasattr(self, 'llm') else (self.llm_instance.model if hasattr(self, 'llm_instance') else DEFAULT_MODEL)
-            self._planning_agent = PlanningAgent(
-                llm=model,
+            planner = PlanningAgent(
+                llm=self._planning_model_name(),
                 tools=self.planning_tools,
                 reasoning=self.planning_reasoning,
-                verbose=1 if self.verbose else 0
+                verbose=1 if self.verbose else 0,
             )
+            # Private: PlanningAgent's constructor stays unchanged. The
+            # completer is the no-tool path; _connection is the tool Agent.
+            planner._completer = self._planning_text
+            planner._connection = self._planning_connection()
+            self._planning_agent = planner
         return self._planning_agent
 
     @serial_aturn

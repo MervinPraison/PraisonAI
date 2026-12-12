@@ -190,9 +190,19 @@ Provide a concise analysis that will help in creating an implementation plan.'''
                 goal="Research information and create detailed implementation plans",
                 llm=self.llm_model,
                 tools=self.tools,
-                output="verbose" if self.verbose > 0 else "silent"
+                output="verbose" if self.verbose > 0 else "silent",
+                **self._connection_kwargs(),
             )
         return self._agent
+
+    def _connection_kwargs(self):
+        """Endpoint settings copied from the owning agent, if it set any."""
+        raw = getattr(self, "_connection", None) or {}
+        return {
+            key: raw[key]
+            for key in ("base_url", "api_key", "auth")
+            if raw.get(key)
+        }
     
     def _format_agents_info(self, agents: List['Agent']) -> str:
         """
@@ -379,15 +389,19 @@ Provide a concise analysis that will help in creating an implementation plan.'''
         if self.verbose >= 2:
             logger.info(f"Creating plan for: {request[:100]}...")
         
-        # Use Agent with tools if available, otherwise use bare LLM
+        # Use Agent with tools if available, otherwise the owning agent's
+        # client when one was supplied, otherwise a bare LLM.
         agent = self._get_agent()
         if agent is not None:
             # Use Agent.chat() for tool-enabled planning
             response = agent.chat(prompt)
         else:
-            # Use bare LLM for simple planning
-            llm = self._get_llm()
-            response = llm.get_response(prompt)
+            completer = getattr(self, "_completer", None)
+            if completer is not None:
+                response = completer(prompt)
+            else:
+                llm = self._get_llm()
+                response = llm.get_response(prompt)
         
         # Parse response into Plan
         plan = self._parse_plan_response(response)
