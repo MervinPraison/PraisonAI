@@ -753,6 +753,18 @@ def startup_metrics(t: PythonTarget, tools_py: Path, first_round: bool) -> None:
 
 
 def cmd_run(args) -> Path:
+    parent = Path(args.work).expanduser().resolve() if args.work else None
+    if parent is not None:
+        parent.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix="praison-bench-", dir=parent)).resolve()
+    try:
+        return _run_benchmarks(args, work)
+    finally:
+        if not args.keep:
+            shutil.rmtree(work, ignore_errors=True)
+
+
+def _run_benchmarks(args, work: Path) -> Path:
     cfg = dict(PROFILES[args.profile])
     for k in ("rounds", "single_n", "soak_n"):
         if getattr(args, k, None):
@@ -782,7 +794,6 @@ def cmd_run(args) -> Path:
         sys.exit(f"unknown framework ids: {sorted(names - known)}")
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     out_dir = Path(args.out or HERE / "results" / f"{stamp}-{args.profile}")
-    work = Path(args.work or tempfile.mkdtemp(prefix="praison-bench-"))
     out_dir.mkdir(parents=True, exist_ok=True)
     tc = Toolchain(work, spec.get("python", "3.12"))
     tools_py = tc.ensure_tools()
@@ -959,8 +970,6 @@ def cmd_run(args) -> Path:
     from report import render  # noqa: E402
     (out_dir / "REPORT.md").write_text(render(results))
     log(f"done: {path} and {out_dir / 'REPORT.md'}")
-    if not args.keep:
-        shutil.rmtree(work, ignore_errors=True)
     return path
 
 
@@ -1320,8 +1329,8 @@ def main() -> int:
     r.add_argument("--competitors", action="store_true",
                    help="also measure the other frameworks in competitors.json (off by default)")
     r.add_argument("--out", help="results directory (default results/<timestamp>-<profile>)")
-    r.add_argument("--work", help="scratch directory for venvs (default: a temp dir)")
-    r.add_argument("--keep", action="store_true", help="keep the scratch directory")
+    r.add_argument("--work", help="parent directory for per-run scratch space (default: system temp directory)")
+    r.add_argument("--keep", action="store_true", help="keep this run's scratch directory")
     r.add_argument("--rounds", type=int)
     r.add_argument("--single-n", dest="single_n", type=int)
     r.add_argument("--soak-n", dest="soak_n", type=int)
