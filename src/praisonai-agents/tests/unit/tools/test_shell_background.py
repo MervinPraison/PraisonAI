@@ -65,6 +65,7 @@ def test_separately_quoted_interpreter_and_script(tmp_path, monkeypatch, executa
     ('"./python -c "print(123)""', "123"),
     ("'./python -c 'print(123)''", "123"),
     ("'" + shlex.join(["./python", "-c", "\"'\".join([]) or print(123)"]) + "'", "123"),
+    ("'" + shlex.join(["./python", "-c", "\"'\" == \"'\" and print(123)"]) + "'", "123"),
     ('"./python report.py "  alpha beta  ""', "['  alpha beta  ']"),
 ])
 def test_wrapped_command_with_quoted_argument(tmp_path, monkeypatch, command, expected):

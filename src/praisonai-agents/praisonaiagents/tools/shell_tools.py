@@ -216,16 +216,13 @@ class ShellTools:
                 # In "my python" "my script.py" the next quote ends a token.
                 # In "python -c "print(123)"" it starts a quoted argument.
                 next_quote = command.index(command[0], 1)
-                if command.startswith("""'"'"'""", next_quote):
-                    # shlex.join escapes an apostrophe inside a path as in
-                    # 'O'"'"'Brien'. The same sequence can start an argument
-                    # inside an extra wrapper, which leaves the quotes unbalanced.
-                    try:
-                        shlex.split(command)
-                    except ValueError:
-                        command = command[1:-1]
-                elif (
-                    next_quote == len(command) - 1
+                # Skip apostrophes escaped by shlex.join inside a quoted path.
+                # Parsing the whole command can succeed even with an extra wrapper.
+                escaped_apostrophe = """'"'"'"""
+                while command.startswith(escaped_apostrophe, next_quote):
+                    next_quote = command.find("'", next_quote + len(escaped_apostrophe))
+                if (
+                    next_quote in (-1, len(command) - 1)
                     or command[next_quote - 1].isspace()
                     or not command[next_quote + 1].isspace()
                 ):
