@@ -327,6 +327,7 @@ async def deliver_with_retry(
     abort_signal: Optional[asyncio.Event] = None,
     platform: str = "",
     rate_limiter: Optional[RateLimiter] = None,
+    _claim_deadline: Optional[float] = None,
     **send_kwargs
 ) -> tuple[bool, Optional[str]]:
     """Attempt delivery with bounded exponential backoff retry.
@@ -379,19 +380,23 @@ async def deliver_with_retry(
             # Extract the platform hint before the final-attempt exit. A durable
             # caller receives only the error text and uses it to schedule retry.
             mandated = server_retry_after(e)
-            if attempt >= max_attempts:
+            delay = mandated
+            if delay is None and attempt < max_attempts:
+                delay = compute_backoff(backoff, attempt)
+            outside_claim = (
+                _claim_deadline is not None and delay is not None
+                and asyncio.get_running_loop().time() + delay >= _claim_deadline
+            )
+            if attempt >= max_attempts or outside_claim:
+                reason = "Retry deferred to outbox" if outside_claim else "Max attempts exceeded"
                 logger.warning(
-                    f"[{platform}] Delivery failed after {attempt} attempts "
-                    f"to {channel_id}: {e}"
+                    "[%s] %s after %s attempts to %s: %s",
+                    platform, reason, attempt, channel_id, e,
                 )
                 if mandated is not None and server_retry_after(Exception(last_error)) != mandated:
                     last_error = f"[retry_after: {mandated:f}] {last_error}"
-                return False, f"Max attempts exceeded: {last_error}"
+                return False, f"{reason}: {last_error}"
 
-            # Honour a server-mandated wait (Telegram retry_after, HTTP
-            # Retry-After) over the generic backoff estimate.
-            delay = mandated if mandated is not None else compute_backoff(backoff, attempt)
-            
             # Widen this channel's lane so the next send does not immediately
             # re-trip the platform limit. Only penalise on a server-mandated
             # wait — a generic backoff after an ordinary transient error must
@@ -510,8 +515,8 @@ class DurableDelivery:
     ) -> bool:
         """Send a message with optional durability.
         
-        SQLite-backed delivery attempts the initial send once. Retry delays
-        and later attempts go through drain_pending(), including any
+        SQLite-backed delivery retries within the initial claim window.
+        Longer delays are recorded for drain_pending(), including any
         Retry-After value from the platform.
         
         Args:
@@ -523,7 +528,7 @@ class DurableDelivery:
             
         Returns:
             True if sent or if the matching key was already delivered.
-            False if delivery failed or the durable queue still owns the row.
+            False if this call cannot confirm delivery.
         """
         if not self.adapter:
             raise RuntimeError("No adapter configured")
@@ -565,7 +570,7 @@ class DurableDelivery:
             and type(self.outbox).enqueue is OutboundQueue.enqueue
         )
         clock = asyncio.get_running_loop().time
-        deadline = clock() + _SEND_CLAIM_SECONDS - 1
+        deadline = clock() + _SEND_CLAIM_SECONDS - 5
         if uses_sqlite_claim:
             key, state = await self.outbox._enqueue_for_send(
                 idempotency_key, target, payload, metadata,
@@ -595,21 +600,21 @@ class DurableDelivery:
             channel_id,
             content,
             backoff=self.backoff,
-            max_attempts=1 if uses_sqlite_claim else self.max_attempts,
+            max_attempts=self.max_attempts,
             platform=self.platform,
+            _claim_deadline=deadline if uses_sqlite_claim else None,
             **first_send_kwargs,
         )
-        try:
-            if uses_sqlite_claim:
-                # Do not keep retrying inline after the outbox lease can expire.
+        if uses_sqlite_claim:
+            try:
                 success, error = await asyncio.wait_for(attempt, timeout=deadline - clock())
-            else:
-                success, error = await attempt
-        except asyncio.TimeoutError:
-            # The adapter may have delivered before its response timed out.
-            # Let the usual recovered-row reconciliation decide before replay.
-            await self.outbox.mark_failed(key, "Initial delivery timed out", keep_recovered=True)
-            return False
+            except asyncio.TimeoutError:
+                # The adapter may have delivered before its response timed out.
+                # Let the usual recovered-row reconciliation decide before replay.
+                await self.outbox.mark_failed(key, "Initial delivery timed out", keep_recovered=True)
+                return False
+        else:
+            success, error = await attempt
 
         # Update status
         if success:

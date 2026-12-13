@@ -36,7 +36,7 @@ async def test_concurrent_initial_sends_and_drain_share_one_claim(tmp_path):
     sender = asyncio.create_task(first.send("room", "reply", idempotency_key="k"))
     try:
         await asyncio.wait_for(ready.wait(), timeout=3)
-        await asyncio.wait_for(second.send("room", "reply", idempotency_key="k"), timeout=3)
+        assert not await asyncio.wait_for(second.send("room", "reply", idempotency_key="k"), timeout=3)
         assert await second.drain_pending() == (0, 0)
     finally:
         release.set()
@@ -137,16 +137,42 @@ async def test_long_retry_after_is_saved_for_drain_instead_of_inline_retry(tmp_p
 
 @pytest.mark.asyncio
 async def test_initial_attempt_timeout_marks_the_outcome_unknown(monkeypatch, tmp_path):
-    from praisonai_bot.bots import _outbox
+    started = asyncio.Event()
 
     class SlowAdapter(RecordingAdapter):
         async def send_message(self, channel_id, content, *, idempotency_key=None):
             await super().send_message(channel_id, content, idempotency_key=idempotency_key)
+            started.set()
             await asyncio.Future()
 
-    monkeypatch.setattr(_outbox, "_SEND_CLAIM_SECONDS", 1.1)
+    async def timeout_after_start(attempt, timeout):
+        assert timeout > 0
+        task = asyncio.create_task(attempt)
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        raise asyncio.TimeoutError
+
+    monkeypatch.setattr(asyncio, "wait_for", timeout_after_start)
     outbox = OutboundQueue(tmp_path / "outbox.sqlite")
     adapter = SlowAdapter()
     assert not await DurableDelivery(outbox, adapter).send("room", "reply", idempotency_key="k")
     assert outbox.status_for("k") == "recovered"
     assert adapter.calls == [("room", "reply", "k")]
+
+
+@pytest.mark.asyncio
+async def test_transient_failure_still_retries_inline_when_the_claim_has_time(tmp_path):
+    class OnceUnavailable(RecordingAdapter):
+        async def send_message(self, channel_id, content, *, idempotency_key=None):
+            await super().send_message(channel_id, content, idempotency_key=idempotency_key)
+            if len(self.calls) == 1:
+                raise ConnectionError("temporarily unavailable")
+
+    outbox = OutboundQueue(tmp_path / "outbox.sqlite")
+    adapter = OnceUnavailable()
+    delivery = DurableDelivery(outbox, adapter, backoff=BackoffPolicy(initial_ms=0))
+    assert await delivery.send("room", "reply", idempotency_key="k")
+    assert outbox.status_for("k") == "sent"
+    assert len(adapter.calls) == 2

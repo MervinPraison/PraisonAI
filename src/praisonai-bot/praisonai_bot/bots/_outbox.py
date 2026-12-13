@@ -331,6 +331,7 @@ class OutboundQueue:
     ) -> Tuple[str, str]:
         """Enqueue in SQLite and return the tracking key and delivery decision."""
         lane = lane_key if lane_key is not None else target
+        requested_claim = claim
         with self._lock, closing(self._connect()) as conn:
             try:
                 conn.execute("BEGIN IMMEDIATE")
@@ -365,11 +366,13 @@ class OutboundQueue:
                 """, (idempotency_key,)).fetchone()
                 if row:
                     entry_id, existing_target, state = row
-                    # A duplicate never owns the send. Only the matching
-                    # destination can reuse a completed row's successful result.
-                    return f"{target}:{idempotency_key}:{entry_id}", (
-                        "sent" if existing_target == target and state == "sent" else "pending"
-                    )
+                    if existing_target != target:
+                        if requested_claim:
+                            logger.warning("An outbound idempotency key is already used by another destination")
+                        decision = "conflict"
+                    else:
+                        decision = "sent" if state == "sent" else "pending"
+                    return f"{target}:{idempotency_key}:{entry_id}", decision
                 raise
             except Exception:
                 conn.rollback()
