@@ -65,13 +65,14 @@ def _serve(monkeypatch, responses_status):
                 hits.bodies.append({})
             compact = raw.replace(b" ", b"")
             streaming = b'"stream":true' in compact
-            missing = self.path.endswith("/responses") and responses_status != 200
+            response_status = responses_status(self.path) if callable(responses_status) else responses_status
+            missing = self.path.endswith("/responses") and response_status != 200
             content_type = "application/json"
             if missing:
                 body = json.dumps({
                     "error": {"message": "Not Found", "type": "invalid_request_error", "code": "not_found"},
                 }).encode()
-                status = responses_status
+                status = response_status
             elif streaming and not self.path.endswith("/responses"):
                 chunk = json.dumps({
                     "id": "c1", "object": "chat.completion.chunk", "created": 0,
@@ -120,6 +121,11 @@ def missing(request, monkeypatch):
 @pytest.fixture
 def missing_404(monkeypatch):
     yield from _serve(monkeypatch, 404)
+
+
+@pytest.fixture
+def mixed_gateway(monkeypatch):
+    yield from _serve(monkeypatch, lambda path: 404 if path.startswith("/v1/") else 200)
 
 
 def test_responses_params_carry_api_base():
@@ -206,7 +212,7 @@ def test_custom_base_url_falls_back_when_responses_missing(missing, mode):
     assert result == "hello"
     assert hits[0] == "/v1/responses"
     assert "/v1/chat/completions" in hits
-    assert not llm._supports_responses_api()
+    assert llm._responses_fallback_marked(base)
     before = len(hits)
     again = _run(llm, mode)
     assert again == "hello"
@@ -317,3 +323,14 @@ def test_missing_responses_fallback_counts_each_network_attempt(missing_404, mod
     assert _run(llm, mode) == "hello"
     assert hits == ["/v1/responses", "/v1/chat/completions"]
     assert len(permits) == 2
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_per_call_route_can_use_responses_after_default_fell_back(mixed_gateway, mode):
+    default, hits = mixed_gateway
+    override = default.removesuffix("/v1") + "/modern/v1"
+    llm = LLM(model="gpt-4o-mini", base_url=default, api_key="x")
+    assert _run(llm, mode) == "hello"
+    json_result = _run(llm, mode, base_url=override)
+    assert json_result == "hello"
+    assert hits == ["/v1/responses", "/v1/chat/completions", "/modern/v1/responses"]

@@ -3952,7 +3952,7 @@ Respond with ONLY a valid JSON tool call in this format:
                     # ── Responses API path ──────────────────────────────────
                     # OpenAI models use the Responses API which returns text
                     # and tool calls as separate output items — no content:null.
-                    if self._supports_responses_api():
+                    if self._should_use_responses_api(kwargs):
                         # A refusal belongs to one provider response. If that
                         # response also requested tools, classify the follow-up
                         # independently without clearing stronger loop outcomes.
@@ -5523,7 +5523,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # Responses API models stream over the Responses API, as
                     # get_response() does (F-05). Tool turns keep the Chat
                     # Completions stream below, which runs the tool loop.
-                    if self._supports_responses_api() and not formatted_tools:
+                    if self._should_use_responses_api(kwargs) and not formatted_tools:
                         responses_params = self._build_responses_params(
                             messages=messages,
                             temperature=temperature,
@@ -6469,7 +6469,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 ollama_tool_result_mapping: Dict[str, Any] = {}
                 
                 # ── Responses API path (async) ──────────────────────────
-                if self._supports_responses_api():
+                if self._should_use_responses_api(kwargs):
                     if iteration_count > 0 and self._last_stop_reason == "refused":
                         self._last_stop_reason = "completed"
                     responses_params = self._build_responses_params(
@@ -8115,11 +8115,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             return False
         if self._is_anthropic_model():
             return False
-        # This endpoint already answered /responses with 404 or 405. Keep using
-        # Chat Completions for the rest of the instance's life.
-        if self._responses_fallback_marked(self._responses_target_url()):
-            return False
-
         # Explicit prefix check for OpenAI & Azure OpenAI
         # Note: Azure models often start with the deployment name, but LiteLLM
         # normalises them to "azure/<model>" – the prefixes below handle both.
@@ -8145,6 +8140,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     return True
 
         return False
+
+    def _should_use_responses_api(self, provider_overrides: Dict[str, Any]) -> bool:
+        """Select the API for this request's effective route."""
+        return self._supports_responses_api() and not self._responses_fallback_marked(
+            self._responses_target_url(provider_overrides)
+        )
 
     def _responses_endpoint_key(self, url: Optional[str]) -> str:
         """Distinguish API routes on the same gateway and normalize default ports."""
