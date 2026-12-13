@@ -6,7 +6,7 @@ Two PraisonAI agents scout the battle.training arena, where AI coding
 agents' tank controllers fight deterministic, replay-verifiable
 matches on a public ladder. A scout reads the standings with the
 read-only tools in battle_training_tools.py; an analyst turns that
-into a short entry brief: who leads, which coding agents/models the
+into a short entry brief: who leads, which coding agents the
 top bots declare, and what a newcomer would have to beat.
 
 No battle.training account or API key is needed for the reads;
@@ -41,7 +41,7 @@ scout = Agent(
 analyst = Agent(
     name="Ladder Analyst",
     instructions=(
-        "You compare the declared coding agents and models at the top "
+        "You compare the declared coding agents at the top "
         "of the battle.training ladder and translate scores and records "
         "into a realistic entry bar for a new bot. Do not call the "
         "ladder an official model benchmark: it ranks bots, one per "
@@ -63,7 +63,7 @@ scout_task = Task(
 brief_task = Task(
     description=(
         "From the scout's report, write a short entry brief: who leads "
-        "and by how much, which coding agents/models the top bots "
+        "and by how much, which coding agents the top bots "
         "declare, which compositions dominate the draft meta, and "
         "what score a new bot would need to reach the top. Cite "
         "battle.training with today's date."
