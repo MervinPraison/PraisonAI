@@ -5,8 +5,16 @@ values, and caller-supplied variables must win over built-in providers.
 """
 from unittest.mock import MagicMock
 
+import pytest
+
 from praisonaiagents.conditions.evaluator import evaluate_condition
 from praisonaiagents.utils.variables import substitute_variables
+
+
+@pytest.fixture(autouse=True)
+def isolate_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
 
 
 class TestOperatorComesFromTemplate:
@@ -31,6 +39,19 @@ class TestOperatorComesFromTemplate:
 
     def test_literal_and_in_string_equality_is_not_compound(self):
         assert evaluate_condition("{{s}} == salt and pepper", {"s": "salt and pepper"}) is True
+
+
+    @pytest.mark.parametrize(
+        "condition, value",
+        [
+            ("{{s}} == a >= b", "a >= b"),
+            ("{{s}} == apples and price > 5", "apples and price > 5"),
+            ("{{s}} contains a > b", "value a > b recorded"),
+            ("{{s}} contains checked in today", "agent checked in today"),
+        ],
+    )
+    def test_literal_operators_after_the_delimiter(self, condition, value):
+        assert evaluate_condition(condition, {"s": value}) is True
 
 
 class TestTruthyAndCompound:

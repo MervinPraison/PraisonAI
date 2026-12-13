@@ -7,6 +7,7 @@ AgentFlow (string-based conditions) and AgentTeam (dict-based routing).
 The implementation is extracted from workflows.py _evaluate_condition()
 to enable DRY condition handling across the codebase.
 """
+import operator
 import re
 from praisonaiagents._logging import get_logger
 from typing import Dict, Any, List, Optional
@@ -165,53 +166,36 @@ def evaluate_condition(
         # containing " in " or "==") can never be taken as the operator.
         masked = _PLACEHOLDER.sub(lambda m: "\0" * len(m.group(0)), condition)
 
-        for op in _COMPARISON_OPS:
-            idx = masked.find(op)
-            if idx == -1:
-                continue
-            if sum(
-                any(o in part for o in _COMPARISON_OPS)
-                for part in _COMPOUND.split(masked)
-            ) > 1:
-                logger.warning(
-                    "Compound conditions ('and'/'or') are not supported: %r", condition
-                )
-                return False
-            left = _resolve_operand(condition[:idx], variables, previous_output)
-            right = _resolve_operand(condition[idx + len(op):], variables, previous_output)
-            # A missing operand fails safe instead of comparing against "".
-            if not left or not right:
-                return False
-            if _NUMBER.match(left) and _NUMBER.match(right):
-                lnum, rnum = float(left), float(right)
-                return {
-                    '>=': lnum >= rnum, '<=': lnum <= rnum, '==': lnum == rnum,
-                    '!=': lnum != rnum, '>': lnum > rnum, '<': lnum < rnum,
-                }[op]
-            if op == '==':
-                return left == right
-            if op == '!=':
-                return left != right
-            # Relational operator on non-numeric operands.
-            return False
+        match = _OPERATOR.search(masked)
+        if not match:
+            value = _resolve_operand(condition, variables, previous_output)
+            if _NUMBER.fullmatch(value):
+                return float(value) != 0
+            return bool(value) and value.lower() != 'false'
 
-        # "status contains success" (haystack first) / "error in message" (needle first)
-        for op, haystack_first in ((' contains ', True), (' in ', False)):
-            idx = masked.find(op)
-            if idx == -1:
-                continue
-            left = _resolve_operand(condition[:idx], variables, previous_output)
-            right = _resolve_operand(condition[idx + len(op):], variables, previous_output)
-            haystack, needle = (left, right) if haystack_first else (right, left)
-            return needle.lower() in haystack.lower()
+        op = match.group()
+        left = _resolve_operand(condition[:match.start()], variables, previous_output)
+        right = _resolve_operand(condition[match.end():], variables, previous_output)
+        if op == ' contains ':
+            return right.lower() in left.lower()
+        if op == ' in ':
+            return left.lower() in right.lower()
 
-        # Truthy check: "", "false" and numeric zero are falsy.
-        value = _resolve_operand(condition, variables, previous_output)
-        if value.lower() == 'false':
+        if not left or not right:
             return False
-        if _NUMBER.match(value):
-            return float(value) != 0
-        return bool(value)
+        if _NUMBER.fullmatch(left) and _NUMBER.fullmatch(right):
+            return _COMPARISONS[op](float(left), float(right))
+        if op in ('==', '!='):
+            return _COMPARISONS[op](left, right)
+
+        # Numeric comparisons cannot have prose as an operand. Warn when
+        # the template appears to contain a second comparison, while
+        # preserving literal text on the right of equality and membership.
+        if any(_OPERATOR.search(part) for part in _COMPOUND.split(masked[match.end():])[1:]):
+            logger.warning(
+                "Compound conditions ('and'/'or') are not supported: %r", condition
+            )
+        return False
 
     except Exception as e:
         logger.warning(f"Condition evaluation failed for '{condition}': {e}")
@@ -222,8 +206,17 @@ _PLACEHOLDER = re.compile(r'\{\{([^}]+)\}\}')
 # Operands may carry an exponent because str(float) writes very small or
 # large values that way (0.00003 -> "3e-05").
 _NUMBER = re.compile(r'^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$')
-# Two-character operators first so ">=" is not read as ">".
-_COMPARISON_OPS = ('>=', '<=', '==', '!=', '>', '<')
+# Select the first operator by position. At that position prefer the
+# two-character comparison tokens over their one-character prefixes.
+_OPERATOR = re.compile(r' contains | in |>=|<=|==|!=|>|<')
+_COMPARISONS = {
+    '>=': operator.ge,
+    '<=': operator.le,
+    '==': operator.eq,
+    '!=': operator.ne,
+    '>': operator.gt,
+    '<': operator.lt,
+}
 _COMPOUND = re.compile(r'\s(?:and|or)\s', re.IGNORECASE)
 
 
