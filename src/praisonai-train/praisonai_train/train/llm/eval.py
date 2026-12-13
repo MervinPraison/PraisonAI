@@ -112,17 +112,28 @@ def read_rows(name, *, data_files=None, split="train", fmt=None, limit=None):
     """Rows of a local JSON / JSONL file (read directly) or anything
     `datasets.load_dataset` takes (hub name, csv, parquet...). Cap Python rows when requested."""
     import os
-    from itertools import islice
+    from itertools import chain, islice
 
     local = data_files is None and os.path.isfile(str(name))
     ext = str(name).rsplit(".", 1)[-1].lower() if local else ""
     if local and ext in ("jsonl", "json") and fmt in (None, "json"):
         with open(name, encoding="utf-8") as fh:
+            if ext == "jsonl":
+                if limit == 0:
+                    return []
+                lines = (line for line in fh if line.strip())
+                first = next(lines, None)
+                if first is None:
+                    return []
+                if first.lstrip().startswith("["):
+                    # Keep supporting a JSON array saved with a .jsonl suffix.
+                    return list(islice(json.loads(first + fh.read()), limit))
+                return [json.loads(line) for line in islice(chain((first,), lines), limit)]
             text = fh.read()
         stripped = text.lstrip()
         if stripped.startswith("["):
             return list(islice(json.loads(text), limit))
-        if ext == "json" and stripped.startswith("{"):
+        if stripped.startswith("{"):
             try:
                 body = json.loads(text)
             except ValueError:
