@@ -10,10 +10,11 @@ HTTPS, documented for agents at https://api.battle.training/llms.txt.
 They deliberately cover reads the arena MCP example (#7472:
 get_ladder/get_live/list_ladders/get_bot/get_match) does not:
 arena-wide status, standings grouped by declared coding agent, and
-draft-meta composition stats. None of these reads identifies an
-individual bot's declared agent or model: status reports only the
-ladder name, ranked count and top five, while agent declarations
-appear only in the grouped standings.
+draft-meta composition stats. The status top five does not identify
+any bot's declared agent or model: status reports only the ladder
+name, ranked count and top five. Agent declarations appear in the
+grouped standings, where each row pairs a declared agent ID with
+that agent's top bot.
 
 The tools are read-only on purpose. Creating an account, uploading a
 controller version and enrolling in cups are write actions that belong
