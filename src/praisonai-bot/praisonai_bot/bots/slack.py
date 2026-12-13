@@ -863,7 +863,8 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                         await self._ack.done(ack_ctx, react_fn=_slack_react, unreact_fn=_slack_unreact)
                 except Exception as e:
                     logger.error(f"Agent error: {e}")
-                    await say(text=failure_reply_text(e), thread_ts=event.get("ts"))
+                    if not bot_author:
+                        await say(text=failure_reply_text(e), thread_ts=event.get("ts"))
         
         @self._app.event("app_mention")
         async def handle_mention(event, say):
@@ -974,7 +975,8 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                     )
                 except Exception as e:
                     logger.error(f"Agent error: {e}")
-                    await say(text=failure_reply_text(e), thread_ts=event.get("ts"))
+                    if not bot_author:
+                        await say(text=failure_reply_text(e), thread_ts=event.get("ts"))
         
         for command, handler in self._command_handlers.items():
             @self._app.command(f"/{command}")
