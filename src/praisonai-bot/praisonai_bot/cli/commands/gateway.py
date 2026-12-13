@@ -2352,7 +2352,7 @@ approvals_app = typer.Typer(
 )
 app.add_typer(approvals_app, name="approvals")
 
-_HOST_OPT = typer.Option("127.0.0.1", "--host", help="Gateway host")
+_HOST_OPT = typer.Option("127.0.0.1", "--host", help="Gateway host (token sent only to loopback)")
 _PORT_OPT = typer.Option(None, "--port", help="Gateway port (default: GATEWAY_PORT or 8765)")
 
 
@@ -2397,6 +2397,8 @@ def _approval_request(host: str, port: Optional[int], path: str, payload: Option
         detail = body.get("error") if isinstance(body, dict) else None
         suffix = f": {json.dumps(detail)}" if isinstance(detail, str) and detail else ""
         print(f"Gateway refused the request (HTTP {status}){suffix}")
+        if status in (401, 403) and host not in _LOOPBACK_HOSTS:
+            print("Run the command on the gateway host to use its loopback credentials.")
         raise typer.Exit(1)
     if not isinstance(body, dict):
         print("Gateway returned an invalid approval response.")
@@ -2425,10 +2427,10 @@ def gateway_approvals_list(
         print("No pending approvals.")
     for item in pending:
         print(
-            f"{item.get('request_id', ''):<14} {item.get('tool_name', ''):<20} "
-            f"agent={item.get('agent_name') or '—'} "
-            f"risk={item.get('risk_level') or '—'} "
-            f"age={item.get('age_seconds', 0)}s"
+            f"{item.get('request_id', '')!a:<14} {item.get('tool_name', '')!a:<20} "
+            f"agent={item.get('agent_name') or '-'!a} "
+            f"risk={item.get('risk_level') or '-'!a} "
+            f"age={item.get('age_seconds', 0)!a}s"
         )
         print(f"  Arguments: {json.dumps(item.get('arguments', {}))}")
 

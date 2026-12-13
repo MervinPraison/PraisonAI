@@ -86,8 +86,11 @@ def test_unknown_request_exits_nonzero(gateway):
 
 
 def test_token_not_sent_to_non_loopback_host(gateway):
-    CliRunner().invoke(gw.app, ["approvals", "list", "--host", "gateway.example"])
+    gateway.response = 401, {"error": "Authentication required"}
+    result = CliRunner().invoke(gw.app, ["approvals", "list", "--host", "gateway.example"])
     assert "Authorization" not in gateway.calls[0][3]
+    assert result.exit_code == 1
+    assert "Run the command on the gateway host" in result.output
 
 
 def test_ipv6_loopback_with_explicit_port(gateway):
