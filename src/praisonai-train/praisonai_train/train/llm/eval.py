@@ -128,7 +128,8 @@ def read_rows(name, *, data_files=None, split="train", fmt=None, limit=None):
             except ValueError:
                 body = None   # not one object: JSON Lines in a .json file
             if isinstance(body, dict):
-                return list(islice(body.get("data", [body]), limit))
+                data = body.get("data")
+                return list(islice(data if isinstance(data, list) else [body], limit))
         lines = (line for line in text.splitlines() if line.strip())
         return [json.loads(line) for line in islice(lines, limit)]
     try:

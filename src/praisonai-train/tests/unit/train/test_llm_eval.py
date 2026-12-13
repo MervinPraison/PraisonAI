@@ -137,6 +137,22 @@ def test_read_rows_json_list_and_jsonl(tmp_path):
         assert ev.read_rows(str(tmp_path / name)) == [{"x": 1}, {"x": 2}]
 
 
+@pytest.mark.parametrize("data", [{"id": 1}, "context", None])
+def test_single_json_record_can_contain_a_data_field(tmp_path, data):
+    row = {"instruction": "Describe the data", "output": "answer", "data": data}
+    path = tmp_path / "record.json"
+    path.write_text(json.dumps(row))
+
+    assert ev.read_rows(path) == [row]
+
+
+def test_json_data_list_wrapper_is_preserved(tmp_path):
+    path = tmp_path / "wrapped.json"
+    path.write_text(json.dumps({"data": [{"x": 1}, {"x": 2}], "source": "fixture"}))
+
+    assert ev.read_rows(path, limit=1) == [{"x": 1}]
+
+
 # --- running and reporting ----------------------------------------------------
 def test_evaluate_with_a_fake_generator_and_errors():
     examples = [{"messages": [{"role": "user", "content": "q"}], "reference": "yes"},
