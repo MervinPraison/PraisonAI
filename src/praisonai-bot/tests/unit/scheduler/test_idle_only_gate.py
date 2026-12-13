@@ -170,7 +170,7 @@ def test_activity_is_specific_to_the_target_session():
     session = GatewaySession("live", "a")
     gateway._sessions["live"] = session
     assert not is_session_idle(make_job(), gateway)
-    session._last_activity -= 120
+    session._created_at -= 120
     assert is_session_idle(make_job(), gateway)
     session._inbox.put_nowait("waiting")
     assert not is_session_idle(make_job(), gateway)
@@ -193,7 +193,7 @@ async def test_delivery_keeps_channel_address_and_does_not_mark_gateway_active(m
 
     gateway = WebSocketGateway()
     gateway._sessions["live"] = session = GatewaySession("live", "a")
-    session._last_activity -= 120
+    session._created_at -= 120
     before = session.last_activity
     deliver = AsyncMock(return_value=True)
     monkeypatch.setattr(WebSocketGateway, "delivery_router", property(lambda self: Mock(deliver=deliver)))
@@ -205,3 +205,21 @@ async def test_delivery_keeps_channel_address_and_does_not_mark_gateway_active(m
         assert await gateway._deliver_scheduled_result(job.delivery, message)
         assert session.last_activity == before
     assert [call.args[0] for call in deliver.await_args_list] == ["telegram:1", "telegram:1"]
+
+
+@pytest.mark.asyncio
+async def test_gateway_heartbeat_refreshes_connection_without_delaying_digest():
+    from praisonai_bot.gateway.server import GatewayMessage, GatewaySession, WebSocketGateway
+
+    gateway = WebSocketGateway()
+    gateway._sessions["live"] = session = GatewaySession("live", "a")
+    gateway._client_sessions["test-client"] = "live"
+    timestamp = session.created_at - 120
+    session.add_message(GatewayMessage("previous turn", "test-client", "live", timestamp=timestamp))
+
+    await gateway._handle_client_message("test-client", {"type": "pong"})
+
+    assert session.last_activity > timestamp + 60
+    assert gateway.seconds_since_activity("live") >= 120
+    session.add_message(GatewayMessage("new question", "test-client", "live"))
+    assert gateway.seconds_since_activity("live") < 60

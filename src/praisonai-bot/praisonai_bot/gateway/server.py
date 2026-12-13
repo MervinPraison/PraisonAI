@@ -8890,9 +8890,15 @@ class WebSocketGateway:
         ))
 
     def seconds_since_activity(self, session_id: str) -> Optional[float]:
-        """Return seconds since the last activity, or None for an unknown session."""
+        """Return seconds since the target's last conversation message."""
         session = self._sessions.get(session_id)
-        return max(0.0, time.time() - session.last_activity) if session else None
+        if session is None:
+            return None
+        # The connection clock also advances on PING/PONG and metadata updates.
+        # Use message timestamps so a healthy connection can still be idle.
+        messages = session.get_messages(limit=1)
+        last_message = messages[0].timestamp if messages else session.created_at
+        return max(0.0, time.time() - last_message)
 
     def _start_scheduler_tick(self, interval: float = 15.0) -> None:
         """Start a background task that polls the scheduler for due jobs.
