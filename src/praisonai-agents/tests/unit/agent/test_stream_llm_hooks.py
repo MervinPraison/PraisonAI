@@ -119,6 +119,7 @@ def _text_response(*chunks, usage=None):
 ], ids=["iter_stream", "start_stream"])
 def test_streamed_turn_fires_before_and_after_llm_once(tmp_path, monkeypatch, run):
     agent, client = _agent(tmp_path, monkeypatch, [_text_response("hello", usage=(3, 4))])
+    monkeypatch.setattr("time.perf_counter", lambda: 1000.0)
     seen = []
     before_id = _record(agent, HookEvent.BEFORE_LLM, seen)
     after_id = _record(agent, HookEvent.AFTER_LLM, seen)
@@ -134,7 +135,7 @@ def test_streamed_turn_fires_before_and_after_llm_once(tmp_path, monkeypatch, ru
     assert after.messages is before.messages or after.messages == before.messages
     assert after.response == "hello"
     assert after.tokens_used == 7
-    assert 0 <= after.latency_ms < 5000
+    assert after.latency_ms == 0
     assert len(client.completions.calls) == 1
 
 
