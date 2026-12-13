@@ -201,6 +201,11 @@ _handoff_chain_var: "contextvars.ContextVar[Optional[List[str]]]" = contextvars.
     "handoff_chain", default=None
 )
 
+# Targets (by id) already running a sync handoff in this context.
+_handoff_targets_var: "contextvars.ContextVar[frozenset]" = contextvars.ContextVar(
+    "handoff_targets", default=frozenset()
+)
+
 def _get_handoff_chain() -> List[str]:
     """Get current handoff chain for this task/thread."""
     chain = _handoff_chain_var.get()
@@ -467,6 +472,11 @@ class Handoff:
         # running loop on first use.
         self._semaphore: Optional[asyncio.Semaphore] = None
         self._semaphore_loop: Optional[asyncio.AbstractEventLoop] = None
+        # Same limit for the sync paths (handoff_to() and the handoff tool).
+        self._sync_semaphore: Optional[threading.Semaphore] = (
+            threading.Semaphore(self.config.max_concurrent)
+            if self.config.max_concurrent > 0 else None
+        )
 
     def _get_semaphore(self) -> Optional[asyncio.Semaphore]:
         """Return this handoff's async semaphore, bound to the current loop.
@@ -673,9 +683,78 @@ class Handoff:
             target_model_ref,
             _get_handoff_depth(),
         )
-        with self._seed_target_history(prior_messages):
-            response = self.agent.chat(prompt, tools=effective_tools)
-            return self._raise_if_target_failed(response)
+        abandoned = threading.Event()
+
+        def _call():
+            with self._seed_target_history(prior_messages):
+                # The caller may have timed out while we waited for the lock.
+                if abandoned.is_set():
+                    return None
+                response = self.agent.chat(prompt, tools=effective_tools)
+                return self._raise_if_target_failed(response)
+
+        return self._run_with_limits(source_agent, _call, abandoned)
+
+    def _run_with_limits(
+        self,
+        source_agent: 'Agent',
+        call: Callable[[], Any],
+        abandoned: threading.Event,
+    ) -> Any:
+        """Apply ``max_concurrent`` and ``timeout_seconds`` to a sync handoff.
+
+        With a timeout, ``call`` runs on a daemon thread carrying a copy of the
+        caller's context (so the handoff chain is preserved). Python threads
+        cannot be killed: a timed-out target keeps running in the background and
+        holds its concurrency slot and history lock until it returns.
+        """
+        # A nested handoff to the same target re-enters its own history lock,
+        # which only works on the same thread. The outer handoff's limits apply.
+        targets = _handoff_targets_var.get()
+        if id(self.agent) in targets:
+            return call()
+
+        def _limited():
+            token = _handoff_targets_var.set(targets | {id(self.agent)})
+            try:
+                if self._sync_semaphore is None:
+                    return call()
+                with self._sync_semaphore:
+                    return None if abandoned.is_set() else call()
+            finally:
+                _handoff_targets_var.reset(token)
+
+        timeout = self.config.timeout_seconds
+        if not timeout or timeout <= 0:
+            return _limited()
+
+        outcome: Dict[str, Any] = {}
+        ctx = contextvars.copy_context()
+
+        def _worker():
+            try:
+                outcome["response"] = ctx.run(_limited)
+            except BaseException as e:  # re-raised on the caller's thread
+                outcome["error"] = e
+
+        worker = threading.Thread(
+            target=_worker, name=f"handoff-{self.agent.name}", daemon=True
+        )
+        worker.start()
+        worker.join(min(timeout, threading.TIMEOUT_MAX))
+        if worker.is_alive():
+            abandoned.set()
+            source_name = getattr(source_agent, "name", "unknown")
+            raise HandoffTimeoutError(
+                f"Handoff to {self.agent.name} timed out after {timeout}s",
+                timeout_seconds=timeout,
+                source_agent=source_name,
+                target_agent=self.agent.name,
+                agent_id=source_name,
+            )
+        if "error" in outcome:
+            raise outcome["error"]
+        return outcome["response"]
 
     def _raise_if_target_failed(self, response: Any) -> Any:
         """Re-raise the target's failed turn so every caller reports failure.
