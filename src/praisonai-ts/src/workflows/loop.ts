@@ -132,50 +132,21 @@ export class Loop<TStep = any, TItem = any, TOutput = string> {
             throw new Error('CSV loading requires Node.js fs module');
         }
 
-        const content = fs.readFileSync(filePath, 'utf-8');
-        const lines = content.split('\n').filter(line => line.trim());
+        const { parseCsv } = await import('../agent/engine/task-input-file');
+        const records = parseCsv(fs.readFileSync(filePath, 'utf-8'), {
+            escapeBackslash: false,
+            skipWhitespaceRecords: true,
+        });
+        if (records.length === 0) return [];
 
-        if (lines.length === 0) {
-            return [];
-        }
-
-        // Parse CSV (simple implementation - handles basic cases)
-        const headers = this.parseCsvLine(lines[0]);
-        const items: TItem[] = [];
-
-        for (let i = 1; i < lines.length; i++) {
-            const values = this.parseCsvLine(lines[i]);
+        const headers = records[0].map(value => value.trim());
+        return records.slice(1).map(values => {
             const item: Record<string, string> = {};
             headers.forEach((header, idx) => {
-                item[header] = values[idx] ?? '';
+                item[header] = values[idx]?.trim() ?? '';
             });
-            items.push(item as TItem);
-        }
-
-        return items;
-    }
-
-    /**
-     * Parse a single CSV line
-     */
-    private parseCsvLine(line: string): string[] {
-        const values: string[] = [];
-        let current = '';
-        let inQuotes = false;
-
-        for (const char of line) {
-            if (char === '"') {
-                inQuotes = !inQuotes;
-            } else if (char === ',' && !inQuotes) {
-                values.push(current.trim());
-                current = '';
-            } else {
-                current += char;
-            }
-        }
-        values.push(current.trim());
-
-        return values;
+            return item as TItem;
+        });
     }
 
     /**
