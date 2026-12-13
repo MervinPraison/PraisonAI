@@ -86,12 +86,24 @@ def schedule_job_from_config(job_key: str, spec: Dict[str, Any]):
             )
         return None
 
+    delivery = _target("deliver")
+    failure_delivery = _target("failure_deliver")
     # Leave the default constructor compatible with older core releases.
     idle_options = {}
     if any(key in spec for key in ("idle_only", "idle_threshold_seconds", "session_target")):
         from ..bots._config_schema import ScheduleConfigSchema
 
-        validated = ScheduleConfigSchema(**spec)
+        # Validate after the existing loader's interval and channel-ID coercions.
+        normalized = {
+            **spec,
+            "agent": spec.get("agent") or "",
+            "prompt": spec.get("prompt") or "",
+            "deliver": delivery.to_dict() if delivery else None,
+            "failure_deliver": failure_delivery.to_dict() if failure_delivery else None,
+        }
+        if spec.get("every") is not None:
+            normalized["every"] = str(spec["every"])
+        validated = ScheduleConfigSchema(**normalized)
         if validated.idle_only:
             if not hasattr(ScheduleJob, "idle_only"):
                 raise ValueError("idle_only requires a newer praisonaiagents package")
@@ -107,8 +119,8 @@ def schedule_job_from_config(job_key: str, spec: Dict[str, Any]):
         message=spec.get("prompt", ""),
         agent_id=spec.get("agent") or None,
         session_target=spec.get("session_target", "isolated"),
-        delivery=_target("deliver"),
-        failure_delivery=_target("failure_deliver"),
+        delivery=delivery,
+        failure_delivery=failure_delivery,
         pre_run=spec.get("pre_run"),
         enabled=spec.get("enabled", True),
         **idle_options,

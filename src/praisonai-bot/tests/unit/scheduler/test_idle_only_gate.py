@@ -4,8 +4,6 @@ from unittest.mock import Mock
 
 import pytest
 
-from praisonaiagents import Agent
-from praisonaiagents.model_harness.scripted import ScriptedModel
 from praisonaiagents.scheduler.models import DeliveryTarget, ScheduleJob
 from praisonai_bot.scheduler.executor import ScheduledAgentExecutor
 
@@ -42,8 +40,10 @@ def isolated_project(monkeypatch, tmp_path):
 @pytest.fixture
 def run():
     async def _run(job, probe):
-        model = ScriptedModel(["digest ready"])
-        agent = Agent(instructions="Summarise", output="silent", rules=False, model=model)
+        # Exercise scheduling and delivery without creating a provider client.
+        agent = Mock(spec=["chat", "tools"])
+        agent.chat.return_value = "digest ready"
+        agent.tools = []
         delivered = []
         runner = Mock(spec=["mark_run"])
         executor = ScheduledAgentExecutor(
@@ -53,7 +53,7 @@ def run():
             session_activity=probe,
         )
         result = await executor._execute_one(job)
-        return result, model, delivered, runner
+        return result, agent, delivered, runner
 
     return _run
 
@@ -61,11 +61,11 @@ def run():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("probe", [Probe(busy=True), Probe(gap=10.0)])
 async def test_active_session_skips_without_a_model_turn(run, probe):
-    result, model, delivered, runner = await run(make_job(), probe)
+    result, agent, delivered, runner = await run(make_job(), probe)
 
     assert result.status == "skipped"
     assert result.error == "session_active"
-    assert model.request_count == 0
+    assert agent.chat.call_count == 0
     assert delivered == []
     assert runner.mark_run.call_args.kwargs["status"] == "skipped"
 
@@ -81,10 +81,10 @@ async def test_active_session_skips_without_a_model_turn(run, probe):
     (make_job(), Probe(error=RuntimeError("probe down"))),
 ])
 async def test_idle_or_unprovable_session_runs(run, job, probe):
-    result, model, delivered, _ = await run(job, probe)
+    result, agent, delivered, _ = await run(job, probe)
 
     assert result.status == "succeeded"
-    assert model.request_count == 1
+    assert agent.chat.call_count == 1
     assert delivered == (["digest ready"] if job.delivery else [])
 
 

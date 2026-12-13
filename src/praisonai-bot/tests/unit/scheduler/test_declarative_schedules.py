@@ -364,3 +364,17 @@ def test_cli_idle_schedule_uses_yaml_contract(tmp_path):
     job = schedule_job_from_config("digest", spec)
     assert (job.idle_only, job.idle_threshold_seconds) == (True, 120)
     assert (job.session_target, job.delivery.session_id) == ("main", "live")
+
+
+def test_idle_schedule_retains_legacy_numeric_interval_and_channel():
+    from praisonai_bot.scheduler.config_loader import schedule_job_from_config
+
+    job = schedule_job_from_config("digest", {
+        "every": 3600,
+        "idle_only": True,
+        "session_target": "main",
+        "deliver": {"channel": "telegram", "channel_id": 42, "session_id": "live"},
+    })
+    assert job.schedule.every_seconds == 3600
+    assert job.delivery.channel_id == "42"
+    assert job.idle_only and job.session_target == "main"
