@@ -1816,7 +1816,39 @@ class WebSocketGateway:
                 self._metrics.render_prometheus(),
                 media_type="text/plain; version=0.0.4; charset=utf-8",
             )
-        
+
+        from .rate_limiter import build_auth_rate_limiter
+        # Issue #5914: when ``push.redis`` is configured the auth limiters share
+        # buckets across replicas so limits are cluster-wide, not per-replica.
+        _auth_redis = getattr(getattr(self.config, "push", None), "redis", None)
+        # Failed operator-token attempts per source, same semantics as the
+        # pairing/approval/magic-link limiters (Issue #7574).
+        _operator_auth_rate = build_auth_rate_limiter(
+            _auth_redis, max_attempts=10, window_seconds=60
+        )
+
+        def _operator_token_check(token: str, peer_ip, headers) -> Tuple[bool, float]:
+            """Constant-time operator-token check behind the attempt lockout.
+
+            The single gate for the HTTP and WebSocket token paths. Returns
+            ``(ok, retry_after)``; ``retry_after > 0`` means the source is locked
+            out and the token was not compared. Only failures are counted. A
+            direct loopback peer (no forwarding headers) is never gated.
+            """
+            direct_local = is_loopback(peer_ip or "") and not (
+                "x-forwarded-for" in headers or "forwarded" in headers
+            )
+            key = None if direct_local else _client_subject(peer_ip, headers)
+            if key is not None:
+                retry = _operator_auth_rate.time_until_allowed("operator_token", key)
+                if retry > 0:
+                    return False, retry
+            if secrets.compare_digest(token, self.config.auth_token):
+                return True, 0.0
+            if key is not None:
+                _operator_auth_rate.allow("operator_token", key)  # record failure
+            return False, 0.0
+
         def _check_auth(request) -> Optional[JSONResponse]:
             """Validate auth token if configured. Returns error response or None.
 
@@ -1879,7 +1911,15 @@ class WebSocketGateway:
                     status_code=401,
                     headers={"WWW-Authenticate": "Bearer"},
                 )
-            if not secrets.compare_digest(token, self.config.auth_token):
+            peer_ip = request.client.host if request.client else "unknown"
+            ok, retry = _operator_token_check(token, peer_ip, request.headers)
+            if retry > 0:
+                return JSONResponse(
+                    {"error": "Too many attempts", "retry_after_seconds": round(retry)},
+                    status_code=429,
+                    headers={"Retry-After": str(max(1, int(retry)))},
+                )
+            if not ok:
                 return JSONResponse(
                     {"error": "Invalid authentication token"},
                     status_code=403,
@@ -2230,10 +2270,28 @@ class WebSocketGateway:
                     ws_token = (
                         auth_header[7:] if auth_header.startswith("Bearer ") else ""
                     ) or websocket.query_params.get("token", "")
-                    if ws_token and secrets.compare_digest(ws_token, self.config.auth_token):
-                        authenticated = True
-                        operator_token = ws_token
-                
+                    if ws_token:
+                        ok, retry = _operator_token_check(
+                            ws_token,
+                            websocket.client.host if websocket.client else "unknown",
+                            websocket.headers,
+                        )
+                        if retry > 0:
+                            await _reject_connection(
+                                websocket,
+                                close_code=4008,
+                                error=HelloError(
+                                    code=ConnectErrorCode.RATE_LIMITED,
+                                    message="Too many authentication attempts",
+                                    next_step=ConnectRecoveryStep.WAIT_THEN_RETRY,
+                                    retry_after_seconds=max(1, int(retry)),
+                                ),
+                            )
+                            return
+                        if ok:
+                            authenticated = True
+                            operator_token = ws_token
+
                 if not authenticated:
                     await _reject_connection(
                         websocket,
@@ -2326,7 +2384,6 @@ class WebSocketGateway:
         # Lazy-import approval machinery so it doesn't slow down startup
         # or fail if optional deps are missing.
         from .exec_approval import Resolution, get_exec_approval_manager
-        from .rate_limiter import build_auth_rate_limiter
         from .pairing_routes import create_pairing_routes
 
         _approval_mgr = get_exec_approval_manager()
@@ -2337,9 +2394,6 @@ class WebSocketGateway:
             await _approval_mgr.rehydrate()
         except Exception:
             logger.exception("Failed to rehydrate pending gateway approvals")
-        # Issue #5914: when ``push.redis`` is configured the auth limiters share
-        # buckets across replicas so limits are cluster-wide, not per-replica.
-        _auth_redis = getattr(getattr(self.config, "push", None), "redis", None)
         _approval_rate = build_auth_rate_limiter(
             _auth_redis, max_attempts=10, window_seconds=60
         )
