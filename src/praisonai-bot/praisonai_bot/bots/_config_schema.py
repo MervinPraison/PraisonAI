@@ -428,7 +428,10 @@ class ScheduleConfigSchema(BaseModel):
     enabled: bool = True
 
     session_target: Literal["main", "isolated"] = "isolated"
-    idle_only: bool = False
+    idle_only: bool = Field(
+        default=False,
+        description="Skip a busy session's slot and count it toward the run limit, including one-shot jobs.",
+    )
     idle_threshold_seconds: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
 
     @field_validator("idle_threshold_seconds", mode="before")

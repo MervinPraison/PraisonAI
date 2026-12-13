@@ -88,11 +88,13 @@ def schedule_job_from_config(job_key: str, spec: Dict[str, Any]):
 
     # Leave the default constructor compatible with older core releases.
     idle_options = {}
-    if "idle_only" in spec or "idle_threshold_seconds" in spec:
+    if any(key in spec for key in ("idle_only", "idle_threshold_seconds", "session_target")):
         from ..bots._config_schema import ScheduleConfigSchema
 
         validated = ScheduleConfigSchema(**spec)
         if validated.idle_only:
+            if not hasattr(ScheduleJob, "idle_only"):
+                raise ValueError("idle_only requires a newer praisonaiagents package")
             idle_options = {
                 "idle_only": True,
                 "idle_threshold_seconds": validated.idle_threshold_seconds,

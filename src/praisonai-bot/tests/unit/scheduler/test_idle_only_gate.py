@@ -33,11 +33,14 @@ def make_job(**overrides):
     return ScheduleJob(**fields)
 
 
-@pytest.fixture
-def run(monkeypatch, tmp_path):
+@pytest.fixture(autouse=True)
+def isolated_project(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
 
+
+@pytest.fixture
+def run():
     async def _run(job, probe):
         model = ScriptedModel(["digest ready"])
         agent = Agent(instructions="Summarise", output="silent", rules=False, model=model)
@@ -180,3 +183,25 @@ def test_declarative_idle_gate_requires_a_session():
     with pytest.raises(ValueError, match="deliver.session_id"):
         schedule_job_from_config("digest", dict(spec, idle_only=True))
     assert not schedule_job_from_config("digest", dict(spec, idle_only="false")).idle_only
+
+
+@pytest.mark.asyncio
+async def test_delivery_keeps_channel_address_and_does_not_mark_gateway_active(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from praisonai_bot.gateway.server import GatewaySession, WebSocketGateway
+
+    gateway = WebSocketGateway()
+    gateway._sessions["live"] = session = GatewaySession("live", "a")
+    session._last_activity -= 120
+    before = session.last_activity
+    deliver = AsyncMock(return_value=True)
+    monkeypatch.setattr(WebSocketGateway, "delivery_router", property(lambda self: Mock(deliver=deliver)))
+    monkeypatch.setattr(WebSocketGateway, "scheduled_outbox", property(lambda self: None))
+    job = make_job()
+
+    for message in ("first digest", "second digest"):
+        assert gateway.seconds_since_activity("live") >= 120
+        assert await gateway._deliver_scheduled_result(job.delivery, message)
+        assert session.last_activity == before
+    assert [call.args[0] for call in deliver.await_args_list] == ["telegram:1", "telegram:1"]

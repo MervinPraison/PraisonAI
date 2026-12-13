@@ -8890,7 +8890,7 @@ class WebSocketGateway:
         ))
 
     def seconds_since_activity(self, session_id: str) -> Optional[float]:
-        """Return the age of the live session, or None for an unknown target."""
+        """Return seconds since the last activity, or None for an unknown session."""
         session = self._sessions.get(session_id)
         return max(0.0, time.time() - session.last_activity) if session else None
 

@@ -2791,9 +2791,9 @@ def gateway_schedule_add(
     channel: Optional[str] = typer.Option(None, "--channel", help="Delivery platform, e.g. telegram"),
     channel_id: Optional[str] = typer.Option(None, "--channel-id", help="Delivery chat/channel id"),
     pre_run: Optional[str] = typer.Option(None, "--pre-run", help="Optional shell go/no-go gate"),
-    session_id: Optional[str] = typer.Option(None, "--session-id", help="Delivery session id to observe"),
+    session_id: Optional[str] = typer.Option(None, "--session-id", help="Delivery session ID used for idle checks and shared context"),
     session_target: Optional[str] = typer.Option(None, "--session-target", help="Agent context: main or isolated"),
-    idle_only: bool = typer.Option(False, "--idle-only", help="Skip a slot while the delivery session is active"),
+    idle_only: bool = typer.Option(False, "--idle-only", help="Spend the scheduled slot without running if the delivery session is active"),
     idle_threshold: Optional[float] = typer.Option(None, "--idle-threshold", min=0.0, help="Minimum idle time in seconds"),
     config: str = typer.Option("gateway.yaml", "--config", help="Path to gateway.yaml"),
 ):
