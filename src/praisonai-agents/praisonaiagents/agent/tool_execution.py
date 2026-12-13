@@ -657,11 +657,16 @@ class ToolExecutionMixin:
     @staticmethod
     def _tool_name_for_plugin_merge(tool):
         """Return the runtime name for a plugin-provided tool, if available."""
+        from ..tools.schema import python_function_tool_name
+
         if isinstance(tool, dict):
             function = tool.get("function")
             if isinstance(function, dict):
                 return function.get("name")
             return tool.get("name")
+        name = python_function_tool_name(tool)
+        if name is not None:
+            return name
         return getattr(tool, "name", None) or getattr(tool, "__name__", None)
 
     @staticmethod

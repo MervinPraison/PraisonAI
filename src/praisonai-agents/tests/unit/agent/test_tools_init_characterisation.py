@@ -14,6 +14,7 @@ import pytest
 import praisonaiagents.plugins as plugins_mod
 import praisonaiagents.plugins.manager as manager_mod
 import praisonaiagents.toolsets as toolsets_mod
+import praisonaiagents.tools.registry as registry_mod
 from praisonaiagents import Agent
 from praisonaiagents.agent.autonomy import AutonomyConfig
 from praisonaiagents.config.feature_configs import OutputConfig, ToolConfig
@@ -132,6 +133,7 @@ def _isolated(tmp_path, monkeypatch):
     monkeypatch.setattr(plugins_mod, "_enabled_plugin_names", None)
     monkeypatch.setattr(manager_mod, "_default_manager", None)
     monkeypatch.setattr(toolsets_mod, "_global_registry", toolsets_mod.ToolsetRegistry())
+    monkeypatch.setattr(registry_mod, "_global_registry", registry_mod.ToolRegistry())
     yield
     clear_config_cache()
 
@@ -304,6 +306,15 @@ def test_existing_tool_wins_name_collision_with_plugin(tool_plugin, caplog):
         agent = make(tools=[my_tool])
     assert agent.tools == [my_tool, plugin_tool]
     assert "already has a tool with that name" in caplog.text
+
+
+def test_plugin_collision_uses_advertised_function_name(tool_plugin, monkeypatch):
+    monkeypatch.setattr(plugin_my_tool, "name", "plugin_alias", raising=False)
+    agent = make(tools=[my_tool])
+    assert agent.tools == [my_tool, plugin_tool]
+    assert [schema["function"]["name"] for schema in agent._format_tools_for_completion()] == [
+        "my_tool", "plugin_tool",
+    ]
 
 
 def test_plugin_tools_appended_after_autonomy_defaults(tool_plugin):
