@@ -28,6 +28,18 @@ def my_tool(x: str) -> str:
     return x
 
 
+def test_agent_rejects_distinct_tools_with_the_same_name():
+    class Inventory:
+        def search(self, sku: str) -> str:
+            return sku
+
+    def search(query: str) -> str:
+        return query
+
+    with pytest.raises(ValueError, match="Duplicate tool name 'search'"):
+        Agent(name="a", instructions="Use tools", tools=[search, Inventory().search])
+
+
 def plugin_tool(x: str) -> str:
     """Tool contributed by a plugin."""
     return x

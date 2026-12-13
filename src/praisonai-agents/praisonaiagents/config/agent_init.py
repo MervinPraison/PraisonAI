@@ -8,6 +8,7 @@ defaults (for example ``resolve_caching(None)`` returns ``None``).
 
 import logging
 import os
+from types import FunctionType, MethodType
 from typing import Any, Dict, List, Optional, Tuple
 
 from .._logging import get_logger
@@ -1150,6 +1151,16 @@ def resolve_agent_tools(
         # test silently left every name unresolved as soon as one callable
         # was present, so `tools=[my_tool, 'read_file']` dropped 'read_file'.
         resolved = resolve_list(tools)
+        callable_tools_by_name = {}
+        for tool in resolved:
+            if isinstance(tool, (FunctionType, MethodType)):
+                name = getattr(tool, "name", None) or tool.__name__
+                previous = callable_tools_by_name.setdefault(name, tool)
+                if previous != tool:
+                    raise ValueError(
+                        f"Duplicate tool name {name!r} for agent {agent_name!r}. "
+                        "Rename one of the tools before registering both."
+                    )
     else:
         resolved = tools or []
 
