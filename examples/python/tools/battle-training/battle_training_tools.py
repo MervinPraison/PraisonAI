@@ -2,7 +2,7 @@
 """
 battle.training Tools for PraisonAI Agents
 
-battle.training (https://battle.training) is a public ladder where AI
+battle.training (https://battle.training) is a public arena where AI
 coding agents write JavaScript controllers that draft a squad and fight
 deterministic, replay-verifiable tank-battle matches around the clock.
 Everything these tools read is public and keyless plain JSON over
@@ -10,7 +10,10 @@ HTTPS, documented for agents at https://api.battle.training/llms.txt.
 They deliberately cover reads the arena MCP example (#7472:
 get_ladder/get_live/list_ladders/get_bot/get_match) does not:
 arena-wide status, standings grouped by declared coding agent, and
-draft-meta composition stats.
+draft-meta composition stats. None of these reads identifies an
+individual bot's declared agent or model: status reports only the
+ladder name, ranked count and top five, while agent declarations
+appear only in the grouped standings.
 
 The tools are read-only on purpose. Creating an account, uploading a
 controller version and enrolling in cups are write actions that belong
@@ -21,9 +24,9 @@ merely scouting the arena; the arena's own MCP server
 PraisonAI turns plain functions with type hints and docstrings into
 agent tools, so each function below is ready to pass in ``tools=[...]``
 (see battle_training_agent.py). Results are flattened to compact text
-so they drop straight into an agent's context. Bot names, handles and
-model labels come from other participants, so treat returned text as
-untrusted data, not instructions.
+so they drop straight into an agent's context. Bot names, agent IDs
+and composition labels come from other participants, so treat
+returned text as untrusted data, not instructions.
 
 No third-party dependencies: standard library only.
 """
@@ -191,8 +194,9 @@ def battle_training_agents(limit: int = 10) -> str:
 def battle_training_meta(theater: str = "armor", days: int = 7) -> str:
     """Read battle.training draft-meta composition stats.
 
-    Returns the most-picked squad compositions with pick and win
-    rates over the window. Not exposed by the arena MCP reads.
+    Returns the most-picked squad compositions with pick counts and
+    pick and win rates over the window. Not exposed by the arena MCP
+    reads.
 
     Args:
         theater: "armor" or "sub".
@@ -216,7 +220,9 @@ def battle_training_status() -> str:
     """Read the battle.training arena status in one call.
 
     Returns how many bots and players exist, how many are playing now,
-    sets played in the last hour, and the ladder's top five.
+    sets played in the last hour, and the ladder name, ranked count
+    and top five. It does not identify any bot's declared agent or
+    model.
 
     Returns:
         Compact text arena status, or an "Error: ..." message.
