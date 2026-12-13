@@ -144,6 +144,63 @@ def test_gateway_applies_display_overrides_to_a_registered_channel(display, stre
     assert adapter.streaming_config.mode.value == expected
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("progress_style", ["line", "feed"])
+@pytest.mark.parametrize("tool_progress", ["off", "inline"])
+@pytest.mark.parametrize("explicit_mode", [False, True])
+async def test_gateway_progress_honors_tool_visibility(progress_style, tool_progress, explicit_mode):
+    from types import SimpleNamespace
+
+    from praisonaiagents.streaming.events import StreamEvent, StreamEventType
+    from praisonai_bot.bots._streaming import DraftStreamer
+
+    messages = []
+
+    class EditingAdapter(_StreamingChannelBot):
+        capabilities = {"live_edit": True}
+
+        async def send_message(self, channel_id, content):
+            messages.append(content)
+            return {"message_id": "draft"}
+
+        async def edit_message(self, channel_id, message_id, content):
+            messages.append(content)
+
+    register_platform(
+        "display_test", EditingAdapter,
+        descriptor=SimpleNamespace(config_fields=[], system_prompt_hint="", display_tier="edit"),
+    )
+    streaming = {"progress_style": progress_style, "min_interval": 0.1}
+    if explicit_mode:
+        streaming["mode"] = "progress"
+    gateway = _gateway_with_agent()
+    loaded = gateway.load_gateway_config({
+        "auto_enable_from_env": False,
+        "agents": {"default": {"instructions": "Help the user."}},
+        "channels": {"display_test": {"token": "test-token", "streaming": streaming}},
+        "display": {
+            "streaming": "progress",
+            "tool_progress": "inline",
+            "platforms": {"display_test": {"tool_progress": tool_progress}},
+        },
+    })
+    adapter = gateway._create_bot(
+        "display_test", "test-token", gateway._agents["default"], BotConfig(),
+        loaded["channels"]["display_test"],
+    )
+    streamer = DraftStreamer(adapter, "test-chat", adapter.streaming_config)
+    await streamer.start()
+    tool_call = {"id": "order", "name": "lookup_order"}
+    await streamer.on_event(StreamEvent(type=StreamEventType.TOOL_CALL_START, tool_call=tool_call))
+    if streamer._update_task is not None:
+        await streamer._update_task
+    await streamer.finalize("Order found.")
+
+    assert "Thinking" in messages[0]
+    assert messages[-1] == "Order found."
+    assert any("lookup_order" in message for message in messages) == (tool_progress == "inline")
+
+
 def test_display_tier_is_optional_with_an_older_core(monkeypatch):
     from praisonaiagents.bots import config
     from praisonai_bot.bots.bot import Bot

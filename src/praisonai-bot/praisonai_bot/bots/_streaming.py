@@ -253,6 +253,7 @@ class StreamingConfig:
     stream_min_initial_chars: int = 0
     # Keep a posted preview visible at least this long before the final edit.
     stream_min_preview_dwell_ms: int = 0
+    show_tool_progress: bool = True  # Render tool activity in progress mode.
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "StreamingConfig":
@@ -295,6 +296,7 @@ class StreamingConfig:
             show_todos=data.get("show_todos") is True,
             stream_min_initial_chars=max(0, int(data.get("stream_min_initial_chars") or 0)),
             stream_min_preview_dwell_ms=max(0, int(data.get("stream_min_preview_dwell_ms") or 0)),
+            show_tool_progress=data.get("show_tool_progress", True) is True,
         )
 
 
@@ -323,8 +325,9 @@ def channel_streaming_defaults(
     *,
     display: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Fill in an omitted mode when a plugin declares a display tier."""
-    if streaming is not None and (not isinstance(streaming, dict) or "mode" in streaming):
+    """Resolve the streaming defaults for a declared display tier."""
+    options = {} if streaming is None else streaming
+    if not isinstance(options, dict) or (display is None and "mode" in options):
         return None
 
     from ._registry import get_platform_descriptor
@@ -343,7 +346,7 @@ def channel_streaming_defaults(
     mode = policy.streaming
     if mode == "off" and policy.tool_progress == "inline":
         mode = "progress"
-    return {"mode": mode, **(streaming or {})}
+    return {"mode": mode, **options, "show_tool_progress": policy.tool_progress == "inline"}
 
 
 def configure_channel_streaming(
@@ -631,6 +634,7 @@ class DraftStreamer:
         return (
             not self._status_text_only
             and self._config.mode == StreamingMode.PROGRESS
+            and self._config.show_tool_progress
             and self._config.progress_style == "feed"
         )
 
@@ -696,19 +700,9 @@ class DraftStreamer:
             self._content_buffer += event.content
             await self._schedule_update()
             
-        elif event.type == StreamEventType.DELTA_TOOL_CALL and event.tool_call:
-            tool_name = event.tool_call.get('name', 'unknown_tool')
-            if self._config.mode == StreamingMode.PROGRESS:
-                # Update current tool for progress display
-                self._current_tool = tool_name
-                if self._feed_style:
-                    self._fold_progress_event(event)
-                await self._schedule_update()
-            
-        elif event.type == StreamEventType.TOOL_CALL_START and event.tool_call:
-            tool_name = event.tool_call.get('name', 'unknown_tool')
-            if self._config.mode == StreamingMode.PROGRESS:
-                self._current_tool = tool_name
+        elif event.type in (StreamEventType.DELTA_TOOL_CALL, StreamEventType.TOOL_CALL_START) and event.tool_call:
+            if self._config.mode == StreamingMode.PROGRESS and self._config.show_tool_progress:
+                self._current_tool = event.tool_call.get("name", "unknown_tool")
                 if self._feed_style:
                     self._fold_progress_event(event)
                 await self._schedule_update()
