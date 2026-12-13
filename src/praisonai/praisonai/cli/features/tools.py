@@ -185,45 +185,63 @@ Built-in tools include: internet_search, calculator, file operations, etc.
             return {}
         
         tool_name = args[0]
-        
-        try:
-            import praisonaiagents.tools as tools_module
-            
-            if hasattr(tools_module, tool_name):
-                tool = getattr(tools_module, tool_name)
-                
-                info = {
-                    "name": tool_name,
-                    "type": type(tool).__name__,
-                    "doc": tool.__doc__ or "No documentation",
-                }
-                
-                # Get function signature if available
-                if callable(tool):
-                    import inspect
-                    try:
-                        sig = inspect.signature(tool)
-                        info["signature"] = str(sig)
-                        info["parameters"] = list(sig.parameters.keys())
-                    except (ValueError, TypeError):
-                        pass
-                
-                self.print_status(f"\n🔧 Tool: {tool_name}", "info")
-                self.print_status("-" * 40, "info")
-                for key, value in info.items():
-                    if key == "doc":
-                        self.print_status(f"\nDescription:\n{value}", "info")
-                    else:
-                        self.print_status(f"  {key}: {value}", "info")
-                
-                return info
-            else:
-                self.print_status(f"Tool '{tool_name}' not found", "error")
-                return {}
-                
-        except ImportError:
-            self.print_status("Could not load tools module", "error")
+
+        # Locate the tool through the canonical resolver chain (local →
+        # wrapper registry → built-ins → praisonai-tools → plugins), the same
+        # path `resolve`/`discover` use.
+        tool = None
+        resolver = self._get_resolver()
+        if resolver is not None:
+            try:
+                tool = resolver.resolve(tool_name)
+            except Exception:
+                tool = None
+
+        # Fall back to the praisonaiagents built-ins when the resolver is
+        # unavailable or did not find the name.
+        if tool is None:
+            try:
+                import praisonaiagents.tools as tools_module
+                tool = getattr(tools_module, tool_name, None)
+            except ImportError:
+                if resolver is None:
+                    self.print_status("Could not load tools module", "error")
+                    return {}
+
+        if tool is None:
+            self.print_status(f"Tool '{tool_name}' not found", "error")
             return {}
+
+        info = {
+            "name": tool_name,
+            "type": type(tool).__name__,
+            "doc": tool.__doc__ or "No documentation",
+        }
+        if resolver is not None:
+            from praisonai.templates._tool_sources import resolver_source_map
+            source = resolver_source_map(resolver).get(tool_name)
+            if source:
+                info["source"] = source
+
+        # Get function signature if available
+        if callable(tool):
+            import inspect
+            try:
+                sig = inspect.signature(tool)
+                info["signature"] = str(sig)
+                info["parameters"] = list(sig.parameters.keys())
+            except (ValueError, TypeError):
+                pass
+
+        self.print_status(f"\n🔧 Tool: {tool_name}", "info")
+        self.print_status("-" * 40, "info")
+        for key, value in info.items():
+            if key == "doc":
+                self.print_status(f"\nDescription:\n{value}", "info")
+            else:
+                self.print_status(f"  {key}: {value}", "info")
+
+        return info
     
     def action_search(self, args: List[str], **kwargs) -> List[str]:
         """
