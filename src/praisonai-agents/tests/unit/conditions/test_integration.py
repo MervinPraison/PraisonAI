@@ -266,6 +266,9 @@ class TestEvaluateConditionExponentFloats:
         ("{{message}} contains error", {"message": "all good in module"}, False),
         ("{{log}} contains {{word}}", {"log": "it contains a warning", "word": "warning"}, True),
         ("{{word}} in {{log}}", {"word": "logged in", "log": "user logged in"}, True),
+        ("{{sign in status}}", {"sign in status": True}, True),
+        ("{{text contains marker}}", {"text contains marker": "yes"}, True),
+        ("{{sign in status}} contains ok", {"sign in status": "all ok"}, True),
     ],
 )
 def test_text_operators_come_from_the_template_not_from_values(condition, variables, expected):

@@ -267,12 +267,20 @@ def evaluate_condition(
         # As with comparisons, the operator must come from the template, and the
         # template is split before substitution, so that a value containing
         # " in " or " contains " is never read as part of the expression.
-        if ' in ' in condition:
-            needle, haystack = (substitute(p).strip() for p in condition.split(' in ', 1))
+        # Placeholders are masked (keeping their length) while looking for the
+        # operator, so a key such as {{sign in status}} is not split either.
+        masked = re.sub(r'\{\{[^}]+\}\}', lambda m: '_' * len(m.group()), condition)
+
+        if ' in ' in masked:
+            at = masked.index(' in ')
+            needle = substitute(condition[:at]).strip()
+            haystack = substitute(condition[at + len(' in '):]).strip()
             return needle.lower() in haystack.lower()
         
-        if ' contains ' in condition:
-            haystack, needle = (substitute(p).strip() for p in condition.split(' contains ', 1))
+        if ' contains ' in masked:
+            at = masked.index(' contains ')
+            haystack = substitute(condition[:at]).strip()
+            needle = substitute(condition[at + len(' contains '):]).strip()
             return needle.lower() in haystack.lower()
         
         # Boolean check: truthy evaluation
