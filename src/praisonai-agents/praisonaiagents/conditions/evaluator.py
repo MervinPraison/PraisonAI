@@ -176,13 +176,20 @@ def evaluate_condition(
         op = match.group()
         left = _resolve_operand(condition[:match.start()], variables, previous_output)
         right = _resolve_operand(condition[match.end():], variables, previous_output)
+        # A new template operand after "and"/"or" denotes another
+        # expression. Bare text there may be part of a literal operand.
+        parts = _COMPOUND.split(masked[match.end():])[1:]
+        if any(part.lstrip().startswith("\0") and _OPERATOR.search(part) for part in parts):
+            logger.warning("Compound conditions ('and'/'or') are not supported: %r", condition)
+            return False
+
+        if not left or not right:
+            return False
         if op == ' contains ':
             return right.lower() in left.lower()
         if op == ' in ':
             return left.lower() in right.lower()
 
-        if not left or not right:
-            return False
         if _NUMBER.fullmatch(left) and _NUMBER.fullmatch(right):
             return _COMPARISONS[op](float(left), float(right))
         if op in ('==', '!='):
@@ -191,7 +198,7 @@ def evaluate_condition(
         # Numeric comparisons cannot have prose as an operand. Warn when
         # the template appears to contain a second comparison, while
         # preserving literal text on the right of equality and membership.
-        if any(_OPERATOR.search(part) for part in _COMPOUND.split(masked[match.end():])[1:]):
+        if any(_OPERATOR.search(part) for part in parts):
             logger.warning(
                 "Compound conditions ('and'/'or') are not supported: %r", condition
             )

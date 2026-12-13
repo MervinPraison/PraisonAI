@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from praisonaiagents import Task
 from praisonaiagents.conditions.evaluator import evaluate_condition
 from praisonaiagents.utils.variables import substitute_variables
 
@@ -37,6 +38,15 @@ class TestOperatorComesFromTemplate:
     def test_in_check_with_operator_inside_value(self):
         assert evaluate_condition("error in {{m}}", {"m": "a > b caused an error"}) is True
 
+    @pytest.mark.parametrize("condition", ["{{message}} contains {{term}}", "{{term}} in {{message}}"])
+    def test_membership_with_missing_operand_is_false(self, condition):
+        assert evaluate_condition(condition, {"message": "draft approved"}) is False
+
+    def test_task_when_routes_using_the_previous_step_text(self):
+        task = Task(description="Handle approval", when="{{previous_output}} contains approved")
+        assert task.evaluate_when({"previous_output": "Draft checked in and approved."}) is True
+        assert task.evaluate_when({"previous_output": "Draft checked in for review."}) is False
+
     def test_literal_and_in_string_equality_is_not_compound(self):
         assert evaluate_condition("{{s}} == salt and pepper", {"s": "salt and pepper"}) is True
 
@@ -60,12 +70,13 @@ class TestTruthyAndCompound:
         assert evaluate_condition("{{count}}", {"count": 0.0}) is False
         assert evaluate_condition("{{count}}", {"count": 3}) is True
 
-    def test_compound_condition_warns_and_fails_safe(self, monkeypatch):
+    @pytest.mark.parametrize("condition", ["{{a}} > 5 and {{b}} < 3", "{{a}} != x and {{b}} == y"])
+    def test_compound_condition_warns_and_fails_safe(self, monkeypatch, condition):
         from praisonaiagents.conditions import evaluator
 
         warned = MagicMock()
         monkeypatch.setattr(evaluator.logger, "warning", warned)
-        assert evaluate_condition("{{a}} > 5 and {{b}} < 3", {"a": 9, "b": 1}) is False
+        assert evaluate_condition(condition, {"a": 9, "b": 1}) is False
         assert warned.called and "Compound" in warned.call_args[0][0]
 
 
