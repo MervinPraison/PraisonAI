@@ -2505,11 +2505,26 @@ def gateway_pair_list(
     for item in pending:
         channel = item.get("channel_type") or item.get("channel") or "-"
         user = item.get("channel_id") or item.get("user_id") or "-"
-        code = item.get("code") or item.get("code_hash") or "-"
-        print(
-            f"{channel!a:<14} user={user!a:<20} "
-            f"code={code!a} age={item.get('age_seconds', 0)!a}s"
-        )
+        # Cross-process pending codes are rehydrated from disk as a salted hash;
+        # the raw code was never persisted. Never surface ``code_hash`` as if it
+        # were an approval code — show a marker and tell the operator to re-enter
+        # the code shown in chat instead.
+        code = item.get("code")
+        age = item.get("age_seconds", 0)
+        if code:
+            print(
+                f"{channel!a:<14} user={user!a:<20} "
+                f"code={code!a} age={age!a}s"
+            )
+        else:
+            print(
+                f"{channel!a:<14} user={user!a:<20} "
+                f"code=<unavailable> age={age!a}s"
+            )
+            print(
+                "  Code unavailable from this process; "
+                "enter the code shown in chat to approve."
+            )
 
 
 @pair_app.command("approve")

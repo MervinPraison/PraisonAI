@@ -155,6 +155,22 @@ def test_pair_list_uses_token_and_shows_pending(gateway):
     assert headers["Authorization"] == "Bearer tok-123"
 
 
+def test_pair_list_never_shows_code_hash_as_code(gateway):
+    """Cross-process pending codes carry only a hash; never print it as a code."""
+    gateway.response = 200, {"pending": [{
+        "channel_type": "telegram",
+        "channel_id": "7QX2K9MT",
+        "code": None,
+        "code_hash": "deadbeefcafebabe",
+        "age_seconds": 4,
+    }]}
+    result = CliRunner().invoke(gw.app, ["pair", "list"])
+    assert result.exit_code == 0, result.output
+    assert "deadbeefcafebabe" not in result.output
+    assert "<unavailable>" in result.output
+    assert "enter the code shown in chat" in result.output
+
+
 def test_pair_approve_and_revoke_post(gateway):
     runner = CliRunner()
     assert runner.invoke(
