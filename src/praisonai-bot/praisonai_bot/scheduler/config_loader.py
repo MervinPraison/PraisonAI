@@ -104,6 +104,7 @@ def schedule_job_from_config(job_key: str, spec: Dict[str, Any]):
         schedule=sched,
         message=spec.get("prompt", ""),
         agent_id=spec.get("agent") or None,
+        session_target=spec.get("session_target", "isolated"),
         delivery=_target("deliver"),
         failure_delivery=_target("failure_deliver"),
         pre_run=spec.get("pre_run"),

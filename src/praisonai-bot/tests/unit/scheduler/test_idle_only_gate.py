@@ -126,9 +126,10 @@ async def test_gateway_tick_observes_the_target_session(monkeypatch, tmp_path, m
     gateway._agents["agent"] = agent
     job = schedule_job_from_config("digest", {
         "every": "10s", "prompt": "news", "agent": "agent",
-        "idle_only": True, "idle_threshold_seconds": 0,
+        "session_target": "main", "idle_only": True, "idle_threshold_seconds": 0,
         "deliver": {"channel": "telegram", "channel_id": "1", "session_id": "live"},
     })
+    assert job.session_target == "main"
     job.max_runs = max_runs
     store.add(job)
     finished = asyncio.Event()

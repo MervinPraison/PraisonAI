@@ -338,3 +338,29 @@ def test_cli_schedule_remove_refuses_to_clobber_broken_config(tmp_path):
     ))
     assert code == 1
     assert config_path.read_text() == "- broken\n"
+
+
+def test_cli_idle_schedule_uses_yaml_contract(tmp_path):
+    from typer.testing import CliRunner
+
+    from praisonai_bot.cli.commands.gateway import app
+    from praisonai_bot.scheduler.config_loader import schedule_job_from_config
+
+    target = tmp_path / "gateway.yaml"
+    args = [
+        "schedule", "add", "digest", "--every", "10s", "--agent", "test",
+        "--prompt", "news", "--config", str(target), "--idle-only",
+    ]
+    runner = CliRunner()
+    result = runner.invoke(app, args)
+    assert result.exit_code != 0
+    assert not target.exists()
+    result = runner.invoke(app, args + [
+        "--channel", "telegram", "--channel-id", "42", "--session-id", "live",
+        "--session-target", "main", "--idle-threshold", "120",
+    ])
+    assert result.exit_code == 0, (result.output, result.exception)
+    spec = yaml.safe_load(target.read_text())["schedules"]["digest"]
+    job = schedule_job_from_config("digest", spec)
+    assert (job.idle_only, job.idle_threshold_seconds) == (True, 120)
+    assert (job.session_target, job.delivery.session_id) == ("main", "live")

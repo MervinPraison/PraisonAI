@@ -427,6 +427,7 @@ class ScheduleConfigSchema(BaseModel):
     pre_run: Optional[str] = None
     enabled: bool = True
 
+    session_target: Literal["main", "isolated"] = "isolated"
     idle_only: bool = False
     idle_threshold_seconds: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
 
@@ -451,6 +452,8 @@ class ScheduleConfigSchema(BaseModel):
                 "schedule accepts only one of 'cron', 'every' or 'at'; got "
                 f"{', '.join(set_triggers)}"
             )
+        if self.idle_threshold_seconds is not None and not self.idle_only:
+            raise ValueError("idle_threshold_seconds requires idle_only")
         if self.idle_only and not (self.deliver and (self.deliver.session_id or "").strip()):
             raise ValueError("idle_only requires deliver.session_id")
         return self
