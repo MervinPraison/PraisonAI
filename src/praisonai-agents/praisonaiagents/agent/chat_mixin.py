@@ -1571,6 +1571,7 @@ Your Role: {self.role}"""
             
         formatted_tools = []
         from ..tools.base import BaseTool
+        from ..tools.schema import build_tool_definition, python_function_tool_name
 
         # Provider-hosted tool specs have no local callable; the provider
         # executes them after this formatter forwards the allowlisted dict.
@@ -1626,10 +1627,8 @@ Your Role: {self.role}"""
                     logger.warning(
                         "Could not generate definition for tool: %s", tool.name
                     )
-            elif inspect.isfunction(tool) or inspect.ismethod(tool):
-                from ..tools.schema import build_tool_definition
-
-                tool_def = build_tool_definition(tool, tool.__name__)
+            elif (name := python_function_tool_name(tool)) is not None:
+                tool_def = build_tool_definition(tool, name)
                 if tool_def:
                     formatted_tools.append(tool_def)
             # Handle other callable objects

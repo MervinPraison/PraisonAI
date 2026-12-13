@@ -210,6 +210,20 @@ def test_toolsets_appended_after_tools_without_duplicates():
     assert names(agent.tools) == ["my_tool", "read_file", "internet_search", "tavily_search"]
 
 
+@pytest.mark.parametrize("as_list", [False, True])
+def test_toolsets_deduplicate_by_the_python_function_name(as_list):
+    def read_file(path: str) -> str:
+        return path
+
+    read_file.name = "custom_reader"
+    agent = make(tools=[read_file] if as_list else read_file, toolsets=["safe"])
+    assert agent.tools[0] is read_file
+    schemas = agent._format_tools_for_completion(agent.tools)
+    assert sorted(tool["function"]["name"] for tool in schemas) == [
+        "internet_search", "read_file", "tavily_search",
+    ]
+
+
 @pytest.mark.parametrize("model, first, second", [
     ("gpt-4o-mini", "edit_file", "apply_patch"),
     ("claude-sonnet-4-5", "apply_patch", "edit_file"),

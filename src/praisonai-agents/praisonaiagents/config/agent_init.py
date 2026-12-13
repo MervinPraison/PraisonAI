@@ -8,7 +8,6 @@ defaults (for example ``resolve_caching(None)`` returns ``None``).
 
 import logging
 import os
-from types import FunctionType, MethodType
 from ..errors import PraisonAIError
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -1145,6 +1144,8 @@ def resolve_agent_tools(
     already present. A ``ToolResolutionError`` propagates unchanged; other
     resolution or import failures are re-raised naming *agent_name*.
     """
+    from ..tools.schema import python_function_tool_name
+
     if callable(tools):
         # If a single function/callable is passed, wrap it in a list
         resolved = [tools]
@@ -1160,11 +1161,10 @@ def resolve_agent_tools(
         resolved = []
         callable_tools_by_name = {}
         for tool in resolve_list(tools):
-            if isinstance(tool, (FunctionType, MethodType)):
-                name = tool.__name__
-            elif isinstance(tool, BaseTool):
+            name = python_function_tool_name(tool)
+            if isinstance(tool, BaseTool):
                 name = tool.name
-            else:
+            elif name is None:
                 resolved.append(tool)
                 continue
             if name in callable_tools_by_name:
@@ -1194,7 +1194,9 @@ def resolve_agent_tools(
             # Remove duplicates with existing tools
             existing_tool_names = set()
             for tool in resolved:
-                name = getattr(tool, 'name', getattr(tool, '__name__', str(tool)))
+                name = python_function_tool_name(tool)
+                if name is None:
+                    name = getattr(tool, 'name', getattr(tool, '__name__', str(tool)))
                 existing_tool_names.add(name)
 
             unique_tool_names = [name for name in toolset_tool_names if name not in existing_tool_names]
