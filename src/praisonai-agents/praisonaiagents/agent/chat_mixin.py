@@ -7128,6 +7128,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                             tool_result, tool_call['id'],
                                             function_name=tool_call['function']['name'],
                                         )
+                                        if isinstance(tool_result, (dict, list, tuple)):
+                                            try:
+                                                tool_content = json.dumps(tool_result)
+                                            except (TypeError, ValueError):
+                                                tool_content = str(tool_result)
+                                        else:
+                                            tool_content = str(tool_result)
                                         if _pair:
                                             _tool_msg, _followup_msg = _pair
                                             self._append_to_chat_history(_tool_msg)
@@ -7136,12 +7143,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                             self._append_to_chat_history({
                                                 "role": "tool",
                                                 "tool_call_id": tool_call['id'],
-                                                "content": str(tool_result)
+                                                "content": tool_content
                                             })
                                         # Persist the tool-result turn (Issue #3089).
                                         self._persist_message(
                                             "tool",
-                                            str(tool_result),
+                                            tool_content,
                                             tool_call_id=tool_call['id'],
                                         )
                                     except ToolExecutionError:
