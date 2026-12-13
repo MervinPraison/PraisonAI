@@ -189,13 +189,8 @@ Built-in tools include: internet_search, calculator, file operations, etc.
         # Locate the tool through the canonical resolver chain (local →
         # wrapper registry → built-ins → praisonai-tools → plugins), the same
         # path `resolve`/`discover` use.
-        tool = None
         resolver = self._get_resolver()
-        if resolver is not None:
-            try:
-                tool = resolver.resolve(tool_name)
-            except Exception:
-                tool = None
+        tool = resolver.resolve(tool_name) if resolver is not None else None
 
         # Fall back to the praisonaiagents built-ins when the resolver is
         # unavailable or did not find the name.
@@ -217,12 +212,6 @@ Built-in tools include: internet_search, calculator, file operations, etc.
             "type": type(tool).__name__,
             "doc": tool.__doc__ or "No documentation",
         }
-        if resolver is not None:
-            from praisonai.templates._tool_sources import resolver_source_map
-            source = resolver_source_map(resolver).get(tool_name)
-            if source:
-                info["source"] = source
-
         # Get function signature if available
         if callable(tool):
             import inspect
