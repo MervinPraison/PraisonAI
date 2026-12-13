@@ -1350,6 +1350,63 @@ def _try_attach_runtime(
     return True
 
 
+_DAEMON_AUTOSTART_ENV = "PRAISONAI_DAEMON_AUTOSTART"
+
+
+def _maybe_autostart_runtime(output_mode: Optional[str]) -> bool:
+    """Spawn a detached loopback warm runtime so *later* runs attach warm.
+
+    Opt-in via ``PRAISONAI_DAEMON_AUTOSTART=1``: the runtime keeps the
+    environment it was started with (API keys, base URL) until it idles out,
+    so this is never the default. The current run does not wait for it and
+    stays in-process, so first-run latency is unchanged. The child binds
+    ``127.0.0.1``, is token-gated, and exits after the default idle timeout.
+    Returns True when a runtime was spawned.
+    """
+    import os
+
+    if os.environ.get(_DAEMON_AUTOSTART_ENV, "").strip().lower() not in ("1", "true", "yes", "on"):
+        return False
+    if output_mode in ("actions", "json", "stream", "stream-json"):
+        return False  # these modes never attach, so a runtime would be unused
+    try:
+        from praisonai_code.runtime import get_runtime_descriptor
+        from praisonai_code.runtime.descriptor import get_runtime_lock_path
+        from praisonaiagents.session.store import FileLock
+    except ImportError:
+        return False
+
+    import subprocess
+    import sys
+    import time
+
+    # Serialize stale-marker recovery too. The guard covers the launch, while
+    # the marker covers the child's readiness window after the guard is released.
+    marker = get_runtime_lock_path().with_name("autostart.lock")
+    try:
+        with FileLock(str(marker.with_suffix(".guard")), timeout=0):
+            if get_runtime_descriptor() is not None:
+                return False
+            if marker.exists() and time.time() - marker.stat().st_mtime <= 30:
+                return False
+            marker.touch(mode=0o600)
+            try:
+                subprocess.Popen(
+                    [sys.executable, "-m", "praisonai_code.runtime",
+                     "--host", "127.0.0.1", "--port", "0", "--origin", "auto"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            except OSError:
+                marker.unlink(missing_ok=True)
+                return False
+    except OSError:
+        return False
+    return True
+
+
 @contextmanager
 def _worktree_isolation(enabled: bool, name: str, *, keep: bool = False):
     """Run the enclosed block inside an isolated git worktree/branch.
@@ -2685,7 +2742,7 @@ def _run_prompt(
             and not durable
             and not any([
                 mcp, mcp_servers, tools, toolset, approval, approve_all_tools,
-                memory, permissions_config, fork, instructions,
+                memory, permissions_config, fork, instructions, allow_local_tools,
             ])
         )
         # Keep the two identities separate:
@@ -2706,6 +2763,10 @@ def _run_prompt(
             event_id=runtime_event_id,
         ):
             return
+        if runtime_eligible:
+            # Opt-in (PRAISONAI_DAEMON_AUTOSTART): leave a warm runtime ready
+            # for the next eligible run; this run continues in-process.
+            _maybe_autostart_runtime(output_mode)
 
         # An --image attachment is handled by the vision path in
         # handle_direct_prompt (ImageHandler); the in-process path builds a

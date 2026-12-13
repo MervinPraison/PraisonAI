@@ -87,6 +87,9 @@ class RuntimeDescriptor:
         pid: Process id of the runtime, used for liveness checks.
         version: PraisonAI version the runtime speaks (for the compat handshake).
             Empty when written by an older runtime that predates the field.
+        origin: ``"manual"`` (``praisonai daemon start``) or ``"auto"``
+            (spawned by ``run`` under ``PRAISONAI_DAEMON_AUTOSTART``). Empty
+            when written by an older runtime.
     """
 
     host: str
@@ -94,6 +97,7 @@ class RuntimeDescriptor:
     token: str
     pid: int
     version: str = ""
+    origin: str = ""
 
     @property
     def base_url(self) -> str:
@@ -149,6 +153,7 @@ class RuntimeDescriptor:
                 token=str(raw["token"]),
                 pid=int(raw.get("pid", 0)),
                 version=str(raw.get("version", "")),
+                origin=str(raw.get("origin", "")),
             )
         except (KeyError, TypeError, ValueError):
             return None
