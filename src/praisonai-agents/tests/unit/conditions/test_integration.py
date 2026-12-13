@@ -4,6 +4,7 @@ Integration tests for ConditionProtocol with AgentFlow and AgentTeam.
 These tests verify that the shared condition evaluation works correctly
 when used through the existing AgentFlow and AgentTeam APIs.
 """
+import pytest
 
 
 class TestAgentFlowConditionIntegration:
@@ -254,3 +255,23 @@ class TestEvaluateConditionExponentFloats:
 
         task = Task(description="report", when="{{p_value}} < 0.05")
         assert task.evaluate_when({"p_value": 0.00003}) is True
+
+
+@pytest.mark.parametrize(
+    "condition, variables, expected",
+    [
+        ("{{flag}}", {"flag": "made in China"}, True),
+        ("{{flag}}", {"flag": "this contains data"}, True),
+        ("{{message}} contains error", {"message": "fault in module: error"}, True),
+        ("{{message}} contains error", {"message": "all good in module"}, False),
+        ("{{log}} contains {{word}}", {"log": "it contains a warning", "word": "warning"}, True),
+        ("{{word}} in {{log}}", {"word": "logged in", "log": "user logged in"}, True),
+        ("{{sign in status}}", {"sign in status": True}, True),
+        ("{{text contains marker}}", {"text contains marker": "yes"}, True),
+        ("{{sign in status}} contains ok", {"sign in status": "all ok"}, True),
+    ],
+)
+def test_text_operators_come_from_the_template_not_from_values(condition, variables, expected):
+    from praisonaiagents.conditions.evaluator import evaluate_condition
+
+    assert evaluate_condition(condition, variables) is expected
