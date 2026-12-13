@@ -106,8 +106,8 @@ def enable_injection_defense(
     inputs through a 6-check pipeline and block critical threats.
 
     .. warning::
-        This registers on the **process-global** ``praisonaiagents.hooks``
-        registry, so the policy applies to *every* Agent in the process. In a
+        By default this registers on the **process-global**
+        ``praisonaiagents.hooks`` registry. In a
         multi-tenant host (e.g. ``praisonai serve``) do not rely on this for
         per-tenant isolation; pass ``registry=`` instead (see below).
         Remove returned hook IDs with ``registry.unregister(id)`` when
@@ -207,7 +207,8 @@ def enable_security(
         process; in a multi-tenant host (e.g. ``praisonai serve``) one tenant's
         ``extra_patterns`` would apply to all tenants. For per-tenant policy,
         build a ``HookRegistry`` per tenant, pass it here and to
-        ``Agent(hooks=HooksConfig(registry=...))``.
+        ``Agent(hooks=HooksConfig(registry=...))``. That Agent uses the
+        supplied registry in place of the process-global registry.
 
     Args:
         log_path: Audit log path (default: ~/.praisonai/audit.jsonl).
