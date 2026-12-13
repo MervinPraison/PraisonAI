@@ -273,9 +273,10 @@ def compute_metrics(predictions: Sequence[Any], references: Sequence[Any], *,
     per_cer: List[float] = []
     for p, r in zip(predictions, references):
         ps, rs = _text(p).strip(), _text(r).strip()
-        dist += edit_distance(ps, rs)
+        edits = edit_distance(ps, rs)
+        dist += edits
         ref_chars += len(rs)
-        per_cer.append(char_error_rate(ps, rs))
+        per_cer.append(edits / len(rs) if rs else float(bool(ps)))
     out.update(
         exact_match=_ratio(em, n),
         normalized_exact_match=_ratio(nem, n),
