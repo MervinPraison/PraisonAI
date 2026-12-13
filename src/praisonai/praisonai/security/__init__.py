@@ -100,7 +100,7 @@ def enable_injection_defense(
     registry: Optional["HookRegistry"] = None,
 ) -> Dict[str, str]:
     """
-    Enable prompt injection defense globally for all agents.
+    Enable prompt injection defense on the selected hook registry.
 
     Registers hooks on BEFORE_TOOL and BEFORE_AGENT events that scan
     inputs through a 6-check pipeline and block critical threats.
@@ -109,9 +109,9 @@ def enable_injection_defense(
         This registers on the **process-global** ``praisonaiagents.hooks``
         registry, so the policy applies to *every* Agent in the process. In a
         multi-tenant host (e.g. ``praisonai serve``) do not rely on this for
-        per-tenant isolation; pass ``registry=`` instead (see below). To tear
-        down later, keep the returned hook IDs and remove them via
-        ``praisonaiagents.hooks.remove_hook``.
+        per-tenant isolation; pass ``registry=`` instead (see below).
+        Remove returned hook IDs with ``registry.unregister(id)`` when
+        scoped, or ``praisonaiagents.hooks.remove_hook(id)`` when global.
 
     Args:
         extra_patterns: Additional regex patterns to detect (appended to defaults).
@@ -159,14 +159,14 @@ def enable_audit_log(
     registry: Optional["HookRegistry"] = None,
 ) -> str:
     """
-    Enable an append-only JSONL audit log for all agent tool calls.
+    Enable an append-only JSONL audit log on the selected hook registry.
 
     .. warning::
         By default this registers on the **process-global**
         ``praisonaiagents.hooks`` registry; the audit sink applies to every
         Agent in the process. Pass ``registry=`` to scope it to specific agents.
-        Keep the returned hook ID and remove it via
-        ``praisonaiagents.hooks.remove_hook`` to disable it later.
+        Remove the returned hook ID with ``registry.unregister(id)`` when
+        scoped, or ``praisonaiagents.hooks.remove_hook(id)`` when global.
 
     Args:
         log_path: Path to the audit log file.
@@ -217,7 +217,10 @@ def enable_security(
                   the process-global registry.
 
     Returns:
-        Dict with hook IDs: {"injection": str, "audit": str}
+        The "injection" entry maps event names to hook IDs. The "audit"
+        entry is a single hook ID. Remove each ID with
+        ``registry.unregister(id)`` when scoped, or
+        ``praisonaiagents.hooks.remove_hook(id)`` when global.
 
     Example:
         >>> from praisonai.security import enable_security
@@ -229,7 +232,7 @@ def enable_security(
         >>> agent.start("Research AI news")
 
         Per-tenant (scoped) policy:
-        >>> from praisonaiagents import HooksConfig
+        >>> from praisonaiagents import Agent, HooksConfig
         >>> from praisonaiagents.hooks import HookRegistry
         >>> tenant_hooks = HookRegistry()
         >>> enable_security(extra_patterns=[r"wire funds"], registry=tenant_hooks)
