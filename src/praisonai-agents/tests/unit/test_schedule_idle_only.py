@@ -66,3 +66,14 @@ def test_round_trip_and_default_payload_unchanged():
 def test_yaml_style_dict_coerces_threshold():
     restored = ScheduleJob.from_dict({"name": "d", "idle_only": True, "idle_threshold_seconds": "90"})
     assert restored.idle_threshold_seconds == 90.0
+
+
+@pytest.mark.parametrize("value,enabled", [("false", False), ("true", True), (False, False)])
+def test_persisted_switch(value, enabled):
+    assert ScheduleJob.from_dict({"idle_only": value}).idle_only is enabled
+
+
+@pytest.mark.parametrize("value", [-1, float("inf"), float("nan"), True, "oops"])
+def test_invalid_threshold(value):
+    with pytest.raises(ValueError):
+        job(idle_threshold_seconds=value)

@@ -8882,6 +8882,18 @@ class WebSocketGateway:
         except Exception as e:  # pragma: no cover - defensive
             logger.warning("Failed to load declarative schedules: %s", e)
 
+    def is_session_busy(self, session_id: str) -> bool:
+        """Report queued, admitted or running work for a scheduled delivery."""
+        session = self._sessions.get(session_id)
+        return session_id in self._active_turns or bool(session and (
+            session._is_executing or session._inflight_unstarted or not session._inbox.empty()
+        ))
+
+    def seconds_since_activity(self, session_id: str) -> Optional[float]:
+        """Return the age of the live session, or None for an unknown target."""
+        session = self._sessions.get(session_id)
+        return max(0.0, time.time() - session.last_activity) if session else None
+
     def _start_scheduler_tick(self, interval: float = 15.0) -> None:
         """Start a background task that polls the scheduler for due jobs.
 
@@ -8917,6 +8929,7 @@ class WebSocketGateway:
                 runner=runner,
                 agent_resolver=_resolve_agent,
                 delivery_handler=self._deliver_scheduled_result,
+                session_activity=self,
                 run_policy=self._build_run_policy(),
             )
             # Refresh the policy each tick from the (possibly hot-reloaded)

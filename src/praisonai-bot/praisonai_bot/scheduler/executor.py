@@ -346,15 +346,9 @@ class ScheduledAgentExecutor:
 
         # Idle-only gate: do not start a proactive turn while the target
         # session has a turn in flight or recent activity.
-        if not self._session_is_idle(job):
-            logger.info("Job '%s' skipped: target session is active", job.id)
-            duration = time.time() - started
-            self._runner.mark_run(
-                job, status="skipped", error="session_active", duration=duration,
-            )
-            return JobResult(
-                job=job, status="skipped", error="session_active", duration=duration,
-            )
+        skipped = self._skip_active_session(job, started)
+        if skipped is not None:
+            return skipped
 
         # Model-free external-backend action: when the job names a CLI
         # backend, the message runs as one headless turn through that backend
@@ -424,6 +418,18 @@ class ScheduledAgentExecutor:
         finally:
             if _restore_pin is not None:
                 _restore_pin()
+
+    def _skip_active_session(self, job: "ScheduleJob", started: float) -> Optional[JobResult]:
+        if not self._session_is_idle(job):
+            logger.info("Job '%s' skipped: target session is active", job.id)
+            duration = time.time() - started
+            self._runner.mark_run(
+                job, status="skipped", error="session_active", duration=duration,
+            )
+            return JobResult(
+                job=job, status="skipped", error="session_active", duration=duration,
+            )
+        return None
 
     def _session_is_idle(self, job: "ScheduleJob") -> bool:
         """Apply the core idle-only rule; fail open when it cannot be evaluated."""
@@ -498,6 +504,10 @@ class ScheduledAgentExecutor:
                     job.id, e,
                 )
                 decision = None
+            # A user may have started a turn while the condition ran off-loop.
+            skipped = self._skip_active_session(job, started)
+            if skipped is not None:
+                return skipped
             if decision is not None and not getattr(decision, "run", True):
                 reason = getattr(decision, "reason", None) or "pre-run gate: nothing to do"
                 logger.info("Job '%s' skipped by pre-run gate: %s", job.id, reason)
@@ -782,6 +792,10 @@ class ScheduledAgentExecutor:
                     job.id, e,
                 )
                 decision = None
+            # A user may have started a turn while the condition ran off-loop.
+            skipped = self._skip_active_session(job, started)
+            if skipped is not None:
+                return skipped
             if decision is not None and not getattr(decision, "run", True):
                 reason = getattr(decision, "reason", None) or "pre-run gate: nothing to do"
                 logger.info("Backend job '%s' skipped by pre-run gate: %s", job.id, reason)

@@ -395,6 +395,7 @@ class DeliveryTargetSchema(BaseModel):
 
     channel: str
     channel_id: str = ""
+    session_id: Optional[str] = None
     thread_id: Optional[str] = None
     # One-way notification vs. a resumable conversation opener. Default keeps
     # the core's continuable behaviour so a reply in the same chat resumes.
@@ -426,6 +427,16 @@ class ScheduleConfigSchema(BaseModel):
     pre_run: Optional[str] = None
     enabled: bool = True
 
+    idle_only: bool = False
+    idle_threshold_seconds: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+
+    @field_validator("idle_threshold_seconds", mode="before")
+    @classmethod
+    def validate_idle_threshold(cls, value):
+        if isinstance(value, bool):
+            raise ValueError("idle_threshold_seconds requires a number")
+        return value
+
     @model_validator(mode="after")
     def validate_one_trigger(self):
         set_triggers = [
@@ -440,6 +451,8 @@ class ScheduleConfigSchema(BaseModel):
                 "schedule accepts only one of 'cron', 'every' or 'at'; got "
                 f"{', '.join(set_triggers)}"
             )
+        if self.idle_only and not (self.deliver and (self.deliver.session_id or "").strip()):
+            raise ValueError("idle_only requires deliver.session_id")
         return self
 
 

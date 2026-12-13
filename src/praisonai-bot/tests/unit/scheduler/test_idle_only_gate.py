@@ -83,3 +83,99 @@ async def test_idle_or_unprovable_session_runs(run, job, probe):
     assert result.status == "succeeded"
     assert model.request_count == 1
     assert delivered == (["digest ready"] if job.delivery else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", [None, "cli"])
+async def test_turn_started_during_condition_is_respected(backend):
+    from praisonaiagents.scheduler.protocols import GateResult
+
+    probe = Probe()
+
+    class Condition:
+        def should_run(self, job):
+            probe.busy = True
+            return GateResult(run=True)
+
+    agent = Mock()
+    executor = ScheduledAgentExecutor(
+        Mock(spec=["mark_run"]), agent_resolver=lambda _: agent,
+        session_activity=probe, condition_resolver=lambda _: Condition(),
+    )
+    result = await executor._execute_one(make_job(backend=backend))
+    assert (result.status, result.error) == ("skipped", "session_active")
+    agent.chat.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("max_runs", [1, 2])
+async def test_gateway_tick_observes_the_target_session(monkeypatch, tmp_path, max_runs):
+    import asyncio
+
+    import praisonaiagents.scheduler as scheduler
+    from praisonaiagents.scheduler.store import FileScheduleStore
+    from praisonai_bot.gateway.server import GatewaySession, WebSocketGateway
+    from praisonai_bot.scheduler.config_loader import schedule_job_from_config
+
+    store = FileScheduleStore(store_dir=str(tmp_path))
+    monkeypatch.setattr(scheduler, "get_default_store", lambda: store)
+    gateway = WebSocketGateway()
+    gateway._sessions["live"] = GatewaySession("live", "agent", _is_executing=True)
+    agent = Mock()
+    agent.chat.return_value = "digest"
+    gateway._agents["agent"] = agent
+    job = schedule_job_from_config("digest", {
+        "every": "10s", "prompt": "news", "agent": "agent",
+        "idle_only": True, "idle_threshold_seconds": 0,
+        "deliver": {"channel": "telegram", "channel_id": "1", "session_id": "live"},
+    })
+    job.max_runs = max_runs
+    store.add(job)
+    finished = asyncio.Event()
+    original = ScheduledAgentExecutor.tick_all
+
+    async def tick_once(self):
+        results = await original(self)
+        finished.set()
+        return results
+
+    monkeypatch.setattr(ScheduledAgentExecutor, "tick_all", tick_once)
+    gateway._start_scheduler_tick(interval=60)
+    try:
+        await asyncio.wait_for(finished.wait(), 5)
+    finally:
+        gateway._scheduler_task.cancel()
+        await asyncio.gather(gateway._scheduler_task, return_exceptions=True)
+    record, = store.get_history(job.id)
+    assert (record.status, record.error) == ("skipped", "session_active")
+    # A skipped slot is spent, never queued.
+    if max_runs == 1:
+        assert store.get(job.id) is None
+    else:
+        assert store.get(job.id).run_count == 1
+    agent.chat.assert_not_called()
+
+
+def test_activity_is_specific_to_the_target_session():
+    from praisonaiagents.scheduler.due import is_session_idle
+    from praisonai_bot.gateway.server import GatewaySession, WebSocketGateway
+
+    gateway = WebSocketGateway()
+    gateway._sessions["other"] = GatewaySession("other", "a", _is_executing=True)
+    assert is_session_idle(make_job(), gateway)
+    session = GatewaySession("live", "a")
+    gateway._sessions["live"] = session
+    assert not is_session_idle(make_job(), gateway)
+    session._last_activity -= 120
+    assert is_session_idle(make_job(), gateway)
+    session._inbox.put_nowait("waiting")
+    assert not is_session_idle(make_job(), gateway)
+
+
+def test_declarative_idle_gate_requires_a_session():
+    from praisonai_bot.scheduler.config_loader import schedule_job_from_config
+
+    spec = {"every": "5m", "prompt": "news", "agent": "agent"}
+    with pytest.raises(ValueError, match="deliver.session_id"):
+        schedule_job_from_config("digest", dict(spec, idle_only=True))
+    assert not schedule_job_from_config("digest", dict(spec, idle_only="false")).idle_only

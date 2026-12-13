@@ -81,9 +81,22 @@ def schedule_job_from_config(job_key: str, spec: Dict[str, Any]):
                 channel=deliver["channel"],
                 channel_id=str(deliver.get("channel_id", "") or ""),
                 thread_id=deliver.get("thread_id"),
+                session_id=deliver.get("session_id"),
                 continuable=deliver.get("continuable", True),
             )
         return None
+
+    # Leave the default constructor compatible with older core releases.
+    idle_options = {}
+    if "idle_only" in spec or "idle_threshold_seconds" in spec:
+        from ..bots._config_schema import ScheduleConfigSchema
+
+        validated = ScheduleConfigSchema(**spec)
+        if validated.idle_only:
+            idle_options = {
+                "idle_only": True,
+                "idle_threshold_seconds": validated.idle_threshold_seconds,
+            }
 
     return ScheduleJob(
         id=_stable_job_id(job_key),
@@ -95,6 +108,7 @@ def schedule_job_from_config(job_key: str, spec: Dict[str, Any]):
         failure_delivery=_target("failure_deliver"),
         pre_run=spec.get("pre_run"),
         enabled=spec.get("enabled", True),
+        **idle_options,
     )
 
 
