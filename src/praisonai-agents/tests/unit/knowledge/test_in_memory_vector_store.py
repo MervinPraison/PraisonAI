@@ -1,0 +1,41 @@
+import pytest
+
+from praisonaiagents.knowledge.vector_store import InMemoryVectorStore
+
+
+@pytest.mark.parametrize(
+    ("field", "values"),
+    [
+        ("embeddings", [[1.0]]),
+        ("embeddings", [[1.0], [2.0], [3.0]]),
+        ("metadatas", []),
+        ("metadatas", [{"topic": "first"}]),
+        ("ids", []),
+        ("ids", ["existing"]),
+    ],
+)
+def test_add_rejects_mismatched_batches_without_changing_store(field, values):
+    store = InMemoryVectorStore()
+    store.add(["original"], [[1.0]], ids=["existing"])
+    batch = {
+        "texts": ["replacement", "new"],
+        "embeddings": [[2.0], [3.0]],
+        "metadatas": [{}, {}],
+        "ids": ["existing", "new"],
+    }
+    batch[field] = values
+
+    with pytest.raises(ValueError, match=field):
+        store.add(**batch)
+
+    assert store.count() == 1
+    assert store.get(["existing"])[0].text == "original"
+
+
+def test_add_generates_ids_and_metadata_when_omitted():
+    store = InMemoryVectorStore()
+
+    ids = store.add(["first", "second"], [[1.0], [2.0]])
+
+    assert len(set(ids)) == 2
+    assert [record.metadata for record in store.get(ids)] == [{}, {}]

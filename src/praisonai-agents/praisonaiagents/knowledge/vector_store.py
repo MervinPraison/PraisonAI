@@ -271,12 +271,17 @@ class InMemoryVectorStore:
         """Add vectors to the store."""
         import uuid
         
+        for name, values in (("embeddings", embeddings), ("metadatas", metadatas), ("ids", ids)):
+            if values is not None and len(values) != len(texts):
+                raise ValueError(f"{name} must have the same length as texts")
+        if metadatas is None:
+            metadatas = [{} for _ in texts]
+        if ids is None:
+            ids = [str(uuid.uuid4()) for _ in texts]
+
         ns_data = self._get_namespace_data(namespace)
-        metadatas = metadatas or [{} for _ in texts]
-        ids = ids or [str(uuid.uuid4()) for _ in texts]
-        
         result_ids = []
-        for i, (text, embedding, metadata, id_) in enumerate(zip(texts, embeddings, metadatas, ids)):
+        for text, embedding, metadata, id_ in zip(texts, embeddings, metadatas, ids):
             record = VectorRecord(
                 id=id_,
                 text=text,
