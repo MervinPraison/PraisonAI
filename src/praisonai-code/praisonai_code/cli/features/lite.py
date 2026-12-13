@@ -89,14 +89,14 @@ def my_llm(messages):
     import openai
     client = openai.OpenAI()
     response = client.chat.completions.create(
-        model="gpt-4o-mini",
+        model="gpt-6-luna",
         messages=messages
     )
     return response.choices[0].message.content
 
 # Or use the built-in OpenAI adapter
 from praisonaiagents.lite import create_openai_llm_fn
-llm_fn = create_openai_llm_fn(model="gpt-4o-mini")
+llm_fn = create_openai_llm_fn(model="gpt-6-luna")
 
 # Create a lite agent
 agent = LiteAgent(
@@ -130,7 +130,7 @@ print(f"Result: {result.output}")  # Output: 8
     def run_lite_agent(
         self,
         prompt: str,
-        model: str = "gpt-4o-mini",
+        model: str = "gpt-6-luna",
         provider: str = "openai"
     ) -> str:
         """
@@ -206,7 +206,7 @@ print(f"Result: {result.output}")  # Output: 8
             
         elif subcommand == "run":
             prompt = kwargs.get("prompt", "Hello!")
-            model = kwargs.get("model", "gpt-4o-mini")
+            model = kwargs.get("model", "gpt-6-luna")
             provider = kwargs.get("provider", "openai")
             
             response = self.run_lite_agent(prompt, model, provider)

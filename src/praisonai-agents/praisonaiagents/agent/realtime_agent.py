@@ -120,7 +120,7 @@ class RealtimeAgent:
         Args:
             name: Agent name
             llm: Deprecated alias for model=. Passing both raises TypeError.
-            model: Model to use (default: gpt-realtime)
+            model: Model to use (default: gpt-realtime-2.1)
             realtime: Realtime configuration (bool, dict, or RealtimeConfig)
             instructions: System instructions
             verbose: Enable verbose output
@@ -128,7 +128,7 @@ class RealtimeAgent:
         """
         from ..utils.model_alias import resolve_model_name
         self.name = name
-        self.llm = resolve_model_name(llm, model, "RealtimeAgent") or "gpt-realtime"
+        self.llm = resolve_model_name(llm, model, "RealtimeAgent") or "gpt-realtime-2.1"
         self.instructions = instructions
         self.verbose = verbose
         

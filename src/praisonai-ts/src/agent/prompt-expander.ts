@@ -4,6 +4,7 @@
 
 import { type LLMProvider } from '../llm/providers';
 import { resolveBackend } from '../llm/backend-resolver';
+import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
 
 export type ExpandStrategy = 'detail' | 'context' | 'examples' | 'constraints' | 'auto';
 
@@ -34,7 +35,7 @@ export class PromptExpanderAgent {
 
   constructor(config: PromptExpanderConfig = {}) {
     this.name = config.name || `PromptExpander_${Math.random().toString(36).substr(2, 9)}`;
-    this.llmModel = config.llm || 'openai/gpt-4o-mini';
+    this.llmModel = config.llm || `openai/${FALLBACK_DEFAULT_MODEL}`;
     this.defaultStrategy = config.defaultStrategy || 'auto';
     this.verbose = config.verbose ?? false;
   }

@@ -137,8 +137,9 @@ class RAG:
         if not self._llm_initialized:
             try:
                 from praisonaiagents.llm import LLM
-                # Use default model from config or fallback to gpt-4o-mini
-                model = self.config.model if self.config.model else "gpt-4o-mini"
+                from praisonaiagents.llm.model_providers import DEFAULT_MODEL
+                # Use default model from config or fallback to DEFAULT_MODEL
+                model = self.config.model if self.config.model else DEFAULT_MODEL
                 self._llm = LLM(model=model)
                 self._llm_initialized = True
             except ImportError:

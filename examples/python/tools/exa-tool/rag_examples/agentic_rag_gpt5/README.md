@@ -63,14 +63,14 @@ An agentic RAG application built with the PraisonAI Agents framework, featuring 
 
 - **`Agent`**: PraisonAI Agents framework for intelligent Q&A
 - **`knowledge`**: Built-in knowledge base that handles URLs and documents
-- **`llm`**: OpenAI GPT-5-nano for generating responses
+- **`llm`**: OpenAI gpt-6-luna for generating responses
 - **Built-in Vector Search**: Automatic similarity search without external setup
 
 ### Data Flow
 
 1. **Knowledge Loading**: URLs are processed and stored in the built-in vector database
 2. **Vector Search**: OpenAI embeddings enable semantic search
-3. **Response Generation**: GPT-5-nano processes information and generates answers
+3. **Response Generation**: gpt-6-luna processes information and generates answers
 4. **Formatted Output**: Markdown-formatted responses
 
 ## 🔧 Configuration
@@ -81,7 +81,7 @@ An agentic RAG application built with the PraisonAI Agents framework, featuring 
 - **Search**: Automatic similarity search
 
 ### Model Configuration
-- **LLM**: OpenAI GPT-5-nano
+- **LLM**: OpenAI gpt-6-luna
 - **Embeddings**: Automatic handling by PraisonAI Agents
 - **Vector Store**: Built-in with automatic document processing
 

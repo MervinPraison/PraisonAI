@@ -186,7 +186,7 @@ if BaseModel:
         # LLM settings
         model: Optional[str] = Field(
             default=None,
-            description="LLM model to use (defaults to gpt-4o-mini)"
+            description="LLM model to use (defaults to gpt-6-luna)"
         )
         
         # Misc

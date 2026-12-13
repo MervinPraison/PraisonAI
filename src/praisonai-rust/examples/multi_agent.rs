@@ -10,19 +10,19 @@ async fn main() -> anyhow::Result<()> {
     let researcher = Agent::new()
         .name("researcher")
         .instructions("You are a research specialist. Find and summarize information.")
-        .model("gpt-4o-mini")
+        .model("gpt-6-luna")
         .build()?;
 
     let writer = Agent::new()
         .name("writer")
         .instructions("You are a skilled writer. Take research and create engaging content.")
-        .model("gpt-4o-mini")
+        .model("gpt-6-luna")
         .build()?;
 
     let editor = Agent::new()
         .name("editor")
         .instructions("You are an editor. Review and polish the content for clarity.")
-        .model("gpt-4o-mini")
+        .model("gpt-6-luna")
         .build()?;
 
     // Create a team with sequential process

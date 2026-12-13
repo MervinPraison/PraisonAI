@@ -15,6 +15,7 @@ from .protocols import (
     CompactionStrategy, 
     ContextBudgetResult
 )
+from ..llm.model_providers import DEFAULT_MODEL
 
 
 @dataclass
@@ -62,7 +63,7 @@ class ContextCompactionPolicyAdapter:
     def compute_context_budget(
         self,
         messages: List[Dict[str, Any]],
-        model: str = "gpt-4o-mini",
+        model: str = DEFAULT_MODEL,
         tools: Optional[List[Dict[str, Any]]] = None,
         system_prompt: Optional[str] = None
     ) -> ContextBudgetResult:

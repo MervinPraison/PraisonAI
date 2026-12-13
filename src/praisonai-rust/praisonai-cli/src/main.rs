@@ -27,8 +27,8 @@ struct Cli {
     #[arg(trailing_var_arg = true)]
     prompt: Vec<String>,
 
-    /// Model to use (e.g., gpt-4o-mini, claude-3-sonnet)
-    #[arg(short, long, default_value = "gpt-4o-mini")]
+    /// Model to use (e.g., gpt-6-luna, claude-3-sonnet)
+    #[arg(short, long, default_value = "gpt-6-luna")]
     model: String,
 
     /// Enable verbose output
@@ -41,7 +41,7 @@ enum Commands {
     /// Start an interactive chat session
     Chat {
         /// Model to use
-        #[arg(short, long, default_value = "gpt-4o-mini")]
+        #[arg(short, long, default_value = "gpt-6-luna")]
         model: String,
 
         /// System instructions
@@ -65,7 +65,7 @@ enum Commands {
         text: String,
 
         /// Model to use
-        #[arg(short, long, default_value = "gpt-4o-mini")]
+        #[arg(short, long, default_value = "gpt-6-luna")]
         model: String,
     },
 }
@@ -102,12 +102,35 @@ async fn main() -> Result<()> {
                 println!("  praisonai run <file>        Run workflow from YAML");
                 println!("  praisonai \"<prompt>\"        Single-shot prompt");
                 println!("\nOptions:");
-                println!("  -m, --model <MODEL>         Model to use [default: gpt-4o-mini]");
+                println!("  -m, --model <MODEL>         Model to use [default: gpt-6-luna]");
                 println!("  -v, --verbose               Enable verbose output");
                 println!("  -h, --help                  Show help");
                 println!("  -V, --version               Show version");
                 Ok(())
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cli_default_models_are_gpt6_luna() {
+        let root = Cli::parse_from(["praisonai-rust"]);
+        assert_eq!(root.model, "gpt-6-luna");
+
+        let chat = Cli::parse_from(["praisonai-rust", "chat"]);
+        match chat.command {
+            Some(Commands::Chat { model, .. }) => assert_eq!(model, "gpt-6-luna"),
+            _ => panic!("expected Chat subcommand"),
+        }
+
+        let prompt = Cli::parse_from(["praisonai-rust", "prompt", "hello"]);
+        match prompt.command {
+            Some(Commands::Prompt { model, .. }) => assert_eq!(model, "gpt-6-luna"),
+            _ => panic!("expected Prompt subcommand"),
         }
     }
 }

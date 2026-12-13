@@ -16,7 +16,7 @@ class TestBrowserServerInit:
         
         assert server.host == "127.0.0.1"
         assert server.port == 8765
-        assert server.model == "gpt-4o-mini"
+        assert server.model == "gpt-6-luna"
         assert server.max_steps == 20
         assert server.verbose is False
     

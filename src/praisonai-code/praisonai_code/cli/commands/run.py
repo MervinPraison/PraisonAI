@@ -962,6 +962,12 @@ def _apply_config_defaults(
     except (ValueError, OSError):
         return mcp, mcp_env, permissions_config, mcp_servers
 
+    permissions_config, mcp_servers = _resolve_run_defaults(config, permissions_config)
+    return mcp, mcp_env, permissions_config, mcp_servers
+
+
+def _resolve_run_defaults(config, permissions_config):
+    """Use the same configuration snapshot for preview and execution."""
     # MCP: collect all enabled servers (local + remote) from config. The
     # explicit single-string ``--mcp`` flag, when given, is wired separately
     # via ``args.mcp`` and merged alongside these by the run handler.
@@ -977,7 +983,7 @@ def _apply_config_defaults(
         else:
             permissions_config = config_perms
 
-    return mcp, mcp_env, permissions_config, mcp_servers
+    return permissions_config, mcp_servers
 
 
 def _resolve_config_instructions() -> List[str]:
@@ -1344,6 +1350,63 @@ def _try_attach_runtime(
     return True
 
 
+_DAEMON_AUTOSTART_ENV = "PRAISONAI_DAEMON_AUTOSTART"
+
+
+def _maybe_autostart_runtime(output_mode: Optional[str]) -> bool:
+    """Spawn a detached loopback warm runtime so *later* runs attach warm.
+
+    Opt-in via ``PRAISONAI_DAEMON_AUTOSTART=1``: the runtime keeps the
+    environment it was started with (API keys, base URL) until it idles out,
+    so this is never the default. The current run does not wait for it and
+    stays in-process, so first-run latency is unchanged. The child binds
+    ``127.0.0.1``, is token-gated, and exits after the default idle timeout.
+    Returns True when a runtime was spawned.
+    """
+    import os
+
+    if os.environ.get(_DAEMON_AUTOSTART_ENV, "").strip().lower() not in ("1", "true", "yes", "on"):
+        return False
+    if output_mode in ("actions", "json", "stream", "stream-json"):
+        return False  # these modes never attach, so a runtime would be unused
+    try:
+        from praisonai_code.runtime import get_runtime_descriptor
+        from praisonai_code.runtime.descriptor import get_runtime_lock_path
+        from praisonaiagents.session.store import FileLock
+    except ImportError:
+        return False
+
+    import subprocess
+    import sys
+    import time
+
+    # Serialize stale-marker recovery too. The guard covers the launch, while
+    # the marker covers the child's readiness window after the guard is released.
+    marker = get_runtime_lock_path().with_name("autostart.lock")
+    try:
+        with FileLock(str(marker.with_suffix(".guard")), timeout=0):
+            if get_runtime_descriptor() is not None:
+                return False
+            if marker.exists() and time.time() - marker.stat().st_mtime <= 30:
+                return False
+            marker.touch(mode=0o600)
+            try:
+                subprocess.Popen(
+                    [sys.executable, "-m", "praisonai_code.runtime",
+                     "--host", "127.0.0.1", "--port", "0", "--origin", "auto"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            except OSError:
+                marker.unlink(missing_ok=True)
+                return False
+    except OSError:
+        return False
+    return True
+
+
 @contextmanager
 def _worktree_isolation(enabled: bool, name: str, *, keep: bool = False):
     """Run the enclosed block inside an isolated git worktree/branch.
@@ -1532,6 +1595,7 @@ def run_main(
     append_system_prompt: Optional[str] = typer.Option(None, "--append-system-prompt", help="Append text (or @file) to the system prompt for this invocation only. Env fallback: PRAISONAI_APPEND_SYSTEM_PROMPT"),
     # Multimodal attachment for one-shot runs
     image: Optional[List[str]] = typer.Option(None, "--image", help="Attach an image (local path or http(s):// URL) to a one-shot run so the agent can see it. Repeatable."),
+    dry_run: bool = typer.Option(False, "--dry-run", "--explain", help="Preview configuration for a new direct prompt without calling the LLM"),
 ):
     """
     Run agents from a file or prompt.
@@ -1547,8 +1611,29 @@ def run_main(
         praisonai run "Compare these" --image a.png --image b.png
         praisonai run --durable "Migrate the module"
         praisonai run --resume last
+        praisonai run --explain --tools github "Fix the failing test"
     """
     output = get_output_controller()
+    if dry_run:
+        # Session lookups can migrate files. Exit before those, checkpoint
+        # operations, journal locks, plugin discovery or prompt processing.
+        if (
+            not target or _is_yaml_file(target) or agent or command or interactive
+            or profile or profile_deep or image or attach or worktree or keep
+            or restore is not None or revert is not None or durable or resume is not None
+            or continue_session or session is not None or pick or fork or framework
+            or subagents or approve_all_tools or output_mode not in (None, "text", "json")
+        ):
+            raise typer.BadParameter("--dry-run supports a new direct prompt only")
+        if plan and _plan_permission_conflicts(approval, allow, deny, permission_default):
+            raise typer.BadParameter("--plan conflicts with explicit permission flags")
+        _print_effective_config(
+            output, output_mode, target, model=model, tools=tools, toolset=toolset,
+            approval="plan" if plan else approval, allow=allow, deny=deny,
+            permissions=permissions, permission_default=permission_default,
+        )
+        return
+
     _ = get_current_context()  # Initialize context
 
     # Per-tool usage tally for `praisonai usage --by tool` (Issue #6158).
@@ -2240,6 +2325,39 @@ def run_main(
         )
 
 
+def _print_effective_config(output, output_mode: Optional[str], target, **options) -> None:
+    """Print the ``--dry-run``/``--explain`` report (JSON or human-readable)."""
+    from ..configuration.effective import resolve_effective_config
+
+    report = resolve_effective_config(target, **options)
+    if output_mode == "json" or output.is_json_mode:
+        import json
+
+        typer.echo(json.dumps(report, indent=2, default=str))
+        return
+
+    target_info = report["target"]
+    model_info = report["model"]
+    perms = report["permissions"]
+    sess = report["session"]
+    output.print("[bold]Effective configuration (dry run, no LLM call):[/bold]")
+    output.print(f"  target: {target_info['kind']}")
+    output.print(f"  model: {model_info['value']}  [dim]({model_info['source']})[/dim]")
+    tool_list = ", ".join(f"{t['name']} [{t['kind']}]" for t in report["tools"])
+    output.print(f"  tools: {tool_list or '(none requested)'}")
+    output.print(f"  permission mode: {perms['mode']}")
+    for pattern, action in perms["rules"].items():
+        output.print(f"    {pattern}: {action}")
+    output.print(f"  mcp servers: {', '.join(report['mcp_servers']) or '(none)'}")
+    output.print(f"  session: {sess['mode']}{' ' + sess['id'] if sess['id'] else ''}")
+    output.print("  config sources (low → high precedence):")
+    for source in report["config_sources"] or ["(defaults only)"]:
+        output.print(f"    {source}")
+    output.print("  paths:")
+    for name, path in report["paths"].items():
+        output.print(f"    {name}: {path}")
+
+
 def _yaml_json_stdout(output_mode, output):
     return output_mode == "json" and output.mode not in (
         OutputMode.QUIET, OutputMode.STREAM_JSON,
@@ -2624,7 +2742,7 @@ def _run_prompt(
             and not durable
             and not any([
                 mcp, mcp_servers, tools, toolset, approval, approve_all_tools,
-                memory, permissions_config, fork, instructions,
+                memory, permissions_config, fork, instructions, allow_local_tools,
             ])
         )
         # Keep the two identities separate:
@@ -2645,6 +2763,10 @@ def _run_prompt(
             event_id=runtime_event_id,
         ):
             return
+        if runtime_eligible:
+            # Opt-in (PRAISONAI_DAEMON_AUTOSTART): leave a warm runtime ready
+            # for the next eligible run; this run continues in-process.
+            _maybe_autostart_runtime(output_mode)
 
         # An --image attachment is handled by the vision path in
         # handle_direct_prompt (ImageHandler); the in-process path builds a

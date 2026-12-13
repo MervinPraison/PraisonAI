@@ -46,7 +46,7 @@ def resolve_model_by_provider() -> str:
     (``praisonai_code.llm.env.default_model_for_available_provider``) through
     the lazy cross-tier bridge so the gateway path leads with the provider the
     operator already has (Anthropic/Gemini/Ollama/…) instead of assuming
-    OpenAI. Falls back to ``gpt-4o-mini`` only when no provider is detected or
+    OpenAI. Falls back to ``gpt-6-luna`` only when no provider is detected or
     the helper is unavailable.
     """
     try:
@@ -55,7 +55,7 @@ def resolve_model_by_provider() -> str:
         env = import_code_module("praisonai_code.llm.env")
         return env.default_model_for_available_provider()
     except Exception:  # pragma: no cover - detection is best-effort
-        return "gpt-4o-mini"
+        return "gpt-6-luna"
 
 
 def _register_redaction(value: str) -> None:
@@ -103,7 +103,7 @@ class AgentConfigSchema(BaseModel):
 
         An explicit, non-``"auto"`` ``model`` (or ``llm`` alias) always wins.
         When the model is unset or ``"auto"``, resolve it to the detected
-        provider's default (Issue #5609), with ``gpt-4o-mini`` as the
+        provider's default (Issue #5609), with ``gpt-6-luna`` as the
         last-resort fallback handled inside ``resolve_model_by_provider``.
         """
         model = self.model
@@ -252,7 +252,11 @@ class StreamingConfigSchema(BaseModel):
         default=False,
         description="Show transient task text for Telegram, Discord, or Slack bot start.",
     )
-    
+    # Draft mode: hold the first post until this many answer chars exist (0 = off).
+    stream_min_initial_chars: int = Field(default=0, ge=0)
+    # Keep a posted preview visible at least this long before the final edit (0 = off).
+    stream_min_preview_dwell_ms: int = Field(default=0, ge=0)
+
     @field_validator("mode")
     @classmethod
     def validate_streaming_mode(cls, v: str) -> str:
@@ -395,6 +399,7 @@ class DeliveryTargetSchema(BaseModel):
 
     channel: str
     channel_id: str = ""
+    session_id: Optional[str] = None
     thread_id: Optional[str] = None
     # One-way notification vs. a resumable conversation opener. Default keeps
     # the core's continuable behaviour so a reply in the same chat resumes.
@@ -426,6 +431,20 @@ class ScheduleConfigSchema(BaseModel):
     pre_run: Optional[str] = None
     enabled: bool = True
 
+    session_target: Literal["main", "isolated"] = "isolated"
+    idle_only: bool = Field(
+        default=False,
+        description="Skip a busy session's slot and count it toward the run limit, including one-shot jobs.",
+    )
+    idle_threshold_seconds: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+
+    @field_validator("idle_threshold_seconds", mode="before")
+    @classmethod
+    def validate_idle_threshold(cls, value):
+        if isinstance(value, bool):
+            raise ValueError("idle_threshold_seconds requires a number")
+        return value
+
     @model_validator(mode="after")
     def validate_one_trigger(self):
         set_triggers = [
@@ -440,6 +459,10 @@ class ScheduleConfigSchema(BaseModel):
                 "schedule accepts only one of 'cron', 'every' or 'at'; got "
                 f"{', '.join(set_triggers)}"
             )
+        if self.idle_threshold_seconds is not None and not self.idle_only:
+            raise ValueError("idle_threshold_seconds requires idle_only")
+        if self.idle_only and not (self.deliver and (self.deliver.session_id or "").strip()):
+            raise ValueError("idle_only requires deliver.session_id")
         return self
 
 
@@ -941,6 +964,10 @@ class GatewayServerSchema(BaseModel):
     overflow_policy: Optional[str] = None
     # Per-user inbound request budget (#6215). 0 = unlimited (default).
     per_user_per_minute: Optional[int] = Field(None, ge=0)
+    # Shared admission state (#7061): ``{store: {backend: sqlite, path: ...}}``
+    admission: Optional[Dict[str, Any]] = Field(
+        None, description="Share per_user_per_minute across workers on one host using a local SQLite file. Store errors temporarily reject new turns.",
+    )
     preauth_max_connections_per_ip: Optional[int] = Field(None, ge=0)
     max_unauthorized_frames: Optional[int] = Field(None, ge=0)
     # Graceful-drain windows (#2375 / #2533)
@@ -1199,10 +1226,12 @@ class GatewayConfigSchema(BaseModel):
         """Reject an unbuildable room at load time, naming it (Issue #5768)."""
         if v:
             from praisonaiagents.rooms import RoomConfig
+            from ._room import _validate_routing
 
             for name, data in v.items():
                 try:
                     RoomConfig.from_dict(str(name), data or {})
+                    _validate_routing((data or {}).get("routing", "mentions"))
                 except (TypeError, ValueError) as e:
                     raise ValueError(f"rooms.{name}: {e}") from e
         return v

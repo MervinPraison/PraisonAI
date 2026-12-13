@@ -96,7 +96,7 @@ pub async fn run(file: String, verbose: bool) -> Result<()> {
         let model = agent_yaml
             .model
             .clone()
-            .unwrap_or_else(|| "gpt-4o-mini".to_string());
+            .unwrap_or_else(|| "gpt-6-luna".to_string());
 
         let agent = Agent::new()
             .name(&agent_yaml.name)

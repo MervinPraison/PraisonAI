@@ -9,12 +9,21 @@ import logging
 import sys
 from typing import Dict, Any, Optional
 from .models import BudgetAllocation
+from ..llm.model_providers import DEFAULT_MODEL
 
 logger = logging.getLogger(__name__)
 
 
 # Model token limits (context window sizes)
 MODEL_LIMITS: Dict[str, int] = {
+    # OpenAI — gpt-6 family (922K input context window)
+    "gpt-6-luna": 922000,
+    "gpt-6.1-terra": 922000,
+    "gpt-6-sol": 922000,
+    "gpt-6.1-sol": 922000,
+    "gpt-6.2-sol": 922000,
+    "gpt-6-astra": 922000,
+    "gpt-6.2-astra": 922000,
     # OpenAI — gpt-5 family (272K input context window)
     "gpt-5": 272000,
     "gpt-5-mini": 272000,
@@ -50,6 +59,7 @@ MODEL_LIMITS: Dict[str, int] = {
 
 # Default output reserves by model family
 OUTPUT_RESERVES: Dict[str, int] = {
+    "gpt-6": 32768,
     "gpt-5": 32768,
     "gpt-4.1": 32768,
     "gpt-4o": 16384,
@@ -340,7 +350,7 @@ class ContextBudgeter:
     
     def __init__(
         self,
-        model: str = "gpt-4o-mini",
+        model: str = DEFAULT_MODEL,
         model_limit: Optional[int] = None,
         output_reserve: Optional[int] = None,
         # Segment budget overrides (absolute tokens)

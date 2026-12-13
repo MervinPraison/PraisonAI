@@ -14,7 +14,7 @@ import { notYetHonoured } from '../utils/parity-notice';
 export interface TeamPlanningSettings {
   /** Whether planning mode is on at all. */
   enabled: boolean;
-  /** Model the planner runs on. Python parity: planning_llm (default gpt-4o-mini). */
+  /** Model the planner runs on. Python parity: planning_llm (default gpt-6-luna). */
   llm: string;
   /** Python parity: auto_approve_plan. */
   autoApprove: boolean;
@@ -31,7 +31,7 @@ export type TeamPlanningInput =
   | Partial<Omit<TeamPlanningSettings, 'enabled'>>
   | [string, Partial<Omit<TeamPlanningSettings, 'enabled'>>];
 
-const DEFAULT_PLANNING_LLM = 'gpt-4o-mini';
+const DEFAULT_PLANNING_LLM = 'gpt-6-luna';
 
 /** Resolve `planning` into planner settings. A string is the planner's model. */
 export function resolveTeamPlanning(value: unknown): TeamPlanningSettings {

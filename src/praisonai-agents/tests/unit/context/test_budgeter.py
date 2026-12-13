@@ -9,7 +9,7 @@ class TestContextBudgeter:
         from praisonaiagents.context.budgeter import ContextBudgeter
         
         budgeter = ContextBudgeter()
-        assert budgeter.model == "gpt-4o-mini"
+        assert budgeter.model == "gpt-6-luna"
         assert budgeter.model_limit > 0
         assert budgeter.output_reserve > 0
         assert budgeter.usable == budgeter.model_limit - budgeter.output_reserve

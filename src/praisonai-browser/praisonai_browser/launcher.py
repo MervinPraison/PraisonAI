@@ -99,7 +99,7 @@ class BrowserLauncher:
         extension_path: Optional[str] = None,
         chrome_path: Optional[str] = None,
         server_port: int = 8765,
-        model: str = "gpt-4o-mini",
+        model: str = "gpt-6-luna",
         max_steps: int = 20,
         verbose: bool = False,
         profile_path: Optional[str] = None,

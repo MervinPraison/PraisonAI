@@ -73,7 +73,7 @@ class AudioAgent(_MediaAgentHelpers):
     TTS Providers:
         - OpenAI: `openai/tts-1`, `openai/tts-1-hd`
         - Azure: `azure/tts-1`
-        - Gemini: `gemini/gemini-2.5-flash-preview-tts`
+        - Gemini: `gemini/gemini-3.8-flash-tts`
         - Vertex AI: `vertex_ai/gemini-2.5-flash-preview-tts`
         - ElevenLabs: `elevenlabs/eleven_multilingual_v2`
         - MiniMax: `minimax/speech-01`

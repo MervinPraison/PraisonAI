@@ -32,7 +32,7 @@ jobs:
       PRAISONAI_LIVE_TESTS: '0'
       LITELLM_LOCAL_MODEL_COST_MAP: 'True'
       OPENAI_API_KEY: 'sk-not-a-real-key'
-      OPENAI_MODEL_NAME: gpt-4o-mini
+      OPENAI_MODEL_NAME: gpt-6-luna
       PYTEST_ADDOPTS: '--timeout=120'
     strategy:
       matrix:

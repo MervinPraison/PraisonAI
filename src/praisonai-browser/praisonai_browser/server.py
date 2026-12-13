@@ -67,7 +67,7 @@ class BrowserServer:
         self,
         host: str = "127.0.0.1",  # Security: Default to localhost only
         port: int = 8765,
-        model: str = "gpt-4o-mini",
+        model: str = "gpt-6-luna",
         max_steps: int = 20,
         verbose: bool = False,
     ):
@@ -761,7 +761,7 @@ class BrowserServer:
 async def run_browser_agent(
     goal: str,
     url: str = "https://www.google.com",
-    model: str = "gpt-4o-mini",
+    model: str = "gpt-6-luna",
     max_steps: int = 20,
     timeout: float = 120.0,
     debug: bool = False,
@@ -885,7 +885,7 @@ async def run_browser_agent(
 async def run_browser_agent_with_progress(
     goal: str,
     url: str = "https://www.google.com",
-    model: str = "gpt-4o-mini",
+    model: str = "gpt-6-luna",
     max_steps: int = 20,
     timeout: float = 120.0,
     debug: bool = False,
@@ -1254,7 +1254,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="PraisonAI Browser Server")
     parser.add_argument("--host", default="127.0.0.1", help="Host to bind to")
     parser.add_argument("--port", type=int, default=8765, help="Port to listen on")
-    parser.add_argument("--model", default="gpt-4o-mini", help="LLM model")
+    parser.add_argument("--model", default="gpt-6-luna", help="LLM model")
     parser.add_argument("--max-steps", type=int, default=20, help="Max steps per session")
     parser.add_argument("--verbose", "-v", action="store_true", help="Verbose logging")
     

@@ -66,7 +66,7 @@ def _loaded_mcp_class():
 _MAX_ORPHANED_TOOL_EXECUTORS = 4
 
 # Effective cancel token of the turn running in *this* context, as
-# ``(agent, token)``. ``self._active_turn_token`` is a single slot overwritten by
+# ``(agent, token, counters)``. ``self._active_turn_token`` is a single slot overwritten by
 # whichever concurrent turn started last; this ContextVar (copied into tool
 # executor threads and asyncio tasks) lets each turn's tools/approvals see their
 # own token. Set/reset by ``chat``/``achat``.
@@ -1372,6 +1372,13 @@ class ToolExecutionMixin:
         with self._get_turn_tools_lock().sync():
             self._turn_tools_used = []
 
+    def _turn_tool_count(self):
+        """Only this turn's tools prevent replay. Sync and async turns can overlap."""
+        current = _active_turn_cancel.get()
+        if current and current[0] is self and len(current) > 2:
+            return current[2]["tools"]
+        return getattr(self, "_tool_run_count", 0)
+
     def _record_turn_tool(self, function_name):
         """Append a tool name to the per-turn buffer under lock.
 
@@ -1380,6 +1387,9 @@ class ToolExecutionMixin:
         """
         with self._get_turn_tools_lock().sync():
             self._tool_run_count = getattr(self, "_tool_run_count", 0) + 1
+            current = _active_turn_cancel.get()
+            if current and current[0] is self and len(current) > 2:
+                current[2]["tools"] += 1
             if getattr(self, "_in_skill_review", False):
                 return
             turn_tools = getattr(self, "_turn_tools_used", None)
@@ -1944,6 +1954,10 @@ class ToolExecutionMixin:
                         )
                         time.sleep(delay)
             
+            # A tool can complete successfully without a return value. Capture
+            # that before a guardrail or hook can redact a result to None.
+            tool_returned_none = result is None
+
             # Tool-result guardrail gate (protocol-driven). Runs on the raw
             # result before any middleware/trust-wrapping/hooks so a guardrail
             # can inspect or redact unsafe tool output (a leaked secret, a
@@ -2163,7 +2177,9 @@ class ToolExecutionMixin:
             # Record tool execution in loop guard
             if hasattr(self, '_ensure_loop_guard'):
                 loop_guard = self._ensure_loop_guard()
-                is_success = result is not None and not (isinstance(result, dict) and result.get('error'))
+                is_success = (tool_returned_none or result is not None) and not (
+                    isinstance(result, dict) and result.get("error")
+                )
                 loop_guard.record(function_name, arguments, is_success, result=result)
                 # Surface the loop-guard decision back to the model on this same
                 # iteration. Previously only WARN was injected, so a post-exec
@@ -2570,30 +2586,6 @@ class ToolExecutionMixin:
         tail = text[-tail_limit:] if tail_limit > 0 else ""
         return f"{head}\n...[{len(text):,} chars, showing first/last portions]...\n{tail}"
 
-    @staticmethod
-    def _approval_backend_accepts_timeout(backend) -> bool:
-        """Return True if ``backend.request_approval_sync`` accepts a ``timeout`` kwarg.
-
-        Determined by signature introspection so the caller can route the
-        per-call timeout without a call-and-catch that would re-invoke a
-        backend whose *own* body raised ``TypeError``. Backends that accept
-        ``**kwargs`` are treated as accepting ``timeout``. On any introspection
-        failure we conservatively return False (call without ``timeout``).
-        """
-        method = getattr(backend, 'request_approval_sync', None)
-        if method is None:
-            return False
-        try:
-            sig = inspect.signature(method)
-        except (TypeError, ValueError):
-            return False
-        params = sig.parameters
-        if 'timeout' in params:
-            return True
-        return any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-        )
-
     def _resolve_approval_decision(self, tool_name: str, tool_args: dict, is_async: bool = False):
         """Shared approval logic for both sync and async paths.
         
@@ -2759,11 +2751,8 @@ class ToolExecutionMixin:
                         if cfg_timeout is None:
                             decision = await backend.request_approval(request)
                         elif cfg_timeout > 0:
-                            import asyncio
-                            decision = await asyncio.wait_for(
-                                backend.request_approval(request),
-                                timeout=cfg_timeout,
-                            )
+                            from ..approval.registry import _ask_with_timeout
+                            decision = await _ask_with_timeout(backend, request, cfg_timeout)
                         else:
                             decision = await backend.request_approval(request)
                         return _remember(decision)
@@ -2799,7 +2788,8 @@ class ToolExecutionMixin:
                         # inside it raised its own ``TypeError`` — duplicating
                         # side effects and masking the real error. Signature
                         # introspection is side-effect free.
-                        if self._approval_backend_accepts_timeout(backend):
+                        from ..approval.registry import _accepts_timeout
+                        if _accepts_timeout(backend):
                             return _remember(backend.request_approval_sync(
                                 request, timeout=effective_timeout
                             ))
@@ -2927,6 +2917,9 @@ class ToolExecutionMixin:
                 request_args,
                 force=True,
                 scope_id=getattr(self, "_approval_scope_id", None),
+                interactive=self._doom_loop_interactive(),
+                **self._doom_loop_backend_kwargs(),
+                liveness=self._current_turn_liveness(),
             )
             return bool(getattr(decision, "approved", False))
         except Exception as e:  # noqa: BLE001 — fail closed to the block path
@@ -2982,6 +2975,9 @@ class ToolExecutionMixin:
                 request_args,
                 force=True,
                 scope_id=getattr(self, "_approval_scope_id", None),
+                interactive=self._doom_loop_interactive(),
+                **self._doom_loop_backend_kwargs(),
+                liveness=self._current_turn_liveness(),
             )
             return bool(getattr(decision, "approved", False))
         except Exception as e:  # noqa: BLE001 — fail closed to the block path
@@ -2990,6 +2986,28 @@ class ToolExecutionMixin:
                 function_name, e,
             )
             return False
+
+    def _doom_loop_backend_kwargs(self) -> dict:
+        """Use the agent backend for this verdict only. Auto-approval does not cover loops."""
+        backend = getattr(self, "_approval_backend", None)
+        if backend is None:
+            return {}
+        from ..approval.backends import AutoApproveBackend
+        if isinstance(backend, AutoApproveBackend):
+            return {}
+        timeout = getattr(self, "_approval_timeout", 0)
+        if timeout is not None and timeout <= 0:
+            return {"backend": backend}  # Keep the backend or registry default.
+        return {"backend": backend, "backend_timeout": timeout}
+
+    def _doom_loop_interactive(self) -> bool:
+        """Whether a person at a terminal can answer a loop prompt.
+
+        Without one, the registry denies instead of a console prompt that would
+        block forever on a non-terminal stdin (pipes, services, CI).
+        """
+        interactive = getattr(self, "_is_interactive_session", None)
+        return True if interactive is None else bool(interactive())
 
     @staticmethod
     def _doom_loop_args_fingerprint(function_name, arguments) -> str:

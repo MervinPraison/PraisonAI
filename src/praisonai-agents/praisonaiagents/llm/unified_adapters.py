@@ -8,6 +8,7 @@ into a single async-first protocol-driven architecture.
 import asyncio
 import logging
 from typing import Any, Dict, List, Optional, Union, Iterator, AsyncIterator, Callable, TYPE_CHECKING
+from .model_providers import DEFAULT_MODEL
 from .protocols import UnifiedLLMProtocol
 
 if TYPE_CHECKING:
@@ -187,7 +188,7 @@ class OpenAIAdapter:
     consolidating the OpenAI-specific path into the unified dispatch.
     """
     
-    def __init__(self, client: 'OpenAIClient', model: str = "gpt-4o-mini"):
+    def __init__(self, client: 'OpenAIClient', model: str = DEFAULT_MODEL):
         """Initialize adapter with OpenAI client."""
         self.client = client
         self.model = model
@@ -313,7 +314,7 @@ class UnifiedLLMDispatcher:
 def create_llm_dispatcher(
     llm_instance: Optional['LLM'] = None,
     openai_client: Optional['OpenAIClient'] = None,
-    model: str = "gpt-4o-mini"
+    model: str = DEFAULT_MODEL
 ) -> UnifiedLLMDispatcher:
     """
     Factory function to create appropriate LLM dispatcher.

@@ -18,6 +18,7 @@ from praisonaiagents._logging import get_logger
 from typing import List, Optional, Dict, Any, TYPE_CHECKING
 
 from .plan import Plan, PlanStep
+from ..llm.model_providers import DEFAULT_MODEL
 
 # Define READ_ONLY_TOOLS locally to avoid circular import
 READ_ONLY_TOOLS = [
@@ -136,7 +137,7 @@ Provide a concise analysis that will help in creating an implementation plan.'''
 
     def __init__(
         self,
-        llm: str = "gpt-4o-mini",
+        llm: str = DEFAULT_MODEL,
         read_only: bool = True,
         verbose: int = 0,
         tools: Optional[List] = None,
@@ -163,12 +164,14 @@ Provide a concise analysis that will help in creating an implementation plan.'''
         self.allowed_tools = READ_ONLY_TOOLS.copy() if read_only else []
         self._llm = None
         self._agent = None
+        self._model_options = {}
+        self._completer = None
         
     def _get_llm(self):
         """Lazy load LLM instance."""
         if self._llm is None:
             from ..llm import LLM
-            self._llm = LLM(model=self.llm_model)
+            self._llm = LLM(model=self.llm_model, **self._model_options)
         return self._llm
     
     def _get_agent(self):
@@ -183,16 +186,26 @@ Provide a concise analysis that will help in creating an implementation plan.'''
             
         if self._agent is None:
             from ..agent.agent import Agent
+
+            connection = {
+                key: self._model_options[key]
+                for key in ("base_url", "api_key", "auth")
+                if key in self._model_options
+            }
+            model = self.llm_model
+            if self._model_options.keys() - connection.keys():
+                model = {"model": model, **self._model_options}
             self._agent = Agent(
                 name="Planning Research Agent",
                 role="Research and Planning Specialist",
                 goal="Research information and create detailed implementation plans",
-                llm=self.llm_model,
+                model=model,
                 tools=self.tools,
-                output="verbose" if self.verbose > 0 else "silent"
+                output="verbose" if self.verbose > 0 else "silent",
+                **connection,
             )
         return self._agent
-    
+
     def _format_agents_info(self, agents: List['Agent']) -> str:
         """
         Format agent information for the prompt.
@@ -263,17 +276,30 @@ Provide a concise analysis that will help in creating an implementation plan.'''
             else:
                 raise ValueError("No JSON found in response")
                 
-            # Create steps
+            raw_steps = data.get("steps", [])
+            if not isinstance(raw_steps, list):
+                raise ValueError("Plan steps must be a list")
+
             steps = []
-            for i, step_data in enumerate(data.get("steps", [])):
-                step = PlanStep(
+            for i, step_data in enumerate(raw_steps):
+                if not isinstance(step_data, dict):
+                    raise ValueError(f"Plan step {i} must be an object")
+                description = step_data.get("description", "")
+                agent = step_data.get("agent")
+                tools = step_data.get("tools", [])
+                dependencies = step_data.get("dependencies", [])
+                if not isinstance(description, str) or (agent is not None and not isinstance(agent, str)):
+                    raise ValueError(f"Plan step {i} has an invalid description or agent")
+                for field, value in (("tools", tools), ("dependencies", dependencies)):
+                    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+                        raise ValueError(f"Plan step {i} {field} must be a list of strings")
+                steps.append(PlanStep(
                     id=f"step_{i}",
-                    description=step_data.get("description", ""),
-                    agent=step_data.get("agent"),
-                    tools=step_data.get("tools", []),
-                    dependencies=step_data.get("dependencies", [])
-                )
-                steps.append(step)
+                    description=description,
+                    agent=agent,
+                    tools=tools,
+                    dependencies=dependencies,
+                ))
                 
             return Plan(
                 name=data.get("name", "Implementation Plan"),
@@ -365,15 +391,13 @@ Provide a concise analysis that will help in creating an implementation plan.'''
         if self.verbose >= 2:
             logger.info(f"Creating plan for: {request[:100]}...")
         
-        # Use Agent with tools if available, otherwise use bare LLM
         agent = self._get_agent()
         if agent is not None:
-            # Use Agent.chat() for tool-enabled planning
             response = agent.chat(prompt)
+        elif self._completer is not None:
+            response = self._completer(prompt)
         else:
-            # Use bare LLM for simple planning
-            llm = self._get_llm()
-            response = llm.get_response(prompt)
+            response = self._get_llm().get_response(prompt)
         
         # Parse response into Plan
         plan = self._parse_plan_response(response)

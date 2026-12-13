@@ -148,7 +148,7 @@ class MetricsHandler(FlagHandler):
         try:
             from litellm import completion_cost
             if metrics.get('prompt_tokens') and metrics.get('completion_tokens'):
-                model = metrics.get('model', 'gpt-4o-mini')
+                model = metrics.get('model', 'gpt-6-luna')
                 try:
                     metrics['cost'] = completion_cost(
                         model=model,

@@ -12,6 +12,7 @@
  */
 
 import { Logger } from '../utils/logger';
+import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
 import type {
   FrameworkAdapterProtocol,
   FrameworkLLMConfig,
@@ -82,7 +83,7 @@ export abstract class BaseFrameworkAdapter implements FrameworkAdapterProtocol {
   /** Bound of the per-adapter offload pool (Python `_THREAD_OFFLOAD_MAX_WORKERS`). */
   THREAD_OFFLOAD_MAX_WORKERS: number = 4;
 
-  DEFAULT_MODEL: string = 'openai/gpt-4o-mini';
+  DEFAULT_MODEL: string = `openai/${FALLBACK_DEFAULT_MODEL}`;
 
   private threadPool: OffloadPool | null = null;
 

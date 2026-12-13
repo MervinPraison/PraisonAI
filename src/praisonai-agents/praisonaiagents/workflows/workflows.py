@@ -947,7 +947,7 @@ def _replay_pattern(pattern):
             is_dict = isinstance(result, dict)
             _replay_step_end(
                 span,
-                "failed" if is_dict and result.get("stop") else "completed",
+                "failed" if is_dict and result.get("failed", result.get("stop")) else "completed",
                 result.get("output") if is_dict else None,
             )
             return result
@@ -1185,7 +1185,7 @@ class AgentFlow:
     # Execution history for debugging (only populated when history=True)
     _execution_history: List[Dict[str, Any]] = field(init=False, default_factory=list, repr=False)
     # Gap 3c: Cross-step handoff cycle detection
-    _handoff_chain: List[str] = field(init=False, default_factory=list, repr=False)
+    _handoff_chain: List[Tuple[int, str]] = field(init=False, default_factory=list, repr=False)
     # Guards per-run mutable state (status/step_statuses/_handoff_chain) so a
     # shared Workflow instance cannot be corrupted by concurrent run() calls.
     _run_lock: Optional[Any] = field(init=False, default=None, repr=False, compare=False)
@@ -1601,16 +1601,17 @@ class AgentFlow:
                 "Install with: pip install praisonai"
             )
     
-    def _check_handoff_cycle(self, step: Any) -> None:
+    def _check_handoff_cycle(self, step: Any, step_index: int) -> None:
         """Check for cross-step handoff cycles (Gap 3c fix)."""
         step_id = getattr(step, 'name', str(step))
         
         # If step involves handoff (basic check for agent steps)
         if hasattr(step, 'agent') and step.agent:
             # Track this step in handoff chain
-            if step_id in self._handoff_chain:
+            positions = [index for index, _ in self._handoff_chain]
+            if step_index in positions:
                 # Cycle detected!
-                cycle_path = self._handoff_chain[self._handoff_chain.index(step_id):] + [step_id]
+                cycle_path = [name for _, name in self._handoff_chain[positions.index(step_index):]] + [step_id]
                 from ..errors import HandoffCycleError
                 raise HandoffCycleError(
                     f"Cross-step handoff cycle detected: {' -> '.join(cycle_path)}",
@@ -1618,7 +1619,7 @@ class AgentFlow:
                 )
             
             # Add to chain (limit chain length to prevent memory issues)
-            self._handoff_chain.append(step_id)
+            self._handoff_chain.append((step_index, step_id))
             if len(self._handoff_chain) > 100:  # Reasonable limit
                 self._handoff_chain = self._handoff_chain[-50:]  # Keep last 50
         else:
@@ -1724,6 +1725,9 @@ class AgentFlow:
                 if _run is not None and isinstance(result, dict) and result.get("status") == "failed":
                     _run["status"] = "failed"
                 return result
+        except Exception:
+            self.status = "failed"
+            raise
         finally:
             # Restore the generation the caller's context carried before this
             # run stamped its own, so a nested Workflow.run() (Include) does not
@@ -2008,7 +2012,8 @@ class AgentFlow:
                 previous_output = route_result["output"]
                 all_variables.update(route_result.get("variables", {}))
                 if route_result.get("stop"):
-                    self.status = "failed"
+                    if route_result.get("failed", True):
+                        self.status = "failed"
                     if verbose:
                         print("🛑 Workflow stopped by nested route step")
                     break
@@ -2026,7 +2031,8 @@ class AgentFlow:
                 # A nested step with on_error="stop" halts the whole workflow,
                 # not just the parallel block: honor the propagated stop signal.
                 if parallel_result.get("stop"):
-                    self.status = "failed"
+                    if parallel_result.get("failed", True):
+                        self.status = "failed"
                     if verbose:
                         print("🛑 Workflow stopped by nested parallel step")
                     break
@@ -2044,7 +2050,8 @@ class AgentFlow:
                 # A nested step with on_error="stop" halts the whole workflow,
                 # not just the loop: honor the propagated stop signal here.
                 if loop_result.get("stop"):
-                    self.status = "failed"
+                    if loop_result.get("failed", True):
+                        self.status = "failed"
                     if verbose:
                         print("🛑 Workflow stopped by nested loop step")
                     break
@@ -2061,7 +2068,8 @@ class AgentFlow:
                 # A speaker with on_error="stop" halts the whole workflow, not
                 # just the discussion: honor the propagated stop signal here.
                 if discussion_result.get("stop"):
-                    self.status = "failed"
+                    if discussion_result.get("failed", True):
+                        self.status = "failed"
                     if verbose:
                         print("🛑 Workflow stopped by nested discussion step")
                     break
@@ -2077,7 +2085,8 @@ class AgentFlow:
                 previous_output = repeat_result["output"]
                 all_variables.update(repeat_result.get("variables", {}))
                 if repeat_result.get("stop"):
-                    self.status = "failed"
+                    if repeat_result.get("failed", True):
+                        self.status = "failed"
                     if verbose:
                         print("🛑 Workflow stopped by nested repeat step")
                     break
@@ -2109,7 +2118,8 @@ class AgentFlow:
                 previous_output = if_result["output"]
                 all_variables.update(if_result.get("variables", {}))
                 if if_result.get("stop"):
-                    self.status = "failed"
+                    if if_result.get("failed", True):
+                        self.status = "failed"
                     if verbose:
                         print("🛑 Workflow stopped by nested conditional step")
                     break
@@ -2161,15 +2171,18 @@ class AgentFlow:
             _step_cache = getattr(self, "_step_cache", None)
             _cache_key = None
             if _step_cache is not None:
-                from .step_cache import make_step_key
+                from .step_cache import _read_step_cache, _step_cache_keys
                 if step.handler:
-                    _cache_key = make_step_key(step, context.previous_result, context.input, context.variables)
+                    cache_keys = _step_cache_keys(
+                        step, context.previous_result, context.input, context.variables, linear=True
+                    )
                 else:
                     # Agent prompts and attachments consume workflow inputs,
                     # not the handler context prepared by lifecycle hooks.
-                    _cache_key = make_step_key(step, previous_output, input, all_variables)
+                    cache_keys = _step_cache_keys(step, previous_output, input, all_variables, linear=True)
+                _cache_key = cache_keys[0]
                 try:
-                    _cached = copy.deepcopy(_step_cache.get(_cache_key))
+                    _cached = _read_step_cache(_step_cache, cache_keys, step, linear=True)
                 except Exception:
                     _cached = None
                     logger.warning("Could not restore cached workflow step '%s'", step.name)
@@ -2213,7 +2226,7 @@ class AgentFlow:
                     continue
             
             # Gap 3c: Check for cross-step handoff cycles
-            self._check_handoff_cycle(step)
+            self._check_handoff_cycle(step, i)
             
             # Execute step with retry and guardrail support
             output = None
@@ -3367,11 +3380,15 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
             if _replay is not None:
                 _replay["status"] = "cached"
 
-        return _with_step_cache(
+        result = _with_step_cache(
             getattr(self, "_step_cache", None),
             step, (previous_output, input, all_variables), _run_uncached,
             verbose=verbose, on_hit=_on_hit,
         )
+        # Older successful cache entries predate the failure discriminator.
+        if not result.get("error"):
+            result.setdefault("failed", False)
+        return result
 
     def _execute_single_step_uncached(
         self, 
@@ -3419,6 +3436,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                 # Propagate a nested stop request so an on_error="stop" step
                 # inside the loop halts the enclosing workflow, not just the loop.
                 "stop": loop_result.get("stop", False),
+                "failed": loop_result.get("failed", False),
                 "variables": loop_result.get("variables", all_variables)
             }
         
@@ -3432,6 +3450,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                 # Propagate a nested stop request so an on_error="stop" step
                 # inside the parallel block halts the enclosing workflow.
                 "stop": parallel_result.get("stop", False),
+                "failed": parallel_result.get("failed", False),
                 "variables": parallel_result.get("variables", all_variables)
             }
         
@@ -3443,6 +3462,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                 "step": f"route_{index}",
                 "output": route_result.get("output", ""),
                 "stop": route_result.get("stop", False),
+                "failed": route_result.get("failed", False),
                 "variables": route_result.get("variables", all_variables)
             }
         
@@ -3454,6 +3474,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                 "step": f"repeat_{index}",
                 "output": repeat_result.get("output", ""),
                 "stop": repeat_result.get("stop", False),
+                "failed": repeat_result.get("failed", False),
                 "variables": repeat_result.get("variables", all_variables)
             }
         
@@ -3469,6 +3490,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                 # discussion, and so a nested Discussion is not stringified into
                 # a Task action by _normalize_single_step.
                 "stop": discussion_result.get("stop", False),
+                "failed": discussion_result.get("failed", False),
                 "variables": discussion_result.get("variables", all_variables)
             }
         
@@ -3480,6 +3502,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                 "step": f"if_{index}",
                 "output": if_result.get("output", ""),
                 "stop": if_result.get("stop", False),
+                "failed": if_result.get("failed", False),
                 "variables": if_result.get("variables", all_variables)
             }
         
@@ -3494,6 +3517,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                 "step": f"include:{step.recipe or getattr(step.workflow, 'name', None) or 'workflow'}",
                 "output": combined_output,
                 "stop": include_result.get("stop", False),
+                "failed": include_result.get("failed", False),
                 "variables": include_result.get("variables", all_variables)
             }
         
@@ -3613,6 +3637,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                     "step": normalized.name,
                     "output": output if output is not None else previous_output,
                     "stop": True,
+                    "failed": True,
                     "error": str(step_error),
                     "variables": all_variables
                 }
@@ -3624,6 +3649,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                 "step": normalized.name,
                 "output": output,
                 "stop": state["stop"],
+                "failed": True,
                 "error": str(step_error),
                 "variables": all_variables
             }
@@ -3643,6 +3669,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
             "step": normalized.name,
             "output": output,
             "stop": state["stop"],
+            "failed": False,
             "variables": all_variables
         }
 
@@ -3803,6 +3830,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
         
         # Execute matched route steps
         route_stopped = False
+        route_failed = False
         for idx, step in enumerate(matched_route):
             step_result = self._execute_single_step_internal(
                 step, output, input, all_variables, model, verbose, idx, stream=stream, depth=depth+1
@@ -3811,11 +3839,12 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
             output = step_result["output"]
             all_variables.update(step_result.get("variables", {}))
             
+            route_failed = route_failed or step_result.get("failed", False)
             if step_result.get("stop"):
                 route_stopped = True
                 break
         
-        return {"steps": results, "output": output, "variables": all_variables, "stop": route_stopped}
+        return {"steps": results, "output": output, "variables": all_variables, "stop": route_stopped, "failed": route_failed}
     
     def _llm_summarize_for_parallel(
         self,
@@ -4126,6 +4155,7 @@ CONCISE SUMMARY:"""
         succeeded = {}   # idx -> {"result": {...}, "delta": {...}, "stop": bool}
         failed = {}      # idx -> {"error": e, "delta": {...} | None, "stop": bool}
         parallel_stopped = False
+        parallel_failed = False
 
         # Branch threads cannot be killed: the stop scope (set on exit) makes any
         # agent turn still running after timeout/fail_fast/caller exit stop at
@@ -4218,6 +4248,7 @@ CONCISE SUMMARY:"""
                                 "output": None,
                                 "delta": None,
                                 "stop": branch_stop,
+                                "failed": step_result.get("failed", False),
                             }
                             continue
                         succeeded[idx] = {
@@ -4225,6 +4256,7 @@ CONCISE SUMMARY:"""
                             "output": step_result["output"],
                             "delta": self._branch_variable_delta(step_result.get("variables")),
                             "stop": branch_stop,
+                            "failed": step_result.get("failed", False),
                         }
                         continue
 
@@ -4279,10 +4311,12 @@ CONCISE SUMMARY:"""
                 # same way).
                 if info["delta"] is not None:
                     branch_deltas.append((idx, info["delta"]))
+                parallel_failed = parallel_failed or info["failed"]
                 if info["stop"]:
                     parallel_stopped = True
             elif idx in failed:
                 info = failed[idx]
+                parallel_failed = True
                 errors.append({"step": idx, "error": info["error"]})
                 # partial_ok: record the failure but keep going; fold neither the
                 # exception text into outputs nor skip the index alignment.
@@ -4313,7 +4347,7 @@ CONCISE SUMMARY:"""
         if verbose:
             print(f"✅ Parallel complete: {len(outputs)} results")
         
-        return {"steps": results, "output": combined_output, "variables": all_variables, "stop": parallel_stopped}
+        return {"steps": results, "output": combined_output, "variables": all_variables, "stop": parallel_stopped, "failed": parallel_failed}
     
     @_replay_pattern("loop")
     def _execute_loop(
@@ -4341,6 +4375,7 @@ CONCISE SUMMARY:"""
         # Tracks whether any iteration requested a workflow stop (on_error="stop")
         # so the signal can propagate to the enclosing workflow, not just this loop.
         loop_stopped = False
+        loop_failed = False
         
         # Get items from variable, CSV, or file
         if loop_step.over:
@@ -4355,20 +4390,12 @@ CONCISE SUMMARY:"""
                 # Try to parse as JSON list first (handles agent output like '["a", "b", "c"]')
                 items = self._parse_list_from_string(items)
         elif loop_step.from_csv:
-            try:
-                with open(loop_step.from_csv, 'r', encoding='utf-8') as f:
-                    reader = csv.DictReader(f)
-                    items = list(reader)
-            except Exception as e:
-                logger.error(f"Failed to read CSV {loop_step.from_csv}: {e}")
-                items = []
+            with open(loop_step.from_csv, 'r', encoding='utf-8') as f:
+                reader = csv.DictReader(f)
+                items = list(reader)
         elif loop_step.from_file:
-            try:
-                with open(loop_step.from_file, 'r', encoding='utf-8') as f:
-                    items = [line.strip() for line in f if line.strip()]
-            except Exception as e:
-                logger.error(f"Failed to read file {loop_step.from_file}: {e}")
-                items = []
+            with open(loop_step.from_file, 'r', encoding='utf-8') as f:
+                items = [line.strip() for line in f if line.strip()]
         
         num_items = len(items)
         
@@ -4439,6 +4466,7 @@ CONCISE SUMMARY:"""
                     iteration_output = opt_prev
                     iteration_results = []
                     iteration_stopped = False
+                    iteration_failed = False
                     for step_idx, step in enumerate(steps_to_run):
                         step_result = self._execute_single_step_internal(
                             step, iteration_output, input, loop_vars, model, False, step_idx, stream=False, depth=depth+1
@@ -4454,6 +4482,7 @@ CONCISE SUMMARY:"""
                             loop_vars.update(step_vars)
                         # A failed step with on_error="stop" signals a stop; halt
                         # this iteration instead of feeding later steps forward.
+                        iteration_failed = iteration_failed or step_result.get("failed", False)
                         if step_result.get("stop"):
                             iteration_stopped = True
                             break
@@ -4465,6 +4494,7 @@ CONCISE SUMMARY:"""
                         "output": iteration_output,
                         "steps": iteration_results,
                         "stop": iteration_stopped,
+                        "failed": iteration_failed,
                         # Only what this iteration actually wrote, so untouched
                         # variables keep the parent's own objects instead of being
                         # replaced by this iteration's deep-copied clones.
@@ -4495,6 +4525,7 @@ CONCISE SUMMARY:"""
                     except Exception as e:
                         logger.error(f"Parallel loop iteration {idx} failed: {e}")
                         self.status = "failed"
+                        loop_failed = True
                         indexed_results.append((idx, {"step": f"loop_{idx}", "output": None, "error": str(e)}))
                 
                 # Sort by index to maintain order
@@ -4505,6 +4536,7 @@ CONCISE SUMMARY:"""
                     results.append({"step": f"{step_result['step']}_{idx}", "output": step_result["output"]})
                     outputs.append(step_result["output"])
                     iteration_deltas.append((idx, step_result.get("variable_delta") or {}))
+                    loop_failed = loop_failed or step_result.get("failed", False)
                     if step_result.get("stop"):
                         loop_stopped = True
 
@@ -4590,6 +4622,7 @@ CONCISE SUMMARY:"""
                             step_vars = step_result.get("variables")
                             if step_vars and step_vars is not all_variables:
                                 all_variables.update(step_vars)
+                            loop_failed = loop_failed or step_result.get("failed", False)
                             if step_result.get("stop"):
                                 iteration_stopped = True
                                 break
@@ -4642,7 +4675,7 @@ CONCISE SUMMARY:"""
         if verbose:
             print(f"📦 Loop stored {len(outputs)} results in variable: '{output_var_name}'")
         
-        return {"steps": results, "output": combined_output, "variables": all_variables, "stop": loop_stopped}
+        return {"steps": results, "output": combined_output, "variables": all_variables, "stop": loop_stopped, "failed": loop_failed}
     
     def _parse_list_from_string(self, text: str) -> List[Any]:
         """
@@ -4735,6 +4768,7 @@ CONCISE SUMMARY:"""
         transcript = []
         stopped = False
         discussion_stopped = False
+        discussion_failed = False
 
         if verbose:
             names = [getattr(a, "name", getattr(a, "__name__", str(a))) for a in discussion.agents]
@@ -4775,6 +4809,7 @@ CONCISE SUMMARY:"""
                 # A speaker with on_error="stop" (the Task default) halts the
                 # whole workflow, not just the discussion: honor its stop signal
                 # rather than burning the rest of the round budget.
+                discussion_failed = discussion_failed or step_result.get("failed", False)
                 if step_result.get("stop"):
                     stopped = True
                     discussion_stopped = True
@@ -4807,6 +4842,7 @@ CONCISE SUMMARY:"""
             "output": output,
             "variables": {"discussion_transcript": "\n".join(transcript)},
             "stop": discussion_stopped,
+            "failed": discussion_failed,
         }
 
     @_replay_pattern("repeat")
@@ -4825,6 +4861,7 @@ CONCISE SUMMARY:"""
         results = []
         output = previous_output
         repeat_stopped = False
+        repeat_failed = False
         
         if verbose:
             print(f"🔄 Repeating up to {repeat_step.max_iterations} times...")
@@ -4857,6 +4894,7 @@ CONCISE SUMMARY:"""
                 # A member that requests a stop must halt the remaining members
                 # immediately; otherwise a later member's success would silently
                 # discard the stop request and let the flow continue.
+                repeat_failed = repeat_failed or step_result.get("failed", False)
                 if step_result.get("stop"):
                     repeat_stopped = True
                     break
@@ -4882,7 +4920,7 @@ CONCISE SUMMARY:"""
                     logger.error(f"Repeat until condition failed: {e}")
         
         all_variables["repeat_iterations"] = iteration + 1 if repeat_step.max_iterations > 0 else 0
-        return {"steps": results, "output": output, "variables": all_variables, "stop": repeat_stopped}
+        return {"steps": results, "output": output, "variables": all_variables, "stop": repeat_stopped, "failed": repeat_failed}
     
     @_replay_pattern("if")
     def _execute_if(
@@ -4927,6 +4965,7 @@ CONCISE SUMMARY:"""
         
         # Execute the selected branch
         if_stopped = False
+        if_failed = False
         for idx, step in enumerate(steps_to_execute):
             step_result = self._execute_single_step_internal(
                 step, output, input, all_variables, model, verbose, idx, stream=stream, depth=depth
@@ -4935,11 +4974,12 @@ CONCISE SUMMARY:"""
             output = step_result["output"]
             all_variables.update(step_result.get("variables", {}))
             
+            if_failed = if_failed or step_result.get("failed", False)
             if step_result.get("stop"):
                 if_stopped = True
                 break
         
-        return {"steps": results, "output": output, "variables": all_variables, "stop": if_stopped}
+        return {"steps": results, "output": output, "variables": all_variables, "stop": if_stopped, "failed": if_failed}
     
     def _evaluate_condition(
         self,
@@ -5016,6 +5056,7 @@ CONCISE SUMMARY:"""
                 "output": error_msg,
                 "variables": all_variables,
                 "stop": True,
+                "failed": True,
             }
 
         # Cycle detection. The chain lives in a ContextVar so it survives the
@@ -5251,10 +5292,10 @@ def _with_step_cache(cache, step, key_args, run_uncached, *, verbose=False, on_h
     """
     if cache is None:
         return run_uncached()
-    from .step_cache import make_step_key
-    key = make_step_key(step, *key_args)
+    from .step_cache import _read_step_cache, _step_cache_keys
+    keys = _step_cache_keys(step, *key_args)
     try:
-        hit = copy.deepcopy(cache.get(key))
+        hit = _read_step_cache(cache, keys, step)
     except Exception:
         hit = None
         logger.warning("Could not restore cached workflow step")
@@ -5268,7 +5309,7 @@ def _with_step_cache(cache, step, key_args, run_uncached, *, verbose=False, on_h
     result = run_uncached()
     if isinstance(result, dict) and not result.get("error"):
         try:
-            cache.set(key, copy.deepcopy(result))
+            cache.set(keys[0], copy.deepcopy(result))
         except Exception:
             logger.warning("Could not cache workflow step")
     return result

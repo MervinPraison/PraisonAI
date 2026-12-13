@@ -205,7 +205,7 @@ def configure_host(
                         name=kwargs.pop("name", "PraisonAI"),
                         instructions=instructions,
                         llm=kwargs.pop(
-                            "llm", os.getenv("PRAISONAI_MODEL", "gpt-4o-mini")
+                            "llm", os.getenv("PRAISONAI_MODEL", "gpt-6-luna")
                         ),
                         **kwargs,
                     )
@@ -436,7 +436,7 @@ def build_ui_app(preset: UIPreset):
                     
                     client = AsyncOpenAI(api_key=api_key)
                     stream = await client.chat.completions.create(
-                        model=os.getenv("PRAISONAI_MODEL", "gpt-4o-mini"),
+                        model=os.getenv("PRAISONAI_MODEL", "gpt-6-luna"),
                         messages=[
                             {"role": "system", "content": preset.agent_kwargs.get("instructions", "You are a helpful assistant.")},
                             {"role": "user", "content": str(message)},

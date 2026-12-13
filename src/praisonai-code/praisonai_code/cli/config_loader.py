@@ -429,7 +429,7 @@ def get_config_schema() -> Dict[str, Any]:
         "rag": {
             "include_citations": "Include citations in response (default: true)",
             "max_context_tokens": "Maximum context tokens (default: 4000)",
-            "model": "LLM model to use (default: gpt-4o-mini)",
+            "model": "LLM model to use (default: gpt-6-luna)",
         },
         "server": {
             "host": "Server host (default: '127.0.0.1')",

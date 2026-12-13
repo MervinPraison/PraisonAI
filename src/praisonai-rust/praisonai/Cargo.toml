@@ -53,7 +53,7 @@ lazy_static = "1"
 toml = "0.8"
 
 # Derive macros
-praisonai-derive = { path = "../praisonai-derive", version = "0.2.0" }
+praisonai-derive = { path = "../praisonai-derive", version = "0.3.0" }
 
 [dev-dependencies]
 tokio-test = { workspace = true }

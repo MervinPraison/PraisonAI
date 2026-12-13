@@ -86,7 +86,7 @@ class UnifiedSession:
     _baseline_request_count: int = field(default=0, init=False, repr=False)
     
     # Model info
-    current_model: str = "gpt-4o-mini"
+    current_model: str = "gpt-6-luna"
     
     def add_message(self, role: str, content: str) -> None:
         """Add a message to the session."""

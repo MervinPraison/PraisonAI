@@ -285,7 +285,7 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             config=self._streaming_config,
             platform="slack",
         )
-        placeholder_message_id = await streamer.start()
+        await streamer.start()
         try:
             response = await self._session.chat(
                 self._agent, user_id, text,
@@ -297,10 +297,7 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             )
             send_result = self.fire_message_sending(channel_id, str(response))
             if send_result["cancel"]:
-                try:
-                    await self.delete_message(channel_id, placeholder_message_id)
-                except Exception:
-                    pass
+                await streamer.abort()
                 return ""
 
             # Extract any MEDIA: directives before finalizing so an audio
@@ -327,10 +324,7 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                         logger.error(f"Failed to upload audio to Slack: {e}")
             return send_result["content"]
         except Exception:
-            try:
-                await self.delete_message(channel_id, placeholder_message_id)
-            except Exception:
-                pass
+            await streamer.abort()
             raise
 
     def enable_stt(self, enabled: bool = True) -> None:
@@ -869,7 +863,8 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                         await self._ack.done(ack_ctx, react_fn=_slack_react, unreact_fn=_slack_unreact)
                 except Exception as e:
                     logger.error(f"Agent error: {e}")
-                    await say(text=failure_reply_text(e), thread_ts=event.get("ts"))
+                    if not bot_author:
+                        await say(text=failure_reply_text(e), thread_ts=event.get("ts"))
         
         @self._app.event("app_mention")
         async def handle_mention(event, say):
@@ -980,7 +975,8 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                     )
                 except Exception as e:
                     logger.error(f"Agent error: {e}")
-                    await say(text=failure_reply_text(e), thread_ts=event.get("ts"))
+                    if not bot_author:
+                        await say(text=failure_reply_text(e), thread_ts=event.get("ts"))
         
         for command, handler in self._command_handlers.items():
             @self._app.command(f"/{command}")

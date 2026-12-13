@@ -48,6 +48,13 @@ _FALLBACK_PRICING: Dict[str, Dict[str, float]] = {
     "gpt-5.6": {"input": 4.00, "output": 20.00, "cache_read": 0.1, "cache_write": 1.25},
     "gpt-5.6-luna": {"input": 0.20, "output": 1.20, "cache_read": 0.1, "cache_write": 1.25},
     "gpt-5.6-terra": {"input": 2.00, "output": 12.00, "cache_read": 0.1, "cache_write": 1.25},
+    "gpt-6-luna": {"input": 0.10, "output": 0.50, "cache_read": 0.1, "cache_write": 1.25},
+    "gpt-6.1-terra": {"input": 1.00, "output": 5.00, "cache_read": 0.05, "cache_write": 1.25},
+    "gpt-6-sol": {"input": 2.00, "output": 10.00, "cache_read": 0.1, "cache_write": 1.25},
+    "gpt-6.1-sol": {"input": 2.00, "output": 10.00, "cache_read": 0.05, "cache_write": 1.25},
+    "gpt-6.2-sol": {"input": 2.00, "output": 10.00, "cache_read": 0.05, "cache_write": 1.25},
+    "gpt-6-astra": {"input": 10.00, "output": 50.00, "cache_read": 0.1, "cache_write": 1.25},
+    "gpt-6.2-astra": {"input": 8.00, "output": 40.00, "cache_read": 0.05, "cache_write": 1.25},
     # Anthropic models ("claude-opus-4" is Opus 4.5+; Opus 4.0/4.1 kept their old price)
     "claude-opus-4": {"input": 5.00, "output": 25.00, "cache_read": 0.1, "cache_write": 1.25},
     "claude-opus-4-0": {"input": 15.00, "output": 75.00, "cache_read": 0.1, "cache_write": 1.25},

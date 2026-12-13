@@ -97,3 +97,17 @@ def test_newline_command_separator_is_found():
     """A newline (or CR) separates commands and must be refused."""
     assert _find_shell_syntax("echo first\ntouch proof.txt") == "\n"
     assert _find_shell_syntax("echo first\rtouch proof.txt") == "\r"
+
+
+def test_windows_quoted_argv_preserves_paths(monkeypatch, tmp_path):
+    from unittest.mock import Mock
+    from praisonaiagents.tools import shell_tools
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setattr(shell_tools.platform, "system", lambda: "Windows")
+    popen = Mock(side_effect=OSError("stop before process creation"))
+    monkeypatch.setattr(shell_tools.subprocess, "Popen", popen)
+    ShellTools().execute_command(r'"C:\My Python\python.exe" "C:\my scripts\hello.py"')
+    assert popen.call_args.args[0] == [r"C:\My Python\python.exe", r"C:\my scripts\hello.py"]
+    assert popen.call_args.kwargs["shell"] is False

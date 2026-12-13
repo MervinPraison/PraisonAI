@@ -109,6 +109,14 @@ def test_score_minhash_method_removes_near_dups():
     assert r["kept_n"] == 1
 
 
+def test_diversity_does_not_count_bigrams_across_rows():
+    rows = _rows("red", "green", "blue")
+    result = score(rows, {"near_dup": False})
+    assert result["kept_n"] == 3
+    assert result["metrics"]["distinct_2"] == 0.0
+    assert any("low instruction diversity" in warning for warning in result["warnings"])
+
+
 def test_unknown_method_raises():
     import pytest
     with pytest.raises(ValueError):
@@ -220,3 +228,15 @@ def test_default_method_is_sliding_and_matches_legacy():
     rows = _rows(dup_a, dup_a + " today")  # >0.7 char-4gram Jaccard, adjacent
     kept, dropped = near_dedup(rows, {})  # no method → sliding default
     assert dropped == 1 and len(kept) == 1
+
+
+def test_global_dedup_yields_rows_before_reading_the_rest_of_the_file(tmp_path):
+    import pytest
+
+    path = tmp_path / "rows.jsonl"
+    row = _rows("one valid prompt")[0]
+    path.write_text(json.dumps(row) + "\nnot JSON\n", encoding="utf-8")
+    result = global_dedup([str(path)], {"near_dup": False})
+    assert next(result) == row
+    with pytest.raises(json.JSONDecodeError):
+        next(result)
