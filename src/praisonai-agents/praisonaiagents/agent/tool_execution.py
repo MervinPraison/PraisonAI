@@ -3876,10 +3876,21 @@ class ToolExecutionMixin:
         policy = getattr(self, "_policy", None)
         if policy is not None and hasattr(policy, "check_tool"):
             try:
+                from ..policy import PolicyEngine
+
+                # Built-in rules stamp their policy name on every match. Apply
+                # the engine default only if neither callable name matched.
+                # Custom checkers' decisions remain binding even without metadata.
+                matched = None
                 for name in self._tool_permission_names(function_name, tools):
                     result = policy.check_tool(name, arguments)
+                    if type(policy) is PolicyEngine and result.policy_name is None:
+                        continue
+                    matched = result
                     if not getattr(result, "allowed", True):
                         break
+                if matched is not None:
+                    result = matched
             except Exception as e:  # noqa: BLE001
                 # Fail closed: an operator opted into policy enforcement, so a
                 # broken/misconfigured PolicyEngine must deny rather than let a

@@ -145,6 +145,38 @@ async def test_legacy_approval_gates_advertised_function(requested, requirement,
     assert calls == (["actual", "actual"] if mode == "BYPASS" else [])
 
 
+@pytest.mark.parametrize("strict", [True, False])
+@pytest.mark.parametrize("allowed,denied,expected", [
+    ("actual", None, True),
+    ("legacy", None, True),
+    (None, None, False),
+    ("actual", "legacy", False),
+    ("legacy", "actual", False),
+])
+async def test_alias_policy_defaults(strict, allowed, denied, expected):
+    from praisonaiagents.policy import Policy, PolicyAction, PolicyConfig, PolicyEngine, PolicyRule
+
+    calls = []
+
+    def actual() -> str:
+        calls.append("actual")
+        return "ok"
+
+    actual.name = "legacy"
+    agent = make(tools=[actual])
+    engine = PolicyEngine(PolicyConfig(strict_mode=strict, default_action="deny"))
+    rules = [
+        PolicyRule(action=action, resource=f"tool:{name}")
+        for action, name in [(PolicyAction.ALLOW, allowed), (PolicyAction.DENY, denied)]
+        if name is not None
+    ]
+    engine.add_policy(Policy(name="tools", rules=rules))
+    agent._policy = engine
+    agent.execute_tool("actual", {})
+    await agent.execute_tool_async("legacy", {})
+    assert calls == (["actual", "actual"] if expected else [])
+
+
 @pytest.mark.parametrize("gate", ["plan", "policy"])
 async def test_legacy_name_restrictions(gate):
     from types import SimpleNamespace
