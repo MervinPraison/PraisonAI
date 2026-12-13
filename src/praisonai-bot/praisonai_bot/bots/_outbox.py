@@ -87,6 +87,7 @@ logger = logging.getLogger(__name__)
 _DEFAULT_TTL_SECONDS = 7 * 86400
 _DEFAULT_MAX_SIZE = 50_000
 _DEFAULT_MAX_ATTEMPTS = 5
+_SEND_CLAIM_SECONDS = 300
 # Issue #3519: a recoverable/transient failure must be BOTH attempt-exhausted
 # AND at least this old before it is dead-lettered, so a brief channel outage
 # no longer permanently drops deliverable messages. 6h ≫ any realistic channel
@@ -671,13 +672,13 @@ class OutboundQueue:
             # Check if already claimed
             if key in self._active_claims:
                 claim_age = now - self._active_claims[key]
-                if claim_age < 300:  # 5 minute claim timeout
+                if claim_age < _SEND_CLAIM_SECONDS:
                     return None
             
             # Claim it
             self._active_claims[key] = now
             
-            stale_claim_cutoff = now - 300  # mirrors _get_pending_entries
+            stale_claim_cutoff = now - _SEND_CLAIM_SECONDS
             with closing(self._connect()) as conn:
                 # Claim retryable rows, plus stale 'sending' rows whose owning
                 # process died without recording a terminal status. Without the
@@ -760,7 +761,7 @@ class OutboundQueue:
         preserved with no per-lane gate.
         """
         with self._lock, closing(self._connect()) as conn:
-            stale_claim_cutoff = time.time() - 300  # 5 minute stale claim timeout
+            stale_claim_cutoff = time.time() - _SEND_CLAIM_SECONDS
             select_cols = """
                 SELECT id, ts, idempotency_key, target, payload, metadata,
                        status, attempts, last_attempt, error, sent_at

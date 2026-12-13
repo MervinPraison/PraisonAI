@@ -510,9 +510,9 @@ class DurableDelivery:
     ) -> bool:
         """Send a message with optional durability.
         
-        If outbox is configured, the message is persisted before sending
-        and marked as sent only on success. On failure, it remains in the
-        queue for later retry via drain_pending().
+        SQLite-backed delivery attempts the initial send once. Retry delays
+        and later attempts go through drain_pending(), including any
+        Retry-After value from the platform.
         
         Args:
             channel_id: Target channel ID
@@ -557,10 +557,16 @@ class DurableDelivery:
         
         # SQLite reserves the initial send in the enqueue transaction. The
         # drain worker sees that same claim and cannot send the row concurrently.
-        from ._outbox import OutboundQueue
+        from ._outbox import OutboundQueue, _SEND_CLAIM_SECONDS
 
         target = f"{self.platform}:{channel_id}" if self.platform else channel_id
-        if isinstance(self.outbox, OutboundQueue):
+        uses_sqlite_claim = (
+            isinstance(self.outbox, OutboundQueue)
+            and type(self.outbox).enqueue is OutboundQueue.enqueue
+        )
+        clock = asyncio.get_running_loop().time
+        deadline = clock() + _SEND_CLAIM_SECONDS - 1
+        if uses_sqlite_claim:
             key, state = await self.outbox._enqueue_for_send(
                 idempotency_key, target, payload, metadata,
             )
@@ -584,17 +590,27 @@ class DurableDelivery:
         if self._send_accepts_idempotency_key():
             first_send_kwargs.setdefault("idempotency_key", idempotency_key)
 
-        # Attempt delivery
-        success, error = await deliver_with_retry(
+        attempt = deliver_with_retry(
             self.adapter,
             channel_id,
             content,
             backoff=self.backoff,
-            max_attempts=self.max_attempts,
+            max_attempts=1 if uses_sqlite_claim else self.max_attempts,
             platform=self.platform,
-            **first_send_kwargs
+            **first_send_kwargs,
         )
-        
+        try:
+            if uses_sqlite_claim:
+                # Do not keep retrying inline after the outbox lease can expire.
+                success, error = await asyncio.wait_for(attempt, timeout=deadline - clock())
+            else:
+                success, error = await attempt
+        except asyncio.TimeoutError:
+            # The adapter may have delivered before its response timed out.
+            # Let the usual recovered-row reconciliation decide before replay.
+            await self.outbox.mark_failed(key, "Initial delivery timed out", keep_recovered=True)
+            return False
+
         # Update status
         if success:
             await self.outbox.mark_sent(key)

@@ -102,3 +102,51 @@ async def test_cancelled_initial_send_is_recovered_by_existing_restart_path(tmp_
     adapter = RecordingAdapter()
     assert await DurableDelivery(reloaded, adapter).drain_pending() == (1, 0)
     assert adapter.calls == [("room", "reply", "k")]
+
+
+@pytest.mark.asyncio
+async def test_custom_enqueue_override_retains_public_contract(tmp_path):
+    class CustomOutbox(OutboundQueue):
+        async def enqueue(self, idempotency_key, target, payload, metadata=None):
+            self.seen_target = target
+            return await super().enqueue(idempotency_key, target, payload, metadata)
+
+    outbox = CustomOutbox(tmp_path / "outbox.sqlite")
+    adapter = RecordingAdapter()
+    assert await DurableDelivery(outbox, adapter).send("room", "reply", idempotency_key="key")
+    assert outbox.seen_target == "room"
+    assert adapter.calls == [("room", "reply", "key")]
+
+
+@pytest.mark.asyncio
+async def test_long_retry_after_is_saved_for_drain_instead_of_inline_retry(tmp_path):
+    class ThrottledAdapter(RecordingAdapter):
+        async def send_message(self, channel_id, content, *, idempotency_key=None):
+            await super().send_message(channel_id, content, idempotency_key=idempotency_key)
+            raise ConnectionError("temporarily unavailable; retry_after: 400")
+
+    outbox = OutboundQueue(tmp_path / "outbox.sqlite")
+    adapter = ThrottledAdapter()
+    delivery = DurableDelivery(outbox, adapter, max_attempts=3)
+    assert not await asyncio.wait_for(delivery.send("room", "reply", idempotency_key="k"), timeout=2)
+    assert outbox.status_for("k") == "failed"
+    assert "retry_after: 400" in outbox.list()[0].error
+    assert await delivery.drain_pending() == (0, 0)
+    assert adapter.calls == [("room", "reply", "k")]
+
+
+@pytest.mark.asyncio
+async def test_initial_attempt_timeout_marks_the_outcome_unknown(monkeypatch, tmp_path):
+    from praisonai_bot.bots import _outbox
+
+    class SlowAdapter(RecordingAdapter):
+        async def send_message(self, channel_id, content, *, idempotency_key=None):
+            await super().send_message(channel_id, content, idempotency_key=idempotency_key)
+            await asyncio.Future()
+
+    monkeypatch.setattr(_outbox, "_SEND_CLAIM_SECONDS", 1.1)
+    outbox = OutboundQueue(tmp_path / "outbox.sqlite")
+    adapter = SlowAdapter()
+    assert not await DurableDelivery(outbox, adapter).send("room", "reply", idempotency_key="k")
+    assert outbox.status_for("k") == "recovered"
+    assert adapter.calls == [("room", "reply", "k")]
