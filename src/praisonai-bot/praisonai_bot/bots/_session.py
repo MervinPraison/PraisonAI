@@ -2449,6 +2449,25 @@ class BotSessionManager:
         """Get list of user IDs with active runs."""
         return list(self._active_runs.keys())
 
+    def is_session_busy(self, storage_key: str) -> bool:
+        """Whether an agent turn is in flight for a resolved session key.
+
+        Reads the same run state used by the idle-dormancy probe
+        (``_active_runs`` / ``_in_flight``); this is an activity read, not a
+        second run-state machine.
+        """
+        return (
+            storage_key in self._active_runs
+            or self._in_flight.get(storage_key, 0) > 0
+        )
+
+    def seconds_since_activity(self, storage_key: str) -> float | None:
+        """Seconds since the resolved session key last recorded activity."""
+        timestamp = self._last_active.get(storage_key)
+        if timestamp is None:
+            return None
+        return max(0.0, time.monotonic() - timestamp)
+
     def note_run_progress(self) -> None:
         """Record in-run progress for channel-health liveness (Issue #2393).
 

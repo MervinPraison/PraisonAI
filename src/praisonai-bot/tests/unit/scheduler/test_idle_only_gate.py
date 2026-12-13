@@ -176,6 +176,72 @@ def test_activity_is_specific_to_the_target_session():
     assert not is_session_idle(make_job(), gateway)
 
 
+def test_channel_bot_activity_is_observed_for_idle_gate():
+    import time as _time
+    from types import SimpleNamespace
+
+    from praisonai_bot.bots._session import BotSessionManager
+    from praisonai_bot.gateway.server import WebSocketGateway
+    from praisonaiagents.scheduler.due import is_session_idle
+
+    gateway = WebSocketGateway()
+    manager = BotSessionManager(platform="telegram")
+    gateway._channel_bots["telegram"] = SimpleNamespace(_session=manager)
+
+    # An in-flight channel turn is busy even though no WebSocket session
+    # carries this id -- native channel sessions must be observed too.
+    manager._active_runs["live"] = object()
+    assert not is_session_idle(make_job(), gateway)
+    manager._active_runs.clear()
+
+    # Recent channel conversation activity respects the idle threshold.
+    manager._last_active["live"] = _time.monotonic() - 5
+    assert not is_session_idle(make_job(), gateway)
+    manager._last_active["live"] = _time.monotonic() - 120
+    assert is_session_idle(make_job(), gateway)
+
+
+def test_channel_bot_activity_is_specific_to_the_target_session():
+    from types import SimpleNamespace
+
+    from praisonai_bot.bots._session import BotSessionManager
+    from praisonai_bot.gateway.server import WebSocketGateway
+    from praisonaiagents.scheduler.due import is_session_idle
+
+    gateway = WebSocketGateway()
+    manager = BotSessionManager(platform="telegram")
+    gateway._channel_bots["telegram"] = SimpleNamespace(_session=manager)
+    manager._active_runs["other"] = object()
+
+    assert is_session_idle(make_job(), gateway)
+
+
+@pytest.mark.asyncio
+async def test_channel_busy_session_skips_without_a_model_turn():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from praisonai_bot.bots._session import BotSessionManager
+    from praisonai_bot.gateway.server import WebSocketGateway
+
+    gateway = WebSocketGateway()
+    manager = BotSessionManager(platform="telegram")
+    gateway._channel_bots["telegram"] = SimpleNamespace(_session=manager)
+    manager._active_runs["live"] = object()
+
+    agent = Mock(spec=["chat", "tools"])
+    agent.tools = []
+    runner = Mock(spec=["mark_run"])
+    executor = ScheduledAgentExecutor(
+        runner, agent_resolver=lambda _id: agent, session_activity=gateway,
+    )
+    result = await executor._execute_one(make_job())
+
+    assert (result.status, result.error) == ("skipped", "session_active")
+    agent.chat.assert_not_called()
+    assert runner.mark_run.call_args.kwargs["status"] == "skipped"
+
+
 def test_declarative_idle_gate_requires_a_session():
     from praisonai_bot.scheduler.config_loader import schedule_job_from_config
 

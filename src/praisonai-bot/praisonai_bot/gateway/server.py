@@ -8884,23 +8884,87 @@ class WebSocketGateway:
         except Exception as e:  # pragma: no cover - defensive
             logger.warning("Failed to load declarative schedules: %s", e)
 
-    def is_session_busy(self, session_id: str) -> bool:
-        """Report queued, admitted or running work for a scheduled delivery."""
-        session = self._sessions.get(session_id)
-        return session_id in self._active_turns or bool(session and (
-            session._is_executing or session._inflight_unstarted or not session._inbox.empty()
-        ))
+    def _channel_session_managers(self) -> list[Any]:
+        """Return the live ``BotSessionManager`` behind each channel bot.
 
-    def seconds_since_activity(self, session_id: str) -> Optional[float]:
-        """Return seconds since the target's last conversation message."""
+        Channel adapters expose the manager as ``_session`` or
+        ``_session_mgr``, sometimes behind the ``Bot`` wrapper's ``_adapter``.
+        Same discovery as ``_seed_continuable_session`` so activity reads and
+        delivery seeding stay aligned.
+        """
+        managers: list[Any] = []
+        seen: set[int] = set()
+        for bot in self._channel_bots.values():
+            for holder in (bot, getattr(bot, "_adapter", None)):
+                if holder is None:
+                    continue
+                for attr in ("_session", "_session_mgr"):
+                    manager = getattr(holder, attr, None)
+                    if manager is None or id(manager) in seen:
+                        continue
+                    seen.add(id(manager))
+                    managers.append(manager)
+        return managers
+
+    @staticmethod
+    def _session_activity_keys(manager: Any, session_id: str) -> set[str]:
+        """Candidate storage keys for a configured delivery session id."""
+        keys = {session_id}
+        storage_key = getattr(manager, "_storage_key", None)
+        if callable(storage_key):
+            try:
+                keys.add(storage_key(session_id))
+            except Exception as e:  # noqa: BLE001 - best-effort key lookup
+                logger.debug(
+                    "Session key resolution failed for %r: %s", session_id, e,
+                )
+        return keys
+
+    def is_session_busy(self, session_id: str) -> bool:
+        """Report queued, admitted or running work for a scheduled delivery.
+
+        Covers both the WebSocket gateway's own sessions and the native
+        channel bots' ``BotSessionManager`` run state, so a ``session_target:
+        main`` job waits for either surface.
+        """
         session = self._sessions.get(session_id)
-        if session is None:
-            return None
-        # The connection clock also advances on PING/PONG and metadata updates.
-        # Use message timestamps so a healthy connection can still be idle.
-        messages = session.get_messages(limit=1)
-        last_message = messages[0].timestamp if messages else session.created_at
-        return max(0.0, time.time() - last_message)
+        if session_id in self._active_turns or bool(session and (
+            session._is_executing or session._inflight_unstarted or not session._inbox.empty()
+        )):
+            return True
+        for manager in self._channel_session_managers():
+            keys = self._session_activity_keys(manager, session_id)
+            probe = getattr(manager, "is_session_busy", None)
+            if callable(probe):
+                if any(probe(key) for key in keys):
+                    return True
+                continue
+            active_runs = getattr(manager, "_active_runs", None) or {}
+            in_flight = getattr(manager, "_in_flight", None) or {}
+            if any(key in active_runs or in_flight.get(key, 0) > 0 for key in keys):
+                return True
+        return False
+
+    def seconds_since_activity(self, session_id: str) -> float | None:
+        """Return seconds since the target's last conversation activity."""
+        gaps: list[float] = []
+        session = self._sessions.get(session_id)
+        if session is not None:
+            # The connection clock also advances on PING/PONG and metadata
+            # updates. Use message timestamps so a healthy connection can still
+            # be idle.
+            messages = session.get_messages(limit=1)
+            last_message = messages[0].timestamp if messages else session.created_at
+            gaps.append(max(0.0, time.time() - last_message))
+        for manager in self._channel_session_managers():
+            probe = getattr(manager, "seconds_since_activity", None)
+            if not callable(probe):
+                continue
+            for key in self._session_activity_keys(manager, session_id):
+                gap = probe(key)
+                if isinstance(gap, (int, float)):
+                    gaps.append(float(gap))
+        return min(gaps) if gaps else None
 
     def _start_scheduler_tick(self, interval: float = 15.0) -> None:
         """Start a background task that polls the scheduler for due jobs.
