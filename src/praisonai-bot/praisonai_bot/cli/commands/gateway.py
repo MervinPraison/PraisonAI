@@ -2791,6 +2791,10 @@ def gateway_schedule_add(
     channel: Optional[str] = typer.Option(None, "--channel", help="Delivery platform, e.g. telegram"),
     channel_id: Optional[str] = typer.Option(None, "--channel-id", help="Delivery chat/channel id"),
     pre_run: Optional[str] = typer.Option(None, "--pre-run", help="Optional shell go/no-go gate"),
+    session_id: Optional[str] = typer.Option(None, "--session-id", help="Delivery session ID used for idle checks and shared context"),
+    session_target: Optional[str] = typer.Option(None, "--session-target", help="Agent context: main or isolated"),
+    idle_only: bool = typer.Option(False, "--idle-only", help="Spend the scheduled slot without running if the delivery session is active"),
+    idle_threshold: Optional[float] = typer.Option(None, "--idle-threshold", min=0.0, help="Minimum idle time in seconds"),
     config: str = typer.Option("gateway.yaml", "--config", help="Path to gateway.yaml"),
 ):
     """Add a recurring agent→channel schedule to gateway.yaml.
@@ -2805,7 +2809,8 @@ def gateway_schedule_add(
     _run_schedule_action(
         schedules_command="add", name=name, agent=agent, prompt=prompt,
         cron=cron, every=every, at=at, channel=channel, channel_id=channel_id,
-        pre_run=pre_run, config_file=config,
+        pre_run=pre_run, config_file=config, session_id=session_id,
+        session_target=session_target, idle_only=idle_only, idle_threshold=idle_threshold,
     )
 
 
