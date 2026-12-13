@@ -2615,7 +2615,8 @@ class ToolExecutionMixin:
         # approval requirement was registered under an older Python alias.
         alias_requires_approval = any(self._tool_would_prompt(alias) for alias in aliases)
         mode_decision = self._resolve_permission_mode_decision(
-            tool_name, is_async=is_async, alias_requires_approval=alias_requires_approval
+            tool_name, is_async=is_async, alias_requires_approval=alias_requires_approval,
+            aliases=aliases,
         )
         if mode_decision is not None:
             return mode_decision
@@ -2623,12 +2624,8 @@ class ToolExecutionMixin:
         mcp_risk = self._mcp_tool_approval_risk(tool_name)
         approval_registry = get_approval_registry()
         agent_name = getattr(self, 'name', None)
-        critical_alias = any(
-            approval_registry.get_risk_level(alias, agent_name) == "critical"
-            for alias in aliases
-        )
         request_risk = approval_registry.resolve_risk_level(
-            tool_name, agent_name, "critical" if critical_alias else mcp_risk
+            tool_name, agent_name, mcp_risk, aliases=aliases
         )
 
         backend = getattr(self, '_approval_backend', None)
@@ -2671,7 +2668,7 @@ class ToolExecutionMixin:
                     standing_grant = (
                         approval_registry.is_env_auto_approve()
                         or (request_risk != "critical" and approval_registry.is_yaml_approved(tool_name))
-                        or approval_registry._skill_grant_covers(tool_name, scope_id)
+                        or (request_risk == "low" and approval_registry._skill_grant_covers(tool_name, scope_id))
                         or approval_registry.is_already_approved(
                             tool_name, tool_args, scope_id
                         )
@@ -3058,7 +3055,7 @@ class ToolExecutionMixin:
             )
             return False
 
-    def _resolve_permission_mode_decision(self, function_name, is_async=False, *, alias_requires_approval=False):
+    def _resolve_permission_mode_decision(self, function_name, is_async=False, *, alias_requires_approval=False, aliases=()):
         """Apply ``PermissionMode`` to *function_name*, if a mode is set.
 
         Returns an ``ApprovalDecision`` (or its awaitable in async context) when
@@ -3109,7 +3106,11 @@ class ToolExecutionMixin:
             # registry-required / explicit ``ask`` rule). This closes the gap
             # where a write-capable tool (e.g. ``send_email``) whose name misses
             # the marker list would otherwise be allowed in plan mode.
-            if not alias_requires_approval and self._is_read_only_tool(function_name) and not self._tool_would_prompt(function_name):
+            if (
+                not alias_requires_approval
+                and all(self._is_read_only_tool(name) for name in (function_name, *aliases))
+                and not self._tool_would_prompt(function_name)
+            ):
                 return _wrap(ApprovalDecision(
                     approved=True, reason="PermissionMode.PLAN: read-only tool allowed"
                 ))
@@ -3875,7 +3876,10 @@ class ToolExecutionMixin:
         policy = getattr(self, "_policy", None)
         if policy is not None and hasattr(policy, "check_tool"):
             try:
-                result = policy.check_tool(function_name, arguments)
+                for name in self._tool_permission_names(function_name, tools):
+                    result = policy.check_tool(name, arguments)
+                    if not getattr(result, "allowed", True):
+                        break
             except Exception as e:  # noqa: BLE001
                 # Fail closed: an operator opted into policy enforcement, so a
                 # broken/misconfigured PolicyEngine must deny rather than let a

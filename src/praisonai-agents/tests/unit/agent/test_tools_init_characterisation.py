@@ -145,9 +145,34 @@ async def test_legacy_approval_gates_advertised_function(requested, requirement,
     assert calls == (["actual", "actual"] if mode == "BYPASS" else [])
 
 
+@pytest.mark.parametrize("gate", ["plan", "policy"])
+async def test_legacy_name_restrictions(gate):
+    from types import SimpleNamespace
+    from praisonaiagents.permissions import PermissionMode
+
+    calls = []
+
+    def lookup() -> str:
+        calls.append("lookup")
+        return "ok"
+
+    lookup.name = "send_custom"
+    agent = make(tools=[lookup])
+    if gate == "plan":
+        agent._permission_mode = PermissionMode.PLAN
+    else:
+        agent._policy = SimpleNamespace(
+            check_tool=lambda name, args: SimpleNamespace(allowed=name != "send_custom")
+        )
+    agent.execute_tool("lookup", {})
+    await agent.execute_tool_async("send_custom", {})
+    assert calls == []
+
+
 @pytest.mark.parametrize("attached", [True, False])
-@pytest.mark.parametrize("risk", ["critical", "high"])
-async def test_yaml_grant_respects_legacy_risk(monkeypatch, attached, risk):
+@pytest.mark.parametrize("grant", ["yaml", "skill"])
+@pytest.mark.parametrize("risk", ["critical", "high", "low"])
+async def test_grant_respects_legacy_risk(monkeypatch, attached, risk, grant):
     from praisonaiagents import approval
     from praisonaiagents.approval.protocols import ApprovalDecision
 
@@ -172,13 +197,17 @@ async def test_yaml_grant_respects_legacy_risk(monkeypatch, attached, risk):
     agent = make(tools=[actual])
     registry.add_requirement("legacy", risk_level=risk, agent_name=agent.name)
     registry.add_requirement("actual", risk_level="low")
-    registry.set_yaml_approved_tools(["actual"])
+    if grant == "yaml":
+        registry.set_yaml_approved_tools(["actual"])
+    else:
+        registry.auto_approve_tool("actual", agent._approval_scope_id or agent.name)
     registry.set_backend(Reject())
     agent._approval_backend = Reject() if attached else None
     agent.execute_tool("actual", {})
     await agent.execute_tool_async("legacy", {})
-    assert prompts == ([("actual", "critical")] * 2 if risk == "critical" else [])
-    assert calls == ([] if risk == "critical" else ["actual", "actual"])
+    requires_prompt = risk == "critical" or (grant == "skill" and risk != "low")
+    assert prompts == ([("actual", risk)] * 2 if requires_prompt else [])
+    assert calls == ([] if requires_prompt else ["actual", "actual"])
 
 
 def test_decorated_python_alias_does_not_shadow_an_advertised_name():
