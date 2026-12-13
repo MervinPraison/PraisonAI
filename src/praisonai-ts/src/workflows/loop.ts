@@ -239,18 +239,13 @@ export class Loop<TStep = any, TItem = any, TOutput = string> {
         const ctx = context ?? createLoopContext();
 
         // Merge input into context metadata
-        if (Array.isArray(input)) {
-            // Direct array input - use as items if no 'over' specified
-            if (!this.config.over) {
-                ctx.metadata['_directItems'] = input;
-                (this.config as any).over = '_directItems';
-            }
-        } else {
+        if (!Array.isArray(input)) {
             Object.assign(ctx.metadata, input);
         }
 
-        // Get items to iterate
-        const items = await this.getItems(ctx);
+        const items = Array.isArray(input) && !this.config.over
+            ? input
+            : await this.getItems(ctx);
         const total = Math.min(items.length, this.config.maxIterations);
 
         const results: TOutput[] = [];
