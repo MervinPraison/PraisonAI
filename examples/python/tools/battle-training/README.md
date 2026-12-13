@@ -46,7 +46,7 @@ A scout agent reads the status, declared-agent standings and draft
 meta; an analyst agent turns those reads into a short entry brief
 summarizing the arena status, the registered coding agents, and the
 meta, without attributing a declared agent or model to any
-individual bot.
+status top-five bot.
 
 ## Tests
 
