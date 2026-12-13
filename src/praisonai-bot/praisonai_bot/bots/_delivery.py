@@ -376,17 +376,20 @@ async def deliver_with_retry(
                 )
                 return False, f"{PERMANENT_ERROR_PREFIX} {last_error}"
             
-            # Check if we're out of attempts
+            # Extract the platform hint before the final-attempt exit. A durable
+            # caller receives only the error text and uses it to schedule retry.
+            mandated = server_retry_after(e)
             if attempt >= max_attempts:
                 logger.warning(
                     f"[{platform}] Delivery failed after {attempt} attempts "
                     f"to {channel_id}: {e}"
                 )
+                if mandated is not None and server_retry_after(Exception(last_error)) != mandated:
+                    last_error = f"[retry_after: {mandated:f}] {last_error}"
                 return False, f"Max attempts exceeded: {last_error}"
-            
+
             # Honour a server-mandated wait (Telegram retry_after, HTTP
             # Retry-After) over the generic backoff estimate.
-            mandated = server_retry_after(e)
             delay = mandated if mandated is not None else compute_backoff(backoff, attempt)
             
             # Widen this channel's lane so the next send does not immediately
@@ -519,7 +522,8 @@ class DurableDelivery:
             **send_kwargs: Additional kwargs for send_message
             
         Returns:
-            True if sent successfully, False otherwise
+            True if sent or if the matching key was already delivered.
+            False if delivery failed or the durable queue still owns the row.
         """
         if not self.adapter:
             raise RuntimeError("No adapter configured")
@@ -551,15 +555,26 @@ class DurableDelivery:
             "idempotency_key": idempotency_key,
         }
         
-        # Enqueue
+        # SQLite reserves the initial send in the enqueue transaction. The
+        # drain worker sees that same claim and cannot send the row concurrently.
+        from ._outbox import OutboundQueue
+
         target = f"{self.platform}:{channel_id}" if self.platform else channel_id
-        key = await self.outbox.enqueue(
-            idempotency_key=idempotency_key,
-            target=target,
-            payload=payload,
-            metadata=metadata,
-        )
-        
+        if isinstance(self.outbox, OutboundQueue):
+            key, state = await self.outbox._enqueue_for_send(
+                idempotency_key, target, payload, metadata,
+            )
+            if state != "claimed":
+                return state == "sent"
+        else:
+            # Keep the existing duck-typed queue contract for custom backends.
+            key = await self.outbox.enqueue(
+                idempotency_key=idempotency_key,
+                target=target,
+                payload=payload,
+                metadata=metadata,
+            )
+
         # Forward the idempotency key on the FIRST send too (not just the
         # crash-recovered drain), so a crash between a successful send and
         # mark_sent() can be reconciled instead of blindly re-sent as a

@@ -111,6 +111,19 @@ class TestCompute:
                                     "vendor": pytest.approx(2 / 3, abs=1e-6)}
         assert out["field_accuracy"] == pytest.approx(3 / 6, abs=1e-6)
 
+    @pytest.mark.parametrize(("prediction", "reference", "expected"), [
+        ('{"flag": 1}', '{"flag": true}', 0.0),
+        ('[{"flag": false}]', '[{"flag": 0}]', 0.0),
+        ('{"values": [1.0, true]}', '{"values": [1, true]}', 1.0),
+        ('{"a": 1, "b": []}', '{"b": [], "a": 1}', 1.0),
+        ('[1, 2]', '[2, 1]', 0.0),
+        ('{"a": 1, "b": 2}', '{"a": 1}', 0.0),
+    ])
+    def test_json_exact_uses_json_value_equality(self, prediction, reference, expected):
+        out = m.compute_metrics([prediction], [reference])
+        assert out["json_valid"] == 1.0
+        assert out["json_exact"] == expected
+
     def test_mixed_targets_are_not_json(self):
         out = m.compute_metrics(["{}", "x"], ['{"a": 1}', "plain"])
         assert "json_valid" not in out
@@ -175,3 +188,28 @@ def test_module_imports_nothing_heavy():
             "bad = [n for n in ('torch', 'transformers', 'unsloth', 'numpy') if n in sys.modules]; "
             "sys.exit(1 if bad else 0)")
     assert subprocess.run([sys.executable, "-c", code]).returncode == 0
+
+
+@pytest.mark.parametrize("prediction", [
+    '{"total": NaN}',
+    '```json\n{"total": Infinity}\n```',
+    '{"total": -Infinity}',
+    {"total": [float("inf")]},
+])
+def test_nonfinite_numbers_do_not_count_as_valid_json(prediction):
+    result = m.compute_metrics([prediction], ['{"total": 1}'])
+    assert result["json_valid"] == 0
+    assert result["json_exact"] == 0
+    assert result["field_accuracy"] == 0
+
+
+@pytest.mark.parametrize("literal", ["NaN", "Infinity", "1e999"])
+def test_duplicate_key_cannot_hide_nonfinite_number(literal):
+    assert m.parse_json('{"total": ' + literal + ', "total": 1}') == (False, None)
+
+
+def test_deeply_nested_finite_json_remains_valid():
+    depth = 500
+    parsed, value = m.parse_json("[" * depth + "1.0" + "]" * depth)
+    assert parsed
+    assert m.parse_json(value)[0]

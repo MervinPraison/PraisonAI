@@ -33,6 +33,7 @@ from .sandbox_mixin import SandboxMixin
 from .message_steering import SteeringMixin
 from .skill_review import SkillReviewMixin
 from ..goal.loop import GoalLoopMixin
+from ..llm.model_providers import DEFAULT_MODEL
 
 # Module-level logger for thread safety errors and debugging
 logger = get_logger(__name__)
@@ -332,10 +333,10 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
     # existing OpenAI users keep their default; any other single configured
     # provider yields a matching default instead of a failing OpenAI default.
     _PROVIDER_DEFAULT_MODELS = (
-        ("OPENAI_API_KEY", "gpt-4o-mini"),
-        ("ANTHROPIC_API_KEY", "anthropic/claude-3-5-sonnet-latest"),
-        ("GEMINI_API_KEY", "gemini/gemini-1.5-flash"),
-        ("GOOGLE_API_KEY", "google/gemini-1.5-flash"),
+        ("OPENAI_API_KEY", DEFAULT_MODEL),
+        ("ANTHROPIC_API_KEY", "anthropic/claude-sonnet-5-5"),
+        ("GEMINI_API_KEY", "gemini/gemini-3.8-flash"),
+        ("GOOGLE_API_KEY", "google/gemini-3.8-flash"),
         ("GROQ_API_KEY", "groq/llama-3.3-70b-versatile"),
         ("COHERE_API_KEY", "cohere/command-r"),
         ("OLLAMA_HOST", "ollama/llama3.2"),
@@ -346,7 +347,7 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
     # so the plain OpenAI default would ship the OAuth token to the wrong
     # endpoint. Overridable by passing model=/llm=.
     _AUTH_DEFAULT_MODELS = {
-        "claude-code": "anthropic/claude-sonnet-4-5",
+        "claude-code": "anthropic/claude-sonnet-5-5",
         "qwen-cli": "openai/qwen3-coder-plus",
     }
 
@@ -355,7 +356,7 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         """Resolve a provider-aware default model from present credentials.
 
         Precedence: ``OPENAI_MODEL_NAME`` (backward compatible) > first
-        provider whose credential env var is set > hardcoded ``gpt-4o-mini``.
+        provider whose credential env var is set > ``DEFAULT_MODEL``.
         Keeps core free of provider-detection policy beyond a simple env scan;
         the wrapper layer owns recency state and first-run notices.
         """
@@ -365,7 +366,7 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         for key_var, model in cls._PROVIDER_DEFAULT_MODELS:
             if os.environ.get(key_var):
                 return model
-        return 'gpt-4o-mini'
+        return DEFAULT_MODEL
 
     @classmethod
     def _get_default_model(cls):
@@ -1721,7 +1722,8 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         # settings (deferred; the instance is created on first use).
         elif (_resolved := resolve_agent_llm_init_params(
                 llm, base_url, api_key, auth, self._llm_option_kwargs,
-                Agent._get_default_model)) is not None:
+                Agent._get_default_model,
+                has_failover=_cloned_failover_manager is not None)) is not None:
             self.llm, self._llm_init_params = _resolved
             self._using_custom_llm = True
             if tools and not base_url and isinstance(llm, str):  # "provider/model"
@@ -1744,7 +1746,7 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
             # (``_env_base_url``) so the message names where the request goes.
             if (
                 llm is None
-                and model_name == 'gpt-4o-mini'
+                and model_name == DEFAULT_MODEL
                 and not os.getenv('OPENAI_MODEL_NAME')
                 # Guard keeps the default Agent() from eagerly importing openai_client.
                 and (os.getenv('OPENAI_BASE_URL') or os.getenv('OPENAI_API_BASE'))
@@ -1851,15 +1853,14 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         self._on_budget_exceeded = _on_budget_exceeded
         # Thread-safe cost/token tracking (Gap 1a fix)
         self._cost_lock = threading.Lock()
+        # History forks share accounting as well as the lock, so branch spend
+        # remains visible to the original agent and its budget guard.
+        self._usage_totals = {"cost": 0.0, "in": 0, "out": 0, "calls": 0}
         # Serializes the read-modify-write of _auto_save_last_index. Auto-save
         # now runs via asyncio.to_thread, so two concurrent async runs sharing
         # one Agent could otherwise read the same last-saved index in separate
         # worker threads and each persist the same turns, duplicating history.
         self._auto_save_lock = threading.Lock()
-        self._total_cost = 0.0
-        self._total_tokens_in = 0
-        self._total_tokens_out = 0
-        self._llm_call_count = 0
         self.cache = cache
         self.system_template = system_template
         self.prompt_template = prompt_template
@@ -2889,6 +2890,38 @@ Your Role: {self.role}
                 logger.debug("Could not set reasoning_effort on %s; the backend keeps its own", type(instance).__name__, exc_info=True)
 
     @property
+    def _total_cost(self):
+        return self._usage_totals["cost"]
+
+    @_total_cost.setter
+    def _total_cost(self, value):
+        self._usage_totals["cost"] = value
+
+    @property
+    def _total_tokens_in(self):
+        return self._usage_totals["in"]
+
+    @_total_tokens_in.setter
+    def _total_tokens_in(self, value):
+        self._usage_totals["in"] = value
+
+    @property
+    def _total_tokens_out(self):
+        return self._usage_totals["out"]
+
+    @_total_tokens_out.setter
+    def _total_tokens_out(self, value):
+        self._usage_totals["out"] = value
+
+    @property
+    def _llm_call_count(self):
+        return self._usage_totals["calls"]
+
+    @_llm_call_count.setter
+    def _llm_call_count(self, value):
+        self._usage_totals["calls"] = value
+
+    @property
     def total_cost(self) -> float:
         """Cumulative USD cost of all LLM calls in this agent run."""
         return self._budget_cost()
@@ -3010,7 +3043,7 @@ Your Role: {self.role}
         if self._context_param is True:
             # Enable with safe defaults
             self._context_manager = ContextManager(
-                model=self.llm if isinstance(self.llm, str) else "gpt-4o-mini",
+                model=self.llm if isinstance(self.llm, str) else DEFAULT_MODEL,
                 agent_name=self.name or "Agent",
                 session_cache=self._session_dedup_cache,  # Share session cache from workflow
                 llm_summarize_fn=self._create_llm_summarize_fn(),  # Auto-wire LLM summarization
@@ -3018,7 +3051,7 @@ Your Role: {self.role}
         elif isinstance(self._context_param, ManagerConfig):
             # Use provided ManagerConfig
             self._context_manager = ContextManager(
-                model=self.llm if isinstance(self.llm, str) else "gpt-4o-mini",
+                model=self.llm if isinstance(self.llm, str) else DEFAULT_MODEL,
                 config=self._context_param,
                 agent_name=self.name or "Agent",
                 session_cache=self._session_dedup_cache,  # Share session cache from workflow
@@ -3036,7 +3069,7 @@ Your Role: {self.role}
                     if llm_summarize_enabled:
                         manager_config.llm_summarize = True
                     self._context_manager = ContextManager(
-                        model=self.llm if isinstance(self.llm, str) else "gpt-4o-mini",
+                        model=self.llm if isinstance(self.llm, str) else DEFAULT_MODEL,
                         config=manager_config,
                         agent_name=self.name or "Agent",
                         session_cache=self._session_dedup_cache,  # Share session cache from workflow
@@ -3062,7 +3095,7 @@ Your Role: {self.role}
                     context_config = _ContextConfig(**preset_config)
                     manager_config = self._manager_config_from_context_config(context_config)
                     self._context_manager = ContextManager(
-                        model=self.llm if isinstance(self.llm, str) else "gpt-4o-mini",
+                        model=self.llm if isinstance(self.llm, str) else DEFAULT_MODEL,
                         config=manager_config,
                         agent_name=self.name or "Agent",
                         session_cache=self._session_dedup_cache,
@@ -3082,7 +3115,7 @@ Your Role: {self.role}
                 manager_config = self._manager_config_from_context_config(context_config)
                 llm_summarize_enabled = self._context_param.get('llm_summarize', False)
                 self._context_manager = ContextManager(
-                    model=self.llm if isinstance(self.llm, str) else "gpt-4o-mini",
+                    model=self.llm if isinstance(self.llm, str) else DEFAULT_MODEL,
                     config=manager_config,
                     agent_name=self.name or "Agent",
                     session_cache=self._session_dedup_cache,
@@ -3157,10 +3190,10 @@ Summary:"""
                 try:
                     from ..config.loader import get_small_model
                     model_name = get_small_model(
-                        primary_model=primary_model, fallback="gpt-4o-mini"
-                    ) or "gpt-4o-mini"
+                        primary_model=primary_model, fallback=DEFAULT_MODEL
+                    ) or DEFAULT_MODEL
                 except Exception:
-                    model_name = primary_model or "gpt-4o-mini"
+                    model_name = primary_model or DEFAULT_MODEL
                 
                 response = client.chat.completions.create(
                     model=model_name,
@@ -3328,9 +3361,13 @@ Summary:"""
         """Lazily initialize OpenAI client only when needed."""
         if self.__openai_client is None:
             try:
+                # On the native base_url route, chat and achat already enforce
+                # an explicit retry budget. SDK retries would multiply attempts.
+                agent_retries = self._native_endpoint_retries() is not None
                 self.__openai_client = _get_llm_functions()['get_openai_client'](
-                    api_key=self._openai_api_key, 
-                    base_url=self._openai_base_url
+                    api_key=self._openai_api_key,
+                    base_url=self._openai_base_url,
+                    max_retries=0 if agent_retries else None,
                 )
             except ValueError as e:
                 # If we're using a custom LLM, we might not need the OpenAI client
@@ -3607,6 +3644,7 @@ Summary:"""
                     project_path=os.getcwd(),
                     snapshot_dir=config.snapshot_dir,
                 )
+                self._file_snapshot._enable_history()
             except Exception as e:
                 logger.debug(f"FileSnapshot init failed (git may not be available): {e}")
         
@@ -3649,13 +3687,12 @@ Summary:"""
             cfg = getattr(self, "autonomy_config", None)
             if isinstance(cfg, dict):
                 snapshot_dir = cfg.get("snapshot_dir")
-            self._file_snapshot = FileSnapshot(
-                project_path=new_root,
-                snapshot_dir=snapshot_dir,
-            )
+            snapshot = FileSnapshot(project_path=new_root, snapshot_dir=snapshot_dir)
+            snapshot._enable_history()
             with self._snapshot_lock:
-                self._snapshot_stack = []
-                self._redo_stack = []
+                self._file_snapshot = snapshot
+                self._snapshot_stack.clear()
+                self._redo_stack.clear()
             return True
         except Exception as e:  # pragma: no cover - git may be unavailable
             logger.debug(f"Re-rooting FileSnapshot failed: {e}")
@@ -3677,24 +3714,8 @@ Summary:"""
             result = agent.start("Refactor utils.py")
             agent.undo()  # Restore original files
         """
-        if self._file_snapshot is None:
-            return False
-        
-        with self._snapshot_lock:
-            if not self._snapshot_stack:
-                return False
-            try:
-                target_hash = self._snapshot_stack.pop()
-                # Get current hash before restore (for redo)
-                current_hash = self._file_snapshot.get_current_hash()
-                if current_hash:
-                    self._redo_stack.append(current_hash)
-                self._file_snapshot.restore(target_hash)
-                return True
-            except Exception as e:
-                logger.debug(f"Undo failed: {e}")
-                return False
-    
+        return self._move_snapshot(self._snapshot_stack, self._redo_stack)
+
     def redo(self) -> bool:
         """Redo a previously undone set of file changes.
         
@@ -3703,23 +3724,22 @@ Summary:"""
         Returns:
             True if redo was successful, False if nothing to redo.
         """
-        if self._file_snapshot is None:
-            return False
-        
+        return self._move_snapshot(self._redo_stack, self._snapshot_stack)
+
+    def _move_snapshot(self, source, destination) -> bool:
         with self._snapshot_lock:
-            if not self._redo_stack:
+            snapshot = self._file_snapshot
+            if snapshot is None or not source:
                 return False
             try:
-                target_hash = self._redo_stack.pop()
-                current_hash = self._file_snapshot.get_current_hash()
-                if current_hash:
-                    self._snapshot_stack.append(current_hash)
-                self._file_snapshot.restore(target_hash)
+                before = snapshot._restore_history(source[-1])
+                destination.append(before)
+                source.pop()
                 return True
             except Exception as e:
-                logger.debug(f"Redo failed: {e}")
+                logger.warning(f"Snapshot restore failed: {e}")
                 return False
-    
+
     def diff(self, from_hash: Optional[str] = None):
         """Get file diffs from autonomous execution.
         
@@ -4001,14 +4021,22 @@ Summary:"""
         FileSnapshot.track() walks entire project and is too slow for large codebases
         Enable with AutonomyConfig(snapshot=True) / autonomy={"snapshot": True}
         """
-        if self._file_snapshot is not None and self.autonomy_config.get("snapshot", False):
+        if not self.autonomy_config.get("snapshot", False):
+            return
+        with self._snapshot_lock:
+            snapshot = self._file_snapshot
+            if snapshot is None:
+                return
+            self._redo_stack.clear()
             try:
-                snap_info = self._file_snapshot.track(message="pre-autonomous")
-                with self._snapshot_lock:
-                    self._snapshot_stack.append(snap_info.commit_hash)
-                    self._redo_stack.clear()
+                commit_hash, restart = snapshot._checkpoint_history()
             except Exception as e:
+                self._snapshot_stack.clear()
                 logger.debug(f"Pre-autonomous snapshot failed: {e}")
+                return
+            if restart:
+                self._snapshot_stack.clear()
+            self._snapshot_stack.append(commit_hash)
 
     async def run_autonomous_async(
         self,
@@ -4434,7 +4462,12 @@ Summary:"""
                 
                 # Clear context between iterations if enabled
                 if effective_clear_context:
+                    # One run, so a tool loop that spans iterations must still
+                    # be caught: keep the loop window clear_history() resets.
+                    loop_window = list(self._loop_detector_history or [])
                     self.clear_history()
+                    if loop_window and self._loop_detector_history is not None:
+                        self._loop_detector_history[:] = loop_window
                 
                 # No-tool-call termination: if model makes no tool calls for 2+
                 # consecutive turns, treat as completion signal.
@@ -5069,7 +5102,7 @@ Summary:"""
         elif hasattr(self, 'llm') and self.llm:
             model_name = self.llm
         else:
-            model_name = "gpt-4o-mini"
+            model_name = DEFAULT_MODEL
         
         return supports_web_search(model_name)
     
@@ -5091,7 +5124,7 @@ Summary:"""
         elif hasattr(self, 'llm') and self.llm:
             model_name = self.llm
         else:
-            model_name = "gpt-4o-mini"
+            model_name = DEFAULT_MODEL
         
         return supports_web_fetch(model_name)
     
@@ -5113,7 +5146,7 @@ Summary:"""
         elif hasattr(self, 'llm') and self.llm:
             model_name = self.llm
         else:
-            model_name = "gpt-4o-mini"
+            model_name = DEFAULT_MODEL
         
         return supports_prompt_caching(model_name)
     
@@ -5520,7 +5553,7 @@ Summary:"""
             return self.llm
         else:
             # Default fallback
-            return "gpt-4o-mini"
+            return DEFAULT_MODEL
 
     def _ensure_knowledge_processed(self):
         """Ensure knowledge is initialized and processed when first accessed."""

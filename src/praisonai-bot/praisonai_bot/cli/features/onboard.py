@@ -30,17 +30,17 @@ def _detected_model() -> str:
     """Model for whichever provider credential is present (Issue #5609).
 
     Leads onboarding with the provider the operator already has
-    (Anthropic/Gemini/Ollama/…) instead of writing ``gpt-4o-mini``
+    (Anthropic/Gemini/Ollama/…) instead of writing ``gpt-6-luna``
     unconditionally. Reuses the gateway/bot config resolver (which itself
     bridges to the existing ``default_model_for_available_provider`` helper),
-    falling back to ``gpt-4o-mini`` only when nothing is detected.
+    falling back to ``gpt-6-luna`` only when nothing is detected.
     """
     try:
         from praisonai_bot.bots._config_schema import resolve_model_by_provider
 
         return resolve_model_by_provider()
     except Exception:  # pragma: no cover - detection is best-effort
-        return "gpt-4o-mini"
+        return "gpt-6-luna"
 
 
 def _provider_key_hint(model: str) -> str:

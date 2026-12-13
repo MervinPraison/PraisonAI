@@ -4,6 +4,7 @@
 
 import { type LLMProvider, type Message } from '../llm/providers';
 import { resolveBackend } from '../llm/backend-resolver';
+import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
 import { Session } from '../session';
 import { KnowledgeBase, type SearchResult } from '../knowledge/rag';
 
@@ -43,7 +44,7 @@ export class ContextAgent {
   constructor(config: ContextAgentConfig) {
     this.name = config.name || `ContextAgent_${Math.random().toString(36).substr(2, 9)}`;
     this.instructions = config.instructions;
-    this.llmModel = config.llm || 'openai/gpt-4o-mini';
+    this.llmModel = config.llm || `openai/${FALLBACK_DEFAULT_MODEL}`;
     this.knowledgeBase = config.knowledgeBase;
     this.contextWindow = config.contextWindow ?? 10;
     this.maxContextTokens = config.maxContextTokens ?? 4000;

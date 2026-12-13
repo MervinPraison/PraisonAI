@@ -134,7 +134,7 @@ async function transcribeAudio(args: string[], options: VoiceOptions, outputForm
 
     const file = fs.createReadStream(audioFile);
     const response = await client.audio.transcriptions.create({
-      model: 'whisper-1',
+      model: options.model || 'gpt-transcribe',
       file: file as any,
     });
 
@@ -181,7 +181,7 @@ async function showInfo(outputFormat: string): Promise<void> {
     description: 'Text-to-speech and speech-to-text using OpenAI',
     models: {
       tts: 'tts-1 (Text-to-Speech)',
-      stt: 'whisper-1 (Speech-to-Text)'
+      stt: 'gpt-transcribe (Speech-to-Text)'
     },
     capabilities: [
       'Generate speech from text',

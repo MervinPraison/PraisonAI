@@ -56,9 +56,9 @@ class RouterHandler(FlagHandler):
     # Default model tiers for routing (used when no custom models configured)
     # Note: Use full model names for API compatibility
     DEFAULT_MODEL_TIERS = {
-        'simple': ['gpt-4o-mini', 'anthropic/claude-3-haiku-20240307', 'gemini/gemini-1.5-flash'],
-        'medium': ['gpt-4o', 'anthropic/claude-3-5-sonnet-20241022', 'gemini/gemini-1.5-pro'],
-        'complex': ['gpt-4-turbo', 'anthropic/claude-3-opus-20240229', 'o1-preview'],
+        'simple': ['gpt-4o-mini', 'anthropic/claude-haiku-4-5-20251001', 'gemini/gemini-3.5-flash-lite'],
+        'medium': ['gpt-4o', 'anthropic/claude-sonnet-5-5', 'gemini/gemini-3.8-flash'],
+        'complex': ['gpt-6.2-sol', 'anthropic/claude-opus-5-5', 'gpt-6.1-terra'],
     }
     
     # Default model profiles
@@ -80,7 +80,7 @@ class RouterHandler(FlagHandler):
             context_window=128000
         ),
         ModelProfile(
-            name="anthropic/claude-3-haiku-20240307",
+            name="anthropic/claude-haiku-4-5-20251001",
             provider="anthropic",
             complexity_range=(TaskComplexity.SIMPLE, TaskComplexity.MODERATE),
             cost_per_1k_tokens=0.0008,
@@ -88,7 +88,7 @@ class RouterHandler(FlagHandler):
             context_window=200000
         ),
         ModelProfile(
-            name="anthropic/claude-3-5-sonnet-20241022",
+            name="anthropic/claude-sonnet-5-5",
             provider="anthropic",
             complexity_range=(TaskComplexity.MODERATE, TaskComplexity.VERY_COMPLEX),
             cost_per_1k_tokens=0.009,
@@ -97,7 +97,7 @@ class RouterHandler(FlagHandler):
             strengths=["reasoning", "code-generation", "analysis"]
         ),
         ModelProfile(
-            name="gemini/gemini-1.5-flash",
+            name="gemini/gemini-3.5-flash-lite",
             provider="google",
             complexity_range=(TaskComplexity.SIMPLE, TaskComplexity.MODERATE),
             cost_per_1k_tokens=0.000125,
@@ -105,12 +105,12 @@ class RouterHandler(FlagHandler):
             context_window=1048576
         ),
         ModelProfile(
-            name="gemini/gemini-1.5-pro",
+            name="gemini/gemini-3.8-flash",
             provider="google",
             complexity_range=(TaskComplexity.COMPLEX, TaskComplexity.VERY_COMPLEX),
             cost_per_1k_tokens=0.00625,
             capabilities=["text", "vision", "function-calling"],
-            context_window=2097152
+            context_window=1048576
         ),
     ]
     

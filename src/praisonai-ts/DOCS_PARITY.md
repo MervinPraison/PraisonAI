@@ -67,7 +67,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Planning | 11 | 2 | 529 |
 | ✅ Plugins | 9 | 2 | 749 |
 | ✅ Prompts | 4 | 2 | 262 |
-| ✅ Providers | 26 | 116 | 8350 |
+| ✅ Providers | 26 | 116 | 8379 |
 | ✅ PubSub | 1 | 1 | 149 |
 | ✅ Query | 7 | 2 | 246 |
 | ✅ RAG | 16 | 2 | 386 |
@@ -80,7 +80,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Security | 2 | 1 | 157 |
 | ✅ Sessions | 22 | 2 | 437 |
 | ✅ Skills | 9 | 2 | 380 |
-| ✅ Streaming | 2 | 4 | 1211 |
+| ✅ Streaming | 2 | 4 | 1217 |
 | ✅ Tasks | 8 | 1 | 320 |
 | ✅ Teams | 1 | 1 | 200 |
 | ✅ Telemetry | 6 | 2 | 270 |

@@ -53,6 +53,7 @@ Heavy imports happen inside functions: importing this module needs only yaml.
 from __future__ import annotations
 
 import logging
+from contextlib import suppress
 from typing import Dict, List, Mapping, Optional
 
 from praisonai_train.train import _st_common as common, backend
@@ -211,7 +212,20 @@ class TextDiffusionTrainer:
     def load_model(self):
         cfg = self.config
         fast, _, _ = _unsloth()
-        model, tokenizer = fast.from_pretrained(**load_kwargs(cfg, fast.from_pretrained))
+        kwargs = load_kwargs(cfg, fast.from_pretrained)
+        try:
+            model, tokenizer = fast.from_pretrained(**kwargs)
+        except Exception as exc:
+            with suppress(ImportError):
+                from huggingface_hub.errors import GatedRepoError
+
+                if isinstance(exc, GatedRepoError) or isinstance(exc.__cause__, GatedRepoError):
+                    raise RuntimeError(
+                        f"Access to the model at https://huggingface.co/{kwargs['model_name']} "
+                        "requires approval. Request access on the model page, then run "
+                        "`hf auth login` or set HF_TOKEN for that account."
+                    ) from exc
+            raise
         if cfg.get("lora_r") and not common.full_finetuning(cfg):
             model = fast.get_peft_model(model, **peft_kwargs(cfg))
         self.model, self.tokenizer = model, tokenizer

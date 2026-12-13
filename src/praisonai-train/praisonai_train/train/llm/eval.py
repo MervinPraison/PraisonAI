@@ -108,10 +108,11 @@ def select_rows(rows, n, *, val_split_ratio=None, seed=3407, sample=False, tail=
 # --------------------------------------------------------------------------
 # Loading rows the way training does
 # --------------------------------------------------------------------------
-def read_rows(name, *, data_files=None, split="train", fmt=None):
+def read_rows(name, *, data_files=None, split="train", fmt=None, limit=None):
     """Rows of a local JSON / JSONL file (read directly) or anything
-    `datasets.load_dataset` takes (hub name, csv, parquet...)."""
+    `datasets.load_dataset` takes (hub name, csv, parquet...). Cap Python rows when requested."""
     import os
+    from itertools import islice
 
     local = data_files is None and os.path.isfile(str(name))
     ext = str(name).rsplit(".", 1)[-1].lower() if local else ""
@@ -120,25 +121,28 @@ def read_rows(name, *, data_files=None, split="train", fmt=None):
             text = fh.read()
         stripped = text.lstrip()
         if stripped.startswith("["):
-            return list(json.loads(text))
+            return list(islice(json.loads(text), limit))
         if ext == "json" and stripped.startswith("{"):
             try:
                 body = json.loads(text)
             except ValueError:
                 body = None   # not one object: JSON Lines in a .json file
             if isinstance(body, dict):
-                return list(body.get("data", [body]))
-        return [json.loads(line) for line in text.splitlines() if line.strip()]
+                return list(islice(body.get("data", [body]), limit))
+        lines = (line for line in text.splitlines() if line.strip())
+        return [json.loads(line) for line in islice(lines, limit)]
     try:
         from datasets import load_dataset
     except ImportError as exc:
         raise ImportError(f"Reading '{name}' needs the datasets package: "
                           f'pip install "praisonai-train[llm]"') from exc
     if data_files:
-        return list(load_dataset(fmt or "json", data_files=data_files, split=split))
-    if local:
-        return list(load_dataset(fmt or ext, data_files=str(name), split=split))
-    return list(load_dataset(str(name), split=split))
+        dataset = load_dataset(fmt or "json", data_files=data_files, split=split)
+    elif local:
+        dataset = load_dataset(fmt or ext, data_files=str(name), split=split)
+    else:
+        dataset = load_dataset(str(name), split=split)
+    return list(islice(dataset, limit))
 
 
 _flag = _TrainModel._flag   # the trainer's own reading of yes/no config flags

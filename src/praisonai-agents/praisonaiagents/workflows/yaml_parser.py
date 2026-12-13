@@ -15,6 +15,7 @@ from pathlib import Path
 
 from .._logging import get_logger
 from ..agent.agent import Agent
+from ..llm.model_providers import DEFAULT_MODEL
 from .workflows import Workflow, route, parallel, loop, repeat, Include, include
 from ..task.task import Task
 
@@ -461,7 +462,7 @@ class YAMLWorkflowParser:
             if 'llm' in role_config:
                 llm_config = role_config['llm']
                 if isinstance(llm_config, dict):
-                    agent['llm'] = llm_config.get('model', 'gpt-4o-mini')
+                    agent['llm'] = llm_config.get('model', DEFAULT_MODEL)
                 else:
                     agent['llm'] = llm_config
             
@@ -1280,6 +1281,15 @@ class YAMLWorkflowParser:
         Returns:
             Callable condition function
         """
+        if "{{" in condition_str:
+            from ..conditions.evaluator import evaluate_condition
+
+            def expression(ctx) -> bool:
+                return evaluate_condition(
+                    condition_str, ctx.variables, previous_output=ctx.previous_result
+                )
+            return expression
+
         def condition(ctx) -> bool:
             result = str(ctx.previous_result).lower()
             return condition_str.lower() in result

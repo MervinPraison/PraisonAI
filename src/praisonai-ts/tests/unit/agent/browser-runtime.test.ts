@@ -28,7 +28,7 @@ describe('Agent in a runtime with no process global', () => {
 
   it('falls back to the default model when no env is readable', () => {
     const agent = new Agent({ instructions: 'You are helpful' });
-    expect((agent as any).llm).toBe('gpt-4o-mini');
+    expect((agent as any).llm).toBe('gpt-6-luna');
   });
 
   it('still honours an explicitly passed model', () => {

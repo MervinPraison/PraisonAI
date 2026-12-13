@@ -37,6 +37,8 @@ TASKS = {
             'model = AutoModelForCausalLM.from_pretrained("{w}")']),
     "image": ("text-to-image", "diffusers", ["from diffusers import DiffusionPipeline",
               'pipe = DiffusionPipeline.from_pretrained("{b}")', 'pipe.load_lora_weights("{w}")']),
+    "decision": ("text-classification", "unsloth", ["from unsloth import FastDecisionModel",
+                 'model, tokenizer = FastDecisionModel.from_pretrained("{w}")']),
     "text-diffusion": ("text-generation", "transformers", ["from transformers import AutoModel",
                        'model = AutoModel.from_pretrained("{w}", trust_remote_code=True)']),
 }
@@ -90,7 +92,7 @@ def render(out: str, config: Mapping, report: Mapping, where: str) -> str:
     adapter_path = os.path.join(out, "adapter_config.json")
     adapter = json.loads(_read(adapter_path)) if os.path.isfile(adapter_path) else None
     base = _base_id(raw_base, adapter)
-    if adapter and task != "image":
+    if adapter and task not in ("image", "decision"):
         cls = "AutoPeftModel" + PEFT_CLASSES.get(str(adapter.get("task_type")), "")
         lib, load = "peft", [f"from peft import {cls}", f'model = {cls}.from_pretrained("{{w}}")']
     r = int(config.get("lora_r") or 0)

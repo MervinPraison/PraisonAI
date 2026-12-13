@@ -1056,8 +1056,29 @@ def provider_llm_params(model: str, api_key: Any, auth: Any, options: Dict[str, 
     return params
 
 
+# Options the built-in client cannot honor. Keep in sync with resolve_agent_llm_options.
+_LLM_ROUTE_ONLY_OPTIONS = ("reasoning_effort", "web_search", "web_fetch", "prompt_caching", "claude_memory")
+
+
+def _plain_endpoint_without_litellm(llm: Any, auth: Any, options: Dict[str, Any], default_model: Any) -> bool:
+    """Use the built-in client only for compatible bare models on a base install."""
+    if llm is not None and not isinstance(llm, str):
+        return False
+    if auth or any(options.get(k) for k in _LLM_ROUTE_ONLY_OPTIONS):
+        return False
+    import importlib.util
+    if importlib.util.find_spec("litellm") is not None:
+        return False
+    model = llm or default_model()
+    if not isinstance(model, str) or "/" in model:
+        return False
+    logger.debug("base_url= with model %r and no litellm installed: using the built-in OpenAI-compatible client", model)
+    return True
+
+
 def resolve_agent_llm_init_params(
     llm: Any, base_url: Any, api_key: Any, auth: Any, options: Dict[str, Any], default_model: Any,
+    *, has_failover: bool = False,
 ) -> Optional[Tuple[str, Dict[str, Any]]]:
     """``(model_name, llm_init_params)`` for the routes that build an LLM from
     settings: ``base_url=`` set, a dict with ``"model"``, or ``"provider/model"``.
@@ -1067,6 +1088,7 @@ def resolve_agent_llm_init_params(
     ``max_iter`` added; with ``base_url=`` an explicit ``api_key`` replaces the
     dict's own, without it the dict's own wins; ``retry=`` never overrides a
     dict's ``max_retries``. *default_model* is called only when no model is named.
+    *has_failover* keeps profile rotation on the LLM route for explicit endpoints.
     """
     retry = {'max_retries': options['max_retries']} if 'max_retries' in options else {}
 
@@ -1078,6 +1100,9 @@ def resolve_agent_llm_init_params(
         return config
 
     if base_url:
+        # Profile rotation requires the LLM route, including on channel clones.
+        if not has_failover and _plain_endpoint_without_litellm(llm, auth, options, default_model):
+            return None  # the built-in OpenAI-compatible client serves it
         if isinstance(llm, dict):
             config = llm.copy()
             config['base_url'] = base_url

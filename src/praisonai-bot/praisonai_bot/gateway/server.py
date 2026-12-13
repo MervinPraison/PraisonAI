@@ -1263,8 +1263,10 @@ class WebSocketGateway:
                 value wins over the declarative ``identity:`` block in
                 ``gateway.yaml``. ``None`` preserves today's per-platform keys.
             trace_hook: Optional ``GatewayTraceHook`` (e.g. an OTel exporter
-                plugin) fired around each agent turn as an ``agent.run``
-                stage. ``None`` resolves to the zero-cost no-op hook.
+                plugin, or ``praisonaiagents.gateway.EventBusGatewayTraceHook``
+                to publish structured stage events on an ``EventBus``) fired
+                around each agent turn as an ``agent.run`` stage. ``None``
+                resolves to the zero-cost no-op hook.
         """
         self.config = config or GatewayConfig(host=host, port=port)
 
@@ -8793,17 +8795,18 @@ class WebSocketGateway:
         # key, poisoning the router's LRU so our real row is later suppressed as
         # a duplicate and lost. Fall back to the row's ``target`` for any legacy
         # payload written before this field existed.
-        async def _send(target: str, payload: Dict[str, Any]) -> bool:
+        async def _send(target: str, payload: Dict[str, Any], checkpoint) -> bool:
             return await router.deliver(
                 target,
                 payload.get("text", ""),
                 idempotency_key=payload.get("idempotency_key") or target,
                 category=payload.get("category"),
                 identity=payload.get("identity"),
+                _outbox_progress=(payload, checkpoint),
             )
 
         try:
-            await outbox.drain(_send)
+            await outbox.drain(_send, _checkpoint=True)
         except Exception as e:  # pragma: no cover - defensive
             logger.debug(
                 "Outbox drain failed for %s, falling back to router: %s",
@@ -8881,6 +8884,24 @@ class WebSocketGateway:
         except Exception as e:  # pragma: no cover - defensive
             logger.warning("Failed to load declarative schedules: %s", e)
 
+    def is_session_busy(self, session_id: str) -> bool:
+        """Report queued, admitted or running work for a scheduled delivery."""
+        session = self._sessions.get(session_id)
+        return session_id in self._active_turns or bool(session and (
+            session._is_executing or session._inflight_unstarted or not session._inbox.empty()
+        ))
+
+    def seconds_since_activity(self, session_id: str) -> Optional[float]:
+        """Return seconds since the target's last conversation message."""
+        session = self._sessions.get(session_id)
+        if session is None:
+            return None
+        # The connection clock also advances on PING/PONG and metadata updates.
+        # Use message timestamps so a healthy connection can still be idle.
+        messages = session.get_messages(limit=1)
+        last_message = messages[0].timestamp if messages else session.created_at
+        return max(0.0, time.time() - last_message)
+
     def _start_scheduler_tick(self, interval: float = 15.0) -> None:
         """Start a background task that polls the scheduler for due jobs.
 
@@ -8916,6 +8937,7 @@ class WebSocketGateway:
                 runner=runner,
                 agent_resolver=_resolve_agent,
                 delivery_handler=self._deliver_scheduled_result,
+                session_activity=self,
                 run_policy=self._build_run_policy(),
             )
             # Refresh the policy each tick from the (possibly hot-reloaded)
@@ -10582,12 +10604,23 @@ class WebSocketGateway:
             logger.debug("Outbound crash-replay skipped (size probe failed): %s", exc)
             return
 
-        _marker = "\u267b\ufe0f Recovered after restart — this reply may be a duplicate.\n\n"
+        from praisonai_bot.bots._chunk import _calculate_length
+
+        capabilities = getattr(bot, "platform_capabilities", None)
+        limit = getattr(capabilities, "max_message_length", 0)
+        unit = getattr(capabilities, "length_unit", "codepoints")
+        marker = "\u267b\ufe0f Recovered after restart — this reply may be a duplicate.\n\n"
 
         async def _send(entry: Any) -> Any:
             text = entry.reply_text
-            if not text.startswith(_marker):
-                text = _marker + text
+            if not text.startswith(marker):
+                labelled = marker + text
+                if (
+                    not isinstance(limit, int)
+                    or limit <= 0
+                    or _calculate_length(labelled, unit) <= limit
+                ):
+                    text = labelled
             return await send_message(
                 entry.channel_id,
                 text,
@@ -12428,10 +12461,13 @@ class WebSocketGateway:
     @staticmethod
     def _rate_policy_from_config(cfg: Any) -> Any:
         """Build the ``gateway.per_user_per_minute`` policy (#6215); may raise."""
-        from ..bots._admission import build_rate_limit_policy
+        from ..bots._admission import build_admission_store, build_rate_limit_policy
 
         gw_cfg = (cfg or {}).get("gateway") or {}
-        return build_rate_limit_policy(gw_cfg.get("per_user_per_minute", 0))
+        return build_rate_limit_policy(
+            gw_cfg.get("per_user_per_minute", 0),
+            store=build_admission_store(gw_cfg.get("admission")),
+        )
 
     def _apply_rate_policy(self, policy: Any) -> None:
         """Install a reloaded per-user budget on the live admission gate (#6215).
@@ -13398,7 +13434,13 @@ class WebSocketGateway:
             # silently degrade robustness.
             raise ValueError(f"Invalid gateway reliability config: {e}") from e
 
-        from ..bots._admission import build_admission_gate
+        from ..bots._admission import build_admission_gate, build_admission_store
+        try:
+            # Issue #7061: optional shared store so the per-user budget holds
+            # across replicas; omitted -> in-process (unchanged).
+            _admission_store = build_admission_store(gw_cfg.get("admission"))
+        except ValueError as e:
+            raise ValueError(f"Invalid gateway admission config: {e}") from e
         self._admission_gate = build_admission_gate(
             max_concurrent_runs=_max_runs,
             queue_depth=_queue_depth,
@@ -13406,6 +13448,7 @@ class WebSocketGateway:
             max_concurrent_runs_per_scope=_max_runs_per_scope,
             # Issue #6215: per-user inbound request budget (0 = unlimited).
             per_user_per_minute=gw_cfg.get("per_user_per_minute", 0),
+            admission_store=_admission_store,
         )
         if self._admission_gate is not None:
             logger.info(

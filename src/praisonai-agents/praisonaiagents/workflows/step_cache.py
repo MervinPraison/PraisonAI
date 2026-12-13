@@ -163,6 +163,16 @@ def make_step_key(step: Any, previous_output: Any, input_text: str, variables: D
     prompt but different variables are different calls, and sharing a cache
     entry between them would serve one run's answer to another.
     """
+    return _step_cache_keys(step, previous_output, input_text, variables, linear=True)[0]
+
+
+def _step_output_name(step: Any) -> str:
+    return getattr(step, "output_variable", None) or f"{_identify(step)}_output"
+
+
+def _step_cache_keys(
+    step: Any, previous_output: Any, input_text: str, variables: Dict[str, Any], *, linear: bool = False,
+) -> tuple[str, str]:
     payload = {
         "step": _identify(step),
         "definition": _definition(step),
@@ -176,7 +186,35 @@ def make_step_key(step: Any, previous_output: Any, input_text: str, variables: D
         },
     }
     blob = json.dumps(payload, sort_keys=True, default=str)
-    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:32]
+    legacy_key = hashlib.sha256(blob.encode("utf-8")).hexdigest()[:32]
+    # Linear execution stores a variable delta and nested execution stores
+    # the branch state. Even identical inputs must keep those envelopes apart.
+    key = hashlib.sha256(f"{legacy_key}:{linear}:{_step_output_name(step)}".encode("utf-8")).hexdigest()[:32]
+    return key, legacy_key
+
+
+def _read_step_cache(
+    cache: Any, keys: tuple[str, str], step: Any, *, linear: bool = False,
+) -> Optional[Dict[str, Any]]:
+    key, legacy_key = keys
+    hit = cache.get(key)
+    if hit is not None:
+        return _snapshot(hit)
+
+    # Legacy entries can be reused only if their generated assignment is
+    # unambiguous. In particular, a handler may set other variables to the
+    # same value, so merely finding the expected key does not establish a hit.
+    legacy = cache.get(legacy_key)
+    if legacy is None or ("step" not in legacy) != linear:
+        return None
+    if linear and legacy.get("step_record") and legacy.get("stop"):
+        return _snapshot(legacy)
+    output = legacy.get("output")
+    bindings = [
+        name for name, value in (legacy.get("variables") or {}).items()
+        if type(value) is type(output) and value == output
+    ]
+    return _snapshot(legacy) if bindings == [_step_output_name(step)] else None
 
 
 class StepCacheProtocol:
@@ -281,7 +319,10 @@ class FileStepCache:
     values and the module-level functions it calls; an agent's role, goal,
     instructions, model and tool names), the input, the previous step's output
     and the variables, so renaming or editing a step or changing the input
-    misses the cache from that step on and it runs again. Not covered: a
+    misses the cache from that step on and it runs again. The output variable
+    is also part of the key. Older entries lacking that key field can resume
+    when their stored variable assignments identify it unambiguously.
+    Not covered: a
     change in mutable captured state, a method or imported library a handler
     calls, or a tool's implementation. After such an edit, call ``clear()``
     (or delete the file) to re-run. Steps without a stable name never hit

@@ -51,9 +51,9 @@ def clean_env(monkeypatch):
     "env_var, env_value, expected_model",
     [
         ("OLLAMA_HOST", "http://localhost:11434", "ollama/llama3.2"),
-        ("ANTHROPIC_API_KEY", "sk-ant-test", "anthropic/claude-3-5-sonnet-latest"),
-        ("GEMINI_API_KEY", "test", "gemini/gemini-1.5-flash"),
-        ("GOOGLE_API_KEY", "test", "google/gemini-1.5-flash"),
+        ("ANTHROPIC_API_KEY", "sk-ant-test", "anthropic/claude-sonnet-5-5"),
+        ("GEMINI_API_KEY", "test", "gemini/gemini-3.8-flash"),
+        ("GOOGLE_API_KEY", "test", "google/gemini-3.8-flash"),
         ("GROQ_API_KEY", "test", "groq/llama-3.3-70b-versatile"),
         ("COHERE_API_KEY", "test", "cohere/command-r"),
     ],
@@ -90,7 +90,7 @@ def test_openai_default_still_uses_openai_client(clean_env, monkeypatch):
 
     agent = Agent(instructions="test")
 
-    assert agent.llm == "gpt-4o-mini"
+    assert agent.llm == "gpt-6-luna"
     assert agent._using_custom_llm is False
     assert getattr(agent, "_llm_init_params", None) is None
 

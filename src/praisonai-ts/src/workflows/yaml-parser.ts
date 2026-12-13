@@ -4,6 +4,7 @@
  */
 
 import { AgentFlow, Task, TaskConfig, type WorkflowContext } from './index';
+import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
 import * as path from 'path';
 
 export interface YAMLWorkflowDefinition {
@@ -854,7 +855,7 @@ export class YAMLWorkflowParser {
         instructions: cfg.backstory ?? '',
       };
       if ('llm' in cfg) {
-        agent.llm = cfg.llm && typeof cfg.llm === 'object' ? (cfg.llm.model ?? 'gpt-4o-mini') : cfg.llm;
+        agent.llm = cfg.llm && typeof cfg.llm === 'object' ? (cfg.llm.model ?? FALLBACK_DEFAULT_MODEL) : cfg.llm;
       }
       if (Array.isArray(cfg.tools)) agent.tools = cfg.tools.filter(Boolean);
       for (const key of ['max_iter', 'planning', 'reasoning']) {

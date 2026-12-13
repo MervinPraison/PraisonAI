@@ -108,7 +108,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GITHUB_EVENT_NAME: ${{ github.event_name }}
           CLAUDE_MAX_DAILY_RUNS: ${{ vars.CLAUDE_MAX_DAILY_RUNS || '20' }}
-          CLAUDE_MAX_DAILY_PR_REVIEWS: ${{ vars.CLAUDE_MAX_DAILY_PR_REVIEWS || '20' }}
+          CLAUDE_MAX_DAILY_PR_REVIEWS: ${{ vars.CLAUDE_MAX_DAILY_PR_REVIEWS || '50' }}
           OWNER_INSTRUCTIONS: ${{ inputs.instructions || (github.event_name == 'issue_comment' && github.event.comment.body || '') }}
         run: |
           POLICY_SHA="$(git rev-parse HEAD)"

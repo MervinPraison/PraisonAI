@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import hashlib
+import json
 import logging
 import re
 import time
@@ -267,6 +269,8 @@ class BotSessionManager:
         # failed/partial persist leaves the key absent and the memory-pressure
         # sweep never evicts the only current copy (would lose data).
         self._flushed: set[str] = set()
+        # Keep the durable revision and whether its view included routing metadata.
+        self._rewrite_bases: Dict[str, tuple[bytes, bool]] = {}
         # N4: optional inbound DLQ — when set, failed agent.chat() calls
         # are persisted for later replay. Default ``None`` preserves
         # legacy behaviour (exception bubbles up untouched).
@@ -866,7 +870,76 @@ class BotSessionManager:
         except Exception as e:
             logger.debug("SESSION_END emit error (non-fatal): %s", e)
 
-    def _load_history(self, user_id: str, **route: str) -> List[Dict[str, Any]]:
+    def _read_store_history(self, key: str, *, include_routing: bool = True) -> List[Dict[str, Any]]:
+        store = self._store
+
+        from praisonaiagents.session.encrypted_store import EncryptedSessionStore
+        from praisonaiagents.session.store import DefaultSessionStore, FileLock
+
+        # A wrapper or its backend may define a custom history view. Only
+        # reconstruct the native projection when both use the stock reader.
+        backend = store
+        reader = getattr(store.get_chat_history, "__func__", None)
+        if reader is EncryptedSessionStore.get_chat_history:
+            backend = store._store
+            reader = getattr(backend.get_chat_history, "__func__", None)
+        if reader is not DefaultSessionStore.get_chat_history:
+            return store.get_chat_history(key)
+
+        # Pair the visible rows and any recorded decisions from one snapshot.
+        if (
+            getattr(backend._read_session_fresh, "__func__", None) is DefaultSessionStore._read_session_fresh
+            and getattr(backend.get_session, "__func__", None) is DefaultSessionStore.get_session
+            and (backend is store or type(store) is EncryptedSessionStore)
+        ):
+            # The ordinary disk reader can substitute a stale snapshot on an
+            # I/O error. A caller about to replace or move history needs a
+            # current snapshot. Use the SDK's existing locked storage read.
+            path = backend._get_session_path(key)
+            with FileLock(path, backend.lock_timeout):
+                session = backend._load_session_from_disk(key, path)
+                backend._reingest_spill(key, session)
+            if backend is not store:
+                if not include_routing:
+                    return [store._decrypt_row(row) for row in session.get_chat_history()]
+                for message in session.messages:
+                    store._decrypt_message_obj(message)
+        elif not include_routing:
+            return store.get_chat_history(key)
+        else:
+            session = store.get_session(key)
+
+        history = session.get_chat_history()
+        if not include_routing:
+            return history
+        for row, message in zip(history, session.messages):
+            metadata = message.metadata or {}
+            if "room_routing" in metadata:
+                row["metadata"] = {"room_routing": metadata["room_routing"]}
+        return history
+
+    @staticmethod
+    def _history_revision(history: List[Dict[str, Any]]) -> bytes:
+        return hashlib.sha256(json.dumps(history, sort_keys=True, default=str).encode()).digest()
+
+    def _read_rewrite_history(self, storage_key: str) -> List[Dict[str, Any]]:
+        pending = storage_key in self._histories and storage_key not in self._flushed
+        base = self._rewrite_bases.get(storage_key) if pending else None
+        include_routing = base[1] if base else True
+        history = self._read_store_history(self._persist_key(storage_key), include_routing=include_routing)
+        if history is None:
+            raise OSError("Session store did not return history")
+        revision = self._history_revision(history)
+        if pending:
+            if base is None or base[0] != revision:
+                raise OSError("Stored session history changed while a local write was pending")
+            return list(self._histories[storage_key])
+        self._rewrite_bases[storage_key] = (revision, True)
+        return list(history)
+
+    def _load_history(
+        self, user_id: str, *, preserve_room_routing: bool = False, **route: str,
+    ) -> List[Dict[str, Any]]:
         """Load user history from store (if available) or in-memory cache.
         
         Checks reset policy and clears history if a reset is needed.
@@ -884,22 +957,45 @@ class BotSessionManager:
             self._last_reset[storage_key] = time.monotonic()
             return []
         
-        if storage_key in self._histories and storage_key not in self._flushed:
-            return list(self._histories[storage_key])
+        pending = storage_key in self._histories and storage_key not in self._flushed
         if self._store is not None:
-            key = self._session_key(user_id, **route)
-            try:
-                history = self._store.get_chat_history(key)
-                if history:
-                    return list(history)
-            except Exception as e:
-                logger.warning("Failed to load session from store: %s", e)
+            if preserve_room_routing or (pending and storage_key in self._rewrite_bases):
+                return self._read_rewrite_history(storage_key)
+            if pending:
+                return list(self._histories[storage_key])
+            history = self._read_store_history(self._persist_key(storage_key), include_routing=False)
+            if history is not None:
+                self._rewrite_bases[storage_key] = (self._history_revision(history), False)
+                return list(history)
         return list(self._histories.get(storage_key, []))
 
     def _save_history(
         self, user_id: str, history: List[Dict[str, Any]], **route: str
     ) -> None:
         self._save_history_for_key(self._storage_key(user_id, **route), history)
+
+    def _replace_stored_history(self, key: str, history: List[Dict[str, Any]]) -> bool:
+        from praisonaiagents.session.encrypted_store import EncryptedSessionStore
+
+        store = self._store
+        write = store.set_chat_history
+        # Older SDKs delegate bulk writes directly to the inner store. Apply
+        # its normal field encryption only when the writer is that raw method.
+        if isinstance(store, EncryptedSessionStore) and write == getattr(store._store, "set_chat_history", None):
+            encoders = (
+                ("content", store._encrypt),
+                ("metadata", store._encrypt_metadata),
+                ("tool_calls", store._encrypt_tool_calls),
+            )
+            encrypted = []
+            for message in history:
+                row = dict(message)
+                for field, encode in encoders:
+                    if field in row:
+                        row[field] = encode(row[field])
+                encrypted.append(row)
+            history = encrypted
+        return write(key, history) is not False
 
     def _save_history_for_key(
         self, storage_key: str, history: List[Dict[str, Any]],
@@ -960,7 +1056,7 @@ class BotSessionManager:
             key = self._persist_key(storage_key)
             try:
                 if hasattr(self._store, "set_chat_history"):
-                    if self._store.set_chat_history(key, history) is False:
+                    if not self._replace_stored_history(key, history):
                         logger.warning("Failed to persist session to store: write returned False")
                         return
                 else:
@@ -981,6 +1077,7 @@ class BotSessionManager:
             else:
                 # Store now durably holds this exact history — safe to evict.
                 self._flushed.add(storage_key)
+                self._rewrite_bases.pop(storage_key, None)
 
     def set_pending_tool_policy(
         self, agent: "Agent", tool_policy: Optional[Any]
@@ -1444,8 +1541,17 @@ class BotSessionManager:
                     # thread — ``run_in_executor`` does not copy ContextVars, so
                     # without this the history key would drop the tenant prefix.
                     _load_ctx = contextvars.copy_context()
+                    room_turn = False
+                    if getattr(agent, "routing", None) in ("auto", "mentions"):
+                        from ._room import GatewayRoom
+
+                        room_turn = isinstance(agent, GatewayRoom)
+                    load = partial(
+                        self._load_history, user_id,
+                        preserve_room_routing=room_turn, **route,
+                    )
                     user_history = await loop.run_in_executor(
-                        None, partial(_load_ctx.run, partial(self._load_history, user_id, **route))
+                        None, _load_ctx.run, load
                     )
                     
                     # Update last active timestamp AFTER history load and reset check
@@ -2003,6 +2109,7 @@ class BotSessionManager:
             # End the session so lifecycle hooks fire and can re-open later.
             self._fire_session_end(storage_key, reason="stale")
             self._histories.pop(storage_key, None)
+            self._rewrite_bases.pop(storage_key, None)
             # Drop the prompt-prefix baseline so a reopened session establishes
             # a fresh one instead of emitting a false invalidation (Issue #3352).
             self._prefix_sig.pop(storage_key, None)
@@ -2060,6 +2167,7 @@ class BotSessionManager:
         if storage_key not in self._histories:
             return False
         self._histories.pop(storage_key, None)
+        self._rewrite_bases.pop(storage_key, None)
         # Reset the prompt-prefix baseline so the reloaded session starts a
         # fresh baseline rather than firing a false invalidation (Issue #3352).
         self._prefix_sig.pop(storage_key, None)
@@ -2209,6 +2317,7 @@ class BotSessionManager:
                 scope clears the shared key, not a re-derived per_user one).
         """
         self._histories.pop(storage_key, None)
+        self._rewrite_bases.pop(storage_key, None)
         # Reset the prompt-prefix baseline with the history so the next turn on
         # this key starts a fresh baseline rather than comparing against the
         # cleared session and firing a false invalidation (Issue #3352).
@@ -2283,7 +2392,8 @@ class BotSessionManager:
                 import threading
                 lock = sync_locks[storage_key] = threading.Lock()
             with lock:
-                history = list(self._load_history(user_id, **route))
+                # This append rewrites the transcript, including any completed room turns.
+                history = self._load_history(user_id, preserve_room_routing=True, **route)
                 history.append(entry)
                 self._save_history(user_id, history, **route)
                 self._last_active[storage_key] = time.monotonic()
@@ -2397,7 +2507,7 @@ class BotSessionManager:
                     user_sync_lock[storage_key] = threading.Lock()
                 
                 with user_sync_lock[storage_key]:
-                    history = list(self._load_history(user_id))
+                    history = self._load_history(user_id, preserve_room_routing=True)
                     history.append(entry)
                     self._save_history(user_id, history)
                 return True
@@ -2427,7 +2537,7 @@ class BotSessionManager:
                 # Load history (may hit disk via run_in_executor for async safety)
                 loop = asyncio.get_running_loop()
                 history = await loop.run_in_executor(
-                    None, self._load_history, user_id
+                    None, partial(self._load_history, user_id, preserve_room_routing=True)
                 )
                 history = list(history)  # Ensure it's mutable
                 history.append(entry)
@@ -2458,6 +2568,7 @@ class BotSessionManager:
                     logger.warning("Failed to clear session %s: %s", key, e)
 
         self._histories.clear()
+        self._rewrite_bases.clear()
         # Clear prompt-prefix baselines alongside history so reopened sessions
         # each establish a fresh baseline (Issue #3352).
         self._prefix_sig.clear()
@@ -2487,17 +2598,29 @@ class BotSessionManager:
         applied here, so the caller controls exactly which session moves.
         """
         try:
-            return self._read_exported_history(storage_key)
+            history = self._read_exported_history(storage_key)
         except Exception as e:  # pragma: no cover — defensive
             logger.warning("export_history store read failed: %s", e)
-            return list(self._histories.get(storage_key, []))
+            history = list(self._histories.get(storage_key, []))
+        # Room replay metadata is local to a room's roster. Keep it out of
+        # portable transcripts, including when only the warm cache exists.
+        for index, row in enumerate(history):
+            metadata = row.get("metadata")
+            if isinstance(metadata, dict) and "room_routing" in metadata:
+                row = dict(row)
+                row.pop("metadata")
+                remaining = {key: value for key, value in metadata.items() if key != "room_routing"}
+                if remaining:
+                    row["metadata"] = remaining
+                history[index] = row
+        return history
 
     def _read_exported_history(self, storage_key: str) -> List[Dict[str, Any]]:
         if storage_key in self._histories and storage_key not in self._flushed:
             return list(self._histories[storage_key])
         if self._store is not None:
             history = self._store.get_chat_history(self._persist_key(storage_key))
-            if history:
+            if history is not None:
                 return list(history)
         return list(self._histories.get(storage_key, []))
 
@@ -2506,7 +2629,10 @@ class BotSessionManager:
     ) -> None:
         async with self._locks.get(key):
             # Let a failed read abort the append rather than replace history.
-            history = self._read_exported_history(key)
+            history = (
+                self._read_rewrite_history(key) if self._store is not None
+                else self._read_exported_history(key)
+            )
             history.extend((
                 {"role": "user", "content": prompt},
                 {"role": "assistant", "content": result},
@@ -2528,9 +2654,16 @@ class BotSessionManager:
         """
         history = list(history)
         self._histories[storage_key] = history
+        self._rewrite_bases.pop(storage_key, None)
         if self._store is not None:
             key = self._persist_key(storage_key)
             self._flushed.discard(storage_key)
+            try:
+                durable = self._read_store_history(key)
+                if durable is not None:
+                    self._rewrite_bases[storage_key] = (self._history_revision(durable), True)
+            except Exception as e:
+                logger.debug("Could not read a baseline before seeding session: %s", e)
             try:
                 if hasattr(self._store, "set_chat_history"):
                     saved = self._store.set_chat_history(key, history) is not False
@@ -2550,6 +2683,7 @@ class BotSessionManager:
             else:
                 if saved:
                     self._flushed.add(storage_key)
+                    self._rewrite_bases.pop(storage_key, None)
                 else:
                     logger.warning("seed_history store write returned False")
         self._last_active[storage_key] = time.monotonic()

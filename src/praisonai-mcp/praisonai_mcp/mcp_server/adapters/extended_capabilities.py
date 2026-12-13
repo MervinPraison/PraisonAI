@@ -313,7 +313,7 @@ def register_extended_capability_tools() -> None:
     @register_tool("praisonai.fine_tuning.create")
     def fine_tuning_create(
         training_file: str,
-        model: str = "gpt-4o-mini",
+        model: str = "gpt-4o-mini-2024-07-18",
         suffix: Optional[str] = None,
     ) -> str:
         """Create a fine-tuning job."""
@@ -450,7 +450,7 @@ def register_extended_capability_tools() -> None:
     # Realtime tools
     @register_tool("praisonai.realtime.connect")
     def realtime_connect(
-        model: str = "gpt-4o-realtime-preview",
+        model: str = "gpt-realtime-2.1",
     ) -> str:
         """Connect to realtime API."""
         try:

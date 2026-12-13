@@ -487,7 +487,13 @@ class SQLiteKnowledgeAdapter:
         import json
         import threading
         
-        self.db_path = kwargs.get("db_path", "knowledge.db")
+        # Knowledge passes the selected provider's settings through config.
+        # Keep other providers' settings out of the SQLite fallback.
+        vector_store = (kwargs.get("config") or {}).get("vector_store") or {}
+        configured_path = None
+        if vector_store.get("provider") == "sqlite":
+            configured_path = (vector_store.get("config") or {}).get("db_path")
+        self.db_path = kwargs.get("db_path", configured_path or "knowledge.db")
         self._local = threading.local()
         self._lock = threading.Lock()
         

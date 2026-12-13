@@ -20,7 +20,7 @@ class _OwnModel:
 
 CASES = [
     # name, kwargs, (custom, llm, backend type, model, base_url, max_retries kwarg, reasoning_effort kwarg)
-    ("default", {}, (False, "gpt-4o-mini", "NoneType", None, None, None, None)),
+    ("default", {}, (False, "gpt-6-luna", "NoneType", None, None, None, None)),
     ("bare model", {"llm": "gpt-4o-mini"}, (False, "gpt-4o-mini", "NoneType", None, None, None, None)),
     ("model alias", {"model": "gpt-4o-mini"}, (False, "gpt-4o-mini", "NoneType", None, None, None, None)),
     ("provider/model", {"llm": "anthropic/claude-3-haiku"},

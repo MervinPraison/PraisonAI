@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aitrain"
+version = "0.1.0"
+description = "The PraisonAI Train CLI for YAML-configured fine-tuning and dataset validation"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10,<3.15"
+authors = [{ name = "Mervin Praison" }]
+dependencies = ["praisonai-train>=0.2.17,<0.3"]
+keywords = ["praisonai", "fine-tuning", "yaml", "llm", "training"]
+
+[project.scripts]
+aitrain = "aitrain.__main__:main"
+
+[project.optional-dependencies]
+llm = ["praisonai-train[llm]"]
+vision = ["praisonai-train[vision]"]
+mlx = ["praisonai-train[mlx]"]
+vllm = ["praisonai-train[vllm]"]
+sglang = ["praisonai-train[sglang]"]
+embedding = ["praisonai-train[embedding]"]
+audio = ["praisonai-train[audio]"]
+reranker = ["praisonai-train[reranker]"]
+image = ["praisonai-train[image]"]
+classification = ["praisonai-train[classification]"]
+tts = ["praisonai-train[tts]"]
+docs = ["praisonai-train[docs]"]
+all = ["praisonai-train[all]"]
+
+[project.urls]
+Homepage = "https://github.com/MervinPraison/PraisonAI/tree/main/src/praisonai-train"
+Documentation = "https://github.com/MervinPraison/PraisonAI/tree/main/src/praisonai-train#fine-tune-a-model-in-five-steps"
+Repository = "https://github.com/MervinPraison/PraisonAI"
+Issues = "https://github.com/MervinPraison/PraisonAI/issues"
+
+[tool.setuptools]
+packages = ["aitrain"]

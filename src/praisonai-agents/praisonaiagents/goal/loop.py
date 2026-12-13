@@ -297,7 +297,7 @@ class GoalLoopMixin:
             goal: The goal text.
             criteria: Optional structured :class:`GoalCriteria`.
             max_turns: Judged iterations before a recoverable pause.
-            judge_model: Independent judge model (defaults to gpt-4o-mini).
+            judge_model: Independent judge model (defaults to gpt-6-luna).
             resume: When ``True`` (default), a previously persisted ``paused``
                 (or crashed, still ``active``) run for the same goal is resumed (turns are not reset) instead
                 of restarting at ``turns_used=0``.

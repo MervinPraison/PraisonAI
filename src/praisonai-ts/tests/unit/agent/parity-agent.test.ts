@@ -102,12 +102,25 @@ afterAll(() => {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
+const savedEnv: Record<string, string | undefined> = {};
+
 beforeEach(() => {
+  for (const key of ['OPENAI_MODEL_NAME', 'PRAISONAI_MODEL']) {
+    savedEnv[key] = process.env[key];
+    delete process.env[key];
+  }
   resetParityNotices();
   mockLlm.calls = [];
   mockLlm.chatQueue = [];
   mockLlm.textQueue = [];
   mockLlm.instances = [];
+});
+
+afterEach(() => {
+  for (const key of ['OPENAI_MODEL_NAME', 'PRAISONAI_MODEL']) {
+    if (savedEnv[key] === undefined) delete process.env[key];
+    else process.env[key] = savedEnv[key];
+  }
 });
 
 describe('Agent.__init__ parity: acceptance and notices', () => {
@@ -402,7 +415,7 @@ describe('Agent.__init__ parity: wired options', () => {
     expect(promptOf(lastCall())).toContain('Follow this plan:\n1. research build a site\n2. write it up');
     expect(agent.lastPlan?.steps).toHaveLength(2);
     const { PlanningAgent } = jest.requireMock('../../../src/planning');
-    expect(PlanningAgent).toHaveBeenLastCalledWith(expect.objectContaining({ llm: 'gpt-4o-mini' }));
+    expect(PlanningAgent).toHaveBeenLastCalledWith(expect.objectContaining({ llm: 'gpt-6-luna' }));
 
     const withModel = new Agent({ instructions: 'x', planning: 'gpt-4o', ...quiet });
     await withModel.chat('anything');
@@ -432,7 +445,8 @@ describe('Agent.__init__ parity: wired options', () => {
     const openai = new Agent({ instructions: 'x', reasoningEffort: 'high', ...quiet });
     expect(openai.reasoningEffort).toBe('high');
     expect((openai as any).requestExtras()).toEqual({ reasoning_effort: 'high' });
-    expect((new Agent({ instructions: 'x', reasoningEffort: 'off', ...quiet }) as any).requestExtras()).toEqual({});
+    expect((new Agent({ instructions: 'x', reasoningEffort: 'off', ...quiet }) as any).requestExtras()).toEqual({ reasoning_effort: 'none' });
+    expect((new Agent({ instructions: 'x', llm: 'gpt-4o-mini', reasoningEffort: 'off', ...quiet }) as any).requestExtras()).toEqual({});
     expect(unhonouredOptions()).toEqual([]);
 
     new Agent({ instructions: 'x', reasoningEffort: 'low', llm: 'claude-3-5-sonnet-latest', ...quiet });

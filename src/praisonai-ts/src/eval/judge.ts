@@ -17,6 +17,7 @@
  */
 
 import { randomUUID } from '../utils/uuid';
+import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
 
 // ============================================================================
 // Types and Interfaces
@@ -26,7 +27,7 @@ import { randomUUID } from '../utils/uuid';
  * Configuration for Judge instances.
  */
 export interface JudgeConfig {
-  /** LLM model to use for judging (default: gpt-4o-mini) */
+  /** LLM model to use for judging (default: gpt-6-luna) */
   model?: string;
   /** Temperature for LLM calls (default: 0.1 for consistency) */
   temperature?: number;
@@ -353,7 +354,7 @@ export class Judge implements JudgeProtocol {
     // Use config if provided, otherwise use individual params
     const config = options.config;
     
-    this.model = options.model ?? config?.model ?? process.env.OPENAI_MODEL_NAME ?? 'gpt-4o-mini';
+    this.model = options.model ?? config?.model ?? process.env.OPENAI_MODEL_NAME ?? FALLBACK_DEFAULT_MODEL;
     this.temperature = options.temperature ?? config?.temperature ?? 0.1;
     this.maxTokens = options.maxTokens ?? config?.maxTokens ?? 500;
     this.threshold = options.threshold ?? config?.threshold ?? options.criteriaConfig?.threshold ?? 7.0;

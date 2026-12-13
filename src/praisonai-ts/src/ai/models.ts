@@ -16,6 +16,7 @@ export const MODEL_ALIASES: Record<string, string> = {
   'gpt-4': 'openai/gpt-4',
   'gpt-3.5-turbo': 'openai/gpt-3.5-turbo',
   'gpt-5': 'openai/gpt-5',
+  'gpt-6-luna': 'openai/gpt-6-luna',
   'o1': 'openai/o1',
   'o1-mini': 'openai/o1-mini',
   'o1-preview': 'openai/o1-preview',
