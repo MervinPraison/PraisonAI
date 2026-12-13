@@ -2345,6 +2345,112 @@ outbox_app = typer.Typer(
 app.add_typer(outbox_app, name="outbox")
 
 
+# ── Human-in-the-loop approvals (CLI leg of /api/approval/*) ──
+approvals_app = typer.Typer(
+    help="List, approve or deny parked tool approvals on a running gateway.",
+    no_args_is_help=True,
+)
+app.add_typer(approvals_app, name="approvals")
+
+_HOST_OPT = typer.Option("127.0.0.1", "--host", help="Gateway host")
+_PORT_OPT = typer.Option(None, "--port", help="Gateway port (default: GATEWAY_PORT or 8765)")
+
+
+def _approval_request(host: str, port: Optional[int], path: str, payload=None):
+    """Call an approval endpoint; exit with a clear message unless it returns 200."""
+    import json
+    import os
+    import urllib.error
+    import urllib.request
+
+    if port is None:
+        try:
+            port = int(os.environ.get("GATEWAY_PORT", "8765"))
+        except ValueError:
+            port = 8765
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(f"http://{host}:{port}{path}", data=data)
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    token = _resolve_gateway_auth_token()
+    # Same loopback-only credential rule as ``status``: never send the bearer
+    # token over a plaintext non-loopback hop.
+    if token and host in _LOOPBACK_HOSTS:
+        req.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as response:
+            return json.loads(response.read().decode())
+    except urllib.error.HTTPError as exc:
+        try:
+            detail = json.loads(exc.read().decode()).get("error", "")
+        except Exception:
+            detail = ""
+        print(f"Gateway refused the request (HTTP {exc.code}){': ' + detail if detail else ''}")
+    except Exception as exc:
+        print(f"Gateway not reachable at {host}:{port}: {exc}")
+    raise typer.Exit(1)
+
+
+@approvals_app.command("list")
+def gateway_approvals_list(
+    host: str = _HOST_OPT,
+    port: Optional[int] = _PORT_OPT,
+    json_output: bool = typer.Option(False, "--json", help="Output JSON"),
+):
+    """List pending tool approvals visible to this operator."""
+    import json
+
+    body = _approval_request(host, port, "/api/approval/pending")
+    pending = body.get("pending", [])
+    if json_output:
+        print(json.dumps(pending, indent=2))
+        return
+    if not pending:
+        print("No pending approvals.")
+    for item in pending:
+        print(
+            f"{item.get('request_id', ''):<14} {item.get('tool_name', ''):<20} "
+            f"agent={item.get('agent_name') or '—'} "
+            f"risk={item.get('risk_level') or '—'} "
+            f"age={item.get('age_seconds', 0)}s"
+        )
+
+
+def _resolve_approval(host, port, request_id, approved, reason, allow_always=False):
+    _approval_request(host, port, "/api/approval/resolve", {
+        "request_id": request_id,
+        "approved": approved,
+        "reason": reason,
+        "allow_always": allow_always,
+    })
+    print(f"{'Approved' if approved else 'Denied'} {request_id}")
+
+
+@approvals_app.command("approve")
+def gateway_approvals_approve(
+    request_id: str = typer.Argument(..., help="Pending request id (e.g. apr-ab12cd34)"),
+    reason: str = typer.Option("", "--reason", help="Optional reason recorded with the decision"),
+    allow_always: bool = typer.Option(
+        False, "--always", help="Also allow this tool for this agent in future",
+    ),
+    host: str = _HOST_OPT,
+    port: Optional[int] = _PORT_OPT,
+):
+    """Approve a parked tool call."""
+    _resolve_approval(host, port, request_id, True, reason, allow_always)
+
+
+@approvals_app.command("deny")
+def gateway_approvals_deny(
+    request_id: str = typer.Argument(..., help="Pending request id (e.g. apr-ab12cd34)"),
+    reason: str = typer.Option("", "--reason", help="Optional reason recorded with the decision"),
+    host: str = _HOST_OPT,
+    port: Optional[int] = _PORT_OPT,
+):
+    """Deny a parked tool call."""
+    _resolve_approval(host, port, request_id, False, reason)
+
+
 def _resolve_outbox_path(path: Optional[str]) -> str:
     """Resolve the durable outbox sqlite path.
 
@@ -2865,6 +2971,7 @@ Manage the gateway server: praisonai gateway <command>
   [green]uninstall[/green]   Uninstall daemon service
   [green]logs[/green]        Show daemon service logs
   [green]mint-link[/green]   Generate a one-time magic link (options: --ttl, --host, --port)
+  [green]approvals[/green]   List / approve / deny parked tool approvals
 
 [bold]Production Start Flags:[/bold]
   --reliability {production,default,off}  --max-concurrent-runs N  --queue-depth N
