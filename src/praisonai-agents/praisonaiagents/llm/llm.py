@@ -8147,16 +8147,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         return False
 
     def _responses_endpoint_key(self, url: Optional[str]) -> str:
-        """Host (and port, when set) that identifies one base URL."""
+        """Distinguish API routes on the same gateway and normalize default ports."""
         if not url:
             return ""
         parsed = urlparse(str(url))
         host = (parsed.hostname or "").lower()
         if not host:
             return ""
-        if parsed.port:
-            return f"{host}:{parsed.port}"
-        return host
+        scheme = parsed.scheme.lower()
+        port = parsed.port or {"http": 80, "https": 443}.get(scheme)
+        return f"{scheme}://{host}:{port}{parsed.path.rstrip('/')}"
 
     def _is_custom_openai_base(self, url: Optional[str]) -> bool:
         """True when ``url`` is set and is not the OpenAI or Azure OpenAI API."""
@@ -8434,20 +8434,27 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 "name": field(function, "name") or "",
                 "arguments": arguments if isinstance(arguments, str) else json.dumps(arguments or {}),
             })
-        return {
+        finish_reason = field(choices[0], "finish_reason") if choices else None
+        incomplete_reason = {
+            "length": "max_output_tokens",
+            "content_filter": "content_filter",
+        }.get(finish_reason)
+        result = {
             "id": field(response, "id") or "resp_fallback",
             "object": "response",
-            "status": "completed",
+            "status": "incomplete" if incomplete_reason else "completed",
             "model": field(response, "model") or self.model,
             "output": output,
             "usage": self._usage_counts(field(response, "usage")),
         }
+        if incomplete_reason:
+            result["incomplete_details"] = {"reason": incomplete_reason}
+        return result
 
     def _chat_fallback_as_responses(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """One Chat Completions call, shaped like a Responses result.
 
-        Called from inside the Responses retry loop, which already holds the
-        request limiter, so this does not acquire it again.
+        The caller accounts for this request before submitting it.
         """
         import litellm
         return self._as_responses_response(litellm.completion(**self._chat_params_from_responses(params)))
@@ -8458,7 +8465,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
     def _yield_chat_fallback(self, params: Dict[str, Any], *, stream_callback=None, emit_events: bool = False, on_text_delta=None):
         """Yield the Chat Completions text for a stream that /responses refused."""
+        self._acquire_responses_request_limits()
         synthetic = self._chat_fallback_as_responses(params)
+        self._record_finish_reason(synthetic)
         text, tool_calls, _reasoning = self._extract_from_responses_output(synthetic)
         if text:
             if on_text_delta is not None:
@@ -8475,7 +8484,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         return text or "", tool_calls, synthetic
 
     async def _achat_fallback_tuple(self, params: Dict[str, Any], stream_callback=None, emit_events: bool = False):
+        await self._acquire_responses_request_limits_async()
         synthetic = await self._achat_fallback_as_responses(params)
+        self._record_finish_reason(synthetic)
         text, tool_calls, _reasoning = self._extract_from_responses_output(synthetic)
         if text and emit_events and stream_callback is not None:
             from ..streaming.events import StreamEvent, StreamEventType
@@ -8797,6 +8808,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             except Exception as exc:
                 if not self._note_missing_responses(exc, provider_params):
                     raise
+                self._acquire_responses_request_limits()
                 return self._chat_fallback_as_responses(provider_params)
 
         return self._call_with_retry(call_responses, **params)
@@ -8845,6 +8857,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             except Exception as exc:
                 if not self._note_missing_responses(exc, provider_params):
                     raise
+                await self._acquire_responses_request_limits_async()
                 return await self._achat_fallback_as_responses(provider_params)
 
         response = await self._call_with_retry_async(call_responses, **params)
@@ -9058,9 +9071,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             from ..streaming.events import StreamEvent, StreamEventType
 
         def submit(**provider_params):
-            self._acquire_responses_request_limits()
             if self._responses_fallback_marked(self._responses_target_url(provider_params)):
                 raise _ResponsesEndpointMissing()
+            self._acquire_responses_request_limits()
             # Do not swallow here. A 404 may be an expired previous_response_id,
             # which the continuation replays before this generator sees it.
             return litellm.responses(**provider_params)
@@ -9258,9 +9271,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             from ..streaming.events import StreamEvent, StreamEventType
 
         async def submit(**provider_params):
-            await self._acquire_responses_request_limits_async()
             if self._responses_fallback_marked(self._responses_target_url(provider_params)):
                 raise _ResponsesEndpointMissing()
+            await self._acquire_responses_request_limits_async()
             # Same as the sync stream: let continuation see an expired response id.
             return await litellm.aresponses(**provider_params)
 

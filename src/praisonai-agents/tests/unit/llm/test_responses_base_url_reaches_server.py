@@ -47,8 +47,8 @@ def _serve(monkeypatch, responses_status):
         monkeypatch.delenv(var, raising=False)
     try:
         import litellm
-        litellm.num_retries = 0
-        litellm.suppress_debug_info = True
+        monkeypatch.setattr(litellm, "num_retries", 0)
+        monkeypatch.setattr(litellm, "suppress_debug_info", True)
     except ImportError:
         pass
     hits = _Hits()
@@ -278,3 +278,42 @@ def test_fallback_chat_request_carries_response_format(missing_404):
     assert "name" in fmt["json_schema"]["schema"]["properties"]
     assert chats[0]["stop"] == ["END"]
     assert chats[0]["seed"] == 3
+
+
+def test_missing_responses_cache_is_scoped_to_one_route():
+    llm = LLM(model="gpt-4o-mini", base_url="https://example.invalid/legacy/v1")
+    llm._mark_responses_fallback("https://example.invalid/legacy/v1/")
+    assert llm._responses_fallback_marked("https://example.invalid:443/legacy/v1")
+    assert not llm._responses_fallback_marked("https://example.invalid/modern/v1")
+    assert not llm._responses_fallback_marked("http://example.invalid/legacy/v1")
+
+
+@pytest.mark.parametrize("finish_reason,expected", [
+    ("length", "max_output_tokens"), ("content_filter", "content_filter"),
+])
+def test_chat_fallback_preserves_incomplete_reason(finish_reason, expected):
+    llm = LLM(model="gpt-4o-mini")
+    response = llm._as_responses_response({
+        "choices": [{"message": {"content": "partial"}, "finish_reason": finish_reason}],
+    })
+    assert response["status"] == "incomplete"
+    assert response["incomplete_details"] == {"reason": expected}
+
+
+@pytest.mark.parametrize("mode", ["sync", "async", "stream", "async-stream"])
+def test_missing_responses_fallback_counts_each_network_attempt(missing_404, mode):
+    base, hits = missing_404
+    llm = LLM(model="gpt-4o-mini", base_url=base, api_key="x")
+    permits = []
+
+    class Limiter:
+        def acquire(self):
+            permits.append(True)
+
+        async def acquire_async(self):
+            permits.append(True)
+
+    llm._rate_limiter = Limiter()
+    assert _run(llm, mode) == "hello"
+    assert hits == ["/v1/responses", "/v1/chat/completions"]
+    assert len(permits) == 2
