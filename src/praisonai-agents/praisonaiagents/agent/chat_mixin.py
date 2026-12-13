@@ -1854,6 +1854,8 @@ Your Role: {self.role}"""
             return True
         perm_deny = getattr(self, "_perm_deny", None)
         perm_allow = getattr(self, "_perm_allow", None)
+        if not perm_deny and perm_allow is None and getattr(self, "_permission_manager", None) is None:
+            return True
         names = self._tool_permission_names(name)
         if perm_deny and not perm_deny.isdisjoint(names):
             return False

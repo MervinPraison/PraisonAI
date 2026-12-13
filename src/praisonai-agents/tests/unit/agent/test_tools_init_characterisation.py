@@ -107,6 +107,44 @@ async def test_function_permissions_keep_legacy_name(requested, rule, tmp_path):
         assert not schemas
 
 
+@pytest.mark.parametrize("requested", ["actual", "legacy"])
+@pytest.mark.parametrize("requirement", ["ask", "registry"])
+@pytest.mark.parametrize("mode", [None, "BYPASS", "DONT_ASK", "PLAN"])
+async def test_legacy_approval_gates_advertised_function(requested, requirement, mode, monkeypatch):
+    from praisonaiagents import approval
+    from praisonaiagents.approval.protocols import ApprovalDecision
+    from praisonaiagents.permissions import PermissionMode
+
+    registry = approval.ApprovalRegistry()
+    monkeypatch.setattr(approval, "_registry", registry)
+    prompts, calls = [], []
+
+    class Reject:
+        def request_approval_sync(self, request):
+            prompts.append(request.tool_name)
+            return ApprovalDecision(approved=False, reason="declined")
+
+        async def request_approval(self, request):
+            return self.request_approval_sync(request)
+
+    def actual() -> str:
+        calls.append("actual")
+        return "ok"
+
+    actual.name = "legacy"
+    config = {"approval": {"permissions": {"legacy": "ask"}}} if requirement == "ask" else {}
+    agent = make(tools=[actual], **config)
+    if requirement == "registry":
+        registry.add_requirement("legacy")
+    agent._approval_backend = Reject()
+    if mode:
+        agent._permission_mode = PermissionMode[mode]
+    agent.execute_tool(requested, {})
+    await agent.execute_tool_async(requested, {})
+    assert prompts == (["actual", "actual"] if mode is None else [])
+    assert calls == (["actual", "actual"] if mode == "BYPASS" else [])
+
+
 def test_decorated_python_alias_does_not_shadow_an_advertised_name():
     @tool(name="inventory")
     def search(sku: str) -> str:

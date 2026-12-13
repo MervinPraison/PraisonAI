@@ -2591,7 +2591,7 @@ class ToolExecutionMixin:
         tail = text[-tail_limit:] if tail_limit > 0 else ""
         return f"{head}\n...[{len(text):,} chars, showing first/last portions]...\n{tail}"
 
-    def _resolve_approval_decision(self, tool_name: str, tool_args: dict, is_async: bool = False):
+    def _resolve_approval_decision(self, tool_name: str, tool_args: dict, is_async: bool = False, *, aliases=()):
         """Shared approval logic for both sync and async paths.
         
         Args:
@@ -2611,12 +2611,15 @@ class ToolExecutionMixin:
         # backend/registry approval logic so an explicit ``ask`` rule actually
         # prompts, a ``deny`` rejects, ``PermissionMode.BYPASS`` short-circuits
         # to always-allow, and ``PLAN``/``DONT_ASK`` deny as documented.
+        # Keep a single prompt under the advertised name, even when the
+        # approval requirement was registered under an older Python alias.
+        alias_requires_approval = any(self._tool_would_prompt(alias) for alias in aliases)
         mode_decision = self._resolve_permission_mode_decision(
-            tool_name, is_async=is_async
+            tool_name, is_async=is_async, alias_requires_approval=alias_requires_approval
         )
         if mode_decision is not None:
             return mode_decision
-        manager_forces_approval = self._permission_manager_requires_approval(tool_name)
+        manager_forces_approval = alias_requires_approval or self._permission_manager_requires_approval(tool_name)
         mcp_risk = self._mcp_tool_approval_risk(tool_name)
 
         backend = getattr(self, '_approval_backend', None)
@@ -3048,7 +3051,7 @@ class ToolExecutionMixin:
             )
             return False
 
-    def _resolve_permission_mode_decision(self, function_name, is_async=False):
+    def _resolve_permission_mode_decision(self, function_name, is_async=False, *, alias_requires_approval=False):
         """Apply ``PermissionMode`` to *function_name*, if a mode is set.
 
         Returns an ``ApprovalDecision`` (or its awaitable in async context) when
@@ -3099,7 +3102,7 @@ class ToolExecutionMixin:
             # registry-required / explicit ``ask`` rule). This closes the gap
             # where a write-capable tool (e.g. ``send_email``) whose name misses
             # the marker list would otherwise be allowed in plan mode.
-            if self._is_read_only_tool(function_name) and not self._tool_would_prompt(function_name):
+            if not alias_requires_approval and self._is_read_only_tool(function_name) and not self._tool_would_prompt(function_name):
                 return _wrap(ApprovalDecision(
                     approved=True, reason="PermissionMode.PLAN: read-only tool allowed"
                 ))
@@ -3112,7 +3115,7 @@ class ToolExecutionMixin:
             # Auto-deny anything that would otherwise prompt so a non-interactive
             # run never hangs — including tools that prompt only because of their
             # ``external`` trust level or a registry approval requirement.
-            if self._tool_would_prompt(function_name):
+            if alias_requires_approval or self._tool_would_prompt(function_name):
                 return _wrap(ApprovalDecision(
                     approved=False,
                     reason=f"PermissionMode.DONT_ASK: auto-denied prompt for '{function_name}'",
@@ -3123,7 +3126,7 @@ class ToolExecutionMixin:
             # Auto-approve file edit/write tools so edits flow without prompting,
             # while deferring everything else (shell exec, deletes, external
             # tools) to the normal approval flow so they still gate as usual.
-            if self._is_edit_tool(function_name):
+            if not alias_requires_approval and self._is_edit_tool(function_name):
                 return _wrap(ApprovalDecision(
                     approved=True,
                     reason=f"PermissionMode.ACCEPT_EDITS: auto-approved edit tool '{function_name}'",
@@ -3328,9 +3331,6 @@ class ToolExecutionMixin:
 
     def _tool_permission_names(self, name, tools=None):
         """Keep a Python callable's prior policy name alongside its schema name."""
-        if not (getattr(self, "_perm_deny", None) or getattr(self, "_perm_allow", None) is not None
-                or getattr(self, "_permission_manager", None) is not None):
-            return (name,)
         if tools is None:
             candidates = self._iter_active_named_tools()
         else:
@@ -3364,7 +3364,7 @@ class ToolExecutionMixin:
             if manager_denial is not None:
                 return manager_denial
 
-        decision = self._resolve_approval_decision(function_name, arguments, is_async=False)
+        decision = self._resolve_approval_decision(function_name, arguments, is_async=False, aliases=names[1:])
         
         if not decision.approved:
             error_msg = f"Tool execution denied: {decision.reason}"
@@ -3418,7 +3418,7 @@ class ToolExecutionMixin:
             if manager_denial is not None:
                 return manager_denial
 
-        decision_coro = self._resolve_approval_decision(function_name, arguments, is_async=True)
+        decision_coro = self._resolve_approval_decision(function_name, arguments, is_async=True, aliases=names[1:])
         decision = await decision_coro
         
         if not decision.approved:
