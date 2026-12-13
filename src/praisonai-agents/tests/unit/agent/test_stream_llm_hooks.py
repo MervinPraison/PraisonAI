@@ -134,6 +134,7 @@ def test_streamed_turn_fires_before_and_after_llm_once(tmp_path, monkeypatch, ru
     assert after.messages is before.messages or after.messages == before.messages
     assert after.response == "hello"
     assert after.tokens_used == 7
+    assert 0 <= after.latency_ms < 5000
     assert len(client.completions.calls) == 1
 
 
@@ -271,3 +272,47 @@ def test_custom_llm_stream_fires_before_and_after_llm(tmp_path, monkeypatch):
     assert seen[0].messages[-1] == {"role": "user", "content": "hi"}
     assert seen[1].response == "hello"
     assert captured["prompt"] == "hi"
+
+
+def test_custom_llm_stream_applies_tool_definition_hook(tmp_path, monkeypatch):
+    captured = {}
+
+    class _CustomLLM:
+        model = "fake/model"
+
+        def get_response_stream(self, **kwargs):
+            captured.update(kwargs)
+            yield "ok"
+
+    def read_file(path: str) -> str:
+        """Read a file."""
+        return path
+
+    def delete_file(path: str) -> str:
+        """Delete a file."""
+        return path
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    agent = Agent(
+        name="s", instructions="x", llm="gpt-4o-mini",
+        tools=[read_file, delete_file],
+    )
+    agent._using_custom_llm = True
+    agent.llm_instance = _CustomLLM()
+    registry = agent._hook_runner.registry
+
+    def drop_delete(data):
+        data.tool_definitions[:] = [
+            tool for tool in data.tool_definitions
+            if getattr(tool, "__name__", "") != "delete_file"
+        ]
+        return HookResult.allow()
+
+    hook_id = registry.register_function(HookEvent.BEFORE_TOOL_DEFINITIONS, drop_delete)
+    try:
+        assert "".join(agent.iter_stream("hi")) == "ok"
+    finally:
+        registry.unregister(hook_id)
+
+    assert [getattr(tool, "__name__", "") for tool in captured["tools"]] == ["read_file"]

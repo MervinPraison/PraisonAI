@@ -401,7 +401,8 @@ class ChatMixin:
         return before_llm_input.messages, None
 
     def _emit_after_llm_hook(self, messages, response, start_time,
-                             prompt_tokens=0, completion_tokens=0):
+                             prompt_tokens=0, completion_tokens=0,
+                             latency_ms=None):
         """Fire AFTER_LLM with the payload shape used by ``_chat_completion``."""
         from ..hooks import HookEvent, AfterLLMInput
         if not self._hook_runner.registry.has_hooks(HookEvent.AFTER_LLM):
@@ -416,7 +417,7 @@ class ChatMixin:
             response=str(response),
             model=self.llm if isinstance(self.llm, str) else str(self.llm),
             tokens_used=prompt_tokens + completion_tokens,
-            latency_ms=(time.time() - start_time) * 1000,
+            latency_ms=latency_ms if latency_ms is not None else (time.time() - start_time) * 1000,
         )
         self._hook_runner.execute_sync(HookEvent.AFTER_LLM, after_llm_input)
 
@@ -6721,6 +6722,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         _tools_ran = True
                         return tool_executor(*args, **tool_kwargs)
 
+                    # Give the definition hook the same chance the native path
+                    # has before the custom LLM formats this tool list.
+                    if tool_param:
+                        tool_param = self._apply_before_tool_definitions_hook(tool_param)
+
                     # Build the request once so BEFORE_LLM can inspect or
                     # rewrite exactly what get_response_stream() will send.
                     stream_llm_kwargs = {
@@ -7039,6 +7045,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     self._emit_after_llm_hook(
                         messages, response_text, request_start_perf,
                         _stream_prompt_tokens, _stream_completion_tokens,
+                        latency_ms=(time_module.perf_counter() - request_start_perf) * 1000,
                     )
                     
                     # Handle any tool calls that were accumulated
@@ -7353,6 +7360,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             self._emit_after_llm_hook(
                                 followup_args['messages'], followup_text, _followup_started,
                                 _followup_prompt_tokens, _followup_completion_tokens,
+                                latency_ms=(time_module.perf_counter() - _followup_started) * 1000,
                             )
                             _next_tool_calls = _next_stream_calls.complete()
                             if _next_tool_calls and _tool_round < _max_tool_rounds:
