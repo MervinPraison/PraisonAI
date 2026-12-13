@@ -312,3 +312,37 @@ def test_another_channel_does_not_suppress_the_target_channel():
 
     telegram._active_runs["live"] = object()
     assert not is_session_idle(make_job(), gateway)
+
+
+@pytest.mark.asyncio
+async def test_a_long_channel_turn_is_not_idle_when_it_finishes(monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from praisonai_bot.bots import _session as session_module
+    from praisonai_bot.bots._session import BotSessionManager
+
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(session_module.time, "monotonic", lambda: clock["now"])
+
+    manager = BotSessionManager(platform="telegram")
+    agent = MagicMock()
+    agent.chat_history = []
+
+    def slow_chat(*_args, **_kwargs):
+        clock["now"] += 120.0
+        return "ok"
+
+    agent.chat = MagicMock(side_effect=slow_chat)
+
+    async def fake_executor(*_args, **_kwargs):
+        return []
+
+    with patch.object(manager, "_load_history", return_value=[]), patch.object(manager, "_save_history"):
+        with patch("asyncio.get_running_loop") as mock_loop:
+            loop = MagicMock()
+            loop.run_in_executor = AsyncMock(side_effect=fake_executor)
+            mock_loop.return_value = loop
+            await manager.chat(agent, "user1", "hello")
+
+    key = next(iter(manager._last_active))
+    assert manager.seconds_since_activity(key) == 0.0
