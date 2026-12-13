@@ -50,3 +50,13 @@ def test_builtin_mixes_with_other_forms():
         return [0.0] * len(completions)
     fns = rewards.resolve_all(["builtin:soft_format", "builtin:correctness", mine])
     assert fns[0] is builtin.soft_format and fns[2] is mine
+
+
+@pytest.mark.parametrize("reply", [
+    GOOD + GOOD,
+    GOOD.replace("2+2 is 4", "<reasoning>nested</reasoning>"),
+    GOOD.replace("\n4\n", "\n<answer>3</answer>\n4\n"),
+])
+def test_strict_format_rejects_duplicate_or_nested_blocks(reply):
+    assert builtin.strict_format(["p"], [reply]) == [0.0]
+    assert builtin.soft_format(["p"], [reply]) == [0.5]
