@@ -155,6 +155,34 @@ class BattleTrainingToolsTest(unittest.TestCase):
         self.assertTrue(out.startswith("Error:"))
         self.assertIn("/api/status", out)
 
+    def test_connection_reset_becomes_error_text(self):
+        # A reset mid-read raises ConnectionResetError (an OSError,
+        # not a URLError); the fetcher must convert it too.
+        class ResetResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc_info):
+                return False
+
+            def read(self, size=-1):
+                raise ConnectionResetError("connection reset by peer")
+
+        bt.FETCHER = bt._fetch_json
+        with mock.patch.object(
+            bt.urllib.request, "urlopen", return_value=ResetResponse()
+        ):
+            out = bt.battle_training_status()
+        self.assertTrue(out.startswith("Error:"))
+        self.assertIn("/api/status", out)
+
+    def test_falsy_non_object_status_section_is_error_text(self):
+        # [] is falsy but malformed: it must not be replaced by {}.
+        bt.FETCHER = lambda _path: {"arena": [], "ladder": {}}
+        out = bt.battle_training_status()
+        self.assertTrue(out.startswith("Error:"))
+        self.assertIn("status arena", out)
+
     def test_factory_returns_three_named_tools(self):
         tools = bt.battle_training_tools()
         self.assertEqual(len(tools), 3)
