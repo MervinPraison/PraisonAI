@@ -18,8 +18,10 @@ from praisonaiagents import Agent
 from praisonaiagents.agent.autonomy import AutonomyConfig
 from praisonaiagents.config.feature_configs import OutputConfig, ToolConfig
 from praisonaiagents.config.loader import clear_config_cache
+from praisonaiagents.errors import PraisonAIError
 from praisonaiagents.plugins.manager import PluginManager
 from praisonaiagents.plugins.plugin import Plugin, PluginInfo
+from praisonaiagents.tools.decorator import tool
 from praisonaiagents.tools.resolver import ToolResolutionError
 
 
@@ -28,7 +30,8 @@ def my_tool(x: str) -> str:
     return x
 
 
-def test_agent_rejects_distinct_tools_with_the_same_name():
+@pytest.mark.parametrize("decorated", [False, True])
+def test_agent_rejects_distinct_tools_with_the_same_name(decorated):
     class Inventory:
         def search(self, sku: str) -> str:
             return sku
@@ -36,8 +39,62 @@ def test_agent_rejects_distinct_tools_with_the_same_name():
     def search(query: str) -> str:
         return query
 
-    with pytest.raises(ValueError, match="Duplicate tool name 'search'"):
+    if decorated:
+        def lookup(query: str) -> str:
+            return query
+
+        search = tool(name="search")(lookup)
+
+    with pytest.raises(ValueError, match="Duplicate tool name 'search'") as error:
         Agent(name="a", instructions="Use tools", tools=[search, Inventory().search])
+    assert isinstance(error.value, PraisonAIError)
+
+
+def test_repeated_callable_is_advertised_once():
+    agent = make(tools=[my_tool, my_tool])
+
+    assert agent.tools == [my_tool]
+    assert [schema["function"]["name"] for schema in agent._format_tools_for_completion()] == ["my_tool"]
+
+
+async def test_distinct_function_names_match_provider_schema_and_dispatch():
+    def search_a(query: str) -> str:
+        return f"a: {query}"
+
+    def search_b(sku: str) -> str:
+        return f"b: {sku}"
+
+    search_a.name = search_b.name = "search_b"
+    agent = make(tools=[search_a, search_b])
+
+    schemas = [schema["function"] for schema in agent._format_tools_for_completion()]
+    assert {schema["name"]: schema["parameters"]["required"] for schema in schemas} == {
+        "search_a": ["query"],
+        "search_b": ["sku"],
+    }
+    assert agent.execute_tool("search_a", {"query": "term"}) == "a: term"
+    assert agent.execute_tool("search_b", {"sku": "42"}) == "b: 42"
+    assert await agent.execute_tool_async("search_b", {"sku": "42"}) == "b: 42"
+
+
+def test_decorated_python_alias_does_not_shadow_an_advertised_name():
+    @tool(name="inventory")
+    def search(sku: str) -> str:
+        return sku
+
+    def search_catalog(query: str) -> str:
+        return query
+
+    search_catalog.__name__ = "search"
+    agent = make(tools=[search, search_catalog])
+
+    schemas = [schema["function"] for schema in agent._format_tools_for_completion()]
+    assert {schema["name"]: schema["parameters"]["required"] for schema in schemas} == {
+        "inventory": ["sku"],
+        "search": ["query"],
+    }
+    assert agent.execute_tool("search", {"query": "term"}) == "term"
+    assert agent.execute_tool("inventory", {"sku": "42"}) == "42"
 
 
 def plugin_tool(x: str) -> str:

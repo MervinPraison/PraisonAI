@@ -9,6 +9,7 @@ defaults (for example ``resolve_caching(None)`` returns ``None``).
 import logging
 import os
 from types import FunctionType, MethodType
+from ..errors import PraisonAIError
 from typing import Any, Dict, List, Optional, Tuple
 
 from .._logging import get_logger
@@ -1128,6 +1129,10 @@ def resolve_agent_llm_init_params(
     return None
 
 
+class DuplicateToolNameError(ValueError, PraisonAIError):
+    """Raised when distinct tools on an agent advertise the same name."""
+
+
 def resolve_agent_tools(
     tools: Any, toolsets: Optional[List[str]], llm: Any, agent_name: str,
     resolve_names: Any, resolve_list: Any,
@@ -1150,17 +1155,28 @@ def resolve_agent_tools(
         # Resolve tool-name strings PER ELEMENT. An all-or-nothing `all(...)`
         # test silently left every name unresolved as soon as one callable
         # was present, so `tools=[my_tool, 'read_file']` dropped 'read_file'.
-        resolved = resolve_list(tools)
+        from ..tools.base import BaseTool
+
+        resolved = []
         callable_tools_by_name = {}
-        for tool in resolved:
+        for tool in resolve_list(tools):
             if isinstance(tool, (FunctionType, MethodType)):
-                name = getattr(tool, "name", None) or tool.__name__
-                previous = callable_tools_by_name.setdefault(name, tool)
+                name = tool.__name__
+            elif isinstance(tool, BaseTool):
+                name = tool.name
+            else:
+                resolved.append(tool)
+                continue
+            if name in callable_tools_by_name:
+                previous = callable_tools_by_name[name]
                 if previous != tool:
-                    raise ValueError(
+                    raise DuplicateToolNameError(
                         f"Duplicate tool name {name!r} for agent {agent_name!r}. "
                         "Rename one of the tools before registering both."
                     )
+                continue
+            callable_tools_by_name[name] = tool
+            resolved.append(tool)
     else:
         resolved = tools or []
 

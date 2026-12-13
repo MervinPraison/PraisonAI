@@ -3731,14 +3731,7 @@ class ToolExecutionMixin:
         candidates = tools if tools is not None else self._dispatch_tools()
         if not isinstance(candidates, (list, tuple)):
             return None
-        for tool_obj in candidates:
-            if not self._is_plugin_tool_active(tool_obj):
-                continue
-            if getattr(tool_obj, "name", None) == function_name:
-                return tool_obj
-            if getattr(tool_obj, "__name__", None) == function_name:
-                return tool_obj
-        return None
+        return self._match_named_tool(function_name, self._named_tool_candidates(candidates))[1]
 
     def _check_per_tool_input_guardrails(self, function_name, arguments, tools=None):
         """Run the guardrails declared on THIS tool against its arguments.
@@ -4021,24 +4014,7 @@ class ToolExecutionMixin:
             return self._normalize_mcp_result(result)
 
         # Try to find the function in the agent's tools list first
-        func = None
-        plugin_owners = getattr(self, "_plugin_tool_owners", None)
-        for tool in self._dispatch_tools():
-            if plugin_owners and not self._is_plugin_tool_active(tool):
-                continue
-            # Check for BaseTool instances (plugin system)
-            from ..tools.base import BaseTool
-            if isinstance(tool, BaseTool) and tool.name == function_name:
-                func = tool
-                break
-            # Check for FunctionTool (decorated functions)
-            if hasattr(tool, 'name') and getattr(tool, 'name', None) == function_name:
-                func = tool
-                break
-            if (callable(tool) and getattr(tool, '__name__', '') == function_name) or \
-               (inspect.isclass(tool) and tool.__name__ == function_name):
-                func = tool
-                break
+        func = self._find_declared_tool(function_name)
         
         if func is None and getattr(self, '_allow_global_tools', False):
             # Check the process-global tool registry for plugins. Gated behind
@@ -4183,6 +4159,8 @@ class ToolExecutionMixin:
 
     def _get_tool_display_name(self, tool):
         """Best-effort display name for an agent tool of any supported kind."""
+        if inspect.isfunction(tool) or inspect.ismethod(tool):
+            return tool.__name__
         try:
             from ..tools.base import BaseTool
             if isinstance(tool, BaseTool):
@@ -4405,6 +4383,26 @@ class ToolExecutionMixin:
             return match[0]
         return None
 
+    def _named_tool_candidates(self, tools):
+        for tool in tools:
+            if self._is_plugin_tool_active(tool):
+                name = self._get_tool_display_name(tool)
+                if name:
+                    yield name, tool
+
+    @staticmethod
+    def _match_named_tool(function_name, candidates):
+        """Prefer an advertised name over a callable's legacy aliases."""
+        alias = (None, None)
+        for name, tool in candidates:
+            if name == function_name:
+                return name, tool
+            if alias[0] is None and function_name in (
+                getattr(tool, '__name__', None), getattr(tool, 'name', None)
+            ):
+                alias = (name, tool)
+        return alias
+
     def _canonical_tool_name(self, function_name, tools=None):
         """Resolve a model-emitted tool name to the name of the tool that will run.
 
@@ -4412,21 +4410,19 @@ class ToolExecutionMixin:
         otherwise a case/separator variant (``DeleteFile``) that self-repair maps
         to ``delete_file`` would bypass a ``delete_file`` deny rule. ``tools`` is
         an explicit lookup list (async ``tools_override``); dispatch then does
-        no self-repair, so only the ``__name__`` alias is mapped.
+        no self-repair, so only explicit aliases are mapped.
         """
         if not isinstance(function_name, str):
             return function_name
         if tools is not None:
-            for tool in tools if isinstance(tools, (list, tuple)) else [tools]:
-                name = self._get_tool_display_name(tool)
-                if name == function_name or (name and getattr(tool, '__name__', None) == function_name):
-                    return name
-            return function_name
+            candidates = tools if isinstance(tools, (list, tuple)) else [tools]
+            name, _ = self._match_named_tool(function_name, self._named_tool_candidates(candidates))
+            return name or function_name
         # Dispatch also accepts a tool's ``__name__`` (e.g. ``@tool(name="delete_file")``
         # on ``def remove_file``); map that alias to the declared name so gates see it.
-        for name, tool in self._iter_active_named_tools():
-            if name == function_name or getattr(tool, '__name__', None) == function_name:
-                return name
+        name, _ = self._match_named_tool(function_name, self._iter_active_named_tools())
+        if name is not None:
+            return name
         if getattr(self, '_allow_global_tools', False):
             try:
                 from ..tools.registry import get_registry

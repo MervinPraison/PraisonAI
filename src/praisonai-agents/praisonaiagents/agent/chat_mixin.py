@@ -8,6 +8,7 @@ and response processing. Extracted from agent.py for maintainability.
 import asyncio
 import contextlib
 import contextvars
+import inspect
 from functools import wraps
 import os
 import re
@@ -1569,6 +1570,8 @@ Your Role: {self.role}"""
             return self._prune_denied_tools(cached_tools)
             
         formatted_tools = []
+        from ..tools.base import BaseTool
+
         # Provider-hosted tool specs have no local callable; the provider
         # executes them after this formatter forwards the allowlisted dict.
         try:
@@ -1612,7 +1615,9 @@ Your Role: {self.role}"""
                     formatted_tools.extend(openai_tools)
                 elif openai_tools is not None:
                     formatted_tools.append(openai_tools)
-            # Handle BaseTool-style instances (ClarifyTool, etc.)
+            elif isinstance(tool, BaseTool):
+                formatted_tools.append(tool.get_schema())
+            # Handle third-party tool instances
             elif getattr(tool, "name", None) and hasattr(tool, "run"):
                 tool_def = self._generate_tool_definition(tool.name)
                 if tool_def:
@@ -1621,7 +1626,13 @@ Your Role: {self.role}"""
                     logger.warning(
                         "Could not generate definition for tool: %s", tool.name
                     )
-            # Handle callable functions
+            elif inspect.isfunction(tool) or inspect.ismethod(tool):
+                from ..tools.schema import build_tool_definition
+
+                tool_def = build_tool_definition(tool, tool.__name__)
+                if tool_def:
+                    formatted_tools.append(tool_def)
+            # Handle other callable objects
             elif callable(tool):
                 fname = getattr(tool, "name", None) or getattr(tool, "__name__", None)
                 if not fname:
