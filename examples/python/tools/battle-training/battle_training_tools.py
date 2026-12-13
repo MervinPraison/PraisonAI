@@ -67,7 +67,10 @@ def _fetch_json(path: str, timeout: float = 15.0) -> Any:
     except (
         urllib.error.URLError,
         http.client.HTTPException,
-        TimeoutError,
+        # Connection resets and other socket failures surface as
+        # OSError (URLError/TimeoutError are subclasses) from
+        # urlopen()/read(); convert them like the rest.
+        OSError,
         ValueError,
     ) as exc:
         raise BattleTrainingError(f"GET {path} failed: {exc}") from exc
@@ -140,8 +143,15 @@ def format_meta(payload: dict[str, Any], limit: int) -> str:
 
 def format_status(payload: dict[str, Any]) -> str:
     payload = _require_object(payload, "status")
-    arena = _require_object(payload.get("arena") or {}, "status arena")
-    ladder = _require_object(payload.get("ladder") or {}, "status ladder")
+    # Only a missing/null section defaults to {}; a falsy non-object
+    # (e.g. [] or 0) is a malformed payload and must error, not be
+    # silently replaced.
+    arena_raw = payload.get("arena")
+    ladder_raw = payload.get("ladder")
+    arena = _require_object({} if arena_raw is None else arena_raw, "status arena")
+    ladder = _require_object(
+        {} if ladder_raw is None else ladder_raw, "status ladder"
+    )
     lines = [
         "battle.training arena status:",
         f"bots={arena.get('bots')} players={arena.get('players')} "
