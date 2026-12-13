@@ -528,7 +528,8 @@ class DurableDelivery:
             
         Returns:
             True if sent or if the matching key was already delivered.
-            False if this call cannot confirm delivery.
+            False if this call cannot confirm delivery. A pending or failed
+            row with that key remains the responsibility of drain_pending().
         """
         if not self.adapter:
             raise RuntimeError("No adapter configured")
@@ -565,10 +566,7 @@ class DurableDelivery:
         from ._outbox import OutboundQueue, _SEND_CLAIM_SECONDS
 
         target = f"{self.platform}:{channel_id}" if self.platform else channel_id
-        uses_sqlite_claim = (
-            isinstance(self.outbox, OutboundQueue)
-            and type(self.outbox).enqueue is OutboundQueue.enqueue
-        )
+        uses_sqlite_claim = type(self.outbox) is OutboundQueue
         clock = asyncio.get_running_loop().time
         deadline = clock() + _SEND_CLAIM_SECONDS - 5
         if uses_sqlite_claim:

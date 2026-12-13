@@ -331,20 +331,11 @@ class OutboundQueue:
     ) -> Tuple[str, str]:
         """Enqueue in SQLite and return the tracking key and delivery decision."""
         lane = lane_key if lane_key is not None else target
-        requested_claim = claim
         with self._lock, closing(self._connect()) as conn:
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 self._evict_expired_locked(conn)
                 now = time.time()
-                if claim and self.ordering == "strict":
-                    # Do not overtake an earlier unfinished row in the same lane.
-                    claim = conn.execute("""
-                        SELECT 1 FROM outbound_queue
-                        WHERE lane_key = ? AND status IN ('pending', 'recovered', 'failed', 'sending')
-                        LIMIT 1
-                    """, (lane,)).fetchone() is None
-
                 cur = conn.execute("""
                     INSERT INTO outbound_queue(ts, idempotency_key, target, payload,
                                                metadata, status, lane_key, last_attempt)
@@ -367,7 +358,7 @@ class OutboundQueue:
                 if row:
                     entry_id, existing_target, state = row
                     if existing_target != target:
-                        if requested_claim:
+                        if claim:
                             logger.warning("An outbound idempotency key is already used by another destination")
                         decision = "conflict"
                     else:

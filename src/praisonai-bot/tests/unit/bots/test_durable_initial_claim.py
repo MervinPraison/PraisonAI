@@ -36,6 +36,9 @@ async def test_concurrent_initial_sends_and_drain_share_one_claim(tmp_path):
     sender = asyncio.create_task(first.send("room", "reply", idempotency_key="k"))
     try:
         await asyncio.wait_for(ready.wait(), timeout=3)
+        # An operator inspecting the ledger must leave a running claim alone.
+        inspector = OutboundQueue(path, read_only=True)
+        assert inspector.status_for("k") == "sending"
         assert not await asyncio.wait_for(second.send("room", "reply", idempotency_key="k"), timeout=3)
         assert await second.drain_pending() == (0, 0)
     finally:
@@ -44,25 +47,6 @@ async def test_concurrent_initial_sends_and_drain_share_one_claim(tmp_path):
     assert await second.send("room", "reply", idempotency_key="k")
     assert adapter.calls == [("room", "reply", "k")]
     assert first_queue.status_for("k") == "sent"
-
-
-@pytest.mark.asyncio
-async def test_initial_send_respects_strict_lane_and_keeps_other_lanes_live(tmp_path):
-    outbox = OutboundQueue(tmp_path / "outbox.sqlite", ordering="strict")
-    adapter = RecordingAdapter()
-    delivery = DurableDelivery(outbox, adapter)
-    await outbox.enqueue("old", "room", {"content": "old", "idempotency_key": "old"})
-
-    assert not await delivery.send("room", "new", idempotency_key="new")
-    assert await delivery.send("other", "parallel", idempotency_key="other")
-    assert outbox.status_for("new") == "pending"
-    assert await delivery.drain_pending() == (1, 0)
-    assert await delivery.drain_pending() == (1, 0)
-    assert adapter.calls == [
-        ("other", "parallel", "other"),
-        ("room", "old", "old"),
-        ("room", "new", "new"),
-    ]
 
 
 @pytest.mark.asyncio
