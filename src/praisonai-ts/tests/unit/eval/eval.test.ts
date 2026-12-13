@@ -58,6 +58,19 @@ describe('Evaluation Framework', () => {
   });
 
   describe('reliabilityEval', () => {
+    it('scores tool-name coverage once per distinct name', async () => {
+      const result = await reliabilityEval({
+        expectedToolCalls: ['search', 'search', 'calculate'],
+        actualToolCalls: ['search', 'search', 'extra', 'extra'],
+      });
+
+      expect(result.score).toBe(0.5);
+      expect(result.passed).toBe(false);
+      expect(result.details?.matched).toEqual(['search']);
+      expect(result.details?.missing).toEqual(['calculate']);
+      expect(result.details?.extra).toEqual(['extra']);
+    });
+
     it('should pass when all tools called', async () => {
       const result = await reliabilityEval({
         expectedToolCalls: ['calculator', 'search'],
