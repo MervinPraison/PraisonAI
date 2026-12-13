@@ -3326,18 +3326,41 @@ class ToolExecutionMixin:
         except Exception:  # noqa: BLE001
             return False
 
+    def _tool_permission_names(self, name, tools=None):
+        """Keep a Python callable's prior policy name alongside its schema name."""
+        if not (getattr(self, "_perm_deny", None) or getattr(self, "_perm_allow", None) is not None
+                or getattr(self, "_permission_manager", None) is not None):
+            return (name,)
+        if tools is None:
+            candidates = self._iter_active_named_tools()
+        else:
+            candidates = self._named_tool_candidates(tools if isinstance(tools, (list, tuple)) else [tools])
+        _, tool = self._match_named_tool(name, candidates)
+        if inspect.isfunction(tool) or inspect.ismethod(tool):
+            legacy = getattr(tool, "name", None)
+            if isinstance(legacy, str) and legacy and legacy != name:
+                return (name, legacy)
+        return (name,)
+
+    def _check_named_denials(self, names, arguments):
+        for name in names:
+            denial = self._check_permission_manager_deny(name, arguments)
+            if denial is not None:
+                return denial
+        return None
+
     def _check_tool_approval_sync(self, function_name, arguments):
         """Check tool approval synchronously. Returns (decision, arguments) or error dict."""
-        # Permission tier fast-path (O(1) frozenset lookup, resolved at __init__)
-        if self._perm_deny and function_name in self._perm_deny:
+        names = self._tool_permission_names(function_name)
+        if self._perm_deny and not self._perm_deny.isdisjoint(names):
             return {"error": f"Tool '{function_name}' blocked by permission policy", "permission_denied": True}
-        if self._perm_allow is not None and function_name not in self._perm_allow:
+        if self._perm_allow is not None and self._perm_allow.isdisjoint(names):
             return {"error": f"Tool '{function_name}' not in allowed tools list", "permission_denied": True}
 
         # Pattern-based PermissionManager deny gate (native + MCP, uniform).
         # BYPASS mode skips this gate as its contract requires.
         if not self._is_bypass_mode():
-            manager_denial = self._check_permission_manager_deny(function_name, arguments)
+            manager_denial = self._check_named_denials(names, arguments)
             if manager_denial is not None:
                 return manager_denial
 
@@ -3362,7 +3385,7 @@ class ToolExecutionMixin:
             # earlier gate only saw the original args, so re-run it against the
             # final ones before dispatch. BYPASS still opts out entirely.
             if not self._is_bypass_mode():
-                manager_denial = self._check_permission_manager_deny(function_name, arguments)
+                manager_denial = self._check_named_denials(names, arguments)
                 if manager_denial is not None:
                     return manager_denial
 
@@ -3380,18 +3403,18 @@ class ToolExecutionMixin:
         )
         return None, arguments
 
-    async def _check_tool_approval_async(self, function_name, arguments):
+    async def _check_tool_approval_async(self, function_name, arguments, tools_override=None):
         """Check tool approval asynchronously. Returns (decision, arguments) or error dict."""
-        # Permission tier fast-path (O(1) frozenset lookup, resolved at __init__)
-        if self._perm_deny and function_name in self._perm_deny:
+        names = self._tool_permission_names(function_name, tools_override)
+        if self._perm_deny and not self._perm_deny.isdisjoint(names):
             return {"error": f"Tool '{function_name}' blocked by permission policy", "permission_denied": True}
-        if self._perm_allow is not None and function_name not in self._perm_allow:
+        if self._perm_allow is not None and self._perm_allow.isdisjoint(names):
             return {"error": f"Tool '{function_name}' not in allowed tools list", "permission_denied": True}
 
         # Pattern-based PermissionManager deny gate (native + MCP, uniform).
         # BYPASS mode skips this gate as its contract requires.
         if not self._is_bypass_mode():
-            manager_denial = self._check_permission_manager_deny(function_name, arguments)
+            manager_denial = self._check_named_denials(names, arguments)
             if manager_denial is not None:
                 return manager_denial
 
@@ -3415,7 +3438,7 @@ class ToolExecutionMixin:
             # Re-authorize modified args against the deny gate — see the sync
             # path for rationale. BYPASS still opts out entirely.
             if not self._is_bypass_mode():
-                manager_denial = self._check_permission_manager_deny(function_name, arguments)
+                manager_denial = self._check_named_denials(names, arguments)
                 if manager_denial is not None:
                     return manager_denial
 

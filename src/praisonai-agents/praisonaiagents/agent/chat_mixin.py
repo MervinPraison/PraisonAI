@@ -1854,9 +1854,10 @@ Your Role: {self.role}"""
             return True
         perm_deny = getattr(self, "_perm_deny", None)
         perm_allow = getattr(self, "_perm_allow", None)
-        if perm_deny and name in perm_deny:
+        names = self._tool_permission_names(name)
+        if perm_deny and not perm_deny.isdisjoint(names):
             return False
-        if perm_allow is not None and name not in perm_allow:
+        if perm_allow is not None and perm_allow.isdisjoint(names):
             return False
         # Consult the pattern-based PermissionManager (rules loaded from
         # .praisonai/permissions/, YAML or Python). A tool whose effective
@@ -1866,7 +1867,7 @@ Your Role: {self.role}"""
         manager = getattr(self, "_permission_manager", None)
         if manager is not None:
             try:
-                if manager.is_denied(name, getattr(self, "name", None)):
+                if any(manager.is_denied(n, getattr(self, "name", None)) for n in names):
                     return False
             except Exception as e:  # noqa: BLE001
                 logger.debug("permission manager is_denied failed for %s: %s", name, e)

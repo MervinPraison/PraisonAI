@@ -104,8 +104,9 @@ class TestAsyncToolExecutionChannel:
         progress channel so emit_todo_update / emit_tool_progress reach the
         subscribed emitter (regression: async path lost the sink)."""
         from praisonaiagents.agent.execution_mixin import ExecutionMixin
+        from praisonaiagents.agent.tool_execution import ToolExecutionMixin
 
-        class _Agent(ExecutionMixin):
+        class _Agent(ExecutionMixin, ToolExecutionMixin):
             name = "tester"
 
             def __init__(self, emitter):

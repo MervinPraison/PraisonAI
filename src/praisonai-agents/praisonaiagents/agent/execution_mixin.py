@@ -2127,7 +2127,10 @@ Write the complete compiled report:"""
 
             # Check if approval is required for this tool (protocol-driven)
             try:
-                result = await self._check_tool_approval_async(function_name, arguments)
+                if tools_override is None:
+                    result = await self._check_tool_approval_async(function_name, arguments)
+                else:
+                    result = await self._check_tool_approval_async(function_name, arguments, tools_override)
                 if isinstance(result, dict):
                     return result  # Error dict
                 _, arguments = result

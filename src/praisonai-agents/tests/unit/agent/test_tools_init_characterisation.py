@@ -78,6 +78,35 @@ async def test_distinct_function_names_match_provider_schema_and_dispatch():
     assert await agent.execute_tool_async("search_b", {"sku": "42"}) == "b: 42"
 
 
+@pytest.mark.parametrize("requested", ["actual", "legacy"])
+@pytest.mark.parametrize("rule", ["deny", "allow", "pattern"])
+async def test_function_permissions_keep_legacy_name(requested, rule, tmp_path):
+    from praisonaiagents.permissions import PermissionManager
+
+    def actual() -> str:
+        return "ok"
+
+    actual.name = "legacy"
+    agent = make(tools=[actual])
+    if rule == "pattern":
+        manager = PermissionManager(storage_dir=str(tmp_path))
+        manager.load_rules_from_config({"leg*": "deny"})
+        agent._permission_manager = manager
+    elif rule == "allow":
+        agent._perm_allow = frozenset({"legacy"})
+    else:
+        agent._perm_deny = frozenset({"legacy"})
+
+    results = [agent.execute_tool(requested, {}), await agent.execute_tool_async(requested, {})]
+    schemas = agent._format_tools_for_completion()
+    if rule == "allow":
+        assert results == ["ok", "ok"]
+        assert [s["function"]["name"] for s in schemas] == ["actual"]
+    else:
+        assert all(result["permission_denied"] for result in results)
+        assert not schemas
+
+
 def test_decorated_python_alias_does_not_shadow_an_advertised_name():
     @tool(name="inventory")
     def search(sku: str) -> str:
