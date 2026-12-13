@@ -20,7 +20,7 @@ import asyncio
 import threading
 from typing import Any, Dict, List, Optional, Union, AsyncIterator, Iterator, Callable, Tuple, NoReturn, TYPE_CHECKING
 from pydantic import BaseModel
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass
 import inspect
 from pathlib import Path
 
@@ -148,6 +148,13 @@ def _get_openai_classes():
 from ..agent.tool_execution import (
     try_append_multimodal_tool_result as _try_append_multimodal_tool_result,
 )
+
+def _encode_structured_tool_result(value: Any) -> Any:
+    if isinstance(value, BaseModel):
+        return value.model_dump(mode="json")
+    if is_dataclass(value) and not isinstance(value, type):
+        return {field.name: getattr(value, field.name) for field in fields(value)}
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
 
 def _get_rich_console():
     """Lazy import rich Console."""
@@ -2677,7 +2684,10 @@ class OpenAIClient:
                         history_sink=deferred_history_sink,
                     )
                     try:
-                        results_str = json.dumps(tool_result) if tool_result is not None else "Function returned an empty output"
+                        results_str = (
+                            json.dumps(tool_result, default=_encode_structured_tool_result)
+                            if tool_result is not None else "Function returned an empty output"
+                        )
                     except (TypeError, ValueError):
                         tool_result = {"result": str(tool_result)}
                         results_str = json.dumps(tool_result)
@@ -2927,7 +2937,10 @@ class OpenAIClient:
                         # sync/async non-streaming loops' (TypeError, ValueError)
                         # fallback.
                         try:
-                            results_str = json.dumps(tool_result) if tool_result is not None else "Function returned an empty output"
+                            results_str = (
+                                json.dumps(tool_result, default=_encode_structured_tool_result)
+                                if tool_result is not None else "Function returned an empty output"
+                            )
                         except (TypeError, ValueError):
                             tool_result = {"result": str(tool_result)}
                             results_str = json.dumps(tool_result)

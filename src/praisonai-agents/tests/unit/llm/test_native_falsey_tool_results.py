@@ -2,9 +2,11 @@
 
 import json
 from copy import deepcopy
+from dataclasses import dataclass
 from types import SimpleNamespace
 
 import pytest
+from pydantic import BaseModel
 
 import praisonaiagents.llm.openai_client as oc
 from praisonaiagents.llm.openai_client import OpenAIClient
@@ -14,6 +16,30 @@ from praisonaiagents.llm.openai_client import OpenAIClient
 @pytest.mark.parametrize('mode', ['sync', 'async', 'stream'])
 @pytest.mark.parametrize('value', [0, False, [], {}, '', 1, None])
 async def test_native_tool_loop_preserves_falsey_result(monkeypatch, mode, value):
+    expected = 'Function returned an empty output' if value is None else json.dumps(value)
+    await assert_tool_result(monkeypatch, mode, value, expected)
+
+
+@dataclass
+class Receipt:
+    total: int
+
+
+class ReceiptModel(BaseModel):
+    total: int
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['sync', 'stream'])
+@pytest.mark.parametrize('receipt_type', [Receipt, ReceiptModel])
+async def test_native_tool_loop_preserves_structured_result(monkeypatch, mode, receipt_type):
+    await assert_tool_result(
+        monkeypatch, mode, {'receipt': receipt_type(total=42)},
+        json.dumps({'receipt': {'total': 42}}),
+    )
+
+
+async def assert_tool_result(monkeypatch, mode, value, expected):
     client = OpenAIClient(api_key='sk-test-not-real')
     tool = SimpleNamespace(id='call-result', type='function',
                            function=SimpleNamespace(name='get_value', arguments='{}'))
@@ -56,6 +82,5 @@ async def test_native_tool_loop_preserves_falsey_result(monkeypatch, mode, value
     assert len(requests) == 2
     tool_messages = [message for message in requests[1]['messages'] if message.get('role') == 'tool']
     assert len(tool_messages) == 1
-    expected = 'Function returned an empty output' if value is None else json.dumps(value)
     assert tool_messages[0]['content'] == expected
     assert tool_messages[0]['tool_call_id'] == 'call-result'
