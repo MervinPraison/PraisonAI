@@ -87,6 +87,7 @@ logger = logging.getLogger(__name__)
 _DEFAULT_TTL_SECONDS = 7 * 86400
 _DEFAULT_MAX_SIZE = 50_000
 _DEFAULT_MAX_ATTEMPTS = 5
+_SEND_CLAIM_SECONDS = 300
 # Issue #3519: a recoverable/transient failure must be BOTH attempt-exhausted
 # AND at least this old before it is dead-lettered, so a brief channel outage
 # no longer permanently drops deliverable messages. 6h ≫ any realistic channel
@@ -306,45 +307,63 @@ class OutboundQueue:
         if metadata is None:
             metadata = {}
         
-        # Create synchronous version for thread pool
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(None, self._sync_enqueue, idempotency_key, target, payload, metadata, lane_key)
-    
-    def _sync_enqueue(self, idempotency_key: str, target: str, payload: Dict[str, Any], metadata: Optional[Dict[str, Any]], lane_key: Optional[str] = None) -> str:
-        """Synchronous version of enqueue for thread pool execution."""
+        key, _ = await asyncio.to_thread(
+            self._sync_enqueue, idempotency_key, target, payload, metadata, lane_key,
+        )
+        return key
+
+    async def _enqueue_for_send(
+        self,
+        idempotency_key: str,
+        target: str,
+        payload: Dict[str, Any],
+        metadata: Optional[Dict[str, Any]],
+    ) -> Tuple[str, str]:
+        """Persist and atomically claim a new row for immediate delivery."""
+        return await asyncio.to_thread(
+            self._sync_enqueue, idempotency_key, target, payload, metadata or {}, None, True,
+        )
+
+    def _sync_enqueue(
+        self, idempotency_key: str, target: str, payload: Dict[str, Any],
+        metadata: Optional[Dict[str, Any]], lane_key: Optional[str] = None,
+        claim: bool = False,
+    ) -> Tuple[str, str]:
+        """Enqueue in SQLite and return the tracking key and delivery decision."""
         lane = lane_key if lane_key is not None else target
         with self._lock, closing(self._connect()) as conn:
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 self._evict_expired_locked(conn)
-                
-                # Try to insert - will fail on duplicate idempotency_key
+                now = time.time()
                 cur = conn.execute("""
-                    INSERT INTO outbound_queue(ts, idempotency_key, target, 
-                                              payload, metadata, status, lane_key)
-                    VALUES (?, ?, ?, ?, ?, 'pending', ?)
+                    INSERT INTO outbound_queue(ts, idempotency_key, target, payload,
+                                               metadata, status, lane_key, last_attempt)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
-                    time.time(), idempotency_key, target,
-                    json.dumps(payload), json.dumps(metadata), lane
+                    now, idempotency_key, target, json.dumps(payload), json.dumps(metadata),
+                    "sending" if claim else "pending", lane, now if claim else None,
                 ))
-                
+
                 entry_id = cur.lastrowid
                 self._evict_overflow_locked(conn)
                 conn.commit()
-                
-                # Return a key for tracking operations
-                return f"{target}:{idempotency_key}:{entry_id}"
-                
+                return f"{target}:{idempotency_key}:{entry_id}", "claimed" if claim else "pending"
+
             except sqlite3.IntegrityError:
-                # Duplicate idempotency key - return existing entry
                 conn.rollback()
-                cur = conn.execute("""
-                    SELECT id FROM outbound_queue 
-                    WHERE idempotency_key = ?
-                """, (idempotency_key,))
-                row = cur.fetchone()
+                row = conn.execute("""
+                    SELECT id, target, status FROM outbound_queue WHERE idempotency_key = ?
+                """, (idempotency_key,)).fetchone()
                 if row:
-                    return f"{target}:{idempotency_key}:{row[0]}"
+                    entry_id, existing_target, state = row
+                    if existing_target != target:
+                        if claim:
+                            logger.warning("An outbound idempotency key is already used by another destination")
+                        decision = "conflict"
+                    else:
+                        decision = "sent" if state == "sent" else "pending"
+                    return f"{target}:{idempotency_key}:{entry_id}", decision
                 raise
             except Exception:
                 conn.rollback()
@@ -647,13 +666,13 @@ class OutboundQueue:
             # Check if already claimed
             if key in self._active_claims:
                 claim_age = now - self._active_claims[key]
-                if claim_age < 300:  # 5 minute claim timeout
+                if claim_age < _SEND_CLAIM_SECONDS:
                     return None
             
             # Claim it
             self._active_claims[key] = now
             
-            stale_claim_cutoff = now - 300  # mirrors _get_pending_entries
+            stale_claim_cutoff = now - _SEND_CLAIM_SECONDS
             with closing(self._connect()) as conn:
                 # Claim retryable rows, plus stale 'sending' rows whose owning
                 # process died without recording a terminal status. Without the
@@ -736,7 +755,7 @@ class OutboundQueue:
         preserved with no per-lane gate.
         """
         with self._lock, closing(self._connect()) as conn:
-            stale_claim_cutoff = time.time() - 300  # 5 minute stale claim timeout
+            stale_claim_cutoff = time.time() - _SEND_CLAIM_SECONDS
             select_cols = """
                 SELECT id, ts, idempotency_key, target, payload, metadata,
                        status, attempts, last_attempt, error, sent_at
