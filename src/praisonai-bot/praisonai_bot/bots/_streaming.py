@@ -8,6 +8,7 @@ events to bot channel message edits, enabling progressive response delivery.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import re
 import time
@@ -314,6 +315,49 @@ def build_streaming_config(config: Any) -> Optional["StreamingConfig"]:
         min_interval=interval_ms / 1000.0,
         min_delta=50,
     )
+
+
+def channel_streaming_defaults(
+    platform: str,
+    streaming: Any,
+    *,
+    display: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Fill in an omitted mode when a plugin declares a display tier."""
+    if streaming is not None and (not isinstance(streaming, dict) or "mode" in streaming):
+        return None
+
+    from ._registry import get_platform_descriptor
+
+    tier = getattr(get_platform_descriptor(platform), "display_tier", None)
+    if not isinstance(tier, str) or not tier:
+        return None
+
+    from praisonaiagents.bots.config import resolve_display_policy
+
+    # Older supported core versions only accept platform and config.
+    if "registered_tier" not in inspect.signature(resolve_display_policy).parameters:
+        return None
+
+    policy = resolve_display_policy(platform, display, registered_tier=tier)
+    mode = policy.streaming
+    if mode == "off" and policy.tool_progress == "inline":
+        mode = "progress"
+    return {"mode": mode, **(streaming or {})}
+
+
+def configure_channel_streaming(
+    adapter: Any, platform: str, streaming: Any, bot_config: Any,
+) -> None:
+    """Apply explicit streaming options or the registered channel's default."""
+    if streaming is None and getattr(bot_config, "streaming", False):
+        return  # The adapter already received the legacy BotConfig streaming flag.
+
+    streaming = channel_streaming_defaults(platform, streaming) or streaming
+    if isinstance(streaming, dict):
+        streaming = StreamingConfig.from_dict(streaming)
+    if streaming is not None:
+        adapter.configure_streaming(streaming)
 
 
 class BotAdapter(Protocol):
