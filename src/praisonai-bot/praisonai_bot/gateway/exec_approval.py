@@ -1209,11 +1209,17 @@ def _build_default_store() -> Optional["ApprovalStoreProtocol"]:
 
 
 def _durable_enabled() -> bool:
-    """Whether durable gateway approvals are opted in via env var."""
+    """Whether durable gateway approvals are enabled (on by default).
+
+    Durability is the safe default so a restart never silently drops a pending
+    human decision or an ``allow_always`` grant. Set
+    ``PRAISONAI_GATEWAY_DURABLE_APPROVALS=0`` (or ``false``/``no``/``off``) to
+    opt back into in-memory-only behaviour.
+    """
     import os
 
     val = os.environ.get("PRAISONAI_GATEWAY_DURABLE_APPROVALS", "").strip().lower()
-    return val in ("1", "true", "yes", "on")
+    return val not in ("0", "false", "no", "off")
 
 
 # ── Manager accessor (non-singleton) ─────────────────────────────────
@@ -1226,10 +1232,11 @@ _manager_lock = threading.Lock()
 def get_default_exec_approval_manager(ttl: float = 300.0) -> ExecApprovalManager:
     """Get the default exec approval manager (for CLI and backward compatibility).
 
-    When ``PRAISONAI_GATEWAY_DURABLE_APPROVALS`` is truthy the default manager
-    is backed by a durable :class:`ApprovalStoreProtocol` store and a persisted
-    allow-always list, so pending approvals and ``allow_always`` grants survive
-    a gateway restart. Otherwise behaviour is unchanged (in-memory only).
+    The default manager is backed by a durable
+    :class:`ApprovalStoreProtocol` store and a persisted allow-always list, so
+    pending approvals and ``allow_always`` grants survive a gateway restart.
+    Set ``PRAISONAI_GATEWAY_DURABLE_APPROVALS=0`` (or
+    ``false``/``no``/``off``) to opt out and keep them in memory only.
 
     Args:
         ttl: Seconds before approval requests auto-expire (default 5 min).
@@ -1248,7 +1255,7 @@ def get_default_exec_approval_manager(ttl: float = 300.0) -> ExecApprovalManager
                         allowlist_path=_gateway_state_dir() / "approval_allowlist.json",
                     )
                 else:
-                    _default_manager = ExecApprovalManager(ttl=ttl)
+                    _default_manager = ExecApprovalManager(ttl=ttl, durable=False)
     return _default_manager
 
 

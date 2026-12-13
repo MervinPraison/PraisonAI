@@ -19,6 +19,51 @@ from praisonai_bot.gateway.exec_approval import (
 )
 
 
+def test_durable_enabled_by_default(monkeypatch):
+    """Durability is on unless the operator explicitly opts out."""
+    from praisonai_bot.gateway import exec_approval as ea
+
+    monkeypatch.delenv("PRAISONAI_GATEWAY_DURABLE_APPROVALS", raising=False)
+    assert ea._durable_enabled() is True
+
+
+@pytest.mark.parametrize("value", ["0", "false", "no", "off", "FALSE", " off "])
+def test_durable_can_be_disabled(monkeypatch, value):
+    """Explicit falsy values restore the old in-memory-only behaviour."""
+    from praisonai_bot.gateway import exec_approval as ea
+
+    monkeypatch.setenv("PRAISONAI_GATEWAY_DURABLE_APPROVALS", value)
+    assert ea._durable_enabled() is False
+
+
+def test_default_manager_is_durable_by_default(tmp_path, monkeypatch):
+    """The default manager persists pending approvals and allow_always grants."""
+    from praisonai_bot.gateway import exec_approval as ea
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.delenv("PRAISONAI_GATEWAY_DURABLE_APPROVALS", raising=False)
+    monkeypatch.setattr(ea, "_default_manager", None)
+
+    mgr = ea.get_default_exec_approval_manager()
+
+    assert mgr._store is not None
+    assert mgr.allowlist._store is not None
+
+
+def test_default_manager_opts_out_of_durability(tmp_path, monkeypatch):
+    """An explicit opt-out keeps the default manager in memory only."""
+    from praisonai_bot.gateway import exec_approval as ea
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_GATEWAY_DURABLE_APPROVALS", "0")
+    monkeypatch.setattr(ea, "_default_manager", None)
+
+    mgr = ea.get_default_exec_approval_manager()
+
+    assert mgr._store is None
+    assert mgr.allowlist._store is None
+
+
 def test_allowlist_in_memory_default(tmp_path):
     """With durable=False the allowlist is in-memory only (no file created)."""
     al = PermissionAllowlist(durable=False)

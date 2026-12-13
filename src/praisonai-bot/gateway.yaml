@@ -10,6 +10,10 @@ agents:
   support:
     instructions: You are a customer support agent
     model: gpt-4o-mini
+# Human-in-the-loop approvals and allow_always grants are persisted to the
+# gateway state directory (~/.praisonai/state) by default, so a restart
+# rehydrates pending approvals and grants. Set PRAISONAI_GATEWAY_DURABLE_APPROVALS=0
+# (or false/no/off) to opt out and keep them in memory only.
 channels:
   telegram:
     token: ${TELEGRAM_BOT_TOKEN}

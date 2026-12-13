@@ -2356,8 +2356,8 @@ _HOST_OPT = typer.Option("127.0.0.1", "--host", help="Gateway host (token sent o
 _PORT_OPT = typer.Option(None, "--port", help="Gateway port (default: GATEWAY_PORT or 8765)")
 
 
-def _approval_request(host: str, port: Optional[int], path: str, payload: Optional[dict] = None) -> dict:
-    """Call a gateway approval endpoint directly, without redirects or proxies."""
+def _gateway_request(host: str, port: Optional[int], path: str, payload: Optional[dict] = None) -> dict:
+    """Call a gateway operator endpoint directly, without redirects or proxies."""
     import http.client
     import json
     import os
@@ -2415,7 +2415,7 @@ def gateway_approvals_list(
     """List pending tool approvals visible to this operator."""
     import json
 
-    body = _approval_request(host, port, "/api/approval/pending")
+    body = _gateway_request(host, port, "/api/approval/pending")
     pending = body.get("pending")
     if not isinstance(pending, list) or not all(isinstance(item, dict) for item in pending):
         print("Gateway returned an invalid pending approvals response.")
@@ -2436,7 +2436,7 @@ def gateway_approvals_list(
 
 
 def _resolve_approval(host, port, request_id, approved, reason, allow_always=False):
-    body = _approval_request(host, port, "/api/approval/resolve", {
+    body = _gateway_request(host, port, "/api/approval/resolve", {
         "request_id": request_id,
         "approved": approved,
         "reason": reason,
@@ -2472,6 +2472,80 @@ def gateway_approvals_deny(
 ):
     """Deny a parked tool call."""
     _resolve_approval(host, port, request_id, False, reason)
+
+
+# ── Device/client pairing (CLI leg of /api/pairing/*) ──
+pair_app = typer.Typer(
+    help="List, approve or revoke device/client pairings on a running gateway.",
+    no_args_is_help=True,
+)
+app.add_typer(pair_app, name="pair")
+
+
+@pair_app.command("list")
+def gateway_pair_list(
+    host: str = _HOST_OPT,
+    port: Optional[int] = _PORT_OPT,
+    json_output: bool = typer.Option(False, "--json", help="Output JSON"),
+):
+    """List pending device/client pairing requests visible to this operator."""
+    import json
+
+    body = _gateway_request(host, port, "/api/pairing/pending")
+    pending = body.get("pending")
+    if not isinstance(pending, list) or not all(isinstance(item, dict) for item in pending):
+        print("Gateway returned an invalid pending pairing response.")
+        raise typer.Exit(1)
+    if json_output:
+        print(json.dumps(pending, indent=2))
+        return
+    if not pending:
+        print("No pending pairings.")
+        return
+    for item in pending:
+        channel = item.get("channel_type") or item.get("channel") or "-"
+        user = item.get("channel_id") or item.get("user_id") or "-"
+        code = item.get("code") or item.get("code_hash") or "-"
+        print(
+            f"{channel!a:<14} user={user!a:<20} "
+            f"code={code!a} age={item.get('age_seconds', 0)!a}s"
+        )
+
+
+@pair_app.command("approve")
+def gateway_pair_approve(
+    channel: str = typer.Argument(..., help="Channel/platform (e.g. telegram)"),
+    code: str = typer.Argument(..., help="Pairing code shown to the device/client"),
+    host: str = _HOST_OPT,
+    port: Optional[int] = _PORT_OPT,
+):
+    """Approve a pending pairing code."""
+    body = _gateway_request(host, port, "/api/pairing/approve", {
+        "channel": channel,
+        "code": code,
+    })
+    if body.get("approved") is not True or body.get("channel") != channel:
+        print("Gateway did not confirm this pairing decision.")
+        raise typer.Exit(1)
+    print(f"Approved {channel} pairing")
+
+
+@pair_app.command("revoke")
+def gateway_pair_revoke(
+    channel: str = typer.Argument(..., help="Channel/platform (e.g. telegram)"),
+    user: str = typer.Argument(..., help="Paired user/channel id to revoke"),
+    host: str = _HOST_OPT,
+    port: Optional[int] = _PORT_OPT,
+):
+    """Revoke a paired device/client."""
+    body = _gateway_request(host, port, "/api/pairing/revoke", {
+        "channel": channel,
+        "user_id": user,
+    })
+    if body.get("revoked") is not True or body.get("channel") != channel:
+        print("Gateway did not confirm this revocation.")
+        raise typer.Exit(1)
+    print(f"Revoked {channel} pairing for {user}")
 
 
 def _resolve_outbox_path(path: Optional[str]) -> str:
@@ -2995,6 +3069,7 @@ Manage the gateway server: praisonai gateway <command>
   [green]logs[/green]        Show daemon service logs
   [green]mint-link[/green]   Generate a one-time magic link (options: --ttl, --host, --port)
   [green]approvals[/green]   List / approve / deny parked tool approvals
+  [green]pair[/green]        List / approve / revoke device/client pairings
 
 [bold]Production Start Flags:[/bold]
   --reliability {production,default,off}  --max-concurrent-runs N  --queue-depth N
