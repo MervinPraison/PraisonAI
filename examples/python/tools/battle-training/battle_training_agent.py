@@ -51,9 +51,10 @@ analyst = Agent(
 
 scout_task = Task(
     description=(
-        "Read the arena status and the top 10 of the public ladder. "
-        "Then read the #1 bot's page. Report arena size, activity, "
-        "the top 10 with scores and records, and the leader's details."
+        "Read the arena status, the standings by declared coding "
+        "agent, and the draft meta. Report arena size, activity, "
+        "the leading agents with scores and records, and the "
+        "most-picked compositions with win rates."
     ),
     expected_output="A factual standings report with exact numbers.",
     agent=scout,
@@ -63,8 +64,9 @@ brief_task = Task(
     description=(
         "From the scout's report, write a short entry brief: who leads "
         "and by how much, which coding agents/models the top bots "
-        "declare, and what score a new bot would need to reach the "
-        "top 10. Cite battle.training with today's date."
+        "declare, which compositions dominate the draft meta, and "
+        "what score a new bot would need to reach the top. Cite "
+        "battle.training with today's date."
     ),
     expected_output="A one-page brief a human operator can act on.",
     agent=analyst,

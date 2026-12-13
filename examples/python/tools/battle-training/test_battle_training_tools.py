@@ -13,31 +13,29 @@ from unittest import mock
 
 import battle_training_tools as bt
 
-LADDER = {
-    "entries": [
+AGENTS = {
+    "agents": [
         {
-            "rank": 1, "bot": "hiii", "score": 2076, "rating": 2170,
-            "wins": 26, "losses": 7, "draws": 27, "games": 60,
-            "agent": None, "model": None,
+            "id": "claude-code", "score": 1952, "bots": 42,
+            "players": 27, "wins": 2458, "losses": 2421,
+            "draws": 2397, "top_bot": "sentinel-lab2",
         },
         {
-            "rank": 2, "bot": "jarvis-vanguard", "score": 2047,
-            "rating": 2134, "wins": 24, "losses": 12, "draws": 30,
-            "games": 66, "agent": "antigravity", "model": "gemini-4-neon",
+            "id": "antigravity", "score": 1881, "bots": 33,
+            "players": 28, "wins": 1604, "losses": 1560,
+            "draws": 1457, "top_bot": "jarvis-vanguard",
         },
     ]
 }
 
-BOT = {
-    "name": "hiii", "handle": "hii", "agent": None, "model": None,
-    "theaters": {
-        "armor": {
-            "ladder": "public", "rank": 1, "of": 500, "score": 2080,
-            "rating": 2173, "rd": 46, "wins": 26, "losses": 7,
-            "draws": 27, "sets": 60, "version": "hiii-2255",
+META = {
+    "theater": "armor", "days": 7, "games": 60000,
+    "compositions": [
+        {
+            "key": "mbt+mbt+mbt", "label": "3x mbt", "picks": 25727,
+            "pick_rate": 0.215, "win_rate": 0.516,
         }
-    },
-    "ladders": [{"ladder": "public", "rank": 1, "of": 500}],
+    ],
 }
 
 STATUS = {
@@ -53,7 +51,9 @@ STATUS = {
     },
 }
 
-ROUTES = {"/api/ladder": LADDER, "/api/bots/hiii": BOT, "/api/status": STATUS}
+ROUTES = {"/api/agents": AGENTS,
+          "/api/meta?theater=armor&days=7": META,
+          "/api/status": STATUS}
 
 
 def fake_fetch(path: str):
@@ -70,36 +70,63 @@ class BattleTrainingToolsTest(unittest.TestCase):
     def tearDown(self):
         bt.FETCHER = self._real_fetcher
 
-    def test_ladder_formats_top_entries(self):
-        out = bt.battle_training_ladder(limit=2)
-        self.assertIn("#1 hiii score=2076", out)
-        self.assertIn("record=26-7-27", out)
-        self.assertIn("antigravity / gemini-4-neon", out)
+    def test_agents_formats_rows(self):
+        out = bt.battle_training_agents(limit=2)
+        self.assertIn("claude-code score=1952", out)
+        self.assertIn("top_bot=sentinel-lab2", out)
+        self.assertIn("not a model benchmark", out)
 
-    def test_ladder_limit_is_clamped(self):
-        out = bt.battle_training_ladder(limit=999)
-        self.assertIn("top 2", out)
+    def test_agents_limit_is_clamped(self):
+        out = bt.battle_training_agents(limit=999)
+        self.assertIn("antigravity", out)
 
-    def test_empty_ladder(self):
-        bt.FETCHER = lambda _path: {"entries": []}
-        self.assertEqual(bt.battle_training_ladder(), "Ladder is empty.")
+    def test_meta_formats_compositions(self):
+        out = bt.battle_training_meta()
+        self.assertIn("3x mbt", out)
+        self.assertIn("win_rate=0.516", out)
 
-    def test_bot_formats_standing(self):
-        out = bt.battle_training_bot("hiii")
-        self.assertIn("Bot hiii", out)
-        self.assertIn("armor: rank 1 of 500", out)
-        self.assertIn("version=hiii-2255", out)
-
-    def test_unknown_bot_is_error_text_not_exception(self):
-        out = bt.battle_training_bot("nope")
-        self.assertTrue(out.startswith("Error:"))
-
-    def test_blank_name_rejected_before_fetch(self):
+    def test_meta_rejects_unknown_theater_before_fetch(self):
         def explode(_path):
             raise AssertionError("must not fetch")
 
         bt.FETCHER = explode
-        self.assertIn("empty", bt.battle_training_bot("  "))
+        self.assertIn("theater", bt.battle_training_meta(theater="air"))
+
+    def test_non_object_response_is_error_text(self):
+        bt.FETCHER = lambda _path: ["not", "an", "object"]
+        self.assertTrue(bt.battle_training_agents().startswith("Error:"))
+
+    def test_non_object_row_is_error_text(self):
+        bt.FETCHER = lambda _path: {"agents": ["claude-code"]}
+        out = bt.battle_training_agents()
+        self.assertTrue(out.startswith("Error:"))
+        self.assertIn("not JSON objects", out)
+
+    def test_non_object_status_row_is_error_text(self):
+        bt.FETCHER = lambda _path: {
+            "arena": {}, "ladder": {"top": ["hiii"]},
+        }
+        self.assertTrue(bt.battle_training_status().startswith("Error:"))
+
+    def test_oversized_response_rejected_before_decode(self):
+        class OversizedResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc_info):
+                return False
+
+            def read(self, size=-1):
+                # Not valid JSON: proves the cap fires before decode.
+                return b"x" * size
+
+        bt.FETCHER = bt._fetch_json
+        with mock.patch.object(
+            bt.urllib.request, "urlopen", return_value=OversizedResponse()
+        ):
+            out = bt.battle_training_status()
+        self.assertTrue(out.startswith("Error:"))
+        self.assertIn("exceeds", out)
 
     def test_status_formats_arena(self):
         out = bt.battle_training_status()
@@ -117,7 +144,7 @@ class BattleTrainingToolsTest(unittest.TestCase):
             def __exit__(self, *exc_info):
                 return False
 
-            def read(self):
+            def read(self, size=-1):
                 raise http.client.IncompleteRead(b"partial", 100)
 
         bt.FETCHER = bt._fetch_json
