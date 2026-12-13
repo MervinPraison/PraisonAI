@@ -4604,23 +4604,11 @@ class ChatMixin:
                     else:
                         formatted_context = f"<retrieved_context>\n{knowledge_context}\n</retrieved_context>"
                     
-                    # Append formatted knowledge to the prompt
-                    prompt = f"{prompt}\n\n{formatted_context}"
-
-                    # Sync llm_prompt with the retrieved context so the RAG block
-                    # actually reaches the model. llm_prompt (not prompt) is what
-                    # gets sent to the LLM in both the custom-LLM and OpenAI paths
-                    # below; without this the retrieved knowledge is appended to
-                    # `prompt` but never delivered, so the model answers from
-                    # parametric memory only.
                     if isinstance(llm_prompt, str):
                         llm_prompt = f"{llm_prompt}\n\n{formatted_context}"
                     elif isinstance(llm_prompt, list):
-                        # Multimodal prompt: append the retrieved context to the
-                        # last text part so attachment-bearing turns still receive
-                        # the RAG block. Copy dicts before mutating to avoid
-                        # aliasing the caller's attachment structures; if no text
-                        # part exists, add one.
+                        # Keep caller-owned content parts available for the transcript.
+                        llm_prompt = list(llm_prompt)
                         appended = False
                         for i in range(len(llm_prompt) - 1, -1, -1):
                             item = llm_prompt[i]
@@ -4631,9 +4619,7 @@ class ChatMixin:
                                 appended = True
                                 break
                         if not appended:
-                            llm_prompt = list(llm_prompt) + [
-                                {"type": "text", "text": formatted_context}
-                            ]
+                            llm_prompt.append({"type": "text", "text": formatted_context})
 
         model_prompt = self._apply_prompt_templates(llm_prompt)
         if self._using_custom_llm:
@@ -4863,7 +4849,7 @@ class ChatMixin:
                 use_native_format=use_native_format,
                 memory_prefetch_context=memory_prefetch_context,
             )
-            if attachments or model_prompt is not llm_prompt:
+            if model_prompt is not prompt:
                 original_prompt = prompt
             
 
@@ -5485,11 +5471,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     True
                 )
                 if knowledge_context:
-                    prompt = f"{prompt}\n\nKnowledge: {knowledge_context}"
+                    enriched_prompt = f"{prompt}\n\nKnowledge: {knowledge_context}"
                     if attachments:
-                        llm_prompt[0] = {"type": "text", "text": prompt}
+                        llm_prompt[0] = {"type": "text", "text": enriched_prompt}
                     else:
-                        llm_prompt = prompt
+                        llm_prompt = enriched_prompt
 
             model_prompt = self._apply_prompt_templates(llm_prompt)
             if self._using_custom_llm:
@@ -5693,7 +5679,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 restore_durable=False,
                 memory_prefetch_context=memory_prefetch_context,
             )
-            if attachments or model_prompt is not llm_prompt:
+            if model_prompt is not prompt:
                 original_prompt = prompt
             durable_context = self._get_durable_run_context()
             if durable_context is not None:
@@ -6601,9 +6587,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 chat_history_length = len(self.chat_history)
                 
                 # Normalize prompt content for chat history
-                normalized_content = actual_prompt
-                if isinstance(actual_prompt, list):
-                    normalized_content = next((item["text"] for item in actual_prompt if item.get("type") == "text"), "")
+                normalized_content = prompt
+                if isinstance(prompt, list):
+                    normalized_content = next((item["text"] for item in prompt if item.get("type") == "text"), "")
                 
                 # Prevent duplicate messages in chat history
                 if not (self.chat_history and 
@@ -6755,8 +6741,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                                                kwargs.get('output_json'), kwargs.get('output_pydantic'),
                                                                tools=tool_param,
                                                                memory_prefetch_context=memory_prefetch_context)
-                if model_prompt is not actual_prompt:
-                    original_prompt = actual_prompt
+                if model_prompt is not prompt:
+                    original_prompt = prompt
                 
                 messages = self._apply_context_to_native_messages(messages, tool_param)
 

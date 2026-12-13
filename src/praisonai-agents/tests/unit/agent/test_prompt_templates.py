@@ -1,13 +1,15 @@
 """TemplateConfig affects the provider request on each chat path."""
 
 from copy import deepcopy
+from types import SimpleNamespace
 
 import pytest
 from openai.resources.chat.completions import AsyncCompletions, Completions
 from openai.types.chat import ChatCompletion, ChatCompletionChunk
 
 from praisonaiagents import Agent
-from praisonaiagents.config.feature_configs import OutputConfig, TemplateConfig
+from praisonaiagents.config.feature_configs import MemoryConfig, OutputConfig, TemplateConfig
+from praisonaiagents.session import DefaultSessionStore
 
 
 @pytest.fixture
@@ -76,6 +78,63 @@ async def test_templates_reach_model_and_keep_raw_history(provider, method, mult
     assert content.count("USE BULLETS") == 1
     assert "LEGACY FORMAT" not in content
     assert [m["content"] for m in agent.chat_history if m["role"] == "user"] == [question]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["chat", "achat", "iter_stream"])
+@pytest.mark.parametrize("custom_provider", [False, True])
+async def test_retrieved_context_reaches_provider_and_stays_out_of_saved_history(
+    provider, monkeypatch, tmp_path, method, custom_provider,
+):
+    session_id = "returns"
+    session_dir = str(tmp_path / "sessions")
+    agent = Agent(
+        instructions="Answer questions about returns.", model="gpt-4", output="silent",
+        memory=MemoryConfig(session_id=session_id, user_id="test-user"),
+        templates=TemplateConfig(prompt="Explain simply: {input}", response="Use bullets."),
+    )
+    agent._session_store = DefaultSessionStore(session_dir=session_dir)
+    monkeypatch.setattr(agent, "knowledge", object())
+    monkeypatch.setattr(agent, "_knowledge_processed", True)
+    policy = "Returns are allowed within 30 days."
+    monkeypatch.setattr(agent, "_get_knowledge_context", lambda *args, **kwargs: (policy, []))
+
+    if custom_provider:
+        def complete(kwargs):
+            provider.append([
+                *kwargs["chat_history"], {"role": "user", "content": kwargs["prompt"]}
+            ])
+            return "OK"
+
+        async def acomplete(kwargs):
+            return complete(kwargs)
+
+        def stream(**kwargs):
+            yield complete(kwargs)
+
+        monkeypatch.setattr(agent, "_using_custom_llm", True)
+        monkeypatch.setattr(agent, "_custom_llm_get_response", complete)
+        monkeypatch.setattr(agent, "_custom_llm_get_response_async", acomplete)
+        monkeypatch.setattr(agent, "llm_instance", SimpleNamespace(get_response_stream=stream))
+
+    question = "Can I return my order?"
+    if method == "achat":
+        result = await agent.achat(question, stream=False)
+    elif method == "iter_stream":
+        result = "".join(agent.iter_stream(question))
+    else:
+        result = agent.chat(question, stream=False)
+
+    assert result == "OK"
+    messages, = provider
+    model_prompt, = [m["content"] for m in messages if m["role"] == "user"]
+    assert model_prompt.startswith(f"Explain simply: {question}")
+    assert policy in model_prompt
+    assert model_prompt.endswith("Use bullets.")
+
+    saved = DefaultSessionStore(session_dir=session_dir).get_chat_history(session_id)
+    for history in (saved, agent.chat_history):
+        assert [m["content"] for m in history if m["role"] == "user"] == [question]
 
 
 def test_response_fallback_and_disabled_system_prompt(provider):
