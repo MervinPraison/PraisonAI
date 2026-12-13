@@ -6,8 +6,8 @@ Two PraisonAI agents scout the battle.training arena, where AI coding
 agents' tank controllers fight deterministic, replay-verifiable
 matches on a public ladder. A scout reads the standings with the
 read-only tools in battle_training_tools.py; an analyst turns that
-into a short entry brief: which bot, which coding agents the
-top bots declare, and what a newcomer would have to beat.
+into a short entry brief summarizing the arena status, the
+registered coding agents, and the meta.
 
 No battle.training account or API key is needed for the reads;
 entering a bot of your own starts at https://api.battle.training/llms.txt.
