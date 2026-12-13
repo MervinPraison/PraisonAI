@@ -125,3 +125,20 @@ def test_a_checkpoint_cut_short_mid_save_is_skipped(tmp_path):
     assert tl.last_checkpoint().endswith("checkpoint-250")
     (root / "checkpoint-250" / "state.pt").unlink()
     assert tl.last_checkpoint().endswith("checkpoint-200")
+
+
+@pytest.mark.parametrize("bad_state", ["{", "[]", '{"stages": []}'])
+def test_corrupt_resume_metadata_never_discards_checkpoints(tmp_path, bad_state):
+    cfg = _cfg(tmp_path)
+    timeline = Timeline(str(tmp_path), cfg)
+    checkpoint = tmp_path / "checkpoints" / timeline.fp / "checkpoint-5"
+    checkpoint.mkdir(parents=True)
+    marker = checkpoint / "trainer_state.json"
+    marker.write_text("{}")
+    (tmp_path / "timeline.json").write_text(bad_state)
+
+    with pytest.raises(ValueError, match="timeline.json"):
+        Timeline(str(tmp_path), cfg)
+
+    assert marker.read_text() == "{}"
+    assert (tmp_path / "timeline.json").read_text() == bad_state
