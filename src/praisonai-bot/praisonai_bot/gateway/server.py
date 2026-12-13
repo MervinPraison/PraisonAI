@@ -1873,6 +1873,14 @@ class WebSocketGateway:
                         stacklevel=2
                     )
             
+            client_ip = _client_subject(
+                request.client.host if request.client else None, request.headers
+            )
+            if not _operator_rate.allow("operator_token", client_ip):
+                return JSONResponse(
+                    {"error": "Too many authentication attempts"},
+                    status_code=429,
+                )
             if not token:
                 return JSONResponse(
                     {"error": "Authentication required. Please use your magic link."},
@@ -1884,6 +1892,7 @@ class WebSocketGateway:
                     {"error": "Invalid authentication token"},
                     status_code=403,
                 )
+            _operator_rate.reset("operator_token", client_ip)
             return None
 
         def _extract_request_token(request) -> Optional[str]:
@@ -2344,6 +2353,11 @@ class WebSocketGateway:
             _auth_redis, max_attempts=10, window_seconds=60
         )
         _ws_upgrade_rate = build_auth_rate_limiter(
+            _auth_redis, max_attempts=10, window_seconds=60
+        )
+        # The primary operator credential gets the same shared attempt accounting
+        # as every other credential surface (#7574).
+        _operator_rate = build_auth_rate_limiter(
             _auth_redis, max_attempts=10, window_seconds=60
         )
         # Issue #2620: pre-auth concurrent-connection budget per source IP.
@@ -8884,7 +8898,7 @@ class WebSocketGateway:
         except Exception as e:  # pragma: no cover - defensive
             logger.warning("Failed to load declarative schedules: %s", e)
 
-    def _channel_session_managers(self) -> list[Any]:
+    def _channel_session_managers(self, channel: str | None = None) -> list[Any]:
         """Return the live ``BotSessionManager`` behind each channel bot.
 
         Channel adapters expose the manager as ``_session`` or
@@ -8901,6 +8915,8 @@ class WebSocketGateway:
                 for attr in ("_session", "_session_mgr"):
                     manager = getattr(holder, attr, None)
                     if manager is None or id(manager) in seen:
+                        continue
+                    if channel and getattr(manager, "_platform", None) != channel:
                         continue
                     seen.add(id(manager))
                     managers.append(manager)
@@ -8920,7 +8936,7 @@ class WebSocketGateway:
                 )
         return keys
 
-    def is_session_busy(self, session_id: str) -> bool:
+    def is_session_busy(self, session_id: str, channel: str | None = None) -> bool:
         """Report queued, admitted or running work for a scheduled delivery.
 
         Covers both the WebSocket gateway's own sessions and the native
@@ -8932,7 +8948,7 @@ class WebSocketGateway:
             session._is_executing or session._inflight_unstarted or not session._inbox.empty()
         )):
             return True
-        for manager in self._channel_session_managers():
+        for manager in self._channel_session_managers(channel):
             keys = self._session_activity_keys(manager, session_id)
             probe = getattr(manager, "is_session_busy", None)
             if callable(probe):
@@ -8945,7 +8961,7 @@ class WebSocketGateway:
                 return True
         return False
 
-    def seconds_since_activity(self, session_id: str) -> float | None:
+    def seconds_since_activity(self, session_id: str, channel: str | None = None) -> float | None:
         """Return seconds since the target's last conversation activity."""
         gaps: list[float] = []
         session = self._sessions.get(session_id)
@@ -8956,7 +8972,7 @@ class WebSocketGateway:
             messages = session.get_messages(limit=1)
             last_message = messages[0].timestamp if messages else session.created_at
             gaps.append(max(0.0, time.time() - last_message))
-        for manager in self._channel_session_managers():
+        for manager in self._channel_session_managers(channel):
             probe = getattr(manager, "seconds_since_activity", None)
             if not callable(probe):
                 continue

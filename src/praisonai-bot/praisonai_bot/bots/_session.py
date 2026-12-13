@@ -1890,6 +1890,9 @@ class BotSessionManager:
                     self._in_flight[_inflight_key] = _n
                 else:
                     self._in_flight.pop(_inflight_key, None)
+                # A long turn is not idle the moment it finishes: count the reply
+                # itself as activity (the start-of-turn stamp is already stale).
+                self._last_active[_inflight_key] = time.monotonic()
             # Issue #2454: release the admission slot for this turn (frees a
             # global concurrency slot and lets a queued waiter proceed). Done
             # first so capacity is returned promptly on every exit path.

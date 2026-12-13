@@ -12,12 +12,12 @@ class Probe:
     def __init__(self, busy=False, gap=None, error=None):
         self.busy, self.gap, self.error = busy, gap, error
 
-    def is_session_busy(self, session_id):
+    def is_session_busy(self, session_id, channel=None):
         if self.error:
             raise self.error
         return self.busy
 
-    def seconds_since_activity(self, session_id):
+    def seconds_since_activity(self, session_id, channel=None):
         return self.gap
 
 
@@ -289,3 +289,26 @@ async def test_gateway_heartbeat_refreshes_connection_without_delaying_digest():
     assert gateway.seconds_since_activity("live") >= 120
     session.add_message(GatewayMessage("new question", "test-client", "live"))
     assert gateway.seconds_since_activity("live") < 60
+
+
+def test_another_channel_does_not_suppress_the_target_channel():
+    import time as _time
+    from types import SimpleNamespace
+
+    from praisonai_bot.bots._session import BotSessionManager
+    from praisonai_bot.gateway.server import WebSocketGateway
+    from praisonaiagents.scheduler.due import is_session_idle
+
+    gateway = WebSocketGateway()
+    telegram = BotSessionManager(platform="telegram")
+    slack = BotSessionManager(platform="slack")
+    gateway._channel_bots["telegram"] = SimpleNamespace(_session=telegram)
+    gateway._channel_bots["slack"] = SimpleNamespace(_session=slack)
+
+    # Same raw session key on a different channel must not mark the target busy.
+    slack._active_runs["live"] = object()
+    slack._last_active["live"] = _time.monotonic()
+    assert is_session_idle(make_job(), gateway)
+
+    telegram._active_runs["live"] = object()
+    assert not is_session_idle(make_job(), gateway)
