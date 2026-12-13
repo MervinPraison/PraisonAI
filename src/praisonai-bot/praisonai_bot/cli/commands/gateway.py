@@ -2356,39 +2356,52 @@ _HOST_OPT = typer.Option("127.0.0.1", "--host", help="Gateway host")
 _PORT_OPT = typer.Option(None, "--port", help="Gateway port (default: GATEWAY_PORT or 8765)")
 
 
-def _approval_request(host: str, port: Optional[int], path: str, payload=None):
-    """Call an approval endpoint; exit with a clear message unless it returns 200."""
+def _approval_request(host: str, port: Optional[int], path: str, payload: Optional[dict] = None) -> dict:
+    """Call a gateway approval endpoint directly, without redirects or proxies."""
+    import http.client
     import json
     import os
-    import urllib.error
-    import urllib.request
 
     if port is None:
         try:
             port = int(os.environ.get("GATEWAY_PORT", "8765"))
         except ValueError:
             port = 8765
+    headers = {"Accept": "application/json"}
     data = json.dumps(payload).encode() if payload is not None else None
-    req = urllib.request.Request(f"http://{host}:{port}{path}", data=data)
     if data is not None:
-        req.add_header("Content-Type", "application/json")
-    token = _resolve_gateway_auth_token()
-    # Same loopback-only credential rule as ``status``: never send the bearer
-    # token over a plaintext non-loopback hop.
-    if token and host in _LOOPBACK_HOSTS:
-        req.add_header("Authorization", f"Bearer {token}")
+        headers["Content-Type"] = "application/json"
+    if host in _LOOPBACK_HOSTS:
+        token = _resolve_gateway_auth_token()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+
+    connection = http.client.HTTPConnection(host, port, timeout=10)
     try:
-        with urllib.request.urlopen(req, timeout=10) as response:
-            return json.loads(response.read().decode())
-    except urllib.error.HTTPError as exc:
-        try:
-            detail = json.loads(exc.read().decode()).get("error", "")
-        except Exception:
-            detail = ""
-        print(f"Gateway refused the request (HTTP {exc.code}){': ' + detail if detail else ''}")
-    except Exception as exc:
+        connection.request("POST" if data is not None else "GET", path, data, headers)
+        response = connection.getresponse()
+        status = response.status
+        raw = response.read()
+    except (OSError, http.client.HTTPException) as exc:
         print(f"Gateway not reachable at {host}:{port}: {exc}")
-    raise typer.Exit(1)
+        raise typer.Exit(1) from exc
+    finally:
+        connection.close()
+
+    try:
+        body = json.loads(raw)
+    except (UnicodeError, ValueError):
+        body = None
+
+    if status != 200:
+        detail = body.get("error") if isinstance(body, dict) else None
+        suffix = f": {json.dumps(detail)}" if isinstance(detail, str) and detail else ""
+        print(f"Gateway refused the request (HTTP {status}){suffix}")
+        raise typer.Exit(1)
+    if not isinstance(body, dict):
+        print("Gateway returned an invalid approval response.")
+        raise typer.Exit(1)
+    return body
 
 
 @approvals_app.command("list")
@@ -2401,7 +2414,10 @@ def gateway_approvals_list(
     import json
 
     body = _approval_request(host, port, "/api/approval/pending")
-    pending = body.get("pending", [])
+    pending = body.get("pending")
+    if not isinstance(pending, list) or not all(isinstance(item, dict) for item in pending):
+        print("Gateway returned an invalid pending approvals response.")
+        raise typer.Exit(1)
     if json_output:
         print(json.dumps(pending, indent=2))
         return
@@ -2414,15 +2430,20 @@ def gateway_approvals_list(
             f"risk={item.get('risk_level') or '—'} "
             f"age={item.get('age_seconds', 0)}s"
         )
+        print(f"  Arguments: {json.dumps(item.get('arguments', {}))}")
 
 
 def _resolve_approval(host, port, request_id, approved, reason, allow_always=False):
-    _approval_request(host, port, "/api/approval/resolve", {
+    body = _approval_request(host, port, "/api/approval/resolve", {
         "request_id": request_id,
         "approved": approved,
         "reason": reason,
         "allow_always": allow_always,
     })
+    if (body.get("resolved") is not True or body.get("request_id") != request_id
+            or body.get("approved") is not approved):
+        print("Gateway did not confirm this approval decision.")
+        raise typer.Exit(1)
     print(f"{'Approved' if approved else 'Denied'} {request_id}")
 
 
