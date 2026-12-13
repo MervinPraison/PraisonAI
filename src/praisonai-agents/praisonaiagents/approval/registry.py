@@ -720,6 +720,13 @@ class ApprovalRegistry:
     def reset_yaml_approved_tools(self, token: contextvars.Token) -> None:
         self._yaml_approved_tools.reset(token)
 
+    def resolve_risk_level(self, tool_name: str, agent_name: Optional[str],
+                           risk_level: Optional[str]) -> Optional[str]:
+        """A critical rating takes precedence over a lower registered rating."""
+        if risk_level == "critical":
+            return risk_level
+        return self.get_risk_level(tool_name, agent_name) or risk_level
+
     def is_yaml_approved(self, tool_name: str) -> bool:
         try:
             if tool_name not in self._yaml_approved_tools.get():
@@ -807,7 +814,8 @@ class ApprovalRegistry:
             return ApprovalDecision(approved=True, reason="Auto-approved (env)", approver="env")
 
         # YAML auto-approve
-        if self.is_yaml_approved(tool_name):
+        risk_level = self.resolve_risk_level(tool_name, agent_name, risk_level)
+        if risk_level != "critical" and self.is_yaml_approved(tool_name):
             self.mark_approved(tool_name, arguments, agent_name, scope_id)
             return ApprovalDecision(approved=True, reason="Auto-approved (yaml)", approver="yaml")
 
@@ -822,7 +830,7 @@ class ApprovalRegistry:
         request = ApprovalRequest(
             tool_name=tool_name,
             arguments=arguments,
-            risk_level=self.get_risk_level(tool_name, agent_name) or risk_level or "medium",
+            risk_level=risk_level or "medium",
             agent_name=agent_name,
             liveness=liveness,
         )
@@ -911,7 +919,8 @@ class ApprovalRegistry:
             self.mark_approved(tool_name, arguments, agent_name, scope_id)
             return ApprovalDecision(approved=True, reason="Auto-approved (env)", approver="env")
 
-        if self.is_yaml_approved(tool_name):
+        risk_level = self.resolve_risk_level(tool_name, agent_name, risk_level)
+        if risk_level != "critical" and self.is_yaml_approved(tool_name):
             self.mark_approved(tool_name, arguments, agent_name, scope_id)
             return ApprovalDecision(approved=True, reason="Auto-approved (yaml)", approver="yaml")
 
@@ -925,7 +934,7 @@ class ApprovalRegistry:
         request = ApprovalRequest(
             tool_name=tool_name,
             arguments=arguments,
-            risk_level=self.get_risk_level(tool_name, agent_name) or risk_level or "medium",
+            risk_level=risk_level or "medium",
             agent_name=agent_name,
             liveness=liveness,
         )

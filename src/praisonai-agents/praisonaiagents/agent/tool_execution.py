@@ -2621,6 +2621,15 @@ class ToolExecutionMixin:
             return mode_decision
         manager_forces_approval = alias_requires_approval or self._permission_manager_requires_approval(tool_name)
         mcp_risk = self._mcp_tool_approval_risk(tool_name)
+        approval_registry = get_approval_registry()
+        agent_name = getattr(self, 'name', None)
+        critical_alias = any(
+            approval_registry.get_risk_level(alias, agent_name) == "critical"
+            for alias in aliases
+        )
+        request_risk = approval_registry.resolve_risk_level(
+            tool_name, agent_name, "critical" if critical_alias else mcp_risk
+        )
 
         backend = getattr(self, '_approval_backend', None)
         approve_all = getattr(self, '_approve_all_tools', False)
@@ -2635,7 +2644,6 @@ class ToolExecutionMixin:
             # tool as requiring approval). Without this, the backend path would
             # only gate the built-in DEFAULT_DANGEROUS_TOOLS and silently skip
             # registry-required tools.
-            approval_registry = get_approval_registry()
             registry_required = approval_registry.is_required(
                 tool_name, getattr(self, 'name', None)
             )
@@ -2662,7 +2670,7 @@ class ToolExecutionMixin:
                 try:
                     standing_grant = (
                         approval_registry.is_env_auto_approve()
-                        or approval_registry.is_yaml_approved(tool_name)
+                        or (request_risk != "critical" and approval_registry.is_yaml_approved(tool_name))
                         or approval_registry._skill_grant_covers(tool_name, scope_id)
                         or approval_registry.is_already_approved(
                             tool_name, tool_args, scope_id
@@ -2703,8 +2711,7 @@ class ToolExecutionMixin:
                     tool_name=tool_name,
                     arguments=tool_args,
                     risk_level=(
-                        approval_registry.get_risk_level(tool_name, getattr(self, 'name', None))
-                        or mcp_risk
+                        request_risk
                         or DEFAULT_DANGEROUS_TOOLS.get(tool_name, "medium")
                     ),
                     agent_name=getattr(self, 'name', None),
@@ -2841,22 +2848,22 @@ class ToolExecutionMixin:
             # name-keyed lookups (per-agent backend, risk level, ask rules,
             # durable "always" persistence).
             if is_async:
-                return get_approval_registry().approve_async(
+                return approval_registry.approve_async(
                     getattr(self, 'name', None), tool_name, tool_args,
                     force=manager_forces_approval or bool(mcp_risk),
                     auto_approve_scope=auto_approve_scope,
                     scope_id=auto_approve_scope,
                     liveness=self._current_turn_liveness(),
-                    risk_level=mcp_risk,
+                    risk_level=request_risk,
                 )
             else:
-                return get_approval_registry().approve_sync(
+                return approval_registry.approve_sync(
                     getattr(self, 'name', None), tool_name, tool_args,
                     force=manager_forces_approval or bool(mcp_risk),
                     auto_approve_scope=auto_approve_scope,
                     scope_id=auto_approve_scope,
                     liveness=self._current_turn_liveness(),
-                    risk_level=mcp_risk,
+                    risk_level=request_risk,
                 )
 
     def _doom_loop_approved(self, function_name, arguments, verdict) -> bool:

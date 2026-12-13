@@ -145,6 +145,42 @@ async def test_legacy_approval_gates_advertised_function(requested, requirement,
     assert calls == (["actual", "actual"] if mode == "BYPASS" else [])
 
 
+@pytest.mark.parametrize("attached", [True, False])
+@pytest.mark.parametrize("risk", ["critical", "high"])
+async def test_yaml_grant_respects_legacy_risk(monkeypatch, attached, risk):
+    from praisonaiagents import approval
+    from praisonaiagents.approval.protocols import ApprovalDecision
+
+    registry = approval.ApprovalRegistry()
+    monkeypatch.setattr(approval, "_registry", registry)
+    monkeypatch.delenv("PRAISONAI_AUTO_APPROVE", raising=False)
+    prompts, calls = [], []
+
+    class Reject:
+        def request_approval_sync(self, request):
+            prompts.append((request.tool_name, request.risk_level))
+            return ApprovalDecision(approved=False, reason="declined")
+
+        async def request_approval(self, request):
+            return self.request_approval_sync(request)
+
+    def actual() -> str:
+        calls.append("actual")
+        return "ok"
+
+    actual.name = "legacy"
+    agent = make(tools=[actual])
+    registry.add_requirement("legacy", risk_level=risk, agent_name=agent.name)
+    registry.add_requirement("actual", risk_level="low")
+    registry.set_yaml_approved_tools(["actual"])
+    registry.set_backend(Reject())
+    agent._approval_backend = Reject() if attached else None
+    agent.execute_tool("actual", {})
+    await agent.execute_tool_async("legacy", {})
+    assert prompts == ([("actual", "critical")] * 2 if risk == "critical" else [])
+    assert calls == ([] if risk == "critical" else ["actual", "actual"])
+
+
 def test_decorated_python_alias_does_not_shadow_an_advertised_name():
     @tool(name="inventory")
     def search(sku: str) -> str:
