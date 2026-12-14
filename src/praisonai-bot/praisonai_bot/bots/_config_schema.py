@@ -1199,8 +1199,10 @@ class GatewayConfigSchema(BaseModel):
     schedules: Optional[Dict[str, Dict[str, Any]]] = None
 
     # Multi-agent conversation rooms (Issue #5768). Each ``rooms.<name>`` entry
-    # (``agents:``/``roster:``, ``max_rounds``, ``max_messages``) is parsed by
-    # core ``RoomConfig.from_dict`` and bound like an agent via ``room:<name>``.
+    # (``agents:``/``roster:``, ``max_rounds``, ``max_messages``, ``lead``,
+    # ``turn_timeout``, ``max_chars``) is parsed by core ``RoomConfig.from_dict``
+    # and bound like an agent via ``room:<name>``. ``voices: {member: channel}``
+    # posts each member's turns through that channel's own bot.
     rooms: Optional[Dict[str, Dict[str, Any]]] = None
 
     # Downstream MCP tool servers (Issue #6004). Each ``mcp_servers.<name>``
@@ -1226,12 +1228,13 @@ class GatewayConfigSchema(BaseModel):
         """Reject an unbuildable room at load time, naming it (Issue #5768)."""
         if v:
             from praisonaiagents.rooms import RoomConfig
-            from ._room import _validate_routing
+            from ._room import _validate_routing, _validate_voices
 
             for name, data in v.items():
                 try:
-                    RoomConfig.from_dict(str(name), data or {})
+                    config = RoomConfig.from_dict(str(name), data or {})
                     _validate_routing((data or {}).get("routing", "mentions"))
+                    _validate_voices(config.name, (data or {}).get("voices"), config.roster)
                 except (TypeError, ValueError) as e:
                     raise ValueError(f"rooms.{name}: {e}") from e
         return v
@@ -1708,6 +1711,16 @@ class GatewayConfigSchema(BaseModel):
                     raise ValueError(
                         f"channel '{ch_name}' binding -> unknown agent "
                         f"'{target}'; {_hint(target)}"
+                    )
+        # A room voice must name a declared channel, or its turns would
+        # silently fall back into the combined reply.
+        for room_name, data in (self.rooms or {}).items():
+            for member, channel in ((data or {}).get("voices") or {}).items():
+                if self.channels and channel not in self.channels:
+                    valid = ", ".join(sorted(self.channels))
+                    raise ValueError(
+                        f"rooms.{room_name}.voices.{member} -> unknown channel "
+                        f"'{channel}'; valid channels: {valid}"
                     )
 
 

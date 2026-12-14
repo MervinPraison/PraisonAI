@@ -9673,7 +9673,8 @@ class WebSocketGateway:
             return
         from praisonai_bot.bots._room import build_rooms
 
-        for route_id, room in build_rooms(rooms_cfg, self._agents).items():
+        # Resolved lazily: channel bots start after rooms are registered.
+        for route_id, room in build_rooms(rooms_cfg, self._agents, self._resolve_channel_bot).items():
             self._agents[route_id] = room
             logger.info(f"Room registered: {route_id} roster={room.config.roster}")
 

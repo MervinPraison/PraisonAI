@@ -14,22 +14,47 @@ today — ``routes: {group: room:standup}``, ``Bot(agent=room)`` or
 * **Single writer** — the session's per-agent lock serialises turns per room.
 * **Delivery** — the combined reply is returned like any agent reply, so it
   flows through the adapter's existing (outbox-backed) delivery path.
+* **Voices (optional)** — ``voices: {member: channel}`` posts each member's
+  turn through that channel's own bot as soon as the turn finishes, so every
+  agent appears as a separate member of the group. Turns without a voice, or
+  whose post fails, stay in the combined reply.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import inspect
 import json
 import logging
 from dataclasses import dataclass
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
 from praisonaiagents.rooms import Room, RoomConfig, RoomEvent, RoundRobinRoomPlanner, extract_mentions
 
 logger = logging.getLogger(__name__)
 
 ROOM_ROUTE_PREFIX = "room:"
+
+# Returned when every spoken turn was already posted by its own voice, so the
+# receiving adapter sends nothing more (see ``fire_message_sending``).
+ROOM_DELIVERED = "[room:delivered]"
+
+
+@dataclass(frozen=True)
+class ReplyTarget:
+    """Where the inbound message came from, for posting voiced turns."""
+
+    chat_id: str
+    thread_id: str = ""
+    loop: Optional[asyncio.AbstractEventLoop] = None
+
+
+# Bound by the session for one turn (copied into executor threads), so a room
+# knows which chat and thread to post voiced turns into.
+REPLY_TARGET: "contextvars.ContextVar[Optional[ReplyTarget]]" = contextvars.ContextVar(
+    "praisonai_bot_room_reply_target", default=None
+)
 
 
 @dataclass(frozen=True)
@@ -96,9 +121,20 @@ class GatewayRoom:
         Bot("telegram", agent=room).start()
     """
 
-    def __init__(self, config: RoomConfig, agents: Mapping[str, Any], *, routing: str = "mentions") -> None:
+    def __init__(
+        self,
+        config: RoomConfig,
+        agents: Mapping[str, Any],
+        *,
+        routing: str = "mentions",
+        voices: Optional[Mapping[str, str]] = None,
+        channel_resolver: Optional[Callable[[str], Any]] = None,
+    ) -> None:
         self.config = config
         self.routing = _validate_routing(routing)
+        # member id -> channel name whose bot posts that member's turns.
+        self.voices: Dict[str, str] = {str(k): str(v) for k, v in (voices or {}).items()}
+        self.channel_resolver = channel_resolver
         self.agents = {}
         for aid, agent in agents.items():
             member = _private(aid, agent)
@@ -231,8 +267,14 @@ class GatewayRoom:
                 if blocking or not hasattr(agent, "achat"):
                     # Sync path: already on an executor thread (see ``chat``),
                     # so call ``agent.chat`` directly rather than binding the
-                    # member's async clients to a throwaway event loop.
-                    out = agent.chat(prompt, **_supported(agent.chat, opts))
+                    # member's async clients to a throwaway event loop. With a
+                    # turn_timeout the call moves to a worker thread so the
+                    # room's timer can fire while it runs.
+                    call = lambda: agent.chat(prompt, **_supported(agent.chat, opts))  # noqa: E731
+                    if getattr(self.config, "turn_timeout", None):
+                        out = await asyncio.to_thread(call)
+                    else:
+                        out = call()
                 else:
                     out = await agent.achat(prompt, **_supported(agent.achat, opts))
             finally:
@@ -243,6 +285,43 @@ class GatewayRoom:
             return "" if out is None else str(getattr(out, "output", out))
 
         return reply
+
+    async def _post_voice(self, agent_id: str, content: str) -> bool:
+        """Post one turn through the member's own channel bot; ``True`` if sent."""
+        channel = self.voices.get(agent_id)
+        target = REPLY_TARGET.get()
+        if not channel or target is None or not target.chat_id or self.channel_resolver is None:
+            return False
+        bot = self.channel_resolver(channel)
+        if bot is None or not hasattr(bot, "send_message"):
+            logger.warning("Room %r voice %r: channel %r is not running", self.config.name, agent_id, channel)
+            return False
+        async def send(text: str) -> Any:
+            kwargs = {"thread_id": target.thread_id} if target.thread_id else {}
+            return await bot.send_message(target.chat_id, text, **kwargs)
+
+        try:
+            text = content
+            gate = getattr(bot, "fire_message_sending", None)
+            if callable(gate):
+                # Same outbound gate as a normal reply (silence tokens, secret scrubbing).
+                result = gate(target.chat_id, text) or {}
+                if result.get("cancel"):
+                    return True
+                text = result.get("content", text)
+            running = asyncio.get_running_loop()
+            if target.loop is None or target.loop is running or target.loop.is_closed():
+                await send(text)
+            else:
+                # The turn runs on a worker loop; the bot belongs to the gateway loop.
+                await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(send(text), target.loop))
+        except Exception:
+            logger.warning(
+                "Room %r voice %r could not post via %r; keeping it in the reply",
+                self.config.name, agent_id, channel, exc_info=True,
+            )
+            return False
+        return True
 
     # ── agent-shaped surface consumed by BotSessionManager ──────────────
     async def achat(
@@ -260,9 +339,26 @@ class GatewayRoom:
         opts = {k: v for k, v in (("attachments", attachments), ("cancel_token", cancel_token)) if v}
         if cancel_token is not None and cancel_token.is_set():
             raise InterruptedError(f"room {self.config.name!r} run cancelled")
+        posted: set = set()
+
+        def voiced(aid: str, speak: Any) -> Any:
+            if aid not in self.voices:
+                return speak
+
+            async def reply(transcript: str) -> str:
+                content = await speak(transcript)
+                if content and content.strip():
+                    cap = getattr(self.config, "max_chars", None)
+                    shown = content[: max(cap - 1, 0)].rstrip() + "…" if cap and len(content) > cap else content
+                    if await self._post_voice(aid, shown):
+                        posted.add((aid, shown))
+                return content
+
+            return reply
+
         room = Room(
             self.config,
-            {aid: self._speaker(aid, a, blocking, opts) for aid, a in self.agents.items()},
+            {aid: voiced(aid, self._speaker(aid, a, blocking, opts)) for aid, a in self.agents.items()},
             planner=self._planner() if self.routing == "auto" else None,
         )
         room.transcript = self._to_events(self.chat_history)
@@ -284,7 +380,10 @@ class GatewayRoom:
                 routing = history[-1].setdefault("metadata", {}).setdefault("room_routing", {})
                 routing.setdefault("silent_turns", []).append([t.speaker, t.round, t.passed])
         self.chat_history = history
-        return "\n\n".join(f"**{t.speaker}**: {t.content}" for t in spoken)
+        unposted = [t for t in spoken if (t.speaker, t.content) not in posted]
+        if spoken and not unposted:
+            return ROOM_DELIVERED
+        return "\n\n".join(f"**{t.speaker}**: {t.content}" for t in unposted)
 
     async def astart(self, prompt: str, **kwargs: Any) -> str:
         return await self.achat(prompt, **kwargs)
@@ -343,10 +442,31 @@ def _supported(fn: Any, opts: Dict[str, Any]) -> Dict[str, Any]:
     return {k: v for k, v in opts.items() if k in params}
 
 
+def _validate_voices(name: str, voices: Any, roster: Sequence[str]) -> Dict[str, str]:
+    """Return a ``member -> channel`` map, rejecting ids not on the roster."""
+    if voices is None:
+        return {}
+    if not isinstance(voices, Mapping):
+        raise ValueError(f"room {name!r}: voices must map member ids to channel names")
+    unknown = [str(k) for k in voices if str(k) not in roster]
+    if unknown:
+        raise ValueError(f"room {name!r}: voices {unknown} are not on the roster")
+    bad = [str(k) for k, v in voices.items() if not isinstance(v, str) or not v.strip()]
+    if bad:
+        raise ValueError(f"room {name!r}: voices {bad} need a channel name")
+    return {str(k): str(v) for k, v in voices.items()}
+
+
 def build_rooms(
-    rooms_cfg: Optional[Mapping[str, Any]], agents: Mapping[str, Any]
+    rooms_cfg: Optional[Mapping[str, Any]],
+    agents: Mapping[str, Any],
+    channel_resolver: Optional[Callable[[str], Any]] = None,
 ) -> Dict[str, GatewayRoom]:
-    """Build ``{"room:<name>": GatewayRoom}`` from a parsed ``rooms:`` YAML block."""
+    """Build ``{"room:<name>": GatewayRoom}`` from a parsed ``rooms:`` YAML block.
+
+    ``channel_resolver`` maps a channel name to its running bot; rooms with
+    ``voices`` use it to post each member's turn through that member's bot.
+    """
     rooms: Dict[str, GatewayRoom] = {}
     for name, data in (rooms_cfg or {}).items():
         config = RoomConfig.from_dict(str(name), data or {})
@@ -359,6 +479,10 @@ def build_rooms(
             )
         members = {a: agents[a] for a in config.roster if a in agents}
         rooms[f"{ROOM_ROUTE_PREFIX}{config.name}"] = GatewayRoom(
-            config, members, routing=(data or {}).get("routing", "mentions")
+            config,
+            members,
+            routing=(data or {}).get("routing", "mentions"),
+            voices=_validate_voices(config.name, (data or {}).get("voices"), config.roster),
+            channel_resolver=channel_resolver,
         )
     return rooms

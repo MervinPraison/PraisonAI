@@ -1276,6 +1276,14 @@ class BotSessionManager:
         # never silently persists into a later unscoped call (fail-closed).
         self._staged_profile_namespace = None
         profile_token = _ACTIVE_PROFILE_NS.set(staged_profile or None)
+        # A room with per-member voices posts each turn into this chat itself,
+        # so tell it where the message came from (copied into executor threads).
+        reply_target_token = None
+        if getattr(agent, "voices", None) and chat_id:
+            from ._room import REPLY_TARGET, ReplyTarget
+            reply_target_token = REPLY_TARGET.set(
+                ReplyTarget(str(chat_id), str(thread_id or ""), asyncio.get_running_loop())
+            )
 
         # Mint/adopt an end-to-end correlation id and bind it for this turn so
         # ingress, the agent run, and outbound delivery share one stable id in
@@ -1330,6 +1338,9 @@ class BotSessionManager:
                     _ACTIVE_PROFILE_NS.reset(profile_token)
                 except Exception as e:  # pragma: no cover — defensive
                     logger.debug("Failed to reset profile namespace: %s", e)
+                if reply_target_token is not None:
+                    from ._room import REPLY_TARGET
+                    REPLY_TARGET.reset(reply_target_token)
                 return ""
                 
         # Resolve the routing context once so per_chat scope (Issue #2376)
@@ -1926,6 +1937,9 @@ class BotSessionManager:
                 _ACTIVE_PROFILE_NS.reset(profile_token)
             except Exception as e:  # pragma: no cover — defensive
                 logger.debug("Failed to reset profile namespace: %s", e)
+            if reply_target_token is not None:
+                from ._room import REPLY_TARGET
+                REPLY_TARGET.reset(reply_target_token)
 
     async def chat_with_run_control(
         self,

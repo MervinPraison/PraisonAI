@@ -296,3 +296,39 @@ def test_room_human_mention_routes_only_to_addressed_agent():
     # No fan-out: only the addressed agent opens, then its own handoff.
     assert calls == ["coder", "reviewer"]
     assert [(t.speaker, t.round) for t in turns] == [("coder", 0), ("reviewer", 1)]
+
+
+def test_room_config_turn_timeout_and_max_chars():
+    cfg = RoomConfig.from_dict("r", {"agents": ["a"], "turn_timeout": 30, "max_chars": 500})
+    assert cfg.turn_timeout == 30.0 and cfg.max_chars == 500
+    assert cfg.to_dict()["turn_timeout"] == 30.0
+    assert RoomConfig(name="r").turn_timeout is None
+    with pytest.raises(ValueError):
+        RoomConfig(name="r", turn_timeout=0)
+    with pytest.raises(ValueError):
+        RoomConfig(name="r", max_chars=0)
+
+
+def test_room_slow_turn_is_a_pass_and_others_still_speak():
+    async def slow(prompt):
+        await asyncio.sleep(1)
+        return "too late"
+
+    async def quick(prompt):
+        return "done"
+
+    room = Room(RoomConfig(name="r", roster=["slow", "quick"], turn_timeout=0.05),
+                {"slow": slow, "quick": quick})
+    turns = asyncio.run(room.on_message(RoomEvent("human", "go")))
+    assert [(t.speaker, t.passed, t.content) for t in turns] == [
+        ("slow", True, ""), ("quick", False, "done")
+    ]
+
+
+def test_room_max_chars_cuts_long_replies():
+    async def chatty(prompt):
+        return "x" * 50
+
+    room = Room(RoomConfig(name="r", roster=["c"], max_chars=8), {"c": chatty})
+    turns = asyncio.run(room.on_message(RoomEvent("human", "go")))
+    assert turns[0].content == "xxxxxxx…"
