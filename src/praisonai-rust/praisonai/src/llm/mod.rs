@@ -170,15 +170,41 @@ pub const DEFAULT_MODEL: &str = "gpt-6-luna";
 /// Default OpenAI-compatible API base URL.
 pub(crate) const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 
-/// Process-wide HTTP client.
+/// Shared HTTP client for the current Tokio runtime.
 ///
 /// `reqwest::Client` holds a connection pool and TLS configuration; building
 /// one per provider costs tens of milliseconds and about 1 MB each, and the
-/// pools are never shared. Cloning the shared client is cheap (it is an `Arc`).
+/// pools are never shared. One client is kept per runtime, because a pooled
+/// connection is driven by the runtime that opened it and dies with it (for
+/// example between `#[tokio::test]` cases, or `block_on` in a fresh runtime).
+/// Cloning a client is cheap (it is an `Arc`).
 pub(crate) fn shared_http_client() -> reqwest::Client {
-    static CLIENT: once_cell::sync::Lazy<reqwest::Client> =
-        once_cell::sync::Lazy::new(reqwest::Client::new);
-    CLIENT.clone()
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    type Key = Option<tokio::runtime::Id>;
+    static CLIENTS: once_cell::sync::Lazy<Mutex<HashMap<Key, reqwest::Client>>> =
+        once_cell::sync::Lazy::new(|| Mutex::new(HashMap::new()));
+
+    let key = tokio::runtime::Handle::try_current().ok().map(|h| h.id());
+    let mut clients = CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
+    client_for(&mut clients, key)
+}
+
+/// At most this many runtimes' clients are cached; runtimes that have ended
+/// leave entries behind, so the map is cleared when it fills.
+const MAX_CACHED_CLIENTS: usize = 32;
+
+fn client_for<K: std::hash::Hash + Eq>(
+    clients: &mut std::collections::HashMap<K, reqwest::Client>,
+    key: K,
+) -> reqwest::Client {
+    if !clients.contains_key(&key) && clients.len() >= MAX_CACHED_CLIENTS {
+        clients.clear();
+    }
+    clients
+        .entry(key)
+        .or_insert_with(reqwest::Client::new)
+        .clone()
 }
 
 /// Resolve the API base URL: the explicit value, else `OPENAI_BASE_URL`, else
@@ -796,5 +822,33 @@ mod tests {
             resolve_base_url_with(Some("http://cfg/v1"), set),
             "http://cfg/v1"
         );
+    }
+
+    #[test]
+    fn one_cached_client_per_runtime_and_bounded() {
+        let mut map = std::collections::HashMap::new();
+        client_for(&mut map, 1);
+        client_for(&mut map, 1);
+        assert_eq!(map.len(), 1);
+        client_for(&mut map, 2);
+        assert_eq!(map.len(), 2);
+        for k in 3..=MAX_CACHED_CLIENTS + 1 {
+            client_for(&mut map, k);
+        }
+        assert!(map.len() <= MAX_CACHED_CLIENTS);
+    }
+
+    #[test]
+    fn shared_client_works_from_separate_runtimes() {
+        let ids: Vec<_> = (0..2)
+            .map(|_| {
+                let rt = tokio::runtime::Runtime::new().unwrap();
+                rt.block_on(async {
+                    let _ = shared_http_client();
+                    tokio::runtime::Handle::current().id()
+                })
+            })
+            .collect();
+        assert_ne!(ids[0], ids[1]);
     }
 }
