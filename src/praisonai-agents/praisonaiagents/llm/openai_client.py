@@ -159,17 +159,20 @@ def _encode_structured_tool_result(value: Any, *, media: bool = False) -> Any:
     if not isinstance(value, BaseModel) and not (is_dataclass(value) and not isinstance(value, type)):
         raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
     content = getattr(value, "content", None) if media else None
-    # Encode each image before a field serializer can filter or reorder it.
-    if isinstance(content, list) and any(_is_binary_image(p) for p in content):
-        content = [_json_media_part(p) for p in content]
-        if isinstance(value, BaseModel):
-            value = value.model_copy(update={"content": content})
     if isinstance(value, BaseModel):
-        return value.model_dump(mode="json")
-    result = {field.name: getattr(value, field.name) for field in fields(value)
-              if hasattr(value, field.name)}
-    if "content" in result and media:
-        result["content"] = content
+        if not isinstance(content, list) or not any(_is_binary_image(p) for p in content):
+            return value.model_dump(mode="json")
+        # Let field serializers see the original bytes. Python mode also
+        # preserves any bytes they leave for the media formatter.
+        result = value.model_dump(mode="python")
+    else:
+        result = {field.name: getattr(value, field.name) for field in fields(value)
+                  if hasattr(value, field.name)}
+    if media and isinstance(result, dict) and isinstance(result.get("content"), list):
+        result = {**result, "content": [_json_media_part(p) for p in result["content"]]}
+    if isinstance(value, BaseModel):
+        from pydantic_core import to_jsonable_python
+        return to_jsonable_python(result)
     return result
 
 

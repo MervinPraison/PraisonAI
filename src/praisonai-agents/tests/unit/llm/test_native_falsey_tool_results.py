@@ -132,6 +132,28 @@ async def test_custom_media_serializer(monkeypatch, mode, drop):
     assert images == ([] if drop else ['data:image/png;base64,YWJj'])
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['async', 'stream'])
+async def test_media_serializer_receives_original_bytes(monkeypatch, mode):
+    import base64
+
+    class Report(BaseModel):
+        status: str
+        content: list
+
+        @field_serializer('content')
+        def serialize_content(self, content):
+            return [{'type': 'image', 'data': base64.b64encode(part['data']).decode()}
+                    for part in reversed(content)]
+
+    report = Report(status='ok', content=[{'type': 'image', 'data': b'abc'},
+                                          {'type': 'image', 'data': b'\xff\x00'}])
+    messages = await assert_tool_result(monkeypatch, mode, report, '{"status": "ok"}')
+    images = [p['image_url']['url'] for m in messages if isinstance(m['content'], list)
+              for p in m['content'] if p['type'] == 'image_url']
+    assert images == ['data:image/png;base64,/wA=', 'data:image/png;base64,YWJj']
+
+
 async def assert_tool_result(monkeypatch, mode, value, expected):
     client = OpenAIClient(api_key='sk-test-not-real')
     tool = SimpleNamespace(id='call-result', type='function',
