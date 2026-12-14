@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, field_serializer
 
 import praisonaiagents.llm.openai_client as oc
 from praisonaiagents.llm.openai_client import OpenAIClient
@@ -111,6 +111,25 @@ async def test_media_keeps_unrecognized_content(monkeypatch, mode, model, data, 
     assert [p['image_url']['url'] for p in followup['content'] if p['type'] == 'image_url'] == [
         f'data:image/png;base64,{encoded}'
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['async', 'stream'])
+@pytest.mark.parametrize('drop', [True, False])
+async def test_custom_media_serializer(monkeypatch, mode, drop):
+    class Report(BaseModel):
+        content: list
+
+        @field_serializer('content')
+        def serialize_content(self, content):
+            return [] if drop else content[::-1]
+
+    report = Report(content=[{'type': 'image', 'data': b'abc'}, {'finding': 'warning'}])
+    expected = {'content': [] if drop else [{'finding': 'warning'}]}
+    messages = await assert_tool_result(monkeypatch, mode, report, json.dumps(expected))
+    images = [p['image_url']['url'] for m in messages if isinstance(m['content'], list)
+              for p in m['content'] if p['type'] == 'image_url']
+    assert images == ([] if drop else ['data:image/png;base64,YWJj'])
 
 
 async def assert_tool_result(monkeypatch, mode, value, expected):

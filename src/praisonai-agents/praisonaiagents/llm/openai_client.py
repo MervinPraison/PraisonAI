@@ -148,6 +148,7 @@ def _get_openai_classes():
 
 
 from ..agent.tool_execution import (
+    _content_part_to_data_uri,
     _coerce_parts,
     try_append_multimodal_tool_result as _try_append_multimodal_tool_result,
 )
@@ -155,29 +156,33 @@ from ..agent.tool_execution import (
 def _encode_structured_tool_result(value: Any, *, media: bool = False) -> Any:
     if isinstance(value, (date, datetime_time)):
         return value.isoformat()
-    # Binary images belong to the media formatter, not Pydantic's UTF-8
-    # conversion. Keep their positions in the text representation.
     if not isinstance(value, BaseModel) and not (is_dataclass(value) and not isinstance(value, type)):
         raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
     content = getattr(value, "content", None) if media else None
-    binary = {}
-    if isinstance(content, list):
-        binary = {i: {"data"} for i, part in enumerate(content) if _is_binary_image(part)}
+    # Encode each image before a field serializer can filter or reorder it.
+    if isinstance(content, list) and any(_is_binary_image(p) for p in content):
+        content = [_json_media_part(p) for p in content]
+        if isinstance(value, BaseModel):
+            value = value.model_copy(update={"content": content})
     if isinstance(value, BaseModel):
-        return value.model_dump(mode="json", exclude={"content": binary} if binary else None)
+        return value.model_dump(mode="json")
     result = {field.name: getattr(value, field.name) for field in fields(value)
               if hasattr(value, field.name)}
-    if binary:
-        result["content"] = [
-            {k: v for k, v in part.items() if k != "data"} if i in binary else part
-            for i, part in enumerate(content)
-        ]
+    if "content" in result and media:
+        result["content"] = content
     return result
 
 
 def _is_binary_image(part):
     return (isinstance(part, dict) and part.get("type") == "image"
             and isinstance(part.get("data"), (bytes, bytearray)))
+
+
+def _json_media_part(part):
+    if not _is_binary_image(part):
+        return part
+    image = _content_part_to_data_uri(_coerce_parts([part])[0])
+    return {**part, "data": image["image_url"]["url"] if image else None}
 
 
 def _serialize_tool_result(value: Any) -> str:
@@ -195,11 +200,8 @@ def _with_media_metadata(value: Any, serialized: str) -> Any:
         return value
     metadata = json.loads(serialized)
     if not isinstance(metadata, dict) or not isinstance(metadata.get("content"), list):
-        return value
+        return None
     parts = metadata.pop("content")
-    for index, part in enumerate(content):
-        if _is_binary_image(part):
-            parts[index] = part
     # The media formatter skips unrecognized entries once it finds an image.
     remaining = [part for part in parts if not _coerce_parts([part])]
     if remaining:
