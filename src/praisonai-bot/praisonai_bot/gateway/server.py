@@ -8620,13 +8620,13 @@ class WebSocketGateway:
 
     async def _cancel_scheduled_delivery_handoff(self) -> None:
         task = self._scheduled_delivery_task
-        if task is None:
-            return
         lock = self._state_lock
-        lock_info = lock.get_lock_info() if lock is not None else None
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-        self._scheduled_delivery_task = None
+        get_lock_info = getattr(lock, "get_lock_info", None)
+        lock_info = get_lock_info() if callable(get_lock_info) else None
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            self._scheduled_delivery_task = None
         if lock_info is not None and self._state_lock is lock:
             from .port_utils import resolve_state_dir
             from ..scheduler._delivery_handoff import ScheduledDeliveryHandoff

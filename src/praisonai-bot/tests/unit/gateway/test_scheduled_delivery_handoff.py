@@ -333,7 +333,8 @@ async def test_corrupt_handoff_db_allows_only_fresh_standalone_delivery(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_shutdown_returns_unattempted_claim_to_pending(monkeypatch, state_dir):
+@pytest.mark.parametrize("release_fails_once", [False, True])
+async def test_shutdown_returns_unattempted_claim_to_pending(monkeypatch, state_dir, release_fails_once):
     import threading
 
     handoff = ScheduledDeliveryHandoff(state_dir)
@@ -354,7 +355,18 @@ async def test_shutdown_returns_unattempted_claim_to_pending(monkeypatch, state_
         assert release.wait(5)
         return entry
 
+    release_claim = ScheduledDeliveryHandoff.release_unattempted_claim
+    release_attempts = 0
+
+    def release_unattempted(self, key):
+        nonlocal release_attempts
+        release_attempts += 1
+        if release_fails_once and release_attempts == 1:
+            raise OSError("temporary storage failure")
+        release_claim(self, key)
+
     monkeypatch.setattr(ScheduledDeliveryHandoff, "claim_next", held_claim)
+    monkeypatch.setattr(ScheduledDeliveryHandoff, "release_unattempted_claim", release_unattempted)
     gateway._scheduled_delivery_task = asyncio.create_task(
         gateway._drain_scheduled_deliveries(handoff),
     )
@@ -364,6 +376,9 @@ async def test_shutdown_returns_unattempted_claim_to_pending(monkeypatch, state_
         await asyncio.sleep(0)
         release.set()
         await shutdown
+        if release_fails_once:
+            assert handoff.status("key") == "claimed"
+            await gateway._cancel_scheduled_delivery_handoff()
         assert handoff.status("key") == "pending"
         assert handoff.recover_claims() == 0
         assert not adapter.messages
