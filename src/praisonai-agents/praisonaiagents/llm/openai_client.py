@@ -2935,7 +2935,7 @@ class OpenAIClient:
                                 yield f"\n[Function error: {str(e)}]"
                         # Serialize the result separately from execution so a tool
                         # that SUCCEEDS but returns a non-JSON-serializable value
-                        # (datetime, set, bytes, DataFrame, custom object) is not
+                        # (such as bytes or a custom object) is not
                         # misreported as an execution error -- parity with the
                         # sync/async non-streaming loops' (TypeError, ValueError)
                         # fallback.
