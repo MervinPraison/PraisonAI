@@ -379,27 +379,46 @@ class ConfigYamlScheduleStore(_ScheduleStoreQueries):
         if not state:
             self.clear_state(job_id)
             return
+        self._set_state(job_id, state)
+
+    def compare_and_set_state(self, job_id: str, expected: Dict, state: Dict) -> bool:
+        """Persist state only if the latest disk state still matches expected."""
+        return self._set_state(job_id, state, expected=expected)
+
+    def _set_state(self, job_id: str, state: Dict, *, expected: Optional[Dict] = None) -> bool:
         if not isinstance(state, dict):
             logger.warning(
                 "Ignoring non-dict state for job '%s' (%s)", job_id, type(state).__name__,
             )
-            return
+            return False
         try:
             import yaml
             size = len(yaml.safe_dump(state).encode("utf-8"))
         except Exception as e:  # pragma: no cover - defensive
             logger.warning("Could not size state for job '%s': %s", job_id, e)
-            return
+            return False
         if size > _MAX_STATE_BYTES:
             logger.warning(
                 "Rejecting oversized state for job '%s' (%d > %d bytes); keeping prior",
                 job_id, size, _MAX_STATE_BYTES,
             )
-            return
+            return False
         with self._lock, self._file_lock():
             self._reload_locked()
-            self._job_state[job_id] = copy.deepcopy(state)
-            self._save()
+            current = self._job_state.get(job_id, {})
+            if expected is not None and (job_id not in self._jobs or current != expected):
+                return False
+            if state:
+                self._job_state[job_id] = copy.deepcopy(state)
+            else:
+                self._job_state.pop(job_id, None)
+            if self._save():
+                return True
+            if current:
+                self._job_state[job_id] = current
+            else:
+                self._job_state.pop(job_id, None)
+            return False
 
     def clear_state(self, job_id: str) -> None:
         """Drop any persisted scratchpad for ``job_id`` (no-op if absent)."""

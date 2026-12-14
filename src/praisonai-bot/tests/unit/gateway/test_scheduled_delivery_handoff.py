@@ -266,3 +266,67 @@ async def test_failed_handoff_does_not_create_adapter_replay(state_dir):
 
     assert await gateway.delivery_router.deliver("telegram:room", "direct") is False
     parked.enqueue_outbound.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_gateway_retries_settlement_without_sending_again(monkeypatch, state_dir):
+    handoff = ScheduledDeliveryHandoff(state_dir)
+    handoff.enqueue("key", DeliveryTarget(channel="relay", channel_id="room"), "report", "agent")
+    gateway = WebSocketGateway()
+    adapter = Adapter()
+    gateway._channel_bots["relay"] = adapter
+    settle = handoff.settle
+    attempts = []
+
+    def flaky_settle(key, status):
+        attempts.append(status)
+        if len(attempts) == 1:
+            raise OSError("temporary disk error")
+        settle(key, status)
+
+    monkeypatch.setattr(handoff, "settle", flaky_settle)
+    with pytest.raises(OSError, match="temporary disk error"):
+        await gateway._drain_scheduled_deliveries(handoff)
+    assert handoff.status("key") == "claimed"
+    await gateway._drain_scheduled_deliveries(handoff)
+    assert handoff.status("key") == "delivered"
+    assert attempts == ["delivered", "delivered"]
+    assert adapter.messages == [("room", "report", None)]
+
+
+@pytest.mark.asyncio
+async def test_corrupt_handoff_db_allows_only_fresh_standalone_delivery(monkeypatch, state_dir):
+    import sqlite3
+    from praisonaiagents.scheduler import Schedule, ScheduleJob, ScheduleRunner
+    from praisonaiagents.scheduler.config_store import ConfigYamlScheduleStore
+
+    handoff = ScheduledDeliveryHandoff(state_dir)
+    handoff.path.parent.mkdir(parents=True, exist_ok=True)
+    handoff.path.write_bytes(b"not a SQLite database")
+    sent = []
+    monkeypatch.setattr(
+        _standalone_sender, "resolve_standalone_sender",
+        lambda _: lambda target, text: sent.append((target.channel, text)),
+    )
+
+    store = ConfigYamlScheduleStore(str(state_dir / "config.yaml"))
+    target = DeliveryTarget(channel="relay", channel_id="room")
+    job = ScheduleJob(
+        name="report", schedule=Schedule(kind="every", every_seconds=60),
+        message="report", delivery=target,
+    )
+    store.add(job)
+    agent = SimpleNamespace(chat=lambda text: text)
+    executor = ScheduledAgentExecutor(ScheduleRunner(store), lambda _: agent)
+
+    result, = await executor.tick_all()
+    assert result.delivered
+    with pytest.raises(sqlite3.DatabaseError):
+        await executor._dispatch_delivery(target, "replayed", job=result.job)
+    # A retiring one-shot may be reclaimed with the original occurrence ID.
+    result.job._run_counted = True
+    result.job._retiring = 2
+    retried = await executor._execute_one(result.job)
+    assert not retried.delivered
+    assert retried.delivery_error
+    assert sent == [("relay", "report")]

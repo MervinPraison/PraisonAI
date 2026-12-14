@@ -1494,6 +1494,7 @@ class WebSocketGateway:
         # Scheduler tick background task
         self._scheduler_task: Optional[asyncio.Task] = None
         self._scheduled_delivery_task: Optional[asyncio.Task] = None
+        self._scheduled_delivery_outcome: Optional[Tuple[str, str]] = None
         
         # Store last loaded config for diff-driven reload
         self._loaded_config: Optional[Dict[str, Any]] = None
@@ -8592,6 +8593,7 @@ class WebSocketGateway:
         lock_info = self._state_lock.get_lock_info() if self._state_lock is not None else None
         published = None
         recovered = False
+        retry_delay = 2
         while True:
             try:
                 # Advertise ownership even while an adapter is connecting.
@@ -8609,9 +8611,11 @@ class WebSocketGateway:
                             logger.warning("Marked %d interrupted scheduled deliveries unknown", abandoned)
                         recovered = True
                     await self._drain_scheduled_deliveries(handoff)
+                retry_delay = 2
             except Exception:
                 logger.exception("Could not drain scheduled delivery handoff")
-            await asyncio.sleep(2)
+                retry_delay = min(retry_delay * 2, 30)
+            await asyncio.sleep(retry_delay)
 
     async def _cancel_scheduled_delivery_handoff(self) -> None:
         task = self._scheduled_delivery_task
@@ -8626,6 +8630,10 @@ class WebSocketGateway:
             from ..scheduler._delivery_handoff import ScheduledDeliveryHandoff
 
             handoff = ScheduledDeliveryHandoff(resolve_state_dir())
+            try:
+                await self._settle_scheduled_delivery(handoff)
+            except Exception:
+                logger.exception("Could not settle scheduled delivery on shutdown")
             try:
                 await self._scheduled_delivery_write(handoff.publish_channels, lock_info, ())
             except Exception:
@@ -8647,7 +8655,20 @@ class WebSocketGateway:
                     continue
             raise
 
+    async def _settle_scheduled_delivery(self, handoff: Any) -> None:
+        outcome = self._scheduled_delivery_outcome
+        if outcome is None:
+            return
+        key, status = outcome
+        await self._scheduled_delivery_write(handoff.settle, key, status)
+        self._scheduled_delivery_outcome = None
+        log = logger.info if status == "delivered" else logger.warning
+        log("Scheduled delivery %s settled as %s", key, status)
+
     async def _drain_scheduled_deliveries(self, handoff: Any) -> None:
+        # Retry the status write before claiming more work. The send itself
+        # was already attempted and must not be repeated.
+        await self._settle_scheduled_delivery(handoff)
         for _ in range(20):
             if self._draining:
                 return
@@ -8674,9 +8695,8 @@ class WebSocketGateway:
             except Exception:
                 logger.exception("Scheduled delivery %s ended without confirmation", entry.key)
             finally:
-                await self._scheduled_delivery_write(handoff.settle, entry.key, status)
-                log = logger.info if status == "delivered" else logger.warning
-                log("Scheduled delivery %s settled as %s", entry.key, status)
+                self._scheduled_delivery_outcome = (entry.key, status)
+                await self._settle_scheduled_delivery(handoff)
 
     async def _deliver_scheduled_result(
         self, delivery: Any, text: str, authored_by: str = "agent",

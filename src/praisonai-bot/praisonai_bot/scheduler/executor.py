@@ -36,10 +36,12 @@ import logging
 import math
 import os
 import socket
+import sqlite3
 import subprocess
 import threading
 import time
 import uuid
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
 from typing import (
@@ -70,6 +72,9 @@ _POSIX = os.name == "posix"
 # Bound the delivered output so a chatty command cannot flood the channel or
 # disk. stdout is truncated to this many characters (with a marker) verbatim.
 _MAX_COMMAND_OUTPUT_CHARS = 8000
+_fresh_delivery_claim: ContextVar[Optional[Tuple[Any, set[str]]]] = ContextVar(
+    "_fresh_delivery_claim", default=None,
+)
 
 
 @dataclass
@@ -241,6 +246,9 @@ class ScheduledAgentExecutor:
                         )
             yield result
 
+        # Reconcile queued notices even when none of their jobs are due.
+        await self._replay_idle_incidents()
+
     async def tick_all(self) -> List[JobResult]:
         """Like :meth:`tick` but collects all results into a list."""
         results: List[JobResult] = []
@@ -292,15 +300,22 @@ class ScheduledAgentExecutor:
         incident and emits a single recovery note. Failures are latched inside
         the inner run via ``_maybe_deliver_failure``.
         """
-        result = await self._execute_one_inner(job)
-        if getattr(result, "status", None) == "succeeded":
-            try:
-                await self._maybe_deliver_recovery(job, result)
-            except Exception as e:  # pragma: no cover - defensive
-                logger.warning(
-                    "Recovery observation failed for job '%s': %s", job.id, e,
-                )
-        return result
+        claimed_fresh = getattr(job, "_run_counted", False) and getattr(job, "_retiring", 0) != 2
+        claim = (job, set()) if claimed_fresh else None
+        token = _fresh_delivery_claim.set(claim)
+        try:
+            result = await self._execute_one_inner(job)
+            if getattr(result, "status", None) == "succeeded":
+                try:
+                    recovery = JobResult(job=job, status="succeeded", error=result.error)
+                    await self._maybe_deliver_recovery(job, recovery)
+                except Exception as e:  # pragma: no cover - defensive
+                    logger.warning(
+                        "Recovery observation failed for job '%s': %s", job.id, e,
+                    )
+            return result
+        finally:
+            _fresh_delivery_claim.reset(token)
 
     async def _execute_one_inner(self, job: "ScheduleJob") -> JobResult:
         """Execute a single job and return the result."""
@@ -1554,16 +1569,13 @@ class ScheduledAgentExecutor:
         try:
             outcome = await self._dispatch_delivery(
                 delivery, summary, authored_by="external", job=job, lane="hold",
-                incident_state=pending, handoff_key=deferred_key,
+                incident_state=pending, handoff_key=deferred_key, notice_result=result,
             )
-            if isinstance(outcome, _QueuedDelivery):
-                result.delivery_queued = True
-                result.delivery_handoff_id = outcome.key
-            elif outcome:
+            if outcome is True:
                 result.delivered = True
-                self._commit_incident(job, pending, clear_handoff=True)
+                self._commit_incident(job, pending)
                 logger.info("Delivered hold notice for job '%s'", job.id)
-            else:
+            elif outcome is False:
                 result.delivery_error = (
                     f"hold-notice delivery to {delivery.channel}:"
                     f"{delivery.channel_id} did not complete"
@@ -1699,10 +1711,12 @@ class ScheduledAgentExecutor:
         self, delivery: "DeliveryTarget", text: str, authored_by: str = "agent",
         *, job: Optional["ScheduleJob"] = None, lane: str = "result",
         incident_state: Optional[Dict[str, Any]] = None,
-        handoff_key: Optional[str] = None,
+        handoff_key: Optional[str] = None, notice_result: Optional[JobResult] = None,
     ) -> bool | _QueuedDelivery:
         """Return a synchronous outcome or the ID of a queued delivery."""
-        if self._deliver is not None:
+        # Replay uses the same durable key in every process, including the
+        # gateway, which normally has a direct delivery handler.
+        if self._deliver is not None and handoff_key is None:
             kwargs = {}
             if authored_by != "agent":
                 try:
@@ -1730,7 +1744,19 @@ class ScheduledAgentExecutor:
         )
         state_dir = resolve_state_dir()
         handoff = ScheduledDeliveryHandoff(state_dir)
-        status = await asyncio.to_thread(handoff.status, key)
+        fresh = handoff_key is None and occurrence is None
+        claim = _fresh_delivery_claim.get()
+        if handoff_key is None and claim is not None and claim[0] is job:
+            fresh = key not in claim[1]
+            claim[1].add(key)
+        status_error = None
+        try:
+            status = await asyncio.to_thread(handoff.status, key)
+        except (sqlite3.Error, OSError) as exc:
+            if not fresh:
+                raise
+            status = None
+            status_error = exc
         if status is None:
             lock = state_lock(state_dir).get_lock_info() if state_dir.is_dir() else None
             if not await asyncio.to_thread(handoff.gateway_owns, lock, channel):
@@ -1740,13 +1766,37 @@ class ScheduledAgentExecutor:
                     if inspect.isawaitable(result):  # plugin senders may be sync (#6099)
                         result = await result
                     return result is not False
+            if status_error is not None:
+                raise status_error
             # Save the pending transition before enqueue. After a crash
             # between these writes, a missing request is safe to retry.
             if job is not None and lane != "result" and not self._commit_incident(
                 job, incident_state, handoff_key=key,
             ):
                 return False
-            status = await asyncio.to_thread(handoff.enqueue, key, delivery, text, authored_by)
+            enqueue = asyncio.to_thread(handoff.enqueue, key, delivery, text, authored_by)
+            if notice_result is None:
+                status = await enqueue
+            else:
+                task = asyncio.create_task(enqueue)
+                try:
+                    status = await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    # A cancelled await cannot stop the SQLite transaction.
+                    joined = asyncio.gather(task, return_exceptions=True)
+                    while not joined.done():
+                        try:
+                            await asyncio.shield(joined)
+                        except asyncio.CancelledError:
+                            continue
+                    saved = joined.result()[0]
+                    if isinstance(saved, str):
+                        notice_result.delivery_handoff_id = key
+                        notice_result.delivery_queued = saved in ("pending", "claimed")
+                    raise
+        if notice_result is not None and status is not None:
+            notice_result.delivery_handoff_id = key
+            notice_result.delivery_queued = status in ("pending", "claimed")
         if status in ("pending", "claimed"):
             logger.info("Queued scheduled delivery %s for gateway channel %s", key, channel)
             return _QueuedDelivery(key)
@@ -1837,15 +1887,21 @@ class ScheduledAgentExecutor:
 
     def _commit_incident(
         self, job: "ScheduleJob", pending_state: Optional[Dict[str, Any]],
-        *, handoff_key: Optional[str] = None, clear_handoff: bool = False,
+        *, handoff_key: Optional[str] = None, expected_handoff: Optional[str] = None,
     ) -> bool:
         """Stage an asynchronous notice or persist its incident transition."""
         store = self._state_store()
         if store is None or (handoff_key and getattr(job, "delete_after_run", False)):
             return True
-        if pending_state is None and handoff_key is None and not clear_handoff:
+        if pending_state is None and handoff_key is None and expected_handoff is None:
             return True
         current = self._get_job_state(job)
+        current_key = (current.get("incident_handoff") or {}).get("key")
+        if expected_handoff is not None:
+            if current_key != expected_handoff:
+                return False
+        elif current_key is not None and current_key != handoff_key:
+            return False
         merged = dict(current)
         transition = (
             {key: pending_state[key] for key in ("incident", "consecutive") if key in pending_state}
@@ -1857,11 +1913,14 @@ class ScheduledAgentExecutor:
             merged.pop("incident", None)
             merged.pop("consecutive", None)
             merged.update(transition)
-        if clear_handoff:
+        if expected_handoff is not None:
             merged.pop("incident_handoff", None)
         if merged == current:
             return True
         try:
+            compare_and_set = getattr(store, "compare_and_set_state", None)
+            if callable(compare_and_set):
+                return compare_and_set(job.id, current, merged)
             store.set_state(job.id, merged)
             if handoff_key is not None:
                 recorded = store.get_state(job.id).get("incident_handoff")
@@ -1892,20 +1951,26 @@ class ScheduledAgentExecutor:
         # A confirmed failure leaves the notice eligible for retry. An unknown
         # send may have landed, so consume it without a second send.
         transition = pending["transition"] if outcome in ("delivered", "unknown") else None
-        return self._commit_incident(job, transition, clear_handoff=True)
+        return self._commit_incident(job, transition, expected_handoff=pending["key"])
 
     def _save_incident_observations(
-        self, job: "ScheduleJob", observations: List[Dict[str, Any]],
+        self, job: "ScheduleJob", prior: List[Dict[str, Any]], observations: List[Dict[str, Any]],
     ) -> bool:
         store = self._state_store()
         if store is None or getattr(job, "delete_after_run", False):
             return False
-        state = self._get_job_state(job)
+        current = self._get_job_state(job)
+        if current.get("incident_observations", []) != prior:
+            return False
+        state = dict(current)
         if observations:
             state["incident_observations"] = observations
         else:
             state.pop("incident_observations", None)
         try:
+            compare_and_set = getattr(store, "compare_and_set_state", None)
+            if callable(compare_and_set):
+                return compare_and_set(job.id, current, state)
             store.set_state(job.id, state)
             if store.get_state(job.id).get("incident_observations", []) == observations:
                 return True
@@ -1932,13 +1997,23 @@ class ScheduledAgentExecutor:
         ):
             return
         item["key"] = f"{job.id}:deferred:{uuid.uuid4().hex}"
-        self._save_incident_observations(job, [*observations, item])
+        self._save_incident_observations(job, observations, [*observations, item])
 
-    async def _prepare_incident_notice(
-        self, job: "ScheduleJob", result: JobResult, lane: str,
-        held_until: Optional[float] = None,
-    ) -> bool:
-        """Replay deferred observations in order before processing this run."""
+    async def _replay_idle_incidents(self) -> None:
+        store = self._state_store()
+        list_jobs = getattr(store, "list", None)
+        if self._run_policy is None or not self._run_policy.deliver_on_failure or not callable(list_jobs):
+            return
+        now = time.time()
+        for job in list_jobs():
+            if getattr(job, "_lease_until", 0.0) > now:
+                continue
+            state = self._get_job_state(job)
+            if state.get("incident_handoff") or state.get("incident_observations"):
+                await self._replay_incident_observations(job)
+
+    async def _replay_incident_observations(self, job: "ScheduleJob") -> bool:
+        """Reconcile and replay stored observations in execution order."""
         while await self._reconcile_incident_handoff(job):
             observations = self._get_job_state(job).get("incident_observations", [])
             if not observations:
@@ -1957,8 +2032,18 @@ class ScheduledAgentExecutor:
                 )
             else:
                 await self._maybe_deliver_failure(job, previous, deferred_key=event["key"])
-            if not self._save_incident_observations(job, observations[1:]):
+            if previous.delivery_error and not previous.delivery_handoff_id:
                 return False
+            if not self._save_incident_observations(job, observations, observations[1:]):
+                return False
+        return False
+
+    async def _prepare_incident_notice(
+        self, job: "ScheduleJob", result: JobResult, lane: str,
+        held_until: Optional[float] = None,
+    ) -> bool:
+        if await self._replay_incident_observations(job):
+            return True
         self._defer_incident_observation(job, result, lane, held_until)
         return False
 
@@ -1995,17 +2080,19 @@ class ScheduledAgentExecutor:
         try:
             outcome = await self._dispatch_delivery(
                 delivery, summary, authored_by="external", job=job, lane="recovery",
-                incident_state=pending, handoff_key=deferred_key,
+                incident_state=pending, handoff_key=deferred_key, notice_result=result,
             )
             if outcome is True:
-                self._commit_incident(job, pending, clear_handoff=True)
+                self._commit_incident(job, pending)
                 logger.info("Delivered recovery note for job '%s'", job.id)
             elif outcome is False:
+                result.delivery_error = "recovery-note delivery did not complete"
                 logger.warning(
                     "Recovery-note delivery did not complete for job '%s'; "
                     "leaving incident open to retry", job.id,
                 )
         except Exception as e:  # pragma: no cover - defensive
+            result.delivery_error = str(e)
             logger.warning(
                 "Recovery-note delivery failed for job '%s': %s", job.id, e,
             )
@@ -2060,16 +2147,13 @@ class ScheduledAgentExecutor:
         try:
             outcome = await self._dispatch_delivery(
                 delivery, summary, authored_by="external", job=job, lane="failure",
-                incident_state=pending, handoff_key=deferred_key,
+                incident_state=pending, handoff_key=deferred_key, notice_result=result,
             )
-            if isinstance(outcome, _QueuedDelivery):
-                result.delivery_queued = True
-                result.delivery_handoff_id = outcome.key
-            elif outcome:
+            if outcome is True:
                 result.delivered = True
-                self._commit_incident(job, pending, clear_handoff=True)
+                self._commit_incident(job, pending)
                 logger.info("Delivered failure summary for job '%s'", job.id)
-            else:
+            elif outcome is False:
                 result.delivery_error = (
                     f"failure-summary delivery to {delivery.channel}:"
                     f"{delivery.channel_id} did not complete"
