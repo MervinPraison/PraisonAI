@@ -74,3 +74,30 @@ def test_doctor_restore_config_cli_without_backup_fails(config):
     result = CliRunner().invoke(app, ["doctor", "--config", str(config), "--restore-config"])
     assert result.exit_code == 1
     assert config.read_text() == ORIGINAL
+
+
+@pytest.mark.parametrize("flags", [("--fix",), ("--fix", "--dry-run"), ("--dry-run",)])
+def test_doctor_restore_rejects_repair_flags_without_writing(config, flags):
+    edit_gateway_channel(config, "telegram", {"token": "${TYPO}"})
+    edited = config.read_bytes()
+    backup = _bak(config).read_bytes()
+
+    result = CliRunner().invoke(
+        app, ["doctor", "--config", str(config), "--restore-config", *flags]
+    )
+
+    assert result.exit_code == 2
+    assert "--restore-config" in result.output
+    assert config.read_bytes() == edited
+    assert _bak(config).read_bytes() == backup
+
+
+def test_restore_refuses_mapping_with_invalid_gateway_schema(config):
+    invalid = "channels: [telegram]\n"
+    _bak(config).write_text(invalid)
+
+    with pytest.raises(ValueError, match="gateway config schema"):
+        restore_config(config)
+
+    assert config.read_text() == ORIGINAL
+    assert _bak(config).read_text() == invalid

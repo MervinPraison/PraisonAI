@@ -1185,6 +1185,9 @@ def gateway_doctor(
     config = _resolve_doctor_config(config)
 
     if restore_config:
+        if fix or dry_run:
+            raise typer.BadParameter("--restore-config cannot be combined with --fix or --dry-run")
+
         from praisonai_bot.gateway.admin import restore_config as _restore
 
         try:

@@ -262,7 +262,7 @@ def restore_config(config_path: PathLike) -> str:
 
     The backup's bytes are written back atomically (comments preserved), and
     the config being replaced becomes the new ``.bak`` so a restore can itself
-    be undone. A backup that is not a YAML mapping is refused.
+    be undone. The backup must pass the gateway configuration schema.
 
     Returns:
         The path of the backup that was restored.
@@ -273,6 +273,8 @@ def restore_config(config_path: PathLike) -> str:
     """
     import yaml
 
+    from praisonai_bot.bots._config_schema import validate_gateway_config
+
     config_path = os.fspath(config_path)
     src = _backup_path(config_path)
     if not os.path.isfile(src):
@@ -282,10 +284,14 @@ def restore_config(config_path: PathLike) -> str:
             payload = fh.read()
         try:
             parsed = yaml.safe_load(payload)
-        except yaml.YAMLError as exc:
-            raise ValueError(f"backup {src} is not valid YAML: {exc}") from None
+        except yaml.YAMLError:
+            raise ValueError(f"backup {src} is not valid YAML") from None
         if not isinstance(parsed, dict):
             raise ValueError(f"backup {src} is not a YAML mapping")
+        try:
+            validate_gateway_config(parsed)
+        except ValueError:
+            raise ValueError(f"backup {src} does not match the gateway config schema") from None
         _atomic_write_bytes(config_path, payload, backup=True)
     return src
 
