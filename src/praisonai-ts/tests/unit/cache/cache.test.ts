@@ -104,6 +104,23 @@ describe('MemoryCache', () => {
       expect(await cache.listLength('mylist')).toBe(2);
     });
 
+    it('reports removal of a list-only key', async () => {
+      await cache.listPush('mylist', 'item');
+
+      expect(await cache.delete('mylist')).toBe(true);
+      expect(await cache.listRange('mylist', 0)).toEqual([]);
+      expect(await cache.delete('mylist')).toBe(false);
+    });
+
+    it('removes both values when a scalar and list share a key', async () => {
+      await cache.set('mylist', 'scalar');
+      await cache.listPush('mylist', 'item');
+
+      expect(await cache.delete('mylist')).toBe(true);
+      expect(await cache.get('mylist')).toBeUndefined();
+      expect(await cache.listRange('mylist', 0)).toEqual([]);
+    });
+
     it('should get list range', async () => {
       await cache.listPush('mylist', 'a');
       await cache.listPush('mylist', 'b');
