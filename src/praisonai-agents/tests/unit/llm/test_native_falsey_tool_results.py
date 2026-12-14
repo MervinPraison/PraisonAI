@@ -94,7 +94,8 @@ async def test_media_preserves_sibling_fields(monkeypatch, mode):
 @pytest.mark.asyncio
 @pytest.mark.parametrize('mode', ['async', 'stream'])
 @pytest.mark.parametrize('model', [False, True])
-async def test_media_keeps_unrecognized_content(monkeypatch, mode, model):
+@pytest.mark.parametrize('data, encoded', [('YWJj', 'YWJj'), (b'abc', 'YWJj'), (b'\xff\x00', '/wA=')])
+async def test_media_keeps_unrecognized_content(monkeypatch, mode, model, data, encoded):
     @dataclass
     class Report:
         content: list
@@ -103,12 +104,12 @@ async def test_media_keeps_unrecognized_content(monkeypatch, mode, model):
         content: list
 
     extra = [{'finding': 'warning'}, {'type': 'measurement', 'value': 0}, False]
-    image = {'type': 'image', 'mimeType': 'image/png', 'data': 'YWJj'}
+    image = {'type': 'image', 'mimeType': 'image/png', 'data': data}
     report = (ReportModel if model else Report)(content=[extra[0], image, *extra[1:]])
     messages = await assert_tool_result(monkeypatch, mode, report, json.dumps({'content': extra}))
     followup = next(m for m in messages if m['role'] == 'user' and isinstance(m['content'], list))
     assert [p['image_url']['url'] for p in followup['content'] if p['type'] == 'image_url'] == [
-        'data:image/png;base64,YWJj'
+        f'data:image/png;base64,{encoded}'
     ]
 
 

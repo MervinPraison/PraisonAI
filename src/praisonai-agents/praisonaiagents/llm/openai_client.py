@@ -155,12 +155,27 @@ from ..agent.tool_execution import (
 def _encode_structured_tool_result(value: Any) -> Any:
     if isinstance(value, (date, datetime_time)):
         return value.isoformat()
+    # Binary images belong to the media formatter, not Pydantic's UTF-8
+    # conversion. Keep their positions in the text representation.
+    if not isinstance(value, BaseModel) and not (is_dataclass(value) and not isinstance(value, type)):
+        raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+    content = getattr(value, "content", None)
+    binary = {i: {"data"} for i, part in enumerate(content) if _is_binary_image(part)} if isinstance(content, list) else {}
     if isinstance(value, BaseModel):
-        return value.model_dump(mode="json")
-    if is_dataclass(value) and not isinstance(value, type):
-        return {field.name: getattr(value, field.name) for field in fields(value)
-                if hasattr(value, field.name)}
-    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+        return value.model_dump(mode="json", exclude={"content": binary} if binary else None)
+    result = {field.name: getattr(value, field.name) for field in fields(value)
+              if hasattr(value, field.name)}
+    if binary:
+        result["content"] = [
+            {k: v for k, v in part.items() if k != "data"} if i in binary else part
+            for i, part in enumerate(content)
+        ]
+    return result
+
+
+def _is_binary_image(part):
+    return (isinstance(part, dict) and part.get("type") == "image"
+            and isinstance(part.get("data"), (bytes, bytearray)))
 
 def _with_media_metadata(value: Any, serialized: str) -> Any:
     """Keep sibling fields and non-media entries alongside recognized parts."""
@@ -173,6 +188,9 @@ def _with_media_metadata(value: Any, serialized: str) -> Any:
     if not isinstance(metadata, dict) or not isinstance(metadata.get("content"), list):
         return value
     parts = metadata.pop("content")
+    for index, part in enumerate(content):
+        if _is_binary_image(part):
+            parts[index] = part
     # The media formatter skips unrecognized entries once it finds an image.
     remaining = [part for part in parts if not _coerce_parts([part])]
     if remaining:
