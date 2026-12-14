@@ -7,6 +7,7 @@ twice and the caller received duplicated text. These tests drive the real
 ``start(stream=True)`` path with a scripted transport.
 """
 
+import json
 import types
 from unittest.mock import Mock
 
@@ -40,9 +41,11 @@ class _Transport:
     def __init__(self, streams):
         self.streams = list(streams)
         self.requests = 0
+        self.messages = []
 
     def create(self, **kwargs):
         self.requests += 1
+        self.messages.append(list(kwargs["messages"]))
         stream = self.streams.pop(0)
         if isinstance(stream, Exception):
             raise stream
@@ -95,6 +98,27 @@ def test_followup_failure_after_tool_does_not_rerun_tool(monkeypatch):
     # The tool turn that really ran stays in history.
     roles = [m.get("role") for m in agent.chat_history]
     assert roles == ["user", "assistant", "tool"]
+
+
+def test_streamed_tool_sends_structured_result_as_json(monkeypatch, tmp_path):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    result = {"item": "widget", "flags": [True, None]}
+
+    def lookup_order() -> dict:
+        """Return a structured order."""
+        return result
+
+    streams = [
+        iter([_chunk(tool_calls=[_tool_call_delta("call_1", "lookup_order", "{}")])]),
+        iter([_chunk(content="Found it.")]),
+    ]
+    agent, transport, _ = _agent(monkeypatch, streams, tools=[lookup_order])
+
+    list(agent.start("Find the order", stream=True))
+
+    tool_message = next(message for message in transport.messages[1] if message["role"] == "tool")
+    assert json.loads(tool_message["content"]) == result
 
 
 def test_post_tool_stream_emits_answer_chunks(monkeypatch, tmp_path):
