@@ -26,7 +26,6 @@ ORIGINAL = (
 def config(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
-    monkeypatch.delenv("GATEWAY_AUTH_TOKEN", raising=False)
     path = tmp_path / "gateway.yaml"
     path.write_text(ORIGINAL)
     return path
@@ -178,9 +177,10 @@ def test_restore_standalone_bot_package(config, monkeypatch):
     assert backup.read_text() == ORIGINAL
 
 
-def test_restore_recovers_original_after_multiple_repairs(config):
+def test_restore_recovers_original_after_multiple_repairs(config, monkeypatch):
     from praisonai_bot.gateway.admin import repair_gateway_config
 
+    monkeypatch.setenv("GATEWAY_AUTH_TOKEN", "")
     original = (
         b"gateway:\n  bind_host: 0.0.0.0\n  auth_token: change-me\n"
         + config.read_bytes()
