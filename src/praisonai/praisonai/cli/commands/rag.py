@@ -173,6 +173,9 @@ def rag_query(
     hybrid: bool = typer.Option(False, "--hybrid", help="Use hybrid retrieval (dense + BM25)"),
     rerank: bool = typer.Option(False, "--rerank", help="Enable reranking of results"),
     citations: bool = typer.Option(True, "--citations/--no-citations", help="Include citations"),
+    user_id: Optional[str] = typer.Option(None, "--user-id", "-u", help="User ID for scoping (use the same scope as index)"),
+    agent_id: Optional[str] = typer.Option(None, "--agent-id", "-a", help="Agent ID for scoping"),
+    run_id: Optional[str] = typer.Option(None, "--run-id", "-r", help="Run ID for scoping"),
     config: Optional[Path] = typer.Option(None, "--config", "-f", help="Config file path"),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Verbose output"),
     profile: bool = typer.Option(False, "--profile", help="Enable performance profiling"),
@@ -219,16 +222,19 @@ def rag_query(
                 }
             
             # Load config file if provided
+            file_config = {}
             if config and config.exists():
                 import yaml
                 with open(config) as f:
-                    file_config = yaml.safe_load(f)
+                    file_config = yaml.safe_load(f) or {}
                     if "knowledge" in file_config:
                         knowledge_config.update(file_config["knowledge"])
-            
+            from praisonai_code.cli.commands.retrieval import resolve_scope
+            scope = resolve_scope(file_config, user_id=user_id, agent_id=agent_id, run_id=run_id)
+
             # Initialize
             knowledge = Knowledge(config=knowledge_config, verbose=verbose)
-            
+
             # Determine retrieval strategy
             retrieval_strategy = RetrievalStrategy.HYBRID if hybrid else RetrievalStrategy.BASIC
             
@@ -245,9 +251,9 @@ def rag_query(
                 strategy_str = "hybrid (dense + BM25)" if hybrid else "dense"
                 rerank_str = " with reranking" if rerank else ""
                 console.print(f"[dim]Querying collection '{collection}' using {strategy_str}{rerank_str}, top_k={top_k}...[/dim]")
-            
-            result = rag.query(question)
-            
+
+            result = rag.query(question, **scope)
+
             # Display answer
             console.print(Panel(
                 Markdown(result.answer),

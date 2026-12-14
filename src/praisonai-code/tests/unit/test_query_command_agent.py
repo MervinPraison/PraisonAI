@@ -52,6 +52,14 @@ def _install_stub_praisonaiagents(monkeypatch, *, agent_accepts=("name", "instru
         def __init__(self, *args, **kwargs):
             pass
 
+        def add(self, source, **kwargs):
+            captured["add_kwargs"] = kwargs
+            return {"results": ["id-1"]}
+
+        def search(self, query, **kwargs):
+            captured["search_kwargs"] = kwargs
+            return []
+
     class _StubAgent:
         def __init__(self, **kwargs):
             for key in kwargs:
@@ -65,6 +73,7 @@ def _install_stub_praisonaiagents(monkeypatch, *, agent_accepts=("name", "instru
 
         def query(self, question, **kwargs):
             captured["question"] = question
+            captured["query_kwargs"] = kwargs
             return _StubResult()
 
     pkg = types.ModuleType("praisonaiagents")
@@ -110,6 +119,57 @@ def test_query_command_maps_verbose_to_output_when_needed(monkeypatch):
     result = runner.invoke(_load_app(), ["query", "What capital?", "-c", "fixture", "-v"])
     assert result.exit_code == 0, result.output
     assert "unexpected keyword" not in result.output
+
+
+def test_query_command_passes_scope_flags(monkeypatch):
+    # Issue #7635: query must replay the scope used at index time.
+    captured = _install_stub_praisonaiagents(monkeypatch)
+    result = runner.invoke(
+        _load_app(), ["query", "Q?", "-c", "fixture", "-u", "tenant-a", "-r", "run-1"]
+    )
+    assert result.exit_code == 0, result.output
+    assert captured["query_kwargs"] == {"user_id": "tenant-a", "run_id": "run-1"}
+
+
+def test_query_command_reads_scope_from_config_and_flag_wins(monkeypatch, tmp_path):
+    captured = _install_stub_praisonaiagents(monkeypatch)
+    cfg = tmp_path / "knowledge.yaml"
+    cfg.write_text("user_id: yaml-user\nagent_id: yaml-agent\n")
+    result = runner.invoke(
+        _load_app(), ["query", "Q?", "-c", "fixture", "-f", str(cfg), "-u", "cli-user"]
+    )
+    assert result.exit_code == 0, result.output
+    assert captured["query_kwargs"] == {"user_id": "cli-user", "agent_id": "yaml-agent"}
+
+
+def test_query_command_without_scope_passes_none(monkeypatch):
+    # No scope is invented: an unscoped call stays unscoped.
+    captured = _install_stub_praisonaiagents(monkeypatch)
+    result = runner.invoke(_load_app(), ["query", "Q?", "-c", "fixture"])
+    assert result.exit_code == 0, result.output
+    assert captured["query_kwargs"] == {}
+
+
+def test_index_and_search_pass_scope(monkeypatch, tmp_path):
+    captured = _install_stub_praisonaiagents(monkeypatch)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    doc = tmp_path / "doc.txt"
+    doc.write_text("Ward 4 wait averaged 47 minutes.")
+    result = runner.invoke(_load_app(), ["index", str(doc), "-c", "fixture", "-u", "tenant-a"])
+    assert result.exit_code == 0, result.output
+    assert captured["add_kwargs"] == {"user_id": "tenant-a"}
+
+    result = runner.invoke(_load_app(), ["search", "Ward 4", "-c", "fixture", "-u", "tenant-a"])
+    assert result.exit_code == 0, result.output
+    assert captured["search_kwargs"] == {"user_id": "tenant-a"}
+
+
+def test_resolve_scope_ignores_non_dict_config():
+    from praisonai_code.cli.commands.retrieval import resolve_scope
+
+    assert resolve_scope(None, user_id=None) == {}
+    assert resolve_scope(["x"], agent_id="a") == {"agent_id": "a"}
 
 
 if __name__ == "__main__":
