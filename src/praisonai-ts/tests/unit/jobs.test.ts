@@ -115,6 +115,36 @@ describe('JobsClient', () => {
 describe('jobs remote CLI', () => {
   afterEach(() => jest.restoreAllMocks());
 
+  it.each([
+    { args: ['submit'], message: 'A prompt is required' },
+    { args: ['status'], message: 'A job ID is required' },
+    { args: ['result'], message: 'A job ID is required' },
+    { args: ['cancel'], message: 'A job ID is required' },
+    { args: ['unknown'], message: 'Unknown remote jobs command: unknown' },
+    { args: ['list', '--page', '0'], message: '--page must be a positive integer' },
+    { args: ['list', '--page-size', '101'], message: '--page-size must be an integer from 1 to 100' },
+    { args: ['list', '--page'], message: '--page requires a value' },
+  ])('reports invalid remote jobs arguments for $args', async ({ args, message }) => {
+    const fetch = jest.spyOn(globalThis, 'fetch').mockImplementation(async () => json(status));
+    const log = jest.spyOn(console, 'log').mockImplementation(() => {});
+    const error = jest.spyOn(console, 'error').mockImplementation(() => {});
+    const exited = new Error('CLI exited');
+    const exit = jest.spyOn(process, 'exit').mockImplementation(() => { throw exited; });
+    const argv = ['jobs', 'remote', ...args, '--server-url', 'https://example.test'];
+
+    await expect(executeCommand(parseArgs(argv))).rejects.toBe(exited);
+    expect(exit).toHaveBeenLastCalledWith(2);
+    expect(error).toHaveBeenCalledWith(`Error: ${message}`);
+
+    await expect(executeCommand(parseArgs([...argv, '--json']))).rejects.toBe(exited);
+    expect(exit).toHaveBeenLastCalledWith(2);
+    expect(JSON.parse(log.mock.calls.at(-1)![0])).toMatchObject({
+      success: false,
+      error: { code: 'INVALID_ARGUMENTS', message },
+    });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it('sends the full prompt, idempotency header, filters and pagination over HTTP', async () => {
     const requests: { url: string | undefined; headers: IncomingHttpHeaders; body: string }[] = [];
     const server = createServer(async (request, response) => {

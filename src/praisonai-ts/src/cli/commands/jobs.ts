@@ -4,7 +4,9 @@
  */
 
 import { JobQueue, createJobQueue, createFileJobStorage } from '../features/background-jobs';
+import { createError, ERROR_CODES } from '../output/errors';
 import { printPlainHelp } from '../output/help';
+import { EXIT_CODES } from '../spec/cli-spec';
 import { JobsClient, type JobRunStatus } from '../../jobs';
 
 let globalQueue: JobQueue | null = null;
@@ -77,10 +79,14 @@ const remoteHelp = {
   }
 };
 
+function invalidRemoteArgs(message: string) {
+  return createError(ERROR_CODES.INVALID_ARGS, message, EXIT_CODES.INVALID_ARGUMENTS);
+}
+
 function remoteStringOption(options: Record<string, unknown>, name: string): string | undefined {
   const value = options[name];
   if (value === undefined) return undefined;
-  if (typeof value !== 'string' || !value.trim()) throw new Error(`--${name} requires a value`);
+  if (typeof value !== 'string' || !value.trim()) throw invalidRemoteArgs(`--${name} requires a value`);
   return value;
 }
 
@@ -90,7 +96,7 @@ function remotePageOption(options: Record<string, unknown>, name: string, max?: 
   const number = Number(value);
   if (!/^\d+$/.test(value) || !Number.isSafeInteger(number) || number < 1 || (max !== undefined && number > max)) {
     const range = max === undefined ? 'a positive integer' : `an integer from 1 to ${max}`;
-    throw new Error(`--${name} must be ${range}`);
+    throw invalidRemoteArgs(`--${name} must be ${range}`);
   }
   return number;
 }
@@ -121,16 +127,16 @@ async function handleRemote(args: string[], options: Record<string, unknown>, is
   }
   if (action === 'submit') {
     const prompt = positionals.join(' ');
-    if (!prompt.trim()) throw new Error('A prompt is required');
+    if (!prompt.trim()) throw invalidRemoteArgs('A prompt is required');
     const idempotencyKey = remoteStringOption(options, 'idempotency-key');
     print(await jobs.submit({ prompt }, { idempotencyKey }));
     return;
   }
   if (action !== 'status' && action !== 'result' && action !== 'cancel') {
-    throw new Error(`Unknown remote jobs command: ${action}`);
+    throw invalidRemoteArgs(`Unknown remote jobs command: ${action}`);
   }
   const [jobId] = positionals;
-  if (!jobId) throw new Error('A job ID is required');
+  if (!jobId) throw invalidRemoteArgs('A job ID is required');
 
   if (action === 'status') print(await jobs.getStatus(jobId));
   else if (action === 'result') print(await jobs.getResult(jobId));
