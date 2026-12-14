@@ -164,7 +164,8 @@ async def test_media_serializer_receives_original_bytes(monkeypatch, mode, when)
 @pytest.mark.asyncio
 @pytest.mark.parametrize('mode', ['async', 'stream'])
 @pytest.mark.parametrize('encoding', ['utf8', 'hex', 'base64'])
-async def test_media_encoding_is_independent_of_model_bytes(monkeypatch, mode, encoding):
+@pytest.mark.parametrize('custom', [False, True])
+async def test_media_encoding_is_independent_of_model_bytes(monkeypatch, mode, encoding, custom):
     import hashlib
 
     class Report(BaseModel):
@@ -172,16 +173,23 @@ async def test_media_encoding_is_independent_of_model_bytes(monkeypatch, mode, e
         label: bytes
         content: list
 
+    class CustomReport(Report):
         @field_serializer('content', when_used='json')
         def serialize_content(self, content):
             image = content[0]
-            return [image, {'checksum': hashlib.sha256(image['data']).hexdigest()}]
+            return [image, {'checksum': hashlib.sha256(image['data']).hexdigest(), 'finding': b'critical'},
+                    {'type': 'text', 'text': b'critical'}]
 
     data = b'\xff\x00'
-    report = Report(label=b'abc', content=[{'type': 'image', 'data': data}])
+    content = [{'type': 'image', 'data': data}]
+    if not custom:
+        content.extend([{'checksum': hashlib.sha256(data).hexdigest(), 'finding': b'critical'},
+                        {'type': 'text', 'text': b'critical'}])
+    report = (CustomReport if custom else Report)(label=b'abc', content=content)
+    text = {'utf8': 'critical', 'hex': '637269746963616c', 'base64': 'Y3JpdGljYWw='}[encoding]
     expected = {'label': {'utf8': 'abc', 'hex': '616263', 'base64': 'YWJj'}[encoding],
-                'content': [{'checksum': hashlib.sha256(data).hexdigest()}]}
-    messages = await assert_tool_result(monkeypatch, mode, report, json.dumps(expected))
+                'content': [{'checksum': hashlib.sha256(data).hexdigest(), 'finding': text}]}
+    messages = await assert_tool_result(monkeypatch, mode, report, json.dumps(expected) + '\n' + text)
     images = [p['image_url']['url'] for m in messages if isinstance(m['content'], list)
               for p in m['content'] if p['type'] == 'image_url']
     assert images == ['data:image/png;base64,/wA=']

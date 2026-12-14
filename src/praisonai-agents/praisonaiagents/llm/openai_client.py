@@ -160,7 +160,8 @@ def _encode_structured_tool_result(value: Any, *, media: bool = False) -> Any:
         raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
     content = getattr(value, "content", None) if media else None
     if isinstance(value, BaseModel):
-        if not isinstance(content, list) or not any(_is_binary_image(p) for p in content):
+        if ("content" not in type(value).model_fields or not isinstance(content, list)
+                or not any(_is_binary_image(p) for p in content)):
             return value.model_dump(mode="json")
         return _dump_media_model(value)
     result = {field.name: getattr(value, field.name) for field in fields(value)
@@ -171,29 +172,38 @@ def _encode_structured_tool_result(value: Any, *, media: bool = False) -> Any:
 
 
 def _dump_media_model(value: BaseModel) -> Any:
-    # Run the inherited JSON serializers on the original instance. Only the
-    # content field needs a byte codec compatible with the media formatter.
-    class BinaryContent(type(value), ser_json_bytes="base64"):
-        pass
+    from pydantic_core import core_schema
 
-    result = value.model_dump(mode="json", exclude={"content"})
-    media = BinaryContent.__pydantic_serializer__.to_python(
-        value, mode="json", include={"content"}
-    )
-    if not isinstance(media, dict) or not isinstance(result, dict):
-        return media
-    result.update(media)
-    parts = result.get("content")
-    if isinstance(parts, list):
-        for part in parts:
-            if not isinstance(part, dict) or part.get("type") != "image":
-                continue
-            data = part.get("data")
-            # Pydantic emits URL-safe base64. Standard base64 already supplied
-            # by a tool needs no encoding, and data URIs carry their own prefix.
-            if isinstance(data, str) and not data.startswith("data:"):
-                part["data"] = data.replace("-", "+").replace("_", "/")
-    return result
+    def encode_images(parts):
+        if isinstance(parts, list):
+            return [_json_media_part(part) for part in parts]
+        return parts
+
+    # Adapt only the content field on a derived schema. Keep the original
+    # model's JSON codec for text, metadata and all other fields.
+    class MediaResult(type(value)):
+        @classmethod
+        def __get_pydantic_core_schema__(cls, source, handler):
+            schema = handler(source)
+            model = schema["schema"]
+            while "schema" in model and model["type"] != "model-fields":
+                model = model["schema"]
+            field = model["fields"]["content"]["schema"]
+            serializer = field.get("serialization", {})
+            original = serializer.get("function")
+            if original is not None:
+                # Custom serializers see the raw bytes and choose the final order.
+                def serialize(*args):
+                    return encode_images(original(*args))
+
+                field["serialization"] = {**serializer, "function": serialize}
+            else:
+                field["serialization"] = core_schema.wrap_serializer_function_ser_schema(
+                    lambda parts, render: render(encode_images(parts)), when_used="json"
+                )
+            return schema
+
+    return MediaResult.__pydantic_serializer__.to_python(value, mode="json")
 
 
 def _is_binary_image(part):
