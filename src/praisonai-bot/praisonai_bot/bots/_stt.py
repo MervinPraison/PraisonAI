@@ -134,7 +134,7 @@ _STT_MODELS_BY_KEY = (
     ("GROQ_API_KEY", "groq/whisper-large-v3"),
 )
 
-# Degraded-owner identity surfaced by ``gateway status``/``doctor``/``health()``.
+# Degraded-owner identity surfaced by ``gateway status --json``.
 _STT_OWNER = ("capability", "stt")
 
 
@@ -180,7 +180,7 @@ def _mark_stt_degraded(reason: str) -> None:
                 reason=reason,
                 retry_hint=(
                     "set OPENAI_API_KEY or GROQ_API_KEY (or stt.model), "
-                    "then run: praisonai gateway doctor"
+                    "then run: praisonai gateway status --json"
                 ),
             )
         )
@@ -214,7 +214,7 @@ def transcribe_media_path(
 
     When no model is configured and no provider credential is present, the call
     is skipped and an ``stt`` degraded capability is recorded so the gap shows
-    up in ``gateway status``/``doctor`` instead of only as a placeholder.
+    up in ``gateway status --json`` instead of only as a placeholder.
     """
     if not audio_path:
         return None
@@ -226,7 +226,6 @@ def transcribe_media_path(
         )
         _mark_stt_degraded("no speech-to-text provider credential configured")
         return None
-    model = resolved
     try:
         from praisonai_bot.tools.audio import stt_tool
     except Exception as e:  # pragma: no cover — optional heavy deps
@@ -234,13 +233,14 @@ def transcribe_media_path(
         return None
 
     try:
-        result = stt_tool(audio_path, language=language, model=model)
+        result = stt_tool(audio_path, language=language, model=resolved)
     except Exception as e:
         logger.error("Audio transcription error: %s", e)
         return None
 
     if result.get("success"):
-        _clear_stt_degraded()
+        if not model:
+            _clear_stt_degraded()
         text = (result.get("text") or "").strip()
         if text:
             logger.info("Transcribed voice message: %s...", text[:50])

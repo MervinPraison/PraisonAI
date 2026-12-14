@@ -50,7 +50,7 @@ def test_no_provider_skips_call_and_records_degraded(tmp_path, monkeypatch):
     assert transcribe_media_path(str(audio)) is None
     owners = _stt_owner()
     assert len(owners) == 1
-    assert "gateway doctor" in owners[0].retry_hint
+    assert "gateway status --json" in owners[0].retry_hint
 
 
 def test_success_uses_detected_model_and_clears_degraded(tmp_path, monkeypatch):
@@ -72,3 +72,17 @@ def test_success_uses_detected_model_and_clears_degraded(tmp_path, monkeypatch):
     assert transcribe_media_path(str(audio)) == "call me back"
     assert seen["model"] == "groq/whisper-large-v3"
     assert not _stt_owner()
+
+
+def test_explicit_model_keeps_default_provider_warning(tmp_path, monkeypatch):
+    audio = tmp_path / "v.ogg"
+    audio.write_bytes(b"OggS")
+    assert transcribe_media_path(str(audio)) is None
+
+    import praisonai_bot.tools.audio as audio_mod
+
+    monkeypatch.setattr(audio_mod, "stt_tool", lambda *a, **kw: {
+        "success": True, "text": "call me back",
+    })
+    assert transcribe_media_path(str(audio), model="custom/transcribe") == "call me back"
+    assert _stt_owner()
