@@ -240,6 +240,7 @@ class RunRecord:
         duration: Wall-clock seconds for execution.
         delivered: Whether result was delivered to a channel bot.
         timestamp: Epoch timestamp of execution.
+        delivery_handoff_id: Optional reference to an asynchronous delivery.
     """
 
     job_id: str
@@ -250,9 +251,10 @@ class RunRecord:
     duration: float = 0.0
     delivered: bool = False
     timestamp: float = field(default_factory=time.time)
+    delivery_handoff_id: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        record = {
             "job_id": self.job_id,
             "job_name": self.job_name,
             "status": self.status,
@@ -262,6 +264,9 @@ class RunRecord:
             "delivered": self.delivered,
             "timestamp": self.timestamp,
         }
+        if self.delivery_handoff_id is not None:
+            record["delivery_handoff_id"] = self.delivery_handoff_id
+        return record
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "RunRecord":
@@ -274,6 +279,7 @@ class RunRecord:
             duration=d.get("duration", 0.0),
             delivered=d.get("delivered", False),
             timestamp=d.get("timestamp", time.time()),
+            delivery_handoff_id=d.get("delivery_handoff_id"),
         )
 
 

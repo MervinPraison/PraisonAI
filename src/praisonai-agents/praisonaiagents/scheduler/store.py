@@ -89,6 +89,29 @@ class _ScheduleStoreQueries:
             job._lease_owner = None
             self._save()
 
+    def _log_history_record(self, record: RunRecord) -> None:
+        """Merge history writers without replacing the cached schedule state."""
+        with self._lock, self._file_lock():
+            # Reload under the cross-process lock so concurrent writers (e.g.
+            # the scheduler daemon and a CLI process) don't drop each other's
+            # records (last-writer-wins). Records whose earlier save failed are
+            # carried forward so they are retried, not discarded.
+            pending = ([record] + self._unsaved)[:self._max_history]
+            on_disk = self._read_history()
+            if on_disk is None:
+                # Unreadable history: never overwrite saved records with a
+                # partial view. Keep the new record in memory for a retry.
+                self._history = ([record] + self._history)[:self._max_history]
+                self._unsaved = pending
+                return
+            # Retried records may be older than ones other processes wrote
+            # since; sort so history stays newest-first before trimming.
+            merged = sorted(
+                pending + on_disk, key=lambda r: r.timestamp, reverse=True
+            )
+            self._history = merged[:self._max_history]
+            self._unsaved = [] if self._save_history() else pending
+
     def get_history(
         self,
         job_id: Optional[str] = None,
@@ -334,6 +357,8 @@ class FileScheduleStore(_ScheduleStoreQueries):
         duration: float = 0.0,
         delivered: bool = False,
         job_name: str = "",
+        *,
+        delivery_handoff_id: Optional[str] = None,
     ) -> None:
         """Log an execution run for a job."""
         record = RunRecord(
@@ -345,27 +370,9 @@ class FileScheduleStore(_ScheduleStoreQueries):
             duration=duration,
             delivered=delivered,
             timestamp=time.time(),
+            delivery_handoff_id=delivery_handoff_id,
         )
-        with self._lock, self._file_lock():
-            # Reload under the cross-process lock so concurrent writers (e.g.
-            # the scheduler daemon and a CLI process) don't drop each other's
-            # records (last-writer-wins). Records whose earlier save failed are
-            # carried forward so they are retried, not discarded.
-            pending = ([record] + self._unsaved)[:self._max_history]
-            on_disk = self._read_history()
-            if on_disk is None:
-                # Unreadable history: never overwrite saved records with a
-                # partial view. Keep the new record in memory for a retry.
-                self._history = ([record] + self._history)[:self._max_history]
-                self._unsaved = pending
-                return
-            # Retried records may be older than ones other processes wrote
-            # since; sort so history stays newest-first before trimming.
-            merged = sorted(
-                pending + on_disk, key=lambda r: r.timestamp, reverse=True
-            )
-            self._history = merged[:self._max_history]
-            self._unsaved = [] if self._save_history() else pending
+        self._log_history_record(record)
 
     # ── cross-process lock ────────────────────────────────────────────
 

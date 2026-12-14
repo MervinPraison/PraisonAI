@@ -53,13 +53,14 @@ class ConfigYamlScheduleStore(_ScheduleStoreQueries):
         # persisted under the ``job_state`` key alongside ``schedules``.
         self._job_state: Dict[str, Dict] = {}
         self._history: List[RunRecord] = []
+        self._unsaved: List[RunRecord] = []
         # In-memory record of leases we currently hold, so ``complete`` can
         # release them. Cross-process leases live in the persisted job
         # (``lease_until`` / ``lease_owner``) which is the source of truth.
         self._held_leases: Dict[str, str] = {}
         self._default_timezone: Optional[str] = None
         self._load()
-        self._load_history()
+        self._history = self._read_history() or []
 
     # ── public API ───────────────────────────────────────────────────
 
@@ -338,6 +339,8 @@ class ConfigYamlScheduleStore(_ScheduleStoreQueries):
         duration: float = 0.0,
         delivered: bool = False,
         job_name: str = "",
+        *,
+        delivery_handoff_id: Optional[str] = None,
     ) -> None:
         """Log an execution run for a job."""
         record = RunRecord(
@@ -349,13 +352,9 @@ class ConfigYamlScheduleStore(_ScheduleStoreQueries):
             duration=duration,
             delivered=delivered,
             timestamp=time.time(),
+            delivery_handoff_id=delivery_handoff_id,
         )
-        with self._lock:
-            self._history.insert(0, record)
-            # Prune to max_history
-            if len(self._history) > self._max_history:
-                self._history = self._history[:self._max_history]
-            self._save_history()
+        self._log_history_record(record)
 
     # ── per-job state (JobStateStoreProtocol) ─────────────────────────
 
@@ -489,34 +488,37 @@ class ConfigYamlScheduleStore(_ScheduleStoreQueries):
             logger.warning("Failed to save schedules to %s: %s", self._path, e)
             return False
 
-    def _load_history(self) -> None:
-        """Load execution history from run_history.yaml."""
-        if not os.path.exists(self._history_path):
-            return
+    def _read_history(self) -> Optional[List[RunRecord]]:
+        """Read the current history. An unreadable file must never be overwritten."""
         try:
             import yaml
-            with open(self._history_path, "r") as f:
-                data = yaml.safe_load(f) or []
-            if isinstance(data, list):
-                for d in data:
-                    if isinstance(d, dict):
-                        record = RunRecord.from_dict(d)
-                        self._history.append(record)
+            with open(self._history_path, "r", encoding="utf-8") as f:
+                data = yaml.safe_load(f)
+            if data is None:
+                return []
+            if not isinstance(data, list):
+                return None
+            return [RunRecord.from_dict(item) for item in data]
+        except FileNotFoundError:
+            return []
         except Exception as e:
             logger.warning("Failed to load history from %s: %s", self._history_path, e)
+            return None
 
-    def _save_history(self) -> None:
+    def _save_history(self) -> bool:
         """Save execution history to run_history.yaml."""
         try:
             import yaml
             os.makedirs(os.path.dirname(self._history_path), exist_ok=True)
             data = [r.to_dict() for r in self._history]
             tmp = self._history_path + ".tmp"
-            with open(tmp, "w") as f:
+            with open(tmp, "w", encoding="utf-8") as f:
                 yaml.dump(data, f, default_flow_style=False, sort_keys=False)
             os.replace(tmp, self._history_path)
+            return True
         except Exception as e:
             logger.warning("Failed to save history to %s: %s", self._history_path, e)
+            return False
 
     # ── migration ────────────────────────────────────────────────────
 

@@ -14,6 +14,7 @@ from pathlib import Path
 import sqlite3
 
 from praisonaiagents.scheduler.models import DeliveryTarget
+from praisonaiagents.utils.atomic_io import atomic_write_json
 
 
 @dataclass(frozen=True)
@@ -27,6 +28,30 @@ class ScheduledDelivery:
 class ScheduledDeliveryHandoff:
     def __init__(self, state_dir: Path):
         self.path = state_dir / "scheduled-delivery" / "handoff.sqlite"
+        self._channels_path = self.path.with_suffix(".channels.json")
+
+    @staticmethod
+    def _gateway_identity(lock_info: dict) -> list:
+        return [lock_info.get(key) for key in ("pid", "create_time", "timestamp")]
+
+    def publish_channels(self, lock_info: dict, channels: tuple[str, ...]) -> None:
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        atomic_write_json(str(self._channels_path), {
+            "gateway": self._gateway_identity(lock_info),
+            "channels": list(channels),
+        })
+
+    def gateway_owns(self, lock_info: dict | None, channel: str) -> bool:
+        if not lock_info or not lock_info.get("is_running"):
+            return False
+        try:
+            snapshot = json.loads(self._channels_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        if not isinstance(snapshot, dict) or snapshot.get("gateway") != self._gateway_identity(lock_info):
+            return False
+        channels = snapshot.get("channels")
+        return isinstance(channels, list) and channel.lower() in channels
 
     @contextmanager
     def _db(self):
@@ -59,13 +84,16 @@ class ScheduledDeliveryHandoff:
             return conn.execute("SELECT status FROM handoff WHERE key = ?", (key,)).fetchone()[0]
 
     def status(self, key: str) -> str | None:
-        if not self.path.is_file():
-            return None
+        return self.statuses((key,)).get(key)
+
+    def statuses(self, keys: tuple[str, ...]) -> dict[str, str]:
+        if not keys or not self.path.is_file():
+            return {}
+        placeholders = ", ".join("?" for _ in keys)
         with self._db() as conn:
-            row = conn.execute(
-                "SELECT status FROM handoff WHERE key = ?", (key,),
-            ).fetchone()
-        return row[0] if row else None
+            return dict(conn.execute(
+                f"SELECT key, status FROM handoff WHERE key IN ({placeholders})", keys,
+            ))
 
     def recover_claims(self) -> int:
         with self._db() as conn:

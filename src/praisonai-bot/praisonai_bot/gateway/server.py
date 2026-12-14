@@ -8589,9 +8589,19 @@ class WebSocketGateway:
         from ..scheduler._delivery_handoff import ScheduledDeliveryHandoff
 
         handoff = ScheduledDeliveryHandoff(resolve_state_dir())
+        lock_info = self._state_lock.get_lock_info() if self._state_lock is not None else None
+        published = None
         recovered = False
         while True:
             try:
+                # Advertise ownership even while an adapter is connecting.
+                # Claiming its work still waits for the adapter to be ready.
+                owned = () if self._draining else tuple(sorted(
+                    name.lower() for name in self._channel_bots
+                ))
+                if lock_info and owned != published:
+                    await self._scheduled_delivery_write(handoff.publish_channels, lock_info, owned)
+                    published = owned
                 if not self._draining and handoff.path.is_file():
                     if not recovered:
                         abandoned = await self._scheduled_delivery_write(handoff.recover_claims)
@@ -8605,10 +8615,21 @@ class WebSocketGateway:
 
     async def _cancel_scheduled_delivery_handoff(self) -> None:
         task = self._scheduled_delivery_task
+        lock = self._state_lock
+        lock_info = lock.get_lock_info() if lock is not None else None
         if task is not None:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
             self._scheduled_delivery_task = None
+        if lock_info is not None and self._state_lock is lock:
+            from .port_utils import resolve_state_dir
+            from ..scheduler._delivery_handoff import ScheduledDeliveryHandoff
+
+            handoff = ScheduledDeliveryHandoff(resolve_state_dir())
+            try:
+                await self._scheduled_delivery_write(handoff.publish_channels, lock_info, ())
+            except Exception:
+                logger.exception("Could not withdraw scheduled delivery channels")
 
     @staticmethod
     async def _scheduled_delivery_write(operation, *args):
@@ -8684,14 +8705,17 @@ class WebSocketGateway:
             if router is None:
                 return False
             from dataclasses import replace
+            from ..bots._resilience import _outbox_managed_send
             from ..bots.delivery import SessionSource
 
             if not channel_id:
                 try:
-                    channel, channel_id, thread_id = router.resolve(channel)
+                    channel, channel_id, resolved_thread = router.resolve(channel)
                 except ValueError as exc:
                     logger.warning("Could not resolve scheduled delivery target: %s", exc)
                     return False
+                if thread_id is None:
+                    thread_id = resolved_thread
                 delivery = replace(
                     delivery, channel=channel, channel_id=channel_id, thread_id=thread_id,
                 )
@@ -8700,10 +8724,14 @@ class WebSocketGateway:
             origin = SessionSource(
                 platform=channel.lower(), channel_id=channel_id, thread_id=thread_id,
             )
-            delivered = await router.deliver(
-                "origin", text, origin=origin, category="agent_finished",
-                identity=session_id, idempotency_key=f"handoff:{handoff_id}",
-            )
+            token = _outbox_managed_send.set(True)
+            try:
+                delivered = await router.deliver(
+                    "origin", text, origin=origin, category="agent_finished",
+                    identity=session_id, idempotency_key=f"handoff:{handoff_id}",
+                )
+            finally:
+                _outbox_managed_send.reset(token)
             if delivered:
                 self._seed_continuable_session(delivery, text, authored_by)
             return delivered

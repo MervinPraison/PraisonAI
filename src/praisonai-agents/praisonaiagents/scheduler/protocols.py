@@ -316,6 +316,8 @@ class ScheduleStoreProtocol(Protocol):
         duration: float = 0.0,
         delivered: bool = False,
         job_name: str = "",
+        *,
+        delivery_handoff_id: Optional[str] = None,
     ) -> None:
         """Log an execution run for a job.
 

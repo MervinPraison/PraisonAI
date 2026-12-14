@@ -99,6 +99,12 @@ class JobResult:
     delivery_error: Optional[str] = None
     audit_path: Optional[str] = None
     delivery_queued: bool = False
+    delivery_handoff_id: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class _QueuedDelivery:
+    key: str
 
 
 @dataclass
@@ -133,8 +139,9 @@ class ScheduledAgentExecutor:
             Called after successful execution when the job has a
             delivery target.  Typically routes to a channel bot's
             ``send_message()``.  When it is ``None`` (``praisonai schedule
-            tick`` run out of process), delivery is queued for the gateway.
-            If no gateway is running, an available standalone sender is used.
+            tick`` run out of process), delivery is queued for the gateway
+            that owns the target channel. An available standalone sender handles
+            channels the gateway does not own.
         on_success: Optional callback ``(job, result) -> None``.
         on_failure: Optional callback ``(job, error) -> None``.
         run_policy: Optional :class:`~praisonai.scheduler.run_policy.RunPolicy`
@@ -315,13 +322,7 @@ class ScheduledAgentExecutor:
                 "model-free action is allowed. Remove one and re-save."
             )
             duration = time.time() - started
-            self._runner.mark_run(job, status="failed", error=err, duration=duration)
-            if self._on_failure:
-                self._on_failure(job, err)
-            result = JobResult(job=job, status="failed", error=err, duration=duration)
-            await asyncio.to_thread(self._audit_output, job, result)
-            await self._maybe_deliver_failure(job, result)
-            return result
+            return await self._finish_failed_run(job, err, duration)
         if command:
             return await self._execute_command(job, command, started)
 
@@ -563,17 +564,7 @@ class ScheduledAgentExecutor:
                     "Job '%s' blocked by run policy: %s", job.id, scan.reason,
                 )
                 duration = time.time() - started
-                self._runner.mark_run(
-                    job, status="failed", error=err, duration=duration,
-                )
-                if self._on_failure:
-                    self._on_failure(job, err)
-                result = JobResult(
-                    job=job, status="failed", error=err, duration=duration,
-                )
-                await asyncio.to_thread(self._audit_output, job, result)
-                await self._maybe_deliver_failure(job, result)
-                return result
+                return await self._finish_failed_run(job, err, duration)
 
         # Execute via agent.chat() in a thread (sync-safe)
         # Wire session_target: "main" preserves context, "isolated" is fresh
@@ -641,18 +632,7 @@ class ScheduledAgentExecutor:
             # every tick against a benched provider. ``e`` (not ``err``) is
             # passed so the classifier can read the response headers.
             held_until = self._maybe_hold_on_rate_limit(job, e)
-            self._runner.mark_run(job, status="failed", error=err, duration=duration)
-            if self._on_failure:
-                self._on_failure(job, err)
-            failed = JobResult(
-                job=job, status="failed", error=err, duration=duration,
-            )
-            await asyncio.to_thread(self._audit_output, job, failed)
-            if held_until is not None:
-                await self._maybe_deliver_hold(job, failed, held_until)
-            else:
-                await self._maybe_deliver_failure(job, failed)
-            return failed
+            return await self._finish_failed_run(job, err, duration, held_until=held_until)
         finally:
             if _restore_tools is not None:
                 _restore_tools()
@@ -700,7 +680,7 @@ class ScheduledAgentExecutor:
 
         # Deliver to channel bot if delivery target exists
         delivered = False
-        delivery_queued = False
+        queued_delivery = None
         delivery_error: Optional[str] = None
         delivery = getattr(job, "delivery", None)
         if silent:
@@ -710,13 +690,14 @@ class ScheduledAgentExecutor:
         elif delivery and self._can_deliver(delivery):
             try:
                 outcome = await self._dispatch_delivery(delivery, result_str, job=job)
-                delivered, delivery_queued = outcome is True, outcome is None
+                delivered = outcome is True
+                queued_delivery = outcome if isinstance(outcome, _QueuedDelivery) else None
                 if delivered:
                     logger.info(
                         "Delivered job '%s' result to %s:%s",
                         job.id, delivery.channel, delivery.channel_id,
                     )
-                elif not delivery_queued:
+                elif queued_delivery is None:
                     delivery_error = (
                         f"delivery to {delivery.channel}:{delivery.channel_id} "
                         "did not complete"
@@ -735,8 +716,8 @@ class ScheduledAgentExecutor:
         # Log history with execution results.  last_status is the *execution*
         # status (succeeded) recorded separately from any delivery error, so a
         # job that ran but failed to deliver is auditable.
-        self._runner.mark_run(
-            job,
+        self._mark_run_with_delivery(
+            job, queued_delivery,
             status="succeeded",
             result=result_str,
             duration=duration,
@@ -748,8 +729,44 @@ class ScheduledAgentExecutor:
 
         job_result.delivered = delivered
         job_result.delivery_error = delivery_error
-        job_result.delivery_queued = delivery_queued
+        job_result.delivery_queued = queued_delivery is not None
         return job_result
+
+    def _mark_run_with_delivery(
+        self, job: "ScheduleJob", queued: Optional[_QueuedDelivery], **kwargs: Any,
+    ) -> None:
+        mark_run = self._runner.mark_run
+        if queued is not None:
+            try:
+                params = inspect.signature(mark_run).parameters
+            except (TypeError, ValueError):
+                params = {}
+            if "delivery_handoff_id" in params or any(
+                param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+            ):
+                kwargs["delivery_handoff_id"] = queued.key
+        mark_run(job, **kwargs)
+
+    async def _finish_failed_run(
+        self, job: "ScheduleJob", error: str, duration: float, *,
+        held_until: Optional[float] = None,
+    ) -> JobResult:
+        result = JobResult(job=job, status="failed", error=error, duration=duration)
+        try:
+            await asyncio.to_thread(self._audit_output, job, result)
+            if held_until is None:
+                await self._maybe_deliver_failure(job, result)
+            else:
+                await self._maybe_deliver_hold(job, result, held_until)
+        finally:
+            queued = _QueuedDelivery(result.delivery_handoff_id) if result.delivery_handoff_id else None
+            self._mark_run_with_delivery(
+                job, queued, status="failed", error=error, duration=duration,
+                delivered=result.delivered,
+            )
+            if self._on_failure:
+                self._on_failure(job, error)
+        return result
 
     # ── command-action helpers ───────────────────────────────────────
 
@@ -836,13 +853,7 @@ class ScheduledAgentExecutor:
                     "Backend job '%s' blocked by run policy: %s", job.id, scan.reason,
                 )
                 duration = time.time() - started
-                self._runner.mark_run(job, status="failed", error=err, duration=duration)
-                if self._on_failure:
-                    self._on_failure(job, err)
-                result = JobResult(job=job, status="failed", error=err, duration=duration)
-                await asyncio.to_thread(self._audit_output, job, result)
-                await self._maybe_deliver_failure(job, result)
-                return result
+                return await self._finish_failed_run(job, err, duration)
 
         try:
             from praisonai_bot._code_bridge import import_code_module
@@ -857,13 +868,7 @@ class ScheduledAgentExecutor:
             )
             logger.warning("Job '%s' %s", job.id, err)
             duration = time.time() - started
-            self._runner.mark_run(job, status="failed", error=err, duration=duration)
-            if self._on_failure:
-                self._on_failure(job, err)
-            result = JobResult(job=job, status="failed", error=err, duration=duration)
-            await asyncio.to_thread(self._audit_output, job, result)
-            await self._maybe_deliver_failure(job, result)
-            return result
+            return await self._finish_failed_run(job, err, duration)
 
         try:
             from praisonaiagents.cli_backend.protocols import CliSessionBinding
@@ -896,24 +901,12 @@ class ScheduledAgentExecutor:
             err = f"backend turn timed out after {timeout_s + 30.0:.0f}s"
             logger.warning("Job '%s' %s", job.id, err)
             duration = time.time() - started
-            self._runner.mark_run(job, status="failed", error=err, duration=duration)
-            if self._on_failure:
-                self._on_failure(job, err)
-            result = JobResult(job=job, status="failed", error=err, duration=duration)
-            await asyncio.to_thread(self._audit_output, job, result)
-            await self._maybe_deliver_failure(job, result)
-            return result
+            return await self._finish_failed_run(job, err, duration)
         except Exception as e:
             err = f"backend turn failed to launch: {e}"
             logger.warning("Job '%s' %s", job.id, err)
             duration = time.time() - started
-            self._runner.mark_run(job, status="failed", error=err, duration=duration)
-            if self._on_failure:
-                self._on_failure(job, err)
-            result = JobResult(job=job, status="failed", error=err, duration=duration)
-            await asyncio.to_thread(self._audit_output, job, result)
-            await self._maybe_deliver_failure(job, result)
-            return result
+            return await self._finish_failed_run(job, err, duration)
 
         duration = time.time() - started
         error = getattr(result_obj, "error", None)
@@ -933,7 +926,7 @@ class ScheduledAgentExecutor:
                 silent = False
 
         delivered = False
-        delivery_queued = False
+        queued_delivery = None
         delivery_error: Optional[str] = None
         delivery = getattr(job, "delivery", None)
         if succeeded and text and not silent and delivery and self._can_deliver(delivery):
@@ -941,13 +934,14 @@ class ScheduledAgentExecutor:
                 outcome = await self._dispatch_delivery(
                     delivery, text, authored_by="external", job=job,
                 )
-                delivered, delivery_queued = outcome is True, outcome is None
+                delivered = outcome is True
+                queued_delivery = outcome if isinstance(outcome, _QueuedDelivery) else None
                 if delivered:
                     logger.info(
                         "Delivered backend job '%s' output to %s:%s",
                         job.id, delivery.channel, delivery.channel_id,
                     )
-                elif not delivery_queued:
+                elif queued_delivery is None:
                     delivery_error = (
                         f"delivery to {delivery.channel}:{delivery.channel_id} "
                         "did not complete"
@@ -967,42 +961,25 @@ class ScheduledAgentExecutor:
         # Provider-quota hold: a backend turn that reached the model reopens the
         # window (clear any prior hold); a 429/quota error parks the job past
         # the provider's reset window like the native-agent path.
-        held_until: Optional[float] = None
-        if succeeded:
-            self._clear_quota_hold(job)
-        else:
-            held_until = self._maybe_hold_on_rate_limit(job, Exception(str(error)))
+        if not succeeded:
+            message = str(error)
+            held_until = self._maybe_hold_on_rate_limit(job, Exception(message))
+            return await self._finish_failed_run(job, message, duration, held_until=held_until)
+        self._clear_quota_hold(job)
 
-        status = "succeeded" if succeeded else "failed"
-        self._runner.mark_run(
-            job,
-            status=status,
-            result=text if succeeded else None,
-            error=None if succeeded else str(error),
-            duration=duration,
-            delivered=delivered,
+        self._mark_run_with_delivery(
+            job, queued_delivery, status="succeeded", result=text,
+            duration=duration, delivered=delivered,
         )
-        if succeeded and self._on_success:
+        if self._on_success:
             self._on_success(job, text)
-        elif not succeeded and self._on_failure:
-            self._on_failure(job, str(error))
 
         result = JobResult(
-            job=job,
-            result=text if succeeded else None,
-            status=status,
-            error=None if succeeded else str(error),
-            duration=duration,
-            delivered=delivered,
-            delivery_error=delivery_error,
-            delivery_queued=delivery_queued,
+            job=job, result=text, status="succeeded",
+            duration=duration, delivered=delivered,
+            delivery_error=delivery_error, delivery_queued=queued_delivery is not None,
         )
         await asyncio.to_thread(self._audit_output, job, result)
-        if not succeeded:
-            if held_until is not None:
-                await self._maybe_deliver_hold(job, result, held_until)
-            else:
-                await self._maybe_deliver_failure(job, result)
         return result
 
     async def _execute_command(
@@ -1047,7 +1024,7 @@ class ScheduledAgentExecutor:
 
         # Deliver verbatim through the existing DeliveryTarget path, unchanged.
         delivered = False
-        delivery_queued = False
+        queued_delivery = None
         delivery_error: Optional[str] = None
         delivery = getattr(job, "delivery", None)
         if text and delivery and self._can_deliver(delivery):
@@ -1055,13 +1032,14 @@ class ScheduledAgentExecutor:
                 outcome = await self._dispatch_delivery(
                     delivery, text, authored_by="external", job=job,
                 )
-                delivered, delivery_queued = outcome is True, outcome is None
+                delivered = outcome is True
+                queued_delivery = outcome if isinstance(outcome, _QueuedDelivery) else None
                 if delivered:
                     logger.info(
                         "Delivered command job '%s' output to %s:%s",
                         job.id, delivery.channel, delivery.channel_id,
                     )
-                elif not delivery_queued:
+                elif queued_delivery is None:
                     delivery_error = (
                         f"delivery to {delivery.channel}:{delivery.channel_id} "
                         "did not complete"
@@ -1076,8 +1054,8 @@ class ScheduledAgentExecutor:
                 )
 
         status = "succeeded" if succeeded else "failed"
-        self._runner.mark_run(
-            job,
+        self._mark_run_with_delivery(
+            job, queued_delivery,
             status=status,
             result=text if succeeded else None,
             error=None if succeeded else text,
@@ -1097,7 +1075,7 @@ class ScheduledAgentExecutor:
             duration=duration,
             delivered=delivered,
             delivery_error=delivery_error,
-            delivery_queued=delivery_queued,
+            delivery_queued=queued_delivery is not None,
         )
 
     @staticmethod
@@ -1534,6 +1512,7 @@ class ScheduledAgentExecutor:
 
     async def _maybe_deliver_hold(
         self, job: "ScheduleJob", result: JobResult, held_until: float,
+        *, deferred_key: Optional[str] = None,
     ) -> None:
         """Emit one "held until N" notice for a parked job via the incident path.
 
@@ -1546,6 +1525,10 @@ class ScheduledAgentExecutor:
             return
         delivery = self._ops_target(job)
         if not delivery or not self._can_deliver(delivery):
+            return
+        if deferred_key is None and not await self._prepare_incident_notice(
+            job, result, "hold", held_until,
+        ):
             return
         # A hold is a distinct operational state (the job is now silenced for a
         # whole provider-reset window) and is emitted at most once per window:
@@ -1571,13 +1554,15 @@ class ScheduledAgentExecutor:
         try:
             outcome = await self._dispatch_delivery(
                 delivery, summary, authored_by="external", job=job, lane="hold",
+                incident_state=pending, handoff_key=deferred_key,
             )
-            if outcome is not False:
-                result.delivered = outcome is True
-                result.delivery_queued = outcome is None
-                self._commit_incident(job, pending)
-                if outcome is True:
-                    logger.info("Delivered hold notice for job '%s'", job.id)
+            if isinstance(outcome, _QueuedDelivery):
+                result.delivery_queued = True
+                result.delivery_handoff_id = outcome.key
+            elif outcome:
+                result.delivered = True
+                self._commit_incident(job, pending, clear_handoff=True)
+                logger.info("Delivered hold notice for job '%s'", job.id)
             else:
                 result.delivery_error = (
                     f"hold-notice delivery to {delivery.channel}:"
@@ -1707,23 +1692,16 @@ class ScheduledAgentExecutor:
         return target
 
     def _can_deliver(self, delivery: "DeliveryTarget") -> bool:
-        """Whether a configured ``delivery`` target should be dispatched.
-
-        A configured target is *always* dispatched so that a target with no
-        delivery mechanism (no live handler and no standalone sender for its
-        platform) surfaces an actionable ``delivery_error`` via
-        :meth:`_dispatch_delivery` instead of being silently dropped. Only a
-        missing target (``None``) short-circuits — there is nothing to deliver.
-        The capability decision (live handler vs. standalone sender vs. neither)
-        is made in :meth:`_dispatch_delivery`, which raises when neither exists.
-        """
+        """Whether there is a delivery target to dispatch or queue."""
         return delivery is not None
 
     async def _dispatch_delivery(
         self, delivery: "DeliveryTarget", text: str, authored_by: str = "agent",
         *, job: Optional["ScheduleJob"] = None, lane: str = "result",
-    ) -> Optional[bool]:
-        """Return delivery success, failure, or None for a durable handoff."""
+        incident_state: Optional[Dict[str, Any]] = None,
+        handoff_key: Optional[str] = None,
+    ) -> bool | _QueuedDelivery:
+        """Return a synchronous outcome or the ID of a queued delivery."""
         if self._deliver is not None:
             kwargs = {}
             if authored_by != "agent":
@@ -1747,23 +1725,31 @@ class ScheduledAgentExecutor:
         # The scheduler stamps last_run_at when it claims an occurrence. Include
         # the lane so an operational notice never replaces a result from that run.
         occurrence = getattr(job, "last_run_at", None)
-        key = f"{job.id}:{occurrence!r}:{lane}" if occurrence is not None else uuid.uuid4().hex
+        key = handoff_key or (
+            f"{job.id}:{occurrence!r}:{lane}" if occurrence is not None else uuid.uuid4().hex
+        )
         state_dir = resolve_state_dir()
         handoff = ScheduledDeliveryHandoff(state_dir)
         status = await asyncio.to_thread(handoff.status, key)
         if status is None:
             lock = state_lock(state_dir).get_lock_info() if state_dir.is_dir() else None
-            if not (lock and lock.get("is_running")):
+            if not await asyncio.to_thread(handoff.gateway_owns, lock, channel):
                 sender = resolve_standalone_sender(channel)
                 if sender is not None:
                     result = sender(delivery, text)
                     if inspect.isawaitable(result):  # plugin senders may be sync (#6099)
                         result = await result
                     return result is not False
+            # Save the pending transition before enqueue. After a crash
+            # between these writes, a missing request is safe to retry.
+            if job is not None and lane != "result" and not self._commit_incident(
+                job, incident_state, handoff_key=key,
+            ):
+                return False
             status = await asyncio.to_thread(handoff.enqueue, key, delivery, text, authored_by)
         if status in ("pending", "claimed"):
             logger.info("Queued scheduled delivery %s for gateway channel %s", key, channel)
-            return None
+            return _QueuedDelivery(key)
         return status == "delivered"
 
     def _incident_tracker(self) -> Optional[Any]:
@@ -1851,35 +1837,133 @@ class ScheduledAgentExecutor:
 
     def _commit_incident(
         self, job: "ScheduleJob", pending_state: Optional[Dict[str, Any]],
-    ) -> None:
-        """Persist a pending incident scratchpad computed by :meth:`_observe_incident`.
-
-        Re-reads the current scratchpad and re-applies only the incident keys so
-        a concurrent tick that updated an unrelated watermark is not clobbered
-        by a stale snapshot. No-op when there is nothing to write.
-        """
-        if not pending_state:
-            return
+        *, handoff_key: Optional[str] = None, clear_handoff: bool = False,
+    ) -> bool:
+        """Stage an asynchronous notice or persist its incident transition."""
         store = self._state_store()
-        if store is None:  # pragma: no cover - defensive
-            return
+        if store is None or (handoff_key and getattr(job, "delete_after_run", False)):
+            return True
+        if pending_state is None and handoff_key is None and not clear_handoff:
+            return True
         current = self._get_job_state(job)
-        merged = {k: v for k, v in current.items() if k not in ("incident", "consecutive")}
-        for key in ("incident", "consecutive"):
-            if key in pending_state:
-                merged[key] = pending_state[key]
+        merged = dict(current)
+        transition = (
+            {key: pending_state[key] for key in ("incident", "consecutive") if key in pending_state}
+            if pending_state is not None else None
+        )
+        if handoff_key is not None:
+            merged["incident_handoff"] = {"key": handoff_key, "transition": transition}
+        elif transition is not None:
+            merged.pop("incident", None)
+            merged.pop("consecutive", None)
+            merged.update(transition)
+        if clear_handoff:
+            merged.pop("incident_handoff", None)
         if merged == current:
-            return
+            return True
         try:
             store.set_state(job.id, merged)
+            if handoff_key is not None:
+                recorded = store.get_state(job.id).get("incident_handoff")
+                if recorded != merged["incident_handoff"]:
+                    logger.warning("Could not stage incident delivery for job '%s'", job.id)
+                    return False
         except Exception as e:  # pragma: no cover - defensive
-            logger.warning(
-                "Could not persist incident state for job '%s': %s",
-                job.id, e,
+            logger.warning("Could not persist incident state for job '%s': %s", job.id, e)
+            return False
+        return True
+
+    async def _reconcile_incident_handoff(self, job: "ScheduleJob") -> bool:
+        """Return whether the scheduler may send another incident notice."""
+        pending = self._get_job_state(job).get("incident_handoff")
+        if pending is None:
+            return True
+        from ._delivery_handoff import ScheduledDeliveryHandoff
+        from ..gateway.port_utils import resolve_state_dir
+
+        handoff = ScheduledDeliveryHandoff(resolve_state_dir())
+        try:
+            outcome = await asyncio.to_thread(handoff.status, pending["key"])
+        except Exception:
+            logger.warning("Could not read incident delivery for job '%s'", job.id, exc_info=True)
+            return False
+        if outcome in ("pending", "claimed"):
+            return False
+        # A confirmed failure leaves the notice eligible for retry. An unknown
+        # send may have landed, so consume it without a second send.
+        transition = pending["transition"] if outcome in ("delivered", "unknown") else None
+        return self._commit_incident(job, transition, clear_handoff=True)
+
+    def _save_incident_observations(
+        self, job: "ScheduleJob", observations: List[Dict[str, Any]],
+    ) -> bool:
+        store = self._state_store()
+        if store is None or getattr(job, "delete_after_run", False):
+            return False
+        state = self._get_job_state(job)
+        if observations:
+            state["incident_observations"] = observations
+        else:
+            state.pop("incident_observations", None)
+        try:
+            store.set_state(job.id, state)
+            if store.get_state(job.id).get("incident_observations", []) == observations:
+                return True
+        except Exception:
+            logger.debug("Could not update incident observations", exc_info=True)
+        logger.warning("Could not preserve incident observations for job '%s'", job.id)
+        return False
+
+    def _defer_incident_observation(
+        self, job: "ScheduleJob", result: JobResult, lane: str, held_until: Optional[float],
+    ) -> None:
+        state = self._get_job_state(job)
+        observations = list(state.get("incident_observations", []))
+        if not observations and lane == "failure":
+            from praisonaiagents.scheduler.incidents import error_signature
+
+            transition = state.get("incident_handoff", {}).get("transition") or {}
+            incident = transition.get("incident") or {}
+            if incident.get("state") == "alerted" and incident.get("signature") == error_signature(result.error or ""):
+                return  # This is another report of the failure already queued.
+        item = {"lane": lane, "error": result.error, "held_until": held_until}
+        if lane != "failure" and observations and all(
+            observations[-1].get(key) == value for key, value in item.items()
+        ):
+            return
+        item["key"] = f"{job.id}:deferred:{uuid.uuid4().hex}"
+        self._save_incident_observations(job, [*observations, item])
+
+    async def _prepare_incident_notice(
+        self, job: "ScheduleJob", result: JobResult, lane: str,
+        held_until: Optional[float] = None,
+    ) -> bool:
+        """Replay deferred observations in order before processing this run."""
+        while await self._reconcile_incident_handoff(job):
+            observations = self._get_job_state(job).get("incident_observations", [])
+            if not observations:
+                return True
+            event = observations[0]
+            kind = event["lane"]
+            previous = JobResult(
+                job=job, status="succeeded" if kind == "recovery" else "failed",
+                error=event["error"],
             )
+            if kind == "recovery":
+                await self._maybe_deliver_recovery(job, previous, deferred_key=event["key"])
+            elif kind == "hold":
+                await self._maybe_deliver_hold(
+                    job, previous, event["held_until"], deferred_key=event["key"],
+                )
+            else:
+                await self._maybe_deliver_failure(job, previous, deferred_key=event["key"])
+            if not self._save_incident_observations(job, observations[1:]):
+                return False
+        self._defer_incident_observation(job, result, lane, held_until)
+        return False
 
     async def _maybe_deliver_recovery(
-        self, job: "ScheduleJob", result: JobResult,
+        self, job: "ScheduleJob", result: JobResult, *, deferred_key: Optional[str] = None,
     ) -> None:
         """On a success that closes an open incident, send one recovery note.
 
@@ -1889,6 +1973,8 @@ class ScheduledAgentExecutor:
         send leaves the incident alerted and a later success retries the note.
         """
         if self._run_policy is None or not self._run_policy.deliver_on_failure:
+            return
+        if deferred_key is None and not await self._prepare_incident_notice(job, result, "recovery"):
             return
         observed = self._observe_incident(job, result)
         if observed is None:
@@ -1909,12 +1995,12 @@ class ScheduledAgentExecutor:
         try:
             outcome = await self._dispatch_delivery(
                 delivery, summary, authored_by="external", job=job, lane="recovery",
+                incident_state=pending, handoff_key=deferred_key,
             )
-            if outcome is not False:
-                self._commit_incident(job, pending)
-                if outcome is True:
-                    logger.info("Delivered recovery note for job '%s'", job.id)
-            else:
+            if outcome is True:
+                self._commit_incident(job, pending, clear_handoff=True)
+                logger.info("Delivered recovery note for job '%s'", job.id)
+            elif outcome is False:
                 logger.warning(
                     "Recovery-note delivery did not complete for job '%s'; "
                     "leaving incident open to retry", job.id,
@@ -1925,7 +2011,7 @@ class ScheduledAgentExecutor:
             )
 
     async def _maybe_deliver_failure(
-        self, job: "ScheduleJob", result: JobResult,
+        self, job: "ScheduleJob", result: JobResult, *, deferred_key: Optional[str] = None,
     ) -> None:
         """Fail-closed delivery: send a compact failure summary on failure.
 
@@ -1952,6 +2038,8 @@ class ScheduledAgentExecutor:
         delivery = self._ops_target(job)
         if not delivery or not self._can_deliver(delivery):
             return
+        if deferred_key is None and not await self._prepare_incident_notice(job, result, "failure"):
+            return
         # Latch through the incident brain when durable state is available;
         # deliver only when a fresh alert is due. When no state store backs the
         # executor, ``_observe_incident`` returns ``None`` and we fall through
@@ -1972,13 +2060,15 @@ class ScheduledAgentExecutor:
         try:
             outcome = await self._dispatch_delivery(
                 delivery, summary, authored_by="external", job=job, lane="failure",
+                incident_state=pending, handoff_key=deferred_key,
             )
-            if outcome is not False:
-                result.delivered = outcome is True
-                result.delivery_queued = outcome is None
-                self._commit_incident(job, pending)
-                if outcome is True:
-                    logger.info("Delivered failure summary for job '%s'", job.id)
+            if isinstance(outcome, _QueuedDelivery):
+                result.delivery_queued = True
+                result.delivery_handoff_id = outcome.key
+            elif outcome:
+                result.delivered = True
+                self._commit_incident(job, pending, clear_handoff=True)
+                logger.info("Delivered failure summary for job '%s'", job.id)
             else:
                 result.delivery_error = (
                     f"failure-summary delivery to {delivery.channel}:"
