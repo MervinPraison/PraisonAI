@@ -112,9 +112,9 @@ export async function reliabilityEval(config: ReliabilityEvalConfig): Promise<Ev
   const expected = new Set(config.expectedToolCalls);
   const actual = new Set(config.actualToolCalls);
 
-  const matched = config.expectedToolCalls.filter(t => actual.has(t));
-  const missing = config.expectedToolCalls.filter(t => !actual.has(t));
-  const extra = config.actualToolCalls.filter(t => !expected.has(t));
+  const matched = [...expected].filter(t => actual.has(t));
+  const missing = [...expected].filter(t => !actual.has(t));
+  const extra = [...actual].filter(t => !expected.has(t));
 
   const score = expected.size > 0 ? matched.length / expected.size : 1;
   const passed = missing.length === 0;
