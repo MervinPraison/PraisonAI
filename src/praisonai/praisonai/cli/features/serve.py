@@ -348,7 +348,7 @@ Launch PraisonAI servers with unified discovery support.
             
         except ImportError as e:
             self._print_error(f"Missing dependency: {e}")
-            print("Install with: pip install praisonai[serve]")
+            print("Install with: pip install praisonai[api]")
             return self.EXIT_GENERAL_ERROR
         except Exception as e:
             self._print_error(str(e))
@@ -626,7 +626,7 @@ Launch PraisonAI servers with unified discovery support.
             )
         except ImportError as e:
             self._print_error(f"Missing dependency: {e}")
-            print("Install with: pip install praisonai[serve]")
+            print("Install with: pip install praisonai[gateway]")
             return self.EXIT_GENERAL_ERROR
         except Exception as e:
             self._print_error(str(e))
@@ -996,7 +996,7 @@ Launch PraisonAI servers with unified discovery support.
 
         except ImportError as e:
             self._print_error(f"Missing dependency: {e}")
-            print("Install with: pip install praisonai[serve]")
+            print("Install with: pip install praisonai[api]")
             return self.EXIT_GENERAL_ERROR
         except Exception as e:
             self._print_error(str(e))
@@ -1037,7 +1037,7 @@ Launch PraisonAI servers with unified discovery support.
             
         except ImportError as e:
             self._print_error(f"Missing dependency: {e}")
-            print("Install with: pip install praisonai[serve]")
+            print("Install with: pip install praisonai[api]")
             return self.EXIT_GENERAL_ERROR
         except Exception as e:
             self._print_error(str(e))
