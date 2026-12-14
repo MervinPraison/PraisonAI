@@ -1,5 +1,6 @@
 """`schedule list` / `schedule runs` print headers with the real OutputController (#7634)."""
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -31,7 +32,7 @@ def cli(monkeypatch):
     from praisonai.cli.output.console import OutputController, OutputMode
 
     job = SimpleNamespace(
-        id="abc123", name="nightly", enabled=True, last_run_at=None, message="hi",
+        id="abc123", name="nightly", enabled=True, last_run_at=None, message="hi", agent_id=None,
         schedule=SimpleNamespace(kind="cron", cron_expr="0 2 * * *"),
     )
     record = SimpleNamespace(
@@ -73,3 +74,15 @@ def test_schedule_list_header_silent_in_quiet_mode(cli):
     result = CliRunner().invoke(app, ["list"])
     assert result.exit_code == 0, result.output
     assert "Store schedules" not in result.output
+
+
+def test_schedule_describe_prints_store_header_and_keeps_json(cli):
+    app, _ = cli
+    runner = CliRunner()
+    result = runner.invoke(app, ["describe", "nightly"])
+    assert result.exit_code == 0, result.output
+    assert "Schedule 'nightly' [store]" in result.output
+
+    result = runner.invoke(app, ["describe", "nightly", "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["id"] == "abc123"

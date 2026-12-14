@@ -398,7 +398,7 @@ def _print_store_jobs(output, jobs) -> None:
     """Print store-backed ScheduleJobs with a source label (human output)."""
     if not jobs:
         return
-    _print_header(output,f"Store schedules ({len(jobs)}):")
+    _print_header(output, f"Store schedules ({len(jobs)}):")
     for j in jobs:
         status = "enabled" if j.enabled else "paused"
         line = (
@@ -460,7 +460,7 @@ def schedule_runs(
         if not records:
             output.print_info(f"No run history for '{job.name}'.")
             raise typer.Exit(0)
-        _print_header(output,f"Runs for '{job.name}' ({len(records)}):")
+        _print_header(output, f"Runs for '{job.name}' ({len(records)}):")
         for r in records:
             delivered = "delivered" if r.delivered else "not-delivered"
             detail = f" — {r.error}" if r.error else ""
@@ -694,7 +694,7 @@ def schedule_describe(
             print(_json.dumps(payload))
             raise typer.Exit(0)
         status = "enabled" if store_job.enabled else "paused"
-        _print_header(output,f"Schedule '{store_job.name}' [store]")
+        _print_header(output, f"Schedule '{store_job.name}' [store]")
         output.print_info(f"  id:          {store_job.id}")
         output.print_info(f"  status:      {status}")
         output.print_info(f"  schedule:    {_fmt_schedule(store_job.schedule)}")
@@ -831,7 +831,7 @@ def schedule_blueprint_list(
             if not blueprints:
                 output.print_info("No blueprints found.")
             else:
-                _print_header(output,f"Available blueprints ({len(blueprints)}):")
+                _print_header(output, f"Available blueprints ({len(blueprints)}):")
                 for bp in blueprints:
                     slot_desc = ", ".join(
                         f"{s.name}={s.default}" if s.default is not None else s.name
@@ -876,7 +876,7 @@ def schedule_suggestions(
             if not pending:
                 output.print_info("No pending suggestions.")
             else:
-                _print_header(output,f"Suggestions ({len(pending)}):")
+                _print_header(output, f"Suggestions ({len(pending)}):")
                 for s in pending:
                     slot_str = ", ".join(f"{k}={v}" for k, v in s.slots.items())
                     output.print_info(f"  [{s.id}] Blueprint: {s.blueprint_name}")
