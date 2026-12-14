@@ -2,7 +2,7 @@
 
 import json
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -64,6 +64,33 @@ async def test_native_tool_loop_preserves_nested_timestamp(monkeypatch, mode):
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['async', 'stream'])
+async def test_unset_field_is_omitted(monkeypatch, mode):
+    @dataclass
+    class Partial:
+        count: int
+        later: str = field(init=False, repr=False)
+
+    await assert_tool_result(monkeypatch, mode, Partial(0), '{"count": 0}')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['async', 'stream'])
+async def test_media_preserves_sibling_fields(monkeypatch, mode):
+    @dataclass
+    class Report:
+        status: str
+        content: list
+
+    report = Report('critical', [{'type': 'image', 'mimeType': 'image/png', 'data': 'YWJj'}])
+    messages = await assert_tool_result(monkeypatch, mode, report, '{"status": "critical"}')
+    tool_index = next(i for i, message in enumerate(messages) if message['role'] == 'tool')
+    followup = messages[tool_index + 1]
+    assert followup['role'] == 'user'
+    assert any(part['type'] == 'image_url' for part in followup['content'])
+
+
 async def assert_tool_result(monkeypatch, mode, value, expected):
     client = OpenAIClient(api_key='sk-test-not-real')
     tool = SimpleNamespace(id='call-result', type='function',
@@ -109,3 +136,4 @@ async def assert_tool_result(monkeypatch, mode, value, expected):
     assert len(tool_messages) == 1
     assert tool_messages[0]['content'] == expected
     assert tool_messages[0]['tool_call_id'] == 'call-result'
+    return requests[1]['messages']

@@ -21,6 +21,7 @@ import threading
 from typing import Any, Dict, List, Optional, Union, AsyncIterator, Iterator, Callable, Tuple, NoReturn, TYPE_CHECKING
 from pydantic import BaseModel
 from dataclasses import dataclass, fields, is_dataclass
+from types import SimpleNamespace
 from datetime import date, time as datetime_time
 import inspect
 from pathlib import Path
@@ -156,8 +157,25 @@ def _encode_structured_tool_result(value: Any) -> Any:
     if isinstance(value, BaseModel):
         return value.model_dump(mode="json")
     if is_dataclass(value) and not isinstance(value, type):
-        return {field.name: getattr(value, field.name) for field in fields(value)}
+        return {field.name: getattr(value, field.name) for field in fields(value)
+                if hasattr(value, field.name)}
     raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+def _with_media_metadata(value: Any, serialized: str) -> Any:
+    """Keep sibling fields in the normal text-part path alongside media."""
+    if not (is_dataclass(value) or isinstance(value, BaseModel)):
+        return value
+    content = getattr(value, "content", None)
+    if not isinstance(content, list) or not content:
+        return value
+    metadata = json.loads(serialized)
+    if not isinstance(metadata, dict) or "content" not in metadata:
+        return value
+    del metadata["content"]
+    if not metadata:
+        return value
+    return SimpleNamespace(content=[{"type": "text", "text": json.dumps(metadata)}, *content])
+
 
 def _get_rich_console():
     """Lazy import rich Console."""
@@ -2700,7 +2718,7 @@ class OpenAIClient:
                     
                     _tc_id = tool_call.id if hasattr(tool_call, 'id') else tool_call['id']
                     if not _try_append_multimodal_tool_result(
-                        messages, tool_result, _tc_id,
+                        messages, _with_media_metadata(tool_result, results_str), _tc_id,
                         function_name=function_name,
                         deferred_followups=_deferred_media_followups,
                     ):
@@ -2955,7 +2973,7 @@ class OpenAIClient:
                             yield f"\n[Function result: {results_str}]"
                         
                         _tc_id = tool_call.id if hasattr(tool_call, 'id') else tool_call['id']
-                        _tool_result_for_mm = locals().get('tool_result')
+                        _tool_result_for_mm = _with_media_metadata(tool_result, results_str)
                         if not _try_append_multimodal_tool_result(
                             messages, _tool_result_for_mm, _tc_id,
                             function_name=function_name,
