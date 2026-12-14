@@ -7,6 +7,7 @@ Provides CLI commands for managing the WebSocket gateway.
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 import logging
 import os
 from pathlib import Path
@@ -286,6 +287,38 @@ def export_effective_config(
     if redact:
         resolved = _redact_secret_values(resolved)
     return yaml.safe_dump(resolved, default_flow_style=False, sort_keys=False)
+
+
+def _run_gateway_config_action(args, section, edit) -> int:
+    """Run a hooks or schedules command against one config snapshot."""
+    import yaml
+
+    from ...gateway.admin import _atomic_write_yaml, _config_edit_lock
+
+    action = getattr(args, f"{section}_command", None)
+    config_path = getattr(args, "config_file", None) or "gateway.yaml"
+    target = os.path.realpath(config_path)
+    mutating = action in {"add", "remove"}
+    with _config_edit_lock(target) if mutating else nullcontext():
+        try:
+            with open(target, encoding="utf-8") as file:
+                config = yaml.safe_load(file)
+        except FileNotFoundError:
+            config = None
+        except (OSError, UnicodeError, yaml.YAMLError) as exc:
+            print(f"Error reading {config_path}: {exc}")
+            return 1
+
+        if config is None:
+            config = {}
+        if not isinstance(config, dict):
+            print(f"Error: {config_path} must contain a YAML mapping at the root.")
+            return 1
+
+        def save() -> None:
+            _atomic_write_yaml(target, config)
+
+        return edit(args, action, config_path, config, save)
 
 
 class GatewayHandler:
@@ -820,32 +853,9 @@ class GatewayHandler:
         of ``gateway.yaml`` so the trigger surface is declarable from the CLI,
         consistent with the YAML and Python surfaces.
         """
-        import yaml
+        return _run_gateway_config_action(args, "hooks", self._edit_hooks)
 
-        action = getattr(args, "hooks_command", None)
-        config_path = getattr(args, "config_file", None) or "gateway.yaml"
-
-        def _load() -> Dict:
-            if os.path.exists(config_path):
-                try:
-                    with open(config_path, "r") as f:
-                        data = yaml.safe_load(f) or {}
-                    if not isinstance(data, dict):
-                        print(
-                            f"Error: {config_path} must contain a YAML mapping at the root."
-                        )
-                        return {}
-                    return data
-                except Exception as e:
-                    print(f"Error reading {config_path}: {e}")
-                    return {}
-            return {}
-
-        def _save(cfg: Dict) -> None:
-            with open(config_path, "w") as f:
-                yaml.safe_dump(cfg, f, default_flow_style=False, sort_keys=False)
-
-        cfg = _load()
+    def _edit_hooks(self, args, action, config_path, cfg, save) -> int:
         hooks = cfg.get("hooks") or []
         if not isinstance(hooks, list):
             hooks = []
@@ -878,7 +888,7 @@ class GatewayHandler:
                 print(f"No hook '{path}' found in {config_path}")
                 return 1
             cfg["hooks"] = new_hooks
-            _save(cfg)
+            save()
             print(f"Removed hook '{path}' from {config_path}")
             return 0
 
@@ -911,7 +921,7 @@ class GatewayHandler:
             ]
             hooks.append(entry)
             cfg["hooks"] = hooks
-            _save(cfg)
+            save()
             print(f"Added hook 'POST /hooks/{path}' to {config_path}")
             return 0
 
@@ -929,40 +939,9 @@ class GatewayHandler:
         store at boot, so the job fires through the existing tick + delivery
         loop.
         """
-        import yaml
+        return _run_gateway_config_action(args, "schedules", self._edit_schedules)
 
-        action = getattr(args, "schedules_command", None)
-        config_path = getattr(args, "config_file", None) or "gateway.yaml"
-
-        def _load() -> Tuple[Dict, bool]:
-            """Return ``(config, ok)``.
-
-            ``ok`` is ``False`` when an existing file could not be read/parsed
-            or is not a YAML mapping. A mutating action MUST refuse to write in
-            that case, otherwise it would clobber agents/channels/hooks with a
-            schedule-only document. A genuinely missing file returns
-            ``({}, True)`` so the first ``add`` can create it.
-            """
-            if os.path.exists(config_path):
-                try:
-                    with open(config_path, "r") as f:
-                        data = yaml.safe_load(f) or {}
-                except Exception as e:
-                    print(f"Error reading {config_path}: {e}")
-                    return {}, False
-                if not isinstance(data, dict):
-                    print(
-                        f"Error: {config_path} must contain a YAML mapping at the root."
-                    )
-                    return {}, False
-                return data, True
-            return {}, True
-
-        def _save(cfg: Dict) -> None:
-            with open(config_path, "w") as f:
-                yaml.safe_dump(cfg, f, default_flow_style=False, sort_keys=False)
-
-        cfg, load_ok = _load()
+    def _edit_schedules(self, args, action, config_path, cfg, save) -> int:
         schedules = cfg.get("schedules") or {}
         if not isinstance(schedules, dict):
             schedules = {}
@@ -994,12 +973,6 @@ class GatewayHandler:
             return 0
 
         if action == "remove":
-            if not load_ok:
-                print(
-                    f"Refusing to modify {config_path}: it could not be read. "
-                    "Fix the file first to avoid overwriting your configuration."
-                )
-                return 1
             name = getattr(args, "name", None)
             if not name:
                 print("Error: schedule name required")
@@ -1009,17 +982,11 @@ class GatewayHandler:
                 return 1
             del schedules[name]
             cfg["schedules"] = schedules
-            _save(cfg)
+            save()
             print(f"Removed schedule '{name}' from {config_path}")
             return 0
 
         if action == "add":
-            if not load_ok:
-                print(
-                    f"Refusing to modify {config_path}: it could not be read. "
-                    "Fix the file first to avoid overwriting your configuration."
-                )
-                return 1
             name = getattr(args, "name", None)
             if not name:
                 print("Error: schedule name required (e.g. 'morning-brief')")
@@ -1084,7 +1051,7 @@ class GatewayHandler:
 
             schedules[name] = entry
             cfg["schedules"] = schedules
-            _save(cfg)
+            save()
             print(f"Added schedule '{name}' to {config_path}")
             return 0
 

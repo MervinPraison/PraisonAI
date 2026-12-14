@@ -1,6 +1,7 @@
 """gateway.yaml rewrites keep a .bak and ``doctor --restore-config`` undoes them (Issue #7626)."""
 
 import json
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -39,6 +40,62 @@ def test_edit_saves_replaced_bytes_to_bak(config):
     edit_gateway_channel(config, "telegram", {"token": "${TYPO}"})
     assert _bak(config).read_text() == ORIGINAL
     assert yaml.safe_load(config.read_text())["channels"]["telegram"]["token"] == "${TYPO}"
+
+
+@pytest.mark.parametrize(
+    ("section", "options"),
+    [
+        ("hooks", {"path": "mail", "agent": "assistant"}),
+        ("schedules", {"name": "daily", "agent": "assistant", "prompt": "Summarize", "every": "24h"}),
+    ],
+)
+def test_gateway_cli_edit_backs_up_previous_bytes(config, section, options):
+    from praisonai_bot.cli.features.gateway import GatewayHandler
+
+    handler = getattr(GatewayHandler(), section)
+    args = SimpleNamespace(config_file=str(config), **{f"{section}_command": "add"}, **options)
+    assert handler(args) == 0
+    assert section in yaml.safe_load(config.read_text())
+    assert _bak(config).read_bytes() == ORIGINAL.encode()
+
+
+def test_gateway_hook_add_preserves_non_mapping_file(config):
+    from praisonai_bot.cli.features.gateway import GatewayHandler
+
+    invalid = b"[]\n"
+    config.write_bytes(invalid)
+    result = GatewayHandler().hooks(SimpleNamespace(
+        config_file=str(config), hooks_command="add", path="mail",
+    ))
+    assert result == 1
+    assert config.read_bytes() == invalid
+    assert not _bak(config).exists()
+
+
+def test_reprovision_backs_up_previous_bytes(config):
+    from praisonai_bot.gateway.admin import provision_gateway_config
+
+    assert provision_gateway_config(platform="telegram", token="test-token", config_path=config) == config
+    assert config.read_bytes() != ORIGINAL.encode()
+    assert _bak(config).read_bytes() == ORIGINAL.encode()
+
+
+def test_config_alias_uses_the_same_backup_and_restore(config):
+    from praisonai_bot.cli.features.gateway import GatewayHandler
+
+    alias = config.with_name("alias.yaml")
+    try:
+        alias.symlink_to(config)
+    except (NotImplementedError, OSError):
+        pytest.skip("symlinks unavailable")
+
+    assert GatewayHandler().hooks(SimpleNamespace(
+        config_file=str(alias), hooks_command="add", path="mail",
+    )) == 0
+    assert alias.is_symlink()
+    assert restore_config(alias) == str(_bak(config))
+    assert alias.is_symlink()
+    assert config.read_bytes() == ORIGINAL.encode()
 
 
 def test_restore_config_recovers_original_and_is_undoable(config):

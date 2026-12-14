@@ -137,6 +137,7 @@ def _persist_yaml_auth_token(
     """Rewrite the ``gateway.auth_token`` in gateway.yaml in place (#3554)."""
     import yaml
 
+    config_path = os.path.realpath(config_path)
     with _config_edit_lock(config_path):
         with open(config_path) as fh:
             cfg = yaml.safe_load(fh) or {}
@@ -213,6 +214,7 @@ def _repair_config_version(config_path: str, *, repair_backup: Optional[_RepairB
     """
     import yaml
 
+    config_path = os.path.realpath(config_path)
     with _config_edit_lock(config_path):
         with open(config_path) as fh:
             cfg = yaml.safe_load(fh) or {}
@@ -297,6 +299,13 @@ def _atomic_write_bytes(config_path: str, payload: bytes, *, backup: bool = True
                     os.unlink(path)
 
 
+def _replace_gateway_config(config_path: PathLike, content: str) -> None:
+    """Publish a complete generated config under the normal backup lock."""
+    target = os.path.realpath(config_path)
+    with _config_edit_lock(target):
+        _atomic_write_bytes(target, content.encode("utf-8"))
+
+
 def restore_config(config_path: PathLike) -> str:
     """Restore ``gateway.yaml`` from the backup taken before its last rewrite.
 
@@ -316,7 +325,7 @@ def restore_config(config_path: PathLike) -> str:
     from praisonai_bot._code_bridge import code_available
     from praisonai_bot.bots._config_schema import validate_gateway_config
 
-    config_path = os.fspath(config_path)
+    config_path = os.path.realpath(config_path)
     src = _backup_path(config_path)
     if not os.path.isfile(src):
         raise FileNotFoundError(f"no backup available to restore: {src}")
@@ -364,7 +373,7 @@ def edit_gateway_channel(
     """
     import yaml
 
-    config_path = os.fspath(config_path)
+    config_path = os.path.realpath(config_path)
     if not os.path.isfile(config_path):
         raise FileNotFoundError(config_path)
     # Hold a sidecar lock across read-modify-write so concurrent edits of
@@ -810,5 +819,5 @@ def provision_gateway_config(
     else:
         target = _praison_home() / "bot.yaml"
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(yaml_content, encoding="utf-8")
+    _replace_gateway_config(target, yaml_content)
     return target
