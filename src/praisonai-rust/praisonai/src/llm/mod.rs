@@ -178,7 +178,7 @@ pub(crate) const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 /// connection is driven by the runtime that opened it and dies with it (for
 /// example between `#[tokio::test]` cases, or `block_on` in a fresh runtime).
 /// Cloning a client is cheap (it is an `Arc`).
-pub(crate) fn shared_http_client() -> reqwest::Client {
+pub(crate) fn shared_http_client() -> reqwest::Result<reqwest::Client> {
     use std::collections::HashMap;
     use std::sync::Mutex;
     type Key = Option<tokio::runtime::Id>;
@@ -187,12 +187,13 @@ pub(crate) fn shared_http_client() -> reqwest::Client {
 
     let key = tokio::runtime::Handle::try_current().ok().map(|h| h.id());
     if let Some(c) = CLIENTS.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-        return c.clone();
+        return Ok(c.clone());
     }
-    // Build outside the lock: loading the root store can take a while.
-    let built = reqwest::Client::new();
+    // Build outside the lock: loading the root store can take a while. A
+    // failed build is returned, not cached, so a later call can retry.
+    let built = reqwest::Client::builder().build()?;
     let mut clients = CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
-    client_for(&mut clients, key, built)
+    Ok(client_for(&mut clients, key, built))
 }
 
 /// At most this many runtimes' clients are cached. Runtimes that have ended
@@ -455,7 +456,7 @@ impl LlmProvider for OpenAiProvider {
 
         let body = self.build_request_body(messages, tools);
 
-        let response = shared_http_client()
+        let response = shared_http_client()?
             .post(format!("{}/chat/completions", base_url))
             .header("Authorization", format!("Bearer {}", api_key))
             .header("Content-Type", "application/json")
