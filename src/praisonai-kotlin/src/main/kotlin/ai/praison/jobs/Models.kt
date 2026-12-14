@@ -18,7 +18,6 @@ data class JobSubmitRequest(
     val timeout: Int? = null,
     @SerialName("session_id") val sessionId: String? = null,
     @SerialName("idempotency_key") val idempotencyKey: String? = null,
-    @SerialName("idempotency_scope") val idempotencyScope: String? = null,
 ) {
     companion object {
         @JvmStatic
@@ -36,7 +35,6 @@ data class JobSubmitRequest(
         private var timeout: Int? = null
         private var sessionId: String? = null
         private var idempotencyKey: String? = null
-        private var idempotencyScope: String? = null
 
         fun agentFile(value: String) = apply { agentFile = value }
         fun agentYaml(value: String) = apply { agentYaml = value }
@@ -48,7 +46,6 @@ data class JobSubmitRequest(
         fun timeout(value: Int) = apply { timeout = value }
         fun sessionId(value: String) = apply { sessionId = value }
         fun idempotencyKey(value: String) = apply { idempotencyKey = value }
-        fun idempotencyScope(value: String) = apply { idempotencyScope = value }
 
         fun build(): JobSubmitRequest = JobSubmitRequest(
             prompt = prompt,
@@ -62,7 +59,6 @@ data class JobSubmitRequest(
             timeout = timeout,
             sessionId = sessionId,
             idempotencyKey = idempotencyKey,
-            idempotencyScope = idempotencyScope,
         )
     }
 }

@@ -2,7 +2,10 @@ package ai.praison.jobs
 
 import com.sun.net.httpserver.HttpServer
 import java.net.InetSocketAddress
+import java.net.http.HttpTimeoutException
 import java.nio.charset.StandardCharsets.UTF_8
+import java.time.Duration
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.Json
@@ -14,6 +17,7 @@ import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
 class JobsClientTest {
@@ -124,6 +128,32 @@ class JobsClientTest {
         assertEquals("POST", request.method)
         assertEquals("$path/run_123/cancel", request.path)
         assertEquals("", request.body)
+    }
+
+    @Test
+    fun `request timeout includes a stalled response body`() {
+        val partialBodySent = CountDownLatch(1)
+        val releaseBody = CountDownLatch(1)
+        server.createContext("/stalled/api/v1/runs") { exchange ->
+            exchange.use {
+                it.sendResponseHeaders(200, 2)
+                it.responseBody.write('{'.code)
+                it.responseBody.flush()
+                partialBodySent.countDown()
+                releaseBody.await(5, TimeUnit.SECONDS)
+            }
+        }
+        val shortTimeoutClient = JobsClient(
+            "http://127.0.0.1:${server.address.port}/stalled",
+            requestTimeout = Duration.ofSeconds(1),
+        )
+
+        try {
+            assertThrows(HttpTimeoutException::class.java) { shortTimeoutClient.list() }
+            assertTrue(partialBodySent.await(0, TimeUnit.SECONDS))
+        } finally {
+            releaseBody.countDown()
+        }
     }
 
     @Test

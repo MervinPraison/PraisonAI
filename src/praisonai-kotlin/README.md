@@ -26,11 +26,15 @@ Supply the Jobs server origin and any reverse proxy prefix, such as
 the configured URL for all requests. The optional API key is sent as
 an `Authorization: Bearer` header.
 
-For a retry of the same logical submission, reuse the original idempotency
-key. The server gives the header priority over `JobSubmitRequest.idempotencyKey`.
+Use a unique idempotency key for each logical submission, including submissions
+in different sessions. The server deduplicates by key across sessions. For a
+retry of the same logical submission, reuse the original key. The server gives
+the header priority over `JobSubmitRequest.idempotencyKey`.
 `JobSubmission` exposes the server's URLs and the optional `Location` and
 `Retry-After` headers. The `timeout` on `JobSubmitRequest` controls server
-execution in seconds. The client takes a separate HTTP `requestTimeout`.
+execution in seconds. The client's separate HTTP `requestTimeout` covers the
+exchange through the end of the response body. On timeout, the client cancels
+the exchange and throws `HttpTimeoutException`.
 
 HTTP failures throw `JobsHttpException` with `statusCode`, `responseBody`,
 optional JSON `detail` and optional `retryAfter`. The server returns HTTP

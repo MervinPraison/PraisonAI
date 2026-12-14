@@ -6,8 +6,12 @@ import java.net.URLEncoder
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
+import java.net.http.HttpTimeoutException
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Duration
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.TimeUnit.NANOSECONDS
+import java.util.concurrent.TimeoutException
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
@@ -117,10 +121,26 @@ class JobsClient @JvmOverloads constructor(
         } else {
             HttpRequest.BodyPublishers.noBody()
         }
-        val response = http.send(
+        val exchange = http.sendAsync(
             request.method(method, publisher).build(),
             HttpResponse.BodyHandlers.ofString(UTF_8),
         )
+        val response = try {
+            exchange.get(NANOSECONDS.convert(requestTimeout), NANOSECONDS)
+        } catch (failure: TimeoutException) {
+            exchange.cancel(true)
+            throw HttpTimeoutException("Jobs API response timed out").apply { initCause(failure) }
+        } catch (failure: InterruptedException) {
+            exchange.cancel(true)
+            throw failure
+        } catch (failure: ExecutionException) {
+            when (val cause = failure.cause) {
+                is IOException -> throw cause
+                is RuntimeException -> throw cause
+                is Error -> throw cause
+                else -> throw IOException("Jobs API request failed", cause)
+            }
+        }
         if (response.statusCode() !in 200..299) {
             val detail = try {
                 (json.parseToJsonElement(response.body()) as? JsonObject)?.get("detail")
