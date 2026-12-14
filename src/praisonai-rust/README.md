@@ -51,6 +51,54 @@ praisonai-rust "What is 2+2?"
 praisonai-rust run agents.yaml
 ```
 
+## Jobs HTTP client
+
+Use `praisonai::jobs::JobsClient` to submit, list, inspect, fetch results from,
+or cancel runs on a running PraisonAI Jobs server.
+
+```rust
+use praisonai::jobs::{JobSubmitRequest, JobsClient};
+
+let key = std::env::var("PRAISONAI_JOBS_API_KEY").ok();
+let jobs = JobsClient::new("http://127.0.0.1:8005", key.as_deref())?;
+let request = JobSubmitRequest::builder("Summarize the report").build();
+let run = jobs.submit(&request, Some("report-summary-42")).await?;
+let status = jobs.status(&run.job_id).await?;
+println!("{:?}", status.status);
+```
+
+Pass the server URL with any reverse-proxy path prefix, such as
+`https://example.com/praison`. The client appends `/api/v1/runs` and sends the
+optional key as bearer authentication. Reuse the same idempotency key when
+retrying the same submission. A nonempty header key takes precedence over the
+body's `idempotency_key`. Use `list` with `JobListOptions` for pagination and
+filtering. Poll with `status`, then call `result` when the job reaches a terminal
+state. An early `result` or a late `cancel` returns HTTP 409.
+`JobsError::Http` exposes the status, response body, and any `Retry-After`
+header. Redirects and retries are left to the caller. HTTP requests, including
+response body reads, time out after 30 seconds by default. SDK callers can set
+a custom deadline with `JobsClient::with_request_timeout`. The submission
+body's `timeout` controls job execution on the server.
+
+The `jobs` CLI subcommands use `PRAISONAI_JOBS_API_KEY` when set.
+To submit, put a JSON body such as `{"prompt":"Summarize the report"}` into
+`request.json`.
+
+```shell
+praisonai-rust jobs submit request.json --idempotency-key report-summary-42
+praisonai-rust jobs list --status queued --page 1
+praisonai-rust jobs status run_123
+praisonai-rust jobs result run_123
+praisonai-rust jobs cancel run_123
+```
+
+Use `praisonai-rust jobs --base-url <URL> <subcommand>` to select another server.
+Set `--request-timeout <SECONDS>` before the Jobs subcommand to change the
+30-second HTTP deadline, including the time to receive the response body.
+Use a positive integer, for example `praisonai-rust jobs --request-timeout 60 list`.
+The submit JSON's `timeout` field controls server-side job execution separately.
+Accepted submissions include Location and Retry-After when the server returns them.
+
 ## Features
 
 - **Agent-Centric**: Every design decision centers on Agents
