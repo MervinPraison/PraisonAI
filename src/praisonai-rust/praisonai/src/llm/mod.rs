@@ -1,7 +1,7 @@
 //! LLM Provider abstraction for PraisonAI
 //!
 //! This module provides the LLM provider trait and implementations.
-//! Uses rig-core for multi-provider support (OpenAI, Anthropic, Ollama, etc.)
+//! OpenAI-compatible endpoints are called directly over HTTP.
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -163,6 +163,36 @@ pub struct Usage {
 /// Default LLM model name used by `LlmConfig::default()`.
 pub const DEFAULT_MODEL: &str = "gpt-6-luna";
 
+/// Default OpenAI-compatible API base URL.
+pub const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
+
+/// Process-wide HTTP client.
+///
+/// `reqwest::Client` holds a connection pool and TLS configuration; building
+/// one per provider costs tens of milliseconds and about 1 MB each, and the
+/// pools are never shared. Cloning the shared client is cheap (it is an `Arc`).
+pub(crate) fn shared_http_client() -> reqwest::Client {
+    static CLIENT: once_cell::sync::Lazy<reqwest::Client> =
+        once_cell::sync::Lazy::new(reqwest::Client::new);
+    CLIENT.clone()
+}
+
+/// Resolve the API base URL: the explicit value, else `OPENAI_BASE_URL`, else
+/// [`DEFAULT_BASE_URL`]. Same order as the Python and TypeScript SDKs. A
+/// trailing `/` is removed so paths can be appended.
+pub(crate) fn resolve_base_url(explicit: Option<&str>) -> String {
+    base_url_from(explicit, std::env::var("OPENAI_BASE_URL").ok())
+}
+
+fn base_url_from(explicit: Option<&str>, from_env: Option<String>) -> String {
+    let url = explicit
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| from_env.filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
+    url.trim().trim_end_matches('/').to_string()
+}
+
 /// LLM configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlmConfig {
@@ -279,7 +309,7 @@ impl OpenAiProvider {
     pub fn new(config: LlmConfig) -> Self {
         Self {
             config,
-            client: reqwest::Client::new(),
+            client: shared_http_client(),
         }
     }
 
@@ -380,11 +410,7 @@ impl LlmProvider for OpenAiProvider {
             .or_else(|| std::env::var("OPENAI_API_KEY").ok())
             .ok_or_else(|| crate::error::Error::llm("OPENAI_API_KEY not set"))?;
 
-        let base_url = self
-            .config
-            .base_url
-            .as_deref()
-            .unwrap_or("https://api.openai.com/v1");
+        let base_url = resolve_base_url(self.config.base_url.as_deref());
 
         let body = self.build_request_body(messages, tools);
 
@@ -714,5 +740,20 @@ mod tests {
             .unwrap();
         assert_eq!(response.tool_calls.len(), 1);
         assert_eq!(response.tool_calls[0].name(), "search");
+    }
+
+    #[test]
+    fn base_url_prefers_explicit_then_env_then_default() {
+        let env = Some("http://env.local/v1".to_string());
+        assert_eq!(
+            base_url_from(Some("http://cfg.local/v1/"), env.clone()),
+            "http://cfg.local/v1"
+        );
+        assert_eq!(base_url_from(None, env), "http://env.local/v1");
+        assert_eq!(
+            base_url_from(Some("  "), Some(String::new())),
+            DEFAULT_BASE_URL
+        );
+        assert_eq!(base_url_from(None, None), DEFAULT_BASE_URL);
     }
 }

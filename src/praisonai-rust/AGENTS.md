@@ -174,11 +174,10 @@ serde_json = "1"                                   # JSON
 serde_yaml = "0.9"                                 # YAML config
 thiserror = "2"                                    # Error handling
 anyhow = "1"                                       # Error context
-rig-core = "0.9"                                   # LLM providers
 clap = { version = "4", features = ["derive"] }   # CLI parsing
 tracing = "0.1"                                    # Logging
 uuid = { version = "1", features = ["v4"] }       # Session IDs
-reqwest = { version = "0.12", features = ["json"] } # HTTP client
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots", ...] } # HTTP client (rustls, no OpenSSL)
 ```
 
 ---

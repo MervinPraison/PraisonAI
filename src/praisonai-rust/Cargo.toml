@@ -35,11 +35,16 @@ anyhow = "1"
 # CLI
 clap = { version = "4", features = ["derive"] }
 
-# LLM providers (via rig-core for multi-provider support)
-rig-core = "0.9"
-
-# HTTP client
-reqwest = { version = "0.12", features = ["json", "stream"] }
+# HTTP client. rustls (with the system root store) instead of the default
+# native-tls, so builds do not link OpenSSL and static/musl builds work.
+reqwest = { version = "0.12", default-features = false, features = [
+    "json",
+    "stream",
+    "charset",
+    "http2",
+    "macos-system-configuration",
+    "rustls-tls-native-roots",
+] }
 
 # Logging
 tracing = "0.1"

@@ -24,9 +24,6 @@ serde_yaml = { workspace = true }
 thiserror = { workspace = true }
 anyhow = { workspace = true }
 
-# LLM providers
-rig-core = { workspace = true }
-
 # HTTP client
 reqwest = { workspace = true }
 
