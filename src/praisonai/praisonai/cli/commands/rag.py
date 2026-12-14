@@ -226,11 +226,16 @@ def rag_query(
             if config and config.exists():
                 import yaml
                 with open(config) as f:
-                    file_config = yaml.safe_load(f) or {}
+                    loaded_config = yaml.safe_load(f)
+                if isinstance(loaded_config, dict):
+                    file_config = loaded_config
                     if "knowledge" in file_config:
                         knowledge_config.update(file_config["knowledge"])
-            from praisonai_code.cli.commands.retrieval import resolve_scope
-            scope = resolve_scope(file_config, user_id=user_id, agent_id=agent_id, run_id=run_id)
+            scope = {}
+            for key, flag in (("user_id", user_id), ("agent_id", agent_id), ("run_id", run_id)):
+                value = flag or file_config.get(key)
+                if value:
+                    scope[key] = str(value)
 
             # Initialize
             knowledge = Knowledge(config=knowledge_config, verbose=verbose)

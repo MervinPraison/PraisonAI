@@ -309,6 +309,10 @@ def query_command(
                 rerank_str = " with reranking" if rerank else ""
                 console.print(f"[dim]Querying collection '{collection}' using {strategy_str}{rerank_str}, top_k={top_k}...[/dim]")
             
+            if scope:
+                # Match the indexing scope without adding the new Agent's IDs.
+                scope.setdefault("user_id", None)
+                scope.setdefault("agent_id", None)
             result = agent.query(question, **scope)
             
             console.print(Panel(

@@ -128,7 +128,27 @@ def test_query_command_passes_scope_flags(monkeypatch):
         _load_app(), ["query", "Q?", "-c", "fixture", "-u", "tenant-a", "-r", "run-1"]
     )
     assert result.exit_code == 0, result.output
-    assert captured["query_kwargs"] == {"user_id": "tenant-a", "run_id": "run-1"}
+    assert captured["query_kwargs"] == {"user_id": "tenant-a", "agent_id": None, "run_id": "run-1"}
+
+
+def test_query_command_does_not_add_agent_scope_to_user_scope(monkeypatch):
+    from praisonaiagents.agent.agent import Agent
+
+    captured = _install_stub_praisonaiagents(monkeypatch)
+    stub = sys.modules["praisonaiagents"].Agent
+    stub._knowledge_sources = ["fixture"]
+    stub.user_id = "default-user"
+    stub.agent_id = "generated-agent"
+
+    def query(question, **kwargs):
+        captured["rag_scope"] = kwargs
+        return _StubResult()
+
+    stub.rag = types.SimpleNamespace(query=query)
+    stub.query = Agent.query
+    result = runner.invoke(_load_app(), ["query", "Q?", "-u", "tenant-a"])
+    assert result.exit_code == 0, result.output
+    assert captured["rag_scope"] == {"user_id": "tenant-a", "agent_id": None}
 
 
 def test_query_command_reads_scope_from_config_and_flag_wins(monkeypatch, tmp_path):
