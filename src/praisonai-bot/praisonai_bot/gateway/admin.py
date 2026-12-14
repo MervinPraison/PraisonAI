@@ -136,8 +136,7 @@ def _persist_yaml_auth_token(config_path: str, new_token: str) -> None:
     else:
         cfg["auth_token"] = new_token
 
-    with open(config_path, "w") as fh:
-        yaml.safe_dump(cfg, fh, default_flow_style=False, sort_keys=False)
+    _atomic_write_yaml(config_path, cfg)
 
 
 def _check_config_version(config_path: str):
@@ -214,18 +213,39 @@ def _repair_config_version(config_path: str):
     return reasons
 
 
-def _atomic_write_yaml(config_path: str, data: dict) -> None:
-    """Serialise ``data`` to a temp file and ``os.replace`` it over the config."""
-    import tempfile
+def _atomic_write_yaml(config_path: str, data: dict, *, backup: bool = True) -> None:
+    """Serialise ``data`` to a temp file and ``os.replace`` it over the config.
+
+    With ``backup`` (the default) the bytes being replaced are first saved to
+    ``<config>.bak`` so a valid-but-wrong rewrite can be undone with
+    :func:`restore_config` (Issue #7626).
+    """
     import yaml
+
+    text = yaml.safe_dump(data, default_flow_style=False, sort_keys=False)
+    _atomic_write_bytes(config_path, text.encode("utf-8"), backup=backup)
+
+
+def _backup_path(config_path: PathLike) -> str:
+    return os.fspath(config_path) + ".bak"
+
+
+def _atomic_write_bytes(config_path: str, payload: bytes, *, backup: bool = True) -> None:
+    """Atomically replace ``config_path`` with ``payload``, backing up the old file."""
+    import tempfile
+
+    if backup and os.path.isfile(config_path):
+        with open(config_path, "rb") as fh:
+            previous = fh.read()
+        _atomic_write_bytes(_backup_path(config_path), previous, backup=False)
 
     directory = os.path.dirname(os.path.abspath(config_path))
     fd, tmp_path = tempfile.mkstemp(
         prefix=".gateway.", suffix=".yaml.tmp", dir=directory
     )
     try:
-        with os.fdopen(fd, "w") as fh:
-            yaml.safe_dump(data, fh, default_flow_style=False, sort_keys=False)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_path, config_path)
@@ -235,6 +255,39 @@ def _atomic_write_yaml(config_path: str, data: dict) -> None:
         except OSError:
             pass
         raise
+
+
+def restore_config(config_path: PathLike) -> str:
+    """Restore ``gateway.yaml`` from the backup taken before its last rewrite.
+
+    The backup's bytes are written back atomically (comments preserved), and
+    the config being replaced becomes the new ``.bak`` so a restore can itself
+    be undone. A backup that is not a YAML mapping is refused.
+
+    Returns:
+        The path of the backup that was restored.
+
+    Raises:
+        FileNotFoundError: If no backup exists for ``config_path``.
+        ValueError: If the backup is not a readable YAML mapping.
+    """
+    import yaml
+
+    config_path = os.fspath(config_path)
+    src = _backup_path(config_path)
+    if not os.path.isfile(src):
+        raise FileNotFoundError(f"no backup available to restore: {src}")
+    with _config_edit_lock(config_path):
+        with open(src, "rb") as fh:
+            payload = fh.read()
+        try:
+            parsed = yaml.safe_load(payload)
+        except yaml.YAMLError as exc:
+            raise ValueError(f"backup {src} is not valid YAML: {exc}") from None
+        if not isinstance(parsed, dict):
+            raise ValueError(f"backup {src} is not a YAML mapping")
+        _atomic_write_bytes(config_path, payload, backup=True)
+    return src
 
 
 def edit_gateway_channel(

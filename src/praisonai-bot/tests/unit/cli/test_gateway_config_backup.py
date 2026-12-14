@@ -1,0 +1,76 @@
+"""gateway.yaml rewrites keep a .bak and ``doctor --restore-config`` undoes them (Issue #7626)."""
+
+import pytest
+import yaml
+from typer.testing import CliRunner
+
+from praisonai_bot.cli.commands.gateway import app
+from praisonai_bot.gateway.admin import edit_gateway_channel, restore_config
+
+ORIGINAL = (
+    "# operator comment\n"
+    "agents:\n"
+    "  assistant:\n"
+    "    instructions: hi\n"
+    "channels:\n"
+    "  telegram:\n"
+    "    platform: telegram\n"
+    "    token: ${TELEGRAM_BOT_TOKEN}\n"
+)
+
+
+@pytest.fixture
+def config(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    path = tmp_path / "gateway.yaml"
+    path.write_text(ORIGINAL)
+    return path
+
+
+def _bak(path):
+    return path.with_name(path.name + ".bak")
+
+
+def test_edit_saves_replaced_bytes_to_bak(config):
+    edit_gateway_channel(config, "telegram", {"token": "${TYPO}"})
+    assert _bak(config).read_text() == ORIGINAL
+    assert yaml.safe_load(config.read_text())["channels"]["telegram"]["token"] == "${TYPO}"
+
+
+def test_restore_config_recovers_original_and_is_undoable(config):
+    edit_gateway_channel(config, "telegram", {"token": "${TYPO}"})
+    edited = config.read_text()
+
+    src = restore_config(config)
+
+    assert src == str(_bak(config))
+    assert config.read_text() == ORIGINAL  # bytes, incl. comments
+    assert _bak(config).read_text() == edited  # restore itself is reversible
+
+
+def test_restore_without_backup_raises(config):
+    with pytest.raises(FileNotFoundError):
+        restore_config(config)
+    assert config.read_text() == ORIGINAL
+
+
+def test_restore_refuses_non_mapping_backup(config):
+    _bak(config).write_text("- not\n- a mapping\n")
+    with pytest.raises(ValueError):
+        restore_config(config)
+    assert config.read_text() == ORIGINAL
+
+
+def test_doctor_restore_config_cli(config):
+    edit_gateway_channel(config, "telegram", settings={"enabled": True, "token": "${TYPO}"})
+    result = CliRunner().invoke(app, ["doctor", "--config", str(config), "--restore-config"])
+    assert result.exit_code == 0, result.output
+    assert "Restored" in result.output
+    assert config.read_text() == ORIGINAL
+
+
+def test_doctor_restore_config_cli_without_backup_fails(config):
+    result = CliRunner().invoke(app, ["doctor", "--config", str(config), "--restore-config"])
+    assert result.exit_code == 1
+    assert config.read_text() == ORIGINAL
