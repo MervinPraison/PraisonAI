@@ -13,7 +13,7 @@ use std::{num::NonZeroU64, time::Duration};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use praisonai::jobs::{JobListOptions, JobSubmitRequest, JobsClient};
+use praisonai::jobs::{JobListOptions, JobStatus, JobSubmitRequest, JobsClient};
 
 /// PraisonAI - High-performance agentic AI framework
 #[derive(Parser)]
@@ -115,6 +115,13 @@ enum JobAction {
     },
     /// Get the status of a run
     Status { job_id: String },
+    /// Wait for a run to succeed, fail, or be cancelled
+    Wait {
+        job_id: String,
+        /// Total local wait, including HTTP requests and polling delays
+        #[arg(long, value_name = "SECONDS", default_value = "60")]
+        timeout: NonZeroU64,
+    },
     /// Get the result of a completed run
     Result { job_id: String },
     /// Cancel a pending or running job
@@ -161,6 +168,19 @@ async fn run_jobs(
             serde_json::to_value(client.list(&options).await?)?
         }
         JobAction::Status { job_id } => serde_json::to_value(client.status(&job_id).await?)?,
+        JobAction::Wait { job_id, timeout } => {
+            let status = client
+                .wait(&job_id, Duration::from_secs(timeout.get()))
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("Timed out waiting for job {job_id}"))?;
+            println!("{}", serde_json::to_string_pretty(&status)?);
+            anyhow::ensure!(
+                status.status == JobStatus::Succeeded,
+                "Job {job_id} ended with status {:?}",
+                status.status
+            );
+            return Ok(());
+        }
         JobAction::Result { job_id } => serde_json::to_value(client.result(&job_id).await?)?,
         JobAction::Cancel { job_id } => serde_json::to_value(client.cancel(&job_id).await?)?,
     };
