@@ -3,6 +3,7 @@
 import io
 import logging
 import types
+from collections import deque
 
 import pytest
 
@@ -48,20 +49,18 @@ def test_redact_outbound_keeps_ordinary_asterisk_text():
     assert redact_outbound(text) == text
 
 
-def test_display_error_panel_redacts_key():
+def test_display_error_panel_redacts_key(monkeypatch):
     from rich.console import Console
 
     import praisonaiagents.main as main_mod
 
     buf = io.StringIO()
     console = Console(file=buf, width=400, force_terminal=False)
-    saved = list(main_mod.error_logs)
-    try:
-        main_mod.display_error(f"Unexpected error in chat: {_BODY}", console=console)
-        _assert_no_key(buf.getvalue())
-        _assert_no_key(main_mod.error_logs[-1])
-    finally:
-        main_mod.error_logs[:] = saved
+    error_logs = deque(maxlen=main_mod.error_logs.maxlen)
+    monkeypatch.setattr(main_mod, "error_logs", error_logs)
+    main_mod.display_error(f"Unexpected error in chat: {_BODY}", console=console)
+    _assert_no_key(buf.getvalue())
+    _assert_no_key(error_logs[-1])
 
 
 def test_openai_client_error_logs_redact_key(monkeypatch, caplog):
