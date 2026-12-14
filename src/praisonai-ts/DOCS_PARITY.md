@@ -52,7 +52,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Handoffs | 16 | 1 | 447 |
 | ✅ Hooks | 8 | 1 | 203 |
 | ✅ Image | 4 | 2 | 347 |
-| ✅ Jobs | 8 | 1 | 156 |
+| ✅ Jobs | 20 | 1 | 156 |
 | ✅ Knowledge | 37 | 2 | 352 |
 | ✅ LLM | 29 | 2 | 279 |
 | ✅ Loops | 11 | 1 | 241 |
