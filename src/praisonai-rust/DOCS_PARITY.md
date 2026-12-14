@@ -18,7 +18,7 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | Category | Features | Docs | Lines |
 |----------|----------|------|-------|
 | ✅ AGUI | 6 | 1 | 53 |
-| ✅ Agent | 39 | 5 | 635 |
+| ✅ Agent | 39 | 5 | 636 |
 | ✅ Agent-to-Agent (A2A) | 6 | 1 | 85 |
 | ✅ Approval | 2 | 1 | 163 |
 | ✅ Audio | 3 | 1 | 101 |
@@ -32,7 +32,7 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | ✅ Code Execution | 5 | 1 | 104 |
 | ✅ Conditions | 1 | 1 | 132 |
 | ✅ Configuration | 2 | 1 | 128 |
-| ✅ Context Management | 21 | 1 | 83 |
+| ✅ Context Management | 21 | 1 | 96 |
 | ✅ Criteria | 4 | 1 | 70 |
 | ✅ Database | 2 | 1 | 198 |
 | ✅ Display | 12 | 1 | 64 |
@@ -50,7 +50,7 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | ✅ Hooks | 12 | 1 | 339 |
 | ✅ Image | 4 | 1 | 85 |
 | ✅ Knowledge | 12 | 1 | 150 |
-| ✅ LLM | 10 | 1 | 151 |
+| ✅ LLM | 10 | 1 | 207 |
 | ✅ Loops | 7 | 1 | 134 |
 | ✅ MCP | 11 | 1 | 200 |
 | ✅ Memory | 11 | 1 | 273 |
@@ -65,7 +65,7 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | ✅ Providers | 3 | 1 | 74 |
 | ✅ Query | 5 | 1 | 57 |
 | ✅ RAG | 6 | 1 | 78 |
-| ✅ Realtime | 3 | 1 | 66 |
+| ✅ Realtime | 3 | 1 | 87 |
 | ✅ Reflection | 4 | 1 | 129 |
 | ✅ Retrieval | 4 | 1 | 72 |
 | ✅ Routing | 1 | 1 | 78 |
