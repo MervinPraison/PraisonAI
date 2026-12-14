@@ -1627,13 +1627,10 @@ Your Role: {self.role}"""
                 if not fname:
                     logger.warning("Tool %r not recognized (no name)", tool)
                     continue
-                tool_def = self._generate_tool_definition(fname)
-                if not tool_def:
-                    # Per-turn tools (Task(tools=) / chat(tools=)) are not in
-                    # self.tools; build the schema from the callable passed in,
-                    # as _dispatch_tools() already makes them executable.
-                    from ..tools.schema import build_tool_definition
-                    tool_def = build_tool_definition(tool, fname)
+                # Use the passed callable to match the turn's dispatch order.
+                # An agent tool with the same name can have a different schema.
+                from ..tools.schema import build_tool_definition
+                tool_def = build_tool_definition(tool, fname)
                 if tool_def:
                     formatted_tools.append(tool_def)
                 else:

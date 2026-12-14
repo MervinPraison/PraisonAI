@@ -105,3 +105,38 @@ class TestPerTurnFunctionToolsAdvertised:
                       tools=[get_stock_price], output="silent")
         names = [t["function"]["name"] for t in agent._format_tools_for_completion()]
         assert names == ["get_stock_price"]
+
+
+def test_per_turn_callable_schema_matches_executed_callable():
+    calls = []
+
+    def lookup(old_parameter: str) -> str:
+        raise AssertionError("The turn override must take precedence")
+
+    def turn_lookup(symbol: str) -> str:
+        calls.append(symbol)
+        return f"Looked up {symbol}"
+
+    turn_lookup.__name__ = "lookup"
+    agent = Agent(
+        name="a", instructions="x", llm="gpt-4o-mini", tools=[lookup],
+        output="silent", rules=False,
+    )
+    call = SimpleNamespace(
+        id="turn-lookup",
+        type="function",
+        function=SimpleNamespace(name="lookup", arguments='{"symbol":"test"}'),
+    )
+    tool_response = SimpleNamespace(choices=[SimpleNamespace(
+        message=SimpleNamespace(content=None, tool_calls=[call]),
+    )])
+    client = OpenAIClient(api_key="test", base_url="http://localhost:1/v1")
+    client._async_client = MagicMock()
+    create = AsyncMock(side_effect=[tool_response, _completion()])
+    client._async_client.chat.completions.create = create
+    agent._Agent__openai_client = client
+
+    assert asyncio.run(agent.achat("hello", tools=[turn_lookup], stream=False)) == "initial answer"
+    schema = create.call_args_list[0].kwargs["tools"][0]["function"]
+    assert list(schema["parameters"]["properties"]) == ["symbol"]
+    assert calls == ["test"]
