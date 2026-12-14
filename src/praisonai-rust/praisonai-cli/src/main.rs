@@ -9,6 +9,8 @@
 
 mod commands;
 
+use std::{num::NonZeroU64, time::Duration};
+
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use praisonai::jobs::{JobListOptions, JobSubmitRequest, JobsClient};
@@ -44,6 +46,11 @@ enum Commands {
         /// Jobs server URL, including any reverse-proxy path prefix
         #[arg(long, default_value = "http://127.0.0.1:8005")]
         base_url: String,
+
+        /// HTTP request timeout in seconds, including the response body (default: 30).
+        /// Set the submit JSON's timeout field to limit server-side job execution.
+        #[arg(long, value_name = "SECONDS")]
+        request_timeout: Option<NonZeroU64>,
 
         #[command(subcommand)]
         action: JobAction,
@@ -114,9 +121,20 @@ enum JobAction {
     Cancel { job_id: String },
 }
 
-async fn run_jobs(base_url: &str, action: JobAction) -> Result<()> {
+async fn run_jobs(
+    base_url: &str,
+    request_timeout: Option<NonZeroU64>,
+    action: JobAction,
+) -> Result<()> {
     let key = std::env::var("PRAISONAI_JOBS_API_KEY").ok();
-    let client = JobsClient::new(base_url, key.as_deref())?;
+    let client = match request_timeout {
+        Some(seconds) => JobsClient::with_request_timeout(
+            base_url,
+            key.as_deref(),
+            Duration::from_secs(seconds.get()),
+        ),
+        None => JobsClient::new(base_url, key.as_deref()),
+    }?;
     let output = match action {
         JobAction::Submit {
             request,
@@ -163,7 +181,11 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Some(Commands::Jobs { base_url, action }) => run_jobs(&base_url, action).await,
+        Some(Commands::Jobs {
+            base_url,
+            request_timeout,
+            action,
+        }) => run_jobs(&base_url, request_timeout, action).await,
         Some(Commands::Chat {
             model,
             instructions,

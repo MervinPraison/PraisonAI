@@ -93,6 +93,10 @@ praisonai-rust jobs cancel run_123
 ```
 
 Use `praisonai-rust jobs --base-url <URL> <subcommand>` to select another server.
+Set `--request-timeout <SECONDS>` before the Jobs subcommand to change the
+30-second HTTP deadline, including the time to receive the response body.
+Use a positive integer, for example `praisonai-rust jobs --request-timeout 60 list`.
+The submit JSON's `timeout` field controls server-side job execution separately.
 
 ## Features
 
