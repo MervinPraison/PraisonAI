@@ -61,9 +61,11 @@ export class ContextBudgeter {
     }
 
     /**
-     * Request allocation
+     * Request allocation for a finite, positive number of tokens.
      */
     allocate(name: string, requested: number, priority: number = 5): BudgetAllocation | null {
+        if (!Number.isFinite(requested) || requested <= 0) return null;
+
         const available = this.getAvailable();
 
         if (requested > available) {

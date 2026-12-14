@@ -25,6 +25,18 @@ describe('ContextBudgeter', () => {
     expect(budget.getAvailable()).toBe(10);
   });
 
+  it.each([NaN, Infinity, -Infinity, 0, -1])('rejects allocation size %s without changing the budget', (size) => {
+    const budget = new ContextBudgeter({ totalBudget: 100, responseReserve: 0, strategy: 'priority' });
+    const existing = budget.allocate('existing', 75, 1)!;
+    expect(budget.use(existing.id, 75)).toBe(true);
+    const allocations = budget.getAllocations().map(allocation => ({ ...allocation }));
+    const stats = budget.getStats();
+
+    expect(budget.allocate('invalid', size, 10)).toBeNull();
+    expect(budget.getAllocations()).toEqual(allocations);
+    expect(budget.getStats()).toEqual(stats);
+  });
+
   it('evicts enough used tokens when making room for a higher priority allocation', () => {
     const budget = new ContextBudgeter({ totalBudget: 100, responseReserve: 0, strategy: 'priority' });
     const unused = budget.allocate('unused', 90, 1)!;
