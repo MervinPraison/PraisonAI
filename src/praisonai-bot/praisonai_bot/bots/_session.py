@@ -1192,13 +1192,15 @@ class BotSessionManager:
         not a core ``ToolPolicy`` (e.g. a custom ``filter_tools`` object).
         """
         try:
-            from praisonaiagents.gateway.protocols import AdmittedTurn, ToolPolicy
+            from praisonaiagents.gateway.protocols import ToolPolicy
+
+            from ._ingress import _AdmittedTurn
         except ImportError:  # pragma: no cover - core predates Issue #7159
             return None
         if tool_policy is not None and not isinstance(tool_policy, ToolPolicy):
             return None
         name = getattr(agent, "name", "")
-        return AdmittedTurn(
+        return _AdmittedTurn(
             agent=name if isinstance(name, str) else "", tool_policy=tool_policy
         ).to_dict()
 
@@ -1215,9 +1217,9 @@ class BotSessionManager:
         if not callable(getter):
             return tool_policy
         try:
-            from praisonaiagents.gateway.protocols import AdmittedTurn
+            from ._ingress import _AdmittedTurn
 
-            grant = AdmittedTurn.from_dict(getter(journal_key))
+            grant = _AdmittedTurn.from_dict(getter(journal_key))
         except Exception as e:
             logger.warning("Could not read frozen authority for %s: %s", journal_key, e)
             return tool_policy

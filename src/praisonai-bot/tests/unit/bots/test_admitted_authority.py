@@ -14,9 +14,9 @@ import sqlite3
 import pytest
 
 from praisonai_bot.bots._dlq import InboundDLQ
-from praisonai_bot.bots._ingress import InboundJournal
+from praisonai_bot.bots._ingress import InboundJournal, _AdmittedTurn
 from praisonai_bot.bots._session import BotSessionManager
-from praisonaiagents.gateway.protocols import AdmittedTurn, RouteBinding
+from praisonaiagents.gateway.protocols import RouteBinding
 
 
 def _named(name):
@@ -91,8 +91,8 @@ async def test_failed_turn_parks_frozen_authority_in_dlq(tmp_path):
         await mgr.chat(agent, "u1", "hi", tool_policy=UNTRUSTED)
 
     (entry,) = dlq.list()
-    grant = AdmittedTurn.from_dict(json.loads(entry.authority))
-    assert grant == AdmittedTurn(agent="support", tool_policy=UNTRUSTED)
+    grant = _AdmittedTurn.from_dict(json.loads(entry.authority))
+    assert grant == _AdmittedTurn(agent="support", tool_policy=UNTRUSTED)
 
     # Replaying under the frozen grant applies the admitted scope.
     await mgr.chat(agent, entry.user_id, entry.prompt, tool_policy=grant.tool_policy)
@@ -133,3 +133,36 @@ def test_dlq_without_authority_kwarg_still_receives_entry(tmp_path):
     legacy = LegacyDLQ()
     enqueue_inbound(legacy, authority="{}", platform="t", user_id="u", prompt="p", error="e")
     assert legacy.calls == [{"platform": "t", "user_id": "u", "prompt": "p", "error": "e"}]
+
+
+def test_legacy_dlq_row_replays_without_a_core_admission_record(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from praisonai_bot import bots
+    from praisonai_bot.cli.commands.bot import app
+    from praisonai_bot.cli.features.bots_cli import BotHandler
+    from praisonaiagents.gateway import protocols
+
+    config = tmp_path / "bot.yaml"
+    config.write_text("platform: telegram\n", encoding="utf-8")
+    queue = tmp_path / "dlq.sqlite"
+    dlq = InboundDLQ(path=queue)
+    dlq.enqueue(platform="telegram", user_id="u1", prompt="hello", error="temporary failure")
+    replayed = []
+
+    class RecordingSession:
+        def __init__(self, *, platform):
+            assert platform == "telegram"
+
+        async def chat(self, agent, user_id, prompt, **kwargs):
+            replayed.append((user_id, prompt))
+
+    monkeypatch.setattr(BotHandler, "_load_agent", lambda *a, **kw: object())
+    monkeypatch.setattr(bots, "BotSessionManager", RecordingSession)
+    monkeypatch.delattr(protocols, "AdmittedTurn", raising=False)
+
+    result = CliRunner().invoke(app, ["dlq", "replay", "--config", str(config), "--path", str(queue)])
+
+    assert result.exit_code == 0, result.output
+    assert replayed == [("u1", "hello")]
+    assert dlq.size() == 0

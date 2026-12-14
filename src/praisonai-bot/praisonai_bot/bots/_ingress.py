@@ -57,7 +57,7 @@ import time
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 try:  # Core delivery-guarantee policy (Issue #3519); optional at import time.
     from praisonaiagents.gateway import AttemptAndAgeDeadLetterPolicy
@@ -82,6 +82,50 @@ _DEFAULT_MAX_ATTEMPTS = 5
 # quickly does not permanently drop a deliverable inbound message. 6h ≫ any
 # realistic channel incident yet well under the 30-day retention TTL.
 _DEFAULT_DEAD_LETTER_MIN_AGE_SECONDS = 6 * 3600
+
+
+if TYPE_CHECKING:
+    from praisonaiagents.gateway.protocols import ToolPolicy
+
+
+@dataclass(frozen=True)
+class _AdmittedTurn:
+    """Tool policy data persisted with an inbound journal or dead-letter row."""
+
+    agent: str = ""
+    tool_policy: Optional[ToolPolicy] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        """JSON-safe form for durable storage."""
+        policy = self.tool_policy
+        return {
+            "agent": self.agent,
+            "tool_policy": None if policy is None else {
+                "allow_tools": None if policy.allow_tools is None else sorted(policy.allow_tools),
+                "deny_tools": sorted(policy.deny_tools),
+                "deny_substrings": list(policy.deny_substrings),
+            },
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> Optional["_AdmittedTurn"]:
+        """Rebuild a grant; ``None`` when absent or malformed (legacy entry)."""
+        if not isinstance(data, dict):
+            return None
+        raw = data.get("tool_policy")
+        if raw is not None and not isinstance(raw, dict):
+            return None
+        policy = None
+        if raw is not None:
+            from praisonaiagents.gateway.protocols import ToolPolicy
+
+            allow = raw.get("allow_tools")
+            policy = ToolPolicy(
+                allow_tools=None if allow is None else {str(t) for t in allow},
+                deny_tools={str(t) for t in raw.get("deny_tools") or ()},
+                deny_substrings=[str(s) for s in raw.get("deny_substrings") or ()],
+            )
+        return cls(agent=str(data.get("agent") or ""), tool_policy=policy)
 
 
 @dataclass(frozen=True)

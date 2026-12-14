@@ -66,8 +66,8 @@ class DLQEntry:
     user_name: str
     error: str
     attempts: int
-    # JSON ``AdmittedTurn`` frozen at admission (Issue #7159); "" for legacy
-    # entries. Replay with ``AdmittedTurn.from_dict(json.loads(...))``.
+    # JSON ``_AdmittedTurn`` frozen at admission (Issue #7159); "" for legacy
+    # entries. Replay with ``_AdmittedTurn.from_dict(json.loads(...))``.
     authority: str = ""
 
 
