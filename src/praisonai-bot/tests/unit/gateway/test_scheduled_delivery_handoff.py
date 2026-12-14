@@ -23,6 +23,7 @@ def state_dir(monkeypatch, tmp_path):
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setenv("GATEWAY_AUTH_TOKEN", "isolated-test-token")
     return port_utils.resolve_state_dir()
 
 
@@ -136,10 +137,10 @@ async def test_resident_gateway_takes_precedence_over_standalone_sender(monkeypa
         lock.release_lock()
 
     assert sent == [(target, "no gateway")]
-    entry = ScheduledDeliveryHandoff(state_dir).claim_next(("whatsapp",))
-    assert (entry.target, entry.text) == (target, "with gateway")
-    bare = ScheduledDeliveryHandoff(state_dir).claim_next(("whatsapp",))
-    assert bare.target.channel_id == "scheduler-home"
+    gateway = WebSocketGateway()
+    gateway._channel_bots["whatsapp"] = adapter = Adapter()
+    await gateway._drain_scheduled_deliveries(ScheduledDeliveryHandoff(state_dir))
+    assert adapter.messages == [("room", "with gateway", None), ("scheduler-home", "bare target", None)]
 
 
 @pytest.mark.asyncio
@@ -415,7 +416,7 @@ async def test_corrupt_handoff_db_allows_only_fresh_standalone_delivery(monkeypa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("operation", ["shutdown", "reload", "expired", "disconnected", "cancelled"])
+@pytest.mark.parametrize("operation", ["shutdown", "reload", "expired", "disconnected", "paused", "cancelled"])
 async def test_inflight_claim_finishes_before_channel_teardown(monkeypatch, state_dir, operation):
     import threading
 
@@ -458,6 +459,8 @@ async def test_inflight_claim_finishes_before_channel_teardown(monkeypatch, stat
             assert not teardown.done()
         if operation == "disconnected":
             adapter.is_running = False
+        if operation == "paused":
+            monkeypatch.setattr(gateway._channel_supervisor, "get_status", lambda _: SimpleNamespace(manual_pause=True))
         if operation == "cancelled":
             teardown.cancel()
             await asyncio.sleep(0)
@@ -470,7 +473,7 @@ async def test_inflight_claim_finishes_before_channel_teardown(monkeypatch, stat
         else:
             await teardown
         await gateway._stop_scheduled_delivery_handoff()
-        if operation in ("expired", "disconnected"):
+        if operation in ("expired", "disconnected", "paused"):
             assert handoff.status("first") == "pending"
             assert not adapter.messages
             first = handoff.claim_next(("relay",))
@@ -605,3 +608,62 @@ async def test_transient_send_result_stays_uncertain(state_dir):
     await gateway._drain_scheduled_deliveries(handoff)
     assert handoff.status("timeout") == "unknown"
     adapter.send_message.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_alias_stays_with_the_advertised_account(state_dir):
+    gateway = WebSocketGateway()
+    handoff = ScheduledDeliveryHandoff(state_dir)
+    work, personal = Adapter(), Adapter()
+    work.platform = personal.platform = "relay"
+    gateway._channel_bots["work"] = work
+    lock = port_utils.state_lock(state_dir)
+    assert lock.acquire_lock("127.0.0.1", 8765)
+    try:
+        handoff.publish_channels(lock.get_lock_info(), gateway._scheduled_channels())
+        target = DeliveryTarget(channel="relay", channel_id="room")
+        handoff.route_result("job", target, "text", "agent", standalone=False, fresh=True)
+    finally:
+        lock.release_lock()
+    gateway._channel_bots.clear()
+    gateway._channel_bots["personal"] = personal
+    await gateway._drain_scheduled_deliveries(handoff)
+    assert not personal.messages and handoff.status("job") == "pending"
+    gateway._channel_bots.clear()
+    gateway._channel_bots["work"] = work
+    await gateway._drain_scheduled_deliveries(handoff)
+    assert work.messages == [("room", "text", None)]
+
+
+@pytest.mark.asyncio
+async def test_exact_case_and_cancellation_before_direct_send(state_dir, monkeypatch):
+    import threading
+
+    reserved, release = threading.Event(), threading.Event()
+    original = ScheduledDeliveryHandoff._reserve_direct
+
+    def reserve(self, *args):
+        won = original(self, *args)
+        reserved.set()
+        assert release.wait(5)
+        return won
+
+    monkeypatch.setattr(ScheduledDeliveryHandoff, "_reserve_direct", reserve)
+    target = DeliveryTarget(channel="Work", channel_id="room")
+    job = SimpleNamespace(id="once", delivery=target, _retiring=1, last_run_at=123, _run_counted=True)
+    handler = AsyncMock()
+    executor = ScheduledAgentExecutor(None, lambda _: None, delivery_handler=handler)
+    task = asyncio.create_task(executor._deliver_result(JobResult(job=job), "report"))
+    try:
+        assert await asyncio.to_thread(reserved.wait, 5)
+        task.cancel()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    handler.assert_not_called()
+    gateway = WebSocketGateway()
+    gateway._channel_bots.update({"Work": Adapter(), "work": Adapter()})
+    await gateway._drain_scheduled_deliveries(ScheduledDeliveryHandoff(state_dir))
+    assert gateway._channel_bots["Work"].messages == [("room", "report", None)]
+    assert not gateway._channel_bots["work"].messages

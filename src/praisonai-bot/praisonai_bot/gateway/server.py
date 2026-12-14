@@ -241,10 +241,9 @@ class _ChannelBotOS:
 
     def routes(self) -> Dict[str, str]:
         """Map explicit names and unambiguous platform aliases to configured bots."""
-        names = {}
+        names = {name: name for name in self._channel_bots}
         for name in self._channel_bots:
-            key = name.lower()
-            names[key] = key if key in self._channel_bots else name
+            names.setdefault(name.lower(), name)
         aliases = {}
         for name, bot in self._channel_bots.items():
             platform = getattr(bot, "platform", None)
@@ -8621,7 +8620,7 @@ class WebSocketGateway:
         try:
             while not stop.is_set():
                 try:
-                    owned = () if self._draining else tuple(sorted(self._scheduled_channels()))
+                    owned = {} if self._draining else self._scheduled_channels()
                     if lock_info and owned != published:
                         try:
                             await asyncio.to_thread(handoff.publish_channels, lock_info, owned)
@@ -8649,7 +8648,7 @@ class WebSocketGateway:
             finally:
                 if lock_info and published:
                     try:
-                        await asyncio.to_thread(handoff.publish_channels, lock_info, ())
+                        await asyncio.to_thread(handoff.publish_channels, lock_info, {})
                     except OSError:
                         logger.warning("Could not clear scheduled channels", exc_info=True)
 
@@ -8693,10 +8692,11 @@ class WebSocketGateway:
             await asyncio.to_thread(handoff.settle, *self._scheduled_delivery_outcome)
             self._scheduled_delivery_outcome = None
 
-    @staticmethod
-    def _scheduled_adapter_ready(bot: Any) -> bool:
+    def _scheduled_adapter_ready(self, name: str) -> bool:
+        bot = self._channel_bots.get(name)
         return (
-            bot is not None and getattr(bot, "is_running", True) is not False
+            bot is not None and not self._channel_supervisor.get_status(name).manual_pause
+            and getattr(bot, "is_running", True) is not False
             and getattr(getattr(bot, "_web_adapter", None), "is_connected", True) is not False
         )
 
@@ -8712,13 +8712,13 @@ class WebSocketGateway:
             # Release between entries so a waiting reload takes priority.
             async with self._reload_lock:
                 routes = self._scheduled_channels()
-                ready = tuple(
-                    target for target, name in routes.items()
-                    if self._scheduled_adapter_ready(self._channel_bots.get(name))
-                )
+                ready = []
+                for route, name in routes.items():
+                    if self._scheduled_adapter_ready(name):
+                        ready.extend((route, handoff._bound_route(route, name)))
                 if not ready:
                     return
-                entry = await asyncio.to_thread(handoff.claim_next, ready)
+                entry = await asyncio.to_thread(handoff.claim_next, tuple(ready))
                 if entry is None:
                     return
                 status = "unknown"
@@ -8726,8 +8726,9 @@ class WebSocketGateway:
                 deadline = getattr(self, "_shutdown_deadline_at", None)
                 if self._scheduled_delivery_stop.is_set() and deadline is not None:
                     timeout = min(timeout, max(0, deadline - time.monotonic() - 1))
-                channel = routes[entry.target.channel.lower()]
-                if timeout <= 0 or not self._scheduled_adapter_ready(self._channel_bots.get(channel)):
+                requested = entry.target.channel
+                channel = routes.get(requested) or routes[requested.lower()]
+                if timeout <= 0 or not self._scheduled_adapter_ready(channel):
                     # No dispatch has started. Preserve the payload for the next gateway.
                     self._scheduled_delivery_outcome = (entry.key, "pending")
                     await self._settle_scheduled_delivery(handoff)
@@ -8756,7 +8757,7 @@ class WebSocketGateway:
         if router is None:
             return "failed"
         target = entry.target
-        platform = target.channel.lower()
+        platform = target.channel if target.channel in self._channel_bots else target.channel.lower()
         channel_id, thread_id = target.channel_id, target.thread_id
         if not channel_id:
             from .home_channels import HomeChannelRegistry

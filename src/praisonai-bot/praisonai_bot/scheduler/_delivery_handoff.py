@@ -8,7 +8,7 @@ A claim is committed before dispatch. Only an unstarted send can be released.
 from __future__ import annotations
 
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 import sqlite3
@@ -35,24 +35,36 @@ class ScheduledDeliveryHandoff:
     def _gateway_identity(lock_info: dict) -> list:
         return [lock_info.get(key) for key in ("pid", "create_time", "timestamp")]
 
-    def publish_channels(self, lock_info: dict, channels: tuple[str, ...]) -> None:
+    def publish_channels(self, lock_info: dict, channels: tuple[str, ...] | dict[str, str]) -> None:
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         atomic_write_json(str(self._channels_path), {
             "gateway": self._gateway_identity(lock_info),
-            "channels": list(channels),
+            "channels": channels,
         })
 
-    def gateway_owns(self, lock_info: dict | None, channel: str) -> bool:
+    def _gateway_routes(self, lock_info: dict | None) -> dict[str, str]:
         if not lock_info or not lock_info.get("is_running"):
-            return False
+            return {}
         try:
             snapshot = json.loads(self._channels_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            return False
+            return {}
         if not isinstance(snapshot, dict) or snapshot.get("gateway") != self._gateway_identity(lock_info):
-            return False
+            return {}
         channels = snapshot.get("channels")
-        return isinstance(channels, list) and channel.lower() in channels
+        if isinstance(channels, list):
+            return {key: key for key in channels if isinstance(key, str)}
+        return channels if isinstance(channels, dict) else {}
+
+    def gateway_owns(self, lock_info: dict | None, channel: str) -> bool:
+        routes = self._gateway_routes(lock_info)
+        return channel in routes or channel.lower() in routes
+
+    @staticmethod
+    def _bound_route(route: str, account: str) -> str:
+        # Reuse the indexed queue partition. A reload must not move an
+        # accepted platform alias to a different configured account.
+        return json.dumps([route, account])
 
     @contextmanager
     def _db(self):
@@ -79,29 +91,37 @@ class ScheduledDeliveryHandoff:
         *, standalone: bool, fresh: bool,
     ) -> str | None:
         """Return the handoff status, or None to use the standalone sender."""
-        if standalone:
-            from ..gateway.port_utils import state_lock
+        from ..gateway.port_utils import state_lock
 
-            lock = state_lock(self.state_dir).get_lock_info() if self.state_dir.is_dir() else None
-            if not self.gateway_owns(lock, target.channel):
-                # A new occurrence can use its sender even when SQLite is unavailable.
-                # Replayed occurrences must first rule out a prior gateway attempt.
-                try:
-                    return self.status(key)
-                except (sqlite3.Error, OSError):
-                    if not fresh:
-                        raise
-                    return None
-        return self.enqueue(key, target, text, authored_by)
+        lock = state_lock(self.state_dir).get_lock_info() if self.state_dir.is_dir() else None
+        routes = self._gateway_routes(lock)
+        route = target.channel if target.channel in routes else target.channel.lower()
+        account = routes.get(route)
+        if isinstance(account, str) and account:
+            target = replace(target, channel=route)
+            route = self._bound_route(route, account)
+        elif standalone:
+            # A fresh standalone send may proceed without SQLite. Recoverable
+            # one-shots still need to reserve their key before dispatch.
+            try:
+                return self.status(key)
+            except (sqlite3.Error, OSError):
+                if not fresh:
+                    raise
+                return None
+        return self._enqueue(key, target, text, authored_by, route)
 
     def enqueue(self, key: str, target: DeliveryTarget, text: str, authored_by: str) -> str:
+        return self._enqueue(key, target, text, authored_by, target.channel.lower())
+
+    def _enqueue(self, key: str, target: DeliveryTarget, text: str, authored_by: str, route: str) -> str:
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with self._db() as conn:
             conn.execute("PRAGMA journal_mode = WAL")
             conn.execute("""
                 INSERT INTO handoff (key, channel, target, text, authored_by)
                 VALUES (?, ?, ?, ?, ?) ON CONFLICT(key) DO NOTHING
-            """, (key, target.channel.lower(), json.dumps(target.to_dict()), text, authored_by))
+            """, (key, route, json.dumps(target.to_dict()), text, authored_by))
             return conn.execute("SELECT status FROM handoff WHERE key = ?", (key,)).fetchone()[0]
 
     def status(self, key: str) -> str | None:
@@ -128,6 +148,14 @@ class ScheduledDeliveryHandoff:
                 INSERT INTO handoff (key, channel, authored_by, status)
                 VALUES (?, ?, ?, 'unknown') ON CONFLICT(key) DO NOTHING
             """, (key, channel.lower(), authored_by)).rowcount == 1
+
+    def _defer_direct(self, key: str, target: DeliveryTarget, text: str) -> None:
+        """Keep the original payload when cancellation wins before dispatch."""
+        with self._db() as conn:
+            conn.execute("""
+                UPDATE handoff SET status = 'pending', target = ?, text = ?
+                WHERE key = ? AND status = 'unknown'
+            """, (json.dumps(target.to_dict()), text, key))
 
     def _settle_direct(self, key: str, status: str) -> None:
         with self._db() as conn:

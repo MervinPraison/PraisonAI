@@ -1679,8 +1679,17 @@ class ScheduledAgentExecutor:
             # Either direct path can be followed by a retry in another process.
             # Only retiring jobs are re-offered after a crash.
             if retiring and sender is not None:
-                if not await asyncio.to_thread(handoff._reserve_direct, key, delivery.channel, authored_by):
-                    return False
+                reservation = asyncio.create_task(asyncio.to_thread(
+                    handoff._reserve_direct, key, delivery.channel, authored_by,
+                ))
+                try:
+                    if not await asyncio.shield(reservation):
+                        return False
+                except asyncio.CancelledError:
+                    # Let SQLite finish, then defer only our own unstarted send.
+                    if await reservation:
+                        await asyncio.to_thread(handoff._defer_direct, key, delivery, text)
+                    raise
                 direct_receipt = handoff
         if sender is None:
             raise RuntimeError(
