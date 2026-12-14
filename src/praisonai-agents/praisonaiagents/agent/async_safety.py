@@ -11,6 +11,8 @@ from typing import Any
 from contextlib import contextmanager, asynccontextmanager
 from weakref import WeakKeyDictionary
 
+from ..errors import PraisonAIError
+
 
 def run_async_in_sync_context(coro):
     """
@@ -42,6 +44,10 @@ def run_async_in_sync_context(coro):
     """
     from ..utils.async_bridge import run_coroutine_from_any_context
     return run_coroutine_from_any_context(coro, timeout=None)
+
+
+class _LockAcquireTimeout(TimeoutError, PraisonAIError):
+    """The shared mutex was still held when the acquire timed out."""
 
 
 class DualLock:
@@ -95,11 +101,12 @@ class DualLock:
         return result
     
     @contextmanager
-    def sync(self):
+    def sync(self, *, timeout: float | None = None):
         """Acquire lock in synchronous context using the shared mutex.
 
         Re-entrant for the same thread: a nested ``sync()`` on the thread that
         already holds the mutex does not re-acquire (and cannot self-deadlock).
+        A timed acquire raises TimeoutError without entering the context.
         """
         me = threading.get_ident()
         with self._owner_lock:
@@ -107,7 +114,10 @@ class DualLock:
             if reentrant:
                 self._owner_depth += 1
         if not reentrant:
-            self._thread_lock.acquire()
+            if timeout is None:
+                self._thread_lock.acquire()
+            elif not self._thread_lock.acquire(timeout=timeout):
+                raise _LockAcquireTimeout("Timed out acquiring the shared lock")
             with self._owner_lock:
                 self._owner_thread = me
                 self._owner_depth = 1

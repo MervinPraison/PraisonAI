@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 import inspect
 import re
-from contextlib import contextmanager, asynccontextmanager
+from contextlib import ExitStack, contextmanager, asynccontextmanager
 from praisonaiagents._logging import get_logger
 from ..llm.model_providers import DEFAULT_MODEL
 import asyncio
@@ -164,7 +164,8 @@ from ..errors import (
     HandoffCycleError, 
     HandoffDepthError, 
     HandoffTimeoutError,
-    HandoffValidationError
+    HandoffValidationError,
+    PraisonAIConfigError,
 )
 
 _UNSAFE_TOOL_NAME = re.compile(r"[^a-z0-9_-]+")
@@ -615,7 +616,9 @@ class Handoff:
             self.agent.chat_history = original
 
     @contextmanager
-    def _seed_target_history(self, prior_messages: Optional[List[Any]]):
+    def _seed_target_history(
+        self, prior_messages: Optional[List[Any]], *, lock_timeout: Optional[float] = None
+    ):
         """Temporarily seed the filtered handoff context onto the target agent.
 
         The configured ``context_policy``/``input_filter`` produce the messages the
@@ -635,7 +638,7 @@ class Handoff:
         seeded turn stays atomic. This is the synchronous variant.
         """
         lock = _get_handoff_seed_lock(self.agent)
-        with lock.sync():
+        with lock.sync(timeout=lock_timeout):
             seeded, original = self._apply_seed(prior_messages)
             try:
                 yield
@@ -683,53 +686,81 @@ class Handoff:
             target_model_ref,
             _get_handoff_depth(),
         )
-        abandoned = threading.Event()
-
         def _call():
-            with self._seed_target_history(prior_messages):
-                # The caller may have timed out while we waited for the lock.
-                if abandoned.is_set():
-                    return None
-                response = self.agent.chat(prompt, tools=effective_tools)
-                return self._raise_if_target_failed(response)
+            response = self.agent.chat(prompt, tools=effective_tools)
+            return self._raise_if_target_failed(response)
 
-        return self._run_with_limits(source_agent, _call, abandoned)
+        return self._run_with_limits(source_agent, _call, prior_messages)
 
     def _run_with_limits(
         self,
         source_agent: 'Agent',
         call: Callable[[], Any],
-        abandoned: threading.Event,
+        prior_messages: Optional[List[Any]],
     ) -> Any:
-        """Apply ``max_concurrent`` and ``timeout_seconds`` to a sync handoff.
+        """Apply a shared deadline to admission, history locking and execution."""
+        from .async_safety import _LockAcquireTimeout
 
-        With a timeout, ``call`` runs on a daemon thread carrying a copy of the
-        caller's context (so the handoff chain is preserved). Python threads
-        cannot be killed: a timed-out target keeps running in the background and
-        holds its concurrency slot and history lock until it returns.
-        """
-        # A nested handoff to the same target re-enters its own history lock,
-        # which only works on the same thread. The outer handoff's limits apply.
+        # Reenter the history lock on its owning thread for nested calls to the
+        # same target. The outer call already owns the slot and deadline.
         targets = _handoff_targets_var.get()
         if id(self.agent) in targets:
-            return call()
+            with self._seed_target_history(prior_messages):
+                return call()
+
+        timeout = self.config.timeout_seconds
+        if timeout != timeout:  # NaN must not silently disable the deadline.
+            raise PraisonAIConfigError("Handoff timeout_seconds cannot be NaN")
+        deadline = None
+        if timeout and timeout > 0:
+            deadline = time.monotonic() + min(timeout, threading.TIMEOUT_MAX)
+
+        def remaining():
+            if deadline is None:
+                return None
+            return min(threading.TIMEOUT_MAX, max(0.0, deadline - time.monotonic()))
+
+        def timeout_error():
+            source_name = getattr(source_agent, "name", "unknown")
+            return HandoffTimeoutError(
+                f"Handoff to {self.agent.name} timed out after {timeout}s",
+                timeout_seconds=timeout,
+                source_agent=source_name,
+                target_agent=self.agent.name,
+                agent_id=source_name,
+            )
+
+        semaphore = self._sync_semaphore
+        # Reject expired waits before allocating a worker thread.
+        if semaphore is not None and not semaphore.acquire(timeout=remaining()):
+            raise timeout_error()
 
         def _limited():
             token = _handoff_targets_var.set(targets | {id(self.agent)})
             try:
-                if self._sync_semaphore is None:
+                lock_timeout = remaining()
+                if lock_timeout == 0.0:
+                    raise timeout_error()
+                with ExitStack() as stack:
+                    try:
+                        stack.enter_context(
+                            self._seed_target_history(prior_messages, lock_timeout=lock_timeout)
+                        )
+                    except _LockAcquireTimeout as exc:
+                        raise timeout_error() from exc
+                    # The worker can have started or acquired the lock late.
+                    if remaining() == 0.0:
+                        raise timeout_error()
                     return call()
-                with self._sync_semaphore:
-                    return None if abandoned.is_set() else call()
             finally:
                 _handoff_targets_var.reset(token)
+                if semaphore is not None:
+                    semaphore.release()
 
-        timeout = self.config.timeout_seconds
-        if not timeout or timeout <= 0:
+        if deadline is None:
             return _limited()
 
         outcome: Dict[str, Any] = {}
-        ctx = contextvars.copy_context()
 
         def _worker():
             try:
@@ -737,21 +768,22 @@ class Handoff:
             except BaseException as e:  # re-raised on the caller's thread
                 outcome["error"] = e
 
-        worker = threading.Thread(
-            target=_worker, name=f"handoff-{self.agent.name}", daemon=True
-        )
-        worker.start()
-        worker.join(min(timeout, threading.TIMEOUT_MAX))
-        if worker.is_alive():
-            abandoned.set()
-            source_name = getattr(source_agent, "name", "unknown")
-            raise HandoffTimeoutError(
-                f"Handoff to {self.agent.name} timed out after {timeout}s",
-                timeout_seconds=timeout,
-                source_agent=source_name,
-                target_agent=self.agent.name,
-                agent_id=source_name,
+        try:
+            ctx = contextvars.copy_context()
+            worker = threading.Thread(
+                target=_worker, name=f"handoff-{self.agent.name}", daemon=True
             )
+            worker.start()
+        except Exception:
+            if semaphore is not None:
+                semaphore.release()
+            raise
+
+        # A running target cannot be killed. It keeps its slot and history
+        # lock until it exits; only queued work is prevented from starting.
+        worker.join(remaining())
+        if worker.is_alive():
+            raise timeout_error()
         if "error" in outcome:
             raise outcome["error"]
         return outcome["response"]

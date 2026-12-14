@@ -83,3 +83,99 @@ def test_sync_handoffs_respect_max_concurrent():
     time.sleep(0.2)
     # The queued call was abandoned: it must not run after its caller gave up.
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("reuse_handoff", [True, False])
+def test_timed_out_waiters_release_workers_before_target_finishes(reuse_handoff):
+    source, target = _agents()
+    target.name = f"bounded_waiters_{reuse_handoff}"
+    config = HandoffConfig(timeout_seconds=0.15, max_concurrent=1)
+    first_handoff = Handoff(target, config=config)
+    release = threading.Event()
+    calls = []
+    workers = []
+
+    def chat(prompt, **kwargs):
+        calls.append(threading.current_thread())
+        release.wait(5)
+        return "done"
+
+    target.chat = chat
+    try:
+        for index in range(4):
+            handoff = first_handoff if index == 0 or reuse_handoff else Handoff(target, config=config)
+            with pytest.raises(HandoffTimeoutError):
+                handoff.execute_programmatic(source, f"task {index}")
+
+        assert len(calls) == 1
+        workers = [t for t in threading.enumerate() if t.name == f"handoff-{target.name}"]
+        for worker in workers:
+            if worker is not calls[0]:
+                worker.join(0.1)
+        assert [t for t in workers if t.is_alive()] == calls
+    finally:
+        release.set()
+        for worker in workers:
+            worker.join(1)
+
+    assert not any(t.is_alive() for t in workers)
+    assert first_handoff.execute_programmatic(source, "after release").response == "done"
+
+
+@pytest.mark.parametrize("timeout", [0, 1])
+def test_sync_handoff_can_reenter_target_on_same_thread(timeout):
+    source, target = _agents()
+    handoff = Handoff(target, config=HandoffConfig(timeout_seconds=timeout, max_concurrent=1))
+    called_on = []
+
+    def chat(prompt, **kwargs):
+        called_on.append(threading.current_thread())
+        if len(called_on) == 1:
+            return handoff.execute_programmatic(source, "second").response
+        return "nested result"
+
+    target.chat = chat
+    assert handoff.execute_programmatic(source, "first").response == "nested result"
+    assert len(called_on) == 2 and called_on[0] is called_on[1]
+    if not timeout:
+        assert called_on[0] is threading.current_thread()
+
+
+def test_sync_handoff_preserves_timeout_error_from_history_seed(monkeypatch):
+    source, target = _agents()
+    handoff = Handoff(target, config=HandoffConfig(timeout_seconds=1))
+
+    def fail_seed(_messages):
+        raise TimeoutError("history backend did not respond")
+
+    monkeypatch.setattr(handoff, "_apply_seed", fail_seed)
+    result = handoff.execute_programmatic(source, "hello")
+    assert not result.success
+    assert result.error == "history backend did not respond"
+
+
+def test_sync_handoff_recovers_admission_after_thread_start_failure(monkeypatch):
+    source, target = _agents()
+    target.chat = lambda *args, **kwargs: "ok"
+    handoff = Handoff(target, config=HandoffConfig(timeout_seconds=1, max_concurrent=1))
+
+    def fail_start(_thread):
+        raise RuntimeError("worker could not start")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(threading.Thread, "start", fail_start)
+        result = handoff.execute_programmatic(source, "first")
+    assert not result.success
+    assert result.error == "worker could not start"
+    assert handoff.execute_programmatic(source, "retry").response == "ok"
+
+
+def test_sync_handoff_rejects_nan_timeout_before_calling_target():
+    source, target = _agents()
+    calls = []
+    target.chat = lambda *args, **kwargs: calls.append(args)
+    handoff = Handoff(target, config=HandoffConfig(timeout_seconds=float("nan")))
+    result = handoff.execute_programmatic(source, "hello")
+    assert not result.success
+    assert "timeout_seconds cannot be NaN" in result.error
+    assert not calls
