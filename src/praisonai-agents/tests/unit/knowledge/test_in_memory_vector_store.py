@@ -4,6 +4,12 @@ from praisonaiagents.errors import PraisonAIError
 from praisonaiagents.knowledge.vector_store import InMemoryVectorStore
 
 
+@pytest.fixture(autouse=True)
+def isolate_workspace(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+
 @pytest.mark.parametrize(
     ("field", "values"),
     [
