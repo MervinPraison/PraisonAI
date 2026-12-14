@@ -122,6 +122,13 @@ class ScheduledDeliveryHandoff:
             conn.execute("UPDATE handoff SET status = 'claimed' WHERE key = ?", (key,))
         return delivery
 
+    def release_unattempted_claim(self, key: str) -> None:
+        with self._db() as conn:
+            conn.execute(
+                "UPDATE handoff SET status = 'pending' WHERE key = ? AND status = 'claimed'",
+                (key,),
+            )
+
     def settle(self, key: str, status: str) -> None:
         with self._db() as conn:
             conn.execute("""

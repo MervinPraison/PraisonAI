@@ -330,3 +330,46 @@ async def test_corrupt_handoff_db_allows_only_fresh_standalone_delivery(monkeypa
     assert not retried.delivered
     assert retried.delivery_error
     assert sent == [("relay", "report")]
+
+
+@pytest.mark.asyncio
+async def test_shutdown_returns_unattempted_claim_to_pending(monkeypatch, state_dir):
+    import threading
+
+    handoff = ScheduledDeliveryHandoff(state_dir)
+    handoff.enqueue("key", DeliveryTarget(channel="relay", channel_id="room"), "report", "agent")
+    gateway = WebSocketGateway()
+    adapter = Adapter()
+    gateway._channel_bots["relay"] = adapter
+    lock = port_utils.state_lock(state_dir)
+    assert lock.acquire_lock("127.0.0.1", 8765)
+    gateway._state_lock = lock
+    claim = ScheduledDeliveryHandoff.claim_next
+    claimed = threading.Event()
+    release = threading.Event()
+
+    def held_claim(self, channels):
+        entry = claim(self, channels)
+        claimed.set()
+        assert release.wait(5)
+        return entry
+
+    monkeypatch.setattr(ScheduledDeliveryHandoff, "claim_next", held_claim)
+    gateway._scheduled_delivery_task = asyncio.create_task(
+        gateway._drain_scheduled_deliveries(handoff),
+    )
+    try:
+        assert await asyncio.to_thread(claimed.wait, 5)
+        shutdown = asyncio.create_task(gateway._cancel_scheduled_delivery_handoff())
+        await asyncio.sleep(0)
+        release.set()
+        await shutdown
+        assert handoff.status("key") == "pending"
+        assert handoff.recover_claims() == 0
+        assert not adapter.messages
+        await gateway._drain_scheduled_deliveries(handoff)
+        assert adapter.messages == [("room", "report", None)]
+    finally:
+        release.set()
+        await gateway._cancel_scheduled_delivery_handoff()
+        lock.release_lock()

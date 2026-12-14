@@ -1759,21 +1759,22 @@ class ScheduledAgentExecutor:
             status_error = exc
         if status is None:
             lock = state_lock(state_dir).get_lock_info() if state_dir.is_dir() else None
-            if not await asyncio.to_thread(handoff.gateway_owns, lock, channel):
+            if handoff_key is None and not await asyncio.to_thread(handoff.gateway_owns, lock, channel):
                 sender = resolve_standalone_sender(channel)
                 if sender is not None:
                     result = sender(delivery, text)
                     if inspect.isawaitable(result):  # plugin senders may be sync (#6099)
                         result = await result
                     return result is not False
+            if job is not None and lane != "result":
+                notice = {
+                    "target": delivery.to_dict(), "text": text,
+                    "authored_by": authored_by,
+                }
+                if not self._commit_incident(job, incident_state, handoff_key=key, notice=notice):
+                    return False
             if status_error is not None:
                 raise status_error
-            # Save the pending transition before enqueue. After a crash
-            # between these writes, a missing request is safe to retry.
-            if job is not None and lane != "result" and not self._commit_incident(
-                job, incident_state, handoff_key=key,
-            ):
-                return False
             enqueue = asyncio.to_thread(handoff.enqueue, key, delivery, text, authored_by)
             if notice_result is None:
                 status = await enqueue
@@ -1888,6 +1889,7 @@ class ScheduledAgentExecutor:
     def _commit_incident(
         self, job: "ScheduleJob", pending_state: Optional[Dict[str, Any]],
         *, handoff_key: Optional[str] = None, expected_handoff: Optional[str] = None,
+        notice: Optional[Dict[str, Any]] = None, outcome: Optional[str] = None,
     ) -> bool:
         """Stage an asynchronous notice or persist its incident transition."""
         store = self._state_store()
@@ -1908,14 +1910,27 @@ class ScheduledAgentExecutor:
             if pending_state is not None else None
         )
         if handoff_key is not None:
-            merged["incident_handoff"] = {"key": handoff_key, "transition": transition}
+            merged["incident_handoff"] = {
+                "key": handoff_key, "transition": transition, "notice": notice,
+            }
         elif transition is not None:
             merged.pop("incident", None)
             merged.pop("consecutive", None)
             merged.update(transition)
         if expected_handoff is not None:
             merged.pop("incident_handoff", None)
-        if merged == current:
+            observations = current.get("incident_observations", [])
+            if observations and observations[0]["key"] == expected_handoff:
+                event = observations[0]
+                if outcome == "failed" and event["lane"] == "recovery":
+                    # A definite failure may be retried as a distinct attempt.
+                    retry = {**event, "key": f"{job.id}:deferred:{uuid.uuid4().hex}"}
+                    merged["incident_observations"] = [retry, *observations[1:]]
+                elif len(observations) == 1:
+                    merged.pop("incident_observations", None)
+                else:
+                    merged["incident_observations"] = observations[1:]
+        if merged == current and handoff_key is None:
             return True
         try:
             compare_and_set = getattr(store, "compare_and_set_state", None)
@@ -1937,21 +1952,30 @@ class ScheduledAgentExecutor:
         pending = self._get_job_state(job).get("incident_handoff")
         if pending is None:
             return True
+        from praisonaiagents.scheduler.models import DeliveryTarget
         from ._delivery_handoff import ScheduledDeliveryHandoff
         from ..gateway.port_utils import resolve_state_dir
 
         handoff = ScheduledDeliveryHandoff(resolve_state_dir())
+        key = pending["key"]
         try:
-            outcome = await asyncio.to_thread(handoff.status, pending["key"])
+            outcome = await asyncio.to_thread(handoff.status, key)
+            notice = pending.get("notice")
+            if outcome is None and notice is not None:
+                # The original enqueue may have failed after the notice was staged.
+                outcome = await asyncio.to_thread(
+                    handoff.enqueue, key, DeliveryTarget.from_dict(notice["target"]),
+                    notice["text"], notice["authored_by"],
+                )
         except Exception:
-            logger.warning("Could not read incident delivery for job '%s'", job.id, exc_info=True)
+            logger.warning("Could not reconcile incident delivery for job '%s'", job.id, exc_info=True)
             return False
         if outcome in ("pending", "claimed"):
             return False
         # A confirmed failure leaves the notice eligible for retry. An unknown
         # send may have landed, so consume it without a second send.
         transition = pending["transition"] if outcome in ("delivered", "unknown") else None
-        return self._commit_incident(job, transition, expected_handoff=pending["key"])
+        return self._commit_incident(job, transition, expected_handoff=key, outcome=outcome)
 
     def _save_incident_observations(
         self, job: "ScheduleJob", prior: List[Dict[str, Any]], observations: List[Dict[str, Any]],
@@ -1982,22 +2006,32 @@ class ScheduledAgentExecutor:
     def _defer_incident_observation(
         self, job: "ScheduleJob", result: JobResult, lane: str, held_until: Optional[float],
     ) -> None:
-        state = self._get_job_state(job)
-        observations = list(state.get("incident_observations", []))
-        if not observations and lane == "failure":
-            from praisonaiagents.scheduler.incidents import error_signature
+        from praisonaiagents.scheduler.incidents import error_signature
 
-            transition = state.get("incident_handoff", {}).get("transition") or {}
-            incident = transition.get("incident") or {}
-            if incident.get("state") == "alerted" and incident.get("signature") == error_signature(result.error or ""):
-                return  # This is another report of the failure already queued.
-        item = {"lane": lane, "error": result.error, "held_until": held_until}
-        if lane != "failure" and observations and all(
-            observations[-1].get(key) == value for key, value in item.items()
-        ):
-            return
-        item["key"] = f"{job.id}:deferred:{uuid.uuid4().hex}"
-        self._save_incident_observations(job, observations, [*observations, item])
+        observation = {"lane": lane, "error": result.error, "held_until": held_until}
+        key = f"{job.id}:deferred:{uuid.uuid4().hex}"
+        item = {**observation, "key": key}
+        for _ in range(3):
+            state = self._get_job_state(job)
+            observations = state.get("incident_observations", [])
+            if not observations and lane == "failure":
+                transition = state.get("incident_handoff", {}).get("transition") or {}
+                incident = transition.get("incident") or {}
+                if incident.get("state") == "alerted" and incident.get("signature") == error_signature(result.error or ""):
+                    return
+            if lane != "failure" and observations and all(
+                observations[-1].get(field) == value for field, value in observation.items()
+            ):
+                if lane == "hold":
+                    result.delivery_handoff_id = observations[-1]["key"]
+                return
+            if self._save_incident_observations(job, observations, [*observations, item]):
+                if lane != "recovery":
+                    result.delivery_handoff_id = key
+                return
+            if self._get_job_state(job) == state:
+                break  # Persistent write error rather than a competing update.
+        logger.warning("Could not defer %s notice for job '%s'", lane, job.id)
 
     async def _replay_idle_incidents(self) -> None:
         store = self._state_store()
@@ -2032,6 +2066,8 @@ class ScheduledAgentExecutor:
                 )
             else:
                 await self._maybe_deliver_failure(job, previous, deferred_key=event["key"])
+            if previous.delivery_queued:
+                return False  # Reconciliation owns the observation until settlement.
             if previous.delivery_error and not previous.delivery_handoff_id:
                 return False
             if not self._save_incident_observations(job, observations, observations[1:]):

@@ -59,6 +59,12 @@ def test_run_history_tracks_gateway_delivery(monkeypatch, tmp_path, store_kind):
     human = CliRunner().invoke(app, ["runs", job.id])
     assert human.exit_code == 0, human.output
     assert " delivered" in human.output
+    store.log_run(
+        job.id, "failed", delivered=True, delivery_handoff_id="confirmed-before-db-loss",
+    )
+    confirmed = record()
+    assert confirmed["delivery_status"] == "delivered"
+    assert confirmed["delivered"] is True
 
 
 def test_config_history_preserves_other_writers_handoff(tmp_path):
@@ -160,7 +166,8 @@ async def test_cancelled_notice_records_handoff_if_enqueue_committed(
 
 
 @pytest.mark.asyncio
-async def test_idle_tick_replays_recovery_for_paused_job(monkeypatch, tmp_path):
+@pytest.mark.parametrize("first_outcome", ["failed", "unknown"])
+async def test_idle_tick_replays_recovery_for_paused_job(monkeypatch, tmp_path, first_outcome):
     from praisonai.scheduler.run_policy import RunPolicy
     from praisonai_bot.scheduler.executor import JobResult
 
@@ -185,8 +192,14 @@ async def test_idle_tick_replays_recovery_for_paused_job(monkeypatch, tmp_path):
     assert await executor.tick_all() == []
     recovered = handoff.claim_next(("relay",))
     assert "recovered" in recovered.text
-    handoff.settle(recovered.key, "delivered")
+    handoff.settle(recovered.key, first_outcome)
     assert await executor.tick_all() == []
+    if first_outcome == "failed":
+        retry = handoff.claim_next(("relay",))
+        assert retry.key != recovered.key
+        assert retry.text == recovered.text
+        handoff.settle(retry.key, "delivered")
+        assert await executor.tick_all() == []
     assert store.get_state(job.id) == {"consecutive": 0}
     assert handoff.claim_next(("relay",)) is None
 
@@ -217,3 +230,97 @@ async def test_reconciliation_cannot_clear_another_writers_handoff(monkeypatch, 
     )
     assert not await executor._reconcile_incident_handoff(job)
     assert ConfigYamlScheduleStore(path).get_state(job.id) == replacement
+
+
+def test_config_history_skips_non_mapping_items(tmp_path):
+    path = str(tmp_path / "config.yaml")
+    store = ConfigYamlScheduleStore(path)
+    store.log_run("job", "succeeded")
+    history_file = tmp_path / "run_history.yaml"
+    with history_file.open("a", encoding="utf-8") as stream:
+        stream.write("- null\n")
+    store = ConfigYamlScheduleStore(path)
+    store.log_run("job", "failed")
+    assert [run.status for run in store.get_history("job")] == ["failed", "succeeded"]
+
+
+@pytest.mark.asyncio
+async def test_held_notice_survives_failed_enqueue(monkeypatch, tmp_path):
+    from praisonai.scheduler.run_policy import RunPolicy
+
+    monkeypatch.setattr(port_utils, "resolve_state_dir", lambda: tmp_path)
+    store = ConfigYamlScheduleStore(str(tmp_path / "config.yaml"))
+    job = ScheduleJob(
+        name="report", enabled=False, schedule=Schedule(kind="every", every_seconds=60),
+        delivery=DeliveryTarget(channel="relay", channel_id="room"),
+    )
+    store.add(job)
+    executor = ScheduledAgentExecutor(
+        ScheduleRunner(store), lambda _: pytest.fail("paused job executed"),
+        run_policy=RunPolicy(deliver_on_failure=True),
+    )
+    enqueue = ScheduledDeliveryHandoff.enqueue
+
+    def unavailable(*args, **kwargs):
+        raise OSError("temporarily unavailable")
+
+    monkeypatch.setattr(ScheduledDeliveryHandoff, "enqueue", unavailable)
+    await executor._finish_failed_run(job, "provider rate limit", 0.1, held_until=10.0)
+    pending_key = store.get_state(job.id)["incident_handoff"]["key"]
+
+    monkeypatch.setattr(ScheduledDeliveryHandoff, "enqueue", enqueue)
+    assert await executor.tick_all() == []
+    handoff = ScheduledDeliveryHandoff(tmp_path)
+    notice = handoff.claim_next(("relay",))
+    assert notice.key == pending_key
+    assert "held until" in notice.text
+
+
+@pytest.mark.asyncio
+async def test_deferred_failure_keeps_history_link_after_a_concurrent_append(monkeypatch, tmp_path):
+    from praisonai.scheduler.run_policy import RunPolicy
+    from praisonai_bot.scheduler.executor import JobResult
+
+    monkeypatch.setattr(port_utils, "resolve_state_dir", lambda: tmp_path)
+    path = str(tmp_path / "config.yaml")
+    store = ConfigYamlScheduleStore(path)
+    job = ScheduleJob(
+        name="report", enabled=False, schedule=Schedule(kind="every", every_seconds=60),
+        delivery=DeliveryTarget(channel="relay", channel_id="room"),
+    )
+    store.add(job)
+    executor = ScheduledAgentExecutor(
+        ScheduleRunner(store), lambda _: None, run_policy=RunPolicy(deliver_on_failure=True),
+    )
+    first = JobResult(job=job, status="failed", error="first outage")
+    await executor._maybe_deliver_failure(job, first)
+    handoff = ScheduledDeliveryHandoff(tmp_path)
+    assert handoff.claim_next(("relay",)).key == first.delivery_handoff_id
+    compare = store.compare_and_set_state
+    conflicts = []
+
+    def competing_append(job_id, expected, state):
+        if not conflicts:
+            conflicts.append(job_id)
+            writer = ConfigYamlScheduleStore(path)
+            updated = writer.get_state(job.id)
+            updated["incident_observations"] = [
+                {"lane": "recovery", "held_until": None, "error": None, "key": "recovery"},
+            ]
+            writer.set_state(job.id, updated)
+        return compare(job_id, expected, state)
+
+    monkeypatch.setattr(store, "compare_and_set_state", competing_append)
+    await executor._finish_failed_run(job, "second outage", 0.1)
+    record, = store.get_history(job.id)
+    assert record.delivery_handoff_id
+    assert [event["key"] for event in store.get_state(job.id)["incident_observations"]] == [
+        "recovery", record.delivery_handoff_id,
+    ]
+
+    handoff.settle(first.delivery_handoff_id, "delivered")
+    assert await executor.tick_all() == []
+    assert handoff.claim_next(("relay",)).key == "recovery"
+    handoff.settle("recovery", "delivered")
+    assert await executor.tick_all() == []
+    assert handoff.claim_next(("relay",)).key == record.delivery_handoff_id

@@ -463,7 +463,7 @@ def schedule_runs(
             for record in history:
                 key = record.get("delivery_handoff_id")
                 if key:
-                    status = states.get(key, "unknown")
+                    status = states.get(key) or ("delivered" if record["delivered"] else "unknown")
                     record["delivery_status"] = "queued" if status in ("pending", "claimed") else status
                     record["delivered"] = status == "delivered"
         if json_output:

@@ -517,7 +517,7 @@ class ConfigYamlScheduleStore(_ScheduleStoreQueries):
                 return []
             if not isinstance(data, list):
                 return None
-            return [RunRecord.from_dict(item) for item in data]
+            return [RunRecord.from_dict(item) for item in data if isinstance(item, dict)]
         except FileNotFoundError:
             return []
         except Exception as e:

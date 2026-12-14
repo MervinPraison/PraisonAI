@@ -8640,7 +8640,7 @@ class WebSocketGateway:
                 logger.exception("Could not withdraw scheduled delivery channels")
 
     @staticmethod
-    async def _scheduled_delivery_write(operation, *args):
+    async def _scheduled_delivery_write(operation, *args, on_cancel=None):
         # A cancelled await cannot stop SQLite's worker thread. Wait for its
         # transaction before shutdown releases the gateway state lock.
         task = asyncio.create_task(asyncio.to_thread(operation, *args))
@@ -8653,17 +8653,26 @@ class WebSocketGateway:
                     await asyncio.shield(joined)
                 except asyncio.CancelledError:
                     continue
+            result = joined.result()[0]
+            if on_cancel is not None and result is not None and not isinstance(result, BaseException):
+                on_cancel(result)
             raise
+
+    def _remember_unattempted_delivery(self, entry: Any) -> None:
+        self._scheduled_delivery_outcome = (entry.key, "pending")
 
     async def _settle_scheduled_delivery(self, handoff: Any) -> None:
         outcome = self._scheduled_delivery_outcome
         if outcome is None:
             return
         key, status = outcome
-        await self._scheduled_delivery_write(handoff.settle, key, status)
+        if status == "pending":
+            await self._scheduled_delivery_write(handoff.release_unattempted_claim, key)
+        else:
+            await self._scheduled_delivery_write(handoff.settle, key, status)
+            log = logger.info if status == "delivered" else logger.warning
+            log("Scheduled delivery %s settled as %s", key, status)
         self._scheduled_delivery_outcome = None
-        log = logger.info if status == "delivered" else logger.warning
-        log("Scheduled delivery %s settled as %s", key, status)
 
     async def _drain_scheduled_deliveries(self, handoff: Any) -> None:
         # Retry the status write before claiming more work. The send itself
@@ -8680,7 +8689,9 @@ class WebSocketGateway:
             )
             if not channels:
                 return
-            entry = await self._scheduled_delivery_write(handoff.claim_next, channels)
+            entry = await self._scheduled_delivery_write(
+                handoff.claim_next, channels, on_cancel=self._remember_unattempted_delivery,
+            )
             if entry is None:
                 return
             status = "unknown"
