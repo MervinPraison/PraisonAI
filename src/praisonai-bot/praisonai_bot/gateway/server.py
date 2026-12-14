@@ -1876,16 +1876,20 @@ class WebSocketGateway:
             client_ip = _client_subject(
                 request.client.host if request.client else None, request.headers
             )
-            if not _operator_rate.allow("operator_token", client_ip):
-                return JSONResponse(
-                    {"error": "Too many authentication attempts"},
-                    status_code=429,
-                )
             if not token:
                 return JSONResponse(
                     {"error": "Authentication required. Please use your magic link."},
                     status_code=401,
                     headers={"WWW-Authenticate": "Bearer"},
+                )
+            # Only a presented credential is an attempt: a request with no
+            # token at all is answered 401 and must not spend the client's
+            # guess budget, nor turn into a 429 on a later unauthenticated
+            # call from the same address.
+            if not _operator_rate.allow("operator_token", client_ip):
+                return JSONResponse(
+                    {"error": "Too many authentication attempts"},
+                    status_code=429,
                 )
             if not secrets.compare_digest(token, self.config.auth_token):
                 return JSONResponse(

@@ -10,6 +10,7 @@ definition of "is this job due now?" rather than duplicating it.
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import inspect
 import os
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -257,6 +258,25 @@ def past_until(job: Any, now: float, default_timezone: str | None = None) -> boo
 DEFAULT_IDLE_THRESHOLD_SECONDS = 60.0
 
 
+def _activity_probe_call(method: Any, session_id: str, channel: str | None) -> Any:
+    """Call a session-activity probe, scoping it to ``channel`` when supported.
+
+    A delivery usually names its channel, and a gateway can hold several
+    channel bots at once, so the same raw session key on an unrelated channel
+    must not be read as activity for this target. Probes that only accept
+    ``session_id`` (the original shape of ``SessionActivityProtocol``) are
+    still called unchanged: narrowing the probe is an optional capability.
+    """
+    if channel:
+        try:
+            params = inspect.signature(method).parameters.values()
+        except (TypeError, ValueError):
+            params = ()
+        if any(p.name == "channel" or p.kind is p.VAR_KEYWORD for p in params):
+            return method(session_id, channel=channel)
+    return method(session_id)
+
+
 def is_session_idle(job: Any, probe: Any) -> bool:
     """Return ``False`` when an ``idle_only`` job's target session is active.
 
@@ -271,9 +291,10 @@ def is_session_idle(job: Any, probe: Any) -> bool:
     session_id = getattr(delivery, "session_id", None) if delivery else None
     if not session_id:
         return True
-    if probe.is_session_busy(session_id):
+    channel = getattr(delivery, "channel", None)
+    if _activity_probe_call(probe.is_session_busy, session_id, channel):
         return False
-    gap = probe.seconds_since_activity(session_id)
+    gap = _activity_probe_call(probe.seconds_since_activity, session_id, channel)
     threshold = getattr(job, "idle_threshold_seconds", None)
     if threshold is None:
         threshold = DEFAULT_IDLE_THRESHOLD_SECONDS
