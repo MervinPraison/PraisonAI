@@ -28,8 +28,10 @@ from praisonai_bot.scheduler import _standalone_sender as ss
 
 
 @pytest.fixture(autouse=True)
-def isolated_gateway_state(monkeypatch, tmp_path):
-    monkeypatch.setattr("praisonai_bot.gateway.port_utils.resolve_state_dir", lambda: tmp_path)
+def isolated_home(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for name in ("HOME", "USERPROFILE", "PRAISONAI_HOME"):
+        monkeypatch.setenv(name, str(tmp_path))
 
 
 class FakeRunner:
@@ -182,18 +184,18 @@ def test_missing_token_records_delivery_error(monkeypatch):
     assert "TELEGRAM_BOT_TOKEN" in result.delivery_error
 
 
-def test_adapter_only_platform_queues_delivery(monkeypatch, tmp_path):
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
-    monkeypatch.setattr("praisonai_bot.scheduler._standalone_sender.resolve_standalone_sender", lambda _: None)
-    ex = _agent_executor(delivery_handler=None)
-    result = _run(ex._execute_one(_job(deliver="irc:chan")))
+def test_adapter_only_platform_waits_for_gateway():
+    from praisonai_bot.gateway.port_utils import resolve_state_dir
+    from praisonai_bot.scheduler._handoff import SQLiteHandoff
 
+    result = _run(_agent_executor()._execute_one(_job(deliver="irc:chan")))
     assert result.status == "succeeded"
     assert result.delivered is False
-    assert result.delivery_queued is True
     assert result.delivery_error is None
-    assert ex._runner.runs[-1]["delivered"] is False
+    queue = SQLiteHandoff(resolve_state_dir())
+    row = queue.claim_next(owner="gateway", channels=("irc",))
+    assert row["target"].channel_id == "chan"
+    assert row["text"] == "echo:hello"
 
 
 def test_long_message_is_chunked(monkeypatch):

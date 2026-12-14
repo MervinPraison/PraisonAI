@@ -40,7 +40,7 @@ import subprocess
 import threading
 import time
 import uuid
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import partial
 from typing import (
     Any,
@@ -87,8 +87,6 @@ class JobResult:
         delivery_error: Delivery failure message, separate from execution
             ``error`` so a job that ran but failed to deliver is auditable.
         audit_path: Local path where full output was persisted (if any).
-        delivery_handoff_id: Reference to an out-of-process delivery.
-        delivery_queued: True while the gateway still needs to settle the result.
     """
 
     job: Any  # ScheduleJob
@@ -99,8 +97,6 @@ class JobResult:
     delivered: bool = False
     delivery_error: Optional[str] = None
     audit_path: Optional[str] = None
-    delivery_handoff_id: Optional[str] = None
-    delivery_queued: bool = False
 
 
 @dataclass
@@ -134,9 +130,9 @@ class ScheduledAgentExecutor:
             ``(delivery: DeliveryTarget, text: str) -> None``.
             Called after successful execution when the job has a
             delivery target.  Typically routes to a channel bot's
-            ``send_message()``.  When it is ``None`` (``praisonai schedule
-            tick`` run out of process), results are handed to the gateway
-            for channels it owns or that have no standalone sender.
+            ``send_message()``. An out-of-process tick hands results to the
+            resident gateway, using a standalone sender when the gateway is
+            offline or queuing for the next gateway if there is no sender.
         on_success: Optional callback ``(job, result) -> None``.
         on_failure: Optional callback ``(job, error) -> None``.
         run_policy: Optional :class:`~praisonai.scheduler.run_policy.RunPolicy`
@@ -700,11 +696,55 @@ class ScheduledAgentExecutor:
         except Exception:  # pragma: no cover - core primitive always present
             silent = False
 
-        if not silent:
-            await self._deliver_result(job_result, result_str)
-        self._mark_result(job_result)
+        # Deliver to channel bot if delivery target exists
+        delivered = False
+        delivery_error: Optional[str] = None
+        delivery = getattr(job, "delivery", None)
+        if silent:
+            logger.info(
+                "Job '%s' chose intentional silence; delivery suppressed", job.id,
+            )
+        elif delivery and self._can_deliver(delivery):
+            try:
+                sent = await self._dispatch_delivery(delivery, result_str, job=job)
+                delivered = sent is True
+                if delivered:
+                    logger.info(
+                        "Delivered job '%s' result to %s:%s",
+                        job.id, delivery.channel, delivery.channel_id,
+                    )
+                elif sent is False:
+                    delivery_error = (
+                        f"delivery to {delivery.channel}:{delivery.channel_id} "
+                        "did not complete"
+                    )
+                    logger.warning(
+                        "Delivery did not complete for job '%s' to %s:%s",
+                        job.id, delivery.channel, delivery.channel_id,
+                    )
+            except Exception as e:
+                delivery_error = str(e)
+                logger.warning(
+                    "Delivery failed for job '%s' to %s:%s: %s",
+                    job.id, delivery.channel, delivery.channel_id, e,
+                )
+
+        # Log history with execution results.  last_status is the *execution*
+        # status (succeeded) recorded separately from any delivery error, so a
+        # job that ran but failed to deliver is auditable.
+        self._runner.mark_run(
+            job,
+            status="succeeded",
+            result=result_str,
+            duration=duration,
+            delivered=delivered,
+        )
+
         if self._on_success:
             self._on_success(job, result_str)
+
+        job_result.delivered = delivered
+        job_result.delivery_error = delivery_error
         return job_result
 
     # ── command-action helpers ───────────────────────────────────────
@@ -888,12 +928,31 @@ class ScheduledAgentExecutor:
             except Exception:  # pragma: no cover - core primitive always present
                 silent = False
 
-        result = JobResult(
-            job=job, status="succeeded" if succeeded else "failed", duration=duration,
-            result=text if succeeded else None, error=None if succeeded else str(error),
-        )
-        if succeeded and not silent:
-            await self._deliver_result(result, text, authored_by="external")
+        delivered = False
+        delivery_error: Optional[str] = None
+        delivery = getattr(job, "delivery", None)
+        if succeeded and text and not silent and delivery and self._can_deliver(delivery):
+            try:
+                sent = await self._dispatch_delivery(delivery, text, authored_by="external", job=job)
+                delivered = sent is True
+                if delivered:
+                    logger.info(
+                        "Delivered backend job '%s' output to %s:%s",
+                        job.id, delivery.channel, delivery.channel_id,
+                    )
+                elif sent is False:
+                    delivery_error = (
+                        f"delivery to {delivery.channel}:{delivery.channel_id} "
+                        "did not complete"
+                    )
+                    logger.warning(
+                        "Delivery did not complete for backend job '%s'", job.id,
+                    )
+            except Exception as e:
+                delivery_error = str(e)
+                logger.warning(
+                    "Delivery failed for backend job '%s': %s", job.id, e,
+                )
 
         if succeeded and pending_state_updates:
             self._persist_job_state(job, prior_state, pending_state_updates)
@@ -907,12 +966,29 @@ class ScheduledAgentExecutor:
         else:
             held_until = self._maybe_hold_on_rate_limit(job, Exception(str(error)))
 
-        self._mark_result(result)
+        status = "succeeded" if succeeded else "failed"
+        self._runner.mark_run(
+            job,
+            status=status,
+            result=text if succeeded else None,
+            error=None if succeeded else str(error),
+            duration=duration,
+            delivered=delivered,
+        )
         if succeeded and self._on_success:
             self._on_success(job, text)
         elif not succeeded and self._on_failure:
             self._on_failure(job, str(error))
 
+        result = JobResult(
+            job=job,
+            result=text if succeeded else None,
+            status=status,
+            error=None if succeeded else str(error),
+            duration=duration,
+            delivered=delivered,
+            delivery_error=delivery_error,
+        )
         await asyncio.to_thread(self._audit_output, job, result)
         if not succeeded:
             if held_until is not None:
@@ -961,17 +1037,56 @@ class ScheduledAgentExecutor:
         succeeded = code == 0
         text = output if succeeded else f"[exit {code}] {output}".rstrip()
 
-        result = JobResult(
-            job=job, status="succeeded" if succeeded else "failed", duration=duration,
-            result=text if succeeded else None, error=None if succeeded else text,
+        # Deliver verbatim through the existing DeliveryTarget path, unchanged.
+        delivered = False
+        delivery_error: Optional[str] = None
+        delivery = getattr(job, "delivery", None)
+        if text and delivery and self._can_deliver(delivery):
+            try:
+                sent = await self._dispatch_delivery(delivery, text, authored_by="external", job=job)
+                delivered = sent is True
+                if delivered:
+                    logger.info(
+                        "Delivered command job '%s' output to %s:%s",
+                        job.id, delivery.channel, delivery.channel_id,
+                    )
+                elif sent is False:
+                    delivery_error = (
+                        f"delivery to {delivery.channel}:{delivery.channel_id} "
+                        "did not complete"
+                    )
+                    logger.warning(
+                        "Delivery did not complete for command job '%s'", job.id,
+                    )
+            except Exception as e:
+                delivery_error = str(e)
+                logger.warning(
+                    "Delivery failed for command job '%s': %s", job.id, e,
+                )
+
+        status = "succeeded" if succeeded else "failed"
+        self._runner.mark_run(
+            job,
+            status=status,
+            result=text if succeeded else None,
+            error=None if succeeded else text,
+            duration=duration,
+            delivered=delivered,
         )
-        await self._deliver_result(result, text, authored_by="external")
-        self._mark_result(result)
         if succeeded and self._on_success:
             self._on_success(job, text)
         elif not succeeded and self._on_failure:
             self._on_failure(job, text)
-        return result
+
+        return JobResult(
+            job=job,
+            result=text if succeeded else None,
+            status=status,
+            error=None if succeeded else text,
+            duration=duration,
+            delivered=delivered,
+            delivery_error=delivery_error,
+        )
 
     @staticmethod
     def _run_command(command: str, timeout: float) -> Tuple[str, int]:
@@ -1575,141 +1690,75 @@ class ScheduledAgentExecutor:
         return target
 
     def _can_deliver(self, delivery: "DeliveryTarget") -> bool:
+        """Attempt every configured target, including adapter-only channels."""
         return delivery is not None
-
-    async def _deliver_result(self, result: JobResult, text: str, authored_by: str = "agent") -> None:
-        """Only job output may be queued. Incident transitions need synchronous confirmation."""
-        job = result.job
-        delivery = getattr(job, "delivery", None)
-        if not text or not delivery or not self._can_deliver(delivery):
-            return
-        try:
-            result.delivered = await self._dispatch_delivery(delivery, text, authored_by, result=result)
-            if not result.delivered and not result.delivery_queued:
-                result.delivery_error = f"delivery to {delivery.channel}:{delivery.channel_id} did not complete"
-        except Exception as exc:
-            result.delivery_error = str(exc)
-        if result.delivery_error:
-            logger.warning("Delivery failed for job '%s': %s", job.id, result.delivery_error)
-
-    def _mark_result(self, result: JobResult) -> None:
-        """Keep older runners that accept only the original history fields working."""
-        mark_run = self._runner.mark_run
-        extra = {}
-        if result.delivery_handoff_id:
-            try:
-                params = inspect.signature(mark_run).parameters
-            except (TypeError, ValueError):
-                params = {}
-            if "delivery_handoff_id" in params or any(
-                param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
-            ):
-                extra["delivery_handoff_id"] = result.delivery_handoff_id
-        mark_run(
-            result.job, status=result.status, result=result.result, error=result.error,
-            duration=result.duration, delivered=result.delivered, **extra,
-        )
 
     async def _dispatch_delivery(
         self, delivery: "DeliveryTarget", text: str, authored_by: str = "agent",
-        *, result: Optional[JobResult] = None,
-    ) -> bool:
-        """Return confirmed delivery, respecting any previous handoff on recovery."""
-        sender = self._deliver
-        kwargs = {}
-        if sender is None:
-            from ._standalone_sender import resolve_standalone_sender
+        *, job: Optional["ScheduleJob"] = None,
+    ) -> Optional[bool]:
+        """Return True for sent, False for rejected, or None for queued output.
 
-            # A saved routing token takes precedence over stale channel fields.
-            # Resolve it before selecting either a sender or a queue partition.
-            if result is not None and getattr(delivery, "deliver", ""):
-                from praisonaiagents.scheduler.models import DeliveryTarget
-
-                route = DeliveryTarget.parse(delivery.deliver)
-                origin = route and route.deliver == "origin"
-                if origin:
-                    route = getattr(result.job, "origin", None)
-                    if not route or not route.channel:
-                        raise ValueError("Scheduled delivery requires a saved origin")
-                if route and route.channel:
-                    delivery = replace(
-                        delivery, channel=route.channel, channel_id=route.channel_id,
-                        thread_id=route.thread_id if route.channel_id or origin else delivery.thread_id,
-                    )
-                elif route and route.deliver == "all":
-                    raise ValueError("Scheduled handoff requires a single destination")
-            sender = resolve_standalone_sender(getattr(delivery, "channel", ""))
-        elif authored_by != "agent":
-            try:
-                if "authored_by" in inspect.signature(sender).parameters:
-                    kwargs["authored_by"] = authored_by
-            except (TypeError, ValueError):  # pragma: no cover - builtins
-                pass
-
-        retiring = getattr(result.job, "_retiring", 0) if result is not None else 0
-        recovering = retiring == 2
-        direct_receipt = None
-        if result is not None and (retiring or (self._deliver is None and delivery.channel)):
-            from ._delivery_handoff import ScheduledDeliveryHandoff
-            from ..gateway.port_utils import resolve_state_dir
-
-            job = result.job
-            # Only an atomic claim stamps the current occurrence. For other
-            # runners last_run_at still refers to the previous execution.
-            counted = getattr(job, "_run_counted", None)
-            occurrence = getattr(job, "last_run_at", None) if counted is not None or recovering else None
-            key = f"{job.id}:{occurrence!r}:result" if occurrence is not None else uuid.uuid4().hex
-            handoff = ScheduledDeliveryHandoff(resolve_state_dir())
-            if self._deliver is None and delivery.channel:
-                if recovering and await asyncio.to_thread(handoff.status, key) is not None:
-                    # The original receipt belongs to the original output.
-                    return False
-                if sender is not None and not delivery.channel_id:
-                    home = os.getenv(f"{delivery.channel.upper()}_HOME_CHANNEL", "").strip()
-                    if home:
-                        delivery = replace(delivery, channel_id=home)
-                status = await asyncio.to_thread(
-                    handoff.route_result, key, delivery, text, authored_by,
-                    standalone=sender is not None, fresh=not recovering and (occurrence is None or counted),
-                )
-                if status is not None:
-                    result.delivery_handoff_id = key
-                    result.delivery_queued = status in ("pending", "claimed")
-                    return status == "delivered"
-            # Either direct path can be followed by a retry in another process.
-            # Only retiring jobs are re-offered after a crash.
-            if retiring and sender is not None:
-                reservation = asyncio.create_task(asyncio.to_thread(
-                    handoff._reserve_direct, key, delivery.channel, authored_by,
-                ))
+        Incident notices omit job because their state transitions require a
+        synchronous acknowledgement. Live handlers keep their existing contract.
+        """
+        if self._deliver is not None:
+            kwargs = {}
+            if authored_by != "agent":
                 try:
-                    if not await asyncio.shield(reservation):
-                        return False
-                except asyncio.CancelledError:
-                    # Let SQLite finish, then defer only our own unstarted send.
-                    if await reservation:
-                        await asyncio.to_thread(handoff._defer_direct, key, delivery, text)
-                    raise
-                direct_receipt = handoff
+                    if "authored_by" in inspect.signature(self._deliver).parameters:
+                        kwargs["authored_by"] = authored_by
+                except (TypeError, ValueError):  # pragma: no cover - builtins
+                    pass
+            result = self._deliver(delivery, text, **kwargs)
+            if inspect.isawaitable(result):
+                result = await result
+            return result is not False
+        from ._standalone_sender import resolve_standalone_sender
+
+        if job is not None and getattr(delivery, "deliver", ""):
+            from dataclasses import replace
+            from praisonaiagents.scheduler.models import DeliveryTarget
+
+            route = DeliveryTarget.parse(delivery.deliver)
+            if route and route.deliver == "origin":
+                route = getattr(job, "origin", None)
+            if not route or not route.channel:
+                raise ValueError("Scheduled delivery needs a single destination")
+            delivery = replace(delivery, channel=route.channel, channel_id=route.channel_id,
+                               thread_id=route.thread_id)
+        channel = getattr(delivery, "channel", "")
+        sender = resolve_standalone_sender(channel)
+        if job is not None and channel:
+            from ..gateway.port_utils import resolve_state_dir, state_lock
+            from ._handoff import SQLiteHandoff
+
+            def hand_off():
+                home = resolve_state_dir()
+                queue = SQLiteHandoff(home)
+                # A store claim stamps this occurrence before execution. Manual
+                # runs have no claim and must not reuse the previous run's time.
+                claimed = getattr(job, "_run_counted", False) and job.last_run_at is not None
+                key = f"{job.id}:{job.last_run_at!r}" if claimed else uuid.uuid4().hex
+                if sender is not None:
+                    lock = state_lock(home).get_lock_info() if home.is_dir() else None
+                    if not (lock and lock["is_running"]):
+                        return claimed and queue.status(key) is not None
+                queue.enqueue(delivery, text, idempotency_key=key, authored_by=authored_by)
+                logger.info("Queued scheduled delivery %s for %s", key, channel)
+                return True
+
+            if await asyncio.to_thread(hand_off):
+                return None
         if sender is None:
             raise RuntimeError(
                 "no live adapter and no standalone sender for channel "
                 f"{getattr(delivery, 'channel', '')!r}"
             )
-        outcome = "unknown"
-        try:
-            response = sender(delivery, text, **kwargs)
-            if inspect.isawaitable(response):
-                response = await response
-            outcome = "failed" if response is False else "delivered"
-            return response is not False
-        finally:
-            if direct_receipt is not None and outcome != "unknown":
-                try:
-                    await asyncio.to_thread(direct_receipt._settle_direct, key, outcome)
-                except Exception:
-                    # The reservation still prevents a second send on recovery.
-                    logger.warning("Could not settle direct scheduled delivery %s", key, exc_info=True)
+        result = sender(delivery, text)
+        if inspect.isawaitable(result):  # plugin senders may be sync (#6099)
+            result = await result
+        return result is not False
 
     def _incident_tracker(self) -> Optional[Any]:
         """Lazily build the shared core incident brain from the run policy.

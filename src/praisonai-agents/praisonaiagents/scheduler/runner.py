@@ -86,8 +86,6 @@ class ScheduleRunner:
         error: Optional[str] = None,
         duration: float = 0.0,
         delivered: bool = False,
-        *,
-        delivery_handoff_id: Optional[str] = None,
     ) -> None:
         """Update ``last_run_at``, log history, and retire spent jobs.
 
@@ -102,7 +100,6 @@ class ScheduleRunner:
             error: Error message if status is ``"failed"``.
             duration: Wall-clock seconds for execution.
             delivered: Whether result was delivered to a channel bot.
-            delivery_handoff_id: Reference to a delivery accepted asynchronously.
         """
         job.last_run_at = time.time()
         # Count this fire exactly once. An atomic ``claim_due`` already
@@ -116,22 +113,8 @@ class ScheduleRunner:
             job.run_count += 1
 
         # Log execution history if the store supports it
-        log_run = getattr(self._store, "log_run", None)
-        if log_run is not None:
-            extra = {}
-            if delivery_handoff_id is not None:
-                # Older third-party stores still receive their original fields.
-                from inspect import Parameter, signature
-
-                try:
-                    params = signature(log_run).parameters
-                except (TypeError, ValueError):
-                    params = {}
-                if "delivery_handoff_id" in params or any(
-                    param.kind is Parameter.VAR_KEYWORD for param in params.values()
-                ):
-                    extra["delivery_handoff_id"] = delivery_handoff_id
-            log_run(
+        if hasattr(self._store, "log_run"):
+            self._store.log_run(
                 job_id=job.id,
                 status=status,
                 result=result,
@@ -139,7 +122,6 @@ class ScheduleRunner:
                 duration=duration,
                 delivered=delivered,
                 job_name=job.name,
-                **extra,
             )
 
         # The run already happened (its claim was persisted), so a failed write

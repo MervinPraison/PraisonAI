@@ -962,32 +962,25 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         reply_to: Optional[str] = None,
         thread_id: Optional[str] = None,
     ) -> BotMessage:
-        """Send text through the bot's configured WhatsApp transport."""
+        """Send through the configured WhatsApp transport."""
         text = content if isinstance(content, str) else json.dumps(content)
-
-        # Split long messages (WhatsApp limit: 4096 chars)
         max_len = self.config.max_message_length
         chunks = [text[i:i + max_len] for i in range(0, len(text), max_len)]
 
         if getattr(self, "_mode", "cloud") == "web":
-            adapter = self._web_adapter
-            if adapter is None or not adapter.is_connected:
+            if not self._web_adapter or not self._web_adapter.is_connected:
                 raise RuntimeError("WhatsApp Web is disconnected")
             if not chunks:
-                raise ValueError("WhatsApp Web requires a non-empty message")
+                return BotMessage(content=text)
             for chunk in chunks:
                 await self._rate_limiter.acquire(to)
-                message_id = await adapter.send_message(to, chunk)
-                if not message_id:
-                    raise RuntimeError("WhatsApp Web send failed")
-                sent_msg = BotMessage(
-                    message_id=message_id,
-                    content=chunk,
-                    message_type=MessageType.TEXT,
-                    sender=self._bot_user,
-                    channel=BotChannel(channel_id=to, channel_type="dm"),
-                )
-            return sent_msg
+                msg_id = await self._web_adapter.send_message(to, chunk)
+                if not msg_id:
+                    raise RuntimeError("WhatsApp Web delivery failed")
+            return BotMessage(
+                message_id=msg_id, content=text, message_type=MessageType.TEXT,
+                sender=self._bot_user, channel=BotChannel(channel_id=to, channel_type="dm"),
+            )
 
         try:
             import aiohttp

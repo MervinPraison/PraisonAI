@@ -2008,6 +2008,28 @@ class DeliveryGuaranteeProtocol(Protocol):
         ...
 
 
+class HandoffRow(TypedDict):
+    """A single scheduled delivery claimed by the gateway."""
+
+    key: str
+    target: DeliveryTarget
+    text: str
+    media: List[str]
+    authored_by: str
+
+
+class DeliveryHandoffProtocol(Protocol):
+    """One attempt per execution ID. An interrupted claim remains unknown."""
+
+    def enqueue(self, target: DeliveryTarget, text: str, *, idempotency_key: str,
+                media: Optional[Sequence[str]] = None, authored_by: str = "agent") -> str: ...
+
+    def claim_next(self, *, owner: str, channels: Sequence[str]) -> Optional[HandoffRow]: ...
+
+    def settle(self, key: str, outcome: Literal["delivered", "failed", "unknown"],
+               *, owner: str) -> None: ...
+
+
 @runtime_checkable
 class OutboundDeliveryProtocol(Protocol):
     """Protocol for durable outbound message delivery.

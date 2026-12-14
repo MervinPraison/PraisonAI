@@ -448,38 +448,20 @@ def schedule_runs(
             output.print_error(f"Schedule '{name}' not found.")
             raise typer.Exit(1)
         records = store.get_history(job_id=job.id, limit=limit)
-        history = [r.to_dict() for r in records]
-        keys = tuple(r["delivery_handoff_id"] for r in history if r.get("delivery_handoff_id"))
-        if keys:
-            import sqlite3
-
-            try:
-                from praisonai_bot.gateway.port_utils import resolve_state_dir
-                from praisonai_bot.scheduler._delivery_handoff import ScheduledDeliveryHandoff
-
-                states = ScheduledDeliveryHandoff(resolve_state_dir()).statuses(keys)
-            except (ImportError, OSError, sqlite3.Error):
-                states = {}
-            for record in history:
-                key = record.get("delivery_handoff_id")
-                if key:
-                    status = states.get(key) or ("delivered" if record["delivered"] else "unknown")
-                    record["delivery_status"] = "queued" if status in ("pending", "claimed") else status
-                    record["delivered"] = status == "delivered"
         if json_output:
             import json as _json
-            print(_json.dumps(history))
+            print(_json.dumps([r.to_dict() for r in records]))
             raise typer.Exit(0)
         if not records:
             output.print_info(f"No run history for '{job.name}'.")
             raise typer.Exit(0)
-        output.print_info(f"Runs for '{job.name}' ({len(records)}):")
-        for r, record in zip(records, history):
-            delivery = record.get("delivery_status", "delivered" if r.delivered else "not-delivered")
+        output.print_header(f"Runs for '{job.name}' ({len(records)}):")
+        for r in records:
+            delivered = "delivered" if r.delivered else "not-delivered"
             detail = f" — {r.error}" if r.error else ""
             output.print_info(
                 f"  {_fmt_ts(r.timestamp)} [{r.status}] "
-                f"{r.duration:.1f}s {delivery}{detail}"
+                f"{r.duration:.1f}s {delivered}{detail}"
             )
     except typer.Exit:
         raise

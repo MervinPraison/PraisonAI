@@ -89,28 +89,6 @@ class _ScheduleStoreQueries:
             job._lease_owner = None
             self._save()
 
-    def _log_history_record(self, record: RunRecord) -> None:
-        """Merge history writers without replacing the cached schedule state."""
-        with self._lock:
-            pending = ([record] + self._unsaved)[:self._max_history]
-            try:
-                # Another process may have saved newer history since our last read.
-                with self._file_lock() as locked:
-                    if not locked:
-                        raise OSError("schedule history lock unavailable")
-                    on_disk = self._read_history()
-                    if on_disk is not None:
-                        merged = sorted(pending + on_disk, key=lambda r: r.timestamp, reverse=True)
-                        self._history = merged[:self._max_history]
-                        self._unsaved = [] if self._save_history() else pending
-                        return
-            except OSError as exc:
-                logger.warning("Could not persist schedule history: %s", exc)
-            # An unreadable file or unavailable lock must not stop the scheduler
-            # or overwrite other writers. Retain the record for the next save.
-            self._history = ([record] + self._history)[:self._max_history]
-            self._unsaved = pending
-
     def get_history(
         self,
         job_id: Optional[str] = None,
@@ -356,8 +334,6 @@ class FileScheduleStore(_ScheduleStoreQueries):
         duration: float = 0.0,
         delivered: bool = False,
         job_name: str = "",
-        *,
-        delivery_handoff_id: Optional[str] = None,
     ) -> None:
         """Log an execution run for a job."""
         record = RunRecord(
@@ -369,14 +345,32 @@ class FileScheduleStore(_ScheduleStoreQueries):
             duration=duration,
             delivered=delivered,
             timestamp=time.time(),
-            delivery_handoff_id=delivery_handoff_id,
         )
-        self._log_history_record(record)
+        with self._lock, self._file_lock():
+            # Reload under the cross-process lock so concurrent writers (e.g.
+            # the scheduler daemon and a CLI process) don't drop each other's
+            # records (last-writer-wins). Records whose earlier save failed are
+            # carried forward so they are retried, not discarded.
+            pending = ([record] + self._unsaved)[:self._max_history]
+            on_disk = self._read_history()
+            if on_disk is None:
+                # Unreadable history: never overwrite saved records with a
+                # partial view. Keep the new record in memory for a retry.
+                self._history = ([record] + self._history)[:self._max_history]
+                self._unsaved = pending
+                return
+            # Retried records may be older than ones other processes wrote
+            # since; sort so history stays newest-first before trimming.
+            merged = sorted(
+                pending + on_disk, key=lambda r: r.timestamp, reverse=True
+            )
+            self._history = merged[:self._max_history]
+            self._unsaved = [] if self._save_history() else pending
 
     # ── cross-process lock ────────────────────────────────────────────
 
     @contextlib.contextmanager
-    def _file_lock(self) -> Iterator[bool]:
+    def _file_lock(self) -> Iterator[None]:
         """Hold an OS advisory lock on a sidecar file for the block's duration.
 
         Uses ``fcntl`` on POSIX and ``msvcrt`` on Windows. If neither is
@@ -403,7 +397,7 @@ class FileScheduleStore(_ScheduleStoreQueries):
                     logger.debug("No OS file lock available (%s); using thread lock only", e)
             except Exception as e:  # pragma: no cover - defensive
                 logger.debug("Failed to acquire file lock (%s); using thread lock only", e)
-            yield locked
+            yield
         finally:
             if fh is not None:
                 try:
