@@ -3857,7 +3857,8 @@ class ChatMixin:
             return final_response
             
         except Exception as e:
-            logger.error(f"Unified chat completion failed: {e}")
+            from ..secrets import redact_outbound
+            logger.error("Unified chat completion failed: %s", redact_outbound(str(e)))
             raise
 
     async def _execute_unified_achat_completion(
