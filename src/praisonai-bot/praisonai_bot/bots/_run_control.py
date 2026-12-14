@@ -115,6 +115,7 @@ class SessionRunState:
         self.agent: Optional[Any] = None  # Live agent handle for STEER mode
         self.interrupt_deferred = False  # Last busy message was queued, not interrupting
         self.store_run_id: Optional[str] = None  # Claim held in the shared store
+        self.queued_in_store = False  # This run queued a follow-up in the store
 
 
 class SessionRunControl:
@@ -144,11 +145,10 @@ class SessionRunControl:
                 superseding message) unblocks an approval-parked turn and drops
                 a resolution that arrives after the turn is gone. ``None``
                 (default) keeps today's behaviour (no approval cancellation).
-            store: Optional ``RunControlStoreProtocol`` (e.g.
-                ``SqliteRunControlStore``) shared by every worker. A run is
-                started only after claiming the user in the store, so a run
-                held by another worker queues/merges the message into the
-                store's durable pending slot instead of double-running.
+            store: Optional ``SqliteRunControlStore`` shared by every worker.
+                A run starts only after atomically claiming the user in the
+                store; otherwise the message is queued in the store's pending
+                slot, and the claim holder picks it up when its run finishes.
                 ``None`` (default) keeps the in-process behaviour.
         """
         self._store = store
@@ -179,12 +179,6 @@ class SessionRunControl:
                 user_id, generation,
             )
 
-    def _release_store_claim(self, user_id: str, session: SessionRunState) -> None:
-        """Release this worker's claim on ``user_id`` in the shared store."""
-        if self._store is not None and session.store_run_id is not None:
-            self._store.clear(user_id, session.store_run_id)
-            session.store_run_id = None
-
     def _get_lock(self, user_id: str) -> asyncio.Lock:
         """Get or create lock for user."""
         return self._locks.get(user_id)
@@ -212,13 +206,17 @@ class SessionRunControl:
             
             if not session.is_running:
                 if self._store is not None:
-                    run_id = uuid.uuid4().hex
-                    if not self._store.mark_running(user_id, run_id):
-                        # Another worker is running this user's turn.
+                    # Reuse a claim kept by a handoff in finish_run().
+                    run_id = session.store_run_id or uuid.uuid4().hex
+                    outcome = await asyncio.to_thread(
+                        self._store.claim_or_enqueue, user_id, run_id, text
+                    )
+                    if outcome != "run":
+                        # Another worker holds the run; it will pick this up.
                         session.interrupt_deferred = False
-                        merged = self._store.append_pending(user_id, text)
-                        return RunDecision.MERGED if merged else RunDecision.QUEUED
+                        return RunDecision.MERGED if outcome == "merged" else RunDecision.QUEUED
                     session.store_run_id = run_id
+                    session.queued_in_store = False
                 # No active run, start immediately
                 session.is_running = True
                 session.run_generation += 1
@@ -242,6 +240,7 @@ class SessionRunControl:
             # follow-up is never dropped by a later interrupt.
             session.interrupt_deferred = self._busy_mode == BusyMode.INTERRUPT and (
                 session.pending_message is not None
+                or session.queued_in_store
                 or bool(getattr(ctrl, "is_protected", lambda: False)())
             )
             if self._busy_mode == BusyMode.INTERRUPT and not session.interrupt_deferred:
@@ -255,8 +254,6 @@ class SessionRunControl:
                 self._notify_supersede(user_id, session.run_generation)
 
                 session.pending_message = None  # Clear any pending
-                if self._store is not None:
-                    self._store.take_pending(user_id)
                 session.run_generation += 1
                 session.start_time = time.time()
                 
@@ -292,9 +289,9 @@ class SessionRunControl:
                 
             # Default to queue mode (or steer fallback)
             if self._store is not None:
-                merged = self._store.append_pending(user_id, text)
-                local = session.pending_message
-                session.pending_message = text if local is None else f"{local}\n{text}"
+                # The store is the single pending slot for every worker.
+                merged = await asyncio.to_thread(self._store.enqueue, user_id, text)
+                session.queued_in_store = True
                 return RunDecision.MERGED if merged else RunDecision.QUEUED
             if session.pending_message is None:
                 session.pending_message = text
@@ -366,9 +363,12 @@ class SessionRunControl:
             self._notify_supersede(user_id, session.run_generation)
 
             # Clear state
-            self._release_store_claim(user_id, session)
-            if self._store is not None:
-                self._store.take_pending(user_id)
+            if self._store is not None and session.store_run_id is not None:
+                await asyncio.to_thread(
+                    self._store.release_and_drop, user_id, session.store_run_id
+                )
+                session.store_run_id = None
+                session.queued_in_store = False
             session.is_running = False
             session.pending_message = None
             session.interrupt_controller = None
@@ -389,9 +389,6 @@ class SessionRunControl:
         session = self._get_session(user_id)
         pending = session.pending_message
         session.pending_message = None
-        if self._store is not None:
-            # The store holds merges from every worker, including this one.
-            return self._store.take_pending(user_id)
         return pending
 
     async def finish_run(self, user_id: str, run_generation: Optional[int] = None):
@@ -408,7 +405,20 @@ class SessionRunControl:
             
             # Race protection: only clear if this is the current generation
             if run_generation is None or run_generation == session.run_generation:
-                self._release_store_claim(user_id, session)
+                if self._store is not None and session.store_run_id is not None:
+                    # Atomically take pending (keeping the claim for the
+                    # follow-up) or release, so no queued text is stranded.
+                    handoff = await asyncio.to_thread(
+                        self._store.release_or_handoff, user_id, session.store_run_id
+                    )
+                    session.queued_in_store = False
+                    if handoff is None:
+                        session.store_run_id = None
+                    else:
+                        local = session.pending_message
+                        session.pending_message = (
+                            handoff if local is None else f"{local}\n{handoff}"
+                        )
                 session.is_running = False
                 session.interrupt_controller = None
                 session.start_time = None
@@ -456,7 +466,7 @@ class SessionRunControl:
         status = {
             "is_running": session.is_running,
             "run_generation": session.run_generation,
-            "has_pending": session.pending_message is not None,
+            "has_pending": session.pending_message is not None or session.queued_in_store,
             "busy_mode": self._busy_mode.value
         }
         
@@ -494,7 +504,8 @@ class SessionRunControl:
                 stale_users.append(user_id)
                 
         for user_id in stale_users:
-            self._release_store_claim(user_id, self._sessions.pop(user_id))
+            # A shared-store claim left here expires after its lease.
+            del self._sessions[user_id]
             self._locks.drop(user_id)
             
         if stale_users:

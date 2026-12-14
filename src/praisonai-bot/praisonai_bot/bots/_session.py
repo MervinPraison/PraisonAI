@@ -1968,6 +1968,10 @@ class BotSessionManager:
             # arrival time so it is stamped with its own (now()) receive time.
             current_received_at = None
             last_decision = await self._run_control.submit(user_id, pending)
+            if last_decision in (RunDecision.QUEUED, RunDecision.MERGED, RunDecision.STEERED):
+                # Another run took the slot and now owns this follow-up.
+                pending_processed.pop()
+                break
 
         metadata: Dict[str, Any] = {
             "run_control": True,
