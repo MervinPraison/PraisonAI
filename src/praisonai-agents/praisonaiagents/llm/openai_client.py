@@ -152,15 +152,17 @@ from ..agent.tool_execution import (
     try_append_multimodal_tool_result as _try_append_multimodal_tool_result,
 )
 
-def _encode_structured_tool_result(value: Any) -> Any:
+def _encode_structured_tool_result(value: Any, *, media: bool = False) -> Any:
     if isinstance(value, (date, datetime_time)):
         return value.isoformat()
     # Binary images belong to the media formatter, not Pydantic's UTF-8
     # conversion. Keep their positions in the text representation.
     if not isinstance(value, BaseModel) and not (is_dataclass(value) and not isinstance(value, type)):
         raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
-    content = getattr(value, "content", None)
-    binary = {i: {"data"} for i, part in enumerate(content) if _is_binary_image(part)} if isinstance(content, list) else {}
+    content = getattr(value, "content", None) if media else None
+    binary = {}
+    if isinstance(content, list):
+        binary = {i: {"data"} for i, part in enumerate(content) if _is_binary_image(part)}
     if isinstance(value, BaseModel):
         return value.model_dump(mode="json", exclude={"content": binary} if binary else None)
     result = {field.name: getattr(value, field.name) for field in fields(value)
@@ -176,6 +178,13 @@ def _encode_structured_tool_result(value: Any) -> Any:
 def _is_binary_image(part):
     return (isinstance(part, dict) and part.get("type") == "image"
             and isinstance(part.get("data"), (bytes, bytearray)))
+
+
+def _serialize_tool_result(value: Any) -> str:
+    # Only the top-level result gets a separate media follow-up.
+    if isinstance(value, BaseModel) or is_dataclass(value):
+        value = _encode_structured_tool_result(value, media=True)
+    return json.dumps(value, default=_encode_structured_tool_result)
 
 def _with_media_metadata(value: Any, serialized: str) -> Any:
     """Keep sibling fields and non-media entries alongside recognized parts."""
@@ -2729,7 +2738,7 @@ class OpenAIClient:
                     )
                     try:
                         results_str = (
-                            json.dumps(tool_result, default=_encode_structured_tool_result)
+                            _serialize_tool_result(tool_result)
                             if tool_result is not None else "Function returned an empty output"
                         )
                     except (TypeError, ValueError):
@@ -2982,7 +2991,7 @@ class OpenAIClient:
                         # fallback.
                         try:
                             results_str = (
-                                json.dumps(tool_result, default=_encode_structured_tool_result)
+                                _serialize_tool_result(tool_result)
                                 if tool_result is not None else "Function returned an empty output"
                             )
                         except (TypeError, ValueError):
