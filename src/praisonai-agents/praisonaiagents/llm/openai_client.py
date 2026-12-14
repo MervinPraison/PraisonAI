@@ -162,7 +162,7 @@ def _encode_structured_tool_result(value: Any, *, media: bool = False) -> Any:
     if isinstance(value, BaseModel):
         if not isinstance(content, list) or not any(_is_binary_image(p) for p in content):
             return value.model_dump(mode="json")
-        return _dump_media_model(value, content)
+        return _dump_media_model(value)
     result = {field.name: getattr(value, field.name) for field in fields(value)
               if hasattr(value, field.name)}
     if media and isinstance(result.get("content"), list):
@@ -170,46 +170,29 @@ def _encode_structured_tool_result(value: Any, *, media: bool = False) -> Any:
     return result
 
 
-def _dump_media_model(value: BaseModel, content: list) -> Any:
-    # Give JSON-only serializers the original model, including the raw bytes.
-    encoding = value.model_config.get("ser_json_bytes", "utf8")
-    try:
-        result = value.model_dump(mode="json")
-    except UnicodeDecodeError:
-        # Use a lossless bytes codec only for content. Run the inherited
-        # serializer on the original instance, without changing field values.
-        class BinaryContent(type(value), ser_json_bytes="hex"):
-            pass
+def _dump_media_model(value: BaseModel) -> Any:
+    # Run the inherited JSON serializers on the original instance. Only the
+    # content field needs a byte codec compatible with the media formatter.
+    class BinaryContent(type(value), ser_json_bytes="base64"):
+        pass
 
-        result = value.model_dump(mode="json", exclude={"content"})
-        result.update(BinaryContent.__pydantic_serializer__.to_python(
-            value, mode="json", include={"content"}
-        ))
-        encoding = "hex"
-
-    if not isinstance(result, dict) or not isinstance(result.get("content"), list):
-        return result
-    # Match surviving payloads by their model encoding, never by position.
-    originals = {}
-    for image in content:
-        if not _is_binary_image(image):
-            continue
-        data = image["data"]
-        if encoding == "hex":
-            encoded = data.hex()
-        elif encoding == "base64":
-            encoded = base64.urlsafe_b64encode(data).decode("ascii")
-        else:
-            try:
-                encoded = data.decode("utf-8")
-            except UnicodeDecodeError:
-                continue  # The serializer removed or transformed this image.
-        originals[encoded] = data
-    for index, part in enumerate(result["content"]):
-        if not isinstance(part, dict) or part.get("type") != "image" or not isinstance(part.get("data"), str):
-            continue
-        if part["data"] in originals:
-            result["content"][index] = _json_media_part({**part, "data": originals[part["data"]]})
+    result = value.model_dump(mode="json", exclude={"content"})
+    media = BinaryContent.__pydantic_serializer__.to_python(
+        value, mode="json", include={"content"}
+    )
+    if not isinstance(media, dict) or not isinstance(result, dict):
+        return media
+    result.update(media)
+    parts = result.get("content")
+    if isinstance(parts, list):
+        for part in parts:
+            if not isinstance(part, dict) or part.get("type") != "image":
+                continue
+            data = part.get("data")
+            # Pydantic emits URL-safe base64. Standard base64 already supplied
+            # by a tool needs no encoding, and data URIs carry their own prefix.
+            if isinstance(data, str) and not data.startswith("data:"):
+                part["data"] = data.replace("-", "+").replace("_", "/")
     return result
 
 

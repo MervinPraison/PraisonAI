@@ -187,6 +187,29 @@ async def test_media_encoding_is_independent_of_model_bytes(monkeypatch, mode, e
     assert images == ['data:image/png;base64,/wA=']
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['async', 'stream'])
+@pytest.mark.parametrize('reverse', [False, True])
+async def test_distinguishes_image_bytes_from_matching_base64_text(monkeypatch, mode, reverse):
+    class Report(BaseModel):
+        status: str
+        content: list
+
+    class ReversedReport(Report):
+        @field_serializer('content', when_used='json')
+        def serialize_content(self, content):
+            return content[::-1]
+
+    report = (ReversedReport if reverse else Report)(
+        status='ok', content=[{'type': 'image', 'data': b'YWJj'}, {'type': 'image', 'data': 'YWJj'}]
+    )
+    messages = await assert_tool_result(monkeypatch, mode, report, '{"status": "ok"}')
+    images = [p['image_url']['url'] for m in messages if isinstance(m['content'], list)
+              for p in m['content'] if p['type'] == 'image_url']
+    expected = ['data:image/png;base64,WVdKag==', 'data:image/png;base64,YWJj']
+    assert images == (expected[::-1] if reverse else expected)
+
+
 async def assert_tool_result(monkeypatch, mode, value, expected):
     client = OpenAIClient(api_key='sk-test-not-real')
     tool = SimpleNamespace(id='call-result', type='function',
