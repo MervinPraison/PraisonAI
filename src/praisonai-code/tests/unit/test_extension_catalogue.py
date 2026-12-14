@@ -1,5 +1,6 @@
 """Catalogue search / install-by-name with capability display and trust gate."""
 
+import importlib.metadata
 import json
 import sys
 import types
@@ -32,6 +33,10 @@ def _first_party(monkeypatch, items):
     mod = types.ModuleType("praisonai_tools.catalogue")
     mod.list_tools = lambda: items
     monkeypatch.setitem(sys.modules, "praisonai_tools.catalogue", mod)
+    shipped = types.ModuleType("praisonai_tools.tools")
+    shipped.__all__ = [item["name"] for item in items]
+    monkeypatch.setitem(sys.modules, shipped.__name__, shipped)
+    monkeypatch.setattr(importlib.metadata, "entry_points", lambda **kw: [])
 
 
 def test_user_manifest_cannot_claim_official_and_bad_packages_dropped(home):
@@ -52,6 +57,39 @@ def test_first_party_tools_are_official_and_resolve_extras(home, monkeypatch):
     assert entry.trust_tier == "official"
     assert entry.requirement == "praisonai-tools[jira]"
     assert [e.name for e in cat.search_catalogue("ISSUES", "tool")] == ["jira"]
+
+
+def test_mixed_tool_catalogue_only_offers_shipped_tools_for_install(home, monkeypatch):
+    _first_party(monkeypatch, [
+        {"name": "JiraTool", "module": "jira_tool", "extras": ["jira"]},
+        {"name": "OtherTool", "module": "other_package.tools:OtherTool"},
+        {"name": "AmbiguousTool", "module": "other_package.tools:AmbiguousTool"},
+    ])
+    shipped = types.ModuleType("praisonai_tools.tools")
+    shipped.__all__ = ["JiraTool", "AmbiguousTool"]
+    monkeypatch.setitem(sys.modules, shipped.__name__, shipped)
+    monkeypatch.setattr(importlib.metadata, "entry_points", lambda **kw: [
+        types.SimpleNamespace(name="OtherTool"), types.SimpleNamespace(name="AmbiguousTool"),
+    ])
+
+    assert [e.name for e in cat.load_catalogue("tool")] == ["JiraTool"]
+    assert cat.get_entry("JiraTool", "tool").requirement == "praisonai-tools[jira]"
+    assert cat.get_entry("OtherTool", "tool") is None
+    calls = []
+    monkeypatch.setattr(tools_cmd, "tools_add", lambda *a, **kw: calls.append(a))
+    assert runner.invoke(tools_cmd.app, ["install", "OtherTool"]).exit_code == 1
+    assert calls == []
+
+
+def test_malformed_manifest_entry_does_not_hide_later_entries(home):
+    home([
+        25,
+        {"name": "bad", "kind": "tool", "package": 42},
+        {"name": "bad-extra", "kind": "tool", "package": "tool", "extras": [1]},
+        {"name": "good", "kind": "tool", "package": "sample-tool", "trust_tier": "verified"},
+    ])
+    entries = cat.load_catalogue("tool")
+    assert [(e.name, e.trust_tier) for e in entries] == [("good", "community")]
 
 
 def test_search_matches_declared_capabilities(home):
@@ -99,7 +137,7 @@ def test_plugins_search_and_install_by_name(home, monkeypatch):
            "provides_hooks": ["after_llm"], "trust_tier": "verified"}])
     search = runner.invoke(plugins_cmd.app, ["search", "pii"])
     assert search.exit_code == 0
-    assert "pii-redactor  [verified]  hooks: after_llm" in search.output
+    assert "pii-redactor  [community]  hooks: after_llm" in search.output
 
     calls = []
     monkeypatch.setattr(plugins_cmd, "plugins_add", lambda req, **kw: calls.append(req))

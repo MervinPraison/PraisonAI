@@ -2,10 +2,9 @@
 
 Entries come from two places, both read lazily:
 
-* the installed ``praisonai_tools.catalogue.list_tools()`` (first-party, tier
-  ``official``);
+* tools shipped by the installed ``praisonai-tools`` distribution (official);
 * user manifests at ``<config dir>/catalogue/*.json``, each a JSON list of
-  entry objects. A user manifest cannot claim the ``official`` tier.
+  entry objects (community).
 
 Nothing is installed here; the CLI resolves a name to a pip requirement and
 hands it to the existing ``tools add`` / ``plugins add`` flow after showing
@@ -16,11 +15,11 @@ import json
 import logging
 import re
 from dataclasses import dataclass, field, fields
+from importlib import metadata
 from typing import Callable, List, Optional
 
 logger = logging.getLogger(__name__)
 
-TRUST_TIERS = ("community", "verified", "official")
 _PKG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
@@ -45,24 +44,35 @@ class CatalogueEntry:
 
 
 def _valid(entry: CatalogueEntry) -> bool:
-    # Package and extras are passed to pip as arguments; reject anything that
-    # could be read as an option or a URL rather than a distribution name.
-    return entry.kind in ("tool", "plugin") and all(
-        _PKG_RE.match(p) for p in [entry.package, *entry.extras]
-    )
+    if not all(isinstance(value, str) for value in (entry.name, entry.kind, entry.package, entry.summary)):
+        return False
+    if not entry.name.strip() or entry.kind not in ("tool", "plugin"):
+        return False
+    sequences = (entry.extras, entry.provides_tools, entry.provides_hooks, entry.requires_env)
+    if not all(isinstance(values, list) and all(isinstance(value, str) for value in values)
+               for values in sequences):
+        return False
+    # Requirements must remain distribution names and extras, never options or URLs.
+    return all(_PKG_RE.fullmatch(value) for value in (entry.package, *entry.extras))
 
 
 def _first_party_tools() -> List[CatalogueEntry]:
     try:
         from praisonai_tools.catalogue import list_tools
+        from praisonai_tools.tools import __all__ as shipped_names
     except ImportError:
         return []
+
+    # The public Tools catalogue also includes installed entry points, but it does
+    # not carry their owning distributions. Do not offer ambiguous entries for install.
     entries = []
     try:
+        entry_point_names = {ep.name for ep in metadata.entry_points(group="praisonai.tools")}
+        official_names = set(shipped_names) - entry_point_names
         for item in list_tools():
             get = item.get if isinstance(item, dict) else (lambda k, d=None, i=item: getattr(i, k, d))
             name = get("name")
-            if name:
+            if isinstance(name, str) and name in official_names:
                 entries.append(CatalogueEntry(
                     name=name, kind="tool", package="praisonai-tools",
                     summary=get("summary") or "", provides_tools=[name],
@@ -76,24 +86,31 @@ def _first_party_tools() -> List[CatalogueEntry]:
 def _user_manifests() -> List[CatalogueEntry]:
     from praisonaiagents.paths import get_config_dir
 
-    known = {f.name for f in fields(CatalogueEntry)}
+    known = {f.name for f in fields(CatalogueEntry)} - {"trust_tier"}
     entries = []
     for path in sorted((get_config_dir() / "catalogue").glob("*.json")):
         try:
-            for raw in json.loads(path.read_text(encoding="utf-8")):
-                entry = CatalogueEntry(**{k: v for k, v in raw.items() if k in known})
-                if entry.trust_tier not in TRUST_TIERS[:2]:
-                    entry.trust_tier = "community"
-                entries.append(entry)
-        except Exception as exc:
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
             logger.debug("Skipping catalogue manifest %s: %s", path, exc)
+            continue
+        if not isinstance(manifest, list):
+            logger.debug("Catalogue manifest %s must be a list", path)
+            continue
+        for raw in manifest:
+            if not isinstance(raw, dict) or not {"name", "kind", "package"} <= raw.keys():
+                continue
+            entries.append(CatalogueEntry(**{k: v for k, v in raw.items() if k in known}))
     return entries
 
 
 def load_catalogue(kind: Optional[str] = None) -> List[CatalogueEntry]:
     """Return valid catalogue entries, first-party first, optionally by kind."""
-    entries = [e for e in _first_party_tools() + _user_manifests() if _valid(e)]
-    return [e for e in entries if kind is None or e.kind == kind]
+    shipped = _first_party_tools() if kind is None or kind == "tool" else []
+    return [
+        entry for entry in shipped + _user_manifests()
+        if _valid(entry) and (kind is None or entry.kind == kind)
+    ]
 
 
 def search_catalogue(query: str, kind: Optional[str] = None) -> List[CatalogueEntry]:
