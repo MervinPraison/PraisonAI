@@ -1,8 +1,0 @@
-{
-  "name": "praisonai/jobs-client",
-  "description": "PHP client for the PraisonAI Jobs HTTP API",
-  "type": "library",
-  "require": {"php": ">=8.1", "ext-curl": "*", "ext-json": "*"},
-  "autoload": {"psr-4": {"PraisonAI\\Jobs\\": "src/"}},
-  "scripts": {"test": "php tests/run.php"}
-}

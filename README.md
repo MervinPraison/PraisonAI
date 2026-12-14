@@ -466,26 +466,6 @@ Sandboxes shut themselves down when idle (`auto_shutdown`, `idle_timeout_s`), an
 
 The handover is built on parts of this framework that are live today: tracing, evaluation, fine-tuning, model routing and local models. It is in early access, and we are taking on our first design partners. The framework stays free and MIT-licensed. Design partners, investors and press: enterprise@praison.ai or [praison.ai/enterprise](https://praison.ai/enterprise/).
 
-## Jobs API clients
-
-Run agents on a PraisonAI Jobs server and submit work from
-[Go](src/praisonai-go/README.md), [C#](src/praisonai-dotnet/README.md),
-[Rust](src/praisonai-rust/README.md), [Swift](src/praisonai-swift/README.md),
-[Dart](src/praisonai-dart/README.md) or [PHP](src/praisonai-php/README.md).
-Each client can submit, list, check, retrieve and cancel runs. The clients
-live in this repository and use the server's existing HTTP API.
-
-With the Python wrapper and Jobs dependencies installed, start the server locally:
-
-```sh
-python -m praisonai.jobs.server --host 127.0.0.1 --port 8005
-```
-
-Use `http://127.0.0.1:8005` as the client base URL. If the server sets
-`PRAISONAI_JOBS_API_KEY`, pass that key to the client. Save the returned
-`job_id` to resume polling from another process. Request the result once
-the status is `succeeded`, `failed` or `cancelled`. Earlier requests return HTTP 409.
-
 ## JavaScript and TypeScript
 
 ```bash

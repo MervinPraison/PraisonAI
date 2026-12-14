@@ -1,5 +1,0 @@
-name: praisonai_jobs
-description: Dart client for the PraisonAI Jobs HTTP API.
-version: 0.1.0
-environment:
-  sdk: '>=3.0.0 <4.0.0'
