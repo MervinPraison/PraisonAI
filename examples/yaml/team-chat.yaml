@@ -1,4 +1,4 @@
-# Overnight AI team in one Telegram group
+# AI team chat: four agents in one Telegram group
 #
 # Four agents share a Telegram group. Each one posts as its own bot, so you
 # watch the team work turn by turn instead of reading one combined reply.
@@ -8,7 +8,7 @@
 #   1. Create four bots with @BotFather and add all four to one group.
 #   2. Export TG_LEAD, TG_RESEARCHER, TG_WRITER, TG_CRITIC (bot tokens),
 #      TG_GROUP_ID (the group chat id) and TELEGRAM_ALLOWED_USERS.
-#   3. praisonai-bot gateway start --config overnight-team.yaml
+#   3. praisonai-bot gateway start --config team-chat.yaml
 #
 # Message the group with "@<lead bot> plan ..." to start a job. The lead
 # assigns work with @mentions; the others only speak when mentioned.
@@ -25,7 +25,7 @@ agents:
       is done, reply with a short summary of what was finished and what still
       needs a human decision.
     model: gpt-4o-mini
-    max_budget: 0.50        # USD; this member stops once it has spent this
+    max_budget: 0.50        # USD; stops this member once spent (resets on restart)
     max_execution_time: 120 # seconds per turn
   researcher:
     instructions: "Find the facts the lead asks for. Cite a source for each one."

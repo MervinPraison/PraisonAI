@@ -264,14 +264,14 @@ def test_reply_target_is_a_no_op_for_plain_agents():
     assert asyncio.run(check()) == (None, None)
 
 
-def test_overnight_team_example_validates(monkeypatch):
+def test_team_chat_example_validates(monkeypatch):
     """The shipped example config stays valid as the schema changes."""
     from pathlib import Path
 
     import yaml
     from praisonai_bot.bots._config_schema import validate_gateway_config
 
-    example = Path(__file__).resolve().parents[5] / "examples" / "yaml" / "overnight-team.yaml"
+    example = Path(__file__).resolve().parents[5] / "examples" / "yaml" / "team-chat.yaml"
     if not example.exists():
         pytest.skip("example config not present in this checkout")
     for key in ("TG_LEAD", "TG_RESEARCHER", "TG_WRITER", "TG_CRITIC"):

@@ -20,7 +20,7 @@
 
 [2M+ downloads](https://pepy.tech/projects/praisonai) · [9.3K stars](https://github.com/MervinPraison/PraisonAI) · [600+ releases in the last year](https://github.com/MervinPraison/PraisonAI/releases) · [80+ contributors](https://github.com/MervinPraison/PraisonAI/graphs/contributors) · MIT
 
-**New:** [overnight AI team](#overnight-ai-team) in Telegram.
+**New:** [AI team chat](#ai-team-chat) in Telegram.
 
 <table>
 <tr>
@@ -71,16 +71,16 @@
   <sub>A real run with <code>pip install praisonai</code>: a local Llama 3.2 model through Ollama, with no API key set.</sub>
 </p>
 
-## Overnight AI team
+## AI team chat
 
 Four agents in one Telegram group, each posting as its own bot, with spend caps and a 07:00 local-time run.
 
 ```bash
 pip install "praisonai-bot[gateway,bot]"
-praisonai-bot gateway start --config examples/yaml/overnight-team.yaml
+praisonai-bot gateway start --config examples/yaml/team-chat.yaml
 ```
 
-Setup steps are at the top of [`overnight-team.yaml`](examples/yaml/overnight-team.yaml).
+Setup steps are at the top of [`team-chat.yaml`](examples/yaml/team-chat.yaml).
 
 ## How it fits together
 

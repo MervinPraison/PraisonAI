@@ -90,7 +90,7 @@ class AgentConfigSchema(BaseModel):
     web_search_provider: str = "duckduckgo"
     auto_approve: bool = False
     # Limits passed to the SDK's own ``ExecutionConfig`` (gateway agents).
-    max_budget: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False, strict=True)  # USD, per agent
+    max_budget: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False, strict=True)  # USD per agent instance (each channel or room copy), until restart
     max_execution_time: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False, strict=True)  # seconds per turn
 
     @model_validator(mode="after")

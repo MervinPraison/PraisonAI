@@ -37,10 +37,10 @@ splits long messages and respects rate limits. A turn that cannot be posted
 combined reply. Other paths, such as scheduled runs and `/retry`, get the
 combined reply as before.
 
-Cap each member with the SDK's own limits on its agent: `max_budget` (USD in
-total) and `max_execution_time` (seconds per turn). A cron schedule can take
+Cap each member with the SDK's own limits on its agent: `max_budget` (USD,
+counted per agent copy until restart) and `max_execution_time` (seconds per turn). A cron schedule can take
 `tz:` so its times are local to that zone. See
-[`examples/yaml/overnight-team.yaml`](../../examples/yaml/overnight-team.yaml)
+[`examples/yaml/team-chat.yaml`](../../examples/yaml/team-chat.yaml)
 for four Telegram bots in one group and a 07:00 briefing.
 
 ### Route a room message to selected agents
