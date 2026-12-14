@@ -266,7 +266,7 @@ def tools_search(
 
     from praisonai_code.cli.extension_catalogue import search_catalogue
 
-    catalogue = search_catalogue(query, "tool")
+    catalogue = search_catalogue(query)
 
     safe_query = escape(query)
     if not matches and not catalogue:
@@ -303,8 +303,8 @@ def _print_catalogue(entries, title: str) -> None:
     for column in ("Name", "Provides", "Requires env", "Trust"):
         table.add_column(column)
     for e in entries:
-        provides = ", ".join(e.provides_tools + e.provides_hooks) or "-"
-        table.add_row(escape(e.name), escape(provides), escape(", ".join(e.requires_env) or "-"), e.trust_tier)
+        provides = ", ".join(e.provides_tools) or "-"
+        table.add_row(escape(e.name), escape(provides), escape(", ".join(e.requires_env) or "not declared"), e.trust_tier)
     console.print(table)
 
 
@@ -318,12 +318,11 @@ def tools_install(
 ):
     """Install a tool by catalogue name after showing what it needs and provides.
 
-    Examples:
-        praisonai tools install jira
+    For a PyPI package or other requirement, use 'praisonai tools add'.
     """
     from praisonai_code.cli.extension_catalogue import confirm_install, get_entry
 
-    entry = get_entry(name, "tool")
+    entry = get_entry(name)
     if entry is None:
         console.print(f"[red]No catalogue tool named '{escape(name)}'.[/red]")
         console.print("[dim]Run 'praisonai tools search <query>', or 'praisonai tools add <package>'.[/dim]")

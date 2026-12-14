@@ -9,7 +9,6 @@ import pytest
 from typer.testing import CliRunner
 
 from praisonai_code.cli import extension_catalogue as cat
-from praisonai_code.cli.commands import plugins as plugins_cmd
 from praisonai_code.cli.commands import tools as tools_cmd
 
 runner = CliRunner()
@@ -52,11 +51,15 @@ def test_user_manifest_cannot_claim_official_and_bad_packages_dropped(home):
 
 
 def test_first_party_tools_are_official_and_resolve_extras(home, monkeypatch):
-    _first_party(monkeypatch, [{"name": "jira", "summary": "Jira issues", "extras": ["jira"]}])
-    entry = cat.get_entry("jira", "tool")
+    _first_party(monkeypatch, [
+        {"name": "jira", "summary": "Jira issues", "extras": ("jira",)},
+        {"name": "broken", "extras": "jira"},
+    ])
+    assert cat.get_entry("broken") is None
+    entry = cat.get_entry("jira")
     assert entry.trust_tier == "official"
     assert entry.requirement == "praisonai-tools[jira]"
-    assert [e.name for e in cat.search_catalogue("ISSUES", "tool")] == ["jira"]
+    assert [e.name for e in cat.search_catalogue("ISSUES")] == ["jira"]
 
 
 def test_mixed_tool_catalogue_only_offers_shipped_tools_for_install(home, monkeypatch):
@@ -69,12 +72,14 @@ def test_mixed_tool_catalogue_only_offers_shipped_tools_for_install(home, monkey
     shipped.__all__ = ["JiraTool", "AmbiguousTool"]
     monkeypatch.setitem(sys.modules, shipped.__name__, shipped)
     monkeypatch.setattr(importlib.metadata, "entry_points", lambda **kw: [
-        types.SimpleNamespace(name="OtherTool"), types.SimpleNamespace(name="AmbiguousTool"),
+        types.SimpleNamespace(name="OtherTool"),
+        types.SimpleNamespace(name="AmbiguousTool"),
+        types.SimpleNamespace(name="JiraTool", dist=types.SimpleNamespace(name="praisonai-tools")),
     ])
 
-    assert [e.name for e in cat.load_catalogue("tool")] == ["JiraTool"]
-    assert cat.get_entry("JiraTool", "tool").requirement == "praisonai-tools[jira]"
-    assert cat.get_entry("OtherTool", "tool") is None
+    assert [e.name for e in cat.load_catalogue()] == ["JiraTool"]
+    assert cat.get_entry("JiraTool").requirement == "praisonai-tools[jira]"
+    assert cat.get_entry("OtherTool") is None
     calls = []
     monkeypatch.setattr(tools_cmd, "tools_add", lambda *a, **kw: calls.append(a))
     assert runner.invoke(tools_cmd.app, ["install", "OtherTool"]).exit_code == 1
@@ -88,15 +93,23 @@ def test_malformed_manifest_entry_does_not_hide_later_entries(home):
         {"name": "bad-extra", "kind": "tool", "package": "tool", "extras": [1]},
         {"name": "good", "kind": "tool", "package": "sample-tool", "trust_tier": "verified"},
     ])
-    entries = cat.load_catalogue("tool")
+    entries = cat.load_catalogue()
     assert [(e.name, e.trust_tier) for e in entries] == [("good", "community")]
 
 
-def test_search_matches_declared_capabilities(home):
-    home([{"name": "pii-redactor", "kind": "plugin", "package": "pii-plugin",
-           "provides_hooks": ["after_llm"]}])
-    assert [e.name for e in cat.search_catalogue("after_llm", "plugin")] == ["pii-redactor"]
-    assert cat.search_catalogue("after_llm", "tool") == []
+def test_tools_search_shows_installable_and_available_matches(home, monkeypatch):
+    from praisonai_code.tool_resolver import ToolResolver
+
+    home([{"name": "jira-tool", "package": "jira-tools", "provides_tools": ["create_issue"]}])
+    monkeypatch.setattr(ToolResolver, "list_available", lambda self: {"jira-local": "Existing tool"})
+    monkeypatch.setattr(ToolResolver, "list_available_sources", lambda self: {"jira-local": "local"})
+
+    result = runner.invoke(tools_cmd.app, ["search", "jira"])
+
+    assert result.exit_code == 0, result.output
+    assert "jira-tool" in result.output
+    assert "create_issue" in result.output
+    assert "jira-local" in result.output
 
 
 def test_tools_install_shows_capabilities_and_gates_community(home, monkeypatch):
@@ -132,22 +145,23 @@ def test_tools_install_unknown_name_fails(home):
     assert "No catalogue tool named 'nope'" in result.output
 
 
-def test_plugins_search_and_install_by_name(home, monkeypatch):
-    home([{"name": "pii-redactor", "kind": "plugin", "package": "pii-plugin",
-           "provides_hooks": ["after_llm"], "trust_tier": "verified"}])
-    search = runner.invoke(plugins_cmd.app, ["search", "pii"])
-    assert search.exit_code == 0
-    assert "pii-redactor  [community]  hooks: after_llm" in search.output
 
+def test_catalogue_install_calls_real_installer_with_the_resolved_requirement(home, monkeypatch):
+    from praisonai_code.tool_resolver import ToolResolver
+
+    _first_party(monkeypatch, [{"name": "JiraTool", "extras": ("jira",)}])
+    tools = iter(({}, {"JiraTool": "Jira issues"}))
+    monkeypatch.setattr(ToolResolver, "list_available", lambda self: next(tools))
+    monkeypatch.setattr(ToolResolver, "list_available_sources", lambda self: {"JiraTool": "external"})
+    monkeypatch.setattr(tools_cmd, "_resolve_installer", lambda global_env: ["test-pip", "install"])
     calls = []
-    monkeypatch.setattr(plugins_cmd, "plugins_add", lambda req, **kw: calls.append(req))
-    result = runner.invoke(plugins_cmd.app, ["install", "pii-redactor"], input="y\n")
+
+    def run(args):
+        calls.append(args)
+        return types.SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr("subprocess.run", run)
+    result = runner.invoke(tools_cmd.app, ["install", "JiraTool", "--upgrade"])
+
     assert result.exit_code == 0, result.output
-    assert "provides_hooks: after_llm" in result.output
-    assert calls == ["pii-plugin"]
-
-
-def test_plugins_install_unknown_name_keeps_file_error(home):
-    result = runner.invoke(plugins_cmd.app, ["install", "missing"])
-    assert result.exit_code == 1
-    assert "File not found" in result.output
+    assert calls == [["test-pip", "install", "--upgrade", "praisonai-tools[jira]"]]

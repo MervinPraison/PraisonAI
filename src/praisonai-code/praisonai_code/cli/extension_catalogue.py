@@ -1,4 +1,4 @@
-"""Capability catalogue for tools and plugins: search and install by name.
+"""Catalogue for tool search and install by name.
 
 Entries come from two places, both read lazily:
 
@@ -7,7 +7,7 @@ Entries come from two places, both read lazily:
   entry objects (community).
 
 Nothing is installed here; the CLI resolves a name to a pip requirement and
-hands it to the existing ``tools add`` / ``plugins add`` flow after showing
+hands it to the existing ``tools add`` flow after showing
 what the extension needs and provides.
 """
 
@@ -28,11 +28,9 @@ class CatalogueEntry:
     """What an extension needs and provides, shown before it is installed."""
 
     name: str
-    kind: str  # "tool" | "plugin"
     package: str
     summary: str = ""
     provides_tools: List[str] = field(default_factory=list)
-    provides_hooks: List[str] = field(default_factory=list)
     requires_env: List[str] = field(default_factory=list)
     extras: List[str] = field(default_factory=list)
     trust_tier: str = "community"
@@ -44,11 +42,11 @@ class CatalogueEntry:
 
 
 def _valid(entry: CatalogueEntry) -> bool:
-    if not all(isinstance(value, str) for value in (entry.name, entry.kind, entry.package, entry.summary)):
+    if not all(isinstance(value, str) for value in (entry.name, entry.package, entry.summary)):
         return False
-    if not entry.name.strip() or entry.kind not in ("tool", "plugin"):
+    if not entry.name.strip():
         return False
-    sequences = (entry.extras, entry.provides_tools, entry.provides_hooks, entry.requires_env)
+    sequences = (entry.extras, entry.provides_tools, entry.requires_env)
     if not all(isinstance(values, list) and all(isinstance(value, str) for value in values)
                for values in sequences):
         return False
@@ -63,20 +61,24 @@ def _first_party_tools() -> List[CatalogueEntry]:
     except ImportError:
         return []
 
-    # The public Tools catalogue also includes installed entry points, but it does
-    # not carry their owning distributions. Do not offer ambiguous entries for install.
+    # The merged catalogue records tool names, but not owning distributions.
+    # Resolve official entries using the package exports and entry-point metadata.
     entries = []
     try:
-        entry_point_names = {ep.name for ep in metadata.entry_points(group="praisonai.tools")}
-        official_names = set(shipped_names) - entry_point_names
+        external_names = {
+            ep.name for ep in metadata.entry_points(group="praisonai.tools")
+            if getattr(getattr(ep, "dist", None), "name", None) != "praisonai-tools"
+        }
+        official_names = set(shipped_names) - external_names
         for item in list_tools():
             get = item.get if isinstance(item, dict) else (lambda k, d=None, i=item: getattr(i, k, d))
             name = get("name")
-            if isinstance(name, str) and name in official_names:
+            extras = get("extras") or ()
+            if isinstance(name, str) and name in official_names and isinstance(extras, (list, tuple)):
                 entries.append(CatalogueEntry(
-                    name=name, kind="tool", package="praisonai-tools",
+                    name=name, package="praisonai-tools",
                     summary=get("summary") or "", provides_tools=[name],
-                    extras=list(get("extras") or []), trust_tier="official",
+                    extras=list(extras), trust_tier="official",
                 ))
     except Exception as exc:
         logger.debug("praisonai_tools catalogue unavailable: %s", exc)
@@ -98,42 +100,38 @@ def _user_manifests() -> List[CatalogueEntry]:
             logger.debug("Catalogue manifest %s must be a list", path)
             continue
         for raw in manifest:
-            if not isinstance(raw, dict) or not {"name", "kind", "package"} <= raw.keys():
+            if not isinstance(raw, dict) or not {"name", "package"} <= raw.keys():
+                continue
+            if raw.get("kind", "tool") != "tool":
                 continue
             entries.append(CatalogueEntry(**{k: v for k, v in raw.items() if k in known}))
     return entries
 
 
-def load_catalogue(kind: Optional[str] = None) -> List[CatalogueEntry]:
-    """Return valid catalogue entries, first-party first, optionally by kind."""
-    shipped = _first_party_tools() if kind is None or kind == "tool" else []
-    return [
-        entry for entry in shipped + _user_manifests()
-        if _valid(entry) and (kind is None or entry.kind == kind)
-    ]
+def load_catalogue() -> List[CatalogueEntry]:
+    """Return valid tool entries, with shipped tools first."""
+    return [entry for entry in _first_party_tools() + _user_manifests() if _valid(entry)]
 
 
-def search_catalogue(query: str, kind: Optional[str] = None) -> List[CatalogueEntry]:
-    """Case-insensitive match on name, summary and declared capabilities."""
+def search_catalogue(query: str) -> List[CatalogueEntry]:
+    """Case-insensitive match on tool name, summary and declared capabilities."""
     needle = query.strip().lower()
     return [
-        e for e in load_catalogue(kind)
-        if needle in " ".join([e.name, e.summary, *e.provides_tools, *e.provides_hooks]).lower()
+        entry for entry in load_catalogue()
+        if needle in " ".join([entry.name, entry.summary, *entry.provides_tools]).lower()
     ]
 
 
-def get_entry(name: str, kind: str) -> Optional[CatalogueEntry]:
-    """Return the first entry with this exact name, or ``None``."""
-    return next((e for e in load_catalogue(kind) if e.name == name), None)
+def get_entry(name: str) -> Optional[CatalogueEntry]:
+    """Return the first tool entry with this exact name, or ``None``."""
+    return next((entry for entry in load_catalogue() if entry.name == name), None)
 
 
 def confirm_install(entry: CatalogueEntry, assume_yes: bool, echo: Callable[[str], None]) -> bool:
     """Show the capability record; ask before installing a non-official entry."""
-    echo(f"{entry.name} ({entry.kind}) -> {entry.requirement}  trust: {entry.trust_tier}")
-    for label in ("provides_tools", "provides_hooks", "requires_env"):
-        values = getattr(entry, label)
-        if values:
-            echo(f"  {label}: {', '.join(values)}")
+    echo(f"{entry.name} -> {entry.requirement}  trust: {entry.trust_tier}")
+    echo(f"  provides_tools: {', '.join(entry.provides_tools) or 'not declared'}")
+    echo(f"  requires_env: {', '.join(entry.requires_env) or 'not declared'}")
     if entry.trust_tier == "official" or assume_yes:
         return True
     import typer
