@@ -330,7 +330,10 @@ def tools_install(
     if not confirm_install(entry, yes, lambda line: console.print(line, markup=False)):
         console.print("Cancelled.")
         raise typer.Exit(1)
-    tools_add(entry.requirement, dry_run=dry_run, upgrade=upgrade, global_env=global_env)
+    _install_tools(
+        entry.requirement, dry_run=dry_run, upgrade=upgrade, global_env=global_env,
+        expected_tools=tuple(entry.provides_tools),
+    )
 
 
 @app.command("validate")
@@ -474,10 +477,17 @@ def tools_add(
         praisonai tools add praisonai-my-tools --upgrade
         praisonai tools add praisonai-my-tools --dry-run
     """
+    _install_tools(package, dry_run=dry_run, upgrade=upgrade, global_env=global_env)
+
+
+def _install_tools(
+    package: str, *, dry_run: bool, upgrade: bool, global_env: bool,
+    expected_tools: tuple[str, ...] = (),
+) -> None:
+    """Install a distribution and verify the tools registered by it."""
     from praisonai_code.tool_resolver import ToolResolver
 
-    resolver = ToolResolver()
-    before = set(resolver.list_available().keys())
+    before = set() if expected_tools else set(ToolResolver().list_available())
 
     if not dry_run:
         import importlib
@@ -502,10 +512,17 @@ def tools_add(
     # environment; ``invalidate()`` only clears the per-name resolution cache.
     resolver = ToolResolver()
     available = resolver.list_available()
-    after = set(available.keys())
-    new_names = sorted(after - before)
+    if expected_tools:
+        missing = sorted(set(expected_tools) - available.keys())
+        if missing:
+            names = ", ".join(missing)
+            console.print(f"[yellow]Catalogue tools not found after resolving '{escape(package)}': {escape(names)}.[/yellow]")
+            raise typer.Exit(1)
+        found = sorted(set(expected_tools))
+    else:
+        found = sorted(available.keys() - before)
 
-    if not new_names:
+    if not found:
         console.print(
             f"[yellow]No new tools were registered by '{escape(package)}'.[/yellow]\n"
             "[dim]The package installed but exposed no discoverable tools, "
@@ -514,17 +531,17 @@ def tools_add(
         raise typer.Exit(1)
 
     sources = resolver.list_available_sources()
-    verb = "Discovered" if dry_run else "Registered"
+    verb = "Available" if expected_tools else ("Discovered" if dry_run else "Registered")
     table = Table(
-        title=f"{verb} {len(new_names)} tool(s) from {escape(package)}",
+        title=f"{verb} {len(found)} tool(s) from {escape(package)}",
         show_header=True,
         header_style="bold cyan",
     )
     table.add_column("Tool Name", style="green")
     table.add_column("Source", style="blue")
 
-    for name in new_names:
-        table.add_row(name, sources.get(name, "builtin"))
+    for name in found:
+        table.add_row(escape(name), sources.get(name, "builtin"))
 
     console.print(table)
 

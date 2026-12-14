@@ -81,7 +81,7 @@ def test_mixed_tool_catalogue_only_offers_shipped_tools_for_install(home, monkey
     assert cat.get_entry("JiraTool").requirement == "praisonai-tools[jira]"
     assert cat.get_entry("OtherTool") is None
     calls = []
-    monkeypatch.setattr(tools_cmd, "tools_add", lambda *a, **kw: calls.append(a))
+    monkeypatch.setattr(tools_cmd, "_install_tools", lambda *a, **kw: calls.append(a))
     assert runner.invoke(tools_cmd.app, ["install", "OtherTool"]).exit_code == 1
     assert calls == []
 
@@ -116,7 +116,7 @@ def test_tools_install_shows_capabilities_and_gates_community(home, monkeypatch)
     home([{"name": "jira", "kind": "tool", "package": "jira-tools",
            "requires_env": ["JIRA_TOKEN"], "provides_tools": ["create_issue"]}])
     calls = []
-    monkeypatch.setattr(tools_cmd, "tools_add", lambda req, **kw: calls.append((req, kw)))
+    monkeypatch.setattr(tools_cmd, "_install_tools", lambda req, **kw: calls.append((req, kw)))
 
     declined = runner.invoke(tools_cmd.app, ["install", "jira"], input="n\n")
     assert declined.exit_code == 1
@@ -126,13 +126,15 @@ def test_tools_install_shows_capabilities_and_gates_community(home, monkeypatch)
 
     accepted = runner.invoke(tools_cmd.app, ["install", "jira", "--yes"])
     assert accepted.exit_code == 0, accepted.output
-    assert calls == [("jira-tools", {"dry_run": False, "upgrade": False, "global_env": False})]
+    assert calls == [("jira-tools", {
+        "dry_run": False, "upgrade": False, "global_env": False, "expected_tools": ("create_issue",),
+    })]
 
 
 def test_tools_install_official_needs_no_prompt(home, monkeypatch):
     _first_party(monkeypatch, [{"name": "jira", "extras": ["jira"]}])
     calls = []
-    monkeypatch.setattr(tools_cmd, "tools_add", lambda req, **kw: calls.append(req))
+    monkeypatch.setattr(tools_cmd, "_install_tools", lambda req, **kw: calls.append(req))
     result = runner.invoke(tools_cmd.app, ["install", "jira"])
     assert result.exit_code == 0, result.output
     assert "praisonai-tools[jira]" in result.output
@@ -150,8 +152,7 @@ def test_catalogue_install_calls_real_installer_with_the_resolved_requirement(ho
     from praisonai_code.tool_resolver import ToolResolver
 
     _first_party(monkeypatch, [{"name": "JiraTool", "extras": ("jira",)}])
-    tools = iter(({}, {"JiraTool": "Jira issues"}))
-    monkeypatch.setattr(ToolResolver, "list_available", lambda self: next(tools))
+    monkeypatch.setattr(ToolResolver, "list_available", lambda self: {"JiraTool": "Jira issues"})
     monkeypatch.setattr(ToolResolver, "list_available_sources", lambda self: {"JiraTool": "external"})
     monkeypatch.setattr(tools_cmd, "_resolve_installer", lambda global_env: ["test-pip", "install"])
     calls = []
@@ -165,3 +166,18 @@ def test_catalogue_install_calls_real_installer_with_the_resolved_requirement(ho
 
     assert result.exit_code == 0, result.output
     assert calls == [["test-pip", "install", "--upgrade", "praisonai-tools[jira]"]]
+
+
+def test_catalogue_install_accepts_a_declared_tool_that_was_already_discoverable(home, monkeypatch):
+    from praisonai_code.tool_resolver import ToolResolver
+
+    _first_party(monkeypatch, [{"name": "JiraTool", "extras": ("jira",)}])
+    monkeypatch.setattr(ToolResolver, "list_available", lambda self: {"JiraTool": "Jira issues"})
+    monkeypatch.setattr(ToolResolver, "list_available_sources", lambda self: {"JiraTool": "external"})
+    monkeypatch.setattr(tools_cmd, "_resolve_installer", lambda global_env: ["test-pip", "install"])
+    monkeypatch.setattr("subprocess.run", lambda args: types.SimpleNamespace(returncode=0))
+
+    result = runner.invoke(tools_cmd.app, ["install", "JiraTool"])
+
+    assert result.exit_code == 0, result.output
+    assert "JiraTool" in result.output
