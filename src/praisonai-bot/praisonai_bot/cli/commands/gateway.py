@@ -1149,7 +1149,7 @@ def gateway_doctor(
         "--restore-config",
         help=(
             "Restore gateway.yaml from the .bak saved before its last "
-            "rewrite (the replaced file becomes the new .bak)"
+            "edit or repair (the replaced file becomes the new .bak)"
         ),
     ),
 ):

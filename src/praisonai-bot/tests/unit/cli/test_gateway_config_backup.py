@@ -175,3 +175,19 @@ def test_restore_standalone_bot_package(config, monkeypatch):
     restore_config(config)
     assert config.read_bytes() == payload
     assert backup.read_text() == ORIGINAL
+
+
+def test_restore_recovers_original_after_multiple_repairs(config):
+    from praisonai_bot.gateway.admin import repair_gateway_config
+
+    original = b"gateway:\n  bind_host: 0.0.0.0\n  auth_token: change-me\n" + config.read_bytes()
+    config.write_bytes(original)
+
+    repaired = repair_gateway_config(config, fix=True)
+
+    assert repaired.auth_token_minted
+    assert repaired.config_version_migrated
+    assert config.read_bytes() != original
+    assert _bak(config).read_bytes() == original
+    restore_config(config)
+    assert config.read_bytes() == original
