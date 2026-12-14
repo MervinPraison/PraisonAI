@@ -342,7 +342,7 @@ class SttConfigSchema(BaseModel):
     enabled: bool = True
     echo_transcripts: bool = False  # Echo the recognised text back to the user
     language: Optional[str] = None  # Optional forced language code (e.g. "en")
-    model: Optional[str] = None  # Optional STT model override (default whisper-1)
+    model: Optional[str] = None  # STT model override; unset = auto-detect provider by API key
 
 
 class TtsConfigSchema(BaseModel):
