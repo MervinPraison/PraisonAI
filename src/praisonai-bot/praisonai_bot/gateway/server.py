@@ -3071,6 +3071,7 @@ class WebSocketGateway:
             # Only locks that report their identity can advertise channel ownership.
             if callable(getattr(self._state_lock, "get_lock_info", None)):
                 self._scheduled_delivery_stop = asyncio.Event()
+                self._shutdown_deadline_at = None
                 self._scheduled_delivery_task = asyncio.create_task(
                     self._run_scheduled_delivery_handoff(), name="gateway-scheduled-delivery",
                 )

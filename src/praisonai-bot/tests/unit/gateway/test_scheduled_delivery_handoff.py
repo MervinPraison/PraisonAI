@@ -14,8 +14,9 @@ from praisonai_bot.scheduler._delivery_handoff import ScheduledDeliveryHandoff
 from praisonai_bot.scheduler.executor import JobResult, ScheduledAgentExecutor
 
 
-@pytest.fixture
+@pytest.fixture(autouse=True)
 def state_dir(monkeypatch, tmp_path):
+    monkeypatch.setattr("praisonai_bot.gateway.pairing._DEFAULT_STORE_DIR", str(tmp_path / "pairing"))
     monkeypatch.setattr(_standalone_sender, "resolve_standalone_sender", lambda _: None)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
@@ -38,7 +39,7 @@ class Adapter:
 async def test_standalone_result_reaches_live_adapter(monkeypatch, state_dir):
     target = DeliveryTarget(channel="relay", channel_id="room:123", thread_id="thread")
     executor = ScheduledAgentExecutor(runner=None, agent_resolver=lambda _: None)
-    job = SimpleNamespace(id="report", last_run_at=123, delivery=target)
+    job = SimpleNamespace(id="report", last_run_at=123, delivery=target, _run_counted=True)
 
     async def run():
         result = JobResult(job=job)
@@ -54,8 +55,8 @@ async def test_standalone_result_reaches_live_adapter(monkeypatch, state_dir):
     recovery = ScheduledAgentExecutor(runner=None, agent_resolver=lambda _: None, delivery_handler=live)
     job._retiring = 2
     recovered = JobResult(job=job)
-    await recovery._deliver_result(recovered, "scheduled text")
-    assert recovered.delivery_handoff_id == first.delivery_handoff_id
+    await recovery._deliver_result(recovered, "different retry output")
+    assert recovered.delivery_handoff_id is None and not recovered.delivered
     live.assert_not_called()
     job._retiring = 0
 
@@ -65,6 +66,10 @@ async def test_standalone_result_reaches_live_adapter(monkeypatch, state_dir):
     handoff = ScheduledDeliveryHandoff(state_dir)
     await gateway._drain_scheduled_deliveries(handoff)
     assert (await run()).delivered
+    job._retiring = 2
+    retried = await run()
+    assert not retried.delivered and retried.delivery_handoff_id is None
+    job._retiring = 0
 
     job.last_run_at = 124
     second = await run()
@@ -113,12 +118,17 @@ async def test_resident_gateway_takes_precedence_over_standalone_sender(monkeypa
         queued = JobResult(job=job)
         await executor._deliver_result(queued, "with gateway")
         assert queued.delivery_queued
+        monkeypatch.setenv("WHATSAPP_HOME_CHANNEL", "scheduler-home")
+        job.delivery = DeliveryTarget.parse("whatsapp")
+        await executor._deliver_result(JobResult(job=job), "bare target")
     finally:
         lock.release_lock()
 
     assert sent == [(target, "no gateway")]
     entry = ScheduledDeliveryHandoff(state_dir).claim_next(("whatsapp",))
     assert (entry.target, entry.text) == (target, "with gateway")
+    bare = ScheduledDeliveryHandoff(state_dir).claim_next(("whatsapp",))
+    assert bare.target.channel_id == "scheduler-home"
 
 
 @pytest.mark.asyncio
@@ -370,6 +380,12 @@ async def test_corrupt_handoff_db_allows_only_fresh_standalone_delivery(monkeypa
     assert not retried.delivered
     assert retried.delivery_error
     assert sent == [("relay", "report")]
+
+    # Legacy runners only set last_run_at after a run, never a claim marker.
+    legacy_job = SimpleNamespace(id="legacy", delivery=target, last_run_at=123)
+    fresh = JobResult(job=legacy_job)
+    await executor._deliver_result(fresh, "next occurrence")
+    assert fresh.delivered and sent[-1] == ("relay", "next occurrence")
 
 
 @pytest.mark.asyncio

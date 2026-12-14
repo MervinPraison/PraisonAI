@@ -40,7 +40,7 @@ import subprocess
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import (
     Any,
@@ -1623,7 +1623,6 @@ class ScheduledAgentExecutor:
             # A saved routing token takes precedence over stale channel fields.
             # Resolve it before selecting either a sender or a queue partition.
             if result is not None and getattr(delivery, "deliver", ""):
-                from dataclasses import replace
                 from praisonaiagents.scheduler.models import DeliveryTarget
 
                 route = DeliveryTarget.parse(delivery.deliver)
@@ -1648,19 +1647,27 @@ class ScheduledAgentExecutor:
             from ..gateway.port_utils import resolve_state_dir
 
             job = result.job
-            occurrence = getattr(job, "last_run_at", None)
+            # Only an atomic claim stamps the current occurrence. For other
+            # runners last_run_at still refers to the previous execution.
+            counted = getattr(job, "_run_counted", None)
+            occurrence = getattr(job, "last_run_at", None) if counted is not None or recovering else None
             key = f"{job.id}:{occurrence!r}:result" if occurrence is not None else uuid.uuid4().hex
             handoff = ScheduledDeliveryHandoff(resolve_state_dir())
-            if self._deliver is not None or not delivery.channel:
-                # A one-shot retried by the gateway may already have been queued
-                # by a standalone tick that died before recording the run.
-                status = await asyncio.to_thread(handoff.status, key)
-            else:
+            if recovering and await asyncio.to_thread(handoff.status, key) is not None:
+                # The original output owns that receipt. The retry may have
+                # produced different text and was not itself sent.
+                return False
+            if self._deliver is None and delivery.channel:
+                if sender is not None and not delivery.channel_id:
+                    home = os.getenv(f"{delivery.channel.upper()}_HOME_CHANNEL", "").strip()
+                    if home:
+                        delivery = replace(delivery, channel_id=home)
                 status = await asyncio.to_thread(
                     handoff.route_result, key, delivery, text, authored_by,
-                    standalone=sender is not None,
-                    fresh=occurrence is None or (getattr(job, "_run_counted", False) and not recovering),
+                    standalone=sender is not None, fresh=not recovering and (occurrence is None or counted),
                 )
+            else:
+                status = None
             if status is not None:
                 result.delivery_handoff_id = key
                 result.delivery_queued = status in ("pending", "claimed")
