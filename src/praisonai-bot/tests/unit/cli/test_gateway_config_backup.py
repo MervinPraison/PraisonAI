@@ -138,3 +138,40 @@ def test_doctor_restore_config_json(config):
     assert result.exit_code == 0, result.output
     assert json.loads(result.output) == {"restored": str(config), "backup": str(_bak(config))}
     assert config.read_text() == ORIGINAL
+
+
+def test_restore_interrupted_after_replacement_preserves_backup(config, monkeypatch):
+    import os
+
+    edit_gateway_channel(config, "telegram", {"token": "${TYPO}"})
+    live = config.read_bytes()
+    backup = _bak(config).read_bytes()
+    replace = os.replace
+
+    def interrupt_after_replace(src, dst):
+        replace(src, dst)
+        if dst == str(config):
+            monkeypatch.setattr(os, "replace", replace)
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(os, "replace", interrupt_after_replace)
+    with pytest.raises(KeyboardInterrupt):
+        restore_config(config)
+    assert config.read_bytes() == live
+    assert _bak(config).read_bytes() == backup
+
+
+def test_restore_standalone_bot_package(config, monkeypatch):
+    from praisonai_bot import _code_bridge
+
+    def missing_code_module(*args):
+        raise ImportError("optional praisonai-code is unavailable")
+
+    monkeypatch.setattr(_code_bridge, "code_available", lambda: False)
+    monkeypatch.setattr(_code_bridge, "import_code_module", missing_code_module)
+    backup = _bak(config)
+    backup.write_text(ORIGINAL.replace("instructions: hi", "instructions: recovered"))
+    payload = backup.read_bytes()
+    restore_config(config)
+    assert config.read_bytes() == payload
+    assert backup.read_text() == ORIGINAL

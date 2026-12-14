@@ -259,17 +259,21 @@ def _atomic_write_bytes(config_path: str, payload: bytes, *, backup: bool = True
             with open(config_path, "rb") as fh:
                 previous = _stage_config_bytes(config_path, fh.read())
 
-        os.replace(pending, config_path)
-        if previous is not None:
-            try:
+        try:
+            os.replace(pending, config_path)
+            if previous is not None:
                 os.replace(previous, _backup_path(config_path))
-            except OSError:
+        except BaseException:
+            # A missing staged file confirms the corresponding rename landed.
+            if previous is not None and not os.path.exists(pending) and os.path.exists(previous):
                 try:
                     os.replace(previous, config_path)
                 except OSError as rollback_error:
                     recovery_path, previous = previous, None
-                    raise OSError(f"Could not restore {config_path}; previous config saved at {recovery_path}") from rollback_error
-                raise
+                    raise OSError(
+                        f"Could not restore {config_path}; previous config saved at {recovery_path}"
+                    ) from rollback_error
+            raise
     finally:
         for path in (pending, previous):
             if path is not None:
@@ -293,6 +297,7 @@ def restore_config(config_path: PathLike) -> str:
     """
     import yaml
 
+    from praisonai_bot._code_bridge import code_available
     from praisonai_bot.bots._config_schema import validate_gateway_config
 
     config_path = os.fspath(config_path)
@@ -309,7 +314,7 @@ def restore_config(config_path: PathLike) -> str:
         if not isinstance(parsed, dict):
             raise ValueError(f"backup {src} is not a YAML mapping")
         try:
-            validate_gateway_config(parsed)
+            validate_gateway_config(parsed, apply_env_substitution=code_available())
         except ValueError:
             raise ValueError(f"backup {src} does not match the gateway config schema") from None
         _atomic_write_bytes(config_path, payload, backup=True)
