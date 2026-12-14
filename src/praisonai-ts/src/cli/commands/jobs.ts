@@ -5,6 +5,7 @@
 
 import { JobQueue, createJobQueue, createFileJobStorage } from '../features/background-jobs';
 import { printPlainHelp } from '../output/help';
+import { JobsClient, type JobRunStatus } from '../../jobs';
 
 let globalQueue: JobQueue | null = null;
 
@@ -22,6 +23,9 @@ export async function execute(args: string[], options: Record<string, unknown>):
   const storagePath = options.storage as string | undefined;
 
   switch (subcommand) {
+    case 'remote':
+      await handleRemote(args.slice(1), options, isJson);
+      break;
     case 'add':
       await handleAdd(args.slice(1), options, isJson, storagePath);
       break;
@@ -50,6 +54,87 @@ export async function execute(args: string[], options: Record<string, unknown>):
     default:
       showHelp(isJson);
   }
+}
+
+const remoteHelp = {
+  command: 'jobs remote',
+  description: 'Manage runs on a PraisonAI Jobs server',
+  subcommands: {
+    'submit <prompt>': 'Submit a run',
+    list: 'List runs with optional filters and pagination',
+    'status <job-id>': 'Get run status',
+    'result <job-id>': 'Get a terminal run result',
+    'cancel <job-id>': 'Cancel a run'
+  },
+  flags: {
+    '--server-url': 'Jobs server URL (default: PRAISONAI_JOBS_URL or http://127.0.0.1:8005)',
+    '--status': 'Filter runs by status (list)',
+    '--session-id': 'Filter runs by session ID (list)',
+    '--page': 'Page number, starting at 1 (list)',
+    '--page-size': 'Runs per page, from 1 to 100 (list)',
+    '--idempotency-key': 'Reuse a run when retrying a submission with the same key (submit)',
+    '--json': 'Output in compact JSON format'
+  }
+};
+
+function remoteStringOption(options: Record<string, unknown>, name: string): string | undefined {
+  const value = options[name];
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || !value.trim()) throw new Error(`--${name} requires a value`);
+  return value;
+}
+
+function remotePageOption(options: Record<string, unknown>, name: string, max?: number): number | undefined {
+  const value = remoteStringOption(options, name);
+  if (value === undefined) return undefined;
+  const number = Number(value);
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(number) || number < 1 || (max !== undefined && number > max)) {
+    const range = max === undefined ? 'a positive integer' : `an integer from 1 to ${max}`;
+    throw new Error(`--${name} must be ${range}`);
+  }
+  return number;
+}
+
+async function handleRemote(args: string[], options: Record<string, unknown>, isJson: boolean): Promise<void> {
+  const [action, ...positionals] = args;
+  if (!action || action === 'help' || options.help) {
+    printPlainHelp(isJson, remoteHelp, remoteHelp.description, [
+      { label: 'Subcommands:', entries: remoteHelp.subcommands },
+      { label: 'Flags:', entries: remoteHelp.flags }
+    ]);
+    return;
+  }
+
+  const jobs = new JobsClient({
+    baseUrl: remoteStringOption(options, 'server-url') ?? process.env.PRAISONAI_JOBS_URL,
+    apiKey: process.env.PRAISONAI_JOBS_API_KEY
+  });
+
+  const print = (response: unknown) => console.log(JSON.stringify(response, null, isJson ? 0 : 2));
+  if (action === 'list') {
+    const status = remoteStringOption(options, 'status') as JobRunStatus | undefined;
+    const sessionId = remoteStringOption(options, 'session-id');
+    const page = remotePageOption(options, 'page');
+    const pageSize = remotePageOption(options, 'page-size', 100);
+    print(await jobs.list({ status, sessionId, page, pageSize }));
+    return;
+  }
+  if (action === 'submit') {
+    const prompt = positionals.join(' ');
+    if (!prompt.trim()) throw new Error('A prompt is required');
+    const idempotencyKey = remoteStringOption(options, 'idempotency-key');
+    print(await jobs.submit({ prompt }, { idempotencyKey }));
+    return;
+  }
+  if (action !== 'status' && action !== 'result' && action !== 'cancel') {
+    throw new Error(`Unknown remote jobs command: ${action}`);
+  }
+  const [jobId] = positionals;
+  if (!jobId) throw new Error('A job ID is required');
+
+  if (action === 'status') print(await jobs.getStatus(jobId));
+  else if (action === 'result') print(await jobs.getResult(jobId));
+  else print(await jobs.cancel(jobId));
 }
 
 async function handleAdd(args: string[], options: Record<string, unknown>, isJson: boolean, storagePath?: string): Promise<void> {
@@ -256,7 +341,8 @@ function showHelp(isJson: boolean): void {
       retry: 'Retry a failed job',
       process: 'Process a job immediately',
       stats: 'Show queue statistics',
-      cleanup: 'Clean up old completed/failed jobs'
+      cleanup: 'Clean up old completed/failed jobs',
+      remote: 'Manage runs on a Jobs server (see jobs remote --help)'
     },
     flags: {
       '--storage': 'Path to job storage file',
