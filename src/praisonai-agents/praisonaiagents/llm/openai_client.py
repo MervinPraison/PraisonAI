@@ -148,6 +148,7 @@ def _get_openai_classes():
 
 
 from ..agent.tool_execution import (
+    _coerce_parts,
     try_append_multimodal_tool_result as _try_append_multimodal_tool_result,
 )
 
@@ -162,19 +163,23 @@ def _encode_structured_tool_result(value: Any) -> Any:
     raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
 
 def _with_media_metadata(value: Any, serialized: str) -> Any:
-    """Keep sibling fields in the normal text-part path alongside media."""
+    """Keep sibling fields and non-media entries alongside recognized parts."""
     if not (is_dataclass(value) or isinstance(value, BaseModel)):
         return value
     content = getattr(value, "content", None)
     if not isinstance(content, list) or not content:
         return value
     metadata = json.loads(serialized)
-    if not isinstance(metadata, dict) or "content" not in metadata:
+    if not isinstance(metadata, dict) or not isinstance(metadata.get("content"), list):
         return value
-    del metadata["content"]
+    parts = metadata.pop("content")
+    # The media formatter skips unrecognized entries once it finds an image.
+    remaining = [part for part in parts if not _coerce_parts([part])]
+    if remaining:
+        metadata["content"] = remaining
     if not metadata:
-        return value
-    return SimpleNamespace(content=[{"type": "text", "text": json.dumps(metadata)}, *content])
+        return SimpleNamespace(content=parts)
+    return SimpleNamespace(content=[{"type": "text", "text": json.dumps(metadata)}, *parts])
 
 
 def _get_rich_console():

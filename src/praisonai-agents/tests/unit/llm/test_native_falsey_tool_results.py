@@ -91,6 +91,27 @@ async def test_media_preserves_sibling_fields(monkeypatch, mode):
     assert any(part['type'] == 'image_url' for part in followup['content'])
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['async', 'stream'])
+@pytest.mark.parametrize('model', [False, True])
+async def test_media_keeps_unrecognized_content(monkeypatch, mode, model):
+    @dataclass
+    class Report:
+        content: list
+
+    class ReportModel(BaseModel):
+        content: list
+
+    extra = [{'finding': 'warning'}, {'type': 'measurement', 'value': 0}, False]
+    image = {'type': 'image', 'mimeType': 'image/png', 'data': 'YWJj'}
+    report = (ReportModel if model else Report)(content=[extra[0], image, *extra[1:]])
+    messages = await assert_tool_result(monkeypatch, mode, report, json.dumps({'content': extra}))
+    followup = next(m for m in messages if m['role'] == 'user' and isinstance(m['content'], list))
+    assert [p['image_url']['url'] for p in followup['content'] if p['type'] == 'image_url'] == [
+        'data:image/png;base64,YWJj'
+    ]
+
+
 async def assert_tool_result(monkeypatch, mode, value, expected):
     client = OpenAIClient(api_key='sk-test-not-real')
     tool = SimpleNamespace(id='call-result', type='function',
