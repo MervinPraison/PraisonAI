@@ -298,41 +298,51 @@ def tools_search(
 
 
 def _print_catalogue(entries, title: str) -> None:
-    """Render catalogue entries with their capability record and trust tier."""
+    """Render official catalogue entries with their install requirement."""
     table = Table(title=title, show_header=True, header_style="bold cyan")
-    for column in ("Name", "Provides", "Requires env", "Trust"):
-        table.add_column(column)
+    table.add_column("Name", style="green")
+    table.add_column("Install", style="blue")
+    table.add_column("Summary", style="dim")
     for e in entries:
-        provides = ", ".join(e.provides_tools) or "-"
-        table.add_row(escape(e.name), escape(provides), escape(", ".join(e.requires_env) or "not declared"), e.trust_tier)
+        table.add_row(escape(e.name), escape(e.requirement), escape(e.summary))
     console.print(table)
 
 
 @app.command("install")
 def tools_install(
     name: str = typer.Argument(..., help="Catalogue name of the tool (see 'tools search')"),
-    yes: bool = typer.Option(False, "--yes", "-y", help="Skip the trust confirmation"),
-    dry_run: bool = typer.Option(False, "--dry-run", help="Resolve and verify only, do not install"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Show the resolved requirement without installing"),
     upgrade: bool = typer.Option(False, "--upgrade", "-U", help="Upgrade if already installed"),
     global_env: bool = typer.Option(False, "--global", help="Install into the ambient/system environment"),
 ):
-    """Install a tool by catalogue name after showing what it needs and provides.
+    """Install an official PraisonAI-Tools tool by name via its declared extra.
 
     For a PyPI package or other requirement, use 'praisonai tools add'.
     """
-    from praisonai_code.cli.extension_catalogue import confirm_install, get_entry
+    from praisonai_code.cli.extension_catalogue import get_entry
 
     entry = get_entry(name)
     if entry is None:
-        console.print(f"[red]No catalogue tool named '{escape(name)}'.[/red]")
+        console.print(f"[red]No installable catalogue tool named '{escape(name)}'.[/red]")
         console.print("[dim]Run 'praisonai tools search <query>', or 'praisonai tools add <package>'.[/dim]")
         raise typer.Exit(1)
-    if not confirm_install(entry, yes, lambda line: console.print(line, markup=False)):
-        console.print("Cancelled.")
+    console.print(f"{entry.name} -> {entry.requirement}", markup=False)
+    if dry_run:
+        return
+    _run_installer(entry.requirement, upgrade=upgrade, global_env=global_env)
+
+    from praisonai_code.tool_resolver import ToolResolver
+
+    if entry.name not in ToolResolver().list_available():
+        console.print(
+            f"[yellow]Installed '{escape(entry.requirement)}', but '{escape(entry.name)}' "
+            "is not discoverable. Run 'praisonai tools list' to inspect.[/yellow]"
+        )
         raise typer.Exit(1)
-    _install_tools(
-        entry.requirement, dry_run=dry_run, upgrade=upgrade, global_env=global_env,
-        expected_tools=tuple(entry.provides_tools),
+    console.print(
+        f"[green]'{escape(entry.name)}' is discoverable.[/green]\n"
+        "[dim]Discovery does not verify vendor dependencies, credentials or that the tool "
+        f"runs; use 'praisonai tools test {escape(entry.name)}' to try it.[/dim]"
     )
 
 
@@ -477,52 +487,23 @@ def tools_add(
         praisonai tools add praisonai-my-tools --upgrade
         praisonai tools add praisonai-my-tools --dry-run
     """
-    _install_tools(package, dry_run=dry_run, upgrade=upgrade, global_env=global_env)
-
-
-def _install_tools(
-    package: str, *, dry_run: bool, upgrade: bool, global_env: bool,
-    expected_tools: tuple[str, ...] = (),
-) -> None:
-    """Install a distribution and verify the tools registered by it."""
     from praisonai_code.tool_resolver import ToolResolver
 
-    before = set() if expected_tools else set(ToolResolver().list_available())
+    resolver = ToolResolver()
+    before = set(resolver.list_available().keys())
 
     if not dry_run:
-        import importlib
-        import subprocess
-
-        cmd = _resolve_installer(global_env)
-        if upgrade:
-            cmd = cmd + ["--upgrade"]
-        cmd = cmd + [package]
-        console.print(f"Installing {package} ...")
-        result = subprocess.run(cmd)
-        if result.returncode != 0:
-            console.print(f"[red]Error: installation failed for '{package}'.[/red]")
-            raise typer.Exit(1)
-        # A package installed into the running interpreter is only importable
-        # after the finder caches are refreshed; otherwise discovery below can
-        # miss the just-installed distribution.
-        importlib.invalidate_caches()
+        _run_installer(package, upgrade=upgrade, global_env=global_env)
 
     # Use a fresh resolver so instance-level availability caches (e.g. whether
     # ``praisonai_tools`` is importable) are re-evaluated against the now-updated
     # environment; ``invalidate()`` only clears the per-name resolution cache.
     resolver = ToolResolver()
     available = resolver.list_available()
-    if expected_tools:
-        missing = sorted(set(expected_tools) - available.keys())
-        if missing:
-            names = ", ".join(missing)
-            console.print(f"[yellow]Catalogue tools not found after resolving '{escape(package)}': {escape(names)}.[/yellow]")
-            raise typer.Exit(1)
-        found = sorted(set(expected_tools))
-    else:
-        found = sorted(available.keys() - before)
+    after = set(available.keys())
+    new_names = sorted(after - before)
 
-    if not found:
+    if not new_names:
         console.print(
             f"[yellow]No new tools were registered by '{escape(package)}'.[/yellow]\n"
             "[dim]The package installed but exposed no discoverable tools, "
@@ -531,19 +512,39 @@ def _install_tools(
         raise typer.Exit(1)
 
     sources = resolver.list_available_sources()
-    verb = "Available" if expected_tools else ("Discovered" if dry_run else "Registered")
+    verb = "Discovered" if dry_run else "Registered"
     table = Table(
-        title=f"{verb} {len(found)} tool(s) from {escape(package)}",
+        title=f"{verb} {len(new_names)} tool(s) from {escape(package)}",
         show_header=True,
         header_style="bold cyan",
     )
     table.add_column("Tool Name", style="green")
     table.add_column("Source", style="blue")
 
-    for name in found:
-        table.add_row(escape(name), sources.get(name, "builtin"))
+    for name in new_names:
+        table.add_row(name, sources.get(name, "builtin"))
 
     console.print(table)
+
+
+def _run_installer(package: str, *, upgrade: bool, global_env: bool) -> None:
+    """Install ``package`` with the shared installer; exit 1 on failure."""
+    import importlib
+    import subprocess
+
+    cmd = _resolve_installer(global_env)
+    if upgrade:
+        cmd = cmd + ["--upgrade"]
+    cmd = cmd + [package]
+    console.print(f"Installing {escape(package)} ...")
+    result = subprocess.run(cmd)
+    if result.returncode != 0:
+        console.print(f"[red]Error: installation failed for '{escape(package)}'.[/red]")
+        raise typer.Exit(1)
+    # A package installed into the running interpreter is only importable
+    # after the finder caches are refreshed; otherwise discovery below can
+    # miss the just-installed distribution.
+    importlib.invalidate_caches()
 
 
 @app.command("test")
