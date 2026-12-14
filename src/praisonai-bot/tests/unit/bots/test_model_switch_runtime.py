@@ -1,0 +1,267 @@
+"""Runtime model switching on the bot/gateway session path (Issue #7486).
+
+``/model`` used to store a bare model string that ``chat()`` copied onto
+``agent.llm`` for one turn and restored afterwards. The agent's outbound
+client is cached the first time a turn runs, so re-assigning ``agent.llm``
+alone left the *old* client (and therefore the old model/provider) serving
+every later turn, and nothing was persisted across a gateway restart.
+
+These tests pin the observable contract:
+
+* the switch reaches the following turn (not only the command reply),
+* a provider/endpoint switch rebuilds the session's client,
+* the switch survives a fresh session manager (restart),
+* ``/new`` still clears it (Issue #4318),
+* an untouched session keeps its configured model and client.
+"""
+
+from __future__ import annotations
+
+import pytest
+from praisonaiagents.session.store import DefaultSessionStore
+
+from praisonai_bot.bots._commands import handle_model_command
+from praisonai_bot.bots._session import BotSessionManager
+
+
+class _OutboundClient:
+    """Stand-in for the cached outbound client a real Agent builds."""
+
+    def __init__(self, model: str) -> None:
+        self.model = model
+
+
+class CachingAgent:
+    """Mimics the core cached-client behaviour that made the switch shallow.
+
+    ``Agent`` materialises its dispatcher on the first turn and only rebuilds
+    it when it is dropped, so a bare ``agent.llm = "other-model"`` keeps the
+    old client serving turns.
+    """
+
+    def __init__(self, model: str = "gpt-4o") -> None:
+        self.llm = model
+        self.chat_history = []
+        self._unified_dispatcher = None
+        self.models_used = []
+
+    def chat(self, prompt):
+        if self._unified_dispatcher is None:
+            self._unified_dispatcher = _OutboundClient(str(self.llm))
+        self.models_used.append(self._unified_dispatcher.model)
+        self.chat_history = list(self.chat_history or []) + [
+            {"role": "user", "content": prompt}
+        ]
+        return f"ok: {prompt}"
+
+
+class RecordingAgent(CachingAgent):
+    """Caching agent that also records the client state each turn sees."""
+
+    def __init__(self, model: str = "gpt-4o") -> None:
+        super().__init__(model)
+        self._llm_instance = None
+        self._using_custom_llm = False
+        self._openai_base_url = None
+        self._openai_api_key = "sk-test"
+        self.seen = []
+
+    def chat(self, prompt):
+        self.seen.append(
+            {
+                "llm": self.llm,
+                "llm_instance": self._llm_instance,
+                "llm_instance_model": getattr(self._llm_instance, "model", None),
+                "custom": self._using_custom_llm,
+                "openai_client": getattr(self, "_Agent__openai_client", None),
+            }
+        )
+        return super().chat(prompt)
+
+
+@pytest.mark.asyncio
+async def test_switch_reaches_the_following_turn():
+    agent = CachingAgent("gpt-4o")
+    mgr = BotSessionManager(platform="telegram")
+
+    await mgr.chat(agent, "u1", "first")
+    reply = handle_model_command(mgr, "u1", "gpt-4o-mini", agent)
+    assert "gpt-4o-mini" in reply
+
+    await mgr.chat(agent, "u1", "second")
+    assert agent.models_used == ["gpt-4o", "gpt-4o-mini"]
+
+
+@pytest.mark.asyncio
+async def test_no_switch_keeps_configured_model():
+    agent = CachingAgent("gpt-4o")
+    mgr = BotSessionManager(platform="telegram")
+
+    await mgr.chat(agent, "u1", "first")
+    await mgr.chat(agent, "u1", "second")
+
+    assert agent.models_used == ["gpt-4o", "gpt-4o"]
+    assert agent.llm == "gpt-4o"
+
+
+@pytest.mark.asyncio
+async def test_switch_is_restored_after_turn_for_shared_agent():
+    agent = RecordingAgent("gpt-4o")
+    mgr = BotSessionManager(platform="telegram")
+
+    handle_model_command(mgr, "u1", "gpt-4o-mini", agent)
+    await mgr.chat(agent, "u1", "second")
+
+    # Other users sharing the agent must keep the configured model/client.
+    assert agent.llm == "gpt-4o"
+    assert agent._llm_instance is None
+    assert agent.seen[-1]["llm"] == "gpt-4o-mini"
+
+
+@pytest.mark.asyncio
+async def test_provider_switch_rebuilds_the_client(monkeypatch):
+    from praisonai_bot.bots import _model_override
+
+    built = []
+
+    class FakeLLM:
+        def __init__(self, model, base_url=None, api_key=None):
+            self.model = model
+            self.base_url = base_url
+            self.api_key = api_key
+            built.append(self)
+
+    monkeypatch.setattr(
+        _model_override,
+        "_new_llm",
+        lambda agent, override: FakeLLM(
+            model=override.runtime_model,
+            base_url=override.base_url,
+            api_key=agent._openai_api_key,
+        ),
+    )
+
+    agent = RecordingAgent("gpt-4o")
+    mgr = BotSessionManager(platform="telegram")
+
+    reply = handle_model_command(
+        mgr, "u1", "claude-sonnet-4 --provider anthropic", agent
+    )
+    assert "claude-sonnet-4" in reply
+    assert built and built[-1].model == "anthropic/claude-sonnet-4"
+
+    # The rebuilt client is what the next turn actually drives.
+    await mgr.chat(agent, "u1", "second")
+    assert agent.seen[-1]["llm_instance"] is built[-1]
+    assert agent.seen[-1]["custom"] is True
+
+    # ...and the shared agent is restored afterwards.
+    assert agent._llm_instance is None
+    assert agent.llm == "gpt-4o"
+
+
+@pytest.mark.asyncio
+async def test_provider_switch_builds_real_llm_client():
+    pytest.importorskip("litellm")
+
+    agent = RecordingAgent("gpt-4o")
+    mgr = BotSessionManager(platform="telegram")
+
+    handle_model_command(mgr, "u1", "claude-sonnet-4 --provider anthropic", agent)
+    await mgr.chat(agent, "u1", "second")
+
+    instance = agent.seen[-1]["llm_instance"]
+    assert instance is not None
+    assert instance.model == "anthropic/claude-sonnet-4"
+    assert agent._llm_instance is None  # restored after the turn
+
+
+@pytest.mark.asyncio
+async def test_endpoint_switch_rebuilds_openai_client():
+    agent = RecordingAgent("gpt-4o")
+    mgr = BotSessionManager(platform="telegram")
+
+    handle_model_command(
+        mgr, "u1", "llama3 --base-url http://127.0.0.1:11434/v1", agent
+    )
+    await mgr.chat(agent, "u1", "second")
+
+    seen = agent.seen[-1]
+    assert seen["llm"] == "llama3"
+    client = seen["openai_client"]
+    assert client is not None
+    assert client.base_url == "http://127.0.0.1:11434/v1"
+    # The switch is per-session: the shared agent keeps its own endpoint.
+    assert getattr(agent, "_Agent__openai_client", None) is None
+
+
+@pytest.mark.asyncio
+async def test_switch_survives_a_new_session_manager(tmp_path):
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    agent = CachingAgent("gpt-4o")
+    first = BotSessionManager(platform="telegram", store=store)
+
+    await first.chat(agent, "u1", "first")
+    handle_model_command(first, "u1", "gpt-4o-mini", agent)
+
+    # A restart: a brand-new manager over the same durable store.
+    restarted = BotSessionManager(
+        platform="telegram", store=DefaultSessionStore(session_dir=str(tmp_path))
+    )
+    await restarted.chat(agent, "u1", "second")
+
+    assert agent.models_used == ["gpt-4o", "gpt-4o-mini"]
+
+
+@pytest.mark.asyncio
+async def test_model_only_switch_rebuilds_materialized_client():
+    pytest.importorskip("litellm")
+    from praisonaiagents.llm import LLM
+
+    agent = RecordingAgent("ollama/llama3")
+    original = LLM(model="ollama/llama3")
+    agent._llm_instance = original
+    agent._llm_init_params = {"model": "ollama/llama3"}
+    mgr = BotSessionManager(platform="telegram")
+
+    handle_model_command(mgr, "u1", "llama3:latest", agent)
+    await mgr.chat(agent, "u1", "second")
+
+    # Same provider, new model: the cached client is rebuilt rather than reused.
+    assert agent.seen[-1]["llm_instance_model"] == "ollama/llama3:latest"
+    assert agent.seen[-1]["llm_instance"] is not original
+    assert agent._llm_instance is original  # restored for other users
+
+
+@pytest.mark.asyncio
+async def test_persisted_switch_never_stores_endpoint_credentials(tmp_path):
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    agent = RecordingAgent("gpt-4o")
+    mgr = BotSessionManager(platform="telegram", store=store)
+
+    handle_model_command(
+        mgr, "u1", "llama3 --base-url https://user:pw123@example.test/v1", agent
+    )
+
+    key = mgr._persist_key(mgr._storage_key("u1"))
+    payload = store.get_session(key).metadata["bot_model_override"]
+    assert payload["base_url"] == "https://example.test/v1"
+    assert "user:" not in payload["base_url"]
+
+
+@pytest.mark.asyncio
+async def test_new_session_clears_the_switch(tmp_path):
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    agent = CachingAgent("gpt-4o")
+    mgr = BotSessionManager(platform="telegram", store=store)
+
+    await mgr.chat(agent, "u1", "first")
+    handle_model_command(mgr, "u1", "gpt-4o-mini", agent)
+    mgr.reset("u1")
+
+    restarted = BotSessionManager(
+        platform="telegram", store=DefaultSessionStore(session_dir=str(tmp_path))
+    )
+    await restarted.chat(agent, "u1", "second")
+
+    assert agent.models_used == ["gpt-4o", "gpt-4o"]

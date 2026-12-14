@@ -1142,16 +1142,28 @@ def handle_model_command(
     agent: Optional["Agent"] = None,
 ) -> str:
     """Handle /model command for runtime model switching.
-    
+
+    Accepts ``/model <name> [--provider <p>] [--base-url <url>]``. The switch
+    is stored as a typed override and applied by ``chat()`` to every following
+    turn; when the provider or endpoint changes the session's client is rebuilt
+    from the agent's own credentials (Issue #7486).
+
     Args:
         session_manager: BotSessionManager instance
         user_id: User ID
-        model_name: Optional model name to switch to
+        model_name: Optional model name (plus optional flags) to switch to
         agent: Current agent instance
-        
+
     Returns:
         Response message
     """
+    from ._model_override import (
+        ModelOverride,
+        ModelSwitchError,
+        coerce_override,
+        parse_model_override_args,
+    )
+
     # Pre-flight code-skew guard: if the gateway's code changed on disk since
     # it booted, refuse the switch with a clear "restart required" message
     # instead of risking a cryptic ImportError from a first-use lazy import.
@@ -1169,25 +1181,79 @@ def handle_model_command(
         except Exception:
             storage_key = user_id
 
-    if not model_name:
+    # Adapters forward the raw remainder of the command, so parse the flags
+    # here rather than in each channel.
+    try:
+        model, provider, base_url = parse_model_override_args(model_name)
+    except ModelSwitchError as exc:
+        return f"⚠️ {exc}"
+
+    getter = getattr(session_manager, 'get_model_override', None)
+    setter = getattr(session_manager, 'set_model_override', None)
+
+    if model is None:
         # Show current model — prefer the per-user override if one is set,
         # otherwise fall back to the agent's configured model.
-        overrides = getattr(session_manager, '_model_overrides', {})
-        current = overrides.get(storage_key)
-        if not current and agent and hasattr(agent, 'llm'):
-            current = agent.llm if isinstance(agent.llm, str) else "default"
-        if not current:
-            return "No model configured. Use /model <name> to set one."
-        return f"Current model: {current}\nUse /model <name> to switch (e.g., /model gpt-4o)"
+        if callable(getter):
+            current = getter(user_id)
+        else:
+            current = getattr(session_manager, '_model_overrides', {}).get(storage_key)
+        current = coerce_override(current) if current is not None else None
+        if current is None and agent is not None:
+            configured = getattr(agent, 'llm', None)
+            if isinstance(configured, str) and configured:
+                current = ModelOverride(model=configured)
+        if current is None:
+            return (
+                "No model configured. Use /model <name> to set one "
+                "(e.g., /model gpt-4o or /model llama3 --base-url "
+                "http://127.0.0.1:11434/v1)."
+            )
+        lines = [f"Current model: {current.model}"]
+        if current.provider:
+            lines.append(f"Provider: {current.provider}")
+        if current.base_url:
+            lines.append(f"Endpoint: {current.base_url}")
+        lines.append(
+            "Use /model <name> [--provider <p>] [--base-url <url>] to switch "
+            "(e.g., /model gpt-4o)"
+        )
+        return "\n".join(lines)
+
+    try:
+        override = ModelOverride(model=model, provider=provider, base_url=base_url)
+    except ModelSwitchError as exc:
+        return f"⚠️ {exc}"
 
     # Store the override per user. chat() applies it inside the per-agent lock
     # and restores the original afterwards, so the shared Agent instance is
     # never mutated for other concurrent users.
-    if not hasattr(session_manager, '_model_overrides'):
-        session_manager._model_overrides = {}
-    session_manager._model_overrides[storage_key] = model_name
+    if callable(setter):
+        try:
+            _override, persisted = setter(user_id, override, agent=agent)
+        except ModelSwitchError as exc:
+            return f"⚠️ {exc}"
+    else:
+        # Minimal duck-typed session managers (tests, embedders) keep the
+        # historical in-memory dict; there is nothing durable to write through.
+        if not hasattr(session_manager, '_model_overrides'):
+            session_manager._model_overrides = {}
+        session_manager._model_overrides[storage_key] = override
+        persisted = False
 
-    return f"✅ Model switched to {model_name} for this conversation."
+    lines = [f"✅ Model switched to {model} for this conversation."]
+    if override.provider:
+        lines.append(f"Provider: {override.provider}")
+    if override.base_url:
+        lines.append(f"Endpoint: {override.base_url}")
+    if persisted:
+        lines.append("This switch is saved and will survive a gateway restart.")
+    else:
+        lines.append(
+            "This switch is kept in memory only: the active session store "
+            "cannot persist it, so a restart reverts to the configured model."
+        )
+    return "\n".join(lines)
 
 
 def handle_usage_command(

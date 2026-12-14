@@ -28,6 +28,15 @@ from datetime import datetime, timezone
 from functools import partial
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
 from .._lockmap import LockMap
+from ._model_override import (
+    MODEL_OVERRIDE_METADATA_KEY,
+    ModelOverride,
+    build_client,
+    coerce_override,
+    needs_new_client,
+    swap_agent_client,
+    swap_agent_model,
+)
 from ._reset_policy import SessionResetPolicy
 from ._admission import AdmissionRejected
 
@@ -340,8 +349,20 @@ class BotSessionManager:
         # Per-user model overrides set via the /model command. Applied per-turn
         # inside the agent lock in chat() and restored afterwards so a shared
         # Agent instance never leaks one user's model to another. Keyed by
-        # storage_key (same as _histories).
-        self._model_overrides: Dict[str, Any] = {}
+        # storage_key (same as _histories). Values are ModelOverride objects
+        # (model + optional provider/base_url), never bare strings, so a switch
+        # can rebuild the client instead of only renaming the model.
+        self._model_overrides: dict[str, ModelOverride] = {}
+        # Rebuilt clients for active overrides, per (agent, storage_key), so a
+        # warm shared agent builds one client per switch instead of one per
+        # turn. Restored/never leaked across users by chat()'s finally block.
+        self._model_override_clients: weakref.WeakKeyDictionary = (
+            weakref.WeakKeyDictionary()
+        )
+        # storage_keys whose durable override has already been consulted (hit
+        # or miss), so a restart reads each session's record once rather than
+        # on every turn.
+        self._model_override_loaded: set = set()
         # Prompt-cache-stability contract (Issue #3352): last prompt-prefix
         # signature seen per storage_key. The prefix is the cache-relevant
         # part of every request (model + tool schemas + system-prompt fp); a
@@ -765,6 +786,166 @@ class BotSessionManager:
         """
         return self._persist_key(self._storage_key(user_id, **route))
 
+    # ------------------------------------------------------------------
+    # Runtime model switch (/model) — Issue #7486
+    # ------------------------------------------------------------------
+    #
+    # The override is a ModelOverride (model + optional provider/base_url).
+    # chat() applies it inside the per-agent lock for that turn only, swapping
+    # in a rebuilt client when the provider/endpoint changed, and restores the
+    # shared agent afterwards. The non-secret parts are written through the
+    # session store's existing metadata surface so a gateway restart keeps the
+    # switch; the API key is re-resolved from the agent/environment, never
+    # stored.
+
+    def set_model_override(
+        self,
+        user_id: str,
+        override: Any,
+        *,
+        agent: Agent | None = None,
+    ) -> tuple[ModelOverride, bool]:
+        """Store a runtime model switch and persist its non-secret parts.
+
+        When *agent* is given the switch is validated (and its client built)
+        up front, so an unusable provider/base_url fails at the command rather
+        than on the next turn. Returns ``(override, persisted)``.
+        """
+        resolved = coerce_override(override)
+        if resolved is None:
+            raise ValueError("A model override is required")
+        storage_key = self._storage_key(user_id)
+        if agent is not None and hasattr(agent, "llm") and needs_new_client(agent, resolved):
+            kind, client = build_client(agent, resolved)
+            self._cache_override_client(agent, storage_key, resolved, kind, client)
+        self._model_overrides[storage_key] = resolved
+        self._model_override_loaded.add(storage_key)
+        persisted = self._persist_model_override(storage_key, resolved)
+        return resolved, persisted
+
+    def get_model_override(self, user_id: str) -> ModelOverride | None:
+        """Return the effective runtime switch for *user_id*, if any.
+
+        Falls back to the durable copy on the session record exactly once per
+        process, which is what makes a switch survive a gateway restart.
+        """
+        storage_key = self._storage_key(user_id)
+        if storage_key in self._model_overrides:
+            return self._model_overrides[storage_key]
+        if storage_key not in self._model_override_loaded:
+            self._rehydrate_model_override(storage_key)
+        return self._model_overrides.get(storage_key)
+
+    def clear_model_override(self, user_id: str) -> bool:
+        """Drop the in-memory and durable switch for *user_id* (e.g. ``/new``).
+
+        Keeps Issue #4318 fixed: after a reset the next turn really is back on
+        the agent's configured model, including after a restart (the durable
+        copy is cleared too).
+        """
+        storage_key = self._storage_key(user_id)
+        override = self._model_overrides.pop(storage_key, None)
+        if override is None:
+            override = self.get_model_override(user_id)
+            self._model_overrides.pop(storage_key, None)
+        self._model_override_loaded.add(storage_key)
+        for cached_agent in list(self._model_override_clients):
+            self._model_override_clients[cached_agent].pop(storage_key, None)
+        if override is not None:
+            self._persist_model_override(storage_key, None)
+        return override is not None
+
+    def _persist_model_override(
+        self, storage_key: str, override: ModelOverride | None
+    ) -> bool:
+        """Write the non-secret switch onto the existing session record."""
+        store = self._store
+        update = getattr(store, "update_session_metadata", None)
+        if not callable(update):
+            # A minimal SessionStoreProtocol implementation keeps the switch
+            # in memory only; behaviour matches the pre-fix wrapper there.
+            return False
+        payload = override.to_metadata() if override is not None else {}
+        try:
+            return bool(
+                update(
+                    self._persist_key(storage_key),
+                    **{MODEL_OVERRIDE_METADATA_KEY: payload},
+                )
+            )
+        except Exception as e:  # noqa: BLE001 - persistence is best-effort
+            logger.warning("Failed to persist model override: %s", e)
+            return False
+
+    def _maybe_rehydrate_model_override(self, storage_key: str) -> ModelOverride | None:
+        """Restore a persisted switch once per process (cheap after the first)."""
+        if storage_key in self._model_override_loaded:
+            return self._model_overrides.get(storage_key)
+        return self._rehydrate_model_override(storage_key)
+
+    def _rehydrate_model_override(self, storage_key: str) -> ModelOverride | None:
+        """Restore a persisted switch for *storage_key* once per process."""
+        self._model_override_loaded.add(storage_key)
+        store = self._store
+        get_session = getattr(store, "get_session", None)
+        if not callable(get_session):
+            return None
+        try:
+            session = get_session(self._persist_key(storage_key))
+        except Exception as e:  # noqa: BLE001 - a bad record must not block chat
+            logger.debug("Could not read persisted model override: %s", e)
+            return None
+        metadata = getattr(session, "metadata", None) or {}
+        override = ModelOverride.from_metadata(
+            metadata.get(MODEL_OVERRIDE_METADATA_KEY)
+        )
+        if override is not None:
+            self._model_overrides[storage_key] = override
+        return override
+
+    def _cache_override_client(
+        self,
+        agent: Agent,
+        storage_key: str,
+        override: ModelOverride,
+        kind: str,
+        client: Any,
+    ) -> None:
+        try:
+            per_agent = self._model_override_clients.get(agent)
+            if per_agent is None:
+                per_agent = {}
+                self._model_override_clients[agent] = per_agent
+            per_agent[storage_key] = (override.fingerprint(), kind, client)
+        except TypeError:  # pragma: no cover - unhashable/unweakrefable fake
+            pass
+
+    def _apply_model_override(
+        self,
+        agent: Agent,
+        storage_key: str,
+        override: ModelOverride,
+    ):
+        """Apply *override* to *agent* for one turn; return the restore callable."""
+        if not hasattr(agent, "llm"):
+            return None
+        if not needs_new_client(agent, override):
+            # Model-only switch on a plain OpenAI agent: renaming the model and
+            # dropping the cached dispatcher makes the next turn rebuild its
+            # client against the new name (core Agent.switch_model's contract).
+            return swap_agent_model(agent, override)
+
+        cached = None
+        per_agent = self._model_override_clients.get(agent)
+        if per_agent is not None:
+            cached = per_agent.get(storage_key)
+        if cached is not None and cached[0] == override.fingerprint():
+            kind, client = cached[1], cached[2]
+        else:
+            kind, client = build_client(agent, override)
+            self._cache_override_client(agent, storage_key, override, kind, client)
+        return swap_agent_client(agent, override, kind, client)
+
     def _get_lock(self, user_id: str, **route: str) -> asyncio.Lock:
         """Get or create an asyncio.Lock for *user_id* (storage-keyed)."""
         key = self._storage_key(user_id, **route)
@@ -945,7 +1126,7 @@ class BotSessionManager:
         Checks reset policy and clears history if a reset is needed.
         """
         storage_key = self._storage_key(user_id, **route)
-        
+
         # Check if session should be reset based on policy
         if self._should_reset_session(storage_key):
             logger.info("Auto-resetting session for user %s based on policy", user_id)
@@ -956,16 +1137,23 @@ class BotSessionManager:
             # Mark the reset time
             self._last_reset[storage_key] = time.monotonic()
             return []
-        
+
         pending = storage_key in self._histories and storage_key not in self._flushed
         if self._store is not None:
             if preserve_room_routing or (pending and storage_key in self._rewrite_bases):
-                return self._read_rewrite_history(storage_key)
+                history = self._read_rewrite_history(storage_key)
+                # Restore a /model switch persisted before the last restart.
+                # The override is keyed per user (not per route), exactly as
+                # /model and chat() key it. Runs in the caller's executor
+                # thread, never on the loop.
+                self._maybe_rehydrate_model_override(self._storage_key(user_id))
+                return history
             if pending:
                 return list(self._histories[storage_key])
             history = self._read_store_history(self._persist_key(storage_key), include_routing=False)
             if history is not None:
                 self._rewrite_bases[storage_key] = (self._history_revision(history), False)
+                self._maybe_rehydrate_model_override(self._storage_key(user_id))
                 return list(history)
         return list(self._histories.get(storage_key, []))
 
@@ -1588,15 +1776,17 @@ class BotSessionManager:
                         # command) for the duration of this turn only. The swap
                         # happens inside the per-agent lock and is restored in
                         # the finally below, so a shared Agent instance never
-                        # leaks one user's model to another concurrent user.
-                        _model_overridden = False
-                        _saved_llm = None
-                        _override = self._model_overrides.get(self._storage_key(user_id))
-                        if _override is not None and hasattr(agent, "llm"):
-                            _saved_llm = agent.llm
-                            if _override != _saved_llm:
-                                agent.llm = _override
-                                _model_overridden = True
+                        # leaks one user's model/provider to another concurrent
+                        # user. A provider/endpoint switch installs a rebuilt
+                        # client; a model-only switch invalidates the cached
+                        # dispatcher so the next turn rebuilds against the new
+                        # name (Issue #7486).
+                        _restore_model = None
+                        _override = self.get_model_override(user_id)
+                        if _override is not None:
+                            _restore_model = self._apply_model_override(
+                                agent, self._storage_key(user_id), _override
+                            )
 
                         # Create interrupt controller for this run and register it
                         try:
@@ -1782,10 +1972,10 @@ class BotSessionManager:
                             # per-route policy scoped it for this turn.
                             if _restore_tools is not None:
                                 _restore_tools()
-                            # Restore the agent's original model if we applied a
-                            # per-user override for this turn.
-                            if _model_overridden:
-                                agent.llm = _saved_llm
+                            # Restore the agent's original model/client if we
+                            # applied a per-user override for this turn.
+                            if _restore_model is not None:
+                                _restore_model()
                             # Clean up active run tracking
                             if controller:
                                 self._active_runs.pop(storage_key, None)
@@ -2419,8 +2609,9 @@ class BotSessionManager:
         # actually remedies a bad/unavailable model instead of every later turn
         # silently failing at the provider (Issue #4318). Overrides are keyed by
         # the per-user storage key (no route), exactly as /model and chat() key
-        # them, so a group /new still clears the issuing user's override.
-        self._model_overrides.pop(self._storage_key(user_id), None)
+        # them, so a group /new still clears the issuing user's override. The
+        # durable copy is cleared too, or a restart would resurrect it.
+        self.clear_model_override(user_id)
 
         # Fire SESSION_END lifecycle hook (no-op when no hooks registered),
         # then forget the session so a subsequent message re-opens it.
@@ -2573,8 +2764,12 @@ class BotSessionManager:
         # each establish a fresh baseline (Issue #3352).
         self._prefix_sig.clear()
         # Clear per-user model overrides too so a global reset actually starts
-        # every user fresh on the agent's configured model (Issue #4318).
+        # every user fresh on the agent's configured model (Issue #4318),
+        # including the durable copy that would otherwise come back on restart.
+        for storage_key in list(self._model_overrides):
+            self._persist_model_override(storage_key, None)
         self._model_overrides.clear()
+        self._model_override_clients.clear()
         return count
 
     @property
