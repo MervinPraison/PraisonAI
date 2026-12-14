@@ -68,7 +68,12 @@ async fn sends_requests_and_decodes_all_job_operations() {
         "poll_url": "http://internal/api/v1/runs/run_123",
         "stream_url": "http://internal/api/v1/runs/run_123/stream"
     });
-    let (base_url, request) = server("202 Accepted", "", accepted.to_string()).await;
+    let (base_url, request) = server(
+        "202 Accepted",
+        "Location: /proxy/jobs/api/v1/runs/run_123\r\nRetry-After: 2\r\n",
+        accepted.to_string(),
+    )
+    .await;
     let client = JobsClient::new(&base_url, Some("test-key")).unwrap();
     let job = client
         .submit(
@@ -81,6 +86,11 @@ async fn sends_requests_and_decodes_all_job_operations() {
         .unwrap();
     assert_eq!(job.job_id, "run_123");
     assert_eq!(job.status, JobStatus::Queued);
+    assert_eq!(
+        job.location.as_deref(),
+        Some("/proxy/jobs/api/v1/runs/run_123")
+    );
+    assert_eq!(job.retry_after.as_deref(), Some("2"));
     let (head, body) = request.await.unwrap();
     assert!(head.starts_with("POST /proxy/jobs/api/v1/runs HTTP/1.1\r\n"));
     assert!(head
@@ -270,4 +280,13 @@ async fn times_out_while_reading_response_body() {
         .await
         .unwrap()
         .unwrap();
+}
+
+#[test]
+fn rejects_unsupported_submission_options() {
+    let rejected = serde_json::from_value::<JobSubmitRequest>(json!({
+        "prompt": "Local fixture",
+        "idempotency_scope": "session"
+    }));
+    assert!(rejected.is_err());
 }

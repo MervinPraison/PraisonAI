@@ -97,6 +97,7 @@ Set `--request-timeout <SECONDS>` before the Jobs subcommand to change the
 30-second HTTP deadline, including the time to receive the response body.
 Use a positive integer, for example `praisonai-rust jobs --request-timeout 60 list`.
 The submit JSON's `timeout` field controls server-side job execution separately.
+Accepted submissions include Location and Retry-After when the server returns them.
 
 ## Features
 

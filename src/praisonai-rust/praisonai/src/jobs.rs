@@ -17,7 +17,11 @@
 
 use std::time::Duration;
 
-use reqwest::{redirect::Policy, Client, Method, RequestBuilder, StatusCode, Url};
+use reqwest::{
+    header::{HeaderName, LOCATION, RETRY_AFTER},
+    redirect::Policy,
+    Client, Method, RequestBuilder, Response, StatusCode, Url,
+};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{Map, Value};
 use thiserror::Error;
@@ -37,7 +41,10 @@ pub enum JobsError {
     #[error(transparent)]
     Transport(#[from] reqwest::Error),
     /// The server returned a non-success HTTP status.
-    #[error("Jobs API returned HTTP {status}: {body}")]
+    #[error(
+        "Jobs API returned HTTP {status}: {body}{}",
+        .retry_after.as_deref().map(|value| format!(" (Retry-After: {value})")).unwrap_or_default()
+    )]
     Http {
         /// HTTP status returned by the server.
         status: StatusCode,
@@ -53,6 +60,7 @@ pub enum JobsError {
 
 /// Body accepted by the Jobs submission endpoint.
 #[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct JobSubmitRequest {
     /// Prompt or task for the agent.
     pub prompt: String,
@@ -223,6 +231,12 @@ pub struct JobSubmitResponse {
     pub poll_url: String,
     /// Event-stream URL advertised by the server.
     pub stream_url: String,
+    /// Location response header, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none", skip_deserializing)]
+    pub location: Option<String>,
+    /// Raw Retry-After response header, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none", skip_deserializing)]
+    pub retry_after: Option<String>,
 }
 
 /// Progress reported by the executor.
@@ -383,7 +397,15 @@ impl JobsClient {
         if let Some(key) = idempotency_key {
             request = request.header("Idempotency-Key", key);
         }
-        self.send(request).await
+        let response = self.send(request).await?;
+        let location = header_value(&response, LOCATION);
+        let retry_after = header_value(&response, RETRY_AFTER);
+        let submission = serde_json::from_slice(&response.bytes().await?)?;
+        Ok(JobSubmitResponse {
+            location,
+            retry_after,
+            ..submission
+        })
     }
 
     /// Lists a page of jobs using the given filters.
@@ -405,7 +427,7 @@ impl JobsClient {
     ///
     /// Returns an error when the request fails, the server rejects it, or the response is invalid.
     pub async fn list(&self, options: &JobListOptions) -> Result<JobListResponse, JobsError> {
-        self.send(self.http.get(self.runs_url.clone()).query(options))
+        self.send_json(self.http.get(self.runs_url.clone()).query(options))
             .await
     }
 
@@ -475,27 +497,39 @@ impl JobsClient {
         url.path_segments_mut()
             .expect("HTTP URL has path segments")
             .extend(std::iter::once(job_id).chain(action));
-        self.send(self.http.request(method, url)).await
+        self.send_json(self.http.request(method, url)).await
     }
 
-    async fn send<T: DeserializeOwned>(&self, mut request: RequestBuilder) -> Result<T, JobsError> {
+    async fn send_json<T: DeserializeOwned>(
+        &self,
+        request: RequestBuilder,
+    ) -> Result<T, JobsError> {
+        let response = self.send(request).await?;
+        Ok(serde_json::from_slice(&response.bytes().await?)?)
+    }
+
+    async fn send(&self, mut request: RequestBuilder) -> Result<Response, JobsError> {
         if let Some(key) = &self.api_key {
             request = request.bearer_auth(key);
         }
         let response = request.send().await?;
         let status = response.status();
         if !status.is_success() {
-            let retry_after = response
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_owned);
+            let retry_after = header_value(&response, RETRY_AFTER);
             return Err(JobsError::Http {
                 status,
                 body: response.text().await?,
                 retry_after,
             });
         }
-        Ok(serde_json::from_slice(&response.bytes().await?)?)
+        Ok(response)
     }
+}
+
+fn header_value(response: &Response, name: HeaderName) -> Option<String> {
+    response
+        .headers()
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
 }
