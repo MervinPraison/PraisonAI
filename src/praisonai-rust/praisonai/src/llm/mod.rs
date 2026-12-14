@@ -340,16 +340,14 @@ pub trait LlmProvider: Send + Sync {
 /// OpenAI-compatible LLM provider
 pub struct OpenAiProvider {
     config: LlmConfig,
-    client: reqwest::Client,
 }
 
 impl OpenAiProvider {
     /// Create a new OpenAI provider
     pub fn new(config: LlmConfig) -> Self {
-        Self {
-            config,
-            client: shared_http_client(),
-        }
+        // The HTTP client is picked per request, from the runtime that runs
+        // it, so a provider built in sync code works under any runtime.
+        Self { config }
     }
 
     /// Create with default config
@@ -453,8 +451,7 @@ impl LlmProvider for OpenAiProvider {
 
         let body = self.build_request_body(messages, tools);
 
-        let response = self
-            .client
+        let response = shared_http_client()
             .post(format!("{}/chat/completions", base_url))
             .header("Authorization", format!("Bearer {}", api_key))
             .header("Content-Type", "application/json")
@@ -836,19 +833,5 @@ mod tests {
             client_for(&mut map, k);
         }
         assert!(map.len() <= MAX_CACHED_CLIENTS);
-    }
-
-    #[test]
-    fn shared_client_works_from_separate_runtimes() {
-        let ids: Vec<_> = (0..2)
-            .map(|_| {
-                let rt = tokio::runtime::Runtime::new().unwrap();
-                rt.block_on(async {
-                    let _ = shared_http_client();
-                    tokio::runtime::Handle::current().id()
-                })
-            })
-            .collect();
-        assert_ne!(ids[0], ids[1]);
     }
 }

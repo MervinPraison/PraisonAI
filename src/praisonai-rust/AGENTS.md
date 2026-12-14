@@ -167,7 +167,7 @@ pub trait MemoryAdapter: Send + Sync {
 ```toml
 # Cargo.toml - workspace dependencies
 [workspace.dependencies]
-tokio = { version = "1", features = ["full"] }    # Async runtime
+tokio = { version = "1.49", features = ["full"] } # Async runtime (1.49+: runtime::Id)
 async-trait = "0.1"                                # Async trait support
 serde = { version = "1", features = ["derive"] }  # Serialization
 serde_json = "1"                                   # JSON
