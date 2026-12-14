@@ -161,6 +161,32 @@ async def test_media_serializer_receives_original_bytes(monkeypatch, mode, when)
     assert images == ['data:image/png;base64,/wA=', 'data:image/png;base64,YWJj']
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['async', 'stream'])
+@pytest.mark.parametrize('encoding', ['utf8', 'hex', 'base64'])
+async def test_media_encoding_is_independent_of_model_bytes(monkeypatch, mode, encoding):
+    import hashlib
+
+    class Report(BaseModel):
+        model_config = {'ser_json_bytes': encoding}
+        label: bytes
+        content: list
+
+        @field_serializer('content', when_used='json')
+        def serialize_content(self, content):
+            image = content[0]
+            return [image, {'checksum': hashlib.sha256(image['data']).hexdigest()}]
+
+    data = b'\xff\x00'
+    report = Report(label=b'abc', content=[{'type': 'image', 'data': data}])
+    expected = {'label': {'utf8': 'abc', 'hex': '616263', 'base64': 'YWJj'}[encoding],
+                'content': [{'checksum': hashlib.sha256(data).hexdigest()}]}
+    messages = await assert_tool_result(monkeypatch, mode, report, json.dumps(expected))
+    images = [p['image_url']['url'] for m in messages if isinstance(m['content'], list)
+              for p in m['content'] if p['type'] == 'image_url']
+    assert images == ['data:image/png;base64,/wA=']
+
+
 async def assert_tool_result(monkeypatch, mode, value, expected):
     client = OpenAIClient(api_key='sk-test-not-real')
     tool = SimpleNamespace(id='call-result', type='function',
