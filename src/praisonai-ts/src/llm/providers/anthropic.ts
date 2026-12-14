@@ -204,6 +204,8 @@ export class AnthropicProvider extends BaseProvider {
                 }
               } else if (event.type === 'content_block_stop') {
                 if (currentToolCall) {
+                  // A tool without parameters streams no JSON at all.
+                  currentToolCall.function!.arguments ||= '{}';
                   toolCalls.push(currentToolCall as ToolCall);
                   currentToolCall = null;
                 }
