@@ -1192,10 +1192,15 @@ def gateway_doctor(
 
         try:
             src = _restore(config)
-        except (FileNotFoundError, ValueError) as exc:
+        except (OSError, ValueError) as exc:
             print(f"Cannot restore {config}: {exc}", file=sys.stderr)
             raise typer.Exit(1)
-        print(f"Restored {config} from {src}")
+        if json_output:
+            import json
+
+            print(json.dumps({"restored": config, "backup": src}))
+        else:
+            print(f"Restored {config} from {src}")
         return
 
     health_results = _run_gateway_health_checks(config, fix=fix, dry_run=dry_run)

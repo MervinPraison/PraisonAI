@@ -128,15 +128,16 @@ def _persist_yaml_auth_token(config_path: str, new_token: str) -> None:
     """Rewrite the ``gateway.auth_token`` in gateway.yaml in place (#3554)."""
     import yaml
 
-    with open(config_path) as fh:
-        cfg = yaml.safe_load(fh) or {}
+    with _config_edit_lock(config_path):
+        with open(config_path) as fh:
+            cfg = yaml.safe_load(fh) or {}
 
-    if isinstance(cfg.get("gateway"), dict):
-        cfg["gateway"]["auth_token"] = new_token
-    else:
-        cfg["auth_token"] = new_token
+        if isinstance(cfg.get("gateway"), dict):
+            cfg["gateway"]["auth_token"] = new_token
+        else:
+            cfg["auth_token"] = new_token
 
-    _atomic_write_yaml(config_path, cfg)
+        _atomic_write_yaml(config_path, cfg)
 
 
 def _check_config_version(config_path: str):
@@ -203,14 +204,15 @@ def _repair_config_version(config_path: str):
     """
     import yaml
 
-    with open(config_path) as fh:
-        cfg = yaml.safe_load(fh) or {}
+    with _config_edit_lock(config_path):
+        with open(config_path) as fh:
+            cfg = yaml.safe_load(fh) or {}
 
-    from praisonaiagents.gateway.config import migrate_config_with_doctor
+        from praisonaiagents.gateway.config import migrate_config_with_doctor
 
-    migrated, reasons = migrate_config_with_doctor(cfg)
-    _atomic_write_yaml(config_path, migrated)
-    return reasons
+        migrated, reasons = migrate_config_with_doctor(cfg)
+        _atomic_write_yaml(config_path, migrated)
+        return reasons
 
 
 def _atomic_write_yaml(config_path: str, data: dict, *, backup: bool = True) -> None:
@@ -230,31 +232,49 @@ def _backup_path(config_path: PathLike) -> str:
     return os.fspath(config_path) + ".bak"
 
 
-def _atomic_write_bytes(config_path: str, payload: bytes, *, backup: bool = True) -> None:
-    """Atomically replace ``config_path`` with ``payload``, backing up the old file."""
+def _stage_config_bytes(config_path: str, payload: bytes) -> str:
+    """Write and flush a private temp file beside the target before publication."""
     import tempfile
 
-    if backup and os.path.isfile(config_path):
-        with open(config_path, "rb") as fh:
-            previous = fh.read()
-        _atomic_write_bytes(_backup_path(config_path), previous, backup=False)
-
     directory = os.path.dirname(os.path.abspath(config_path))
-    fd, tmp_path = tempfile.mkstemp(
-        prefix=".gateway.", suffix=".yaml.tmp", dir=directory
-    )
+    fd, tmp_path = tempfile.mkstemp(prefix=".gateway.", suffix=".yaml.tmp", dir=directory)
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(payload)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_path, config_path)
     except BaseException:
-        try:
+        with contextlib.suppress(OSError):
             os.unlink(tmp_path)
-        except OSError:
-            pass
         raise
+    return tmp_path
+
+
+def _atomic_write_bytes(config_path: str, payload: bytes, *, backup: bool = True) -> None:
+    """Replace a config and rotate its backup while the caller holds the edit lock."""
+    pending = _stage_config_bytes(config_path, payload)
+    previous = None
+    try:
+        if backup and os.path.isfile(config_path):
+            with open(config_path, "rb") as fh:
+                previous = _stage_config_bytes(config_path, fh.read())
+
+        os.replace(pending, config_path)
+        if previous is not None:
+            try:
+                os.replace(previous, _backup_path(config_path))
+            except OSError:
+                try:
+                    os.replace(previous, config_path)
+                except OSError as rollback_error:
+                    recovery_path, previous = previous, None
+                    raise OSError(f"Could not restore {config_path}; previous config saved at {recovery_path}") from rollback_error
+                raise
+    finally:
+        for path in (pending, previous):
+            if path is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(path)
 
 
 def restore_config(config_path: PathLike) -> str:

@@ -1,7 +1,10 @@
 """gateway.yaml rewrites keep a .bak and ``doctor --restore-config`` undoes them (Issue #7626)."""
 
+import json
+
 import pytest
 import yaml
+from click import unstyle
 from typer.testing import CliRunner
 
 from praisonai_bot.cli.commands.gateway import app
@@ -87,7 +90,7 @@ def test_doctor_restore_rejects_repair_flags_without_writing(config, flags):
     )
 
     assert result.exit_code == 2
-    assert "--restore-config" in result.output
+    assert "--restore-config" in unstyle(result.output)
     assert config.read_bytes() == edited
     assert _bak(config).read_bytes() == backup
 
@@ -101,3 +104,37 @@ def test_restore_refuses_mapping_with_invalid_gateway_schema(config):
 
     assert config.read_text() == ORIGINAL
     assert _bak(config).read_text() == invalid
+
+
+@pytest.mark.parametrize("failed_path", ["live", "backup"])
+def test_restore_write_failure_preserves_live_and_backup(config, monkeypatch, failed_path):
+    import os
+
+    edit_gateway_channel(config, "telegram", {"token": "${TYPO}"})
+    live = config.read_bytes()
+    backup = _bak(config).read_bytes()
+    target = config if failed_path == "live" else _bak(config)
+    replace = os.replace
+
+    def fail_target_once(source, destination):
+        if destination == str(target):
+            monkeypatch.setattr(os, "replace", replace)
+            raise OSError("injected replacement failure")
+        return replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", fail_target_once)
+    with pytest.raises(OSError, match="injected replacement failure"):
+        restore_config(config)
+    assert config.read_bytes() == live
+    assert _bak(config).read_bytes() == backup
+    assert not list(config.parent.glob(".gateway.*.yaml.tmp"))
+
+
+def test_doctor_restore_config_json(config):
+    edit_gateway_channel(config, "telegram", {"token": "${TYPO}"})
+    result = CliRunner().invoke(app, [
+        "doctor", "--config", str(config), "--restore-config", "--json",
+    ])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == {"restored": str(config), "backup": str(_bak(config))}
+    assert config.read_text() == ORIGINAL
