@@ -1,35 +1,36 @@
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
-use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use praisonai::jobs::{JobListOptions, JobStatus, JobSubmitRequest, JobsClient, JobsError};
 use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
 
 const CREATED_AT: &str = "2026-12-14T00:00:00Z";
 
-fn server(
+async fn read_request_head(reader: &mut BufReader<&mut TcpStream>) -> String {
+    let mut head = String::new();
+    loop {
+        let mut line = String::new();
+        assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+        if line == "\r\n" {
+            return head;
+        }
+        head.push_str(&line);
+    }
+}
+
+async fn server(
     status: &'static str,
     headers: &'static str,
     body: String,
 ) -> (String, JoinHandle<(String, String)>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}/proxy/jobs/", listener.local_addr().unwrap());
-    let capture = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
+    let capture = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
         let mut reader = BufReader::new(&mut stream);
-        let mut head = String::new();
-        loop {
-            let mut line = String::new();
-            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
-            if line == "\r\n" {
-                break;
-            }
-            head.push_str(&line);
-        }
+        let head = read_request_head(&mut reader).await;
         let length = head
             .lines()
             .find_map(|line| {
@@ -39,11 +40,12 @@ fn server(
             })
             .unwrap_or(0);
         let mut request_body = vec![0; length];
-        reader.read_exact(&mut request_body).unwrap();
-        write!(stream,
+        reader.read_exact(&mut request_body).await.unwrap();
+        let response = format!(
             "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}",
             body.len()
-        ).unwrap();
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
         (head, String::from_utf8(request_body).unwrap())
     });
     (base_url, capture)
@@ -66,22 +68,20 @@ async fn sends_requests_and_decodes_all_job_operations() {
         "poll_url": "http://internal/api/v1/runs/run_123",
         "stream_url": "http://internal/api/v1/runs/run_123/stream"
     });
-    let (base_url, request) = server("202 Accepted", "", accepted.to_string());
+    let (base_url, request) = server("202 Accepted", "", accepted.to_string()).await;
     let client = JobsClient::new(&base_url, Some("test-key")).unwrap();
     let job = client
         .submit(
-            &JobSubmitRequest {
-                prompt: "Do the work".into(),
-                idempotency_key: Some("body-key".into()),
-                ..Default::default()
-            },
+            &JobSubmitRequest::builder("Do the work")
+                .idempotency_key("body-key")
+                .build(),
             Some("header-key"),
         )
         .await
         .unwrap();
     assert_eq!(job.job_id, "run_123");
     assert_eq!(job.status, JobStatus::Queued);
-    let (head, body) = request.join().unwrap();
+    let (head, body) = request.await.unwrap();
     assert!(head.starts_with("POST /proxy/jobs/api/v1/runs HTTP/1.1\r\n"));
     assert!(head
         .to_ascii_lowercase()
@@ -97,7 +97,7 @@ async fn sends_requests_and_decodes_all_job_operations() {
     );
 
     let list = json!({"jobs": [status_body("running")], "total": 8, "page": 2, "page_size": 3});
-    let (base_url, request) = server("200 OK", "", list.to_string());
+    let (base_url, request) = server("200 OK", "", list.to_string()).await;
     let client = JobsClient::new(base_url.trim_end_matches('/'), None).unwrap();
     let page = client
         .list(&JobListOptions {
@@ -110,11 +110,11 @@ async fn sends_requests_and_decodes_all_job_operations() {
         .unwrap();
     assert_eq!(page.total, 8);
     assert_eq!(page.jobs[0].progress.steps_completed, 1);
-    let (head, _) = request.join().unwrap();
+    let (head, _) = request.await.unwrap();
     assert!(head.starts_with("GET /proxy/jobs/api/v1/runs?status=running&session_id=team+%26+ops&page=2&page_size=3 HTTP/1.1\r\n"));
     assert!(!head.to_ascii_lowercase().contains("authorization:"));
 
-    let (base_url, request) = server("200 OK", "", status_body("running").to_string());
+    let (base_url, request) = server("200 OK", "", status_body("running").to_string()).await;
     let status = JobsClient::new(&base_url, None)
         .unwrap()
         .status("run #123")
@@ -122,7 +122,7 @@ async fn sends_requests_and_decodes_all_job_operations() {
         .unwrap();
     assert_eq!(status.retry_after, Some(5));
     assert!(request
-        .join()
+        .await
         .unwrap()
         .0
         .starts_with("GET /proxy/jobs/api/v1/runs/run%20%23123 HTTP/1.1\r\n"));
@@ -131,7 +131,7 @@ async fn sends_requests_and_decodes_all_job_operations() {
         "job_id": "run_123", "status": "succeeded", "created_at": CREATED_AT,
         "result": {"output": [1, 2]}
     });
-    let (base_url, request) = server("200 OK", "", result.to_string());
+    let (base_url, request) = server("200 OK", "", result.to_string()).await;
     let result = JobsClient::new(&base_url, None)
         .unwrap()
         .result("run_123")
@@ -139,19 +139,19 @@ async fn sends_requests_and_decodes_all_job_operations() {
         .unwrap();
     assert_eq!(result.result, Some(json!({"output": [1, 2]})));
     assert!(request
-        .join()
+        .await
         .unwrap()
         .0
         .starts_with("GET /proxy/jobs/api/v1/runs/run_123/result HTTP/1.1\r\n"));
 
-    let (base_url, request) = server("200 OK", "", status_body("cancelled").to_string());
+    let (base_url, request) = server("200 OK", "", status_body("cancelled").to_string()).await;
     let job = JobsClient::new(&base_url, None)
         .unwrap()
         .cancel("run_123")
         .await
         .unwrap();
     assert_eq!(job.status, JobStatus::Cancelled);
-    let (head, body) = request.join().unwrap();
+    let (head, body) = request.await.unwrap();
     assert!(head.starts_with("POST /proxy/jobs/api/v1/runs/run_123/cancel HTTP/1.1\r\n"));
     assert!(body.is_empty());
 }
@@ -188,7 +188,7 @@ async fn preserves_http_errors_and_distinguishes_invalid_json() {
             None,
         ),
     ] {
-        let (base_url, request) = server(status, headers, body.into());
+        let (base_url, request) = server(status, headers, body.into()).await;
         let error = JobsClient::new(&base_url, None)
             .unwrap()
             .result("run_123")
@@ -206,17 +206,17 @@ async fn preserves_http_errors_and_distinguishes_invalid_json() {
             }
             error => panic!("expected HTTP error, got {error}"),
         }
-        request.join().unwrap();
+        request.await.unwrap();
     }
 
-    let (base_url, request) = server("200 OK", "", "not JSON".into());
+    let (base_url, request) = server("200 OK", "", "not JSON".into()).await;
     let error = JobsClient::new(&base_url, None)
         .unwrap()
         .status("run_123")
         .await
         .unwrap_err();
     assert!(matches!(error, JobsError::Decode(_)));
-    request.join().unwrap();
+    request.await.unwrap();
 
     for url in [
         "relative",
@@ -235,4 +235,39 @@ async fn preserves_http_errors_and_distinguishes_invalid_json() {
         client.status("..").await,
         Err(JobsError::InvalidJobId)
     ));
+}
+
+#[tokio::test]
+async fn times_out_while_reading_response_body() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let (headers_sent, headers_written) = tokio::sync::oneshot::channel();
+    let fixture = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_request_head(&mut BufReader::new(&mut stream)).await;
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{")
+            .await
+            .unwrap();
+        headers_sent.send(()).unwrap();
+        // Leave the response incomplete until the client closes its connection.
+        assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+    });
+
+    let client = JobsClient::with_request_timeout(&base_url, None, Duration::from_secs(1)).unwrap();
+    let options = JobListOptions::default();
+    let (headers, response) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(headers_written, client.list(&options))
+    })
+    .await
+    .expect("client did not return after its request deadline");
+    headers.unwrap();
+    assert!(
+        matches!(&response, Err(JobsError::Transport(error)) if error.is_timeout() && !error.is_request()),
+        "{response:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(5), fixture)
+        .await
+        .unwrap()
+        .unwrap();
 }

@@ -3,18 +3,19 @@
 //! ```no_run
 //! use praisonai::jobs::{JobSubmitRequest, JobsClient};
 //!
-//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! let key = std::env::var("PRAISONAI_JOBS_API_KEY").ok();
-//! let client = JobsClient::new("http://127.0.0.1:8005", key.as_deref())?;
-//! let job = client.submit(&JobSubmitRequest {
-//!     prompt: "Summarize the report".into(),
-//!     ..Default::default()
-//! }, Some("report-summary-42")).await?;
-//! let status = client.status(&job.job_id).await?;
-//! println!("{:?}", status.status);
-//! # Ok(())
-//! # }
+//! #[tokio::main]
+//! async fn main() -> Result<(), praisonai::jobs::JobsError> {
+//!     let key = std::env::var("PRAISONAI_JOBS_API_KEY").ok();
+//!     let client = JobsClient::new("http://127.0.0.1:8005", key.as_deref())?;
+//!     let request = JobSubmitRequest::builder("Summarize the report").build();
+//!     let job = client.submit(&request, Some("report-summary-42")).await?;
+//!     let status = client.status(&job.job_id).await?;
+//!     println!("{:?}", status.status);
+//!     Ok(())
+//! }
 //! ```
+
+use std::time::Duration;
 
 use reqwest::{redirect::Policy, Client, Method, RequestBuilder, StatusCode, Url};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -85,6 +86,95 @@ pub struct JobSubmitRequest {
     /// Body idempotency key, overridden by a nonempty request header.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
+}
+
+impl JobSubmitRequest {
+    /// Starts a request with the required prompt. Omitted options use server defaults.
+    ///
+    /// ```
+    /// use praisonai::jobs::JobSubmitRequest;
+    ///
+    /// let request = JobSubmitRequest::builder("Summarize the report")
+    ///     .timeout(120)
+    ///     .build();
+    /// assert_eq!(request.timeout, Some(120));
+    /// ```
+    pub fn builder(prompt: impl Into<String>) -> JobSubmitRequestBuilder {
+        JobSubmitRequestBuilder(Self {
+            prompt: prompt.into(),
+            ..Self::default()
+        })
+    }
+}
+
+/// Configures the optional fields of a job submission.
+pub struct JobSubmitRequestBuilder(JobSubmitRequest);
+
+impl JobSubmitRequestBuilder {
+    /// Agent YAML path on the server.
+    pub fn agent_file(mut self, value: impl Into<String>) -> Self {
+        self.0.agent_file = Some(value.into());
+        self
+    }
+
+    /// Inline agent YAML.
+    pub fn agent_yaml(mut self, value: impl Into<String>) -> Self {
+        self.0.agent_yaml = Some(value.into());
+        self
+    }
+
+    /// Recipe to execute.
+    pub fn recipe_name(mut self, value: impl Into<String>) -> Self {
+        self.0.recipe_name = Some(value.into());
+        self
+    }
+
+    /// Recipe configuration overrides.
+    pub fn recipe_config(mut self, value: Map<String, Value>) -> Self {
+        self.0.recipe_config = Some(value);
+        self
+    }
+
+    /// Framework override.
+    pub fn framework(mut self, value: impl Into<String>) -> Self {
+        self.0.framework = Some(value.into());
+        self
+    }
+
+    /// Additional execution configuration.
+    pub fn config(mut self, value: Map<String, Value>) -> Self {
+        self.0.config = Some(value);
+        self
+    }
+
+    /// URL that receives completion results.
+    pub fn webhook_url(mut self, value: impl Into<String>) -> Self {
+        self.0.webhook_url = Some(value.into());
+        self
+    }
+
+    /// Job execution timeout in seconds.
+    pub fn timeout(mut self, value: i64) -> Self {
+        self.0.timeout = Some(value);
+        self
+    }
+
+    /// Session for conversation continuity.
+    pub fn session_id(mut self, value: impl Into<String>) -> Self {
+        self.0.session_id = Some(value.into());
+        self
+    }
+
+    /// Body idempotency key, overridden by a nonempty request header.
+    pub fn idempotency_key(mut self, value: impl Into<String>) -> Self {
+        self.0.idempotency_key = Some(value.into());
+        self
+    }
+
+    /// Returns the configured submission request.
+    pub fn build(self) -> JobSubmitRequest {
+        self.0
+    }
 }
 
 /// Current state of a job.
@@ -222,12 +312,37 @@ pub struct JobsClient {
 }
 
 impl JobsClient {
-    /// Creates a client with an optional bearer API key and reverse-proxy path prefix.
+    /// Creates a client with a 30-second total timeout and optional bearer API key.
     ///
     /// # Errors
     ///
     /// Returns an error for an invalid base URL or HTTP client setup failure.
     pub fn new(base_url: &str, api_key: Option<&str>) -> Result<Self, JobsError> {
+        Self::with_request_timeout(base_url, api_key, Duration::from_secs(30))
+    }
+
+    /// Creates a client with a custom timeout for each HTTP request, including its body.
+    ///
+    /// The job execution timeout is configured separately by [JobSubmitRequest].
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use praisonai::jobs::JobsClient;
+    ///
+    /// let client = JobsClient::with_request_timeout(
+    ///     "http://127.0.0.1:8005", None, Duration::from_secs(10),
+    /// )?;
+    /// # Ok::<(), praisonai::jobs::JobsError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid base URL or HTTP client setup failure.
+    pub fn with_request_timeout(
+        base_url: &str,
+        api_key: Option<&str>,
+        request_timeout: Duration,
+    ) -> Result<Self, JobsError> {
         let mut runs_url = Url::parse(base_url).map_err(|_| JobsError::InvalidBaseUrl)?;
         if !matches!(runs_url.scheme(), "http" | "https")
             || runs_url.host_str().is_none()
@@ -244,7 +359,11 @@ impl JobsClient {
             .pop_if_empty()
             .extend(["api", "v1", "runs"]);
         Ok(Self {
-            http: Client::builder().redirect(Policy::none()).build()?,
+            http: Client::builder()
+                .redirect(Policy::none())
+                .retry(reqwest::retry::never())
+                .timeout(request_timeout)
+                .build()?,
             runs_url,
             api_key: api_key.map(str::to_owned),
         })
@@ -269,6 +388,19 @@ impl JobsClient {
 
     /// Lists a page of jobs using the given filters.
     ///
+    /// ```no_run
+    /// use praisonai::jobs::{JobListOptions, JobsClient};
+    ///
+    /// #[tokio::main]
+    /// async fn main() -> Result<(), praisonai::jobs::JobsError> {
+    ///     let key = std::env::var("PRAISONAI_JOBS_API_KEY").ok();
+    ///     let client = JobsClient::new("http://127.0.0.1:8005", key.as_deref())?;
+    ///     let page = client.list(&JobListOptions::default()).await?;
+    ///     println!("{}", page.total);
+    ///     Ok(())
+    /// }
+    /// ```
+    ///
     /// # Errors
     ///
     /// Returns an error when the request fails, the server rejects it, or the response is invalid.
@@ -288,6 +420,19 @@ impl JobsClient {
 
     /// Retrieves a terminal job's result. The server returns HTTP 409 while it is still running or queued.
     ///
+    /// ```no_run
+    /// use praisonai::jobs::JobsClient;
+    ///
+    /// #[tokio::main]
+    /// async fn main() -> Result<(), praisonai::jobs::JobsError> {
+    ///     let key = std::env::var("PRAISONAI_JOBS_API_KEY").ok();
+    ///     let client = JobsClient::new("http://127.0.0.1:8005", key.as_deref())?;
+    ///     let result = client.result("run_123").await?;
+    ///     println!("{:?}", result.result);
+    ///     Ok(())
+    /// }
+    /// ```
+    ///
     /// # Errors
     ///
     /// Returns an error for an invalid ID, request failure, server rejection, or invalid response.
@@ -296,6 +441,19 @@ impl JobsClient {
     }
 
     /// Requests cancellation and returns the resulting job state.
+    ///
+    /// ```no_run
+    /// use praisonai::jobs::JobsClient;
+    ///
+    /// #[tokio::main]
+    /// async fn main() -> Result<(), praisonai::jobs::JobsError> {
+    ///     let key = std::env::var("PRAISONAI_JOBS_API_KEY").ok();
+    ///     let client = JobsClient::new("http://127.0.0.1:8005", key.as_deref())?;
+    ///     let job = client.cancel("run_123").await?;
+    ///     println!("{:?}", job.status);
+    ///     Ok(())
+    /// }
+    /// ```
     ///
     /// # Errors
     ///

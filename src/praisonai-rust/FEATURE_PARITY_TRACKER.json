@@ -6,7 +6,7 @@
   "status": "IN_PROGRESS",
   "summary": {
     "pythonCoreFeatures": 433,
-    "rustFeatures": 677,
+    "rustFeatures": 678,
     "gapCount": 150,
     "parityPercentage": 65.4
   },
@@ -666,6 +666,7 @@
       "JobStatus",
       "JobStatusResponse",
       "JobSubmitRequest",
+      "JobSubmitRequestBuilder",
       "JobSubmitResponse",
       "JobsClient",
       "JobsError",
@@ -1815,6 +1816,7 @@
         "JobStatus",
         "JobStatusResponse",
         "JobSubmitRequest",
+        "JobSubmitRequestBuilder",
         "JobSubmitResponse",
         "JobsClient",
         "JobsError"

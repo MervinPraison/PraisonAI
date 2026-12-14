@@ -61,10 +61,7 @@ use praisonai::jobs::{JobSubmitRequest, JobsClient};
 
 let key = std::env::var("PRAISONAI_JOBS_API_KEY").ok();
 let jobs = JobsClient::new("http://127.0.0.1:8005", key.as_deref())?;
-let request = JobSubmitRequest {
-    prompt: "Summarize the report".into(),
-    ..Default::default()
-};
+let request = JobSubmitRequest::builder("Summarize the report").build();
 let run = jobs.submit(&request, Some("report-summary-42")).await?;
 let status = jobs.status(&run.job_id).await?;
 println!("{:?}", status.status);
@@ -78,7 +75,10 @@ body's `idempotency_key`. Use `list` with `JobListOptions` for pagination and
 filtering. Poll with `status`, then call `result` when the job reaches a terminal
 state. An early `result` or a late `cancel` returns HTTP 409.
 `JobsError::Http` exposes the status, response body, and any `Retry-After`
-header. Redirects and retries are left to the caller.
+header. Redirects and retries are left to the caller. HTTP requests, including
+response body reads, time out after 30 seconds by default. SDK callers can set
+a custom deadline with `JobsClient::with_request_timeout`. The submission
+body's `timeout` controls job execution on the server.
 
 The `jobs` CLI subcommands use `PRAISONAI_JOBS_API_KEY` when set.
 To submit, put a JSON body such as `{"prompt":"Summarize the report"}` into
