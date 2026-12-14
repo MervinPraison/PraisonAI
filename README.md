@@ -20,15 +20,9 @@
 
 [2M+ downloads](https://pepy.tech/projects/praisonai) · [9.3K stars](https://github.com/MervinPraison/PraisonAI) · [600+ releases in the last year](https://github.com/MervinPraison/PraisonAI/releases) · [80+ contributors](https://github.com/MervinPraison/PraisonAI/graphs/contributors) · MIT
 
+**New:** an [overnight AI team](#overnight-ai-team) in one Telegram group, each agent posting as its own bot.
+
 <table>
-<tr>
-<td colspan="3">
-<b>Private AI</b> <i>(early access)</i><br />
-Private AI that earns trust one task at a time. Each task moves to your own AI only after it passes a test. If quality slips, it moves back automatically, and every step is recorded for regulators. For banks, insurers and hospitals.<br />
-<a href="https://praison.ai/enterprise/"><img src=".github/images/readme/talk-to-us.svg" alt="Talk to us" width="168" height="40" align="right" /></a>
-<a href="#how-the-handover-works-early-access">How the handover works</a> · <a href="#whats-new">What's new</a>
-</td>
-</tr>
 <tr>
 <td width="33%" valign="top">
 <a href="src/praisonai-agents"><b>Agents</b></a><br />
@@ -76,6 +70,27 @@ Private AI that earns trust one task at a time. Each task moves to your own AI o
   <br />
   <sub>A real run with <code>pip install praisonai</code>: a local Llama 3.2 model through Ollama, with no API key set.</sub>
 </p>
+
+## Overnight AI team
+
+Run a small team of agents in one Telegram group. A lead, a researcher, a writer and a critic each post as their own bot, so you watch the work turn by turn instead of reading one long reply. At 07:00 your local time the team runs a set task, and the lead posts the result to the group.
+
+```bash
+pip install "praisonai-bot[gateway,bot]"
+# Create four bots with @BotFather and add all four to one group, then:
+export TG_LEAD=... TG_RESEARCHER=... TG_WRITER=... TG_CRITIC=...   # bot tokens
+export TG_GROUP_ID=... TELEGRAM_ALLOWED_USERS=...                  # group chat id, your user id
+praisonai-bot gateway start --config examples/yaml/overnight-team.yaml
+```
+
+In the group, write `@<lead bot> find three flats under £1,600 near the station and draft a message to each landlord`. The lead hands steps to the others with @mentions; only the lead answers unaddressed messages.
+
+- **Each agent posts as itself.** A turn that can't be posted by its own bot still reaches you in the lead's reply.
+- **Spend and time caps.** Set `max_budget` (USD) and `max_execution_time` (seconds per turn) on each agent.
+- **Local-time schedules.** `tz: Europe/London` on a schedule runs it at that zone's 07:00 all year.
+- **You stay in control.** Only the users you list can talk to the team, and the writer is told to post drafts to the group rather than send anything out.
+
+The full config is [`examples/yaml/overnight-team.yaml`](examples/yaml/overnight-team.yaml); room options are in the [bot package README](src/praisonai-bot/README.md#give-each-room-member-its-own-bot).
 
 ## How it fits together
 
