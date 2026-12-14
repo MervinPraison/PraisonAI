@@ -1996,7 +1996,7 @@ class ScheduledAgentExecutor:
         return committed
 
     async def _send_deferred_standalone(self, handoff: Any, key: str, channel: str) -> str:
-        from ._standalone_sender import resolve_standalone_sender
+        from ._standalone_sender import _StandaloneSendNotConfigured, resolve_standalone_sender
         from ..gateway.port_utils import state_lock
 
         lock = state_lock(handoff.path.parent.parent).get_lock_info()
@@ -2030,10 +2030,16 @@ class ScheduledAgentExecutor:
         try:
             delivered = await asyncio.wait_for(send(), timeout=30)
             status = "delivered" if delivered is not False else "failed"
+        except _StandaloneSendNotConfigured as exc:
+            status = "pending"
+            logger.info("Standalone incident delivery %s is waiting for configuration: %s", key, exc)
         except Exception:
             logger.warning("Standalone incident delivery %s ended without confirmation", key, exc_info=True)
         finally:
-            await asyncio.shield(asyncio.to_thread(handoff.settle, key, status))
+            if status == "pending":
+                await asyncio.shield(asyncio.to_thread(handoff.release_unattempted_claim, key))
+            else:
+                await asyncio.shield(asyncio.to_thread(handoff.settle, key, status))
         return status
 
     def _save_incident_observations(

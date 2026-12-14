@@ -376,3 +376,27 @@ async def test_deferred_recovery_can_use_a_durable_standalone_claim(monkeypatch,
         assert await tick == []
     assert handoff.status(staged) == "delivered"
     assert sent == [("room", "✅ Scheduled job 'report' recovered.")]
+
+
+@pytest.mark.asyncio
+async def test_standalone_claim_is_retryable_when_configuration_is_missing(monkeypatch, tmp_path):
+    from praisonai_bot.scheduler import _standalone_sender
+
+    handoff = ScheduledDeliveryHandoff(tmp_path)
+    target = DeliveryTarget(channel="telegram", channel_id="room")
+    handoff.enqueue("recovery", target, "recovered", "external")
+    executor = ScheduledAgentExecutor(None, lambda _: None)
+    requests = []
+
+    def post_json(url, payload):
+        requests.append(payload)
+
+    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+    monkeypatch.setattr(_standalone_sender, "_post_json", post_json)
+    assert await executor._send_deferred_standalone(handoff, "recovery", "telegram") == "pending"
+    assert not requests
+
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test-token")
+    assert await executor._send_deferred_standalone(handoff, "recovery", "telegram") == "delivered"
+    assert handoff.status("recovery") == "delivered"
+    assert requests == [{"chat_id": "room", "text": "recovered"}]

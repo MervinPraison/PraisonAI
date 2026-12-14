@@ -104,6 +104,10 @@ def _resolve_chat_id(
     return _home_channel_from_registry(platform)
 
 
+class _StandaloneSendNotConfigured(RuntimeError):
+    """The sender could not begin a request because configuration is missing."""
+
+
 class _HttpSendError(RuntimeError):
     """HTTP send failure that carries the status code.
 
@@ -234,10 +238,10 @@ _SIGNAL_LIMIT = 2000
 async def _telegram_send(target: "DeliveryTarget", text: str) -> None:
     token = _env("TELEGRAM_BOT_TOKEN")
     if not token:
-        raise RuntimeError("TELEGRAM_BOT_TOKEN not set for standalone delivery")
+        raise _StandaloneSendNotConfigured("TELEGRAM_BOT_TOKEN not set for standalone delivery")
     chat_id = _resolve_chat_id(target, "telegram", "TELEGRAM_HOME_CHANNEL")
     if not chat_id:
-        raise RuntimeError("no chat id for telegram standalone delivery")
+        raise _StandaloneSendNotConfigured("no chat id for telegram standalone delivery")
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     for part in _chunk(text, _TELEGRAM_LIMIT):
         payload: dict = {"chat_id": chat_id, "text": part}
@@ -249,10 +253,10 @@ async def _telegram_send(target: "DeliveryTarget", text: str) -> None:
 async def _slack_send(target: "DeliveryTarget", text: str) -> None:
     token = _env("SLACK_BOT_TOKEN")
     if not token:
-        raise RuntimeError("SLACK_BOT_TOKEN not set for standalone delivery")
+        raise _StandaloneSendNotConfigured("SLACK_BOT_TOKEN not set for standalone delivery")
     channel = _resolve_chat_id(target, "slack", "SLACK_HOME_CHANNEL")
     if not channel:
-        raise RuntimeError("no channel for slack standalone delivery")
+        raise _StandaloneSendNotConfigured("no channel for slack standalone delivery")
     headers = {"Authorization": f"Bearer {token}"}
 
     def _send(payload: dict) -> None:
@@ -284,10 +288,10 @@ async def _slack_send(target: "DeliveryTarget", text: str) -> None:
 async def _discord_send(target: "DeliveryTarget", text: str) -> None:
     token = _env("DISCORD_BOT_TOKEN")
     if not token:
-        raise RuntimeError("DISCORD_BOT_TOKEN not set for standalone delivery")
+        raise _StandaloneSendNotConfigured("DISCORD_BOT_TOKEN not set for standalone delivery")
     channel_id = _resolve_chat_id(target, "discord", "DISCORD_HOME_CHANNEL")
     if not channel_id:
-        raise RuntimeError("no channel id for discord standalone delivery")
+        raise _StandaloneSendNotConfigured("no channel id for discord standalone delivery")
     url = f"https://discord.com/api/v10/channels/{channel_id}/messages"
     headers = {"Authorization": f"Bot {token}"}
     # Preserve threaded context: when the target carries a thread_id, reply to
@@ -316,13 +320,13 @@ async def _whatsapp_send(target: "DeliveryTarget", text: str) -> None:
     # via the standard target/env/registry order like every other platform.
     token = _env("WHATSAPP_ACCESS_TOKEN")
     if not token:
-        raise RuntimeError("WHATSAPP_ACCESS_TOKEN not set for standalone delivery")
+        raise _StandaloneSendNotConfigured("WHATSAPP_ACCESS_TOKEN not set for standalone delivery")
     phone_number_id = _env("WHATSAPP_PHONE_NUMBER_ID")
     if not phone_number_id:
-        raise RuntimeError("WHATSAPP_PHONE_NUMBER_ID not set for standalone delivery")
+        raise _StandaloneSendNotConfigured("WHATSAPP_PHONE_NUMBER_ID not set for standalone delivery")
     to = _resolve_chat_id(target, "whatsapp", "WHATSAPP_HOME_CHANNEL")
     if not to:
-        raise RuntimeError("no recipient for whatsapp standalone delivery")
+        raise _StandaloneSendNotConfigured("no recipient for whatsapp standalone delivery")
     url = f"https://graph.facebook.com/v20.0/{phone_number_id}/messages"
     headers = {"Authorization": f"Bearer {token}"}
 
@@ -352,11 +356,11 @@ async def _signal_send(target: "DeliveryTarget", text: str) -> None:
     # target channel id is the recipient number/group.
     account = _env("SIGNAL_ACCOUNT")
     if not account:
-        raise RuntimeError("SIGNAL_ACCOUNT not set for standalone delivery")
+        raise _StandaloneSendNotConfigured("SIGNAL_ACCOUNT not set for standalone delivery")
     bridge = _env("SIGNAL_BRIDGE_URL") or "http://localhost:8080"
     recipient = _resolve_chat_id(target, "signal", "SIGNAL_HOME_CHANNEL")
     if not recipient:
-        raise RuntimeError("no recipient for signal standalone delivery")
+        raise _StandaloneSendNotConfigured("no recipient for signal standalone delivery")
     url = f"{bridge.rstrip('/')}/v2/send"
     for part in _chunk(text, _SIGNAL_LIMIT):
         payload = {"number": account, "message": part, "recipients": [recipient]}
