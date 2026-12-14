@@ -817,7 +817,8 @@ class ChatMixin:
             # tools=None keys as "none" whatever self.tools holds, so key the
             # edit-hint decision too; otherwise a cached prefix would keep (or
             # miss) the hint after the agent's tools change.
-            cache_key = f"{self.role}:{self.goal}:{hash(self.backstory)}:{tools_key}:{self._offers_edit_tool(tools)}"
+            persona_key = (self.system_template, self.role, self.goal, hash(self.backstory))
+            cache_key = (persona_key, tools_key, self._offers_edit_tool(tools))
             
             cached_prompt = self._cache_get(self._system_prompt_cache, cache_key)
             if cached_prompt is not None:
@@ -827,12 +828,12 @@ class ChatMixin:
         else:
             cache_key = None  # Don't cache when memory is enabled
             
-        system_prompt = f"""{self.backstory}\n
-Your Role: {self.role}"""
-        # Agent(instructions=...) sets backstory and goal to the same text;
-        # state it once.
-        if self.goal != self.backstory:
-            system_prompt += f"\n\nYour Goal: {self.goal}"
+        system_prompt = self.system_template
+        if not system_prompt:
+            system_prompt = f"{self.backstory}\n\nYour Role: {self.role}"
+            # Agent(instructions=...) sets backstory and goal to the same text.
+            if self.goal != self.backstory:
+                system_prompt += f"\n\nYour Goal: {self.goal}"
 
         # Prepend the model-family harness base prompt when one applies.
         # Resolution is lazy and falls back to a behaviour-preserving default
@@ -1908,6 +1909,41 @@ Your Role: {self.role}"""
             content.extend(build_attachment_parts(attachment, model_name))
 
         return content
+
+    def _apply_prompt_templates(self, prompt):
+        """Format the current model input without changing the transcript."""
+        prompt_template = self.prompt_template
+        response_template = self.response_template or self._output_template
+        if not prompt_template and not response_template:
+            return prompt
+
+        def render_input(text):
+            if not prompt_template:
+                return text
+            if "{input}" in prompt_template:
+                return prompt_template.replace("{input}", text)
+            return f"{prompt_template}\n\n{text}"
+
+        suffix = (
+            f"\n\nIMPORTANT: Format your response according to this template:\n{response_template}"
+            if response_template else ""
+        )
+        if isinstance(prompt, str):
+            return render_input(prompt) + suffix
+        if isinstance(prompt, list):
+            text_parts = [
+                index for index, part in enumerate(prompt)
+                if isinstance(part, dict) and part.get("type") == "text"
+            ]
+            if not text_parts:
+                return [*prompt, {"type": "text", "text": render_input("") + suffix}]
+            result = list(prompt)
+            first, last = text_parts[0], text_parts[-1]
+            result[first] = dict(result[first], text=render_input(result[first]["text"]))
+            if suffix:
+                result[last] = dict(result[last], text=result[last]["text"] + suffix)
+            return result
+        return prompt
 
     def _extract_llm_response_content(self, response) -> Optional[str]:
         """Return assistant message text, or a tool-call summary.
@@ -4531,24 +4567,6 @@ Your Role: {self.role}"""
         if self._rate_limiter is not None and cli_backend is not None:
             self._rate_limiter.acquire()
         
-        # Process ephemeral attachments (DRY - builds multimodal prompt)
-        # IMPORTANT: Original text 'prompt' is stored in history, attachments are NOT
-        llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments and cli_backend is None else prompt
-        
-        # Apply response template if configured (DRY: TemplateConfig.response is canonical,
-        # OutputConfig.template is fallback for backward compatibility)
-        effective_template = self.response_template or self._output_template
-        if effective_template:
-            template_instruction = f"\n\nIMPORTANT: Format your response according to this template:\n{effective_template}"
-            if isinstance(llm_prompt, str):
-                llm_prompt = llm_prompt + template_instruction
-            elif isinstance(llm_prompt, list):
-                # For multimodal prompts, append to the last text content
-                for i in range(len(llm_prompt) - 1, -1, -1):
-                    if isinstance(llm_prompt[i], dict) and llm_prompt[i].get('type') == 'text':
-                        llm_prompt[i]['text'] = llm_prompt[i]['text'] + template_instruction
-                        break
-        
         # Initialize DB session on first chat (lazy)
         self._init_db_session()
         
@@ -4557,12 +4575,9 @@ Your Role: {self.role}"""
         self._init_session_store()
 
         # Trigger BEFORE_AGENT hook (the helper only builds input if a hook is registered)
-        allowed, hooked_prompt = self._prepare_before_agent_prompt(prompt, tools)
+        allowed, prompt = self._prepare_before_agent_prompt(prompt, tools)
         if not allowed:
             return None
-        if hooked_prompt is not prompt:
-            prompt = hooked_prompt
-            llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments and cli_backend is None else prompt
 
         if cli_backend is not None:
             from ..utils.async_bridge import run_coroutine_from_any_context
@@ -4573,6 +4588,8 @@ Your Role: {self.role}"""
                     output_pydantic=output_pydantic,
                 ), timeout=None,
             )
+
+        llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments else prompt
 
         # Track execution via telemetry
         if hasattr(self, '_telemetry') and self._telemetry:
@@ -4639,25 +4656,11 @@ Your Role: {self.role}"""
                     else:
                         formatted_context = f"<retrieved_context>\n{knowledge_context}\n</retrieved_context>"
                     
-                    # Append formatted knowledge to the prompt
-                    prompt = f"{prompt}\n\n{formatted_context}"
-
-                    # Sync llm_prompt with the retrieved context so the RAG block
-                    # actually reaches the model. llm_prompt (not prompt) is what
-                    # gets sent to the LLM in both the custom-LLM and OpenAI paths
-                    # below; without this the retrieved knowledge is appended to
-                    # `prompt` but never delivered, so the model answers from
-                    # parametric memory only. Append (rather than reassign) to
-                    # preserve any response-template instruction already baked into
-                    # llm_prompt.
                     if isinstance(llm_prompt, str):
                         llm_prompt = f"{llm_prompt}\n\n{formatted_context}"
                     elif isinstance(llm_prompt, list):
-                        # Multimodal prompt: append the retrieved context to the
-                        # last text part so attachment-bearing turns still receive
-                        # the RAG block. Copy dicts before mutating to avoid
-                        # aliasing the caller's attachment structures; if no text
-                        # part exists, add one.
+                        # Keep caller-owned content parts available for the transcript.
+                        llm_prompt = list(llm_prompt)
                         appended = False
                         for i in range(len(llm_prompt) - 1, -1, -1):
                             item = llm_prompt[i]
@@ -4668,10 +4671,9 @@ Your Role: {self.role}"""
                                 appended = True
                                 break
                         if not appended:
-                            llm_prompt = list(llm_prompt) + [
-                                {"type": "text", "text": formatted_context}
-                            ]
+                            llm_prompt.append({"type": "text", "text": formatted_context})
 
+        model_prompt = self._apply_prompt_templates(llm_prompt)
         if self._using_custom_llm:
             # Track messages THIS turn appends so a failure rolls back only our
             # own messages, never a concurrent turn's (see memory_mixin).
@@ -4771,10 +4773,9 @@ Your Role: {self.role}"""
                         )
                     
                     # Pass everything to LLM class
-                    # Use llm_prompt (which includes multimodal content if attachments present)
                     # Build LLM call kwargs
                     llm_kwargs = dict(
-                        prompt=llm_prompt,
+                        prompt=model_prompt,
                         system_prompt=system_prompt_for_llm,
                         chat_history=self._history_before_turn(processed_history, normalized_content),
                         temperature=temperature,
@@ -4836,7 +4837,11 @@ Your Role: {self.role}"""
 
                     # Apply guardrail validation for custom LLM response
                     try:
-                        validated_response = self._apply_guardrail_with_retry(response_text, prompt, temperature, tools, task_name, task_description, task_id, cancel_token=cancel_token, messages=[{"role": "system", "content": system_prompt_for_llm}] + list(processed_history) if system_prompt_for_llm else processed_history)
+                        validated_response = self._apply_guardrail_with_retry(
+                            response_text, prompt, temperature, tools, task_name,
+                            task_description, task_id, cancel_token=cancel_token,
+                            messages=self._custom_llm_hook_messages(llm_kwargs),
+                        )
                         # Commit only the approved reply (never the rejected one).
                         self._commit_assistant_reply(validated_response)
                         # Coerce into the requested Pydantic model so callers
@@ -4890,16 +4895,13 @@ Your Role: {self.role}"""
                     logger.debug(f"Agent {self.name} using native structured output with response_format")
             
             # Use the new _build_messages helper method
-            # Pass llm_prompt (which includes multimodal content if attachments present)
             messages, original_prompt = self._build_messages(
-                llm_prompt, temperature, output_json, output_pydantic,
+                model_prompt, temperature, output_json, output_pydantic,
                 tools=tools,
                 use_native_format=use_native_format,
                 memory_prefetch_context=memory_prefetch_context,
             )
-            if attachments:
-                # Model content includes ephemeral files; history and after-turn
-                # memory must receive only the user's text, including hook edits.
+            if model_prompt is not prompt:
                 original_prompt = prompt
             
 
@@ -5526,12 +5528,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     True
                 )
                 if knowledge_context:
-                    prompt = f"{prompt}\n\nKnowledge: {knowledge_context}"
+                    enriched_prompt = f"{prompt}\n\nKnowledge: {knowledge_context}"
                     if attachments:
-                        llm_prompt[0] = {"type": "text", "text": prompt}
+                        llm_prompt[0] = {"type": "text", "text": enriched_prompt}
                     else:
-                        llm_prompt = prompt
+                        llm_prompt = enriched_prompt
 
+            model_prompt = self._apply_prompt_templates(llm_prompt)
             if self._using_custom_llm:
                 # Store chat history length for potential rollback
                 chat_history_length = len(self.chat_history)
@@ -5612,7 +5615,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     )
                     # C1 - per-call seed forwarding (async path)
                     llm_kwargs = {
-                        'prompt': llm_prompt,
+                        'prompt': model_prompt,
                         'system_prompt': _custom_system_prompt,
                         'chat_history': self._history_before_turn(effective_history, normalized_content),
                         'temperature': temperature,
@@ -5725,7 +5728,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             # For OpenAI client
             # Use the new _build_messages helper method
             messages, original_prompt = self._build_messages(
-                llm_prompt,
+                model_prompt,
                 temperature,
                 output_json,
                 output_pydantic,
@@ -5733,7 +5736,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 restore_durable=False,
                 memory_prefetch_context=memory_prefetch_context,
             )
-            if attachments:
+            if model_prompt is not prompt:
                 original_prompt = prompt
             durable_context = self._get_durable_run_context()
             if durable_context is not None:
@@ -6655,9 +6658,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 chat_history_length = len(self.chat_history)
                 
                 # Normalize prompt content for chat history
-                normalized_content = actual_prompt
-                if isinstance(actual_prompt, list):
-                    normalized_content = next((item["text"] for item in actual_prompt if item.get("type") == "text"), "")
+                normalized_content = prompt
+                if isinstance(prompt, list):
+                    normalized_content = next((item["text"] for item in prompt if item.get("type") == "text"), "")
                 
                 # Prevent duplicate messages in chat history
                 if not (self.chat_history and 
@@ -6727,7 +6730,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # any tool follow-ups) is recorded on the agent (F-08).
                     with self._llm_usage_sink(self.llm_instance):
                         for chunk in self.llm_instance.get_response_stream(
-                            prompt=actual_prompt,
+                            prompt=self._apply_prompt_templates(actual_prompt),
                             system_prompt=stream_system_prompt,
                             chat_history=self._history_before_turn(stream_history, normalized_content),
                             temperature=kwargs.get('temperature', 1.0),
@@ -6804,10 +6807,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     tool_param = tools
                 
                 # Build messages using the helper method
-                messages, original_prompt = self._build_messages(actual_prompt, kwargs.get('temperature', 1.0), 
+                model_prompt = self._apply_prompt_templates(actual_prompt)
+                messages, original_prompt = self._build_messages(model_prompt, kwargs.get('temperature', 1.0),
                                                                kwargs.get('output_json'), kwargs.get('output_pydantic'),
                                                                tools=tool_param,
                                                                memory_prefetch_context=memory_prefetch_context)
+                if model_prompt is not prompt:
+                    original_prompt = prompt
                 
                 messages = self._apply_context_to_native_messages(messages, tool_param)
 

@@ -6868,21 +6868,22 @@ Answer:"""
                 is_resume=session_id in started_sessions,
             )
             
-            # Get system prompt from agent configuration
             system_prompt = None
-            if hasattr(self, 'system_prompt') and self.system_prompt:
-                system_prompt = self.system_prompt
-            elif self.backstory or self.role or self.goal:
-                # Build system prompt from agent identity
-                parts = []
-                if self.backstory:
-                    parts.append(self.backstory)
-                if self.role:
-                    parts.append(f"Your Role: {self.role}")
-                if self.goal:
-                    parts.append(f"Your Goal: {self.goal}")
-                system_prompt = "\n".join(parts)
-            
+            if self.use_system_prompt:
+                if self.system_template:
+                    system_prompt = self._append_system_prompt_suffix(self.system_template)
+                elif getattr(self, "system_prompt", None):
+                    system_prompt = self.system_prompt
+                elif self.backstory or self.role or self.goal:
+                    parts = []
+                    if self.backstory:
+                        parts.append(self.backstory)
+                    if self.role:
+                        parts.append(f"Your Role: {self.role}")
+                    if self.goal:
+                        parts.append(f"Your Goal: {self.goal}")
+                    system_prompt = "\n".join(parts)
+
             # Extract images from attachments (if any)
             images = kwargs.get('attachments')
             if images:
@@ -6908,7 +6909,7 @@ Answer:"""
 
             # Execute CLI backend
             result = await backend.execute(
-                prompt=prompt,
+                prompt=self._apply_prompt_templates(prompt),
                 session=session_binding,
                 images=images,
                 system_prompt=system_prompt,
