@@ -8648,6 +8648,10 @@ class WebSocketGateway:
         # releasing the gateway lock. Never cancel the await on a writer thread.
         self._scheduled_delivery_stop.set()
         deadline = getattr(self, "_shutdown_deadline_at", None)
+        if deadline is None and self._watchdog is not None:
+            # A supervisor signal unwinds serve() without calling stop().
+            budget = (self._lifecycle_drain_timeout or 0) + self._resolve_shutdown_grace(None)
+            deadline = self._shutdown_deadline_at = time.monotonic() + budget
         timer = None
         if deadline is not None and self._scheduled_delivery_send is not None:
             # Leave a second for settlement and teardown. Only interrupt the

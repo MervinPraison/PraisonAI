@@ -1614,24 +1614,36 @@ class ScheduledAgentExecutor:
         self, delivery: "DeliveryTarget", text: str, authored_by: str = "agent",
         *, result: Optional[JobResult] = None,
     ) -> bool:
-        """Return confirmed delivery. A live handler takes precedence on every path."""
-        if self._deliver is not None:
-            kwargs = {}
-            if authored_by != "agent":
-                try:
-                    if "authored_by" in inspect.signature(self._deliver).parameters:
-                        kwargs["authored_by"] = authored_by
-                except (TypeError, ValueError):  # pragma: no cover - builtins
-                    pass
-            response = self._deliver(delivery, text, **kwargs)
-            if inspect.isawaitable(response):
-                response = await response
-            return response is not False
-        from ._standalone_sender import resolve_standalone_sender
+        """Return confirmed delivery, respecting any previous handoff on recovery."""
+        sender = self._deliver
+        kwargs = {}
+        if sender is None:
+            from ._standalone_sender import resolve_standalone_sender
 
-        channel = getattr(delivery, "channel", "")
-        sender = resolve_standalone_sender(channel)
-        if result is not None and channel:
+            # A saved routing token takes precedence over stale channel fields.
+            # Resolve it before selecting either a sender or a queue partition.
+            if result is not None and getattr(delivery, "deliver", ""):
+                from dataclasses import replace
+                from praisonaiagents.scheduler.models import DeliveryTarget
+
+                route = DeliveryTarget.parse(delivery.deliver)
+                if route and route.channel:
+                    delivery = replace(
+                        delivery, channel=route.channel, channel_id=route.channel_id,
+                        thread_id=route.thread_id or delivery.thread_id,
+                    )
+                elif route and route.deliver == "all":
+                    raise ValueError("Scheduled handoff requires a single destination")
+            sender = resolve_standalone_sender(getattr(delivery, "channel", ""))
+        elif authored_by != "agent":
+            try:
+                if "authored_by" in inspect.signature(sender).parameters:
+                    kwargs["authored_by"] = authored_by
+            except (TypeError, ValueError):  # pragma: no cover - builtins
+                pass
+
+        recovering = result is not None and getattr(result.job, "_retiring", 0) == 2
+        if result is not None and (recovering or (self._deliver is None and delivery.channel)):
             from ._delivery_handoff import ScheduledDeliveryHandoff
             from ..gateway.port_utils import resolve_state_dir
 
@@ -1639,13 +1651,16 @@ class ScheduledAgentExecutor:
             occurrence = getattr(job, "last_run_at", None)
             key = f"{job.id}:{occurrence!r}:result" if occurrence is not None else uuid.uuid4().hex
             handoff = ScheduledDeliveryHandoff(resolve_state_dir())
-            status = await asyncio.to_thread(
-                handoff.route_result, key, delivery, text, authored_by,
-                standalone=sender is not None,
-                fresh=occurrence is None or (
-                    getattr(job, "_run_counted", False) and getattr(job, "_retiring", 0) != 2
-                ),
-            )
+            if self._deliver is not None or not delivery.channel:
+                # A one-shot retried by the gateway may already have been queued
+                # by a standalone tick that died before recording the run.
+                status = await asyncio.to_thread(handoff.status, key)
+            else:
+                status = await asyncio.to_thread(
+                    handoff.route_result, key, delivery, text, authored_by,
+                    standalone=sender is not None,
+                    fresh=occurrence is None or (getattr(job, "_run_counted", False) and not recovering),
+                )
             if status is not None:
                 result.delivery_handoff_id = key
                 result.delivery_queued = status in ("pending", "claimed")
@@ -1655,8 +1670,8 @@ class ScheduledAgentExecutor:
                 "no live adapter and no standalone sender for channel "
                 f"{getattr(delivery, 'channel', '')!r}"
             )
-        response = sender(delivery, text)
-        if inspect.isawaitable(response):  # plugin senders may be sync (#6099)
+        response = sender(delivery, text, **kwargs)
+        if inspect.isawaitable(response):
             response = await response
         return response is not False
 

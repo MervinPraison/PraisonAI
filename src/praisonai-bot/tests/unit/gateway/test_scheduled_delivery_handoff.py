@@ -49,6 +49,16 @@ async def test_standalone_result_reaches_live_adapter(monkeypatch, state_dir):
     assert first.delivery_queued and not first.delivered
     assert (await run()).delivery_handoff_id == first.delivery_handoff_id
 
+    # The gateway may reclaim a one-shot that crashed after enqueue.
+    live = AsyncMock()
+    recovery = ScheduledAgentExecutor(runner=None, agent_resolver=lambda _: None, delivery_handler=live)
+    job._retiring = 2
+    recovered = JobResult(job=job)
+    await recovery._deliver_result(recovered, "scheduled text")
+    assert recovered.delivery_handoff_id == first.delivery_handoff_id
+    live.assert_not_called()
+    job._retiring = 0
+
     gateway = WebSocketGateway()
     adapter = Adapter()
     gateway._channel_bots["relay"] = adapter
@@ -62,6 +72,20 @@ async def test_standalone_result_reaches_live_adapter(monkeypatch, state_dir):
     assert second.delivery_handoff_id != first.delivery_handoff_id
     await gateway._drain_scheduled_deliveries(handoff)
     assert adapter.messages == [("room:123", "scheduled text", "thread")] * 2
+
+
+@pytest.mark.asyncio
+async def test_route_token_overrides_stale_destination(state_dir):
+    target = DeliveryTarget.from_dict({
+        "channel": "telegram", "channel_id": "old", "deliver": "relay:new:17",
+    })
+    result = JobResult(job=SimpleNamespace(id="report", delivery=target))
+    executor = ScheduledAgentExecutor(runner=None, agent_resolver=lambda _: None)
+    await executor._deliver_result(result, "report")
+    gateway = WebSocketGateway()
+    gateway._channel_bots["relay"] = adapter = Adapter()
+    await gateway._drain_scheduled_deliveries(ScheduledDeliveryHandoff(state_dir))
+    assert adapter.messages == [("new", "report", "17")]
 
 
 @pytest.mark.asyncio
@@ -398,7 +422,8 @@ async def test_inflight_claim_finishes_before_channel_teardown(monkeypatch, stat
 
 
 @pytest.mark.asyncio
-async def test_shutdown_deadline_interrupts_only_the_send(state_dir):
+@pytest.mark.parametrize("supervisor", [True, False])
+async def test_shutdown_deadline_interrupts_only_the_send(state_dir, supervisor):
     import time
 
     handoff = ScheduledDeliveryHandoff(state_dir)
@@ -414,7 +439,10 @@ async def test_shutdown_deadline_interrupts_only_the_send(state_dir):
     gateway._send_handoff = slow_send
     gateway._scheduled_delivery_task = asyncio.create_task(gateway._drain_scheduled_deliveries(handoff))
     await asyncio.wait_for(started.wait(), timeout=5)
-    gateway._shutdown_deadline_at = time.monotonic() + 1
+    if supervisor:
+        gateway._watchdog = SimpleNamespace(policy=SimpleNamespace(shutdown_grace_s=1))
+    else:
+        gateway._shutdown_deadline_at = time.monotonic() + 1
     await asyncio.wait_for(gateway._stop_scheduled_delivery_handoff(), timeout=2)
     assert handoff.status("slow") == "unknown"
     assert handoff.claim_next(("relay",)) is None
