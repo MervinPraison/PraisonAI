@@ -114,7 +114,11 @@ pub struct ToolCall {
 
 impl ToolCall {
     /// Create a new tool call
-    pub fn new(id: impl Into<String>, name: impl Into<String>, arguments: impl Into<String>) -> Self {
+    pub fn new(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        arguments: impl Into<String>,
+    ) -> Self {
         Self {
             id: id.into(),
             call_type: "function".to_string(),
@@ -182,7 +186,11 @@ pub(crate) fn shared_http_client() -> reqwest::Client {
 /// Python SDK (TypeScript reads `OPENAI_BASE_URL` only). A trailing `/` is
 /// removed so paths can be appended.
 pub(crate) fn resolve_base_url(explicit: Option<&str>) -> String {
-    let non_empty = |name: &str| std::env::var(name).ok().filter(|s| !s.trim().is_empty());
+    resolve_base_url_with(explicit, |name| std::env::var(name).ok())
+}
+
+fn resolve_base_url_with(explicit: Option<&str>, env: impl Fn(&str) -> Option<String>) -> String {
+    let non_empty = |name: &str| env(name).filter(|s| !s.trim().is_empty());
     base_url_from(
         explicit,
         non_empty("OPENAI_BASE_URL").or_else(|| non_empty("OPENAI_API_BASE")),
@@ -760,5 +768,33 @@ mod tests {
             DEFAULT_BASE_URL
         );
         assert_eq!(base_url_from(None, None), DEFAULT_BASE_URL);
+    }
+
+    #[test]
+    fn base_url_reads_env_names_in_order() {
+        let env = |vars: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                vars.iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        let both = env(&[
+            ("OPENAI_BASE_URL", "http://new/v1"),
+            ("OPENAI_API_BASE", "http://old/v1"),
+        ]);
+        assert_eq!(resolve_base_url_with(None, both), "http://new/v1");
+        let legacy = env(&[
+            ("OPENAI_BASE_URL", " "),
+            ("OPENAI_API_BASE", "http://old/v1/"),
+        ]);
+        assert_eq!(resolve_base_url_with(None, legacy), "http://old/v1");
+        let none = env(&[]);
+        assert_eq!(resolve_base_url_with(None, none), DEFAULT_BASE_URL);
+        let set = env(&[("OPENAI_BASE_URL", "http://new/v1")]);
+        assert_eq!(
+            resolve_base_url_with(Some("http://cfg/v1"), set),
+            "http://cfg/v1"
+        );
     }
 }
