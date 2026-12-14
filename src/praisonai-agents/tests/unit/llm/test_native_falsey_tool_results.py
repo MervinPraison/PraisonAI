@@ -12,6 +12,12 @@ import praisonaiagents.llm.openai_client as oc
 from praisonaiagents.llm.openai_client import OpenAIClient
 
 
+@pytest.fixture(autouse=True)
+def isolate_client_workspace(monkeypatch, tmp_path):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('mode', ['sync', 'async', 'stream'])
 @pytest.mark.parametrize('value', [0, False, [], {}, '', 1, None])
