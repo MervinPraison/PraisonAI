@@ -72,9 +72,20 @@ _POSIX = os.name == "posix"
 # Bound the delivered output so a chatty command cannot flood the channel or
 # disk. stdout is truncated to this many characters (with a marker) verbatim.
 _MAX_COMMAND_OUTPUT_CHARS = 8000
+# A stored notice and its incident can each include the provider error.
+_MAX_INCIDENT_ERROR_BYTES = 1000
 _fresh_delivery_claim: ContextVar[Optional[Tuple[Any, set[str]]]] = ContextVar(
     "_fresh_delivery_claim", default=None,
 )
+
+
+def _compact_incident_error(error: Optional[str]) -> Optional[str]:
+    if not error:
+        return error
+    encoded = error.encode("utf-8", errors="replace")
+    if len(encoded) <= _MAX_INCIDENT_ERROR_BYTES:
+        return error
+    return encoded[:_MAX_INCIDENT_ERROR_BYTES].decode("utf-8", errors="ignore") + "…"
 
 
 @dataclass
@@ -1564,7 +1575,7 @@ class ScheduledAgentExecutor:
             when = str(held_until)
         summary = (
             f"⏸️ Scheduled job '{getattr(job, 'name', job.id)}' held until "
-            f"{when} (provider rate-limited): {result.error or 'quota exceeded'}"
+            f"{when} (provider rate-limited): {_compact_incident_error(result.error) or 'quota exceeded'}"
         )
         try:
             outcome = await self._dispatch_delivery(
@@ -1865,7 +1876,7 @@ class ScheduledAgentExecutor:
         }
         record = _IncidentRecord(
             status=result.status,
-            error=result.error,
+            error=_compact_incident_error(result.error),
             job_id=getattr(job, "id", "") or "",
             job_name=getattr(job, "name", "") or "",
             timestamp=time.time(),
@@ -1949,7 +1960,8 @@ class ScheduledAgentExecutor:
 
     async def _reconcile_incident_handoff(self, job: "ScheduleJob") -> bool:
         """Return whether the scheduler may send another incident notice."""
-        pending = self._get_job_state(job).get("incident_handoff")
+        state = self._get_job_state(job)
+        pending = state.get("incident_handoff")
         if pending is None:
             return True
         from praisonaiagents.scheduler.models import DeliveryTarget
@@ -1967,6 +1979,9 @@ class ScheduledAgentExecutor:
                     handoff.enqueue, key, DeliveryTarget.from_dict(notice["target"]),
                     notice["text"], notice["authored_by"],
                 )
+            observations = state.get("incident_observations", [])
+            if outcome == "pending" and notice is not None and observations and observations[0]["key"] == key:
+                outcome = await self._send_deferred_standalone(handoff, key, notice["target"]["channel"])
         except Exception:
             logger.warning("Could not reconcile incident delivery for job '%s'", job.id, exc_info=True)
             return False
@@ -1975,7 +1990,51 @@ class ScheduledAgentExecutor:
         # A confirmed failure leaves the notice eligible for retry. An unknown
         # send may have landed, so consume it without a second send.
         transition = pending["transition"] if outcome in ("delivered", "unknown") else None
-        return self._commit_incident(job, transition, expected_handoff=key, outcome=outcome)
+        committed = self._commit_incident(job, transition, expected_handoff=key, outcome=outcome)
+        if outcome == "failed" and observations and observations[0]["key"] == key:
+            return False  # Wait for the next poll before attempting a deferred retry.
+        return committed
+
+    async def _send_deferred_standalone(self, handoff: Any, key: str, channel: str) -> str:
+        from ._standalone_sender import resolve_standalone_sender
+        from ..gateway.port_utils import state_lock
+
+        lock = state_lock(handoff.path.parent.parent).get_lock_info()
+        if await asyncio.to_thread(handoff.gateway_owns, lock, channel):
+            return "pending"
+        sender = resolve_standalone_sender(channel)
+        if sender is None:
+            return "pending"
+        claim = asyncio.create_task(asyncio.to_thread(handoff.claim_standalone, key))
+        try:
+            entry = await asyncio.shield(claim)
+        except asyncio.CancelledError:
+            joined = asyncio.gather(claim, return_exceptions=True)
+            while not joined.done():
+                try:
+                    await asyncio.shield(joined)
+                except asyncio.CancelledError:
+                    continue
+            entry = joined.result()[0]
+            if entry is not None and not isinstance(entry, BaseException):
+                await asyncio.to_thread(handoff.release_unattempted_claim, key)
+            raise
+        if entry is None:
+            return await asyncio.to_thread(handoff.status, key) or "pending"
+
+        async def send():
+            response = await asyncio.to_thread(sender, entry.target, entry.text)
+            return await response if inspect.isawaitable(response) else response
+
+        status = "unknown"
+        try:
+            delivered = await asyncio.wait_for(send(), timeout=30)
+            status = "delivered" if delivered is not False else "failed"
+        except Exception:
+            logger.warning("Standalone incident delivery %s ended without confirmation", key, exc_info=True)
+        finally:
+            await asyncio.shield(asyncio.to_thread(handoff.settle, key, status))
+        return status
 
     def _save_incident_observations(
         self, job: "ScheduleJob", prior: List[Dict[str, Any]], observations: List[Dict[str, Any]],
@@ -2008,7 +2067,8 @@ class ScheduledAgentExecutor:
     ) -> None:
         from praisonaiagents.scheduler.incidents import error_signature
 
-        observation = {"lane": lane, "error": result.error, "held_until": held_until}
+        error = _compact_incident_error(result.error)
+        observation = {"lane": lane, "error": error, "held_until": held_until}
         key = f"{job.id}:deferred:{uuid.uuid4().hex}"
         item = {**observation, "key": key}
         for _ in range(3):
@@ -2017,7 +2077,7 @@ class ScheduledAgentExecutor:
             if not observations and lane == "failure":
                 transition = state.get("incident_handoff", {}).get("transition") or {}
                 incident = transition.get("incident") or {}
-                if incident.get("state") == "alerted" and incident.get("signature") == error_signature(result.error or ""):
+                if incident.get("state") == "alerted" and incident.get("signature") == error_signature(error or ""):
                     return
             if lane != "failure" and observations and all(
                 observations[-1].get(field) == value for field, value in observation.items()
@@ -2067,7 +2127,8 @@ class ScheduledAgentExecutor:
             else:
                 await self._maybe_deliver_failure(job, previous, deferred_key=event["key"])
             if previous.delivery_queued:
-                return False  # Reconciliation owns the observation until settlement.
+                await self._reconcile_incident_handoff(job)
+                return False
             if previous.delivery_error and not previous.delivery_handoff_id:
                 return False
             if not self._save_incident_observations(job, observations, observations[1:]):
@@ -2178,7 +2239,7 @@ class ScheduledAgentExecutor:
                 return
         summary = (
             f"⚠️ Scheduled job '{getattr(job, 'name', job.id)}' failed: "
-            f"{result.error or 'unknown error'}"
+            f"{_compact_incident_error(result.error) or 'unknown error'}"
         )
         try:
             outcome = await self._dispatch_delivery(

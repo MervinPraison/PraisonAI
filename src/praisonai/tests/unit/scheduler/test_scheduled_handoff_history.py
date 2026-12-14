@@ -81,7 +81,8 @@ def test_config_history_preserves_other_writers_handoff(tmp_path):
 
 
 @pytest.mark.parametrize("held_until", [None, 10.0])
-def test_failed_run_records_queued_operational_notice(monkeypatch, tmp_path, held_until):
+@pytest.mark.parametrize("error", ["provider unavailable", "provider unavailable " + "x" * 20000])
+def test_failed_run_records_queued_operational_notice(monkeypatch, tmp_path, held_until, error):
     from praisonai.scheduler.run_policy import RunPolicy
 
     monkeypatch.chdir(tmp_path)
@@ -99,7 +100,7 @@ def test_failed_run_records_queued_operational_notice(monkeypatch, tmp_path, hel
         tools = []
 
         def chat(self, message):
-            raise RuntimeError("provider unavailable")
+            raise RuntimeError(error)
 
     executor = ScheduledAgentExecutor(
         ScheduleRunner(store), lambda _: Agent(), run_policy=RunPolicy(deliver_on_failure=True),
@@ -111,6 +112,9 @@ def test_failed_run_records_queued_operational_notice(monkeypatch, tmp_path, hel
     assert len(records) == 1
     assert records[0].status == "failed"
     assert records[0].delivery_handoff_id == result.delivery_handoff_id
+    notice = ScheduledDeliveryHandoff(tmp_path).claim_next(("relay",))
+    assert "provider unavailable" in notice.text
+    assert len(notice.text) < 1200
 
 
 @pytest.mark.asyncio
@@ -195,6 +199,7 @@ async def test_idle_tick_replays_recovery_for_paused_job(monkeypatch, tmp_path, 
     handoff.settle(recovered.key, first_outcome)
     assert await executor.tick_all() == []
     if first_outcome == "failed":
+        assert await executor.tick_all() == []
         retry = handoff.claim_next(("relay",))
         assert retry.key != recovered.key
         assert retry.text == recovered.text
@@ -324,3 +329,50 @@ async def test_deferred_failure_keeps_history_link_after_a_concurrent_append(mon
     handoff.settle("recovery", "delivered")
     assert await executor.tick_all() == []
     assert handoff.claim_next(("relay",)).key == record.delivery_handoff_id
+
+
+@pytest.mark.asyncio
+async def test_deferred_recovery_can_use_a_durable_standalone_claim(monkeypatch, tmp_path):
+    from praisonai.scheduler.run_policy import RunPolicy
+    from praisonai_bot.scheduler import _standalone_sender
+    from praisonai_bot.scheduler.executor import JobResult
+
+    monkeypatch.setattr(port_utils, "resolve_state_dir", lambda: tmp_path)
+    store = ConfigYamlScheduleStore(str(tmp_path / "config.yaml"))
+    job = ScheduleJob(
+        name="report", enabled=False, schedule=Schedule(kind="every", every_seconds=60),
+        delivery=DeliveryTarget(channel="relay", channel_id="room"),
+    )
+    store.add(job)
+    executor = ScheduledAgentExecutor(
+        ScheduleRunner(store), lambda _: None, run_policy=RunPolicy(deliver_on_failure=True),
+    )
+    await executor._maybe_deliver_failure(job, JobResult(job=job, status="failed", error="offline"))
+    handoff = ScheduledDeliveryHandoff(tmp_path)
+    failed = handoff.claim_next(("relay",))
+    await executor._maybe_deliver_recovery(job, JobResult(job=job))
+    handoff.settle(failed.key, "delivered")
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    sent = []
+
+    async def standalone(target, text):
+        started.set()
+        await release.wait()
+        sent.append((target.channel_id, text))
+
+    monkeypatch.setattr(_standalone_sender, "resolve_standalone_sender", lambda _: standalone)
+    tick = asyncio.create_task(executor.tick_all())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        staged = store.get_state(job.id)["incident_handoff"]["key"]
+        assert handoff.status(staged) == "claimed"
+        assert handoff.recover_claims() == 0  # A starting gateway respects the standalone claim.
+        assert handoff.claim_next(("relay",)) is None
+        assert handoff.claim_standalone(staged) is None
+    finally:
+        release.set()
+        assert await tick == []
+    assert handoff.status(staged) == "delivered"
+    assert sent == [("room", "✅ Scheduled job 'report' recovered.")]

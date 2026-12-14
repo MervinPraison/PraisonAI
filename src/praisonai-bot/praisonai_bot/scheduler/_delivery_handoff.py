@@ -2,7 +2,8 @@
 
 The gateway already owns an exclusive lock on its state directory. Only
 the gateway holding that lock may abandon a previous gateway's claims.
-A claim is committed before dispatch and is never made pending again.
+A claim is committed before dispatch. Only a known unattempted claim can
+return to pending.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 import sqlite3
+import time
 
 from praisonaiagents.scheduler.models import DeliveryTarget
 from praisonaiagents.utils.atomic_io import atomic_write_json
@@ -71,6 +73,11 @@ class ScheduledDeliveryHandoff:
                 CREATE INDEX IF NOT EXISTS handoff_pending ON handoff(channel)
                 WHERE status = 'pending'
             """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS standalone_claim (
+                    key TEXT PRIMARY KEY, expires_at REAL NOT NULL
+                )
+            """)
             yield conn
 
     def enqueue(self, key: str, target: DeliveryTarget, text: str, authored_by: str) -> str:
@@ -92,15 +99,24 @@ class ScheduledDeliveryHandoff:
         placeholders = ", ".join("?" for _ in keys)
         with self._db() as conn:
             return dict(conn.execute(
-                f"SELECT key, status FROM handoff WHERE key IN ({placeholders})", keys,
+                f"""
+                    SELECT h.key, CASE WHEN c.expires_at <= ? THEN 'unknown' ELSE h.status END
+                    FROM handoff h LEFT JOIN standalone_claim c ON c.key = h.key
+                    WHERE h.key IN ({placeholders})
+                """, (time.time(), *keys),
             ))
 
     def recover_claims(self) -> int:
+        now = time.time()
         with self._db() as conn:
-            return conn.execute("""
+            changed = conn.execute("""
                 UPDATE handoff SET status = 'unknown', target = NULL, text = NULL
-                WHERE status = 'claimed'
-            """).rowcount
+                WHERE status = 'claimed' AND key NOT IN (
+                    SELECT key FROM standalone_claim WHERE expires_at > ?
+                )
+            """, (now,)).rowcount
+            conn.execute("DELETE FROM standalone_claim WHERE expires_at <= ?", (now,))
+            return changed
 
     def claim_next(self, channels: tuple[str, ...]) -> ScheduledDelivery | None:
         if not channels:
@@ -113,13 +129,32 @@ class ScheduledDeliveryHandoff:
                 WHERE status = 'pending' AND channel IN ({placeholders})
                 ORDER BY rowid LIMIT 1
             """, channels).fetchone()
-            if row is None:
-                return None
-            key, target, text, authored_by = row
-            delivery = ScheduledDelivery(
-                key, DeliveryTarget.from_dict(json.loads(target)), text, authored_by,
-            )
-            conn.execute("UPDATE handoff SET status = 'claimed' WHERE key = ?", (key,))
+            return self._claim(conn, row)
+
+    def claim_standalone(self, key: str) -> ScheduledDelivery | None:
+        with self._db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("""
+                SELECT key, target, text, authored_by FROM handoff
+                WHERE status = 'pending' AND key = ?
+            """, (key,)).fetchone()
+            delivery = self._claim(conn, row)
+            if delivery is not None:
+                conn.execute(
+                    "INSERT INTO standalone_claim (key, expires_at) VALUES (?, ?)",
+                    (key, time.time() + 60),
+                )
+            return delivery
+
+    @staticmethod
+    def _claim(conn, row) -> ScheduledDelivery | None:
+        if row is None:
+            return None
+        key, target, text, authored_by = row
+        delivery = ScheduledDelivery(
+            key, DeliveryTarget.from_dict(json.loads(target)), text, authored_by,
+        )
+        conn.execute("UPDATE handoff SET status = 'claimed' WHERE key = ?", (key,))
         return delivery
 
     def release_unattempted_claim(self, key: str) -> None:
@@ -128,6 +163,7 @@ class ScheduledDeliveryHandoff:
                 "UPDATE handoff SET status = 'pending' WHERE key = ? AND status = 'claimed'",
                 (key,),
             )
+            conn.execute("DELETE FROM standalone_claim WHERE key = ?", (key,))
 
     def settle(self, key: str, status: str) -> None:
         with self._db() as conn:
@@ -135,3 +171,4 @@ class ScheduledDeliveryHandoff:
                 UPDATE handoff SET status = ?, target = NULL, text = NULL
                 WHERE key = ? AND status = 'claimed'
             """, (status, key))
+            conn.execute("DELETE FROM standalone_claim WHERE key = ?", (key,))
