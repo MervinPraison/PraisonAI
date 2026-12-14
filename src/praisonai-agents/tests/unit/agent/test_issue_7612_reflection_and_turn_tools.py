@@ -140,3 +140,23 @@ def test_per_turn_callable_schema_matches_executed_callable():
     schema = create.call_args_list[0].kwargs["tools"][0]["function"]
     assert list(schema["parameters"]["properties"]) == ["symbol"]
     assert calls == ["test"]
+
+
+def test_sync_reflection_budget_exhaustion_rolls_back_turn(monkeypatch):
+    from praisonaiagents import BudgetExceededError
+
+    agent = _reflecting_agent()
+    agent._max_budget = 0.001
+    agent._on_budget_exceeded = "stop"
+    monkeypatch.setattr(agent, "_calculate_llm_cost", lambda *args, **kwargs: 0.01)
+    parse_mock = MagicMock(return_value=_parse_response())
+    client = OpenAIClient(api_key="test", base_url="http://localhost:1/v1")
+    client._sync_client = MagicMock()
+    client._sync_client.beta.chat.completions.parse = parse_mock
+    agent._Agent__openai_client = client
+    agent._chat_completion = MagicMock(return_value=_completion())
+
+    with pytest.raises(BudgetExceededError):
+        agent.chat("hello", stream=False)
+    parse_mock.assert_called_once()
+    assert not agent.chat_history

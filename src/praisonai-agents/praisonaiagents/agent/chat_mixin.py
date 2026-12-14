@@ -5138,6 +5138,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             continue  # Continue the loop for more reflections
 
                         except BudgetExceededError:
+                            self._rollback_chat_history_to(chat_history_length)
                             raise
                         except Exception as e:
                                 _get_display_functions()['display_error'](f"Error in parsing self-reflection json {e}. Retrying", console=self.console)
