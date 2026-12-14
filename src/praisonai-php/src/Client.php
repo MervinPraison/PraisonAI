@@ -19,6 +19,9 @@ final class Client
     /** @param array<string,mixed> $options Additional JobSubmitRequest fields. */
     public function submit(string $prompt, array $options = [], ?string $idempotencyKey = null): array
     {
+        foreach (['config', 'recipe_config'] as $field) {
+            if (isset($options[$field]) && $options[$field] === []) { $options[$field] = (object) []; }
+        }
         return $this->request('POST', '/api/v1/runs', ['prompt' => $prompt] + $options, $idempotencyKey);
     }
 
