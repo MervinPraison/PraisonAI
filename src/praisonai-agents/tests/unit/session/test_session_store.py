@@ -1037,6 +1037,19 @@ class TestSessionArchive:
 class TestRetentionPolicy:
     """Tests for the non-destructive retention policy (Issue #2709)."""
 
+    def test_default_rollup_is_bounded_and_retains_recent_archive_content(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = DefaultSessionStore(session_dir=tmpdir)
+            for i in range(220):
+                store.add_user_message("s", f"archived marker {i} " + "x" * 300)
+            reloaded = DefaultSessionStore(session_dir=tmpdir)
+            session = reloaded.get_session("s")
+            summary = reloaded.get_chat_history("s")[0]["content"]
+            assert len(summary) < 3000
+            assert "archived marker 119" in summary
+            assert session.messages[0].metadata["compacted_count"] == 120
+            assert len(session.archived_messages) == 120
+
     def test_compact_is_default_and_non_destructive(self):
         """Default retention summarises + archives overflow instead of dropping it."""
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1713,7 +1726,7 @@ class TestCompactedHistoryRecall:
         # A low-salience specific detail set up early, then buried by
         # compaction so it lives only in archived_messages.
         store.add_user_message("s", "the deploy token is XZ99-SECRETVALUE")
-        for i in range(12):
+        for i in range(16):
             store.add_user_message("s", f"later chatter turn {i}")
         session = store.get_session("s")
         active = " ".join(m.content for m in session.messages)

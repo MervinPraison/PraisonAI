@@ -836,46 +836,25 @@ class DefaultSessionStore:
     def _summarise_overflow(
         new_turns: List["SessionMessage"],
         prior_summary: Optional["SessionMessage"] = None,
+        archived_messages: Optional[List["SessionMessage"]] = None,
     ) -> "SessionMessage":
         """Roll up newly overflowed turns into one synthetic summary message.
 
-        Reuses the dependency-free deterministic summary shape from
-        ``context.compressor.ContextCompressor._create_fallback_summary`` so a
-        resumed session retains the *gist* of dropped-from-window turns without
-        any LLM call, network, or optional dependency (Issue #2709).
-
-        ``prior_summary`` (when present) is carried forward so repeated rollups
-        don't collapse to "2 messages": its text is prepended and its
-        ``compacted_count`` accumulates the true number of archived turns.
+        Keep bounded excerpts of the most recent archived turns. The full raw
+        history remains in the archive, and the count survives repeated rollups.
         """
-        payload = [
-            {"role": m.role, "content": m.content, "name": m.metadata.get("name")}
-            for m in new_turns
-        ]
-        try:
-            from ..context.compressor import ContextCompressor
-            summary_text = ContextCompressor(
-                enable_session_tracking=False
-            )._create_fallback_summary(payload)
-        except Exception:  # pragma: no cover - summariser must never break persistence
-            summary_text = f"Previous conversation: {len(new_turns)} messages compacted."
-
-        prior_count = 0
-        if prior_summary is not None:
-            prior_count = int(prior_summary.metadata.get("compacted_count", 0) or 0)
-            prior_text = prior_summary.content
-            # Strip our own "[Session Summary]\n" prefix before carrying forward.
-            prefix = "[Session Summary]\n"
-            if prior_text.startswith(prefix):
-                prior_text = prior_text[len(prefix):]
-            summary_text = f"{prior_text}\n---\n{summary_text}"
+        prior_count = int(prior_summary.metadata.get("compacted_count", 0) or 0) if prior_summary else 0
+        count = prior_count + len(new_turns)
+        turns = archived_messages if archived_messages is not None else new_turns
+        excerpts = [f"{m.role}: {m.content[:200]}" for m in turns[-10:]]
+        summary_text = f"Previous conversation: {count} messages archived.\nRecent excerpts:\n" + "\n".join(excerpts)
 
         return SessionMessage(
             role="system",
             content=f"[Session Summary]\n{summary_text}",
             metadata={
                 "compaction": True,
-                "compacted_count": prior_count + len(new_turns),
+                "compacted_count": count,
             },
         )
 
@@ -945,7 +924,7 @@ class DefaultSessionStore:
                 session.session_id,
                 len(session.archived_messages),
             )
-        summary = self._summarise_overflow(to_archive, prior_summary=prior_summary)
+        summary = self._summarise_overflow(to_archive, prior_summary=prior_summary, archived_messages=session.archived_messages)
         new_messages = [summary, *recent]
         self._shift_checkpoint_anchor(
             session, len(session.messages) - len(new_messages)
