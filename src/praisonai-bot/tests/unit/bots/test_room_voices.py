@@ -402,3 +402,15 @@ def test_stuck_cross_loop_post_times_out_and_keeps_the_turn(monkeypatch):
     finally:
         gateway_loop.call_soon_threadsafe(gateway_loop.stop)
         thread.join(2)
+
+
+def test_real_router_reads_the_voice_topic_segment():
+    from praisonai_bot.bots.delivery import DeliveryRouter
+
+    class _BotOS:
+        def get_bot(self, name):
+            return object() if name == "tg_lead" else None
+
+    router = DeliveryRouter(_BotOS())
+    assert router.resolve("tg_lead:-100123:77") == ("tg_lead", "-100123", "77")
+    assert router.resolve("tg_lead:-100123") == ("tg_lead", "-100123", None)

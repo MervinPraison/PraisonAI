@@ -25,7 +25,7 @@ agents:
       is done, reply with a short summary of what was finished and what still
       needs a human decision.
     model: gpt-4o-mini
-    max_budget: 0.50        # USD; stops this member once spent (resets on restart)
+    max_budget: 0.50        # USD per copy of this member (its room and channel copies each count), resets on restart
     max_execution_time: 120 # seconds per turn
   researcher:
     instructions: "Find the facts the lead asks for. Cite a source for each one."
