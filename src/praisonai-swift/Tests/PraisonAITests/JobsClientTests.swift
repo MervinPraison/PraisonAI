@@ -30,6 +30,13 @@ final class JobsClientTests: XCTestCase {
         XCTAssertEqual(response.retryAfter, "2")
     }
 
+    func testStubReadsStreamedRequestBody() throws {
+        let expected = Data(repeating: 42, count: 5000)
+        var request = URLRequest(url: try XCTUnwrap(URL(string: "https://jobs.invalid")))
+        request.httpBodyStream = InputStream(data: expected)
+        XCTAssertEqual(try JobsStub.bodyData(from: request), expected)
+    }
+
     func testListEncodesFiltersAndPagination() async throws {
         let page = try await makeClient().list(
             status: .running, sessionId: "a+b & café", page: 2, pageSize: 5
@@ -94,6 +101,21 @@ private final class JobsStub: URLProtocol, @unchecked Sendable {
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func stopLoading() {}
 
+    static func bodyData(from request: URLRequest) throws -> Data {
+        if let body = request.httpBody { return body }
+        guard let stream = request.httpBodyStream else { return Data() }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            if count < 0 { throw stream.streamError ?? URLError(.cannotDecodeContentData) }
+            if count == 0 { return data }
+            data.append(buffer, count: count)
+        }
+    }
+
     override func startLoading() {
         guard let url = request.url,
               let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
@@ -107,7 +129,13 @@ private final class JobsStub: URLProtocol, @unchecked Sendable {
         let path = components.percentEncodedPath
         switch (request.httpMethod ?? "", path) {
         case ("POST", Self.path):
-            let data = request.httpBody ?? Data()
+            let data: Data
+            do {
+                data = try Self.bodyData(from: request)
+            } catch {
+                client?.urlProtocol(self, didFailWithError: error)
+                return
+            }
             let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
             XCTAssertEqual(request.value(forHTTPHeaderField: "Idempotency-Key"), "header-key")
             XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), "application/json")
