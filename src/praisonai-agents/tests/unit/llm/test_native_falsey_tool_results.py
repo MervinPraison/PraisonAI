@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
-from pydantic import BaseModel, field_serializer
+from pydantic import BaseModel, field_serializer, model_serializer
 
 import praisonaiagents.llm.openai_client as oc
 from praisonaiagents.llm.openai_client import OpenAIClient
@@ -156,6 +156,32 @@ async def test_media_serializer_receives_original_bytes(monkeypatch, mode, when)
     report = Report(status='ok', content=[{'type': 'image', 'data': b'abc'},
                                           {'type': 'image', 'data': b'\xff\x00'}])
     messages = await assert_tool_result(monkeypatch, mode, report, '{"status": "OK"}')
+    images = [p['image_url']['url'] for m in messages if isinstance(m['content'], list)
+              for p in m['content'] if p['type'] == 'image_url']
+    assert images == ['data:image/png;base64,/wA=', 'data:image/png;base64,YWJj']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['async', 'stream'])
+@pytest.mark.parametrize('kind', ['plain', 'wrap'])
+async def test_model_serializer_media(monkeypatch, mode, kind):
+    class Report(BaseModel):
+        content: list
+
+        @model_serializer(when_used='json')
+        def render(self):
+            return {'status': 'ok', 'content': self.content[::-1]}
+
+    class Wrapped(BaseModel):
+        content: list
+
+        @model_serializer(mode='wrap')
+        def render(self, handler):
+            return {**handler(self), 'status': 'ok', 'content': self.content[::-1]}
+
+    report = (Report if kind == 'plain' else Wrapped)(content=[
+        {'type': 'image', 'data': b'abc'}, {'type': 'image', 'data': b'\xff\x00'}])
+    messages = await assert_tool_result(monkeypatch, mode, report, json.dumps({'status': 'ok'}))
     images = [p['image_url']['url'] for m in messages if isinstance(m['content'], list)
               for p in m['content'] if p['type'] == 'image_url']
     assert images == ['data:image/png;base64,/wA=', 'data:image/png;base64,YWJj']

@@ -182,12 +182,22 @@ def _dump_media_model(value: BaseModel) -> Any:
             return [_json_media_part(part) for part in parts]
         return parts
 
-    # Adapt only the content field on a derived schema. Keep the original
-    # model's JSON codec for text, metadata and all other fields.
+    # Adapt content before JSON encoding, including when a model serializer
+    # supplies its own result instead of delegating to the field serializer.
     class MediaResult(type(value)):
         @classmethod
         def __get_pydantic_core_schema__(cls, source, handler):
             schema = handler(source)
+            model_serializer = schema.get("serialization", {})
+            render_model = model_serializer.get("function")
+            if render_model is not None:
+                def serialize_model(*args):
+                    result = render_model(*args)
+                    if isinstance(result, dict) and isinstance(result.get("content"), list):
+                        return {**result, "content": encode_images(result["content"])}
+                    return result
+
+                schema["serialization"] = {**model_serializer, "function": serialize_model}
             model = schema["schema"]
             while "schema" in model and model["type"] != "model-fields":
                 model = model["schema"]
