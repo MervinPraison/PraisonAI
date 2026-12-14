@@ -944,7 +944,7 @@ cargo publish -p praisonai-cli
 
 ### 11.3 Version Bumping
 
-The version lives once, in `[workspace.package]` of the workspace `Cargo.toml` (currently `0.2.0`); the three crates use `version.workspace = true`. When releasing, bump it there and update the version of the `praisonai` and `praisonai-derive` dependencies wherever a crate names them.
+The version lives once, in `[workspace.package]` of the workspace `Cargo.toml`; the three crates use `version.workspace = true`. When releasing, bump it there and update the version of the `praisonai` and `praisonai-derive` dependencies wherever a crate names them.
 
 ---
 
