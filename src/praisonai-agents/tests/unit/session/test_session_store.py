@@ -1091,6 +1091,42 @@ class TestRetentionPolicy:
         ]
         assert session.messages[-1].content == "fresh 4"
 
+    def test_history_readers_handle_null_metadata(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+        monkeypatch.chdir(tmp_path)
+        session_dir = str(tmp_path)
+        store = DefaultSessionStore(session_dir=session_dir)
+        assert store.set_chat_history("s", [
+            {"role": "user", "content": "hello", "metadata": None}
+        ])
+
+        reloaded = DefaultSessionStore(session_dir=session_dir)
+        expected = [{"role": "user", "content": "hello"}]
+        assert reloaded.get_chat_history("s") == expected
+        assert reloaded.get_working_history("s") == expected
+
+    @pytest.mark.parametrize("max_messages", [0, None])
+    def test_compact_working_history_preserves_unlimited_store_limit(
+        self, tmp_path, monkeypatch, max_messages
+    ):
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+        monkeypatch.chdir(tmp_path)
+        options = {
+            "session_dir": str(tmp_path),
+            "max_messages": max_messages,
+            "active_window": 2,
+            "retention": RETENTION_COMPACT,
+        }
+        store = DefaultSessionStore(**options)
+        for content in ("archived detail", "still active", "newest"):
+            assert store.add_user_message("s", content)
+
+        reloaded = DefaultSessionStore(**options)
+        history = reloaded.get_working_history("s")
+        assert len(history) == 3
+        assert "archived detail" in history[0]["content"]
+        assert [row["content"] for row in history[1:]] == ["still active", "newest"]
+
     def test_compact_is_default_and_non_destructive(self):
         """Default retention summarises + archives overflow instead of dropping it."""
         with tempfile.TemporaryDirectory() as tmpdir:
