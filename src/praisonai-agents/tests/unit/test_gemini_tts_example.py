@@ -5,7 +5,6 @@ import io
 import runpy
 import wave
 from contextlib import ExitStack
-from importlib.metadata import version
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -25,19 +24,9 @@ def _wav(samples):
     return buffer.getvalue()
 
 
-def _litellm_version():
-    parts = []
-    for part in version("litellm").split(".")[:3]:
-        digits = "".join(ch for ch in part if ch.isdigit())
-        parts.append(int(digits or 0))
-    return tuple(parts)
-
-
 @pytest.mark.parametrize("provider_audio", [_SAMPLES, _wav(_SAMPLES)], ids=["raw_pcm", "wav"])
 def test_gemini_example_writes_single_valid_wav(monkeypatch, tmp_path, provider_audio):
     litellm = pytest.importorskip("litellm")
-    if _litellm_version() < (1, 113, 3):
-        pytest.skip("Gemini WAV output is verified on litellm>=1.113.3")
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     monkeypatch.setenv("GEMINI_API_KEY", "sk-test")

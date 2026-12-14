@@ -1,9 +1,18 @@
 # praisonai: skip=true
-# Tested with litellm 1.113.3 and 1.113.4. Older releases can add a second
-# WAV header when Gemini already returns WAV bytes.
+import wave
+from pathlib import Path
+
 from praisonaiagents import AudioAgent
 
 agent = AudioAgent(llm="gemini/gemini-3.8-flash-tts")
-# Request "wav" so the saved file has a WAV header. With "pcm", LiteLLM
-# returns raw 16-bit, 24 kHz mono samples; save those to a ".pcm" file instead.
-agent.say("Hello world!", output="hello.wav", voice="Leda", response_format="wav")
+response = agent.speech("Hello world!", voice="Leda", response_format="pcm")
+audio = response.read()
+output = Path("hello.wav")
+
+# LiteLLM can return a WAV container or raw 16-bit, 24 kHz mono PCM.
+if audio[:4] == b"RIFF" and audio[8:12] == b"WAVE":
+    output.write_bytes(audio)
+else:
+    with wave.open(str(output), "wb") as wav:
+        wav.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
+        wav.writeframes(audio)
