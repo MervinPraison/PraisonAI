@@ -266,6 +266,56 @@ def _task_has_custom_handler(task):
     )
 
 
+def _reparse_structured_output(agents_instance, task, task_id, task_output, raw_text):
+    """Populate json_dict / pydantic on task_output from raw_text according to task schema.
+
+    Returns:
+        tuple: (json_parse_error, pydantic_parse_error)
+    """
+    cleaned = raw_text
+    if task.output_json or task.output_pydantic:
+        try:
+            cleaned = agents_instance.clean_json_output(raw_text)
+        except Exception as e:
+            logger.warning(f"Warning: Could not clean output of task {task_id}: {e}")
+
+    json_parse_error = None
+    pydantic_parse_error = None
+
+    if task.output_json:
+        try:
+            parsed = json.loads(cleaned)
+            # Enforce the schema when output_json is a Pydantic model.
+            if hasattr(task.output_json, "model_validate"):
+                parsed = task.output_json.model_validate(parsed).model_dump(mode="json")
+            task_output.json_dict = parsed
+            task_output.output_format = "JSON"
+        except Exception as e:
+            json_parse_error = e
+            logger.warning(f"Warning: Could not parse output of task {task_id} as JSON: {e}")
+            logger.debug(f"Output that failed JSON parsing: {raw_text}")
+
+    if task.output_pydantic:
+        try:
+            parsed = json.loads(cleaned)
+            if hasattr(task.output_pydantic, "model_validate"):
+                pyd_obj = task.output_pydantic.model_validate(parsed)
+            else:
+                pyd_obj = task.output_pydantic(**parsed)
+            task_output.pydantic = pyd_obj
+            task_output.output_format = "Pydantic"
+        except Exception as e:
+            pydantic_parse_error = e
+            schema_name = getattr(task.output_pydantic, "__name__", str(task.output_pydantic))
+            logger.warning(
+                f"Warning: Could not parse output of task {task_id} as Pydantic Model "
+                f"({schema_name}): {e}"
+            )
+            logger.debug(f"Output that failed Pydantic parsing: {raw_text}")
+
+    return json_parse_error, pydantic_parse_error
+
+
 def _finalize_task_handler_result(agents_instance, task, result):
     """Build the TaskOutput/TaskResult from a handler's return value.
 
@@ -635,46 +685,9 @@ def _process_task_result(agents_instance, context, agent_output):
             if token_metrics:
                 task_output.token_metrics = token_metrics
 
-        cleaned = agent_output
-        if task.output_json or task.output_pydantic:
-            try:
-                cleaned = agents_instance.clean_json_output(agent_output)
-            except Exception as e:
-                logger.warning(f"Warning: Could not clean output of task {task_id}: {e}")
-
-        json_parse_error = None
-        pydantic_parse_error = None
-
-        if task.output_json:
-            try:
-                parsed = json.loads(cleaned)
-                # Enforce the schema when output_json is a Pydantic model.
-                if hasattr(task.output_json, "model_validate"):
-                    parsed = task.output_json.model_validate(parsed).model_dump(mode="json")
-                task_output.json_dict = parsed
-                task_output.output_format = "JSON"
-            except Exception as e:
-                json_parse_error = e
-                logger.warning(f"Warning: Could not parse output of task {task_id} as JSON: {e}")
-                logger.debug(f"Output that failed JSON parsing: {agent_output}")
-
-        if task.output_pydantic:
-            try:
-                parsed = json.loads(cleaned)
-                if hasattr(task.output_pydantic, "model_validate"):
-                    pyd_obj = task.output_pydantic.model_validate(parsed)
-                else:
-                    pyd_obj = task.output_pydantic(**parsed)
-                task_output.pydantic = pyd_obj
-                task_output.output_format = "Pydantic"
-            except Exception as e:
-                pydantic_parse_error = e
-                schema_name = getattr(task.output_pydantic, "__name__", str(task.output_pydantic))
-                logger.warning(
-                    f"Warning: Could not parse output of task {task_id} as Pydantic Model "
-                    f"({schema_name}): {e}"
-                )
-                logger.debug(f"Output that failed Pydantic parsing: {agent_output}")
+        json_parse_error, pydantic_parse_error = _reparse_structured_output(
+            agents_instance, task, task_id, task_output, agent_output
+        )
 
         task.result = task_output
 
@@ -1733,47 +1746,6 @@ class AgentTeam(SpawnAnnounceProtocol):
             
         try:
             guardrail_result = task._process_guardrail(task_output)
-            if not guardrail_result.success:
-                if task.retry_count >= _task_retry_limit(self, task):
-                    task.status = "failed"
-                    raise Exception(
-                        f"Task failed guardrail validation after {_task_retry_limit(self, task)} retries. "
-                        f"Last error: {guardrail_result.error}"
-                    )
-                
-                task.retry_count += 1
-                task.status = "in progress"  # Keep task in progress for retry
-                # Carry the reason into the re-run. Without this the whole-task
-                # retry re-asks the identical prompt and the model has no way to
-                # know what was wrong; Process._build_task_context turns this
-                # dict into "Previous attempt failed validation with reason: ...".
-                task.validation_feedback = {
-                    'validation_response': guardrail_result.error,
-                    'validated_task': task.name or task.description,
-                    'rejected_output': getattr(task_output, 'raw', str(task_output)),
-                }
-                logger.warning(f"Task {task_id}: Guardrail validation failed (retry {task.retry_count}/{_task_retry_limit(self, task)}): {guardrail_result.error}")
-                return task_output, True  # Signal retry needed
-            
-            # If guardrail passed and returned a modified result
-            if guardrail_result.result is not None:
-                if isinstance(guardrail_result.result, str):
-                    # Update the task output with the modified result
-                    task_output.raw = guardrail_result.result
-                    # Clear structured fields to avoid stale cache
-                    if hasattr(task_output, 'json_dict'):
-                        task_output.json_dict = None
-                    if hasattr(task_output, 'pydantic'):
-                        task_output.pydantic = None
-                    task.result = task_output
-                elif hasattr(guardrail_result.result, 'raw'):
-                    # Replace with the new task output
-                    task_output = guardrail_result.result
-                    task.result = task_output
-            
-            logger.info(f"Task {task_id}: Guardrail validation passed")
-            return task_output, False  # No retry needed
-            
         except Exception as e:
             logger.error(f"Task {task_id}: Error in guardrail processing: {e}")
             # Handle guardrail failure with retry logic
@@ -1787,6 +1759,48 @@ class AgentTeam(SpawnAnnounceProtocol):
             task.status = "in progress"
             logger.warning(f"Task {task_id}: Guardrail processing error (retry {task.retry_count}/{_task_retry_limit(self, task)}): {e}")
             return task_output, True  # Signal retry needed
+
+        if not guardrail_result.success:
+            if task.retry_count >= _task_retry_limit(self, task):
+                task.status = "failed"
+                raise Exception(
+                    f"Task failed guardrail validation after {_task_retry_limit(self, task)} retries. "
+                    f"Last error: {guardrail_result.error}"
+                )
+            
+            task.retry_count += 1
+            task.status = "in progress"  # Keep task in progress for retry
+            # Carry the reason into the re-run. Without this the whole-task
+            # retry re-asks the identical prompt and the model has no way to
+            # know what was wrong; Process._build_task_context turns this
+            # dict into "Previous attempt failed validation with reason: ...".
+            task.validation_feedback = {
+                'validation_response': guardrail_result.error,
+                'validated_task': task.name or task.description,
+                'rejected_output': getattr(task_output, 'raw', str(task_output)),
+            }
+            logger.warning(f"Task {task_id}: Guardrail validation failed (retry {task.retry_count}/{_task_retry_limit(self, task)}): {guardrail_result.error}")
+            return task_output, True  # Signal retry needed
+        
+        # If guardrail passed and returned a modified result
+        if guardrail_result.result is not None:
+            if isinstance(guardrail_result.result, str):
+                if guardrail_result.result != task_output.raw:
+                    # Update the task output with the modified result and re-parse structured fields
+                    task_output.raw = guardrail_result.result
+                    if hasattr(task_output, 'json_dict'):
+                        task_output.json_dict = None
+                    if hasattr(task_output, 'pydantic'):
+                        task_output.pydantic = None
+                    _reparse_structured_output(self, task, task_id, task_output, guardrail_result.result)
+                task.result = task_output
+            elif hasattr(guardrail_result.result, 'raw'):
+                # Replace with the new task output
+                task_output = guardrail_result.result
+                task.result = task_output
+        
+        logger.info(f"Task {task_id}: Guardrail validation passed")
+        return task_output, False  # No retry needed
 
     async def _aapply_task_guardrail(self, task, task_id, task_output):
         """Async wrapper for _apply_task_guardrail.
@@ -1928,9 +1942,10 @@ class AgentTeam(SpawnAnnounceProtocol):
             _record_skipped_task(self, task)
             return "skipped"
 
-        # A zero-retry task still gets its initial attempt.
+        # Initial attempt plus task_max retries so _apply_task_guardrail's
+        # exhausted-retry raise is reachable for every max_retries >= 0.
         task_max = _task_retry_limit(self, task)
-        attempt_limit = 1 if task_max == 0 else task_max
+        attempt_limit = task_max + 1
         retries = 0
         while task.status != "completed" and retries < attempt_limit:
             logger.debug(f"Attempt {retries+1} for task {task_id}")
@@ -2486,9 +2501,11 @@ class AgentTeam(SpawnAnnounceProtocol):
                 task_ids = list(result_tasks.keys())
                 last_task_id = task_ids[-1] if task_ids else None
             if last_task_id is not None:
-                last_result = self.get_task_result(last_task_id, result_tasks)
-                if last_result:
-                    return last_result.raw
+                last_task = result_tasks.get(last_task_id)
+                if getattr(last_task, "status", None) != "failed":
+                    last_result = self.get_task_result(last_task_id, result_tasks)
+                    if last_result:
+                        return last_result.raw
                     
         # Return full results dict if return_dict is True or if no final result was found
         return results
@@ -2580,9 +2597,10 @@ class AgentTeam(SpawnAnnounceProtocol):
             _record_skipped_task(self, task)
             return "skipped"
 
-        # A zero-retry task still gets its initial attempt.
+        # Initial attempt plus task_max retries so _apply_task_guardrail's
+        # exhausted-retry raise is reachable for every max_retries >= 0.
         task_max = _task_retry_limit(self, task)
-        attempt_limit = 1 if task_max == 0 else task_max
+        attempt_limit = task_max + 1
         retries = 0
         while task.status != "completed" and retries < attempt_limit:
             logger.debug(f"Attempt {retries+1} for task {task_id}")
@@ -3019,9 +3037,11 @@ class AgentTeam(SpawnAnnounceProtocol):
                 task_ids = list(result_tasks.keys())
                 last_task_id = task_ids[-1] if task_ids else None
             if last_task_id is not None:
-                last_result = self.get_task_result(last_task_id, result_tasks)
-                if last_result:
-                    return last_result.raw
+                last_task = result_tasks.get(last_task_id)
+                if getattr(last_task, "status", None) != "failed":
+                    last_result = self.get_task_result(last_task_id, result_tasks)
+                    if last_result:
+                        return last_result.raw
                     
         return results
 

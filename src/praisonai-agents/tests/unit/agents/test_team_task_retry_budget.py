@@ -21,7 +21,7 @@ def isolate_team_state(monkeypatch, tmp_path):
 @pytest.mark.parametrize("entry", ["start", "astart"])
 @pytest.mark.parametrize(
     ("max_retries", "accepts", "attempts", "expected_delays"),
-    [(0, True, 1, []), (0, False, 1, []), (2, False, 2, [3])],
+    [(0, True, 1, []), (0, False, 1, []), (2, False, 3, [3, 6])],
 )
 def test_team_attempt_limit(
     monkeypatch, entry, max_retries, accepts, attempts, expected_delays,
