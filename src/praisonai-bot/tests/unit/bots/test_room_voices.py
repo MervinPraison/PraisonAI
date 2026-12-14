@@ -111,7 +111,7 @@ class Broken(Member):
         return Broken(self.name)
 
 
-def test_a_later_failure_keeps_posted_turns_in_history():
+def test_a_later_failure_keeps_posted_turns_and_tells_the_group():
     sent = []
     members = {"lead": Member("lead", mention="writer"), "writer": Broken("writer")}
     room = GatewayRoom(
@@ -119,7 +119,27 @@ def test_a_later_failure_keeps_posted_turns_in_history():
         members, voices=BOTH, voice_sender=_sender(sent),
     )
     out, delivered = asyncio.run(_run(room))
-    assert delivered and sent == [("tg_lead", "42", "", "lead here @writer")]
+    assert not delivered and "stopped early" in out and "lead here" not in out
+    assert sent == [("tg_lead", "42", "", "lead here @writer")]
+    assert room.chat_history[-1]["content"] == "lead: lead here @writer"
+
+
+def test_a_cancel_after_a_post_keeps_the_posted_turn():
+    class Cancelled(Member):
+        def chat(self, prompt, **_):
+            raise InterruptedError("stopped by user")
+
+        def clone_for_channel(self):
+            return Cancelled(self.name)
+
+    sent = []
+    members = {"lead": Member("lead", mention="writer"), "writer": Cancelled("writer")}
+    room = GatewayRoom(
+        RoomConfig(name="team", roster=["lead", "writer"], lead="lead"),
+        members, voices=BOTH, voice_sender=_sender(sent),
+    )
+    out, delivered = asyncio.run(_run(room))
+    assert not delivered and "stopped early" in out
     assert room.chat_history[-1]["content"] == "lead: lead here @writer"
 
 

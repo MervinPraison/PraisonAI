@@ -341,14 +341,16 @@ class GatewayRoom:
             raise InterruptedError(f"room {self.config.name!r} run cancelled")
         target = REPLY_TARGET.get() if self.voices else None
         posted: List[tuple] = []  # (speaker, content) per successful post, in order
+        said: List[RoomEvent] = []  # every finished turn, in order
 
         def voiced(aid: str, speak: Any) -> Any:
-            if target is None or aid not in self.voices:
+            if target is None:
                 return speak
 
             async def reply(transcript: str) -> str:
-                content = await speak(transcript)
-                if content and content.strip() and await self._post_voice(target, aid, content):
+                content = await speak(transcript) or ""
+                said.append(RoomEvent(speaker=aid, content=content, passed=not content.strip()))
+                if aid in self.voices and content.strip() and await self._post_voice(target, aid, content):
                     posted.append((aid, content))
                 return content
 
@@ -361,21 +363,19 @@ class GatewayRoom:
         )
         room.transcript = self._to_events(self.chat_history)
         opener = await self._opener(prompt, cancel_token)
-        start = len(room.transcript) + 1  # on_message appends the opener first
+        stopped = False
         try:
             turns = await room.on_message(opener)
-        except InterruptedError:
-            raise
-        except Exception:
+        except Exception:  # includes a cancel (InterruptedError)
             if not posted:
                 raise  # nothing reached the group: the turn stays retryable
             # The group already saw some turns: keep them in history and end
             # the turn here instead of reposting them on a retry.
             logger.warning(
-                "Room %r stopped after a member failed; keeping %d posted turn(s)",
+                "Room %r stopped early; keeping %d posted turn(s)",
                 self.config.name, len(posted), exc_info=True,
             )
-            turns = list(room.transcript[start:])
+            turns, stopped = list(said), True
 
         spoken = [t for t in turns if t.content and not t.passed]
         history = list(self.chat_history or [])
@@ -403,10 +403,13 @@ class GatewayRoom:
                 pending.remove((t.speaker, t.content))
             elif t.speaker not in self.voices or t.content.strip():
                 unposted.append(t)  # a blank voiced turn has nothing to show
-        if spoken and not unposted:
+        if spoken and not unposted and not stopped:
             target.delivered = True  # the caller sends nothing more
             return combined  # still returned for the session's records
-        return "\n\n".join(f"**{t.speaker}**: {t.content}" for t in unposted)
+        rest = [f"**{t.speaker}**: {t.content}" for t in unposted]
+        if stopped:
+            rest.append("_The team stopped early; see the gateway log._")
+        return "\n\n".join(rest)
 
     async def astart(self, prompt: str, **kwargs: Any) -> str:
         return await self.achat(prompt, **kwargs)
