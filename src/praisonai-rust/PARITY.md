@@ -238,6 +238,7 @@
 - ✅ `JobStatus`
 - ✅ `JobStatusResponse`
 - ✅ `JobSubmitRequest`
+- ✅ `JobSubmitRequestBuilder`
 - ✅ `JobSubmitResponse`
 - ✅ `JobsClient`
 - ✅ `JobsError`
