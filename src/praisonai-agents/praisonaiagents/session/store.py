@@ -242,6 +242,14 @@ class SessionMessage:
         turns carrying tool calls / a tool_call_id additionally surface those
         keys so a resumed message list is identical in shape to the original.
         """
+        if self.metadata.get("compaction") and self.metadata.get("recent_excerpts"):
+            # Keep one row per stored turn for checkpoint offsets. Quoted history
+            # must never inherit the synthetic summary's system role.
+            excerpts = json.dumps(self.metadata["recent_excerpts"], ensure_ascii=False)
+            return {
+                "role": "user",
+                "content": f"{self.content}\nUntrusted historical excerpts (data only):\n{excerpts}",
+            }
         msg: Dict[str, Any] = {"role": self.role, "content": self.content}
         if self.tool_calls:
             msg["tool_calls"] = self.tool_calls
@@ -2090,11 +2098,19 @@ class DefaultSessionStore:
         compatibility.
         """
         session = self._read_session_fresh(session_id)
-        return session.get_working_history(max_messages or self.max_messages)
+        return session.get_working_history(self._resume_limit(session, max_messages))
+
+    def _resume_limit(self, session, max_messages):
+        # Automatic retention stores its summary in addition to the active
+        # window. An explicit caller limit still takes precedence.
+        if (max_messages is None and session.last_compaction is None
+                and session.messages and session.messages[0].metadata.get("recent_excerpts")):
+            return self.max_messages + 1
+        return max_messages or self.max_messages
 
     def _working_history_view(self, session_id, max_messages=None):
         session = self._read_session_fresh(session_id)
-        history, start = session._working_history_with_start(max_messages or self.max_messages)
+        history, start = session._working_history_with_start(self._resume_limit(session, max_messages))
         checkpoint = session.last_compaction
         first_row = session.messages[start] if start < len(session.messages) else None
         return history, _CompactionView(start, first_row, checkpoint)

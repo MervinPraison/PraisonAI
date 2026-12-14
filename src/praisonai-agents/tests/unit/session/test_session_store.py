@@ -1045,9 +1045,15 @@ class TestRetentionPolicy:
                 store.add_user_message("s", f"archived marker {i} " + "x" * 300)
             reloaded = DefaultSessionStore(session_dir=tmpdir)
             session = reloaded.get_session("s")
-            summary = reloaded.get_chat_history("s")[0]["content"]
+            row = reloaded.get_chat_history("s")[0]
+            summary = row["content"]
             assert len(summary) < 3000
-            assert "archived marker" not in summary
+            assert row["role"] == "user"
+            assert "archived marker 119" in summary
+            assert "archived marker 109 " not in summary
+            assert reloaded.get_working_history("s")[0] == row
+            assert reloaded._working_history_view("s")[0][0] == row
+            assert len(reloaded.get_working_history("s", max_messages=2)) == 2
             excerpts = session.messages[0].metadata["recent_excerpts"]
             assert len(excerpts) == 10
             assert excerpts[-1]["content"].startswith("archived marker 119")
@@ -1103,7 +1109,7 @@ class TestRetentionPolicy:
 
             store2 = DefaultSessionStore(session_dir=tmpdir, active_window=3)
             history = store2.get_chat_history("s")
-            assert history[0]["role"] == "system"
+            assert history[0]["role"] == "user"
             assert "Summary" in history[0]["content"] or "summary" in history[0]["content"].lower()
             assert history[-1]["content"] == "m7"
 
