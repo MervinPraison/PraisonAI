@@ -54,8 +54,10 @@ def test_first_party_tools_are_official_and_resolve_extras(home, monkeypatch):
     _first_party(monkeypatch, [
         {"name": "jira", "summary": "Jira issues", "extras": ("jira",)},
         {"name": "broken", "extras": "jira"},
+        {"name": "already_shipped", "extras": ()},
     ])
     assert cat.get_entry("broken") is None
+    assert cat.get_entry("already_shipped") is None
     entry = cat.get_entry("jira")
     assert entry.trust_tier == "official"
     assert entry.requirement == "praisonai-tools[jira]"

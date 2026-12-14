@@ -2,7 +2,7 @@
 
 Entries come from two places, both read lazily:
 
-* tools shipped by the installed ``praisonai-tools`` distribution (official);
+* tools shipped by ``praisonai-tools`` with a declared install extra (official);
 * user manifests at ``<config dir>/catalogue/*.json``, each a JSON list of
   entry objects (community).
 
@@ -74,7 +74,8 @@ def _first_party_tools() -> List[CatalogueEntry]:
             get = item.get if isinstance(item, dict) else (lambda k, d=None, i=item: getattr(i, k, d))
             name = get("name")
             extras = get("extras") or ()
-            if isinstance(name, str) and name in official_names and isinstance(extras, (list, tuple)):
+            # Tools without extras are already discoverable through the installed package.
+            if isinstance(name, str) and name in official_names and isinstance(extras, (list, tuple)) and extras:
                 entries.append(CatalogueEntry(
                     name=name, package="praisonai-tools",
                     summary=get("summary") or "", provides_tools=[name],
