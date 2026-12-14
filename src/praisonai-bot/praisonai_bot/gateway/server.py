@@ -3054,7 +3054,8 @@ class WebSocketGateway:
                 self._ledger_heartbeat_loop(), name="gateway-lifecycle-ledger"
             )
         try:
-            if self._state_lock is not None:
+            # Only locks that report their identity can advertise channel ownership.
+            if callable(getattr(self._state_lock, "get_lock_info", None)):
                 self._scheduled_delivery_task = asyncio.create_task(
                     self._run_scheduled_delivery_handoff(), name="gateway-scheduled-delivery",
                 )
@@ -8619,12 +8620,13 @@ class WebSocketGateway:
 
     async def _cancel_scheduled_delivery_handoff(self) -> None:
         task = self._scheduled_delivery_task
+        if task is None:
+            return
         lock = self._state_lock
         lock_info = lock.get_lock_info() if lock is not None else None
-        if task is not None:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-            self._scheduled_delivery_task = None
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        self._scheduled_delivery_task = None
         if lock_info is not None and self._state_lock is lock:
             from .port_utils import resolve_state_dir
             from ..scheduler._delivery_handoff import ScheduledDeliveryHandoff
