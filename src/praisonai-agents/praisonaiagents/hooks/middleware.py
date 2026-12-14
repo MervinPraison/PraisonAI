@@ -60,7 +60,7 @@ class ModelRequest:
     """Request data for model calls."""
     messages: List[Dict[str, Any]]
     model: str
-    temperature: float = 1.0
+    temperature: Optional[float] = None
     context: Optional[InvocationContext] = None
     tools: Optional[List[Any]] = None
     extra: Dict[str, Any] = field(default_factory=dict)

@@ -4971,11 +4971,15 @@ class ChatMixin:
                             return None
                         tool_turns = _tool_turns_for_response(captured, response)
 
-                        # Handle None content (can happen with tool calls or empty responses)
-                        message = response.choices[0].message
-                        content = message.content
+                        # Handle None content or string response (e.g. rewritten/short-circuited by model middleware)
+                        if isinstance(response, str):
+                            message = None
+                            content = response
+                        else:
+                            message = response.choices[0].message
+                            content = message.content
                         response_text = content.strip() if content else ""
-                        if output_pydantic and not response_text:
+                        if output_pydantic and not response_text and message is not None:
                             parsed_only = getattr(message, "parsed", None)
                             if parsed_only is not None:
                                 if hasattr(parsed_only, "model_dump_json"):
@@ -5014,10 +5018,10 @@ class ChatMixin:
                             if self.verbose:
                                 logger.debug(f"Agent {self.name} final response: {response_text}")
                             # Return only reasoning content if reasoning_steps is True
-                            if reasoning_steps and hasattr(response.choices[0].message, 'reasoning_content') and response.choices[0].message.reasoning_content:
+                            if reasoning_steps and message is not None and hasattr(message, 'reasoning_content') and message.reasoning_content:
                                 # Apply guardrail to reasoning content
                                 try:
-                                    validated_reasoning = self._apply_guardrail_with_retry(response.choices[0].message.reasoning_content, original_prompt, temperature, tools, task_name, task_description, task_id, cancel_token=cancel_token, messages=messages, tool_turns=tool_turns)
+                                    validated_reasoning = self._apply_guardrail_with_retry(message.reasoning_content, original_prompt, temperature, tools, task_name, task_description, task_id, cancel_token=cancel_token, messages=messages, tool_turns=tool_turns)
                                     # Commit the approved text, not the unchecked answer.
                                     self._commit_assistant_reply(validated_reasoning, tool_turns=tool_turns)
                                     # Execute callback after validation
@@ -7887,13 +7891,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         if not isinstance(response, ModelResponse):
             return response
         raw = response.extra.get("raw")
-        if isinstance(raw, str):
-            # Content was derived from a string raw; hook edits live on content.
+        if raw is None or isinstance(raw, str):
+            # Short-circuited ModelResponse or string raw; hook edits live on content.
             return response.content
-        # Non-string raw: return raw only if content still matches the value we
-        # synthesized from it (i.e. hook didn't rewrite content).
-        synthesized = raw if isinstance(raw, str) else (raw or "")
-        if response.content == synthesized:
+        # Non-string raw: return raw only if content still matches the text
+        # extracted from it (i.e. hook didn't rewrite content).
+        synthesized = response.extra.get("_synthesized_content")
+        if synthesized is not None and response.content == synthesized:
             return raw
         return response.content
 
@@ -7923,16 +7927,17 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     response_format, stream_callback=stream_callback,
                     emit_events=emit_events, cancel_token=cancel_token,
                 )
+                extracted = result if isinstance(result, str) else (self._extract_llm_response_content(result) or "")
                 return ModelResponse(
-                    content=result if isinstance(result, str) else (result or ""),
+                    content=extracted,
                     model=str(getattr(self, 'llm', '') or ''),
-                    extra={"raw": result},
+                    extra={"raw": result, "_synthesized_content": extracted},
                 )
 
             request = ModelRequest(
                 messages=messages,
                 model=str(getattr(self, 'llm', '') or ''),
-                temperature=temperature if temperature is not None else 1.0,
+                temperature=temperature,
                 tools=tools,
                 context=InvocationContext(
                     agent_id=self.name,
@@ -8119,16 +8124,17 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     loop,
                 )
                 result = fut.result()
+                extracted = result if isinstance(result, str) else (self._extract_llm_response_content(result) or "")
                 return ModelResponse(
-                    content=result if isinstance(result, str) else (result or ""),
+                    content=extracted,
                     model=str(getattr(self, 'llm', '') or ''),
-                    extra={"raw": result},
+                    extra={"raw": result, "_synthesized_content": extracted},
                 )
 
             request = ModelRequest(
                 messages=messages,
                 model=str(getattr(self, 'llm', '') or ''),
-                temperature=temperature if temperature is not None else 1.0,
+                temperature=temperature,
                 tools=tools,
                 context=InvocationContext(
                     agent_id=self.name,
