@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import stat
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -269,31 +270,47 @@ def _stage_config_bytes(config_path: str, payload: bytes) -> str:
 
 
 def _atomic_write_bytes(config_path: str, payload: bytes, *, backup: bool = True) -> None:
-    """Replace a config and rotate its backup while the caller holds the edit lock."""
+    """Publish the backup before replacing the live config under the edit lock."""
     pending = _stage_config_bytes(config_path, payload)
     previous = None
+    saved_backup = None
+    rollback = None
+    backup_path = _backup_path(config_path)
     try:
-        if backup and os.path.isfile(config_path):
-            with open(config_path, "rb") as fh:
-                previous = _stage_config_bytes(config_path, fh.read())
+        mode = None
+        if os.path.isfile(config_path):
+            mode = stat.S_IMODE(os.stat(config_path).st_mode)
+            os.chmod(pending, mode)
+            if backup:
+                previous = _stage_config_bytes(config_path, Path(config_path).read_bytes())
+                if os.path.isfile(backup_path):
+                    saved_backup = _stage_config_bytes(config_path, Path(backup_path).read_bytes())
 
         try:
-            os.replace(pending, config_path)
             if previous is not None:
-                os.replace(previous, _backup_path(config_path))
+                os.replace(previous, backup_path)
+            os.replace(pending, config_path)
         except BaseException:
-            # A missing staged file confirms the corresponding rename landed.
-            if previous is not None and not os.path.exists(pending) and os.path.exists(previous):
+            # If publication started, the visible backup contains the prior live bytes.
+            if previous is not None and not os.path.exists(previous):
                 try:
-                    os.replace(previous, config_path)
+                    if not os.path.exists(pending):
+                        rollback = _stage_config_bytes(config_path, Path(backup_path).read_bytes())
+                        os.chmod(rollback, mode)
+                        os.replace(rollback, config_path)
+                    if saved_backup is None:
+                        os.unlink(backup_path)
+                    else:
+                        os.replace(saved_backup, backup_path)
                 except OSError as rollback_error:
-                    recovery_path, previous = previous, None
+                    recovery_path = saved_backup or backup_path
+                    saved_backup = None
                     raise OSError(
-                        f"Could not restore {config_path}; previous config saved at {recovery_path}"
+                        f"Could not roll back {config_path}; recovery copy at {recovery_path}"
                     ) from rollback_error
             raise
     finally:
-        for path in (pending, previous):
+        for path in (pending, previous, saved_backup, rollback):
             if path is not None:
                 with contextlib.suppress(OSError):
                     os.unlink(path)

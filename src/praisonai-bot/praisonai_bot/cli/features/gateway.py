@@ -7,9 +7,9 @@ Provides CLI commands for managing the WebSocket gateway.
 from __future__ import annotations
 
 import asyncio
-from contextlib import nullcontext
 import logging
 import os
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 

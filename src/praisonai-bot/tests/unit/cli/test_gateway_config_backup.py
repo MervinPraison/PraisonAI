@@ -1,6 +1,8 @@
 """gateway.yaml rewrites keep a .bak and ``doctor --restore-config`` undoes them (Issue #7626)."""
 
 import json
+import os
+import stat
 from types import SimpleNamespace
 
 import pytest
@@ -96,6 +98,30 @@ def test_config_alias_uses_the_same_backup_and_restore(config):
     assert restore_config(alias) == str(_bak(config))
     assert alias.is_symlink()
     assert config.read_bytes() == ORIGINAL.encode()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="requires POSIX file modes")
+def test_rewrite_preserves_config_mode_and_keeps_backup_private(config):
+    config.chmod(0o640)
+    edit_gateway_channel(config, "telegram", {"token": "${TYPO}"})
+    assert stat.S_IMODE(config.stat().st_mode) == 0o640
+    assert stat.S_IMODE(_bak(config).stat().st_mode) == 0o600
+
+    restore_config(config)
+    assert stat.S_IMODE(config.stat().st_mode) == 0o640
+    assert stat.S_IMODE(_bak(config).stat().st_mode) == 0o600
+
+
+def test_backup_is_published_before_live_config_is_replaced(config, monkeypatch):
+    replace = os.replace
+
+    def check_order(source, destination):
+        if destination == str(config):
+            assert _bak(config).read_bytes() == ORIGINAL.encode()
+        return replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", check_order)
+    edit_gateway_channel(config, "telegram", {"token": "${TYPO}"})
 
 
 def test_restore_config_recovers_original_and_is_undoable(config):
