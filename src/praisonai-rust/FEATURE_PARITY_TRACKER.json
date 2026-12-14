@@ -1,12 +1,12 @@
 {
   "version": "1.7.6",
-  "lastUpdated": "2026-10-01",
+  "lastUpdated": "2026-12-14",
   "generatedBy": "praisonai._dev.parity.generator",
   "sourceOfTruth": "Python SDK (praisonaiagents)",
   "status": "IN_PROGRESS",
   "summary": {
     "pythonCoreFeatures": 433,
-    "rustFeatures": 667,
+    "rustFeatures": 677,
     "gapCount": 150,
     "parityPercentage": 65.4
   },
@@ -659,6 +659,16 @@
       "InMemoryVectorStore",
       "IndexStats",
       "IndexType",
+      "JobListOptions",
+      "JobListResponse",
+      "JobProgress",
+      "JobResultResponse",
+      "JobStatus",
+      "JobStatusResponse",
+      "JobSubmitRequest",
+      "JobSubmitResponse",
+      "JobsClient",
+      "JobsError",
       "JsonFileExporter",
       "Judge",
       "JudgeConfig",
@@ -1796,6 +1806,18 @@
       "handoff": [],
       "hooks": [
         "HookDefinition"
+      ],
+      "jobs": [
+        "JobListOptions",
+        "JobListResponse",
+        "JobProgress",
+        "JobResultResponse",
+        "JobStatus",
+        "JobStatusResponse",
+        "JobSubmitRequest",
+        "JobSubmitResponse",
+        "JobsClient",
+        "JobsError"
       ],
       "knowledge": [
         "AddResult"
