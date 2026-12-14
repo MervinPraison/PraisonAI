@@ -212,20 +212,13 @@ def transcribe_media_path(
     unavailable or fails — callers should fall back to a placeholder rather than
     drop the message.
 
-    When no model is configured and no provider credential is present, the call
-    is skipped and an ``stt`` degraded capability is recorded so the gap shows
-    up in ``gateway status --json`` instead of only as a placeholder.
+    If no provider is detected, the tool still gets to resolve its default.
+    A failed default attempt records a degraded capability in
+    ``gateway status --json``.
     """
     if not audio_path:
         return None
     resolved = resolve_stt_model(model)
-    if resolved is None:
-        logger.warning(
-            "Inbound voice not transcribed: no STT provider available. "
-            "Set OPENAI_API_KEY or GROQ_API_KEY, or configure stt.model."
-        )
-        _mark_stt_degraded("no speech-to-text provider credential configured")
-        return None
     try:
         from praisonai_bot.tools.audio import stt_tool
     except Exception as e:  # pragma: no cover — optional heavy deps
@@ -247,6 +240,8 @@ def transcribe_media_path(
             return text
         return None
 
+    if resolved is None:
+        _mark_stt_degraded("default speech-to-text provider could not transcribe")
     logger.warning("STT failed: %s", result.get("error"))
     return None
 

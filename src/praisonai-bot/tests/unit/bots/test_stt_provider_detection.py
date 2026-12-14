@@ -38,15 +38,16 @@ def test_auto_detects_provider_from_available_key(monkeypatch):
     assert resolve_stt_model() == "openai/whisper-1"
 
 
-def test_no_provider_skips_call_and_records_degraded(tmp_path, monkeypatch):
+def test_no_provider_records_degraded_after_default_failure(tmp_path, monkeypatch):
     audio = tmp_path / "v.ogg"
     audio.write_bytes(b"OggS")
     import praisonai_bot.tools.audio as audio_mod
 
-    def _boom(*a, **k):  # must not be reached without a provider
-        raise AssertionError("stt_tool called without a provider")
+    def _unavailable(path, language=None, model=None):
+        assert model is None
+        return {"success": False, "error": "provider unavailable"}
 
-    monkeypatch.setattr(audio_mod, "stt_tool", _boom)
+    monkeypatch.setattr(audio_mod, "stt_tool", _unavailable)
     assert transcribe_media_path(str(audio)) is None
     owners = _stt_owner()
     assert len(owners) == 1
@@ -56,10 +57,11 @@ def test_no_provider_skips_call_and_records_degraded(tmp_path, monkeypatch):
 def test_success_uses_detected_model_and_clears_degraded(tmp_path, monkeypatch):
     audio = tmp_path / "v.ogg"
     audio.write_bytes(b"OggS")
-    transcribe_media_path(str(audio))  # no key -> degraded
-    assert _stt_owner()
-
     import praisonai_bot.tools.audio as audio_mod
+
+    monkeypatch.setattr(audio_mod, "stt_tool", lambda *a, **kw: {"success": False})
+    transcribe_media_path(str(audio))
+    assert _stt_owner()
 
     seen = {}
 
@@ -77,12 +79,26 @@ def test_success_uses_detected_model_and_clears_degraded(tmp_path, monkeypatch):
 def test_explicit_model_keeps_default_provider_warning(tmp_path, monkeypatch):
     audio = tmp_path / "v.ogg"
     audio.write_bytes(b"OggS")
-    assert transcribe_media_path(str(audio)) is None
-
     import praisonai_bot.tools.audio as audio_mod
 
+    monkeypatch.setattr(audio_mod, "stt_tool", lambda *a, **kw: {"success": False})
+    assert transcribe_media_path(str(audio)) is None
     monkeypatch.setattr(audio_mod, "stt_tool", lambda *a, **kw: {
         "success": True, "text": "call me back",
     })
     assert transcribe_media_path(str(audio), model="custom/transcribe") == "call me back"
     assert _stt_owner()
+
+
+def test_no_detected_key_keeps_existing_provider_resolution(tmp_path, monkeypatch):
+    audio = tmp_path / "v.ogg"
+    audio.write_bytes(b"OggS")
+    import praisonai_bot.tools.audio as audio_mod
+
+    def _configured_backend(path, language=None, model=None):
+        assert model is None
+        return {"success": True, "text": "local backend"}
+
+    monkeypatch.setattr(audio_mod, "stt_tool", _configured_backend)
+    assert transcribe_media_path(str(audio)) == "local backend"
+    assert not _stt_owner()
