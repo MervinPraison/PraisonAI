@@ -204,6 +204,8 @@ export class AnthropicProvider extends BaseProvider {
                 }
               } else if (event.type === 'content_block_stop') {
                 if (currentToolCall) {
+                  // A tool without parameters streams no JSON at all.
+                  currentToolCall.function!.arguments ||= '{}';
                   toolCalls.push(currentToolCall as ToolCall);
                   currentToolCall = null;
                 }
@@ -371,6 +373,8 @@ export class AnthropicProvider extends BaseProvider {
       case 'end_turn': return 'stop';
       case 'max_tokens': return 'length';
       case 'tool_use': return 'tool_calls';
+      case 'refusal': return 'content_filter';
+      case 'model_context_window_exceeded': return 'length';
       default: return 'stop';
     }
   }

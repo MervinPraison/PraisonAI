@@ -19,7 +19,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 |----------|----------|------|-------|
 | ✅ AGUI | 1 | 1 | 195 |
 | ✅ AI SDK | 38 | 8 | 1143 |
-| ✅ Agent | 110 | 7 | 2994 |
+| ✅ Agent | 110 | 7 | 2995 |
 | ✅ Agent-to-Agent (A2A) | 15 | 1 | 342 |
 | ✅ Approval | 18 | 1 | 640 |
 | ✅ Audio | 8 | 1 | 162 |
@@ -51,7 +51,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Guardrails | 18 | 3 | 749 |
 | ✅ Handoffs | 16 | 1 | 420 |
 | ✅ Hooks | 8 | 1 | 203 |
-| ✅ Image | 4 | 2 | 282 |
+| ✅ Image | 4 | 2 | 347 |
 | ✅ Jobs | 8 | 1 | 156 |
 | ✅ Knowledge | 37 | 2 | 352 |
 | ✅ LLM | 29 | 2 | 279 |
@@ -67,7 +67,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Planning | 11 | 2 | 529 |
 | ✅ Plugins | 9 | 2 | 749 |
 | ✅ Prompts | 4 | 2 | 262 |
-| ✅ Providers | 26 | 116 | 8379 |
+| ✅ Providers | 26 | 116 | 8415 |
 | ✅ PubSub | 1 | 1 | 149 |
 | ✅ Query | 7 | 2 | 246 |
 | ✅ RAG | 16 | 2 | 386 |
