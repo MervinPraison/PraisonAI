@@ -1,6 +1,7 @@
 """Durable delivery between a standalone scheduler and the resident gateway."""
 
 import asyncio
+import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -192,7 +193,10 @@ async def test_gateway_waits_for_adapter_and_records_failed_delivery(state_dir):
 
 
 @pytest.mark.asyncio
-async def test_gateway_worker_settles_queued_delivery_after_restart(state_dir):
+@pytest.mark.parametrize("snapshot_writable", [True, False])
+async def test_gateway_worker_settles_queued_delivery_after_restart(state_dir, snapshot_writable, monkeypatch):
+    if not snapshot_writable:
+        monkeypatch.setattr(ScheduledDeliveryHandoff, "publish_channels", Mock(side_effect=PermissionError))
     handoff = ScheduledDeliveryHandoff(state_dir)
     target = DeliveryTarget(channel="relay", channel_id="room")
     handoff.enqueue("interrupted", target, "already attempted", "agent")
@@ -215,7 +219,7 @@ async def test_gateway_worker_settles_queued_delivery_after_restart(state_dir):
 
     try:
         await asyncio.wait_for(wait_for_delivery(), timeout=5)
-        assert handoff.gateway_owns(lock.get_lock_info(), "relay")
+        assert handoff.gateway_owns(lock.get_lock_info(), "relay") is snapshot_writable
     finally:
         await gateway._stop_scheduled_delivery_handoff()
         try:
@@ -267,7 +271,7 @@ async def test_handoff_home_chat_preserves_thread(state_dir, home_key):
 
 
 @pytest.mark.asyncio
-async def test_whatsapp_handoff_uses_connected_web_session(state_dir):
+async def test_whatsapp_handoff_uses_connected_web_session(state_dir, monkeypatch):
     from praisonai_bot.bots.whatsapp import WhatsAppBot
 
     handoff = ScheduledDeliveryHandoff(state_dir)
@@ -295,6 +299,18 @@ async def test_whatsapp_handoff_uses_connected_web_session(state_dir):
     )
     await gateway._drain_scheduled_deliveries(handoff)
     assert handoff.status("failed-web") == "failed"
+
+    # Exercise the real Web adapter's exception handler without a live account.
+    from praisonai_bot.bots._whatsapp_web_adapter import WhatsAppWebAdapter
+    web = WhatsAppWebAdapter()
+    web._is_connected = True
+    web._client = SimpleNamespace(send_message=AsyncMock(side_effect=asyncio.TimeoutError))
+    monkeypatch.setitem(sys.modules, "neonize.utils", SimpleNamespace(build_jid=lambda u, s: (u, s)))
+    bot._web_adapter = web
+    handoff.enqueue("timeout-web", DeliveryTarget(channel="whatsapp", channel_id="123"), "text", "agent")
+    await gateway._drain_scheduled_deliveries(handoff)
+    assert handoff.status("timeout-web") == "unknown"
+    web._client.send_message.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -399,7 +415,7 @@ async def test_corrupt_handoff_db_allows_only_fresh_standalone_delivery(monkeypa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("operation", ["shutdown", "reload"])
+@pytest.mark.parametrize("operation", ["shutdown", "reload", "expired"])
 async def test_inflight_claim_finishes_before_channel_teardown(monkeypatch, state_dir, operation):
     import threading
 
@@ -427,7 +443,9 @@ async def test_inflight_claim_finishes_before_channel_teardown(monkeypatch, stat
     gateway._scheduled_delivery_task = asyncio.create_task(gateway._run_scheduled_delivery_handoff())
     try:
         assert await asyncio.to_thread(claimed.wait, 5)
-        if operation == "shutdown":
+        if operation != "reload":
+            if operation == "expired":
+                gateway._shutdown_deadline_at = 0
             teardown = asyncio.create_task(gateway._stop_scheduled_delivery_handoff())
             await asyncio.wait_for(gateway._scheduled_delivery_stop.wait(), timeout=2)
         else:
@@ -441,6 +459,12 @@ async def test_inflight_claim_finishes_before_channel_teardown(monkeypatch, stat
         release.set()
         await teardown
         await gateway._stop_scheduled_delivery_handoff()
+        if operation == "expired":
+            assert handoff.status("first") == "pending"
+            assert not adapter.messages
+            first = handoff.claim_next(("relay",))
+            assert (first.key, first.text) == ("first", "first")
+            return
         assert handoff.status("first") == "delivered"
         assert handoff.status("second") == "pending"
         assert adapter.messages == [("room", "first", None)]
@@ -507,3 +531,37 @@ async def test_suppression_does_not_create_a_delivery_receipt_or_session(state_d
     assert handoff.status("quiet") == "suppressed"
     assert not adapter.messages
     gateway._seed_continuable_session.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_saved_standalone_home_survives_handoff(state_dir):
+    path = state_dir / "state" / "home_channels.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('{"telegram":{"chat_id":"saved"}}')
+    handoff = ScheduledDeliveryHandoff(state_dir)
+    handoff.enqueue("home", DeliveryTarget(channel="telegram", thread_id="42"), "report", "agent")
+    gateway = WebSocketGateway()
+    gateway._channel_bots["telegram"] = adapter = Adapter()
+    await gateway._drain_scheduled_deliveries(handoff)
+    assert adapter.messages == [("saved", "report", "42")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout", [False, True])
+async def test_standalone_recovery_after_live_one_shot_does_not_send_twice(state_dir, timeout):
+    job = SimpleNamespace(id="once", delivery=DeliveryTarget(channel="relay", channel_id="room"),
+                          _retiring=1, last_run_at=123, _run_counted=True)
+    handler = AsyncMock(return_value=True, side_effect=asyncio.TimeoutError if timeout else None)
+    live = ScheduledAgentExecutor(None, lambda _: None, delivery_handler=handler)
+    first = JobResult(job=job)
+    await live._deliver_result(first, "original")
+    assert first.delivered is not timeout
+    handler.assert_awaited_once()
+    assert ScheduledDeliveryHandoff(state_dir).status("once:123:result") == ("unknown" if timeout else "delivered")
+
+    # Crash after sending but before mark_run. A different process reclaims it.
+    job._retiring = 2
+    retry = JobResult(job=job)
+    await ScheduledAgentExecutor(None, lambda _: None)._deliver_result(retry, "different")
+    assert not retry.delivered and not retry.delivery_queued
+    assert ScheduledDeliveryHandoff(state_dir).claim_next(("relay",)) is None

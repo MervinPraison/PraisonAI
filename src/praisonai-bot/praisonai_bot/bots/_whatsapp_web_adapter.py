@@ -242,6 +242,9 @@ class WhatsAppWebAdapter:
             msg_id = getattr(resp, 'ID', None) or str(resp)
             return str(msg_id)
         except Exception as e:
+            from ._resilience import _note_send_timeout
+
+            _note_send_timeout(e)
             logger.error(f"WhatsApp Web send error: {e}")
             return None
 

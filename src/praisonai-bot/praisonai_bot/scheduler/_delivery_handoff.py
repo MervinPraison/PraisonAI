@@ -2,7 +2,7 @@
 
 The gateway already owns an exclusive lock on its state directory. Only
 the gateway holding that lock may abandon a previous gateway's claims.
-A claim is committed before dispatch and is never made pending again.
+A claim is committed before dispatch. Only an unstarted send can be released.
 """
 
 from __future__ import annotations
@@ -116,6 +116,15 @@ class ScheduledDeliveryHandoff:
                 f"SELECT key, status FROM handoff WHERE key IN ({placeholders})", keys,
             ))
 
+    def _reserve_direct(self, key: str, channel: str, authored_by: str) -> bool:
+        """Fence a one-shot before its live send, using the same key as a queued retry."""
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with self._db() as conn:
+            return conn.execute("""
+                INSERT INTO handoff (key, channel, authored_by, status)
+                VALUES (?, ?, ?, 'claimed') ON CONFLICT(key) DO NOTHING
+            """, (key, channel.lower(), authored_by)).rowcount == 1
+
     def recover_claims(self) -> int:
         with self._db() as conn:
             return conn.execute("""
@@ -145,6 +154,12 @@ class ScheduledDeliveryHandoff:
 
     def settle(self, key: str, status: str) -> None:
         with self._db() as conn:
+            if status == "pending":
+                conn.execute("""
+                    UPDATE handoff SET status = 'pending'
+                    WHERE key = ? AND status = 'claimed' AND target IS NOT NULL
+                """, (key,))
+                return
             conn.execute("""
                 UPDATE handoff SET status = ?, target = NULL, text = NULL
                 WHERE key = ? AND status = 'claimed'

@@ -1626,14 +1626,15 @@ class ScheduledAgentExecutor:
                 from praisonaiagents.scheduler.models import DeliveryTarget
 
                 route = DeliveryTarget.parse(delivery.deliver)
-                if route and route.deliver == "origin":
+                origin = route and route.deliver == "origin"
+                if origin:
                     route = getattr(result.job, "origin", None)
                     if not route or not route.channel:
                         raise ValueError("Scheduled delivery requires a saved origin")
                 if route and route.channel:
                     delivery = replace(
                         delivery, channel=route.channel, channel_id=route.channel_id,
-                        thread_id=route.thread_id if route.channel_id else delivery.thread_id,
+                        thread_id=route.thread_id if route.channel_id or origin else delivery.thread_id,
                     )
                 elif route and route.deliver == "all":
                     raise ValueError("Scheduled handoff requires a single destination")
@@ -1645,8 +1646,10 @@ class ScheduledAgentExecutor:
             except (TypeError, ValueError):  # pragma: no cover - builtins
                 pass
 
-        recovering = result is not None and getattr(result.job, "_retiring", 0) == 2
-        if result is not None and (recovering or (self._deliver is None and delivery.channel)):
+        retiring = getattr(result.job, "_retiring", 0) if result is not None else 0
+        recovering = retiring == 2
+        direct_receipt = None
+        if result is not None and (retiring or (self._deliver is None and delivery.channel)):
             from ._delivery_handoff import ScheduledDeliveryHandoff
             from ..gateway.port_utils import resolve_state_dir
 
@@ -1657,11 +1660,16 @@ class ScheduledAgentExecutor:
             occurrence = getattr(job, "last_run_at", None) if counted is not None or recovering else None
             key = f"{job.id}:{occurrence!r}:result" if occurrence is not None else uuid.uuid4().hex
             handoff = ScheduledDeliveryHandoff(resolve_state_dir())
-            if recovering and await asyncio.to_thread(handoff.status, key) is not None:
-                # The original output owns that receipt. The retry may have
-                # produced different text and was not itself sent.
-                return False
-            if self._deliver is None and delivery.channel:
+            if self._deliver is not None:
+                # Only retiring jobs can be re-offered after a crash. Reserve
+                # before the live send so a standalone retry sees the attempt.
+                if not await asyncio.to_thread(handoff._reserve_direct, key, delivery.channel, authored_by):
+                    return False
+                direct_receipt = handoff
+            elif delivery.channel:
+                if recovering and await asyncio.to_thread(handoff.status, key) is not None:
+                    # The original receipt belongs to the original output.
+                    return False
                 if sender is not None and not delivery.channel_id:
                     home = os.getenv(f"{delivery.channel.upper()}_HOME_CHANNEL", "").strip()
                     if home:
@@ -1670,21 +1678,29 @@ class ScheduledAgentExecutor:
                     handoff.route_result, key, delivery, text, authored_by,
                     standalone=sender is not None, fresh=not recovering and (occurrence is None or counted),
                 )
-            else:
-                status = None
-            if status is not None:
-                result.delivery_handoff_id = key
-                result.delivery_queued = status in ("pending", "claimed")
-                return status == "delivered"
+                if status is not None:
+                    result.delivery_handoff_id = key
+                    result.delivery_queued = status in ("pending", "claimed")
+                    return status == "delivered"
         if sender is None:
             raise RuntimeError(
                 "no live adapter and no standalone sender for channel "
                 f"{getattr(delivery, 'channel', '')!r}"
             )
-        response = sender(delivery, text, **kwargs)
-        if inspect.isawaitable(response):
-            response = await response
-        return response is not False
+        outcome = "unknown"
+        try:
+            response = sender(delivery, text, **kwargs)
+            if inspect.isawaitable(response):
+                response = await response
+            outcome = "failed" if response is False else "delivered"
+            return response is not False
+        finally:
+            if direct_receipt is not None:
+                try:
+                    await asyncio.to_thread(direct_receipt.settle, key, outcome)
+                except Exception:
+                    # The reservation still prevents a second send on recovery.
+                    logger.warning("Could not settle live scheduled delivery %s", key, exc_info=True)
 
     def _incident_tracker(self) -> Optional[Any]:
         """Lazily build the shared core incident brain from the run policy.

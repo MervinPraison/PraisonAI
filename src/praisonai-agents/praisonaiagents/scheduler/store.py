@@ -95,7 +95,9 @@ class _ScheduleStoreQueries:
             pending = ([record] + self._unsaved)[:self._max_history]
             try:
                 # Another process may have saved newer history since our last read.
-                with self._file_lock():
+                with self._file_lock() as locked:
+                    if not locked:
+                        raise OSError("schedule history lock unavailable")
                     on_disk = self._read_history()
                     if on_disk is not None:
                         merged = sorted(pending + on_disk, key=lambda r: r.timestamp, reverse=True)
@@ -374,7 +376,7 @@ class FileScheduleStore(_ScheduleStoreQueries):
     # ── cross-process lock ────────────────────────────────────────────
 
     @contextlib.contextmanager
-    def _file_lock(self) -> Iterator[None]:
+    def _file_lock(self) -> Iterator[bool]:
         """Hold an OS advisory lock on a sidecar file for the block's duration.
 
         Uses ``fcntl`` on POSIX and ``msvcrt`` on Windows. If neither is
@@ -401,7 +403,7 @@ class FileScheduleStore(_ScheduleStoreQueries):
                     logger.debug("No OS file lock available (%s); using thread lock only", e)
             except Exception as e:  # pragma: no cover - defensive
                 logger.debug("Failed to acquire file lock (%s); using thread lock only", e)
-            yield
+            yield locked
         finally:
             if fh is not None:
                 try:

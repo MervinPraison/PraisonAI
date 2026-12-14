@@ -18,6 +18,15 @@ from typing import Any, Optional, Set
 
 logger = logging.getLogger(__name__)
 _outbox_managed_send = ContextVar("outbox_managed_send", default=False)
+# The router returns a boolean even when a transport times out after sending.
+# Only a handoff needs to distinguish that case from a confirmed rejection.
+_handoff_timeout = ContextVar("handoff_timeout", default=None)
+
+
+def _note_send_timeout(error: Exception) -> None:
+    event = _handoff_timeout.get()
+    if event is not None and isinstance(error, (TimeoutError, asyncio.TimeoutError)):
+        event.set()
 
 
 @dataclass

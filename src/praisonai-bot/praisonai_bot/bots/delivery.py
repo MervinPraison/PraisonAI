@@ -983,6 +983,9 @@ class DeliveryRouter:
                 self._release_key(idempotency_key)
                 raise
             except Exception as send_err:
+                from ._resilience import _note_send_timeout
+
+                _note_send_timeout(send_err)
                 # A server-mandated Retry-After widens the limiter's lane so the
                 # next proactive sends hold off instead of re-tripping the 429.
                 if limiter is not None:

@@ -109,3 +109,41 @@ def test_config_history_skips_non_mapping_items(tmp_path):
     store = ConfigYamlScheduleStore(path)
     store.log_run("job", "failed")
     assert [run.status for run in store.get_history("job")] == ["failed", "succeeded"]
+
+
+def test_invalid_history_timestamp_does_not_block_retirement(tmp_path):
+    path = str(tmp_path / "config.yaml")
+    (tmp_path / "run_history.yaml").write_text(
+        "- {job_id: old, timestamp: legacy}\n- {job_id: valid, timestamp: '123'}\n"
+    )
+    store = ConfigYamlScheduleStore(path)
+    job = ScheduleJob(name="report", message="test", schedule=Schedule(kind="every", every_seconds=60), max_runs=1)
+    store.add(job)
+    ScheduleRunner(store).mark_run(job, status="succeeded")
+    saved = ConfigYamlScheduleStore(path)
+    assert saved.get(job.id) is None
+    assert [r.job_id for r in saved.get_history()] == [job.id, "valid", "old"]
+
+
+@pytest.mark.parametrize("kind", ["file", "config"])
+def test_refused_os_lock_defers_history_write(tmp_path, monkeypatch, kind):
+    import os
+
+    def open_store():
+        if kind == "file":
+            return FileScheduleStore(str(tmp_path / "jobs"))
+        return ConfigYamlScheduleStore(str(tmp_path / "config.yaml"))
+
+    def refused(*args):
+        raise OSError("lock denied")
+
+    store = open_store()
+    with monkeypatch.context() as patch:
+        patch.setattr("msvcrt.locking" if os.name == "nt" else "fcntl.flock", refused)
+        store.log_run("job", "succeeded", delivery_handoff_id="pending")
+    assert open_store().get_history("job") == []
+    open_store().log_run("job", "failed")
+    store.log_run("job", "succeeded")
+    rows = open_store().get_history("job")
+    assert len(rows) == 3
+    assert sum(row.delivery_handoff_id == "pending" for row in rows) == 1

@@ -270,6 +270,8 @@ class RunRecord:
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "RunRecord":
+        # Preserve legacy rows, sorting an invalid date as unknown (CLI "-").
+        timestamp = _coerce_optional_float(d.get("timestamp", time.time())) or 0.0
         return cls(
             job_id=d.get("job_id", ""),
             job_name=d.get("job_name", ""),
@@ -278,7 +280,7 @@ class RunRecord:
             error=d.get("error"),
             duration=d.get("duration", 0.0),
             delivered=d.get("delivered", False),
-            timestamp=d.get("timestamp", time.time()),
+            timestamp=timestamp if math.isfinite(timestamp) else 0.0,
             delivery_handoff_id=d.get("delivery_handoff_id"),
         )
 

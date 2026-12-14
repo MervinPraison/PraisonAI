@@ -8620,8 +8620,13 @@ class WebSocketGateway:
                 try:
                     owned = () if self._draining else tuple(sorted(self._scheduled_channels()))
                     if lock_info and owned != published:
-                        await asyncio.to_thread(handoff.publish_channels, lock_info, owned)
-                        published = owned
+                        try:
+                            await asyncio.to_thread(handoff.publish_channels, lock_info, owned)
+                        except OSError:
+                            # Discovery can fail independently of the SQLite queue.
+                            logger.warning("Could not publish scheduled channels", exc_info=True)
+                        else:
+                            published = owned
                     if not self._draining and handoff.path.is_file():
                         if not recovered:
                             await asyncio.to_thread(handoff.recover_claims)
@@ -8639,8 +8644,11 @@ class WebSocketGateway:
             try:
                 await self._settle_scheduled_delivery(handoff)
             finally:
-                if lock_info:
-                    await asyncio.to_thread(handoff.publish_channels, lock_info, ())
+                if lock_info and published:
+                    try:
+                        await asyncio.to_thread(handoff.publish_channels, lock_info, ())
+                    except OSError:
+                        logger.warning("Could not clear scheduled channels", exc_info=True)
 
     async def _stop_scheduled_delivery_handoff(self) -> None:
         task = self._scheduled_delivery_task
@@ -8706,6 +8714,11 @@ class WebSocketGateway:
                 deadline = getattr(self, "_shutdown_deadline_at", None)
                 if self._scheduled_delivery_stop.is_set() and deadline is not None:
                     timeout = min(timeout, max(0, deadline - time.monotonic() - 1))
+                if timeout <= 0:
+                    # No dispatch has started. Preserve the payload for the next gateway.
+                    self._scheduled_delivery_outcome = (entry.key, "pending")
+                    await self._settle_scheduled_delivery(handoff)
+                    return
                 self._scheduled_delivery_send = asyncio.create_task(
                     self._send_handoff(entry, routes[entry.target.channel.lower()]),
                 )
@@ -8723,7 +8736,7 @@ class WebSocketGateway:
 
     async def _send_handoff(self, entry: Any, channel: str) -> str:
         from dataclasses import replace
-        from ..bots._resilience import _outbox_managed_send
+        from ..bots._resilience import _handoff_timeout, _outbox_managed_send
         from ..bots.delivery import SessionSource
 
         router = self.delivery_router
@@ -8733,6 +8746,10 @@ class WebSocketGateway:
         platform = target.channel.lower()
         channel_id = (target.channel_id or router.directory.get_home_channel(platform)
                       or router.directory.get_home_channel(channel))
+        if not channel_id:
+            from ..scheduler._standalone_sender import _home_channel_from_registry
+
+            channel_id = _home_channel_from_registry(platform)
         if not channel_id:
             logger.warning("No home channel for scheduled delivery to %s", platform)
             return "failed"
@@ -8748,6 +8765,8 @@ class WebSocketGateway:
                                thread_id=destination.thread_id)
             self._seed_continuable_session(resolved, text, entry.authored_by)
 
+        timed_out = asyncio.Event()
+        timeout_token = _handoff_timeout.set(timed_out)
         token = _outbox_managed_send.set(True)
         try:
             handled = await router.deliver(
@@ -8757,7 +8776,10 @@ class WebSocketGateway:
             )
         finally:
             _outbox_managed_send.reset(token)
-        return status if handled else "failed"
+            _handoff_timeout.reset(timeout_token)
+        if handled:
+            return status
+        return "unknown" if timed_out.is_set() else "failed"
 
     async def _deliver_scheduled_result(
         self, delivery: Any, text: str, authored_by: str = "agent",
