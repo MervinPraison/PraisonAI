@@ -198,15 +198,24 @@ def parse_json(text: Any, allow_fence: bool = True) -> Tuple[bool, Any]:
     return True, value
 
 
+def _object_key_segment(key: Any) -> str:
+    """Encode a key without colliding with path separators, list indices, or markers."""
+    segment = str(key)
+    if segment in ("$", "*") or (segment.isascii() and segment.isdecimal()):
+        return f"\\{segment}"
+    return segment.replace("\\", "\\\\").replace(".", "\\.")
+
+
 def flatten_fields(value: Any, prefix: str = "") -> Dict[str, Any]:
     """Leaf values by dotted path: {"a": {"b": 1}, "c": [2]} -> {"a.b": 1, "c.0": 2}.
 
+    Object keys escape backslashes, dots, and reserved path segments with a backslash.
     An empty dict or list is itself a leaf, so it is still compared.
     """
     out: Dict[str, Any] = {}
     if isinstance(value, dict) and value:
         for k, v in value.items():
-            out.update(flatten_fields(v, f"{prefix}{k}."))
+            out.update(flatten_fields(v, f"{prefix}{_object_key_segment(k)}."))
     elif isinstance(value, list) and value:
         for i, v in enumerate(value):
             out.update(flatten_fields(v, f"{prefix}{i}."))
@@ -220,7 +229,8 @@ def _grouped_paths(value: Any, path: str = "", grouped: str = "") -> Dict[str, s
     out: Dict[str, str] = {}
     if isinstance(value, dict) and value:
         for k, v in value.items():
-            out.update(_grouped_paths(v, f"{path}{k}.", f"{grouped}{k}."))
+            segment = _object_key_segment(k)
+            out.update(_grouped_paths(v, f"{path}{segment}.", f"{grouped}{segment}."))
     elif isinstance(value, list) and value:
         for i, v in enumerate(value):
             out.update(_grouped_paths(v, f"{path}{i}.", f"{grouped}*."))

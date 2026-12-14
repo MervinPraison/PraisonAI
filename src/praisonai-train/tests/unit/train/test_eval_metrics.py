@@ -79,6 +79,19 @@ class TestJson:
             "a.b": 1, "c.0": 2, "c.1.d": 3, "e": {}}
         assert m.flatten_fields(5) == {"$": 5}
 
+    def test_flatten_preserves_literal_keys_and_nested_paths(self):
+        assert m.flatten_fields({"a.b": 1, "a": {"b": 2}, r"a\b": 3, "$": 4}) == {
+            r"a\.b": 1, "a.b": 2, r"a\\b": 3, r"\$": 4,
+        }
+
+    @pytest.mark.parametrize(("prediction", "reference", "path"), [
+        ({"a.b": 1}, {"a": {"b": 1}}, "a.b"),
+        ({"items": {"0": 1}}, {"items": [1]}, "items.0"),
+        ({"$": []}, [], "$"),
+    ])
+    def test_field_matches_does_not_score_different_structures(self, prediction, reference, path):
+        assert m.field_matches(prediction, reference) == {path: False}
+
     def test_field_matches_is_per_reference_leaf(self):
         hits = m.field_matches({"total": 42.0, "vendor": "ACME", "extra": 1},
                                {"total": 42, "vendor": "Acme", "date": "2026-01-01"})
@@ -147,6 +160,14 @@ class TestCompute:
             "items.0.n": 1.0, "items.1.n": 0.0, "t": 0.5}
         assert m.compute_metrics(preds, refs, group_list_items=True)["per_field"] == {
             "items.*.n": pytest.approx(2 / 3, abs=1e-6), "t": 0.5}
+
+    def test_group_list_items_distinguishes_literal_wildcard_keys(self):
+        refs = [{"items": [1, 2]}, {"items": {"*": 3}}]
+        preds = [{"items": [1, 2]}, {"items": {"*": 9}}]
+
+        out = m.compute_metrics(preds, refs, group_list_items=True)
+
+        assert out["per_field"] == {"items.*": 1.0, r"items.\*": 0.0}
 
     def test_token_f1_is_reported(self):
         out = m.compute_metrics(["cat sat down", "x"], ["the cat sat here", "x"])
