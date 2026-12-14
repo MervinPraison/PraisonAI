@@ -163,6 +163,43 @@ async def test_media_serializer_receives_original_bytes(monkeypatch, mode, when)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('mode', ['async', 'stream'])
+@pytest.mark.parametrize('kind', ['wrap', 'passthrough', 'extra'])
+async def test_media_in_wrapped_or_extra_content(monkeypatch, mode, kind):
+    class Extra(BaseModel):
+        model_config = {'extra': 'allow'}
+        status: str
+
+    class Wrapped(BaseModel):
+        status: str
+        content: list
+
+        @field_serializer('content', mode='wrap')
+        def render(self, parts, handler, info):
+            assert info.mode == 'json'
+            assert parts[0]['data'] == b'\xff\x00'
+            return handler(parts) + [{'type': 'text', 'text': 'wrapped'}]
+
+    class Passthrough(BaseModel):
+        status: str
+        content: list
+
+        @field_serializer('content', mode='wrap')
+        def render(self, parts, handler):
+            return handler(parts)
+
+    model = {'wrap': Wrapped, 'passthrough': Passthrough, 'extra': Extra}[kind]
+    report = model(
+        status='ok', content=[{'type': 'image', 'data': b'\xff\x00'}])
+    expected = json.dumps({'status': 'ok'}) + ('\nwrapped' if kind == 'wrap' else '')
+    messages = await assert_tool_result(monkeypatch, mode, report, expected)
+    images = [p['image_url']['url'] for m in messages if isinstance(m['content'], list)
+              for p in m['content'] if p['type'] == 'image_url']
+    assert images == ['data:image/png;base64,/wA=']
+    assert report.content[0]['data'] == b'\xff\x00'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['async', 'stream'])
 @pytest.mark.parametrize('encoding', ['utf8', 'hex', 'base64'])
 @pytest.mark.parametrize('custom', [False, True])
 async def test_media_encoding_is_independent_of_model_bytes(monkeypatch, mode, encoding, custom):

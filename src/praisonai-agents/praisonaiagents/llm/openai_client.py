@@ -160,8 +160,11 @@ def _encode_structured_tool_result(value: Any, *, media: bool = False) -> Any:
         raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
     content = getattr(value, "content", None) if media else None
     if isinstance(value, BaseModel):
-        if ("content" not in type(value).model_fields or not isinstance(content, list)
-                or not any(_is_binary_image(p) for p in content)):
+        if not isinstance(content, list) or not any(_is_binary_image(p) for p in content):
+            return value.model_dump(mode="json")
+        if "content" not in type(value).model_fields:
+            if value.model_extra and "content" in value.model_extra:
+                value = value.model_copy(update={"content": [_json_media_part(p) for p in content]})
             return value.model_dump(mode="json")
         return _dump_media_model(value)
     result = {field.name: getattr(value, field.name) for field in fields(value)
@@ -194,6 +197,13 @@ def _dump_media_model(value: BaseModel) -> Any:
             if original is not None:
                 # Custom serializers see the raw bytes and choose the final order.
                 def serialize(*args):
+                    if serializer["type"] == "function-wrap":
+                        # The delegate encodes bytes before the wrapper returns.
+                        # Keep raw input available to the wrapper itself.
+                        args = list(args)
+                        index = -2 if serializer.get("info_arg") else -1
+                        delegate = args[index]
+                        args[index] = lambda parts, *rest: delegate(encode_images(parts), *rest)
                     return encode_images(original(*args))
 
                 field["serialization"] = {**serializer, "function": serialize}
