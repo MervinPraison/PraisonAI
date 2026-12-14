@@ -836,7 +836,6 @@ class DefaultSessionStore:
     def _summarise_overflow(
         new_turns: List["SessionMessage"],
         prior_summary: Optional["SessionMessage"] = None,
-        archived_messages: Optional[List["SessionMessage"]] = None,
     ) -> "SessionMessage":
         """Roll up newly overflowed turns into one synthetic summary message.
 
@@ -845,9 +844,14 @@ class DefaultSessionStore:
         """
         prior_count = int(prior_summary.metadata.get("compacted_count", 0) or 0) if prior_summary else 0
         count = prior_count + len(new_turns)
-        turns = archived_messages if archived_messages is not None else new_turns
-        excerpts = [f"{m.role}: {m.content[:200]}" for m in turns[-10:]]
-        summary_text = f"Previous conversation: {count} messages archived.\nRecent excerpts:\n" + "\n".join(excerpts)
+        # Keep conversation data out of the system prompt. Only carry excerpts
+        # through the active summary, which is discarded by clear_session.
+        previous = prior_summary.metadata.get("recent_excerpts", []) if prior_summary else []
+        excerpts = [
+            {"role": m.role, "content": m.content[:200]}
+            for m in new_turns[-10:] if isinstance(m.content, str) and m.content
+        ]
+        summary_text = f"Previous conversation: {count} messages archived."
 
         return SessionMessage(
             role="system",
@@ -855,6 +859,7 @@ class DefaultSessionStore:
             metadata={
                 "compaction": True,
                 "compacted_count": count,
+                "recent_excerpts": (previous + excerpts)[-10:],
             },
         )
 
@@ -924,7 +929,7 @@ class DefaultSessionStore:
                 session.session_id,
                 len(session.archived_messages),
             )
-        summary = self._summarise_overflow(to_archive, prior_summary=prior_summary, archived_messages=session.archived_messages)
+        summary = self._summarise_overflow(to_archive, prior_summary=prior_summary)
         new_messages = [summary, *recent]
         self._shift_checkpoint_anchor(
             session, len(session.messages) - len(new_messages)

@@ -1037,8 +1037,9 @@ class TestSessionArchive:
 class TestRetentionPolicy:
     """Tests for the non-destructive retention policy (Issue #2709)."""
 
-    def test_default_rollup_is_bounded_and_retains_recent_archive_content(self):
+    def test_default_rollup_is_bounded_and_retains_recent_archive_content(self, monkeypatch):
         with tempfile.TemporaryDirectory() as tmpdir:
+            monkeypatch.setattr(DefaultSessionStore, "_spill_dir", lambda self: tmpdir + "/spill")
             store = DefaultSessionStore(session_dir=tmpdir)
             for i in range(220):
                 store.add_user_message("s", f"archived marker {i} " + "x" * 300)
@@ -1046,9 +1047,32 @@ class TestRetentionPolicy:
             session = reloaded.get_session("s")
             summary = reloaded.get_chat_history("s")[0]["content"]
             assert len(summary) < 3000
-            assert "archived marker 119" in summary
+            assert "archived marker" not in summary
+            excerpts = session.messages[0].metadata["recent_excerpts"]
+            assert len(excerpts) == 10
+            assert excerpts[-1]["content"].startswith("archived marker 119")
+            assert len(excerpts[-1]["content"]) == 200
             assert session.messages[0].metadata["compacted_count"] == 120
             assert len(session.archived_messages) == 120
+
+    def test_rollup_after_clear_with_null_content(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(DefaultSessionStore, "_spill_dir", lambda self: str(tmp_path / "spill"))
+        store = DefaultSessionStore(session_dir=str(tmp_path), active_window=4)
+        for i in range(6):
+            store.add_user_message("s", f"old {i}")
+        assert store.clear_session("s")
+        restored = store.get_session("s")
+        restored.messages.append(SessionMessage(role="assistant", content=None))
+        assert store._save_session(restored)
+        store = DefaultSessionStore(session_dir=str(tmp_path), active_window=4)
+        assert store.get_session("s").messages[0].content is None
+        for i in range(5):
+            store.add_user_message("s", f"fresh {i}")
+        session = store.get_session("s")
+        assert session.messages[0].metadata["recent_excerpts"] == [
+            {"role": "user", "content": "fresh 0"}
+        ]
+        assert session.messages[-1].content == "fresh 4"
 
     def test_compact_is_default_and_non_destructive(self):
         """Default retention summarises + archives overflow instead of dropping it."""
