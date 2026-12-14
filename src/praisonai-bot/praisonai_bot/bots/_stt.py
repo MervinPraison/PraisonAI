@@ -21,6 +21,7 @@ received]"``) instead of silently dropping the user's message.
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -42,7 +43,7 @@ class SttConfig:
         model: Optional STT model override. Its provider prefix picks the
             provider (``openai/whisper-1``, ``groq/whisper-large-v3`` …). When
             unset, the first provider with a credential in the environment is
-            used (see :func:`resolve_stt_model`).
+            used.
     """
 
     enabled: bool = True
@@ -134,19 +135,18 @@ _STT_MODELS_BY_KEY = (
     ("GROQ_API_KEY", "groq/whisper-large-v3"),
 )
 
-# Degraded-owner identity surfaced by ``gateway status --json``.
-_STT_OWNER = ("capability", "stt")
+# Process-local status of automatic routing. Explicit model calls do not
+# affect the default path, which other channels may still be using.
+_STT_OWNER = ("capability", "stt/default")
 
 
-def resolve_stt_model(model: Optional[str] = None) -> Optional[str]:
+def _resolve_stt_model(model: Optional[str] = None) -> Optional[str]:
     """Return the STT model to use, or ``None`` when no provider is available.
 
     An explicit ``model`` always wins. Otherwise the first provider in
     ``_STT_MODELS_BY_KEY`` whose API key is set is chosen, so a gateway with
     only a Groq key transcribes without extra configuration.
     """
-    import os
-
     if model:
         return model
     for env_var, candidate in _STT_MODELS_BY_KEY:
@@ -213,12 +213,12 @@ def transcribe_media_path(
     drop the message.
 
     If no provider is detected, the tool still gets to resolve its default.
-    A failed default attempt records a degraded capability in
-    ``gateway status --json``.
+    Automatic attempts report their last outcome in ``gateway status --json``.
+    A channel with an explicit model leaves the shared default status alone.
     """
     if not audio_path:
         return None
-    resolved = resolve_stt_model(model)
+    resolved = _resolve_stt_model(model)
     try:
         from praisonai_bot.tools.audio import stt_tool
     except Exception as e:  # pragma: no cover — optional heavy deps
@@ -240,8 +240,8 @@ def transcribe_media_path(
             return text
         return None
 
-    if resolved is None:
-        _mark_stt_degraded("default speech-to-text provider could not transcribe")
+    if not model:
+        _mark_stt_degraded("last automatic speech-to-text transcription failed")
     logger.warning("STT failed: %s", result.get("error"))
     return None
 
@@ -261,7 +261,6 @@ async def transcribe_audio_bytes(
     voice note is never silently dropped.
     """
     import asyncio
-    import os
 
     from ._media import cache_inbound_media, resolve_max_inbound_media_bytes
 
@@ -298,7 +297,6 @@ __all__ = [
     "SttConfig",
     "DEFAULT_VOICE_PLACEHOLDER",
     "resolve_stt_config",
-    "resolve_stt_model",
     "transcribe_media_path",
     "transcribe_audio_bytes",
 ]

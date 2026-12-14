@@ -4,7 +4,7 @@ import pytest
 
 from praisonai_bot.bots import _stt
 from praisonai_bot.bots._session import durability_degraded_owners
-from praisonai_bot.bots._stt import resolve_stt_model, transcribe_media_path
+from praisonai_bot.bots._stt import _resolve_stt_model, transcribe_media_path
 
 _KEYS = [env for env, _ in _stt._STT_MODELS_BY_KEY]
 
@@ -27,15 +27,15 @@ def _stt_owner():
 
 def test_explicit_model_wins(monkeypatch):
     monkeypatch.setenv("GROQ_API_KEY", "g")
-    assert resolve_stt_model("deepgram/nova-2") == "deepgram/nova-2"
+    assert _resolve_stt_model("deepgram/nova-2") == "deepgram/nova-2"
 
 
 def test_auto_detects_provider_from_available_key(monkeypatch):
-    assert resolve_stt_model() is None
+    assert _resolve_stt_model() is None
     monkeypatch.setenv("GROQ_API_KEY", "g")
-    assert resolve_stt_model() == "groq/whisper-large-v3"
+    assert _resolve_stt_model() == "groq/whisper-large-v3"
     monkeypatch.setenv("OPENAI_API_KEY", "o")
-    assert resolve_stt_model() == "openai/whisper-1"
+    assert _resolve_stt_model() == "openai/whisper-1"
 
 
 def test_no_provider_records_degraded_after_default_failure(tmp_path, monkeypatch):
@@ -102,3 +102,34 @@ def test_no_detected_key_keeps_existing_provider_resolution(tmp_path, monkeypatc
     monkeypatch.setattr(audio_mod, "stt_tool", _configured_backend)
     assert transcribe_media_path(str(audio)) == "local backend"
     assert not _stt_owner()
+
+
+
+@pytest.mark.asyncio
+async def test_automatic_stt_failure_and_recovery_appear_in_gateway_health(monkeypatch):
+    from praisonaiagents.bots import BotConfig
+    from praisonai_bot.gateway.server import WebSocketGateway
+    from praisonai_bot.tools import audio as audio_mod
+
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+    gateway = WebSocketGateway()
+    attempted = []
+
+    def refused(path, *, language, model):
+        attempted.append(model)
+        return {"success": False, "error": "provider rejected the request"}
+
+    monkeypatch.setattr(audio_mod, "stt_tool", refused)
+    assert await _stt.transcribe_audio_bytes(b"OggS", BotConfig()) == _stt.DEFAULT_VOICE_PLACEHOLDER
+    assert attempted == ["groq/whisper-large-v3"]
+    assert any(
+        (owner["owner_kind"], owner["owner_id"]) == _stt._STT_OWNER
+        for owner in gateway.health().get("degraded_owners", [])
+    )
+
+    monkeypatch.setattr(audio_mod, "stt_tool", lambda *args, **kwargs: {"success": True, "text": "hello"})
+    assert await _stt.transcribe_audio_bytes(b"OggS", BotConfig()) == "hello"
+    assert not any(
+        (owner["owner_kind"], owner["owner_id"]) == _stt._STT_OWNER
+        for owner in gateway.health().get("degraded_owners", [])
+    )
