@@ -161,6 +161,22 @@ class TestCompute:
         out = m.compute_metrics(["", "x"], ["", ""])
         assert out["cer"] == pytest.approx(0.5)
 
+    def test_edit_distance_is_shared_between_cer_aggregates(self, monkeypatch):
+        calls = []
+        edit_distance = m.edit_distance
+
+        def track_distance(prediction, reference):
+            calls.append((prediction, reference))
+            return edit_distance(prediction, reference)
+
+        monkeypatch.setattr(m, "edit_distance", track_distance)
+
+        out = m.compute_metrics([" kitten ", "x", ""], ["sitting", "", ""])
+
+        assert out["cer"] == pytest.approx(4 / 7, abs=1e-6)
+        assert out["mean_cer"] == pytest.approx((3 / 7 + 1) / 3, abs=1e-6)
+        assert calls == [("kitten", "sitting"), ("x", ""), ("", "")]
+
     def test_compare_and_report(self):
         base = m.compute_metrics(["x", "y"], ["a", "b"])
         tuned = m.compute_metrics(["a", "b"], ["a", "b"])
