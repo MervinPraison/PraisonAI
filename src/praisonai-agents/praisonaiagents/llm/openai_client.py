@@ -21,6 +21,7 @@ import threading
 from typing import Any, Dict, List, Optional, Union, AsyncIterator, Iterator, Callable, Tuple, NoReturn, TYPE_CHECKING
 from pydantic import BaseModel
 from dataclasses import dataclass, fields, is_dataclass
+from datetime import date, time as datetime_time
 import inspect
 from pathlib import Path
 
@@ -150,6 +151,8 @@ from ..agent.tool_execution import (
 )
 
 def _encode_structured_tool_result(value: Any) -> Any:
+    if isinstance(value, (date, datetime_time)):
+        return value.isoformat()
     if isinstance(value, BaseModel):
         return value.model_dump(mode="json")
     if is_dataclass(value) and not isinstance(value, type):

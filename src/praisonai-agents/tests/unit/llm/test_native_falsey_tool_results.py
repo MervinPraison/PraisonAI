@@ -3,6 +3,7 @@
 import json
 from copy import deepcopy
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -16,6 +17,8 @@ from praisonaiagents.llm.openai_client import OpenAIClient
 def isolate_client_workspace(monkeypatch, tmp_path):
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
 
 
 @pytest.mark.asyncio
@@ -42,6 +45,22 @@ async def test_native_tool_loop_preserves_structured_result(monkeypatch, mode, r
     await assert_tool_result(
         monkeypatch, mode, {'receipt': receipt_type(total=42)},
         json.dumps({'receipt': {'total': 42}}),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['sync', 'async', 'stream'])
+async def test_native_tool_loop_preserves_nested_timestamp(monkeypatch, mode):
+    @dataclass
+    class Event:
+        timestamp: datetime
+        count: int
+        active: bool
+
+    event = Event(datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc), 0, False)
+    await assert_tool_result(
+        monkeypatch, mode, {'events': [event]},
+        json.dumps({'events': [{'timestamp': '2026-01-02T03:04:05+00:00', 'count': 0, 'active': False}]}),
     )
 
 
