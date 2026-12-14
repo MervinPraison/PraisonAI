@@ -164,7 +164,7 @@ pub struct Usage {
 pub const DEFAULT_MODEL: &str = "gpt-6-luna";
 
 /// Default OpenAI-compatible API base URL.
-pub const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
+pub(crate) const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 
 /// Process-wide HTTP client.
 ///
@@ -178,10 +178,15 @@ pub(crate) fn shared_http_client() -> reqwest::Client {
 }
 
 /// Resolve the API base URL: the explicit value, else `OPENAI_BASE_URL`, else
-/// [`DEFAULT_BASE_URL`]. Same order as the Python and TypeScript SDKs. A
-/// trailing `/` is removed so paths can be appended.
+/// the legacy `OPENAI_API_BASE`, else [`DEFAULT_BASE_URL`]. Same order as the
+/// Python SDK (TypeScript reads `OPENAI_BASE_URL` only). A trailing `/` is
+/// removed so paths can be appended.
 pub(crate) fn resolve_base_url(explicit: Option<&str>) -> String {
-    base_url_from(explicit, std::env::var("OPENAI_BASE_URL").ok())
+    let non_empty = |name: &str| std::env::var(name).ok().filter(|s| !s.trim().is_empty());
+    base_url_from(
+        explicit,
+        non_empty("OPENAI_BASE_URL").or_else(|| non_empty("OPENAI_API_BASE")),
+    )
 }
 
 fn base_url_from(explicit: Option<&str>, from_env: Option<String>) -> String {

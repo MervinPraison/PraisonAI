@@ -177,7 +177,10 @@ anyhow = "1"                                       # Error context
 clap = { version = "4", features = ["derive"] }   # CLI parsing
 tracing = "0.1"                                    # Logging
 uuid = { version = "1", features = ["v4"] }       # Session IDs
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots", ...] } # HTTP client (rustls, no OpenSSL)
+reqwest = { version = "0.12", default-features = false, features = [
+    "json", "stream", "charset", "http2", "macos-system-configuration",
+    "rustls-tls-native-roots",
+] }                                                # HTTP client (rustls, no OpenSSL; needs the host CA store)
 ```
 
 ---
@@ -1129,6 +1132,7 @@ Current implementation status tracked in `FEATURE_PARITY_TRACKER.json`.
 | Variable | Purpose | Default |
 |----------|---------|---------|
 | `OPENAI_API_KEY` | OpenAI API authentication | Required |
+| `OPENAI_BASE_URL` | OpenAI-compatible API base URL (falls back to legacy `OPENAI_API_BASE`, then `https://api.openai.com/v1`); an explicit `base_url` wins | - |
 | `RUST_LOG` | Tracing log filter | - |
 
 The model is set in code or with the CLI `--model` flag. The crate reads no `PRAISONAI_*` environment variable.
