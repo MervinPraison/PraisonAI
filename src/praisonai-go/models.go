@@ -65,6 +65,19 @@ type StatusResponse struct {
 	RetryAfter  *int        `json:"retry_after"`
 }
 
+func (r *StatusResponse) UnmarshalJSON(data []byte) error {
+	type response StatusResponse
+	wire := struct {
+		*response
+		CompletedAt *completionTime `json:"completed_at"`
+	}{(*response)(r), (*completionTime)(r.CompletedAt)}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	r.CompletedAt = (*time.Time)(wire.CompletedAt)
+	return nil
+}
+
 // ResultResponse is the final state of a succeeded, failed, or cancelled job.
 // Result can contain any JSON value.
 type ResultResponse struct {
@@ -78,6 +91,40 @@ type ResultResponse struct {
 	CompletedAt     *time.Time                 `json:"completed_at"`
 	DurationSeconds *float64                   `json:"duration_seconds"`
 	Error           *string                    `json:"error"`
+}
+
+func (r *ResultResponse) UnmarshalJSON(data []byte) error {
+	type response ResultResponse
+	wire := struct {
+		*response
+		CompletedAt *completionTime `json:"completed_at"`
+	}{(*response)(r), (*completionTime)(r.CompletedAt)}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	r.CompletedAt = (*time.Time)(wire.CompletedAt)
+	return nil
+}
+
+type completionTime time.Time
+
+func (t *completionTime) UnmarshalJSON(data []byte) error {
+	err := (*time.Time)(t).UnmarshalJSON(data)
+	if err == nil {
+		return nil
+	}
+
+	// SQLite restart reconciliation can serialize a UTC completion time without a zone.
+	var value string
+	if json.Unmarshal(data, &value) != nil {
+		return err
+	}
+	parsed, parseErr := time.Parse("2006-01-02T15:04:05", value)
+	if parseErr != nil {
+		return err
+	}
+	*t = completionTime(parsed)
+	return nil
 }
 
 // ListOptions filters the collection. Zero values use the server defaults.

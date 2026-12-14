@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 func TestJobsLifecycle(t *testing.T) {
@@ -87,6 +88,70 @@ func TestJobsLifecycle(t *testing.T) {
 	cancelled, err := client.Cancel(ctx, jobID)
 	if err != nil || cancelled.Status != StatusCancelled {
 		t.Fatalf("cancel = %+v, %v", cancelled, err)
+	}
+}
+
+func TestJobCompletionTimestamps(t *testing.T) {
+	utc := time.Date(2026, 12, 14, 11, 5, 29, 614779000, time.UTC)
+	for _, tt := range []struct {
+		name, timestamp string
+		want            *time.Time
+		wantError       bool
+	}{
+		{"reconciled", `,"completed_at":"2026-12-14T11:05:29.614779"`, &utc, false},
+		{"UTC", `,"completed_at":"2026-12-14T11:05:29.614779Z"`, &utc, false},
+		{"offset", `,"completed_at":"2026-12-14T19:05:29.614779+08:00"`, &utc, false},
+		{"null", `,"completed_at":null`, nil, false},
+		{"missing", "", nil, false},
+		{"invalid", `,"completed_at":"invalid"`, nil, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			payload := `{"job_id":"run_sample","status":"failed"` + tt.timestamp + `}`
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/v1/runs" {
+					io.WriteString(w, `{"jobs":[`+payload+`]}`)
+					return
+				}
+				io.WriteString(w, payload)
+			}))
+			defer server.Close()
+
+			client, err := NewClient(server.URL, "", server.Client())
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.Background()
+			check := func(endpoint string, got *time.Time, err error) {
+				t.Helper()
+				if (err != nil) != tt.wantError {
+					t.Errorf("%s: unexpected error: %v", endpoint, err)
+				} else if !tt.wantError && ((got == nil) != (tt.want == nil) ||
+					got != nil && (!got.Equal(*tt.want) || tt.name == "reconciled" && got.Location() != time.UTC)) {
+					t.Errorf("%s: completed_at = %v, want %v", endpoint, got, tt.want)
+				}
+			}
+
+			status, err := client.Status(ctx, "run_sample")
+			if err != nil {
+				check("status", nil, err)
+			} else {
+				check("status", status.CompletedAt, nil)
+			}
+			result, err := client.Result(ctx, "run_sample")
+			if err != nil {
+				check("result", nil, err)
+			} else {
+				check("result", result.CompletedAt, nil)
+			}
+			page, err := client.List(ctx, ListOptions{})
+			if err != nil {
+				check("list", nil, err)
+			} else if len(page.Jobs) != 1 {
+				t.Errorf("list: got %d jobs, want 1", len(page.Jobs))
+			} else {
+				check("list", page.Jobs[0].CompletedAt, nil)
+			}
+		})
 	}
 }
 
