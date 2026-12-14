@@ -57,6 +57,10 @@ class ReplyTarget:
 
 
 # Bound by :func:`reply_target` for one turn (copied into executor threads).
+# Upper bound on one voice post from a worker loop (router retries included);
+# past it the turn stays in the combined reply instead of holding the session.
+_VOICE_POST_TIMEOUT = 60.0
+
 REPLY_TARGET: contextvars.ContextVar[Optional[ReplyTarget]] = contextvars.ContextVar(
     "praisonai_bot_room_reply_target", default=None
 )
@@ -315,7 +319,12 @@ class GatewayRoom:
             if target.loop is None or target.loop is running or target.loop.is_closed():
                 return bool(await send)
             # The turn runs on a worker loop; the channel bots live on the gateway loop.
-            return bool(await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(send, target.loop)))
+            future = asyncio.run_coroutine_threadsafe(send, target.loop)
+            try:
+                return bool(await asyncio.wait_for(asyncio.wrap_future(future), _VOICE_POST_TIMEOUT))
+            except asyncio.TimeoutError:
+                future.cancel()
+                raise
         except Exception:
             logger.warning(
                 "Room %r voice %r could not post via %r; keeping it in the reply",

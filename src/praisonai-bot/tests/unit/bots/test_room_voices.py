@@ -2,6 +2,7 @@
 
 import asyncio
 import contextvars
+import threading
 
 import pytest
 from praisonai_bot.bots._room import REPLY_TARGET, GatewayRoom, build_rooms, reply_target
@@ -288,7 +289,8 @@ def test_team_chat_example_validates(monkeypatch):
 # ── gateway wiring ─────────────────────────────────────────────────────
 
 
-def test_gateway_agent_limits_reach_room_member_clones():
+def test_gateway_agent_limits_reach_room_member_clones(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     from praisonai_bot.gateway.server import WebSocketGateway
 
     gw = WebSocketGateway()
@@ -305,7 +307,8 @@ def test_gateway_agent_limits_reach_room_member_clones():
 
 @pytest.mark.parametrize("key", ["max_budget", "max_execution_time"])
 @pytest.mark.parametrize("bad", [0, -1, "1", True, float("nan"), float("inf")])
-def test_gateway_rejects_bad_agent_limits(key, bad):
+def test_gateway_rejects_bad_agent_limits(key, bad, tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     from praisonai_bot.bots._config_schema import AgentConfigSchema
     from praisonai_bot.gateway.server import WebSocketGateway
 
@@ -379,3 +382,23 @@ def test_post_room_voice_splits_to_the_platform_limit():
     gw = _gateway(bot, router)
     assert asyncio.run(gw._post_room_voice("tg", "-100", "", "first part.\n\nsecond part")) is True
     assert len(router.calls) >= 2 and all(len(text) <= 10 for _, text in router.calls)
+
+
+def test_stuck_cross_loop_post_times_out_and_keeps_the_turn(monkeypatch):
+    import praisonai_bot.bots._room as room_mod
+
+    monkeypatch.setattr(room_mod, "_VOICE_POST_TIMEOUT", 0.2)
+    gateway_loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=gateway_loop.run_forever, daemon=True)
+    thread.start()
+    try:
+        async def stuck(channel, chat_id, thread_id, text):
+            await asyncio.sleep(30)
+            return True
+
+        room = _room({"lead": "tg_lead"}, stuck)
+        target = room_mod.ReplyTarget(chat_id="1", thread_id="", loop=gateway_loop)
+        assert asyncio.run(room._post_voice(target, "lead", "hi")) is False
+    finally:
+        gateway_loop.call_soon_threadsafe(gateway_loop.stop)
+        thread.join(2)
