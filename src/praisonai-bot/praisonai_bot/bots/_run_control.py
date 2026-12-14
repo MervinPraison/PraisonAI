@@ -116,6 +116,7 @@ class SessionRunState:
         self.interrupt_deferred = False  # Last busy message was queued, not interrupting
         self.store_run_id: Optional[str] = None  # Claim held in the shared store
         self.queued_in_store = False  # This run queued a follow-up in the store
+        self.store_handoff: Optional[str] = None  # Handed off, not yet consumed
 
 
 class SessionRunControl:
@@ -150,6 +151,7 @@ class SessionRunControl:
                 store; otherwise the message is queued in the store's pending
                 slot, and the claim holder picks it up when its run finishes.
                 ``None`` (default) keeps the in-process behaviour.
+                Experimental and Python-only; no bot or config path sets it.
         """
         self._store = store
         try:
@@ -204,8 +206,32 @@ class SessionRunControl:
             session = self._get_session(user_id)
             session.last_activity = time.time()  # Update activity timestamp
             
+            # Resubmission of the follow-up handed off by finish_run(). The
+            # text stays durable in the store until consume_handoff().
+            is_handoff = self._store is not None and (
+                session.store_handoff is not None and text == session.store_handoff
+            )
+            if is_handoff:
+                session.store_handoff = None
+            if is_handoff and session.is_running:
+                # Another local message took the slot first; the handoff is
+                # still on the claim row and comes back at that run's finish.
+                session.queued_in_store = True
+                session.interrupt_deferred = False
+                return RunDecision.QUEUED
+
             if not session.is_running:
-                if self._store is not None:
+                if is_handoff:
+                    held = await asyncio.to_thread(
+                        self._store.consume_handoff, user_id, session.store_run_id
+                    )
+                    if not held:
+                        # Lease lost: the new owner already re-queued the text.
+                        session.store_run_id = None
+                        session.interrupt_deferred = False
+                        return RunDecision.QUEUED
+                    session.queued_in_store = False
+                elif self._store is not None:
                     # Reuse a claim kept by a handoff in finish_run().
                     run_id = session.store_run_id or uuid.uuid4().hex
                     outcome = await asyncio.to_thread(
@@ -369,6 +395,7 @@ class SessionRunControl:
                 )
                 session.store_run_id = None
                 session.queued_in_store = False
+                session.store_handoff = None
             session.is_running = False
             session.pending_message = None
             session.interrupt_controller = None
@@ -406,19 +433,18 @@ class SessionRunControl:
             # Race protection: only clear if this is the current generation
             if run_generation is None or run_generation == session.run_generation:
                 if self._store is not None and session.store_run_id is not None:
-                    # Atomically take pending (keeping the claim for the
-                    # follow-up) or release, so no queued text is stranded.
+                    # Atomically take pending (keeping the claim and the text
+                    # durable for the follow-up) or release, so no queued text
+                    # is stranded. The store copy includes any earlier
+                    # unconsumed handoff, so it replaces the local slot.
                     handoff = await asyncio.to_thread(
                         self._store.release_or_handoff, user_id, session.store_run_id
                     )
                     session.queued_in_store = False
+                    session.pending_message = handoff
+                    session.store_handoff = handoff
                     if handoff is None:
                         session.store_run_id = None
-                    else:
-                        local = session.pending_message
-                        session.pending_message = (
-                            handoff if local is None else f"{local}\n{handoff}"
-                        )
                 session.is_running = False
                 session.interrupt_controller = None
                 session.start_time = None

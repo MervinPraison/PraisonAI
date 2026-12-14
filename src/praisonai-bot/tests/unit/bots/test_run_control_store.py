@@ -35,8 +35,16 @@ def test_store_transitions_are_claim_or_enqueue_and_release_or_handoff(tmp_path)
     assert store.claim_or_enqueue("u", "r2", "c") == "merged"
     assert store.release_or_handoff("u", "r2") is None  # not the holder
     assert store.release_or_handoff("u", "r1") == "b\nc"  # claim kept
+    assert store.consume_handoff("u", "r2") is False  # not the holder
+    assert store.claim_or_enqueue("u", "r2", "d") == "queued"
+    # Unconsumed handoff stays durable and is handed off again first.
+    assert store.release_or_handoff("u", "r1") == "b\nc\nd"
+    assert store.consume_handoff("u", "r1") is True
+    assert store.release_or_handoff("u", "r1") is None  # nothing left: released
+    assert store.claim_or_enqueue("u", "r1", "x") == "run"
     assert store.claim_or_enqueue("u", "r2", "d") == "queued"
     assert store.release_or_handoff("u", "r1") == "d"
+    assert store.consume_handoff("u", "r1") is True
     assert store.release_or_handoff("u", "r1") is None  # released
     assert store.claim_or_enqueue("u", "r2", "e") == "run"
 
@@ -142,6 +150,72 @@ async def test_pending_survives_restart(tmp_path, monkeypatch):
     store = SqliteRunControlStore(db, lease_seconds=60)
     assert store.claim_or_enqueue("u", "new", "x") == "run"
     assert store.release_or_handoff("u", "new") == "follow-up"
+
+
+def _advance(monkeypatch, seconds: float) -> None:
+    later = store_mod.time.time() + seconds
+    monkeypatch.setattr(store_mod, "time", types.SimpleNamespace(time=lambda: later))
+
+
+@pytest.mark.asyncio
+async def test_handoff_survives_worker_loss_before_follow_up_starts(tmp_path, monkeypatch):
+    db = tmp_path / "loss.db"
+    a = SessionRunControl(store=SqliteRunControlStore(db, lease_seconds=60))
+    b = SessionRunControl(store=SqliteRunControlStore(db, lease_seconds=60))
+    assert await a.submit("u", "first") == RunDecision.RUN_NOW
+    assert await b.submit("u", "late") == RunDecision.QUEUED  # acknowledged
+    await a.finish_run("u", _gen(a))
+    assert a.next_pending("u") == "late"
+    del a  # worker exits before it resubmits the follow-up
+
+    # The dead owner's claim still blocks until its lease expires.
+    c = SessionRunControl(store=SqliteRunControlStore(db, lease_seconds=60))
+    assert await c.submit("u", "new") == RunDecision.QUEUED
+    _advance(monkeypatch, 120)
+    restarted = SessionRunControl(store=SqliteRunControlStore(db, lease_seconds=60))
+    assert await restarted.submit("u", "newest") == RunDecision.RUN_NOW
+    await restarted.finish_run("u", _gen(restarted))
+    assert restarted.next_pending("u") == "late\nnew"  # handoff first, not lost
+    assert await restarted.submit("u", "late\nnew") == RunDecision.RUN_NOW
+    await restarted.finish_run("u", _gen(restarted))
+    assert restarted.next_pending("u") is None
+
+
+@pytest.mark.asyncio
+async def test_expired_owner_resubmitting_handoff_does_not_duplicate(tmp_path, monkeypatch):
+    db = tmp_path / "zombie-handoff.db"
+    zombie = SessionRunControl(store=SqliteRunControlStore(db, lease_seconds=60))
+    other = SessionRunControl(store=SqliteRunControlStore(db, lease_seconds=60))
+    assert await zombie.submit("u", "first") == RunDecision.RUN_NOW
+    assert await other.submit("u", "late") == RunDecision.QUEUED
+    await zombie.finish_run("u", _gen(zombie))
+    pending = zombie.next_pending("u")
+
+    _advance(monkeypatch, 120)
+    assert await other.submit("u", "takeover") == RunDecision.RUN_NOW
+    # The stalled worker wakes and resubmits; the new owner already has it.
+    assert await zombie.submit("u", pending) == RunDecision.QUEUED
+    await other.finish_run("u", _gen(other))
+    assert other.next_pending("u") == "late"
+
+
+@pytest.mark.asyncio
+async def test_local_message_racing_handoff_resubmission_keeps_one_copy(tmp_path):
+    db = tmp_path / "local-race.db"
+    a = SessionRunControl(store=SqliteRunControlStore(db))
+    b = SessionRunControl(store=SqliteRunControlStore(db))
+    assert await a.submit("u", "first") == RunDecision.RUN_NOW
+    assert await b.submit("u", "late") == RunDecision.QUEUED
+    await a.finish_run("u", _gen(a))
+    pending = a.next_pending("u")
+    assert await a.submit("u", "new") == RunDecision.RUN_NOW  # wins the slot
+    assert await a.submit("u", pending) == RunDecision.QUEUED  # stays durable
+    await a.finish_run("u", _gen(a))
+    assert a.next_pending("u") == "late"
+    assert await a.submit("u", "late") == RunDecision.RUN_NOW
+    await a.finish_run("u", _gen(a))
+    assert a.next_pending("u") is None
+    assert _stranded(db) == []
 
 
 @pytest.mark.asyncio
