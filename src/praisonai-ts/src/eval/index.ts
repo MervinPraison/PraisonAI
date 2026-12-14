@@ -65,6 +65,12 @@ export async function accuracyEval(config: AccuracyEvalConfig): Promise<EvalResu
 export async function performanceEval(config: PerformanceEvalConfig): Promise<PerformanceResult> {
   const iterations = config.iterations ?? 10;
   const warmupRuns = config.warmupRuns ?? 2;
+  if (!Number.isSafeInteger(iterations) || iterations < 1) {
+    throw new RangeError('iterations must be a positive integer');
+  }
+  if (!Number.isSafeInteger(warmupRuns) || warmupRuns < 0) {
+    throw new RangeError('warmupRuns must be a non-negative integer');
+  }
   const times: number[] = [];
 
   // Warmup runs
@@ -85,7 +91,7 @@ export async function performanceEval(config: PerformanceEvalConfig): Promise<Pe
   const minTime = sortedTimes[0];
   const maxTime = sortedTimes[sortedTimes.length - 1];
   const p95Index = Math.floor(sortedTimes.length * 0.95);
-  const p95Time = sortedTimes[p95Index] || maxTime;
+  const p95Time = sortedTimes[p95Index];
 
   return {
     passed: true,
