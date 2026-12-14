@@ -162,17 +162,36 @@ def _encode_structured_tool_result(value: Any, *, media: bool = False) -> Any:
     if isinstance(value, BaseModel):
         if not isinstance(content, list) or not any(_is_binary_image(p) for p in content):
             return value.model_dump(mode="json")
-        # Let field serializers see the original bytes. Python mode also
-        # preserves any bytes they leave for the media formatter.
-        result = value.model_dump(mode="python")
-    else:
-        result = {field.name: getattr(value, field.name) for field in fields(value)
-                  if hasattr(value, field.name)}
-    if media and isinstance(result, dict) and isinstance(result.get("content"), list):
+        return _dump_media_model(value, content)
+    result = {field.name: getattr(value, field.name) for field in fields(value)
+              if hasattr(value, field.name)}
+    if media and isinstance(result.get("content"), list):
         result = {**result, "content": [_json_media_part(p) for p in result["content"]]}
-    if isinstance(value, BaseModel):
-        from pydantic_core import to_jsonable_python
-        return to_jsonable_python(result)
+    return result
+
+
+def _dump_media_model(value: BaseModel, content: list) -> Any:
+    # Give JSON-only serializers the original model, including the raw bytes.
+    try:
+        result = value.model_dump(mode="json")
+    except UnicodeDecodeError:
+        # Pydantic's default UTF-8 conversion cannot represent binary images.
+        parts = [_json_media_part(part) for part in content]
+        return value.model_copy(update={"content": parts}).model_dump(mode="json")
+
+    if value.model_config.get("ser_json_bytes", "utf8") != "utf8":
+        return result
+    if not isinstance(result, dict) or not isinstance(result.get("content"), list):
+        return result
+    # Only convert unchanged UTF-8 images that survived serialization. Never
+    # restore a removed part or assume that its position is unchanged.
+    originals = [p for p in content if _is_binary_image(p)]
+    for index, part in enumerate(result["content"]):
+        if not isinstance(part, dict) or not isinstance(part.get("data"), str):
+            continue
+        raw = {**part, "data": part["data"].encode("utf-8")}
+        if raw in originals:
+            result["content"][index] = _json_media_part(raw)
     return result
 
 

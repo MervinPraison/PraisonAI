@@ -116,39 +116,46 @@ async def test_media_keeps_unrecognized_content(monkeypatch, mode, model, data, 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('mode', ['async', 'stream'])
 @pytest.mark.parametrize('drop', [True, False])
-async def test_custom_media_serializer(monkeypatch, mode, drop):
+@pytest.mark.parametrize('when', ['always', 'json'])
+async def test_custom_media_serializer(monkeypatch, mode, drop, when):
     class Report(BaseModel):
         content: list
 
-        @field_serializer('content')
+        @field_serializer('content', when_used=when)
         def serialize_content(self, content):
             return [] if drop else content[::-1]
 
-    report = Report(content=[{'type': 'image', 'data': b'abc'}, {'finding': 'warning'}])
+    report = Report(content=[{'type': 'image', 'data': b'abc'}, {'finding': 'warning'},
+                             {'type': 'image', 'data': b'def'}])
     expected = {'content': [] if drop else [{'finding': 'warning'}]}
     messages = await assert_tool_result(monkeypatch, mode, report, json.dumps(expected))
     images = [p['image_url']['url'] for m in messages if isinstance(m['content'], list)
               for p in m['content'] if p['type'] == 'image_url']
-    assert images == ([] if drop else ['data:image/png;base64,YWJj'])
+    assert images == ([] if drop else ['data:image/png;base64,ZGVm', 'data:image/png;base64,YWJj'])
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('mode', ['async', 'stream'])
-async def test_media_serializer_receives_original_bytes(monkeypatch, mode):
+@pytest.mark.parametrize('when', ['always', 'json'])
+async def test_media_serializer_receives_original_bytes(monkeypatch, mode, when):
     import base64
 
     class Report(BaseModel):
         status: str
         content: list
 
-        @field_serializer('content')
+        @field_serializer('status', when_used='json')
+        def serialize_status(self, status):
+            return status.upper()
+
+        @field_serializer('content', when_used=when)
         def serialize_content(self, content):
             return [{'type': 'image', 'data': base64.b64encode(part['data']).decode()}
                     for part in reversed(content)]
 
     report = Report(status='ok', content=[{'type': 'image', 'data': b'abc'},
                                           {'type': 'image', 'data': b'\xff\x00'}])
-    messages = await assert_tool_result(monkeypatch, mode, report, '{"status": "ok"}')
+    messages = await assert_tool_result(monkeypatch, mode, report, '{"status": "OK"}')
     images = [p['image_url']['url'] for m in messages if isinstance(m['content'], list)
               for p in m['content'] if p['type'] == 'image_url']
     assert images == ['data:image/png;base64,/wA=', 'data:image/png;base64,YWJj']
