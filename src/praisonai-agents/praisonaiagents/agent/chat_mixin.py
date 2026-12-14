@@ -1628,6 +1628,12 @@ Your Role: {self.role}"""
                     logger.warning("Tool %r not recognized (no name)", tool)
                     continue
                 tool_def = self._generate_tool_definition(fname)
+                if not tool_def:
+                    # Per-turn tools (Task(tools=) / chat(tools=)) are not in
+                    # self.tools; build the schema from the callable passed in,
+                    # as _dispatch_tools() already makes them executable.
+                    from ..tools.schema import build_tool_definition
+                    tool_def = build_tool_definition(tool, fname)
                 if tool_def:
                     formatted_tools.append(tool_def)
                 else:
@@ -5078,6 +5084,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     response_format=_get_display_functions()['ReflectionOutput'],
                                     **_reflection_kwargs
                                 )
+                                # A paid call like any other: count it toward cost_summary / max_budget.
+                                self._record_llm_usage(*self._extract_llm_usage(reflection_response, model=_reflect_model))
 
                                 reflection_output = reflection_response.choices[0].message.parsed
 
@@ -5132,6 +5140,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             reflection_count += 1
                             continue  # Continue the loop for more reflections
 
+                        except BudgetExceededError:
+                            raise
                         except Exception as e:
                                 _get_display_functions()['display_error'](f"Error in parsing self-reflection json {e}. Retrying", console=self.console)
                                 logger.error("Reflection parsing failed.", exc_info=True)
@@ -5942,7 +5952,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         response_format=_get_display_functions()['ReflectionOutput'],
                                         **_areflection_kwargs
                                     )
-                                    
+                                    self._record_llm_usage(*self._extract_llm_usage(reflection_response, model=_reflect_model))
+
                                     reflection_output = reflection_response.choices[0].message.parsed
                                     
                                     if self.verbose:
@@ -6012,6 +6023,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     
                                     reflection_count += 1
                                     
+                                except BudgetExceededError:
+                                    raise
                                 except Exception as e:
                                     if self.verbose:
                                         _get_display_functions()['display_error'](f"Error in parsing self-reflection json {e}. Retrying", console=self.console)
@@ -6139,7 +6152,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         response_format=_get_display_functions()['ReflectionOutput'],
                                         **_areflection_kwargs
                                     )
-                                    
+                                    self._record_llm_usage(*self._extract_llm_usage(reflection_response, model=_reflect_model))
+
                                     reflection_output = reflection_response.choices[0].message.parsed
                                     
                                     if self.verbose:
@@ -6171,9 +6185,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         messages=regenerate_messages,
                                         **_regen_kwargs
                                     )
+                                    self._record_llm_usage(*self._extract_llm_usage(new_response, model=self.llm))
                                     response_text = new_response.choices[0].message.content
                                     reflection_count += 1
                                     
+                                except BudgetExceededError:
+                                    raise
                                 except Exception as e:
                                     if self.verbose:
                                         _get_display_functions()['display_error'](f"Error in parsing self-reflection json {e}. Retrying", console=self.console)

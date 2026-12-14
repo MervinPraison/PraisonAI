@@ -1912,8 +1912,10 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         self.max_reflect = max_reflect
         self.min_reflect = min_reflect
         self.reflect_prompt = reflect_prompt
-        # Use the same model selection logic for reflect_llm (cached for performance)
-        self.reflect_llm = reflect_llm or Agent._get_default_model()
+        # Reflect on the agent's own model unless one is named; the SDK default
+        # may not be served by the agent's endpoint.
+        _own_model = self.llm if isinstance(self.llm, str) else None
+        self.reflect_llm = reflect_llm or _own_model or Agent._get_default_model()
         self._console = None  # Lazy load console when needed
         
         # Initialize system prompt
