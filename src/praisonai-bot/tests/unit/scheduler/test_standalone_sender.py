@@ -27,6 +27,11 @@ from praisonai_bot.scheduler.executor import ScheduledAgentExecutor
 from praisonai_bot.scheduler import _standalone_sender as ss
 
 
+@pytest.fixture(autouse=True)
+def isolated_gateway_state(monkeypatch, tmp_path):
+    monkeypatch.setattr("praisonai_bot.gateway.port_utils.resolve_state_dir", lambda: tmp_path)
+
+
 class FakeRunner:
     def __init__(self):
         self.runs: List[dict] = []
@@ -178,11 +183,9 @@ def test_missing_token_records_delivery_error(monkeypatch):
 
 
 def test_adapter_only_platform_queues_delivery(monkeypatch, tmp_path):
-    from praisonai_bot.gateway import port_utils
-
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
-    monkeypatch.setattr(port_utils, "resolve_state_dir", lambda: tmp_path)
+    monkeypatch.setattr("praisonai_bot.scheduler._standalone_sender.resolve_standalone_sender", lambda _: None)
     ex = _agent_executor(delivery_handler=None)
     result = _run(ex._execute_one(_job(deliver="irc:chan")))
 

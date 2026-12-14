@@ -973,7 +973,8 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             adapter = self._web_adapter
             if adapter is None or not adapter.is_connected:
                 raise RuntimeError("WhatsApp Web is disconnected")
-            sent_msg = BotMessage(content=text)
+            if not chunks:
+                raise ValueError("WhatsApp Web requires a non-empty message")
             for chunk in chunks:
                 await self._rate_limiter.acquire(to)
                 message_id = await adapter.send_message(to, chunk)

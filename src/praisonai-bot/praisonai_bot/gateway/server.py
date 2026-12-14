@@ -1494,6 +1494,8 @@ class WebSocketGateway:
         # Scheduler tick background task
         self._scheduler_task: Optional[asyncio.Task] = None
         self._scheduled_delivery_task: Optional[asyncio.Task] = None
+        self._scheduled_delivery_stop = asyncio.Event()
+        self._scheduled_delivery_send: Optional[asyncio.Task] = None
         self._scheduled_delivery_outcome: Optional[Tuple[str, str]] = None
         
         # Store last loaded config for diff-driven reload
@@ -3056,13 +3058,14 @@ class WebSocketGateway:
         try:
             # Only locks that report their identity can advertise channel ownership.
             if callable(getattr(self._state_lock, "get_lock_info", None)):
+                self._scheduled_delivery_stop = asyncio.Event()
                 self._scheduled_delivery_task = asyncio.create_task(
                     self._run_scheduled_delivery_handoff(), name="gateway-scheduled-delivery",
                 )
             # Lock cleanup on failure is handled by ``start()``.
             await self._server.serve()
         finally:
-            await self._cancel_scheduled_delivery_handoff()
+            await self._stop_scheduled_delivery_handoff()
             self._disarm_watchdog()
             await self._cancel_liveness_task()
             await self._cancel_sd_notify_task()
@@ -4225,7 +4228,7 @@ class WebSocketGateway:
             await self._hook_coalescer.aclose()
 
         await self._stop_outbound_hooks()
-        await self._cancel_scheduled_delivery_handoff()
+        await self._stop_scheduled_delivery_handoff()
         
         self._is_running = False
         
@@ -8586,134 +8589,176 @@ class WebSocketGateway:
 
     # ── Scheduled delivery ────────────────────────────────────────────
 
+    def _scheduled_channels(self) -> Dict[str, str]:
+        """Map explicit names and unambiguous platform aliases to configured bots."""
+        names = {name.lower(): name for name in self._channel_bots}
+        aliases = {}
+        for name, bot in self._channel_bots.items():
+            platform = getattr(bot, "platform", None)
+            if isinstance(platform, str) and platform:
+                key = platform.lower()
+                aliases[key] = name if key not in aliases else None
+        for key, name in aliases.items():
+            if name is not None:
+                names.setdefault(key, name)
+        return names
+
     async def _run_scheduled_delivery_handoff(self) -> None:
         from .port_utils import resolve_state_dir
         from ..scheduler._delivery_handoff import ScheduledDeliveryHandoff
 
         handoff = ScheduledDeliveryHandoff(resolve_state_dir())
-        lock_info = self._state_lock.get_lock_info() if self._state_lock is not None else None
+        lock_info = self._state_lock.get_lock_info()
+        stop = self._scheduled_delivery_stop
         published = None
         recovered = False
-        retry_delay = 2
-        while True:
-            try:
-                # Advertise ownership even while an adapter is connecting.
-                # Claiming its work still waits for the adapter to be ready.
-                owned = () if self._draining else tuple(sorted(
-                    name.lower() for name in self._channel_bots
-                ))
-                if lock_info and owned != published:
-                    await self._scheduled_delivery_write(handoff.publish_channels, lock_info, owned)
-                    published = owned
-                if not self._draining and handoff.path.is_file():
-                    if not recovered:
-                        abandoned = await self._scheduled_delivery_write(handoff.recover_claims)
-                        if abandoned:
-                            logger.warning("Marked %d interrupted scheduled deliveries unknown", abandoned)
-                        recovered = True
-                    await self._drain_scheduled_deliveries(handoff)
-                retry_delay = 2
-            except Exception:
-                logger.exception("Could not drain scheduled delivery handoff")
-                retry_delay = min(retry_delay * 2, 30)
-            await asyncio.sleep(retry_delay)
-
-    async def _cancel_scheduled_delivery_handoff(self) -> None:
-        task = self._scheduled_delivery_task
-        lock = self._state_lock
-        get_lock_info = getattr(lock, "get_lock_info", None)
-        lock_info = get_lock_info() if callable(get_lock_info) else None
-        if task is not None:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-            self._scheduled_delivery_task = None
-        if lock_info is not None and self._state_lock is lock:
-            from .port_utils import resolve_state_dir
-            from ..scheduler._delivery_handoff import ScheduledDeliveryHandoff
-
-            handoff = ScheduledDeliveryHandoff(resolve_state_dir())
+        delay = 2
+        try:
+            while not stop.is_set():
+                try:
+                    owned = () if self._draining else tuple(sorted(self._scheduled_channels()))
+                    if lock_info and owned != published:
+                        await asyncio.to_thread(handoff.publish_channels, lock_info, owned)
+                        published = owned
+                    if not self._draining and handoff.path.is_file():
+                        if not recovered:
+                            await asyncio.to_thread(handoff.recover_claims)
+                            recovered = True
+                        await self._drain_scheduled_deliveries(handoff)
+                    delay = 2
+                except Exception:
+                    logger.exception("Could not drain scheduled delivery handoff")
+                    delay = min(delay * 2, 30)
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=delay)
+                except asyncio.TimeoutError:
+                    continue
+        finally:
             try:
                 await self._settle_scheduled_delivery(handoff)
-            except Exception:
-                logger.exception("Could not settle scheduled delivery on shutdown")
-            try:
-                await self._scheduled_delivery_write(handoff.publish_channels, lock_info, ())
-            except Exception:
-                logger.exception("Could not withdraw scheduled delivery channels")
+            finally:
+                if lock_info:
+                    await asyncio.to_thread(handoff.publish_channels, lock_info, ())
 
-    @staticmethod
-    async def _scheduled_delivery_write(operation, *args, on_cancel=None):
-        # A cancelled await cannot stop SQLite's worker thread. Wait for its
-        # transaction before shutdown releases the gateway state lock.
-        task = asyncio.create_task(asyncio.to_thread(operation, *args))
+    async def _stop_scheduled_delivery_handoff(self) -> None:
+        task = self._scheduled_delivery_task
+        if task is None:
+            return
+        # Let an in-flight SQLite claim finish its one bounded dispatch before
+        # releasing the gateway lock. Never cancel the await on a writer thread.
+        self._scheduled_delivery_stop.set()
+        deadline = getattr(self, "_shutdown_deadline_at", None)
+        timer = None
+        if deadline is not None and self._scheduled_delivery_send is not None:
+            # Leave a second for settlement and teardown. Only interrupt the
+            # network call, never a claim or a settlement running in a thread.
+            timer = asyncio.get_running_loop().call_later(
+                max(0, deadline - time.monotonic() - 1), self._scheduled_delivery_send.cancel,
+            )
         try:
-            return await asyncio.shield(task)
-        except asyncio.CancelledError:
-            joined = asyncio.gather(task, return_exceptions=True)
-            while not joined.done():
-                try:
-                    await asyncio.shield(joined)
-                except asyncio.CancelledError:
-                    continue
-            result = joined.result()[0]
-            if on_cancel is not None and result is not None and not isinstance(result, BaseException):
-                on_cancel(result)
-            raise
-
-    def _remember_unattempted_delivery(self, entry: Any) -> None:
-        self._scheduled_delivery_outcome = (entry.key, "pending")
+            await asyncio.shield(task)
+        except Exception:
+            logger.exception("Could not finish scheduled delivery shutdown")
+        finally:
+            if timer is not None:
+                timer.cancel()
+            if task.done():
+                self._scheduled_delivery_task = None
 
     async def _settle_scheduled_delivery(self, handoff: Any) -> None:
-        outcome = self._scheduled_delivery_outcome
-        if outcome is None:
-            return
-        key, status = outcome
-        if status == "pending":
-            await self._scheduled_delivery_write(handoff.release_unattempted_claim, key)
-        else:
-            await self._scheduled_delivery_write(handoff.settle, key, status)
-            log = logger.info if status == "delivered" else logger.warning
-            log("Scheduled delivery %s settled as %s", key, status)
-        self._scheduled_delivery_outcome = None
+        if self._scheduled_delivery_outcome is not None:
+            await asyncio.to_thread(handoff.settle, *self._scheduled_delivery_outcome)
+            self._scheduled_delivery_outcome = None
 
     async def _drain_scheduled_deliveries(self, handoff: Any) -> None:
-        # Retry the status write before claiming more work. The send itself
-        # was already attempted and must not be repeated.
+        # A transient SQLite error retries only the write, never the send.
         await self._settle_scheduled_delivery(handoff)
+        if self._reload_lock is None:
+            self._reload_lock = asyncio.Lock()
         for _ in range(20):
-            if self._draining:
+            if self._draining or self._scheduled_delivery_stop.is_set() or self._reload_lock.locked():
                 return
-            # Some transports register before their network session is ready.
-            channels = tuple(
-                name.lower() for name, bot in self._channel_bots.items()
-                if getattr(bot, "is_running", True) is not False
-                and getattr(getattr(bot, "_web_adapter", None), "is_connected", True) is not False
-            )
-            if not channels:
-                return
-            entry = await self._scheduled_delivery_write(
-                handoff.claim_next, channels, on_cancel=self._remember_unattempted_delivery,
-            )
-            if entry is None:
-                return
-            status = "unknown"
-            try:
-                delivered = await asyncio.wait_for(
-                    self._deliver_scheduled_result(
-                        entry.target, entry.text, entry.authored_by, handoff_id=entry.key,
-                    ),
-                    timeout=30,
+            # Keep the selected adapter alive from readiness check through send.
+            # Release between entries so a waiting reload takes priority.
+            async with self._reload_lock:
+                routes = self._scheduled_channels()
+                ready = []
+                for target, name in routes.items():
+                    bot = self._channel_bots[name]
+                    if getattr(bot, "is_running", True) is False:
+                        continue
+                    if getattr(getattr(bot, "_web_adapter", None), "is_connected", True) is False:
+                        continue
+                    ready.append(target)
+                if not ready:
+                    return
+                entry = await asyncio.to_thread(handoff.claim_next, tuple(ready))
+                if entry is None:
+                    return
+                status = "unknown"
+                timeout = 30.0
+                deadline = getattr(self, "_shutdown_deadline_at", None)
+                if self._scheduled_delivery_stop.is_set() and deadline is not None:
+                    timeout = min(timeout, max(0, deadline - time.monotonic() - 1))
+                self._scheduled_delivery_send = asyncio.create_task(
+                    self._send_handoff(entry, routes[entry.target.channel.lower()]),
                 )
-                status = "delivered" if delivered else "failed"
-            except Exception:
-                logger.exception("Scheduled delivery %s ended without confirmation", entry.key)
-            finally:
-                self._scheduled_delivery_outcome = (entry.key, status)
-                await self._settle_scheduled_delivery(handoff)
+                try:
+                    status = await asyncio.wait_for(self._scheduled_delivery_send, timeout)
+                except asyncio.CancelledError:
+                    if not self._scheduled_delivery_stop.is_set():
+                        raise
+                except Exception:
+                    logger.exception("Scheduled delivery %s ended without confirmation", entry.key)
+                finally:
+                    self._scheduled_delivery_send = None
+                    self._scheduled_delivery_outcome = (entry.key, status)
+                    await self._settle_scheduled_delivery(handoff)
+
+    async def _send_handoff(self, entry: Any, channel: str) -> str:
+        from dataclasses import replace
+        from ..bots._resilience import _outbox_managed_send
+        from ..bots.delivery import SessionSource
+
+        router = self.delivery_router
+        if router is None:
+            return "failed"
+        target = entry.target
+        channel_id = target.channel_id
+        thread_id = target.thread_id
+        if not channel_id:
+            try:
+                channel, channel_id, resolved_thread = router.resolve(channel)
+            except ValueError as exc:
+                logger.warning("Could not resolve scheduled delivery target: %s", exc)
+                return "failed"
+            if thread_id is None:
+                thread_id = resolved_thread
+        origin = SessionSource(platform=channel.lower(), channel_id=channel_id, thread_id=thread_id)
+        # The router also returns True for policy suppression. Its existing
+        # callback runs only after the adapter actually accepts the message.
+        status = "suppressed"
+
+        def confirmed(bot, destination, text):
+            nonlocal status
+            status = "delivered"
+            resolved = replace(target, channel=channel, channel_id=destination.channel_id,
+                               thread_id=destination.thread_id)
+            self._seed_continuable_session(resolved, text, entry.authored_by)
+
+        token = _outbox_managed_send.set(True)
+        try:
+            handled = await router.deliver(
+                "origin", entry.text, origin=origin, category="agent_finished",
+                identity=target.session_id, idempotency_key=f"handoff:{entry.key}",
+                _on_delivered=confirmed,
+            )
+        finally:
+            _outbox_managed_send.reset(token)
+        return status if handled else "failed"
 
     async def _deliver_scheduled_result(
         self, delivery: Any, text: str, authored_by: str = "agent",
-        *, handoff_id: Optional[str] = None,
     ) -> bool:
         """Route a scheduled job result to the correct channel bot.
 
@@ -8732,42 +8777,6 @@ class WebSocketGateway:
         channel_id = getattr(delivery, "channel_id", "") or ""
         thread_id = getattr(delivery, "thread_id", None)
         session_id = getattr(delivery, "session_id", None)
-
-        if handoff_id is not None and channel:
-            router = self.delivery_router
-            if router is None:
-                return False
-            from dataclasses import replace
-            from ..bots._resilience import _outbox_managed_send
-            from ..bots.delivery import SessionSource
-
-            if not channel_id:
-                try:
-                    channel, channel_id, resolved_thread = router.resolve(channel)
-                except ValueError as exc:
-                    logger.warning("Could not resolve scheduled delivery target: %s", exc)
-                    return False
-                if thread_id is None:
-                    thread_id = resolved_thread
-                delivery = replace(
-                    delivery, channel=channel, channel_id=channel_id, thread_id=thread_id,
-                )
-            # The queue owns the claim. Send through the existing router without
-            # creating a second, replayable outbox entry for the same message.
-            origin = SessionSource(
-                platform=channel.lower(), channel_id=channel_id, thread_id=thread_id,
-            )
-            token = _outbox_managed_send.set(True)
-            try:
-                delivered = await router.deliver(
-                    "origin", text, origin=origin, category="agent_finished",
-                    identity=session_id, idempotency_key=f"handoff:{handoff_id}",
-                )
-            finally:
-                _outbox_managed_send.reset(token)
-            if delivered:
-                self._seed_continuable_session(delivery, text, authored_by)
-            return delivered
 
         if not channel or not channel_id:
             logger.warning("Delivery target missing channel or channel_id, skipping")

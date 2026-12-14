@@ -2,8 +2,7 @@
 
 The gateway already owns an exclusive lock on its state directory. Only
 the gateway holding that lock may abandon a previous gateway's claims.
-A claim is committed before dispatch. Only a known unattempted claim can
-return to pending.
+A claim is committed before dispatch and is never made pending again.
 """
 
 from __future__ import annotations
@@ -13,7 +12,6 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 import sqlite3
-import time
 
 from praisonaiagents.scheduler.models import DeliveryTarget
 from praisonaiagents.utils.atomic_io import atomic_write_json
@@ -29,6 +27,7 @@ class ScheduledDelivery:
 
 class ScheduledDeliveryHandoff:
     def __init__(self, state_dir: Path):
+        self.state_dir = state_dir
         self.path = state_dir / "scheduled-delivery" / "handoff.sqlite"
         self._channels_path = self.path.with_suffix(".channels.json")
 
@@ -73,12 +72,27 @@ class ScheduledDeliveryHandoff:
                 CREATE INDEX IF NOT EXISTS handoff_pending ON handoff(channel)
                 WHERE status = 'pending'
             """)
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS standalone_claim (
-                    key TEXT PRIMARY KEY, expires_at REAL NOT NULL
-                )
-            """)
             yield conn
+
+    def route_result(
+        self, key: str, target: DeliveryTarget, text: str, authored_by: str,
+        *, standalone: bool, fresh: bool,
+    ) -> str | None:
+        """Return the handoff status, or None to use the standalone sender."""
+        if standalone:
+            from ..gateway.port_utils import state_lock
+
+            lock = state_lock(self.state_dir).get_lock_info() if self.state_dir.is_dir() else None
+            if not self.gateway_owns(lock, target.channel):
+                # A new occurrence can use its sender even when SQLite is unavailable.
+                # Replayed occurrences must first rule out a prior gateway attempt.
+                try:
+                    return self.status(key)
+                except (sqlite3.Error, OSError):
+                    if not fresh:
+                        raise
+                    return None
+        return self.enqueue(key, target, text, authored_by)
 
     def enqueue(self, key: str, target: DeliveryTarget, text: str, authored_by: str) -> str:
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -99,24 +113,15 @@ class ScheduledDeliveryHandoff:
         placeholders = ", ".join("?" for _ in keys)
         with self._db() as conn:
             return dict(conn.execute(
-                f"""
-                    SELECT h.key, CASE WHEN c.expires_at <= ? THEN 'unknown' ELSE h.status END
-                    FROM handoff h LEFT JOIN standalone_claim c ON c.key = h.key
-                    WHERE h.key IN ({placeholders})
-                """, (time.time(), *keys),
+                f"SELECT key, status FROM handoff WHERE key IN ({placeholders})", keys,
             ))
 
     def recover_claims(self) -> int:
-        now = time.time()
         with self._db() as conn:
-            changed = conn.execute("""
+            return conn.execute("""
                 UPDATE handoff SET status = 'unknown', target = NULL, text = NULL
-                WHERE status = 'claimed' AND key NOT IN (
-                    SELECT key FROM standalone_claim WHERE expires_at > ?
-                )
-            """, (now,)).rowcount
-            conn.execute("DELETE FROM standalone_claim WHERE expires_at <= ?", (now,))
-            return changed
+                WHERE status = 'claimed'
+            """).rowcount
 
     def claim_next(self, channels: tuple[str, ...]) -> ScheduledDelivery | None:
         if not channels:
@@ -129,41 +134,14 @@ class ScheduledDeliveryHandoff:
                 WHERE status = 'pending' AND channel IN ({placeholders})
                 ORDER BY rowid LIMIT 1
             """, channels).fetchone()
-            return self._claim(conn, row)
-
-    def claim_standalone(self, key: str) -> ScheduledDelivery | None:
-        with self._db() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("""
-                SELECT key, target, text, authored_by FROM handoff
-                WHERE status = 'pending' AND key = ?
-            """, (key,)).fetchone()
-            delivery = self._claim(conn, row)
-            if delivery is not None:
-                conn.execute(
-                    "INSERT INTO standalone_claim (key, expires_at) VALUES (?, ?)",
-                    (key, time.time() + 60),
-                )
-            return delivery
-
-    @staticmethod
-    def _claim(conn, row) -> ScheduledDelivery | None:
-        if row is None:
-            return None
-        key, target, text, authored_by = row
-        delivery = ScheduledDelivery(
-            key, DeliveryTarget.from_dict(json.loads(target)), text, authored_by,
-        )
-        conn.execute("UPDATE handoff SET status = 'claimed' WHERE key = ?", (key,))
-        return delivery
-
-    def release_unattempted_claim(self, key: str) -> None:
-        with self._db() as conn:
-            conn.execute(
-                "UPDATE handoff SET status = 'pending' WHERE key = ? AND status = 'claimed'",
-                (key,),
+            if row is None:
+                return None
+            key, target, text, authored_by = row
+            delivery = ScheduledDelivery(
+                key, DeliveryTarget.from_dict(json.loads(target)), text, authored_by,
             )
-            conn.execute("DELETE FROM standalone_claim WHERE key = ?", (key,))
+            conn.execute("UPDATE handoff SET status = 'claimed' WHERE key = ?", (key,))
+        return delivery
 
     def settle(self, key: str, status: str) -> None:
         with self._db() as conn:
@@ -171,4 +149,3 @@ class ScheduledDeliveryHandoff:
                 UPDATE handoff SET status = ?, target = NULL, text = NULL
                 WHERE key = ? AND status = 'claimed'
             """, (status, key))
-            conn.execute("DELETE FROM standalone_claim WHERE key = ?", (key,))

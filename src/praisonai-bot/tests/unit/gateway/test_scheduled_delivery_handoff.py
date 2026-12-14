@@ -2,6 +2,7 @@
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -10,11 +11,12 @@ from praisonai_bot.gateway import port_utils
 from praisonai_bot.gateway.server import WebSocketGateway
 from praisonai_bot.scheduler import _standalone_sender
 from praisonai_bot.scheduler._delivery_handoff import ScheduledDeliveryHandoff
-from praisonai_bot.scheduler.executor import ScheduledAgentExecutor, _QueuedDelivery
+from praisonai_bot.scheduler.executor import JobResult, ScheduledAgentExecutor
 
 
 @pytest.fixture
 def state_dir(monkeypatch, tmp_path):
+    monkeypatch.setattr(_standalone_sender, "resolve_standalone_sender", lambda _: None)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -34,26 +36,30 @@ class Adapter:
 
 @pytest.mark.asyncio
 async def test_standalone_result_reaches_live_adapter(monkeypatch, state_dir):
-    monkeypatch.setattr(_standalone_sender, "resolve_standalone_sender", lambda _: None)
     target = DeliveryTarget(channel="relay", channel_id="room:123", thread_id="thread")
     executor = ScheduledAgentExecutor(runner=None, agent_resolver=lambda _: None)
-    job = SimpleNamespace(id="report", last_run_at=123)
+    job = SimpleNamespace(id="report", last_run_at=123, delivery=target)
 
-    first = await executor._dispatch_delivery(target, "scheduled text", job=job)
-    assert isinstance(first, _QueuedDelivery)
-    assert await executor._dispatch_delivery(target, "repeat", job=job) == first
+    async def run():
+        result = JobResult(job=job)
+        await executor._deliver_result(result, "scheduled text")
+        return result
+
+    first = await run()
+    assert first.delivery_queued and not first.delivered
+    assert (await run()).delivery_handoff_id == first.delivery_handoff_id
 
     gateway = WebSocketGateway()
     adapter = Adapter()
     gateway._channel_bots["relay"] = adapter
     handoff = ScheduledDeliveryHandoff(state_dir)
     await gateway._drain_scheduled_deliveries(handoff)
-    assert await executor._dispatch_delivery(target, "repeat", job=job) is True
+    assert (await run()).delivered
 
     job.last_run_at = 124
-    second = await executor._dispatch_delivery(target, "scheduled text", job=job)
-    assert isinstance(second, _QueuedDelivery)
-    assert second.key != first.key
+    second = await run()
+    assert second.delivery_queued
+    assert second.delivery_handoff_id != first.delivery_handoff_id
     await gateway._drain_scheduled_deliveries(handoff)
     assert adapter.messages == [("room:123", "scheduled text", "thread")] * 2
 
@@ -70,15 +76,18 @@ async def test_resident_gateway_takes_precedence_over_standalone_sender(monkeypa
     )
     target = DeliveryTarget(channel="whatsapp", channel_id="room")
     executor = ScheduledAgentExecutor(runner=None, agent_resolver=lambda _: None)
-    assert await executor._dispatch_delivery(target, "no gateway") is True
+    job = SimpleNamespace(id="report", delivery=target)
+    result = JobResult(job=job)
+    await executor._deliver_result(result, "no gateway")
+    assert result.delivered
 
     lock = port_utils.state_lock(state_dir)
     assert lock.acquire_lock("127.0.0.1", 8765)
     try:
         ScheduledDeliveryHandoff(state_dir).publish_channels(lock.get_lock_info(), ("whatsapp",))
-        assert isinstance(
-            await executor._dispatch_delivery(target, "with gateway"), _QueuedDelivery,
-        )
+        queued = JobResult(job=job)
+        await executor._deliver_result(queued, "with gateway")
+        assert queued.delivery_queued
     finally:
         lock.release_lock()
 
@@ -163,7 +172,7 @@ async def test_gateway_worker_settles_queued_delivery_after_restart(state_dir):
         await asyncio.wait_for(wait_for_delivery(), timeout=5)
         assert handoff.gateway_owns(lock.get_lock_info(), "relay")
     finally:
-        await gateway._cancel_scheduled_delivery_handoff()
+        await gateway._stop_scheduled_delivery_handoff()
         try:
             assert lock.get_lock_info()["is_running"]
             assert not handoff.gateway_owns(lock.get_lock_info(), "relay")
@@ -187,7 +196,9 @@ async def test_unrelated_gateway_does_not_block_working_standalone_sender(monkey
         ScheduledDeliveryHandoff(state_dir).publish_channels(lock.get_lock_info(), ("slack",))
         executor = ScheduledAgentExecutor(runner=None, agent_resolver=lambda _: None)
         target = DeliveryTarget(channel="telegram", channel_id="room")
-        assert await executor._dispatch_delivery(target, "standalone result") is True
+        result = JobResult(job=SimpleNamespace(id="report", delivery=target))
+        await executor._deliver_result(result, "standalone result")
+        assert result.delivered
     finally:
         lock.release_lock()
 
@@ -210,7 +221,6 @@ async def test_handoff_home_chat_preserves_thread(state_dir):
 
 @pytest.mark.asyncio
 async def test_whatsapp_handoff_uses_connected_web_session(state_dir):
-    from unittest.mock import AsyncMock
     from praisonai_bot.bots.whatsapp import WhatsAppBot
 
     handoff = ScheduledDeliveryHandoff(state_dir)
@@ -221,7 +231,11 @@ async def test_whatsapp_handoff_uses_connected_web_session(state_dir):
     bot = WhatsAppBot(mode="web")
     bot._is_running = True
     bot._web_adapter = SimpleNamespace(is_connected=True, send_message=AsyncMock(return_value="id"))
-    gateway._channel_bots["whatsapp"] = bot
+    gateway._channel_bots["personal"] = bot
+    assert gateway._scheduled_channels()["whatsapp"] == "personal"
+    with pytest.raises(ValueError, match="non-empty"):
+        await bot.send_message("room", "")
+    bot._web_adapter.send_message.assert_not_awaited()
 
     await gateway._drain_scheduled_deliveries(handoff)
 
@@ -238,7 +252,6 @@ async def test_whatsapp_handoff_uses_connected_web_session(state_dir):
 
 @pytest.mark.asyncio
 async def test_failed_handoff_does_not_create_adapter_replay(state_dir):
-    from unittest.mock import AsyncMock
     from praisonai_bot.bots._resilience import BackoffPolicy, deliver_with_retry
 
     parked = SimpleNamespace(enqueue_outbound=AsyncMock())
@@ -296,7 +309,6 @@ async def test_gateway_retries_settlement_without_sending_again(monkeypatch, sta
 
 @pytest.mark.asyncio
 async def test_corrupt_handoff_db_allows_only_fresh_standalone_delivery(monkeypatch, state_dir):
-    import sqlite3
     from praisonaiagents.scheduler import Schedule, ScheduleJob, ScheduleRunner
     from praisonaiagents.scheduler.config_store import ConfigYamlScheduleStore
 
@@ -321,8 +333,9 @@ async def test_corrupt_handoff_db_allows_only_fresh_standalone_delivery(monkeypa
 
     result, = await executor.tick_all()
     assert result.delivered
-    with pytest.raises(sqlite3.DatabaseError):
-        await executor._dispatch_delivery(target, "replayed", job=result.job)
+    replay = JobResult(job=result.job)
+    await executor._deliver_result(replay, "replayed")
+    assert replay.delivery_error and not replay.delivered
     # A retiring one-shot may be reclaimed with the original occurrence ID.
     result.job._run_counted = True
     result.job._retiring = 2
@@ -333,12 +346,14 @@ async def test_corrupt_handoff_db_allows_only_fresh_standalone_delivery(monkeypa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("release_fails_once", [False, True])
-async def test_shutdown_returns_unattempted_claim_to_pending(monkeypatch, state_dir, release_fails_once):
+@pytest.mark.parametrize("operation", ["shutdown", "reload"])
+async def test_inflight_claim_finishes_before_channel_teardown(monkeypatch, state_dir, operation):
     import threading
 
     handoff = ScheduledDeliveryHandoff(state_dir)
-    handoff.enqueue("key", DeliveryTarget(channel="relay", channel_id="room"), "report", "agent")
+    target = DeliveryTarget(channel="relay", channel_id="room")
+    for key in ("first", "second"):
+        handoff.enqueue(key, target, key, "agent")
     gateway = WebSocketGateway()
     adapter = Adapter()
     gateway._channel_bots["relay"] = adapter
@@ -355,36 +370,79 @@ async def test_shutdown_returns_unattempted_claim_to_pending(monkeypatch, state_
         assert release.wait(5)
         return entry
 
-    release_claim = ScheduledDeliveryHandoff.release_unattempted_claim
-    release_attempts = 0
-
-    def release_unattempted(self, key):
-        nonlocal release_attempts
-        release_attempts += 1
-        if release_fails_once and release_attempts == 1:
-            raise OSError("temporary storage failure")
-        release_claim(self, key)
-
     monkeypatch.setattr(ScheduledDeliveryHandoff, "claim_next", held_claim)
-    monkeypatch.setattr(ScheduledDeliveryHandoff, "release_unattempted_claim", release_unattempted)
-    gateway._scheduled_delivery_task = asyncio.create_task(
-        gateway._drain_scheduled_deliveries(handoff),
-    )
+    gateway._scheduled_delivery_task = asyncio.create_task(gateway._run_scheduled_delivery_handoff())
     try:
         assert await asyncio.to_thread(claimed.wait, 5)
-        shutdown = asyncio.create_task(gateway._cancel_scheduled_delivery_handoff())
-        await asyncio.sleep(0)
+        if operation == "shutdown":
+            teardown = asyncio.create_task(gateway._stop_scheduled_delivery_handoff())
+            await asyncio.wait_for(gateway._scheduled_delivery_stop.wait(), timeout=2)
+        else:
+            async def remove_channel(path):
+                gateway._channel_bots.clear()
+
+            monkeypatch.setattr(gateway, "_reload_config_locked", remove_channel)
+            teardown = asyncio.create_task(gateway.reload_config("gateway.yaml"))
+            await asyncio.sleep(0)
+            assert not teardown.done()
         release.set()
-        await shutdown
-        if release_fails_once:
-            assert handoff.status("key") == "claimed"
-            await gateway._cancel_scheduled_delivery_handoff()
-        assert handoff.status("key") == "pending"
-        assert handoff.recover_claims() == 0
-        assert not adapter.messages
-        await gateway._drain_scheduled_deliveries(handoff)
-        assert adapter.messages == [("room", "report", None)]
+        await teardown
+        await gateway._stop_scheduled_delivery_handoff()
+        assert handoff.status("first") == "delivered"
+        assert handoff.status("second") == "pending"
+        assert adapter.messages == [("room", "first", None)]
     finally:
         release.set()
-        await gateway._cancel_scheduled_delivery_handoff()
+        await gateway._stop_scheduled_delivery_handoff()
         lock.release_lock()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_deadline_interrupts_only_the_send(state_dir):
+    import time
+
+    handoff = ScheduledDeliveryHandoff(state_dir)
+    handoff.enqueue("slow", DeliveryTarget(channel="relay", channel_id="room"), "text", "agent")
+    gateway = WebSocketGateway()
+    gateway._channel_bots["relay"] = Adapter()
+    started = asyncio.Event()
+
+    async def slow_send(entry, channel):
+        started.set()
+        await asyncio.Event().wait()
+
+    gateway._send_handoff = slow_send
+    gateway._scheduled_delivery_task = asyncio.create_task(gateway._drain_scheduled_deliveries(handoff))
+    await asyncio.wait_for(started.wait(), timeout=5)
+    gateway._shutdown_deadline_at = time.monotonic() + 1
+    await asyncio.wait_for(gateway._stop_scheduled_delivery_handoff(), timeout=2)
+    assert handoff.status("slow") == "unknown"
+    assert handoff.claim_next(("relay",)) is None
+
+
+def test_ambiguous_platform_requires_explicit_channel_name():
+    gateway = WebSocketGateway()
+    gateway._channel_bots.update({
+        "work": SimpleNamespace(platform="whatsapp"),
+        "personal": SimpleNamespace(platform="whatsapp"),
+    })
+    assert gateway._scheduled_channels() == {"work": "work", "personal": "personal"}
+    gateway._channel_bots["WhatsApp"] = SimpleNamespace(platform="whatsapp")
+    assert gateway._scheduled_channels()["whatsapp"] == "WhatsApp"
+
+
+@pytest.mark.asyncio
+async def test_suppression_does_not_create_a_delivery_receipt_or_session(state_dir):
+    handoff = ScheduledDeliveryHandoff(state_dir)
+    handoff.enqueue("quiet", DeliveryTarget(channel="relay", channel_id="room"), "text", "agent")
+    gateway = WebSocketGateway()
+    adapter = Adapter()
+    gateway._channel_bots["relay"] = adapter
+    gateway._seed_continuable_session = Mock()
+    gateway.delivery_router.set_notifications({"defaults": {"categories": []}})
+
+    await gateway._drain_scheduled_deliveries(handoff)
+
+    assert handoff.status("quiet") == "suppressed"
+    assert not adapter.messages
+    gateway._seed_continuable_session.assert_not_called()
