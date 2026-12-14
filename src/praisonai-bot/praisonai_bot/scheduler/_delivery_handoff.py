@@ -1,0 +1,102 @@
+"""Local SQLite handoff from a scheduler process to the resident gateway.
+
+The gateway already owns an exclusive lock on its state directory. Only
+the gateway holding that lock may abandon a previous gateway's claims.
+A claim is committed before dispatch and is never made pending again.
+"""
+
+from __future__ import annotations
+
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import sqlite3
+
+from praisonaiagents.scheduler.models import DeliveryTarget
+
+
+@dataclass(frozen=True)
+class ScheduledDelivery:
+    key: str
+    target: DeliveryTarget
+    text: str
+    authored_by: str
+
+
+class ScheduledDeliveryHandoff:
+    def __init__(self, state_dir: Path):
+        self.path = state_dir / "scheduled-delivery" / "handoff.sqlite"
+
+    @contextmanager
+    def _db(self):
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            # A reader can see the file before the first writer creates the table.
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS handoff (
+                    key TEXT PRIMARY KEY,
+                    channel TEXT NOT NULL,
+                    target TEXT,
+                    text TEXT,
+                    authored_by TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending'
+                )
+            """)
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS handoff_pending ON handoff(channel)
+                WHERE status = 'pending'
+            """)
+            yield conn
+
+    def enqueue(self, key: str, target: DeliveryTarget, text: str, authored_by: str) -> str:
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with self._db() as conn:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("""
+                INSERT INTO handoff (key, channel, target, text, authored_by)
+                VALUES (?, ?, ?, ?, ?) ON CONFLICT(key) DO NOTHING
+            """, (key, target.channel.lower(), json.dumps(target.to_dict()), text, authored_by))
+            return conn.execute("SELECT status FROM handoff WHERE key = ?", (key,)).fetchone()[0]
+
+    def status(self, key: str) -> str | None:
+        if not self.path.is_file():
+            return None
+        with self._db() as conn:
+            row = conn.execute(
+                "SELECT status FROM handoff WHERE key = ?", (key,),
+            ).fetchone()
+        return row[0] if row else None
+
+    def recover_claims(self) -> int:
+        with self._db() as conn:
+            return conn.execute("""
+                UPDATE handoff SET status = 'unknown', target = NULL, text = NULL
+                WHERE status = 'claimed'
+            """).rowcount
+
+    def claim_next(self, channels: tuple[str, ...]) -> ScheduledDelivery | None:
+        if not channels:
+            return None
+        placeholders = ", ".join("?" for _ in channels)
+        with self._db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(f"""
+                SELECT key, target, text, authored_by FROM handoff
+                WHERE status = 'pending' AND channel IN ({placeholders})
+                ORDER BY rowid LIMIT 1
+            """, channels).fetchone()
+            if row is None:
+                return None
+            key, target, text, authored_by = row
+            delivery = ScheduledDelivery(
+                key, DeliveryTarget.from_dict(json.loads(target)), text, authored_by,
+            )
+            conn.execute("UPDATE handoff SET status = 'claimed' WHERE key = ?", (key,))
+        return delivery
+
+    def settle(self, key: str, status: str) -> None:
+        with self._db() as conn:
+            conn.execute("""
+                UPDATE handoff SET status = ?, target = NULL, text = NULL
+                WHERE key = ? AND status = 'claimed'
+            """, (status, key))

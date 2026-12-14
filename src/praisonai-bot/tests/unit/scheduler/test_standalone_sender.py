@@ -177,17 +177,20 @@ def test_missing_token_records_delivery_error(monkeypatch):
     assert "TELEGRAM_BOT_TOKEN" in result.delivery_error
 
 
-def test_unsupported_platform_records_delivery_error():
+def test_adapter_only_platform_queues_delivery(monkeypatch, tmp_path):
+    from praisonai_bot.gateway import port_utils
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setattr(port_utils, "resolve_state_dir", lambda: tmp_path)
     ex = _agent_executor(delivery_handler=None)
     result = _run(ex._execute_one(_job(deliver="irc:chan")))
 
-    # The run itself is intact, but an unsupported target must never be silently
-    # dropped: with no live handler and no standalone sender, delivery raises and
-    # the error is recorded so a misconfigured target is auditable.
     assert result.status == "succeeded"
     assert result.delivered is False
-    assert result.delivery_error is not None
-    assert "irc" in result.delivery_error
+    assert result.delivery_queued is True
+    assert result.delivery_error is None
+    assert ex._runner.runs[-1]["delivered"] is False
 
 
 def test_long_message_is_chunked(monkeypatch):

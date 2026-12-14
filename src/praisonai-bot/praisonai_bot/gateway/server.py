@@ -1493,6 +1493,7 @@ class WebSocketGateway:
         
         # Scheduler tick background task
         self._scheduler_task: Optional[asyncio.Task] = None
+        self._scheduled_delivery_task: Optional[asyncio.Task] = None
         
         # Store last loaded config for diff-driven reload
         self._loaded_config: Optional[Dict[str, Any]] = None
@@ -3052,9 +3053,14 @@ class WebSocketGateway:
                 self._ledger_heartbeat_loop(), name="gateway-lifecycle-ledger"
             )
         try:
+            if self._state_lock is not None:
+                self._scheduled_delivery_task = asyncio.create_task(
+                    self._run_scheduled_delivery_handoff(), name="gateway-scheduled-delivery",
+                )
             # Lock cleanup on failure is handled by ``start()``.
             await self._server.serve()
         finally:
+            await self._cancel_scheduled_delivery_handoff()
             self._disarm_watchdog()
             await self._cancel_liveness_task()
             await self._cancel_sd_notify_task()
@@ -4217,6 +4223,7 @@ class WebSocketGateway:
             await self._hook_coalescer.aclose()
 
         await self._stop_outbound_hooks()
+        await self._cancel_scheduled_delivery_handoff()
         
         self._is_running = False
         
@@ -8577,8 +8584,82 @@ class WebSocketGateway:
 
     # ── Scheduled delivery ────────────────────────────────────────────
 
+    async def _run_scheduled_delivery_handoff(self) -> None:
+        from .port_utils import resolve_state_dir
+        from ..scheduler._delivery_handoff import ScheduledDeliveryHandoff
+
+        handoff = ScheduledDeliveryHandoff(resolve_state_dir())
+        recovered = False
+        while True:
+            try:
+                if not self._draining and handoff.path.is_file():
+                    if not recovered:
+                        abandoned = await self._scheduled_delivery_write(handoff.recover_claims)
+                        if abandoned:
+                            logger.warning("Marked %d interrupted scheduled deliveries unknown", abandoned)
+                        recovered = True
+                    await self._drain_scheduled_deliveries(handoff)
+            except Exception:
+                logger.exception("Could not drain scheduled delivery handoff")
+            await asyncio.sleep(2)
+
+    async def _cancel_scheduled_delivery_handoff(self) -> None:
+        task = self._scheduled_delivery_task
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            self._scheduled_delivery_task = None
+
+    @staticmethod
+    async def _scheduled_delivery_write(operation, *args):
+        # A cancelled await cannot stop SQLite's worker thread. Wait for its
+        # transaction before shutdown releases the gateway state lock.
+        task = asyncio.create_task(asyncio.to_thread(operation, *args))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            joined = asyncio.gather(task, return_exceptions=True)
+            while not joined.done():
+                try:
+                    await asyncio.shield(joined)
+                except asyncio.CancelledError:
+                    continue
+            raise
+
+    async def _drain_scheduled_deliveries(self, handoff: Any) -> None:
+        for _ in range(20):
+            if self._draining:
+                return
+            # Some transports register before their network session is ready.
+            channels = tuple(
+                name.lower() for name, bot in self._channel_bots.items()
+                if getattr(bot, "is_running", True) is not False
+                and getattr(getattr(bot, "_web_adapter", None), "is_connected", True) is not False
+            )
+            if not channels:
+                return
+            entry = await self._scheduled_delivery_write(handoff.claim_next, channels)
+            if entry is None:
+                return
+            status = "unknown"
+            try:
+                delivered = await asyncio.wait_for(
+                    self._deliver_scheduled_result(
+                        entry.target, entry.text, entry.authored_by, handoff_id=entry.key,
+                    ),
+                    timeout=30,
+                )
+                status = "delivered" if delivered else "failed"
+            except Exception:
+                logger.exception("Scheduled delivery %s ended without confirmation", entry.key)
+            finally:
+                await self._scheduled_delivery_write(handoff.settle, entry.key, status)
+                log = logger.info if status == "delivered" else logger.warning
+                log("Scheduled delivery %s settled as %s", entry.key, status)
+
     async def _deliver_scheduled_result(
         self, delivery: Any, text: str, authored_by: str = "agent",
+        *, handoff_id: Optional[str] = None,
     ) -> bool:
         """Route a scheduled job result to the correct channel bot.
 
@@ -8597,6 +8678,35 @@ class WebSocketGateway:
         channel_id = getattr(delivery, "channel_id", "") or ""
         thread_id = getattr(delivery, "thread_id", None)
         session_id = getattr(delivery, "session_id", None)
+
+        if handoff_id is not None and channel:
+            router = self.delivery_router
+            if router is None:
+                return False
+            from dataclasses import replace
+            from ..bots.delivery import SessionSource
+
+            if not channel_id:
+                try:
+                    channel, channel_id, thread_id = router.resolve(channel)
+                except ValueError as exc:
+                    logger.warning("Could not resolve scheduled delivery target: %s", exc)
+                    return False
+                delivery = replace(
+                    delivery, channel=channel, channel_id=channel_id, thread_id=thread_id,
+                )
+            # The queue owns the claim. Send through the existing router without
+            # creating a second, replayable outbox entry for the same message.
+            origin = SessionSource(
+                platform=channel.lower(), channel_id=channel_id, thread_id=thread_id,
+            )
+            delivered = await router.deliver(
+                "origin", text, origin=origin, category="agent_finished",
+                identity=session_id, idempotency_key=f"handoff:{handoff_id}",
+            )
+            if delivered:
+                self._seed_continuable_session(delivery, text, authored_by)
+            return delivered
 
         if not channel or not channel_id:
             logger.warning("Delivery target missing channel or channel_id, skipping")
