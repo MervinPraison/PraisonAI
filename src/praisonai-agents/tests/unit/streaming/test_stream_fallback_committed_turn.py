@@ -97,7 +97,10 @@ def test_followup_failure_after_tool_does_not_rerun_tool(monkeypatch):
     assert roles == ["user", "assistant", "tool"]
 
 
-def test_post_tool_stream_emits_answer_chunks(monkeypatch):
+def test_post_tool_stream_emits_answer_chunks(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+
     def lookup() -> str:
         """Look up a value."""
         return "42"
