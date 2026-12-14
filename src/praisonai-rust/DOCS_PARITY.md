@@ -1,6 +1,6 @@
 # Documentation Parity Tracker (Rust)
 
-> **Categories:** 68 | **Documented:** 68 | **Parity:** 100.0%
+> **Categories:** 69 | **Documented:** 68 | **Parity:** 98.6%
 
 This report compares **Rust SDK feature categories** against **Rust documentation** (docs/rust/).
 
@@ -8,10 +8,10 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 
 | Metric | Count |
 |--------|-------|
-| Feature Categories | 68 |
+| Feature Categories | 69 |
 | **Documented Categories** | **68** |
-| **Undocumented Categories** | **0** |
-| **Parity** | **100.0%** |
+| **Undocumented Categories** | **1** |
+| **Parity** | **98.6%** |
 
 ## Documented Categories
 
@@ -85,6 +85,12 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | ✅ Vision | 3 | 1 | 66 |
 | ✅ Web | 5 | 2 | 185 |
 | ✅ Workflows | 5 | 1 | 69 |
+
+## Undocumented Categories (Need Documentation)
+
+| Category | Features |
+|----------|----------|
+| ❌ Jobs | 11 |
 
 ## Documentation Without Features
 
