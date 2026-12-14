@@ -165,23 +165,24 @@ def _stt_registry() -> Any:
     return _DURABILITY_REGISTRY
 
 
-def _mark_stt_degraded(reason: str) -> None:
+def _mark_stt_degraded(model: Optional[str]) -> None:
     registry = _stt_registry()
     if registry is None:
         return
     try:
         from praisonaiagents.gateway import DegradedOwner
 
+        if model:
+            hint = f"Check credentials and availability for {model}, and verify the audio."
+        else:
+            hint = "Check OPENAI_API_KEY, GROQ_API_KEY or stt.model."
         registry.mark(
             DegradedOwner(
                 owner_kind=_STT_OWNER[0],
                 owner_id=_STT_OWNER[1],
                 state="cold",
-                reason=reason,
-                retry_hint=(
-                    "set OPENAI_API_KEY or GROQ_API_KEY (or stt.model), "
-                    "then run: praisonai gateway status --json"
-                ),
+                reason="last automatic speech-to-text transcription failed",
+                retry_hint=f"{hint} Then run: praisonai gateway status --json",
             )
         )
     except Exception as e:  # pragma: no cover - defensive
@@ -221,15 +222,10 @@ def transcribe_media_path(
     resolved = _resolve_stt_model(model)
     try:
         from praisonai_bot.tools.audio import stt_tool
-    except Exception as e:  # pragma: no cover — optional heavy deps
-        logger.warning("STT tool unavailable: %s", e)
-        return None
 
-    try:
         result = stt_tool(audio_path, language=language, model=resolved)
-    except Exception as e:
-        logger.error("Audio transcription error: %s", e)
-        return None
+    except Exception as exc:
+        result = {"success": False, "error": str(exc)}
 
     if result.get("success"):
         if not model:
@@ -241,7 +237,7 @@ def transcribe_media_path(
         return None
 
     if not model:
-        _mark_stt_degraded("last automatic speech-to-text transcription failed")
+        _mark_stt_degraded(resolved)
     logger.warning("STT failed: %s", result.get("error"))
     return None
 

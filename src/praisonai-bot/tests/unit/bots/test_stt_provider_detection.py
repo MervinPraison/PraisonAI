@@ -1,5 +1,7 @@
 """Inbound STT picks an available provider and reports when none exists (Issue #7628)."""
 
+import sys
+
 import pytest
 
 from praisonai_bot.bots import _stt
@@ -104,7 +106,6 @@ def test_no_detected_key_keeps_existing_provider_resolution(tmp_path, monkeypatc
     assert not _stt_owner()
 
 
-
 @pytest.mark.asyncio
 async def test_automatic_stt_failure_and_recovery_appear_in_gateway_health(monkeypatch):
     from praisonaiagents.bots import BotConfig
@@ -122,10 +123,11 @@ async def test_automatic_stt_failure_and_recovery_appear_in_gateway_health(monke
     monkeypatch.setattr(audio_mod, "stt_tool", refused)
     assert await _stt.transcribe_audio_bytes(b"OggS", BotConfig()) == _stt.DEFAULT_VOICE_PLACEHOLDER
     assert attempted == ["groq/whisper-large-v3"]
-    assert any(
-        (owner["owner_kind"], owner["owner_id"]) == _stt._STT_OWNER
-        for owner in gateway.health().get("degraded_owners", [])
-    )
+    owner, = [
+        owner for owner in gateway.health().get("degraded_owners", [])
+        if (owner["owner_kind"], owner["owner_id"]) == _stt._STT_OWNER
+    ]
+    assert "groq/whisper-large-v3" in owner["retry_hint"]
 
     monkeypatch.setattr(audio_mod, "stt_tool", lambda *args, **kwargs: {"success": True, "text": "hello"})
     assert await _stt.transcribe_audio_bytes(b"OggS", BotConfig()) == "hello"
@@ -133,3 +135,22 @@ async def test_automatic_stt_failure_and_recovery_appear_in_gateway_health(monke
         (owner["owner_kind"], owner["owner_id"]) == _stt._STT_OWNER
         for owner in gateway.health().get("degraded_owners", [])
     )
+
+
+@pytest.mark.parametrize("failure", ["missing_tool", "exception"])
+def test_unavailable_automatic_transcription_is_reported(tmp_path, monkeypatch, failure):
+    from praisonai_bot.tools import audio as audio_mod
+
+    if failure == "missing_tool":
+        monkeypatch.setitem(sys.modules, audio_mod.__name__, None)
+    else:
+        def unavailable(*args, **kwargs):
+            raise RuntimeError("provider not available")
+
+        monkeypatch.setattr(audio_mod, "stt_tool", unavailable)
+    audio = tmp_path / "voice.ogg"
+    audio.write_bytes(b"OggS")
+
+    assert transcribe_media_path(str(audio)) is None
+    owner, = _stt_owner()
+    assert "OPENAI_API_KEY" in owner.retry_hint
