@@ -65,6 +65,7 @@ def test_run_history_tracks_gateway_delivery(monkeypatch, tmp_path, store_kind):
         job.id, "failed", delivered=True, delivery_handoff_id="confirmed-before-db-loss",
     )
     confirmed = record()
+    assert confirmed["delivery_handoff_id"] == "confirmed-before-db-loss"
     assert confirmed["delivery_status"] == "delivered"
     assert confirmed["delivered"] is True
 

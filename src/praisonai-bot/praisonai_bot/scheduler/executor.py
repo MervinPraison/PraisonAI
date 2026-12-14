@@ -1626,6 +1626,10 @@ class ScheduledAgentExecutor:
                 from praisonaiagents.scheduler.models import DeliveryTarget
 
                 route = DeliveryTarget.parse(delivery.deliver)
+                if route and route.deliver == "origin":
+                    route = getattr(result.job, "origin", None)
+                    if not route or not route.channel:
+                        raise ValueError("Scheduled delivery requires a saved origin")
                 if route and route.channel:
                     delivery = replace(
                         delivery, channel=route.channel, channel_id=route.channel_id,

@@ -80,18 +80,28 @@ async def test_standalone_result_reaches_live_adapter(monkeypatch, state_dir):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("token, thread", [("relay:new:17", "17"), ("relay:new", None)])
+@pytest.mark.parametrize("token, thread", [("relay:new:17", "17"), ("relay:new", None), ("origin", "42")])
 async def test_route_token_overrides_stale_destination(state_dir, token, thread):
     target = DeliveryTarget.from_dict({
         "channel": "telegram", "channel_id": "old", "thread_id": "stale", "deliver": token,
     })
-    result = JobResult(job=SimpleNamespace(id="report", delivery=target))
+    job = SimpleNamespace(id="report", delivery=target, origin=DeliveryTarget.parse("relay:new:42"))
+    result = JobResult(job=job)
     executor = ScheduledAgentExecutor(runner=None, agent_resolver=lambda _: None)
     await executor._deliver_result(result, "report")
     gateway = WebSocketGateway()
     gateway._channel_bots["relay"] = adapter = Adapter()
     await gateway._drain_scheduled_deliveries(ScheduledDeliveryHandoff(state_dir))
     assert adapter.messages == [("new", "report", thread)]
+
+
+@pytest.mark.asyncio
+async def test_origin_requires_saved_destination(state_dir):
+    result = JobResult(job=SimpleNamespace(id="report", delivery=DeliveryTarget.parse("origin")))
+    executor = ScheduledAgentExecutor(runner=None, agent_resolver=lambda _: None)
+    await executor._deliver_result(result, "report")
+    assert "saved origin" in result.delivery_error
+    assert not result.delivery_queued
 
 
 @pytest.mark.asyncio
