@@ -301,3 +301,10 @@ def test_predict_logits_rejects_unaligned_text_pairs():
     trainer = clf.ClassificationTrainer(config={"model": "m", "dataset": "d"})
     with pytest.raises(ValueError, match="same number"):
         trainer.predict_logits(["first", "second"], ["only one pair"])
+
+
+@pytest.mark.parametrize("logits", [[0.0], [1.0, 2.0, 0.0]])
+@pytest.mark.parametrize("multi_label", [False, True])
+def test_decode_refuses_inconsistent_label_and_output_dimensions(logits, multi_label):
+    with pytest.raises(ValueError, match="row 1.*expected 2"):
+        clf.decode([logits], ["negative", "positive"], multi_label=multi_label)
