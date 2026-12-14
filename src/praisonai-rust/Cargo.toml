@@ -19,7 +19,7 @@ categories = ["api-bindings", "asynchronous"]
 
 [workspace.dependencies]
 # Core async runtime
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1.49", features = ["full"] }
 async-trait = "0.1"
 futures = "0.3"
 
@@ -35,11 +35,18 @@ anyhow = "1"
 # CLI
 clap = { version = "4", features = ["derive"] }
 
-# LLM providers (via rig-core for multi-provider support)
-rig-core = "0.9"
-
-# HTTP client
-reqwest = { version = "0.12", features = ["json", "stream"] }
+# HTTP client. rustls instead of the default native-tls, so builds do not
+# link OpenSSL. Roots: the system store plus the bundled Mozilla set, so a
+# static binary still verifies HTTPS on hosts with no ca-certificates.
+reqwest = { version = "0.12", default-features = false, features = [
+    "json",
+    "stream",
+    "charset",
+    "http2",
+    "macos-system-configuration",
+    "rustls-tls-native-roots",
+    "rustls-tls-webpki-roots",
+] }
 
 # Logging
 tracing = "0.1"

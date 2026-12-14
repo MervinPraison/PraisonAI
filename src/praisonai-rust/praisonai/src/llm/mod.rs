@@ -1,7 +1,7 @@
 //! LLM Provider abstraction for PraisonAI
 //!
 //! This module provides the LLM provider trait and implementations.
-//! Uses rig-core for multi-provider support (OpenAI, Anthropic, Ollama, etc.)
+//! OpenAI-compatible endpoints are called directly over HTTP.
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -114,7 +114,11 @@ pub struct ToolCall {
 
 impl ToolCall {
     /// Create a new tool call
-    pub fn new(id: impl Into<String>, name: impl Into<String>, arguments: impl Into<String>) -> Self {
+    pub fn new(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        arguments: impl Into<String>,
+    ) -> Self {
         Self {
             id: id.into(),
             call_type: "function".to_string(),
@@ -162,6 +166,76 @@ pub struct Usage {
 
 /// Default LLM model name used by `LlmConfig::default()`.
 pub const DEFAULT_MODEL: &str = "gpt-6-luna";
+
+/// Default OpenAI-compatible API base URL.
+pub(crate) const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
+
+/// Shared HTTP client for the current Tokio runtime.
+///
+/// `reqwest::Client` holds a connection pool and TLS configuration; building
+/// one per provider costs tens of milliseconds and about 1 MB each, and the
+/// pools are never shared. One client is kept per runtime, because a pooled
+/// connection is driven by the runtime that opened it and dies with it (for
+/// example between `#[tokio::test]` cases, or `block_on` in a fresh runtime).
+/// Cloning a client is cheap (it is an `Arc`).
+pub(crate) fn shared_http_client() -> reqwest::Result<reqwest::Client> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    type Key = Option<tokio::runtime::Id>;
+    static CLIENTS: once_cell::sync::Lazy<Mutex<HashMap<Key, reqwest::Client>>> =
+        once_cell::sync::Lazy::new(|| Mutex::new(HashMap::new()));
+
+    let key = tokio::runtime::Handle::try_current().ok().map(|h| h.id());
+    if let Some(c) = CLIENTS.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return Ok(c.clone());
+    }
+    // Build outside the lock: loading the root store can take a while. A
+    // failed build is returned, not cached, so a later call can retry.
+    let built = reqwest::Client::builder().build()?;
+    let mut clients = CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(client_for(&mut clients, key, built))
+}
+
+/// At most this many runtimes' clients are cached. Runtimes that have ended
+/// leave entries behind, so the map is cleared when it fills; live runtimes
+/// then build a new client on their next request (in-flight clones stay valid).
+const MAX_CACHED_CLIENTS: usize = 32;
+
+fn client_for<K: std::hash::Hash + Eq>(
+    clients: &mut std::collections::HashMap<K, reqwest::Client>,
+    key: K,
+    built: reqwest::Client,
+) -> reqwest::Client {
+    if !clients.contains_key(&key) && clients.len() >= MAX_CACHED_CLIENTS {
+        clients.clear();
+    }
+    clients.entry(key).or_insert(built).clone()
+}
+
+/// Resolve the API base URL: the explicit value, else `OPENAI_BASE_URL`, else
+/// the legacy `OPENAI_API_BASE`, else [`DEFAULT_BASE_URL`]. Same order as the
+/// Python SDK (TypeScript reads `OPENAI_BASE_URL` only). A trailing `/` is
+/// removed so paths can be appended.
+pub(crate) fn resolve_base_url(explicit: Option<&str>) -> String {
+    resolve_base_url_with(explicit, |name| std::env::var(name).ok())
+}
+
+fn resolve_base_url_with(explicit: Option<&str>, env: impl Fn(&str) -> Option<String>) -> String {
+    let non_empty = |name: &str| env(name).filter(|s| !s.trim().is_empty());
+    base_url_from(
+        explicit,
+        non_empty("OPENAI_BASE_URL").or_else(|| non_empty("OPENAI_API_BASE")),
+    )
+}
+
+fn base_url_from(explicit: Option<&str>, from_env: Option<String>) -> String {
+    let url = explicit
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| from_env.filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
+    url.trim().trim_end_matches('/').to_string()
+}
 
 /// LLM configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -271,16 +345,14 @@ pub trait LlmProvider: Send + Sync {
 /// OpenAI-compatible LLM provider
 pub struct OpenAiProvider {
     config: LlmConfig,
-    client: reqwest::Client,
 }
 
 impl OpenAiProvider {
     /// Create a new OpenAI provider
     pub fn new(config: LlmConfig) -> Self {
-        Self {
-            config,
-            client: reqwest::Client::new(),
-        }
+        // The HTTP client is picked per request, from the runtime that runs
+        // it, so a provider built in sync code works under any runtime.
+        Self { config }
     }
 
     /// Create with default config
@@ -380,16 +452,11 @@ impl LlmProvider for OpenAiProvider {
             .or_else(|| std::env::var("OPENAI_API_KEY").ok())
             .ok_or_else(|| crate::error::Error::llm("OPENAI_API_KEY not set"))?;
 
-        let base_url = self
-            .config
-            .base_url
-            .as_deref()
-            .unwrap_or("https://api.openai.com/v1");
+        let base_url = resolve_base_url(self.config.base_url.as_deref());
 
         let body = self.build_request_body(messages, tools);
 
-        let response = self
-            .client
+        let response = shared_http_client()?
             .post(format!("{}/chat/completions", base_url))
             .header("Authorization", format!("Bearer {}", api_key))
             .header("Content-Type", "application/json")
@@ -714,5 +781,62 @@ mod tests {
             .unwrap();
         assert_eq!(response.tool_calls.len(), 1);
         assert_eq!(response.tool_calls[0].name(), "search");
+    }
+
+    #[test]
+    fn base_url_prefers_explicit_then_env_then_default() {
+        let env = Some("http://env.local/v1".to_string());
+        assert_eq!(
+            base_url_from(Some("http://cfg.local/v1/"), env.clone()),
+            "http://cfg.local/v1"
+        );
+        assert_eq!(base_url_from(None, env), "http://env.local/v1");
+        assert_eq!(
+            base_url_from(Some("  "), Some(String::new())),
+            DEFAULT_BASE_URL
+        );
+        assert_eq!(base_url_from(None, None), DEFAULT_BASE_URL);
+    }
+
+    #[test]
+    fn base_url_reads_env_names_in_order() {
+        let env = |vars: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                vars.iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        let both = env(&[
+            ("OPENAI_BASE_URL", "http://new/v1"),
+            ("OPENAI_API_BASE", "http://old/v1"),
+        ]);
+        assert_eq!(resolve_base_url_with(None, both), "http://new/v1");
+        let legacy = env(&[
+            ("OPENAI_BASE_URL", " "),
+            ("OPENAI_API_BASE", "http://old/v1/"),
+        ]);
+        assert_eq!(resolve_base_url_with(None, legacy), "http://old/v1");
+        let none = env(&[]);
+        assert_eq!(resolve_base_url_with(None, none), DEFAULT_BASE_URL);
+        let set = env(&[("OPENAI_BASE_URL", "http://new/v1")]);
+        assert_eq!(
+            resolve_base_url_with(Some("http://cfg/v1"), set),
+            "http://cfg/v1"
+        );
+    }
+
+    #[test]
+    fn one_cached_client_per_runtime_and_bounded() {
+        let mut map = std::collections::HashMap::new();
+        client_for(&mut map, 1, reqwest::Client::new());
+        client_for(&mut map, 1, reqwest::Client::new());
+        assert_eq!(map.len(), 1);
+        client_for(&mut map, 2, reqwest::Client::new());
+        assert_eq!(map.len(), 2);
+        for k in 3..=MAX_CACHED_CLIENTS + 1 {
+            client_for(&mut map, k, reqwest::Client::new());
+        }
+        assert!(map.len() <= MAX_CACHED_CLIENTS);
     }
 }

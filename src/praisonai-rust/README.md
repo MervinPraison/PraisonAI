@@ -102,7 +102,7 @@ Accepted submissions include Location and Retry-After when the server returns th
 ## Features
 
 - **Agent-Centric**: Every design decision centers on Agents
-- **Multi-Provider LLM**: OpenAI, Anthropic, Ollama support via rig-core
+- **OpenAI-compatible LLMs**: OpenAI, Ollama or any OpenAI-compatible gateway, via `base_url` or `OPENAI_BASE_URL` (`OPENAI_API_KEY` must be set; any value works for servers without auth, such as Ollama)
 - **Tool System**: `#[tool]` macro for easy tool creation
 - **Multi-Agent Workflows**: AgentTeam, AgentFlow patterns
 - **Memory**: Conversation history and long-term storage
