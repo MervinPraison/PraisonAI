@@ -8,9 +8,7 @@ from praisonaiagents.knowledge.vector_store import InMemoryVectorStore
     [
         ("embeddings", [[1.0]]),
         ("embeddings", [[1.0], [2.0], [3.0]]),
-        ("metadatas", []),
         ("metadatas", [{"topic": "first"}]),
-        ("ids", []),
         ("ids", ["existing"]),
     ],
 )
@@ -32,10 +30,11 @@ def test_add_rejects_mismatched_batches_without_changing_store(field, values):
     assert store.get(["existing"])[0].text == "original"
 
 
-def test_add_generates_ids_and_metadata_when_omitted():
+@pytest.mark.parametrize("defaults", [{}, {"metadatas": [], "ids": []}])
+def test_add_generates_ids_and_metadata_with_defaults(defaults):
     store = InMemoryVectorStore()
 
-    ids = store.add(["first", "second"], [[1.0], [2.0]])
+    ids = store.add(["first", "second"], [[1.0], [2.0]], **defaults)
 
     assert len(set(ids)) == 2
     assert [record.metadata for record in store.get(ids)] == [{}, {}]
