@@ -1,5 +1,6 @@
 import pytest
 
+from praisonaiagents.errors import PraisonAIError
 from praisonaiagents.knowledge.vector_store import InMemoryVectorStore
 
 
@@ -23,8 +24,9 @@ def test_add_rejects_mismatched_batches_without_changing_store(field, values):
     }
     batch[field] = values
 
-    with pytest.raises(ValueError, match=field):
+    with pytest.raises(ValueError, match=field) as raised:
         store.add(**batch)
+    assert isinstance(raised.value, PraisonAIError)
 
     assert store.count() == 1
     assert store.get(["existing"])[0].text == "original"
