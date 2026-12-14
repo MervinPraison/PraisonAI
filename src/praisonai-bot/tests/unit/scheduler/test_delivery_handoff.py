@@ -120,6 +120,7 @@ async def test_web_mode_uses_existing_session(home):
     from praisonai_bot.bots.whatsapp import WhatsAppBot
 
     gateway = WebSocketGateway()
+    gateway._seed_continuable_session = Mock()
     bot = WhatsAppBot(mode="web")
     bot._is_running = True
     bot._web_adapter = Mock(is_connected=False, send_message=AsyncMock(return_value="msg-id"))
@@ -132,6 +133,9 @@ async def test_web_mode_uses_existing_session(home):
     await gateway._drain_handoff(queue)
     bot._web_adapter.send_message.assert_awaited_once_with("123", "report")
     assert queue.status("daily") == "delivered"
+    assert gateway._seed_continuable_session.call_args.args[0].channel_id == "123@s.whatsapp.net"
+    with pytest.raises(ValueError):
+        await bot.send_message("123", "")
 
 
 @pytest.mark.asyncio
@@ -175,3 +179,178 @@ async def test_stop_joins_handoff_before_unlock(home):
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_claim_cancelled_before_send_is_released(home, monkeypatch):
+    import threading
+
+    queue = SQLiteHandoff(home)
+    queue.enqueue(DeliveryTarget.parse("relay:room:7"), "text", idempotency_key="job")
+    gateway = WebSocketGateway()
+    gateway._channel_bots["relay"] = bot = Mock(send_message=AsyncMock(return_value=True))
+    started, resume = threading.Event(), threading.Event()
+    claim = queue.claim_next
+
+    def blocked(**kwargs):
+        row = claim(**kwargs)
+        started.set()
+        assert resume.wait(5)
+        return row
+
+    monkeypatch.setattr(queue, "claim_next", blocked)
+    task = asyncio.create_task(gateway._drain_handoff(queue))
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        task.cancel()
+    finally:
+        resume.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    bot.send_message.assert_not_called()
+    assert queue.status("job") == "pending"
+    await gateway._drain_handoff(queue)
+    bot.send_message.assert_awaited_once_with("room", "text", thread_id="7")
+
+
+@pytest.mark.asyncio
+async def test_reload_waits_for_send_and_started_send_stays_unknown(home):
+    queue = SQLiteHandoff(home)
+    queue.enqueue(DeliveryTarget.parse("relay:room"), "text", idempotency_key="job")
+    gateway = WebSocketGateway()
+    gateway._reload_lock = asyncio.Lock()
+    started = asyncio.Event()
+
+    async def send(*args):
+        started.set()
+        await asyncio.Event().wait()
+
+    gateway._channel_bots["relay"] = Mock(send_message=send)
+    task = asyncio.create_task(gateway._drain_handoff(queue))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        assert gateway._reload_lock.locked()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    assert not gateway._reload_lock.locked()
+    assert queue.status("job") == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_bound_account_and_sender_fallback(home, monkeypatch):
+    queue = SQLiteHandoff(home)
+    gateway = WebSocketGateway()
+    work = Mock(platform="telegram", send_message=AsyncMock(return_value=True))
+    personal = Mock(platform="telegram", send_message=AsyncMock(return_value=True))
+    gateway._channel_bots["work"] = work
+    lock = state_lock(home)
+    assert lock.acquire_lock("127.0.0.1", 8765)
+    try:
+        queue.publish_routes(lock.get_lock_info(), gateway._handoff_routes())
+        sender = AsyncMock()
+        monkeypatch.setattr(_standalone_sender, "resolve_standalone_sender", lambda _: sender)
+        monkeypatch.setenv("TELEGRAM_HOME_CHANNEL", "room")
+        executor = ScheduledAgentExecutor(Mock(), lambda _: SimpleNamespace(chat=lambda text: "news"))
+        job = job_for("telegram")
+        await executor._execute_one(job)
+        sender.assert_not_called()
+        assert (await executor._execute_one(job_for("slack:other"))).delivered
+        sender.assert_awaited_once()
+        gateway._channel_bots.clear()
+        gateway._channel_bots["personal"] = personal
+        await gateway._drain_handoff(queue)
+        assert queue.status(f"{job.id}:123.0") == "pending"
+        gateway._channel_bots["work"] = work
+        await gateway._drain_handoff(queue)
+        personal.send_message.assert_not_called()
+        work.send_message.assert_awaited_once_with("room", "news")
+    finally:
+        lock.release_lock()
+
+
+@pytest.mark.asyncio
+async def test_alias_notification_policy_suppresses_text_and_media(home):
+    from collections import UserList
+
+    queue = SQLiteHandoff(home)
+    queue.enqueue(DeliveryTarget.parse("relay:room"), "news", idempotency_key="job",
+                  media=UserList(["report.pdf"]))
+    gateway = WebSocketGateway()
+    gateway._channel_bots["work"] = bot = Mock(platform="relay", send_message=AsyncMock())
+    gateway.delivery_router.set_notifications({
+        "defaults": {"categories": ["agent_finished"]},
+        "recipients": {"relay:room": {"categories": []}},
+    })
+    gateway.delivery_router.send_media = AsyncMock()
+    gateway._seed_continuable_session = Mock()
+    await gateway._drain_handoff(queue)
+    assert queue.status("job") == "suppressed"
+    bot.send_message.assert_not_called()
+    gateway.delivery_router.send_media.assert_not_called()
+    gateway._seed_continuable_session.assert_not_called()
+
+
+def test_private_database_in_existing_state_dir(home):
+    import os
+    import stat
+
+    if os.name != "posix":
+        pytest.skip("POSIX mode bits")
+    queue = SQLiteHandoff(home)
+    queue.path.parent.mkdir(parents=True, exist_ok=True)
+    queue.path.parent.chmod(0o755)
+    with queue._db() as db:
+        db.execute("BEGIN IMMEDIATE")
+        for path in queue.path.parent.glob(queue.path.name + "*"):
+            assert stat.S_IMODE(path.stat().st_mode) & 0o077 == 0
+
+
+@pytest.mark.asyncio
+async def test_origin_reaches_live_gateway_with_saved_thread(home):
+    job = job_for("origin")
+    job.origin = DeliveryTarget.parse("relay:room:12")
+    gateway = WebSocketGateway()
+    gateway._channel_bots["relay"] = bot = Mock(send_message=AsyncMock(return_value=True))
+    gateway._seed_continuable_session = Mock()
+    executor = ScheduledAgentExecutor(
+        Mock(), lambda _: SimpleNamespace(chat=lambda text: "news"),
+        delivery_handler=gateway._deliver_scheduled_result,
+    )
+    assert (await executor._execute_one(job)).delivered
+    bot.send_message.assert_awaited_once_with("room", "news", thread_id="12")
+
+
+@pytest.mark.asyncio
+async def test_home_lookup_error_does_not_block_next_result(home, monkeypatch):
+    queue = SQLiteHandoff(home)
+    queue.enqueue(DeliveryTarget.parse("relay"), "no home", idempotency_key="a")
+    queue.enqueue(DeliveryTarget.parse("relay:room"), "next", idempotency_key="b")
+    gateway = WebSocketGateway()
+    gateway._channel_bots["relay"] = bot = Mock(send_message=AsyncMock(return_value=True))
+    monkeypatch.setattr("praisonai_bot.gateway.home_channels.HomeChannelRegistry",
+                        Mock(side_effect=OSError("home unavailable")))
+    await gateway._drain_handoff(queue)
+    assert queue.status("a") == "failed"
+    assert queue.status("b") == "delivered"
+    bot.send_message.assert_awaited_once_with("room", "next")
+
+
+@pytest.mark.asyncio
+async def test_blocked_recipient_is_scoped_to_selected_account(home):
+    queue = SQLiteHandoff(home)
+    gateway = WebSocketGateway()
+    work = Mock(platform="telegram", send_message=AsyncMock(side_effect=RuntimeError("bot was blocked")))
+    personal = Mock(platform="telegram", send_message=AsyncMock(return_value=True))
+    gateway._channel_bots["work"] = work
+    target = DeliveryTarget.parse("telegram:123")
+    queue.enqueue(target, "first", idempotency_key="a")
+    await gateway._drain_handoff(queue)
+    assert queue.status("a") == "failed"
+    gateway._channel_bots.clear()
+    gateway._channel_bots["personal"] = personal
+    queue.enqueue(target, "next", idempotency_key="b")
+    await gateway._drain_handoff(queue)
+    assert queue.status("b") == "delivered"
+    assert gateway.delivery_router._dead_targets.is_dead("work", "123")
+    personal.send_message.assert_awaited_once_with("123", "next")

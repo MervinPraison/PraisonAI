@@ -24,7 +24,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Set,
 
 if TYPE_CHECKING:
     from praisonaiagents import Agent
-    from praisonaiagents.gateway.protocols import DeliveryHandoffProtocol
+    from praisonaiagents.gateway.protocols import DeliveryHandoffProtocol, HandoffRow
 
 from praisonaiagents.gateway import (
     GatewayConfig,
@@ -8590,88 +8590,132 @@ class WebSocketGateway:
             await asyncio.gather(task, return_exceptions=True)
             self._handoff_task = None
 
+    def _handoff_routes(self) -> Dict[str, str]:
+        """Configured names win. A platform alone must identify one account."""
+        routes = {name.lower(): name for name in self._channel_bots}
+        aliases = {}
+        for name, bot in self._channel_bots.items():
+            platform = getattr(bot, "platform", None)
+            if isinstance(platform, str) and platform:
+                key = platform.lower()
+                aliases[key] = name if key not in aliases else None
+        for key, name in aliases.items():
+            if name is not None:
+                routes.setdefault(key, name)
+        return routes
+
     async def _run_handoff(self) -> None:
-        """Drain the local handoff only while this gateway owns the state lock."""
+        """Advertise configured routes and drain while we own the state lock."""
         from .port_utils import resolve_state_dir
         from ..scheduler._handoff import SQLiteHandoff
 
         queue = SQLiteHandoff(resolve_state_dir())
+        lock = self._state_lock.get_lock_info() if self._state_lock else None
+        published = None
         while self._is_running:
             try:
-                if not self._draining and self._channel_bots and queue.path.is_file():
-                    await self._drain_handoff(queue)
+                if not self._draining and not (self._reload_lock and self._reload_lock.locked()):
+                    routes = self._handoff_routes()
+                    if lock and routes != published:
+                        await asyncio.to_thread(queue.publish_routes, lock, routes)
+                        published = routes
+                    if routes and queue.path.is_file():
+                        await self._drain_handoff(queue)
             except Exception:
                 logger.exception("Scheduled delivery handoff failed")
             await asyncio.sleep(2)
 
     async def _drain_handoff(self, queue: DeliveryHandoffProtocol) -> None:
-        from ..bots._resilience import _outbox_managed_send
-        from ..bots.delivery import SessionSource
+        from ..scheduler._handoff import SQLiteHandoff
         from .home_channels import HomeChannelRegistry
 
-        router = self.delivery_router
-        if router is None:
-            return
+        if self._reload_lock is None:
+            self._reload_lock = asyncio.Lock()
         owner = uuid.uuid4().hex
         while not self._draining:
-            # Configured names win. A platform alone must identify one account.
-            routes = {name.lower(): name for name in self._channel_bots}
-            aliases = {}
-            for name, bot in self._channel_bots.items():
-                platform = getattr(bot, "platform", None)
-                if isinstance(platform, str) and platform:
-                    key = platform.lower()
-                    aliases[key] = name if key not in aliases else None
-            for key, name in aliases.items():
-                if name is not None:
-                    routes.setdefault(key, name)
+            # Release between sends so a waiting config reload gets its turn.
+            async with self._reload_lock:
+                routes = self._handoff_routes()
+                routes.update({SQLiteHandoff._bound(name): name for name in self._channel_bots})
+                ready = []
+                for route, name in routes.items():
+                    bot = self._channel_bots[name]
+                    web = getattr(bot, "_web_adapter", None)
+                    if getattr(bot, "is_running", True) and getattr(web, "is_connected", True):
+                        ready.append(route)
+                if not ready:
+                    return
+                claim = asyncio.create_task(asyncio.to_thread(
+                    queue.claim_next, owner=owner, channels=ready,
+                ))
+                row = None
+                try:
+                    row = await asyncio.shield(claim)
+                    if not row:
+                        return
+                    target = row["target"]
+                    if not target.channel_id:
+                        home = (await asyncio.to_thread(HomeChannelRegistry)).get_home(target.channel)
+                        if home:
+                            target.channel_id, thread = home
+                            target.thread_id = target.thread_id or thread
+                        else:
+                            target.channel_id = self.delivery_router.directory.get_home_channel(target.channel)
+                except asyncio.CancelledError:
+                    # Cancelling an await cannot stop the SQLite thread. Release
+                    # its claim only while no adapter call has been attempted.
+                    row = await claim
+                    if row:
+                        await asyncio.to_thread(queue.settle, row["key"], "pending", owner=owner)
+                    raise
+                except Exception:
+                    if row is None:
+                        raise
+                    logger.exception("Cannot resolve scheduled destination for %s", row["key"])
+                    await asyncio.to_thread(queue.settle, row["key"], "failed", owner=owner)
+                    continue
+                if self._draining:
+                    await asyncio.to_thread(queue.settle, row["key"], "pending", owner=owner)
+                    return
+                outcome = await self._send_handoff(row, routes[row["route"]])
+                await asyncio.to_thread(queue.settle, row["key"], outcome, owner=owner)
 
-            ready = []
-            for route, name in routes.items():
-                bot = self._channel_bots[name]
-                web = getattr(bot, "_web_adapter", None)
-                if getattr(bot, "is_running", True) and getattr(web, "is_connected", True):
-                    ready.append(route)
-            row = await asyncio.to_thread(queue.claim_next, owner=owner, channels=ready)
-            if not row:
-                return
-            target = row["target"]
-            if not target.channel_id:
-                home = (await asyncio.to_thread(HomeChannelRegistry)).get_home(target.channel)
-                if home:
-                    target.channel_id, thread = home
-                    target.thread_id = target.thread_id or thread
-                else:
-                    target.channel_id = router.directory.get_home_channel(target.channel)
-            if not target.channel_id:
-                await asyncio.to_thread(queue.settle, row["key"], "failed", owner=owner)
-                continue
+    async def _send_handoff(self, row: HandoffRow, account: str) -> str:
+        from ..bots._resilience import _outbox_managed_send
+        from ..bots.delivery import _HandoffSource
 
-            target.channel = routes[target.channel.lower()]
-            origin = SessionSource(platform=target.channel, channel_id=target.channel_id,
-                                   thread_id=target.thread_id)
-            # A notification policy can handle a message without sending it.
-            # Only the router's post-send callback confirms adapter delivery.
-            sent = False
+        target = row["target"]
+        router = self.delivery_router
+        if not target.channel_id or router is None:
+            return "failed"
+        origin = _HandoffSource(
+            platform=account, notification_platform=target.channel,
+            channel_id=target.channel_id, thread_id=target.thread_id,
+        )
+        sent = False
 
-            def confirmed(bot, destination, text):
-                nonlocal sent
-                sent = True
-                self._seed_continuable_session(target, text, row["authored_by"])
+        def confirmed(bot, destination, text):
+            nonlocal sent
+            sent = True
+            target.channel = account
+            if getattr(bot, "_mode", None) == "web" and getattr(bot, "platform", None) == "whatsapp":
+                target.channel_id = bot._web_session_id(target.channel_id)
+            self._seed_continuable_session(target, text, row["authored_by"])
 
-            # This claim owns delivery. Do not also enqueue an adapter retry.
-            token = _outbox_managed_send.set(True)
-            try:
-                await router.deliver("origin", row["text"], origin=origin, category="agent_finished",
-                                     identity=target.session_id, _on_delivered=confirmed)
-                for path in row["media"]:
-                    if not sent or not await router.send_media("origin", path, origin=origin):
-                        sent = False
-                        break
-            finally:
-                _outbox_managed_send.reset(token)
-            outcome = "delivered" if sent else "failed"
-            await asyncio.to_thread(queue.settle, row["key"], outcome, owner=owner)
+        token = _outbox_managed_send.set(True)
+        try:
+            handled = await router.deliver(
+                "origin", row["text"], origin=origin, category="agent_finished",
+                identity=target.session_id, _on_delivered=confirmed,
+            )
+            if not sent:
+                return "suppressed" if handled else "failed"
+            for path in row["media"]:
+                if not await router.send_media("origin", path, origin=origin):
+                    return "failed"
+            return "delivered"
+        finally:
+            _outbox_managed_send.reset(token)
 
     async def _deliver_scheduled_result(
         self, delivery: Any, text: str, authored_by: str = "agent",

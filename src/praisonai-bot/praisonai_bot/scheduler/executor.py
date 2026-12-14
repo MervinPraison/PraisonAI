@@ -40,7 +40,7 @@ import subprocess
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import (
     Any,
@@ -1702,6 +1702,17 @@ class ScheduledAgentExecutor:
         Incident notices omit job because their state transitions require a
         synchronous acknowledgement. Live handlers keep their existing contract.
         """
+        token = getattr(delivery, "deliver", "")
+        if job is not None and token and (self._deliver is None or token == "origin"):
+            from praisonaiagents.scheduler.models import DeliveryTarget
+
+            route = DeliveryTarget.parse(delivery.deliver)
+            if route and route.deliver == "origin":
+                route = getattr(job, "origin", None)
+            if not route or not route.channel:
+                raise ValueError("Scheduled delivery needs a single destination")
+            delivery = replace(delivery, channel=route.channel, channel_id=route.channel_id,
+                               thread_id=route.thread_id)
         if self._deliver is not None:
             kwargs = {}
             if authored_by != "agent":
@@ -1716,37 +1727,20 @@ class ScheduledAgentExecutor:
             return result is not False
         from ._standalone_sender import resolve_standalone_sender
 
-        if job is not None and getattr(delivery, "deliver", ""):
-            from dataclasses import replace
-            from praisonaiagents.scheduler.models import DeliveryTarget
-
-            route = DeliveryTarget.parse(delivery.deliver)
-            if route and route.deliver == "origin":
-                route = getattr(job, "origin", None)
-            if not route or not route.channel:
-                raise ValueError("Scheduled delivery needs a single destination")
-            delivery = replace(delivery, channel=route.channel, channel_id=route.channel_id,
-                               thread_id=route.thread_id)
         channel = getattr(delivery, "channel", "")
         sender = resolve_standalone_sender(channel)
         if job is not None and channel:
-            from ..gateway.port_utils import resolve_state_dir, state_lock
+            from ..gateway.port_utils import resolve_state_dir
             from ._handoff import SQLiteHandoff
 
             def hand_off():
-                home = resolve_state_dir()
-                queue = SQLiteHandoff(home)
-                # A store claim stamps this occurrence before execution. Manual
-                # runs have no claim and must not reuse the previous run's time.
+                queue = SQLiteHandoff(resolve_state_dir())
+                # The claim time identifies retries. Manual runs have no claim.
                 claimed = getattr(job, "_run_counted", False) and job.last_run_at is not None
                 key = f"{job.id}:{job.last_run_at!r}" if claimed else uuid.uuid4().hex
-                if sender is not None:
-                    lock = state_lock(home).get_lock_info() if home.is_dir() else None
-                    if not (lock and lock["is_running"]):
-                        return claimed and queue.status(key) is not None
-                queue.enqueue(delivery, text, idempotency_key=key, authored_by=authored_by)
-                logger.info("Queued scheduled delivery %s for %s", key, channel)
-                return True
+                home = os.getenv(f"{channel.upper()}_HOME_CHANNEL", "").strip()
+                target = replace(delivery, channel_id=home) if home and not delivery.channel_id else delivery
+                return queue._offer(target, text, key, authored_by, standalone=sender is not None)
 
             if await asyncio.to_thread(hand_off):
                 return None

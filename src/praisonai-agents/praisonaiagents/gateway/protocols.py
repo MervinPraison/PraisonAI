@@ -2012,6 +2012,7 @@ class HandoffRow(TypedDict):
     """A single scheduled delivery claimed by the gateway."""
 
     key: str
+    route: str
     target: DeliveryTarget
     text: str
     media: List[str]
@@ -2026,7 +2027,7 @@ class DeliveryHandoffProtocol(Protocol):
 
     def claim_next(self, *, owner: str, channels: Sequence[str]) -> Optional[HandoffRow]: ...
 
-    def settle(self, key: str, outcome: Literal["delivered", "failed", "unknown"],
+    def settle(self, key: str, outcome: Literal["delivered", "failed", "unknown", "pending", "suppressed"],
                *, owner: str) -> None: ...
 
 

@@ -649,6 +649,13 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 pass
             await self.stop()
 
+    def _web_session_id(self, recipient: str) -> str:
+        """Use the same WhatsApp identity as an inbound reply."""
+        from ._whatsapp_web_adapter import WhatsAppWebAdapter
+
+        jid = WhatsAppWebAdapter._normalize_jid(recipient)
+        return self._identity_canonicalizer.canonicalize("whatsapp", jid)
+
     async def _web_send(self, to: Any, text: str) -> None:
         """Send message via Web mode adapter.
 
@@ -971,7 +978,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             if not self._web_adapter or not self._web_adapter.is_connected:
                 raise RuntimeError("WhatsApp Web is disconnected")
             if not chunks:
-                return BotMessage(content=text)
+                raise ValueError("WhatsApp Web requires non-empty text")
             for chunk in chunks:
                 await self._rate_limiter.acquire(to)
                 msg_id = await self._web_adapter.send_message(to, chunk)

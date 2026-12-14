@@ -184,10 +184,11 @@ def test_missing_token_records_delivery_error(monkeypatch):
     assert "TELEGRAM_BOT_TOKEN" in result.delivery_error
 
 
-def test_adapter_only_platform_waits_for_gateway():
+def test_adapter_only_platform_waits_for_gateway(monkeypatch):
     from praisonai_bot.gateway.port_utils import resolve_state_dir
     from praisonai_bot.scheduler._handoff import SQLiteHandoff
 
+    monkeypatch.setattr(ss, "resolve_standalone_sender", lambda _: None)
     result = _run(_agent_executor()._execute_one(_job(deliver="irc:chan")))
     assert result.status == "succeeded"
     assert result.delivered is False
