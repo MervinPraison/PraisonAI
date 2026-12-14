@@ -35,8 +35,9 @@ anyhow = "1"
 # CLI
 clap = { version = "4", features = ["derive"] }
 
-# HTTP client. rustls (with the system root store) instead of the default
-# native-tls, so builds do not link OpenSSL and static/musl builds work.
+# HTTP client. rustls instead of the default native-tls, so builds do not
+# link OpenSSL. Roots: the system store plus the bundled Mozilla set, so a
+# static binary still verifies HTTPS on hosts with no ca-certificates.
 reqwest = { version = "0.12", default-features = false, features = [
     "json",
     "stream",
@@ -44,6 +45,7 @@ reqwest = { version = "0.12", default-features = false, features = [
     "http2",
     "macos-system-configuration",
     "rustls-tls-native-roots",
+    "rustls-tls-webpki-roots",
 ] }
 
 # Logging

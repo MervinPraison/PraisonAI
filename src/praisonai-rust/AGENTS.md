@@ -179,8 +179,8 @@ tracing = "0.1"                                    # Logging
 uuid = { version = "1", features = ["v4"] }       # Session IDs
 reqwest = { version = "0.12", default-features = false, features = [
     "json", "stream", "charset", "http2", "macos-system-configuration",
-    "rustls-tls-native-roots",
-] }                                                # HTTP client (rustls, no OpenSSL; needs the host CA store)
+    "rustls-tls-native-roots", "rustls-tls-webpki-roots",
+] }                                                # HTTP client (rustls, no OpenSSL; system + bundled CA roots)
 ```
 
 ---
