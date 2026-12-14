@@ -969,6 +969,9 @@ class DeliveryRouter:
                 # ``"failed"`` (e.g. retries exhausted in ``deliver()``) is the
                 # structured form of the same signal.
                 if result is False or getattr(result, "status", None) == "failed":
+                    from ._resilience import _note_uncertain_send
+
+                    _note_uncertain_send(result)
                     raise DeliveryNotAccepted(
                         f"{platform} adapter reported no delivery "
                         f"(send_message returned {result!r})"
@@ -983,9 +986,9 @@ class DeliveryRouter:
                 self._release_key(idempotency_key)
                 raise
             except Exception as send_err:
-                from ._resilience import _note_send_timeout
+                from ._resilience import _note_uncertain_send
 
-                _note_send_timeout(send_err)
+                _note_uncertain_send(send_err)
                 # A server-mandated Retry-After widens the limiter's lane so the
                 # next proactive sends hold off instead of re-tripping the 429.
                 if limiter is not None:

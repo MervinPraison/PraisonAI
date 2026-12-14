@@ -241,7 +241,10 @@ class _ChannelBotOS:
 
     def routes(self) -> Dict[str, str]:
         """Map explicit names and unambiguous platform aliases to configured bots."""
-        names = {name.lower(): name for name in self._channel_bots}
+        names = {}
+        for name in self._channel_bots:
+            key = name.lower()
+            names[key] = key if key in self._channel_bots else name
         aliases = {}
         for name, bot in self._channel_bots.items():
             platform = getattr(bot, "platform", None)
@@ -8670,7 +8673,13 @@ class WebSocketGateway:
                 max(0, deadline - time.monotonic() - 1), self._scheduled_delivery_send.cancel,
             )
         try:
-            await asyncio.shield(task)
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                # The caller releases the state lock on exit. Join the worker
+                # first so recovery cannot race the last SQLite write.
+                await asyncio.shield(task)
+                raise
         except Exception:
             logger.exception("Could not finish scheduled delivery shutdown")
         finally:
@@ -8684,6 +8693,13 @@ class WebSocketGateway:
             await asyncio.to_thread(handoff.settle, *self._scheduled_delivery_outcome)
             self._scheduled_delivery_outcome = None
 
+    @staticmethod
+    def _scheduled_adapter_ready(bot: Any) -> bool:
+        return (
+            bot is not None and getattr(bot, "is_running", True) is not False
+            and getattr(getattr(bot, "_web_adapter", None), "is_connected", True) is not False
+        )
+
     async def _drain_scheduled_deliveries(self, handoff: Any) -> None:
         # A transient SQLite error retries only the write, never the send.
         await self._settle_scheduled_delivery(handoff)
@@ -8696,17 +8712,13 @@ class WebSocketGateway:
             # Release between entries so a waiting reload takes priority.
             async with self._reload_lock:
                 routes = self._scheduled_channels()
-                ready = []
-                for target, name in routes.items():
-                    bot = self._channel_bots[name]
-                    if getattr(bot, "is_running", True) is False:
-                        continue
-                    if getattr(getattr(bot, "_web_adapter", None), "is_connected", True) is False:
-                        continue
-                    ready.append(target)
+                ready = tuple(
+                    target for target, name in routes.items()
+                    if self._scheduled_adapter_ready(self._channel_bots.get(name))
+                )
                 if not ready:
                     return
-                entry = await asyncio.to_thread(handoff.claim_next, tuple(ready))
+                entry = await asyncio.to_thread(handoff.claim_next, ready)
                 if entry is None:
                     return
                 status = "unknown"
@@ -8714,13 +8726,14 @@ class WebSocketGateway:
                 deadline = getattr(self, "_shutdown_deadline_at", None)
                 if self._scheduled_delivery_stop.is_set() and deadline is not None:
                     timeout = min(timeout, max(0, deadline - time.monotonic() - 1))
-                if timeout <= 0:
+                channel = routes[entry.target.channel.lower()]
+                if timeout <= 0 or not self._scheduled_adapter_ready(self._channel_bots.get(channel)):
                     # No dispatch has started. Preserve the payload for the next gateway.
                     self._scheduled_delivery_outcome = (entry.key, "pending")
                     await self._settle_scheduled_delivery(handoff)
                     return
                 self._scheduled_delivery_send = asyncio.create_task(
-                    self._send_handoff(entry, routes[entry.target.channel.lower()]),
+                    self._send_handoff(entry, channel),
                 )
                 try:
                     status = await asyncio.wait_for(self._scheduled_delivery_send, timeout)
@@ -8736,7 +8749,7 @@ class WebSocketGateway:
 
     async def _send_handoff(self, entry: Any, channel: str) -> str:
         from dataclasses import replace
-        from ..bots._resilience import _handoff_timeout, _outbox_managed_send
+        from ..bots._resilience import _handoff_uncertain, _outbox_managed_send
         from ..bots.delivery import SessionSource
 
         router = self.delivery_router
@@ -8744,16 +8757,21 @@ class WebSocketGateway:
             return "failed"
         target = entry.target
         platform = target.channel.lower()
-        channel_id = (target.channel_id or router.directory.get_home_channel(platform)
-                      or router.directory.get_home_channel(channel))
+        channel_id, thread_id = target.channel_id, target.thread_id
         if not channel_id:
-            from ..scheduler._standalone_sender import _home_channel_from_registry
+            from .home_channels import HomeChannelRegistry
 
-            channel_id = _home_channel_from_registry(platform)
+            channel_id = router.directory.get_home_channel(platform) or router.directory.get_home_channel(channel)
+            registry = await asyncio.to_thread(HomeChannelRegistry)
+            home = registry.get_home(platform) or registry.get_home(channel)
+            if home and (not channel_id or channel_id == home[0]):
+                channel_id = home[0]
+                if thread_id is None:
+                    thread_id = home[1]
         if not channel_id:
             logger.warning("No home channel for scheduled delivery to %s", platform)
             return "failed"
-        origin = SessionSource(platform=platform, channel_id=channel_id, thread_id=target.thread_id)
+        origin = SessionSource(platform=platform, channel_id=channel_id, thread_id=thread_id)
         # The router also returns True for policy suppression. Its existing
         # callback runs only after the adapter actually accepts the message.
         status = "suppressed"
@@ -8765,8 +8783,8 @@ class WebSocketGateway:
                                thread_id=destination.thread_id)
             self._seed_continuable_session(resolved, text, entry.authored_by)
 
-        timed_out = asyncio.Event()
-        timeout_token = _handoff_timeout.set(timed_out)
+        uncertain = asyncio.Event()
+        outcome_token = _handoff_uncertain.set(uncertain)
         token = _outbox_managed_send.set(True)
         try:
             handled = await router.deliver(
@@ -8776,10 +8794,10 @@ class WebSocketGateway:
             )
         finally:
             _outbox_managed_send.reset(token)
-            _handoff_timeout.reset(timeout_token)
+            _handoff_uncertain.reset(outcome_token)
         if handled:
             return status
-        return "unknown" if timed_out.is_set() else "failed"
+        return "unknown" if uncertain.is_set() else "failed"
 
     async def _deliver_scheduled_result(
         self, delivery: Any, text: str, authored_by: str = "agent",

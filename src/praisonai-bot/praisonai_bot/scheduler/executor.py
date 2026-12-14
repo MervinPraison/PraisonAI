@@ -1660,13 +1660,7 @@ class ScheduledAgentExecutor:
             occurrence = getattr(job, "last_run_at", None) if counted is not None or recovering else None
             key = f"{job.id}:{occurrence!r}:result" if occurrence is not None else uuid.uuid4().hex
             handoff = ScheduledDeliveryHandoff(resolve_state_dir())
-            if self._deliver is not None:
-                # Only retiring jobs can be re-offered after a crash. Reserve
-                # before the live send so a standalone retry sees the attempt.
-                if not await asyncio.to_thread(handoff._reserve_direct, key, delivery.channel, authored_by):
-                    return False
-                direct_receipt = handoff
-            elif delivery.channel:
+            if self._deliver is None and delivery.channel:
                 if recovering and await asyncio.to_thread(handoff.status, key) is not None:
                     # The original receipt belongs to the original output.
                     return False
@@ -1682,6 +1676,12 @@ class ScheduledAgentExecutor:
                     result.delivery_handoff_id = key
                     result.delivery_queued = status in ("pending", "claimed")
                     return status == "delivered"
+            # Either direct path can be followed by a retry in another process.
+            # Only retiring jobs are re-offered after a crash.
+            if retiring and sender is not None:
+                if not await asyncio.to_thread(handoff._reserve_direct, key, delivery.channel, authored_by):
+                    return False
+                direct_receipt = handoff
         if sender is None:
             raise RuntimeError(
                 "no live adapter and no standalone sender for channel "
@@ -1695,12 +1695,12 @@ class ScheduledAgentExecutor:
             outcome = "failed" if response is False else "delivered"
             return response is not False
         finally:
-            if direct_receipt is not None:
+            if direct_receipt is not None and outcome != "unknown":
                 try:
-                    await asyncio.to_thread(direct_receipt.settle, key, outcome)
+                    await asyncio.to_thread(direct_receipt._settle_direct, key, outcome)
                 except Exception:
                     # The reservation still prevents a second send on recovery.
-                    logger.warning("Could not settle live scheduled delivery %s", key, exc_info=True)
+                    logger.warning("Could not settle direct scheduled delivery %s", key, exc_info=True)
 
     def _incident_tracker(self) -> Optional[Any]:
         """Lazily build the shared core incident brain from the run policy.

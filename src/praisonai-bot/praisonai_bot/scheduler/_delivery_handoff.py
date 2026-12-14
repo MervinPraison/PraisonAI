@@ -117,13 +117,21 @@ class ScheduledDeliveryHandoff:
             ))
 
     def _reserve_direct(self, key: str, channel: str, authored_by: str) -> bool:
-        """Fence a one-shot before its live send, using the same key as a queued retry."""
+        """Reserve before sending. A crash leaves an uncertain, non-retryable receipt.
+
+        Direct sends can outlive a gateway restart, so they never participate
+        in recovery of the gateway worker's claimed rows.
+        """
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with self._db() as conn:
             return conn.execute("""
                 INSERT INTO handoff (key, channel, authored_by, status)
-                VALUES (?, ?, ?, 'claimed') ON CONFLICT(key) DO NOTHING
+                VALUES (?, ?, ?, 'unknown') ON CONFLICT(key) DO NOTHING
             """, (key, channel.lower(), authored_by)).rowcount == 1
+
+    def _settle_direct(self, key: str, status: str) -> None:
+        with self._db() as conn:
+            conn.execute("UPDATE handoff SET status = ? WHERE key = ? AND status = 'unknown'", (status, key))
 
     def recover_claims(self) -> int:
         with self._db() as conn:

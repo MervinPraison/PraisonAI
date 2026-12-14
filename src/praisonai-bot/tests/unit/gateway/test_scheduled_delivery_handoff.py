@@ -415,7 +415,7 @@ async def test_corrupt_handoff_db_allows_only_fresh_standalone_delivery(monkeypa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("operation", ["shutdown", "reload", "expired"])
+@pytest.mark.parametrize("operation", ["shutdown", "reload", "expired", "disconnected", "cancelled"])
 async def test_inflight_claim_finishes_before_channel_teardown(monkeypatch, state_dir, operation):
     import threading
 
@@ -456,10 +456,21 @@ async def test_inflight_claim_finishes_before_channel_teardown(monkeypatch, stat
             teardown = asyncio.create_task(gateway.reload_config("gateway.yaml"))
             await asyncio.sleep(0)
             assert not teardown.done()
+        if operation == "disconnected":
+            adapter.is_running = False
+        if operation == "cancelled":
+            teardown.cancel()
+            await asyncio.sleep(0)
+            assert not teardown.done()
         release.set()
-        await teardown
+        if operation == "cancelled":
+            with pytest.raises(asyncio.CancelledError):
+                await teardown
+            assert gateway._scheduled_delivery_task is None
+        else:
+            await teardown
         await gateway._stop_scheduled_delivery_handoff()
-        if operation == "expired":
+        if operation in ("expired", "disconnected"):
             assert handoff.status("first") == "pending"
             assert not adapter.messages
             first = handoff.claim_next(("relay",))
@@ -510,6 +521,8 @@ def test_ambiguous_platform_requires_explicit_channel_name():
     assert gateway._scheduled_channels() == {"work": "work", "personal": "personal"}
     gateway._channel_bots["WhatsApp"] = SimpleNamespace(platform="whatsapp")
     assert gateway._scheduled_channels()["whatsapp"] == "WhatsApp"
+    gateway._channel_bots = {"whatsapp": Adapter(), "WhatsApp": Adapter()}
+    assert gateway._scheduled_channels()["whatsapp"] == "whatsapp"
 
 
 @pytest.mark.asyncio
@@ -534,34 +547,61 @@ async def test_suppression_does_not_create_a_delivery_receipt_or_session(state_d
 
 
 @pytest.mark.asyncio
-async def test_saved_standalone_home_survives_handoff(state_dir):
+@pytest.mark.parametrize("thread", [None, "42"])
+async def test_saved_standalone_home_survives_handoff(state_dir, thread):
     path = state_dir / "state" / "home_channels.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text('{"telegram":{"chat_id":"saved"}}')
+    path.write_text('{"telegram":{"chat_id":"saved","thread_id":"17"}}')
     handoff = ScheduledDeliveryHandoff(state_dir)
-    handoff.enqueue("home", DeliveryTarget(channel="telegram", thread_id="42"), "report", "agent")
+    handoff.enqueue("home", DeliveryTarget(channel="telegram", thread_id=thread), "report", "agent")
     gateway = WebSocketGateway()
     gateway._channel_bots["telegram"] = adapter = Adapter()
     await gateway._drain_scheduled_deliveries(handoff)
-    assert adapter.messages == [("saved", "report", "42")]
+    assert adapter.messages == [("saved", "report", thread or "17")]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("timeout", [False, True])
-async def test_standalone_recovery_after_live_one_shot_does_not_send_twice(state_dir, timeout):
+@pytest.mark.parametrize("standalone", [False, True])
+async def test_recovery_after_direct_one_shot_does_not_send_twice(monkeypatch, state_dir, timeout, standalone):
     job = SimpleNamespace(id="once", delivery=DeliveryTarget(channel="relay", channel_id="room"),
                           _retiring=1, last_run_at=123, _run_counted=True)
-    handler = AsyncMock(return_value=True, side_effect=asyncio.TimeoutError if timeout else None)
-    live = ScheduledAgentExecutor(None, lambda _: None, delivery_handler=handler)
+    handoff = ScheduledDeliveryHandoff(state_dir)
+
+    async def send(target, text):
+        # A concurrent gateway startup must not finalize the active direct send.
+        assert handoff.recover_claims() == 0
+        if timeout:
+            raise asyncio.TimeoutError
+        return True
+
+    handler = AsyncMock(side_effect=send)
+    if standalone:
+        monkeypatch.setattr(_standalone_sender, "resolve_standalone_sender", lambda _: handler)
+    executor = ScheduledAgentExecutor(None, lambda _: None, delivery_handler=None if standalone else handler)
     first = JobResult(job=job)
-    await live._deliver_result(first, "original")
+    await executor._deliver_result(first, "original")
     assert first.delivered is not timeout
-    handler.assert_awaited_once()
-    assert ScheduledDeliveryHandoff(state_dir).status("once:123:result") == ("unknown" if timeout else "delivered")
+    assert handoff.status("once:123:result") == ("unknown" if timeout else "delivered")
 
     # Crash after sending but before mark_run. A different process reclaims it.
     job._retiring = 2
     retry = JobResult(job=job)
     await ScheduledAgentExecutor(None, lambda _: None)._deliver_result(retry, "different")
     assert not retry.delivered and not retry.delivery_queued
-    assert ScheduledDeliveryHandoff(state_dir).claim_next(("relay",)) is None
+    handler.assert_awaited_once()
+    assert handoff.claim_next(("relay",)) is None
+
+
+@pytest.mark.asyncio
+async def test_transient_send_result_stays_uncertain(state_dir):
+    from praisonaiagents.bots.base import SendErrorKind, SendResult
+
+    handoff = ScheduledDeliveryHandoff(state_dir)
+    handoff.enqueue("timeout", DeliveryTarget(channel="relay", channel_id="room"), "text", "agent")
+    gateway = WebSocketGateway()
+    gateway._channel_bots["relay"] = adapter = Adapter()
+    adapter.send_message = AsyncMock(return_value=SendResult(ok=False, error_kind=SendErrorKind.TRANSIENT))
+    await gateway._drain_scheduled_deliveries(handoff)
+    assert handoff.status("timeout") == "unknown"
+    adapter.send_message.assert_awaited_once()
