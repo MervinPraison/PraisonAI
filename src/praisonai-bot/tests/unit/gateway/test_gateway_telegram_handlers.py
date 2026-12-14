@@ -217,6 +217,53 @@ def test_gateway_session_chat_receives_chat_and_message_ids(fake_ptb, monkeypatc
     gateway._record_channel_inbound.assert_called_once_with("telegram")
 
 
+def test_gateway_voiced_room_posts_into_the_topic_and_sends_nothing_more(fake_ptb, monkeypatch):
+    import praisonai_bot.bots.telegram as tg_mod
+    from praisonai_bot.bots._room import REPLY_TARGET, ROOM_DELIVERED
+
+    inbound = SimpleNamespace(
+        sender=SimpleNamespace(user_id="777"), content="plan the week", thread_id="9"
+    )
+    monkeypatch.setattr(
+        tg_mod, "process_inbound_telegram_message", AsyncMock(return_value=inbound)
+    )
+    seen = []
+
+    async def chat(*_a, **_k):
+        seen.append(REPLY_TARGET.get())
+        return ROOM_DELIVERED
+
+    async def run():
+        bot = TelegramBot(
+            token="123:abc", config=BotConfig(token="123:abc", typing_indicator=False)
+        )
+        bot._session = MagicMock()
+        bot._session.chat = chat
+        bot._ack = SimpleNamespace(enabled=False)
+        bot._debouncer = SimpleNamespace(debounce=AsyncMock(side_effect=lambda u, t: t))
+        bot._send_response_with_media = AsyncMock()
+        bot._agent = SimpleNamespace(voices={"lead": "lead"})
+        task = await _start(bot)
+        try:
+            handler = next(
+                h
+                for h in fake_ptb.handlers
+                if isinstance(h, MessageHandler) and h.callback.__name__ == "handle_message"
+            )
+            message = MagicMock(voice=None, audio=None, chat_id=-100, message_id=7, is_topic_message=True)
+            message.chat.type = "supergroup"
+            message.chat.id = -100
+            await handler.callback(SimpleNamespace(message=message), None)
+        finally:
+            await _stop(task)
+        return bot
+
+    bot = asyncio.run(run())
+    assert [(t.chat_id, t.thread_id) for t in seen] == [("-100", "9")]
+    bot._send_response_with_media.assert_not_awaited()
+    assert REPLY_TARGET.get() is None
+
+
 def test_gateway_telegram_streams_and_sends_final_text_once(fake_ptb, monkeypatch):
     import praisonai_bot.bots.telegram as tg_mod
     from praisonai_bot.bots._streaming import StreamingConfig, StreamingMode

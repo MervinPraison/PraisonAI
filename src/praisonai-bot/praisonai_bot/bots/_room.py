@@ -23,12 +23,14 @@ today — ``routes: {group: room:standup}``, ``Bot(agent=room)`` or
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import inspect
 import json
 import logging
-from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
+import time
+from dataclasses import dataclass, replace
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence
 
 from praisonaiagents.rooms import Room, RoomConfig, RoomEvent, RoundRobinRoomPlanner, extract_mentions
 
@@ -50,11 +52,58 @@ class ReplyTarget:
     loop: Optional[asyncio.AbstractEventLoop] = None
 
 
-# Bound by the session for one turn (copied into executor threads), so a room
-# knows which chat and thread to post voiced turns into.
-REPLY_TARGET: "contextvars.ContextVar[Optional[ReplyTarget]]" = contextvars.ContextVar(
+# Bound by :func:`reply_target` for one turn (copied into executor threads), so
+# a room knows which chat and thread to post voiced turns into.
+REPLY_TARGET: contextvars.ContextVar[Optional[ReplyTarget]] = contextvars.ContextVar(
     "praisonai_bot_room_reply_target", default=None
 )
+
+
+def is_room_delivered(reply: Any) -> bool:
+    """True when a voiced room already posted every turn, so nothing is left to send."""
+    return isinstance(reply, str) and reply.strip() == ROOM_DELIVERED
+
+
+@contextlib.contextmanager
+def reply_target(agent: Any, chat_id: Any, thread_id: Any = "") -> Iterator[None]:
+    """Let a voiced room post into this chat while the block runs.
+
+    Only callers that also drop :data:`ROOM_DELIVERED` (see
+    :func:`is_room_delivered`) open this; every other path gets the combined
+    reply, so the marker can never reach a user.
+    """
+    if not getattr(agent, "voices", None) or not chat_id:
+        yield
+        return
+    token = REPLY_TARGET.set(ReplyTarget(str(chat_id), str(thread_id or ""), asyncio.get_running_loop()))
+    try:
+        yield
+    finally:
+        REPLY_TARGET.reset(token)
+
+
+def _is_set(token: Any) -> bool:
+    return token is not None and bool(token.is_set())
+
+
+class _TurnDeadline:
+    """Cancel token for one room turn: trips at ``turn_timeout`` or with the run's own token."""
+
+    def __init__(self, seconds: float, parent: Any = None) -> None:
+        self._at = time.monotonic() + seconds
+        self._parent = parent
+
+    def expired(self) -> bool:
+        return time.monotonic() >= self._at
+
+    def is_set(self) -> bool:
+        return self.expired() or _is_set(self._parent)
+
+    @property
+    def reason(self) -> str:
+        if _is_set(self._parent):
+            return getattr(self._parent, "reason", None) or "cancelled"
+        return "room turn_timeout reached"
 
 
 @dataclass(frozen=True)
@@ -263,25 +312,33 @@ class GatewayRoom:
             narrowed = allowed is not None and bool(saved_tools)
             if narrowed:
                 agent.tools = [t for t in saved_tools if id(t) in allowed]
+            # turn_timeout is enforced here, around the agent call only, so a
+            # post that follows is never cut short. The deadline rides on the
+            # member's cancel token: the agent stops at its next step and this
+            # call returns before tools and history are restored below.
+            timeout = getattr(self.config, "turn_timeout", None)
+            deadline = _TurnDeadline(timeout, cancel_token) if timeout else None
+            turn_opts = {**opts, "cancel_token": deadline} if deadline else opts
             try:
                 if blocking or not hasattr(agent, "achat"):
                     # Sync path: already on an executor thread (see ``chat``),
                     # so call ``agent.chat`` directly rather than binding the
-                    # member's async clients to a throwaway event loop. With a
-                    # turn_timeout the call moves to a worker thread so the
-                    # room's timer can fire while it runs.
-                    call = lambda: agent.chat(prompt, **_supported(agent.chat, opts))  # noqa: E731
-                    if getattr(self.config, "turn_timeout", None):
-                        out = await asyncio.to_thread(call)
-                    else:
-                        out = call()
+                    # member's async clients to a throwaway event loop.
+                    out = agent.chat(prompt, **_supported(agent.chat, turn_opts))
                 else:
-                    out = await agent.achat(prompt, **_supported(agent.achat, opts))
+                    call = agent.achat(prompt, **_supported(agent.achat, turn_opts))
+                    out = await (asyncio.wait_for(call, timeout) if timeout else call)
+            except (InterruptedError, asyncio.TimeoutError):
+                if deadline is not None and deadline.expired() and not _is_set(cancel_token):
+                    raise asyncio.TimeoutError(f"@{agent_id} passed: turn_timeout reached") from None
+                raise
             finally:
                 if saved is not None:
                     agent.chat_history = saved
                 if narrowed:
                     agent.tools = saved_tools
+            if out is None and deadline is not None and deadline.expired():
+                raise asyncio.TimeoutError(f"@{agent_id} passed: turn_timeout reached")
             return "" if out is None else str(getattr(out, "output", out))
 
         return reply
@@ -339,7 +396,7 @@ class GatewayRoom:
         opts = {k: v for k, v in (("attachments", attachments), ("cancel_token", cancel_token)) if v}
         if cancel_token is not None and cancel_token.is_set():
             raise InterruptedError(f"room {self.config.name!r} run cancelled")
-        posted: set = set()
+        posted: List[tuple] = []  # (speaker, text) per successful post, in order
 
         def voiced(aid: str, speak: Any) -> Any:
             if aid not in self.voices:
@@ -351,13 +408,16 @@ class GatewayRoom:
                     cap = getattr(self.config, "max_chars", None)
                     shown = content[: max(cap - 1, 0)].rstrip() + "…" if cap and len(content) > cap else content
                     if await self._post_voice(aid, shown):
-                        posted.add((aid, shown))
+                        posted.append((aid, shown))
                 return content
 
             return reply
 
+        # The timeout is applied around each agent call in ``_speaker`` so it
+        # never cuts a voice post short; the core loop must not time it again.
+        core_config = replace(self.config, turn_timeout=None) if getattr(self.config, "turn_timeout", None) else self.config
         room = Room(
-            self.config,
+            core_config,
             {aid: voiced(aid, self._speaker(aid, a, blocking, opts)) for aid, a in self.agents.items()},
             planner=self._planner() if self.routing == "auto" else None,
         )
@@ -380,7 +440,13 @@ class GatewayRoom:
                 routing = history[-1].setdefault("metadata", {}).setdefault("room_routing", {})
                 routing.setdefault("silent_turns", []).append([t.speaker, t.round, t.passed])
         self.chat_history = history
-        unposted = [t for t in spoken if (t.speaker, t.content) not in posted]
+        pending = list(posted)
+        unposted = []
+        for t in spoken:
+            if (t.speaker, t.content) in pending:
+                pending.remove((t.speaker, t.content))
+            elif not (t.speaker in self.voices and not t.content.strip()):
+                unposted.append(t)  # a blank voiced turn has nothing to show
         if spoken and not unposted:
             return ROOM_DELIVERED
         return "\n\n".join(f"**{t.speaker}**: {t.content}" for t in unposted)

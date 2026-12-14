@@ -421,6 +421,9 @@ class ScheduleConfigSchema(BaseModel):
     cron: Optional[str] = None
     every: Optional[str] = None
     at: Optional[str] = None
+    # IANA zone for cron/at wall-clock times (e.g. "Europe/London"); unset
+    # falls back to PRAISONAI_SCHEDULE_TIMEZONE, then UTC.
+    tz: Optional[str] = None
     deliver: Optional[DeliveryTargetSchema] = None
     # Separate lane for failure / recovery / hold notices; ``channel: none``
     # suppresses them. Unset falls back to ``deliver``.
@@ -437,6 +440,16 @@ class ScheduleConfigSchema(BaseModel):
         description="Skip a busy session's slot and count it toward the run limit, including one-shot jobs.",
     )
     idle_threshold_seconds: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+
+    @field_validator("tz")
+    @classmethod
+    def validate_tz(cls, value):
+        if value is None:
+            return value
+        from praisonaiagents.scheduler.due import resolve_schedule_timezone
+
+        resolve_schedule_timezone(value)  # raises ValueError for an unknown zone
+        return value
 
     @field_validator("idle_threshold_seconds", mode="before")
     @classmethod
@@ -1233,6 +1246,10 @@ class GatewayConfigSchema(BaseModel):
             for name, data in v.items():
                 try:
                     config = RoomConfig.from_dict(str(name), data or {})
+                    # An older core would accept and silently ignore these limits.
+                    missing = [k for k in ("turn_timeout", "max_chars") if (data or {}).get(k) is not None and not hasattr(config, k)]
+                    if missing:
+                        raise ValueError(f"{', '.join(missing)} need a newer praisonaiagents package")
                     _validate_routing((data or {}).get("routing", "mentions"))
                     _validate_voices(config.name, (data or {}).get("voices"), config.roster)
                 except (TypeError, ValueError) as e:
@@ -1713,11 +1730,13 @@ class GatewayConfigSchema(BaseModel):
                         f"'{target}'; {_hint(target)}"
                     )
         # A room voice must name a declared channel, or its turns would
-        # silently fall back into the combined reply.
+        # silently fall back into the combined reply. Case-insensitive, like
+        # the runtime lookup (``_resolve_channel_bot``).
+        declared = {str(c).lower() for c in (self.channels or {})}
         for room_name, data in (self.rooms or {}).items():
             for member, channel in ((data or {}).get("voices") or {}).items():
-                if self.channels and channel not in self.channels:
-                    valid = ", ".join(sorted(self.channels))
+                if str(channel).lower() not in declared:
+                    valid = ", ".join(sorted(self.channels or {})) or "none declared"
                     raise ValueError(
                         f"rooms.{room_name}.voices.{member} -> unknown channel "
                         f"'{channel}'; valid channels: {valid}"

@@ -25,17 +25,21 @@ agents:
       is done, reply with a short summary of what was finished and what still
       needs a human decision.
     model: gpt-4o-mini
+    max_budget: 0.50        # USD; this member stops once it has spent this
   researcher:
     instructions: "Find the facts the lead asks for. Cite a source for each one."
     model: gpt-4o-mini
+    max_budget: 0.50
   writer:
     instructions: >-
       Draft what the lead asks for. Never send anything to anyone outside this
       group; post drafts here for the human to approve.
     model: gpt-4o-mini
+    max_budget: 0.50
   critic:
     instructions: "Check facts and drafts. Mention @writer with anything to fix."
     model: gpt-4o-mini
+    max_budget: 0.50
 
 channels:
   lead:
@@ -79,6 +83,7 @@ schedules:
   morning-brief:
     agent: room:team
     cron: "0 7 * * *"
+    tz: Europe/London       # cron times are local to this zone
     prompt: >-
       Morning briefing. Summarise what the team finished since yesterday,
       list drafts waiting for approval, and name one next step.

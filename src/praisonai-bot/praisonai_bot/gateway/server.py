@@ -9759,6 +9759,7 @@ class WebSocketGateway:
         - temperature: LLM temperature (optional, uses SDK default)
         - base_url: Custom LLM endpoint URL (optional)
         - api_key: API key for LLM provider (optional)
+        - max_budget: per-agent USD spend cap (optional)
 
         Args:
             agents_cfg: The ``agents`` section of the config.
@@ -9895,15 +9896,25 @@ class WebSocketGateway:
             agent_durable = self._config_bool(
                 agent_def.get("durable"), durable_runs
             )
+            # ``max_budget`` (USD) is the SDK's own per-agent spend cap; the
+            # agent stops once its total cost reaches it.
+            max_budget = agent_def.get("max_budget")
+            if max_budget is not None and (
+                isinstance(max_budget, bool) or not isinstance(max_budget, (int, float)) or max_budget <= 0
+            ):
+                raise ValueError(f"agents.{agent_id}.max_budget must be a positive number of USD")
             execution_cfg = None
-            if agent_durable:
+            if agent_durable or max_budget is not None:
                 try:
                     from praisonaiagents import ExecutionConfig
-                    execution_cfg = ExecutionConfig(durable=True)
+                    execution_cfg = ExecutionConfig(
+                        durable=agent_durable,
+                        **({"max_budget": float(max_budget)} if max_budget is not None else {}),
+                    )
                 except Exception:  # pragma: no cover - old/absent core
                     logger.warning(
-                        "durable_runs requested but ExecutionConfig is unavailable; "
-                        "agent '%s' will run non-durably", agent_id,
+                        "ExecutionConfig is unavailable; agent '%s' runs without "
+                        "durable_runs/max_budget", agent_id,
                     )
 
             # Use model= (preferred) instead of deprecated llm=
@@ -11640,25 +11651,36 @@ class WebSocketGateway:
                         else:
                             _session_ids["stream_callback"] = streamer.on_event
 
-                    # Show typing indicator with renewal during long operation
-                    if bot.config.typing_indicator:
-                        from praisonai_bot.bots._typing_indicator import with_typing_renewal
+                    # A room with ``voices`` posts each member's turn through
+                    # that member's own bot into this chat (and forum topic).
+                    from praisonai_bot.bots._room import is_room_delivered, reply_target
 
-                        async def _typing_action():
-                            await update.message.chat.send_action("typing")
+                    _topic = message.thread_id if getattr(update.message, "is_topic_message", False) else ""
+                    with reply_target(agent, chat_id, _topic):
+                        # Show typing indicator with renewal during long operation
+                        if bot.config.typing_indicator:
+                            from praisonai_bot.bots._typing_indicator import with_typing_renewal
 
-                        response = await with_typing_renewal(
-                            typing_func=_typing_action,
-                            operation_coro=bot._session.chat(
+                            async def _typing_action():
+                                await update.message.chat.send_action("typing")
+
+                            response = await with_typing_renewal(
+                                typing_func=_typing_action,
+                                operation_coro=bot._session.chat(
+                                    agent, user_id, message_text, tool_policy=tool_policy,
+                                    **_session_ids,
+                                )
+                            )
+                        else:
+                            response = await bot._session.chat(
                                 agent, user_id, message_text, tool_policy=tool_policy,
                                 **_session_ids,
                             )
-                        )
-                    else:
-                        response = await bot._session.chat(
-                            agent, user_id, message_text, tool_policy=tool_policy,
-                            **_session_ids,
-                        )
+                if streamer is None and is_room_delivered(response):
+                    # Every turn was already posted by its own bot.
+                    if ack_ctx:
+                        await bot._ack.clear(ack_ctx, unreact_fn=_tg_unreact)
+                    return
                 draft_failed = False
                 send_text = True
                 if streamer is not None:

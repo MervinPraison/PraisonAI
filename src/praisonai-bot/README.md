@@ -17,9 +17,10 @@ when the installed core supports that budget.
 
 ### Give each room member its own bot
 
-By default a room answers with one combined `speaker: text` message. Map
-members to channels with `voices` and each turn is posted live by that
-member's own bot, so a group sees the team work one message at a time:
+By default a room answers with one combined `**speaker**: text` message. Map
+members to channels with `voices` and, in a Telegram group served by the
+gateway, each turn is posted live by that member's own bot (in the same forum
+topic), so the group sees the team work one message at a time:
 
 ```yaml
 rooms:
@@ -27,16 +28,19 @@ rooms:
     agents: [lead, researcher, writer]
     lead: lead
     voices: {lead: lead_bot, researcher: researcher_bot, writer: writer_bot}
-    turn_timeout: 120   # seconds; a slower turn is skipped
-    max_chars: 1500     # longer turns are cut
+    turn_timeout: 120   # seconds; the member stops at its next step and passes
+    max_chars: 1500     # longer turns are cut; keep it under Telegram's 4096
 ```
 
 Each voice must name a channel declared under `channels:`. Posts go through
-the channel's usual outbound hooks. A turn that cannot be posted (no voice,
-an unknown channel, or a failed send) stays in the combined reply, and a
-scheduled run with no chat to post into gets the combined reply as before.
-See [`examples/yaml/overnight-team.yaml`](../../examples/yaml/overnight-team.yaml)
-for four Telegram bots in one group with a 07:00 briefing.
+the channel's outbound message hook (silence tokens, secret scrubbing). A turn
+that cannot be posted (no voice, a channel that is not running, or a failed
+send) stays in the combined reply. Other paths, such as scheduled runs and
+`/retry`, get the combined reply as before. See
+[`examples/yaml/overnight-team.yaml`](../../examples/yaml/overnight-team.yaml)
+for four Telegram bots in one group, each with a spend cap (`max_budget:` in
+USD on an agent), and a 07:00 briefing in a set time zone (`tz:` on a
+schedule).
 
 ### Route a room message to selected agents
 

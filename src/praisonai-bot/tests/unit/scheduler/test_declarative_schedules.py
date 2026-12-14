@@ -116,6 +116,28 @@ def test_job_from_config_delivery():
     assert job.delivery.channel_id == "12345"
 
 
+def test_schedule_tz_is_validated_and_carried_to_the_job():
+    from praisonai_bot.bots._config_schema import ScheduleConfigSchema
+    from praisonai_bot.scheduler import schedule_job_from_config
+
+    assert ScheduleConfigSchema(**_spec(tz="Europe/London")).tz == "Europe/London"
+    with pytest.raises(ValueError, match="Unknown IANA timezone"):
+        ScheduleConfigSchema(**_spec(tz="Mars/Olympus"))
+
+    job = schedule_job_from_config("brief", _spec(every=None, at="2030-01-01T07:00:00", tz="Europe/London"))
+    assert job.schedule.tz == "Europe/London"
+    assert job.schedule.at.endswith("+00:00")  # 07:00 London in January is UTC+0
+
+    summer = schedule_job_from_config("brief", _spec(every=None, at="2030-07-01T07:00:00", tz="Europe/London"))
+    assert summer.schedule.at.endswith("+01:00")  # British Summer Time
+
+
+def test_schedule_without_tz_is_unchanged():
+    from praisonai_bot.scheduler import schedule_job_from_config
+
+    assert schedule_job_from_config("brief", _spec()).schedule.tz is None
+
+
 def test_job_from_config_failure_deliver():
     from praisonai_bot.scheduler import schedule_job_from_config
     from praisonai_bot.scheduler.executor import ScheduledAgentExecutor
