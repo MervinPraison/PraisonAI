@@ -368,7 +368,7 @@ export const COMMANDS: Record<string, Command> = {
     ]
   },
   jobs: {
-    description: 'Background job queue management',
+    description: 'Manage local job queues and remote runs',
     subcommands: {
       add: { description: 'Add a new job', args: [{ name: 'name', type: 'string', required: true, position: 0 }] },
       list: { description: 'List all jobs' },
@@ -377,12 +377,18 @@ export const COMMANDS: Record<string, Command> = {
       retry: { description: 'Retry a failed job', args: [{ name: 'id', type: 'string', required: true, position: 0 }] },
       process: { description: 'Process a job immediately', args: [{ name: 'id', type: 'string', required: true, position: 0 }] },
       stats: { description: 'Show queue statistics' },
-      cleanup: { description: 'Clean up old jobs' }
+      cleanup: { description: 'Clean up old jobs' },
+      remote: { description: 'Manage remote runs (submit, list, status, result, cancel)' }
     },
     flags: [
       { name: 'storage', type: 'string', description: 'Path to job storage file' },
       { name: 'priority', type: 'string', description: 'Job priority (low, normal, high, critical)' },
-      { name: 'status', type: 'string', description: 'Filter by status' }
+      { name: 'status', type: 'string', description: 'Filter by status' },
+      { name: 'server-url', type: 'string', description: 'Remote Jobs server URL (PRAISONAI_JOBS_URL)' },
+      { name: 'session-id', type: 'string', description: 'Filter remote runs by session ID' },
+      { name: 'page', type: 'integer', description: 'Remote list page number, starting at 1' },
+      { name: 'page-size', type: 'integer', description: 'Remote runs per page, from 1 to 100' },
+      { name: 'idempotency-key', type: 'string', description: 'Idempotency key for remote submit' }
     ]
   },
   checkpoints: {

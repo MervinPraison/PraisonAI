@@ -196,6 +196,41 @@ npx ts-node example.ts
 
 For more examples, check out the `examples/concepts/` directory in the repository.
 
+### Async Jobs API
+
+Use `JobsClient` from TypeScript or JavaScript to call a running PraisonAI Jobs server. The default URL is `http://127.0.0.1:8005`. Set `baseUrl` to the server's public URL, including any reverse proxy path prefix before `/api/v1/runs`. If the server uses `PRAISONAI_JOBS_API_KEY`, pass the same key as `apiKey`.
+
+The server deduplicates idempotency keys across sessions. Use a distinct key for each intended run. The SDK rejects `idempotency_scope`.
+
+The CLI uses `PRAISONAI_JOBS_URL` and `PRAISONAI_JOBS_API_KEY` for remote runs. See `praisonai-ts jobs remote --help` for all commands and connection flags.
+
+```bash
+JOB_ID=$(praisonai-ts jobs remote submit "Summarize this report" --json | jq -er '.job_id')
+praisonai-ts jobs remote status "$JOB_ID"
+praisonai-ts jobs remote result "$JOB_ID"
+```
+
+This example uses `jq` to capture the ID from the submit response. Run `result` after the run reaches a terminal status.
+
+```bash
+praisonai-ts jobs remote list --status running --session-id my-session --page 2 --page-size 20
+praisonai-ts jobs remote submit "Summarize this report" --idempotency-key report-42
+```
+
+```js
+import { JobsClient } from 'praisonai';
+
+const jobs = new JobsClient({ baseUrl: process.env.PRAISONAI_JOBS_URL, apiKey: process.env.PRAISONAI_JOBS_API_KEY });
+const { job_id } = await jobs.submit({ prompt: 'Summarize the meeting notes.' }, { idempotencyKey: 'meeting-42' });
+const status = await jobs.getStatus(job_id);
+```
+
+Reuse the same idempotency key when retrying the same submission. The server gives the `Idempotency-Key` header precedence over the JSON body's `idempotency_key`. Submission bodies and responses use the API's snake_case fields. Accepted submissions include Location and Retry-After when present. The HTTP request and response body share a 30-second deadline, configurable with `requestTimeoutMs`.
+
+`list({ status, sessionId, page, pageSize })` accepts optional filters and pagination. Call `getResult(job_id)` after the job reaches `succeeded`, `failed`, or `cancelled`. Use `cancel(job_id)` to request cancellation of unfinished work. The server returns HTTP 409 when a result is requested before the job finishes or cancellation is requested after it finishes.
+
+For unsuccessful HTTP responses, `JobsApiError` exposes `status`, the server's `detail`, and the raw `retryAfter` header when present. Fetch and JSON decoding errors propagate to the caller. See the [TypeScript](examples/jobs/client.ts) and [JavaScript](examples/jobs/client.mjs) examples.
+
 ## Package Structure
 
 ```
