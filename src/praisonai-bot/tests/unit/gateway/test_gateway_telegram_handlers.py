@@ -217,9 +217,11 @@ def test_gateway_session_chat_receives_chat_and_message_ids(fake_ptb, monkeypatc
     gateway._record_channel_inbound.assert_called_once_with("telegram")
 
 
-def test_gateway_voiced_room_posts_into_the_topic_and_sends_nothing_more(fake_ptb, monkeypatch):
+@pytest.mark.parametrize("streaming", [False, True])
+def test_gateway_voiced_room_posts_into_the_topic_and_sends_nothing_more(fake_ptb, monkeypatch, streaming):
     import praisonai_bot.bots.telegram as tg_mod
-    from praisonai_bot.bots._room import REPLY_TARGET, ROOM_DELIVERED
+    from praisonai_bot.bots._room import REPLY_TARGET
+    from praisonai_bot.bots._streaming import StreamingConfig, StreamingMode
 
     inbound = SimpleNamespace(
         sender=SimpleNamespace(user_id="777"), content="plan the week", thread_id="9"
@@ -230,13 +232,18 @@ def test_gateway_voiced_room_posts_into_the_topic_and_sends_nothing_more(fake_pt
     seen = []
 
     async def chat(*_a, **_k):
-        seen.append(REPLY_TARGET.get())
-        return ROOM_DELIVERED
+        target = REPLY_TARGET.get()
+        seen.append((target.chat_id, target.thread_id))
+        target.delivered = True  # every member posted through its own bot
+        return "**lead**: done"
 
     async def run():
         bot = TelegramBot(
             token="123:abc", config=BotConfig(token="123:abc", typing_indicator=False)
         )
+        if streaming:
+            bot.configure_streaming(StreamingConfig(mode=StreamingMode.DRAFT, min_interval=0))
+        bot.send_message = AsyncMock(return_value=SimpleNamespace(message_id="draft"))
         bot._session = MagicMock()
         bot._session.chat = chat
         bot._ack = SimpleNamespace(enabled=False)
@@ -254,14 +261,16 @@ def test_gateway_voiced_room_posts_into_the_topic_and_sends_nothing_more(fake_pt
             message.chat.type = "supergroup"
             message.chat.id = -100
             await handler.callback(SimpleNamespace(message=message), None)
+            assert REPLY_TARGET.get() is None  # reset in the handler's own context
         finally:
             await _stop(task)
         return bot
 
     bot = asyncio.run(run())
-    assert [(t.chat_id, t.thread_id) for t in seen] == [("-100", "9")]
+    assert seen == [("-100", "9")]
     bot._send_response_with_media.assert_not_awaited()
-    assert REPLY_TARGET.get() is None
+    sent = [c.args[1] if len(c.args) > 1 else c.kwargs.get("content") for c in bot.send_message.await_args_list]
+    assert "**lead**: done" not in sent  # the combined reply is never posted again
 
 
 def test_gateway_telegram_streams_and_sends_final_text_once(fake_ptb, monkeypatch):

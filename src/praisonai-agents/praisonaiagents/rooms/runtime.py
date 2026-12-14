@@ -52,11 +52,6 @@ class RoomConfig:
         max_messages: Hard cap on messages per human-initiated activity.
         lead: Optional roster id that alone answers an unaddressed message and
             ``@``-mentions who else should reply (``None`` = everyone replies).
-        turn_timeout: Optional seconds one member turn may take; a turn that
-            runs longer is recorded as a pass so the room keeps moving
-            (``None`` = no limit).
-        max_chars: Optional cap on one member reply's length; longer replies
-            are cut and marked with an ellipsis (``None`` = no cap).
     """
 
     name: str
@@ -65,8 +60,6 @@ class RoomConfig:
     max_rounds: int = 3
     max_messages: int = 20
     lead: Optional[str] = None
-    turn_timeout: Optional[float] = None
-    max_chars: Optional[int] = None
 
     def __post_init__(self) -> None:
         if not self.name:
@@ -83,10 +76,6 @@ class RoomConfig:
             raise ValueError("max_rounds must be >= 1")
         if self.max_messages < 1:
             raise ValueError("max_messages must be >= 1")
-        if self.turn_timeout is not None and not self.turn_timeout > 0:
-            raise ValueError("turn_timeout must be > 0 seconds")
-        if self.max_chars is not None and self.max_chars < 1:
-            raise ValueError("max_chars must be >= 1")
 
     def build_planner(self) -> RoomTurnPlannerProtocol:
         """Construct the planner this config selects."""
@@ -105,8 +94,6 @@ class RoomConfig:
             "max_rounds": self.max_rounds,
             "max_messages": self.max_messages,
             "lead": self.lead,
-            "turn_timeout": self.turn_timeout,
-            "max_chars": self.max_chars,
         }
 
     @classmethod
@@ -146,8 +133,6 @@ class RoomConfig:
             max_rounds=int(data.get("max_rounds", 3)),
             max_messages=int(data.get("max_messages", 20)),
             lead=None if data.get("lead") is None else str(data.get("lead")),
-            turn_timeout=None if data.get("turn_timeout") is None else float(data["turn_timeout"]),
-            max_chars=None if data.get("max_chars") is None else int(data["max_chars"]),
         )
 
 
@@ -235,29 +220,6 @@ class Room:
                 return rnd
         return current_round
 
-    async def _run_turn(self, speaker: str, reply: AgentReply, prompt: str) -> Optional[str]:
-        """Run one member turn under the configured time and length caps.
-
-        Returns ``None`` when the turn ran past ``turn_timeout`` (a pass).
-        """
-        timeout = self.config.turn_timeout
-        try:
-            if timeout:
-                content = await asyncio.wait_for(reply(prompt), timeout)
-            else:
-                content = await reply(prompt)
-        except asyncio.TimeoutError:
-            logger.warning(
-                "Room %r member %r exceeded turn_timeout=%ss; recording a pass",
-                self.config.name, speaker, timeout,
-            )
-            return None
-        content = content or ""
-        cap = self.config.max_chars
-        if cap and len(content) > cap:
-            content = content[: max(cap - 1, 0)].rstrip() + "…"
-        return content
-
     async def on_message(self, event: RoomEvent) -> List[RoomEvent]:
         """Append ``event`` then drain the plan, returning the agent replies.
 
@@ -291,11 +253,8 @@ class Room:
                 else:
                     prompt = self._render(self.transcript)
                     is_routing_turn = rnd == 0 and nxt == routing_lead
-                    timed_out = False
                     try:
-                        content = await self._run_turn(nxt, reply, prompt)
-                        if content is None:
-                            timed_out, content = True, ""
+                        content = await reply(prompt) or ""
                     except InterruptedError:
                         raise
                     except Exception:
@@ -308,7 +267,7 @@ class Room:
                             exc_info=True,
                         )
                         content = ""
-                    if timed_out or (is_routing_turn and not content.strip()):
+                    if is_routing_turn and not content.strip():
                         turn = RoomEvent(speaker=nxt, content="", round=rnd, passed=True)
                     else:
                         turn = RoomEvent(speaker=nxt, content=content, round=rnd)

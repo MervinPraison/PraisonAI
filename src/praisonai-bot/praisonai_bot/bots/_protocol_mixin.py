@@ -652,11 +652,6 @@ class MessageHookMixin:
         Returns:
             dict with keys ``content`` (possibly modified) and ``cancel`` (bool).
         """
-        # A room whose members already posted every turn through their own
-        # bots (``rooms.<name>.voices``) has nothing left for this adapter.
-        if content and content.strip() == "[room:delivered]":
-            return {"content": "", "cancel": True, "silent": True}
-
         # Check for intentional silence first (if enabled)
         if getattr(self, '_allow_silence', False):
             custom_token = getattr(self.config, 'silence_token', None) if hasattr(self, 'config') else None

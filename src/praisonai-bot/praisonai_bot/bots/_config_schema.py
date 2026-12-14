@@ -89,7 +89,10 @@ class AgentConfigSchema(BaseModel):
     web_search: bool = False
     web_search_provider: str = "duckduckgo"
     auto_approve: bool = False
-    
+    # Limits passed to the SDK's own ``ExecutionConfig`` (gateway agents).
+    max_budget: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False, strict=True)  # USD, per agent
+    max_execution_time: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False, strict=True)  # seconds per turn
+
     @model_validator(mode="after")
     def handle_model_aliases(self):
         """Handle model/llm aliases."""
@@ -1212,10 +1215,10 @@ class GatewayConfigSchema(BaseModel):
     schedules: Optional[Dict[str, Dict[str, Any]]] = None
 
     # Multi-agent conversation rooms (Issue #5768). Each ``rooms.<name>`` entry
-    # (``agents:``/``roster:``, ``max_rounds``, ``max_messages``, ``lead``,
-    # ``turn_timeout``, ``max_chars``) is parsed by core ``RoomConfig.from_dict``
-    # and bound like an agent via ``room:<name>``. ``voices: {member: channel}``
-    # posts each member's turns through that channel's own bot.
+    # (``agents:``/``roster:``, ``max_rounds``, ``max_messages``, ``lead``) is
+    # parsed by core ``RoomConfig.from_dict`` and bound like an agent via
+    # ``room:<name>``. ``voices: {member: channel}`` posts each member's turn
+    # through that channel's bot.
     rooms: Optional[Dict[str, Dict[str, Any]]] = None
 
     # Downstream MCP tool servers (Issue #6004). Each ``mcp_servers.<name>``
@@ -1246,10 +1249,6 @@ class GatewayConfigSchema(BaseModel):
             for name, data in v.items():
                 try:
                     config = RoomConfig.from_dict(str(name), data or {})
-                    # An older core would accept and silently ignore these limits.
-                    missing = [k for k in ("turn_timeout", "max_chars") if (data or {}).get(k) is not None and not hasattr(config, k)]
-                    if missing:
-                        raise ValueError(f"{', '.join(missing)} need a newer praisonaiagents package")
                     _validate_routing((data or {}).get("routing", "mentions"))
                     _validate_voices(config.name, (data or {}).get("voices"), config.roster)
                 except (TypeError, ValueError) as e:

@@ -1,244 +1,185 @@
 """Room voices: each member posts through its own channel bot."""
 
 import asyncio
-import time
+import contextvars
 
 import pytest
-from praisonai_bot.bots._room import (
-    REPLY_TARGET,
-    ROOM_DELIVERED,
-    GatewayRoom,
-    ReplyTarget,
-    build_rooms,
-)
+from praisonai_bot.bots._room import REPLY_TARGET, GatewayRoom, build_rooms, reply_target
 from praisonaiagents.rooms import RoomConfig
 
 
 class Member:
-    def __init__(self, name, mention=None, delay=0.0, reply=None):
-        self.name, self.mention, self.delay, self.reply = name, mention, delay, reply
+    def __init__(self, name, mention=None, reply=None):
+        self.name, self.mention, self.reply = name, mention, reply
         self.chat_history, self.tools, self.calls = [], [], 0
 
     def chat(self, prompt, **_):
         self.calls += 1
-        if self.delay:
-            time.sleep(self.delay)
         text = self.reply or f"{self.name} here"
         if self.mention and self.calls == 1:
             text += f" @{self.mention}"
         return text
 
     def clone_for_channel(self):
-        return Member(self.name, self.mention, self.delay, self.reply)
+        return Member(self.name, self.mention, self.reply)
 
 
-class FakeBot:
-    def __init__(self, name, fail=False, cancel=False):
-        self.name, self.fail, self.cancel, self.sent = name, fail, cancel, []
+def _sender(sent, fail=(), loops=None):
+    """A fake gateway voice sender; ``fail`` lists channels that fail to post."""
 
-    def fire_message_sending(self, chat_id, content, reply_to=None):
-        return {"content": content.replace("SECRET", "***"), "cancel": self.cancel}
-
-    async def send_message(self, chat_id, content, reply_to=None, thread_id=None):
-        if self.fail:
+    async def send(channel, chat_id, thread_id, text):
+        if loops is not None:
+            loops.append(asyncio.get_running_loop())
+        if channel in fail:
             raise RuntimeError("platform down")
-        self.sent.append((chat_id, content, thread_id))
+        sent.append((channel, chat_id, thread_id, text))
+        return True
+
+    return send
 
 
-def _room(voices, bots, **cfg):
+def _room(voices, sender, **cfg):
     members = {"lead": Member("lead", mention="writer"), "writer": Member("writer")}
     config = RoomConfig(name="team", roster=["lead", "writer"], lead="lead", **cfg)
-    return GatewayRoom(config, members, voices=voices, channel_resolver=bots.get)
+    return GatewayRoom(config, members, voices=voices, voice_sender=sender)
 
 
 async def _run(room, prompt="find flats", blocking=False, thread_id=""):
-    token = REPLY_TARGET.set(ReplyTarget("42", thread_id, asyncio.get_running_loop()))
-    try:
+    """Run one turn as the gateway does; return ``(reply, delivered)``."""
+    with reply_target(room, "42", thread_id) as target:
         if blocking:
-            return await asyncio.get_running_loop().run_in_executor(
-                None, __import__("contextvars").copy_context().run, room.chat, prompt
+            out = await asyncio.get_running_loop().run_in_executor(
+                None, contextvars.copy_context().run, room.chat, prompt
             )
-        return await room.achat(prompt)
-    finally:
-        REPLY_TARGET.reset(token)
+        else:
+            out = await room.achat(prompt)
+    return out, bool(target and target.delivered)
+
+
+BOTH = {"lead": "tg_lead", "writer": "tg_writer"}
+COMBINED = "**lead**: lead here @writer\n\n**writer**: writer here"
 
 
 def test_each_member_posts_through_its_own_bot_in_order():
-    bots = {"tg_lead": FakeBot("lead"), "tg_writer": FakeBot("writer")}
-    room = _room({"lead": "tg_lead", "writer": "tg_writer"}, bots)
-    out = asyncio.run(_run(room))
-    assert out == ROOM_DELIVERED
-    assert bots["tg_lead"].sent == [("42", "lead here @writer", None)]
-    assert bots["tg_writer"].sent == [("42", "writer here", None)]
-    # Transcript is unchanged by voices.
+    sent = []
+    room = _room(BOTH, _sender(sent))
+    out, delivered = asyncio.run(_run(room))
+    assert delivered and out == COMBINED  # still returned for the session record
+    assert sent == [("tg_lead", "42", "", "lead here @writer"), ("tg_writer", "42", "", "writer here")]
     assert [m["content"] for m in room.chat_history][1:] == ["lead: lead here @writer", "writer: writer here"]
 
 
 def test_blocking_path_posts_on_the_gateway_loop():
-    bots = {"tg_lead": FakeBot("lead"), "tg_writer": FakeBot("writer")}
-    room = _room({"lead": "tg_lead", "writer": "tg_writer"}, bots)
-    out = asyncio.run(_run(room, blocking=True, thread_id="7"))
-    assert out == ROOM_DELIVERED
-    assert bots["tg_writer"].sent == [("42", "writer here", "7")]
+    sent, loops = [], []
+    room = _room(BOTH, _sender(sent, loops=loops))
+
+    async def go():
+        result = await _run(room, blocking=True, thread_id="7")
+        return result, asyncio.get_running_loop()
+
+    (out, delivered), gateway_loop = asyncio.run(go())
+    assert delivered and sent[-1] == ("tg_writer", "42", "7", "writer here")
+    assert loops and all(loop is gateway_loop for loop in loops)
 
 
 def test_unvoiced_and_failed_turns_stay_in_the_reply():
-    bots = {"tg_lead": FakeBot("lead"), "tg_writer": FakeBot("writer", fail=True)}
-    room = _room({"lead": "tg_lead", "writer": "tg_writer"}, bots)
-    out = asyncio.run(_run(room))
-    assert out == "**writer**: writer here"
-    assert bots["tg_lead"].sent
+    sent = []
+    room = _room(BOTH, _sender(sent, fail={"tg_writer"}))
+    out, delivered = asyncio.run(_run(room))
+    assert not delivered and out == "**writer**: writer here"
+    assert sent == [("tg_lead", "42", "", "lead here @writer")]
 
-    room = _room({"writer": "tg_writer_missing"}, bots)
-    out = asyncio.run(_run(room))
-    assert "**lead**: lead here @writer" in out and "**writer**: writer here" in out
+    room = _room({"writer": "tg_writer"}, _sender(sent := []))
+    out, delivered = asyncio.run(_run(room))
+    assert not delivered and out == "**lead**: lead here @writer"
 
 
-def test_outbound_gate_scrubs_and_can_cancel():
-    bot = FakeBot("lead")
+def test_a_sender_that_declines_keeps_the_turn():
+    async def declines(*_):
+        return False
+
+    room = _room(BOTH, declines)
+    out, delivered = asyncio.run(_run(room))
+    assert not delivered and out == COMBINED
+
+
+class Broken(Member):
+    def chat(self, prompt, **_):
+        raise RuntimeError("model down")
+
+    def clone_for_channel(self):
+        return Broken(self.name)
+
+
+def test_a_later_failure_keeps_posted_turns_in_history():
+    sent = []
+    members = {"lead": Member("lead", mention="writer"), "writer": Broken("writer")}
     room = GatewayRoom(
-        RoomConfig(name="t", roster=["lead"]),
-        {"lead": Member("lead", reply="key SECRET")},
-        voices={"lead": "tg"}, channel_resolver={"tg": bot}.get,
+        RoomConfig(name="team", roster=["lead", "writer"], lead="lead"),
+        members, voices=BOTH, voice_sender=_sender(sent),
     )
-    assert asyncio.run(_run(room)) == ROOM_DELIVERED
-    assert bot.sent == [("42", "key ***", None)]
-
-    quiet = FakeBot("lead", cancel=True)
-    room.channel_resolver = {"tg": quiet}.get
-    assert asyncio.run(_run(room)) == ROOM_DELIVERED
-    assert quiet.sent == []
+    out, delivered = asyncio.run(_run(room))
+    assert delivered and sent == [("tg_lead", "42", "", "lead here @writer")]
+    assert room.chat_history[-1]["content"] == "lead: lead here @writer"
 
 
-def test_failing_outbound_gate_keeps_the_turn_in_the_reply():
-    class BrokenGate(FakeBot):
-        def fire_message_sending(self, chat_id, content, reply_to=None):
-            raise RuntimeError("hook crashed")
-
-    bot = BrokenGate("lead")
+def test_a_failure_before_any_post_is_raised():
+    members = {"lead": Member("lead", mention="writer"), "writer": Broken("writer")}
     room = GatewayRoom(
-        RoomConfig(name="t", roster=["lead"]),
-        {"lead": Member("lead")},
-        voices={"lead": "tg"}, channel_resolver={"tg": bot}.get,
+        RoomConfig(name="team", roster=["lead", "writer"], lead="lead"),
+        members, voices={"writer": "tg_writer"}, voice_sender=_sender([]),
     )
-    assert asyncio.run(_run(room)) == "**lead**: lead here"
-    assert bot.sent == []
+    with pytest.raises(RuntimeError, match="model down"):
+        asyncio.run(_run(room))
+    assert room.chat_history == []
 
 
 def test_without_reply_target_voices_fall_back_to_combined_reply():
-    bots = {"tg_lead": FakeBot("lead"), "tg_writer": FakeBot("writer")}
-    room = _room({"lead": "tg_lead", "writer": "tg_writer"}, bots)
-    out = room.chat("scheduled run, no chat")
-    assert "**lead**" in out and "**writer**" in out
-    assert bots["tg_lead"].sent == []
+    sent = []
+    room = _room(BOTH, _sender(sent))
+    assert room.chat("scheduled run, no chat") == COMBINED
+    assert sent == []
 
 
 def test_no_voices_output_unchanged():
-    room = _room(None, {})
-    out = asyncio.run(_run(room))
-    assert out == "**lead**: lead here @writer\n\n**writer**: writer here"
-
-
-class SteppingMember(Member):
-    """Works in small steps and stops at the next one once cancelled, like Agent.chat."""
-
-    def __init__(self, name, steps=40):
-        super().__init__(name)
-        self.steps, self.history_during = steps, []
-
-    def chat(self, prompt, cancel_token=None, **_):
-        self.chat_history.append("working")
-        for _ in range(self.steps):
-            if cancel_token is not None and cancel_token.is_set():
-                self.history_during.append(list(self.chat_history))
-                raise InterruptedError(f"Agent chat cancelled: {cancel_token.reason}")
-            time.sleep(0.05)
-        return "late answer"
-
-    def clone_for_channel(self):
-        return SteppingMember(self.name, self.steps)
-
-
-def test_turn_timeout_stops_the_turn_and_restores_the_member():
-    members = {"lead": Member("lead", reply="routing @writer"), "writer": SteppingMember("writer")}
-    config = RoomConfig(name="t", roster=["lead", "writer"], lead="lead", turn_timeout=0.2)
-    room = GatewayRoom(config, members)
-    writer = room.agents["writer"]
-    writer.chat_history = ["kept"]
-
-    started = time.monotonic()
-    out = room.chat("go")
-
-    assert time.monotonic() - started < 1.0  # bounded, not the member's 2s of work
-    assert out == "**lead**: routing @writer"
-    assert not any(m["content"].startswith("writer: ") for m in room.chat_history)
-    # The turn ran on a clean slate and the member's own history came back untouched.
-    assert writer.history_during == [["working"]]
-    assert writer.chat_history == ["kept"]
-
-
-def test_turn_timeout_does_not_cut_a_voice_post():
-    class SlowBot(FakeBot):
-        async def send_message(self, chat_id, content, reply_to=None, thread_id=None):
-            await asyncio.sleep(0.3)  # longer than turn_timeout
-            self.sent.append((chat_id, content, thread_id))
-
-    bot = SlowBot("lead")
-    room = GatewayRoom(
-        RoomConfig(name="t", roster=["lead"], turn_timeout=0.2),
-        {"lead": Member("lead")},
-        voices={"lead": "tg"}, channel_resolver={"tg": bot}.get,
-    )
-    assert asyncio.run(_run(room)) == ROOM_DELIVERED
-    assert bot.sent == [("42", "lead here", None)]
-    assert room.chat_history[-1]["content"] == "lead: lead here"
+    out, delivered = asyncio.run(_run(_room(None, None)))
+    assert not delivered and out == COMBINED
 
 
 def test_a_failed_repeat_of_the_same_text_is_not_dropped():
-    class FailSecond(FakeBot):
-        async def send_message(self, chat_id, content, reply_to=None, thread_id=None):
-            if self.sent:
-                raise RuntimeError("platform down")
-            self.sent.append((chat_id, content, thread_id))
+    sent = []
 
-    bot = FailSecond("lead")
+    async def fail_second(channel, chat_id, thread_id, text):
+        if sent:
+            raise RuntimeError("platform down")
+        sent.append(text)
+        return True
+
     members = {"a": Member("a", reply="same @b"), "b": Member("b", reply="ok @a")}
     room = GatewayRoom(
         RoomConfig(name="t", roster=["a", "b"], lead="a", max_rounds=3),
-        members, voices={"a": "tg"}, channel_resolver={"tg": bot}.get,
+        members, voices={"a": "tg"}, voice_sender=fail_second,
     )
-    out = asyncio.run(_run(room))
+    out, delivered = asyncio.run(_run(room))
     spoken_a = [m for m in room.chat_history if m["content"] == "a: same @b"]
-    assert len(spoken_a) >= 2 and len(bot.sent) == 1
+    assert len(spoken_a) >= 2 and len(sent) == 1 and not delivered
     assert out.count("**a**: same @b") == len(spoken_a) - 1
 
 
 def test_blank_voiced_turn_is_not_shown():
-    bot = FakeBot("lead")
+    sent = []
     room = GatewayRoom(
         RoomConfig(name="t", roster=["lead"]),
         {"lead": Member("lead", reply="   ")},
-        voices={"lead": "tg"}, channel_resolver={"tg": bot}.get,
+        voices={"lead": "tg"}, voice_sender=_sender(sent),
     )
-    assert asyncio.run(_run(room)) == ROOM_DELIVERED
-    assert bot.sent == []
-
-
-def test_max_chars_caps_posted_and_recorded_reply():
-    bot = FakeBot("lead")
-    room = GatewayRoom(
-        RoomConfig(name="t", roster=["lead"], max_chars=10),
-        {"lead": Member("lead", reply="a very long answer indeed")},
-        voices={"lead": "tg"}, channel_resolver={"tg": bot}.get,
-    )
-    assert asyncio.run(_run(room)) == ROOM_DELIVERED
-    assert bot.sent[0][1] == "a very lo…"
-    assert room.chat_history[-1]["content"] == "lead: a very lo…"
+    out, delivered = asyncio.run(_run(room))
+    assert delivered and sent == []
 
 
 def test_build_rooms_validates_voices():
     agents = {"a": Member("a"), "b": Member("b")}
-    rooms = build_rooms({"t": {"agents": ["a", "b"], "voices": {"a": "tg_a"}}}, agents, {}.get)
+    rooms = build_rooms({"t": {"agents": ["a", "b"], "voices": {"a": "tg_a"}}}, agents, _sender([]))
     assert rooms["room:t"].voices == {"a": "tg_a"}
     with pytest.raises(ValueError, match="not on the roster"):
         build_rooms({"t": {"agents": ["a"], "voices": {"zz": "tg"}}}, agents)
@@ -269,49 +210,38 @@ def test_schema_checks_voice_channels():
         validate_gateway_config({"agents": {"a": {}}, "rooms": {"t": {"agents": ["a"], "voices": {"a": "tg_a"}}}})
 
 
-def test_room_delivered_marker_is_silent_in_adapters():
-    from praisonai_bot.bots._protocol_mixin import MessageHookMixin
-
-    holder = MessageHookMixin.__new__(MessageHookMixin)
-    assert holder.fire_message_sending("1", ROOM_DELIVERED)["cancel"] is True
-
-
 def test_reply_target_reaches_the_room_through_the_session():
-    from praisonai_bot.bots._room import is_room_delivered, reply_target
     from praisonai_bot.bots._session import BotSessionManager
 
-    bots = {"tg_lead": FakeBot("lead"), "tg_writer": FakeBot("writer")}
-    room = _room({"lead": "tg_lead", "writer": "tg_writer"}, bots)
+    sent = []
+    room = _room(BOTH, _sender(sent))
     mgr = BotSessionManager(platform="test")
 
     async def opted_in():
-        with reply_target(room, "-100", "3"):
-            return await mgr.chat(room, "u1", "find flats", chat_id="-100")
+        with reply_target(room, "-100", "3") as target:
+            await mgr.chat(room, "u1", "find flats", chat_id="-100")
+        return target.delivered
 
-    out = asyncio.run(opted_in())
-    assert is_room_delivered(out)
-    assert bots["tg_writer"].sent == [("-100", "writer here", "3")]
+    assert asyncio.run(opted_in()) is True
+    assert sent[-1] == ("tg_writer", "-100", "3", "writer here")
     assert REPLY_TARGET.get() is None
 
 
-def test_paths_that_do_not_opt_in_never_see_the_marker():
+def test_paths_that_do_not_opt_in_get_the_combined_reply():
     from praisonai_bot.bots._session import BotSessionManager
 
-    bots = {"tg_lead": FakeBot("lead"), "tg_writer": FakeBot("writer")}
-    room = _room({"lead": "tg_lead", "writer": "tg_writer"}, bots)
+    sent = []
+    room = _room(BOTH, _sender(sent))
     out = asyncio.run(BotSessionManager(platform="test").chat(room, "u1", "hi", chat_id="-100"))
-    assert out == "**lead**: lead here @writer\n\n**writer**: writer here"
-    assert bots["tg_lead"].sent == [] and bots["tg_writer"].sent == []
+    assert out == COMBINED and sent == []
 
 
 def test_reply_target_is_a_no_op_for_plain_agents():
-    from praisonai_bot.bots._room import reply_target
-
     async def check():
-        with reply_target(Member("solo"), "-100"):
-            return REPLY_TARGET.get()
+        with reply_target(Member("solo"), "-100") as target:
+            return target, REPLY_TARGET.get()
 
-    assert asyncio.run(check()) is None
+    assert asyncio.run(check()) == (None, None)
 
 
 def test_overnight_team_example_validates(monkeypatch):
@@ -335,15 +265,97 @@ def test_overnight_team_example_validates(monkeypatch):
     assert config.schedules["morning-brief"]["agent"] == "room:team"
 
 
-def test_gateway_agent_max_budget_caps_room_members():
+# ── gateway wiring ─────────────────────────────────────────────────────
+
+
+def test_gateway_agent_limits_reach_room_member_clones():
     from praisonai_bot.gateway.server import WebSocketGateway
 
     gw = WebSocketGateway()
-    gw._create_agents_from_config({"capped": {"instructions": "x", "max_budget": 0.5}, "free": {"instructions": "x"}})
+    gw._create_agents_from_config({
+        "capped": {"instructions": "x", "max_budget": 0.5, "max_execution_time": 30},
+        "free": {"instructions": "x"},
+    })
     capped = gw.get_agent("capped")
-    assert capped._max_budget == 0.5
-    assert capped.clone_for_channel()._max_budget == 0.5  # rooms run on clones
+    clone = capped.clone_for_channel()  # rooms run on clones
+    assert capped._max_budget == clone._max_budget == 0.5
+    assert capped.max_execution_time == clone.max_execution_time == 30
     assert gw.get_agent("free")._max_budget is None
-    for bad in (0, -1, "1", True):
-        with pytest.raises(ValueError, match="max_budget"):
-            WebSocketGateway()._create_agents_from_config({"x": {"max_budget": bad}})
+
+
+@pytest.mark.parametrize("key", ["max_budget", "max_execution_time"])
+@pytest.mark.parametrize("bad", [0, -1, "1", True, float("nan"), float("inf")])
+def test_gateway_rejects_bad_agent_limits(key, bad):
+    from praisonai_bot.bots._config_schema import AgentConfigSchema
+    from praisonai_bot.gateway.server import WebSocketGateway
+
+    with pytest.raises(ValueError, match=key):
+        WebSocketGateway()._create_agents_from_config({"x": {key: bad}})
+    with pytest.raises(Exception, match=key):
+        AgentConfigSchema.model_validate({key: bad})
+
+
+class _Bot:
+    def __init__(self, cancel=False):
+        self.cancel, self.sent = cancel, []
+
+    def fire_message_sending(self, chat_id, content, reply_to=None):
+        return {"content": content.replace("SECRET", "***"), "cancel": self.cancel}
+
+    async def send_message(self, chat_id, content, **kw):
+        self.sent.append((chat_id, content, kw.get("thread_id")))
+
+
+class _Router:
+    def __init__(self):
+        self.calls = []
+
+    async def deliver(self, target, text):
+        self.calls.append((target, text))
+        return True
+
+
+def _gateway(bot, router=None):
+    from praisonai_bot.gateway.server import WebSocketGateway
+
+    class Gateway(WebSocketGateway):
+        delivery_router = router  # None: the router could not be built
+
+    gw = Gateway()
+    gw._resolve_channel_bot = lambda name: bot if name == "tg" else None
+    return gw
+
+
+def test_post_room_voice_uses_the_delivery_router_after_the_gate():
+    router = _Router()
+    gw = _gateway(_Bot(), router)
+    assert asyncio.run(gw._post_room_voice("tg", "-100", "9", "key SECRET")) is True
+    assert router.calls == [("tg:-100:9", "key ***")]
+    assert asyncio.run(gw._post_room_voice("tg", "-100", "", "hi")) is True
+    assert router.calls[-1] == ("tg:-100", "hi")
+
+
+def test_post_room_voice_cancelled_by_the_gate_counts_as_handled():
+    router = _Router()
+    gw = _gateway(_Bot(cancel=True), router)
+    assert asyncio.run(gw._post_room_voice("tg", "-100", "", "NO_REPLY")) is True
+    assert router.calls == []
+
+
+def test_post_room_voice_without_router_sends_directly_and_unknown_channel_fails():
+    bot = _Bot()
+    gw = _gateway(bot)
+    assert asyncio.run(gw._post_room_voice("tg", "-100", "9", "hi")) is True
+    assert bot.sent == [("-100", "hi", "9")]
+    assert asyncio.run(gw._post_room_voice("missing", "-100", "", "hi")) is False
+
+
+def test_post_room_voice_splits_to_the_platform_limit():
+    from types import SimpleNamespace
+
+    bot = _Bot()
+    bot.config = SimpleNamespace(max_message_length=10)
+    router = _Router()
+    gw = _gateway(bot, router)
+    assert asyncio.run(gw._post_room_voice("tg", "-100", "", "first part.\n\nsecond part")) is True
+    assert len(router.calls) >= 2 and all(len(text) <= 10 for _, text in router.calls)

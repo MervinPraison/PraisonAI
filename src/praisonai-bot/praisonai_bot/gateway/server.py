@@ -7340,6 +7340,42 @@ class WebSocketGateway:
             return None
         return self._scheduled_outbox
 
+    async def _post_room_voice(self, channel: str, chat_id: str, thread_id: str, text: str) -> bool:
+        """Post one room member's turn through its own channel bot (``rooms.<name>.voices``).
+
+        Same outbound path as a reply plus the scheduled/hook path: the bot's
+        message hook (silence tokens, secret scrubbing), the platform's
+        message-length split, then the delivery router (rate limits, retries,
+        dead-target suppression). ``False`` keeps the turn in the room's
+        combined reply.
+        """
+        bot = self._resolve_channel_bot(channel)
+        if bot is None:
+            logger.warning("Room voice channel '%s' is not running", channel)
+            return False
+        gate = getattr(bot, "fire_message_sending", None)
+        if callable(gate):
+            result = gate(chat_id, text) or {}
+            if result.get("cancel"):
+                return True
+            text = result.get("content", text)
+        max_len = getattr(getattr(bot, "config", None), "max_message_length", None)
+        chunks = [text]
+        if isinstance(max_len, int) and max_len > 0:
+            from praisonai_bot.bots._chunk import chunk_message, enforce_hard_cap
+
+            unit = getattr(getattr(bot, "platform_capabilities", None), "length_unit", "codepoints")
+            chunks = enforce_hard_cap(chunk_message(text, max_len, length_unit=unit), max_len, length_unit=unit)
+        router = self.delivery_router
+        target = f"{channel}:{chat_id}" + (f":{thread_id}" if thread_id else "")
+        for chunk in chunks:
+            if router is not None:
+                if not await router.deliver(target, chunk):
+                    return False
+            else:
+                await bot.send_message(chat_id, chunk, **({"thread_id": thread_id} if thread_id else {}))
+        return True
+
     async def _deliver_hook_reply(self, deliver_to: str, text: str) -> bool:
         """Deliver a hook reply to a ``channel:target`` via the router.
 
@@ -9673,8 +9709,7 @@ class WebSocketGateway:
             return
         from praisonai_bot.bots._room import build_rooms
 
-        # Resolved lazily: channel bots start after rooms are registered.
-        for route_id, room in build_rooms(rooms_cfg, self._agents, self._resolve_channel_bot).items():
+        for route_id, room in build_rooms(rooms_cfg, self._agents, self._post_room_voice).items():
             self._agents[route_id] = room
             logger.info(f"Room registered: {route_id} roster={room.config.roster}")
 
@@ -9759,7 +9794,8 @@ class WebSocketGateway:
         - temperature: LLM temperature (optional, uses SDK default)
         - base_url: Custom LLM endpoint URL (optional)
         - api_key: API key for LLM provider (optional)
-        - max_budget: per-agent USD spend cap (optional)
+        - max_budget / max_execution_time: the SDK's per-agent spend (USD) and
+          per-turn time (seconds) limits (optional)
 
         Args:
             agents_cfg: The ``agents`` section of the config.
@@ -9896,25 +9932,31 @@ class WebSocketGateway:
             agent_durable = self._config_bool(
                 agent_def.get("durable"), durable_runs
             )
-            # ``max_budget`` (USD) is the SDK's own per-agent spend cap; the
-            # agent stops once its total cost reaches it.
-            max_budget = agent_def.get("max_budget")
-            if max_budget is not None and (
-                isinstance(max_budget, bool) or not isinstance(max_budget, (int, float)) or max_budget <= 0
-            ):
-                raise ValueError(f"agents.{agent_id}.max_budget must be a positive number of USD")
+            # Spend and time limits: validated by the same schema as YAML, so a
+            # Python-built config gets the same errors.
+            from praisonai_bot.bots._config_schema import AgentConfigSchema
+
+            limit_keys = ("max_budget", "max_execution_time")
+            limits = {k: agent_def[k] for k in limit_keys if agent_def.get(k) is not None}
+            if limits:
+                try:
+                    AgentConfigSchema.model_validate(limits)
+                except Exception as exc:
+                    raise ValueError(f"agents.{agent_id}: {exc}") from exc
             execution_cfg = None
-            if agent_durable or max_budget is not None:
+            if limits:
+                # A limit that cannot be applied must not be dropped quietly.
+                from praisonaiagents import ExecutionConfig
+
+                execution_cfg = ExecutionConfig(durable=agent_durable, **limits)
+            elif agent_durable:
                 try:
                     from praisonaiagents import ExecutionConfig
-                    execution_cfg = ExecutionConfig(
-                        durable=agent_durable,
-                        **({"max_budget": float(max_budget)} if max_budget is not None else {}),
-                    )
+                    execution_cfg = ExecutionConfig(durable=True)
                 except Exception:  # pragma: no cover - old/absent core
                     logger.warning(
-                        "ExecutionConfig is unavailable; agent '%s' runs without "
-                        "durable_runs/max_budget", agent_id,
+                        "durable_runs requested but ExecutionConfig is unavailable; "
+                        "agent '%s' will run non-durably", agent_id,
                     )
 
             # Use model= (preferred) instead of deprecated llm=
@@ -11653,10 +11695,10 @@ class WebSocketGateway:
 
                     # A room with ``voices`` posts each member's turn through
                     # that member's own bot into this chat (and forum topic).
-                    from praisonai_bot.bots._room import is_room_delivered, reply_target
+                    from praisonai_bot.bots._room import reply_target
 
                     _topic = message.thread_id if getattr(update.message, "is_topic_message", False) else ""
-                    with reply_target(agent, chat_id, _topic):
+                    with reply_target(agent, chat_id, _topic) as voiced:
                         # Show typing indicator with renewal during long operation
                         if bot.config.typing_indicator:
                             from praisonai_bot.bots._typing_indicator import with_typing_renewal
@@ -11676,10 +11718,12 @@ class WebSocketGateway:
                                 agent, user_id, message_text, tool_policy=tool_policy,
                                 **_session_ids,
                             )
-                if streamer is None and is_room_delivered(response):
+                if voiced is not None and voiced.delivered:
                     # Every turn was already posted by its own bot.
+                    if streamer is not None:
+                        await streamer.abort()
                     if ack_ctx:
-                        await bot._ack.clear(ack_ctx, unreact_fn=_tg_unreact)
+                        await bot._ack.done(ack_ctx, react_fn=_tg_react, unreact_fn=_tg_unreact)
                     return
                 draft_failed = False
                 send_text = True
