@@ -7271,8 +7271,18 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     _next_stream_calls.add(_tcd)
                                 piece = _fdelta.content
                                 if piece:
+                                    event_type = (
+                                        StreamEventType.FIRST_TOKEN
+                                        if followup_last_content_time is None
+                                        else StreamEventType.DELTA_TEXT
+                                    )
                                     followup_text += piece
                                     followup_last_content_time = time_module.perf_counter()
+                                    self.stream_emitter.emit(StreamEvent(
+                                        type=event_type,
+                                        timestamp=followup_last_content_time,
+                                        content=piece,
+                                    ))
                                     # Flush the post-tool answer incrementally too so
                                     # an interrupt during the follow-up keeps it
                                     # (Issue #5407, debounced).

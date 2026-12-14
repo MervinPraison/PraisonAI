@@ -14,6 +14,7 @@ import pytest
 
 from praisonaiagents import Agent
 from praisonaiagents.llm.openai_client import OpenAIClient
+from praisonaiagents.streaming.events import StreamEventType
 
 
 def _chunk(content=None, tool_calls=None):
@@ -94,6 +95,37 @@ def test_followup_failure_after_tool_does_not_rerun_tool(monkeypatch):
     # The tool turn that really ran stays in history.
     roles = [m.get("role") for m in agent.chat_history]
     assert roles == ["user", "assistant", "tool"]
+
+
+def test_post_tool_stream_emits_answer_chunks(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+
+    def lookup() -> str:
+        """Look up a value."""
+        return "42"
+
+    streams = [
+        iter([_chunk(tool_calls=[_tool_call_delta("call_1", "lookup", "{}")])]),
+        iter([_chunk(content=""), _chunk(content="The answer is "), _chunk(content="42")]),
+    ]
+    agent, transport, fallback_calls = _agent(monkeypatch, streams, tools=[lookup])
+    events = []
+    agent.stream_emitter.add_callback(events.append)
+
+    chunks = list(agent.start("Look up the answer", stream=True))
+
+    assert chunks == ["The answer is ", "42"]
+    assert transport.requests == 2
+    assert fallback_calls == []
+    boundary = next(i for i, event in enumerate(events)
+                    if event.type == StreamEventType.REQUEST_START
+                    and event.metadata.get("phase") == "post_tool_answer")
+    assert [(event.type, event.content) for event in events[boundary:]
+            if event.type in {StreamEventType.FIRST_TOKEN, StreamEventType.DELTA_TEXT}] == [
+        (StreamEventType.FIRST_TOKEN, chunks[0]),
+        (StreamEventType.DELTA_TEXT, chunks[1]),
+    ]
 
 
 def test_stream_dying_mid_answer_does_not_duplicate_text(monkeypatch):
