@@ -203,16 +203,16 @@ def _safe_extractall(tar: tarfile.TarFile, dest_dir: Path) -> None:
 
 
 def _atomic_write(file_path: Path, data: bytes) -> None:
-    """Write data atomically using temp file + rename."""
+    """Write data atomically using temp file + replace."""
     file_path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(dir=file_path.parent, suffix='.tmp')
     try:
-        os.write(fd, data)
-        os.fsync(fd)
-        os.close(fd)
-        os.rename(tmp_path, file_path)
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, file_path)
     except Exception:
-        os.close(fd)
         if os.path.exists(tmp_path):
             os.unlink(tmp_path)
         raise
