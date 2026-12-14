@@ -82,6 +82,22 @@ def test_config_history_preserves_other_writers_handoff(tmp_path):
     ]
 
 
+def test_config_history_retries_unavailable_lock(tmp_path, monkeypatch):
+    path = str(tmp_path / "config.yaml")
+    store = ConfigYamlScheduleStore(path)
+
+    def unavailable():
+        raise PermissionError("lock unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_file_lock", unavailable)
+        store.log_run("job", "succeeded", delivery_handoff_id="queued")
+    assert store.get_history("job")[0].delivery_handoff_id == "queued"
+    store.log_run("job", "failed")
+    history = ConfigYamlScheduleStore(path).get_history("job")
+    assert [run.delivery_handoff_id for run in history] == [None, "queued"]
+
+
 def test_config_history_skips_non_mapping_items(tmp_path):
     path = str(tmp_path / "config.yaml")
     store = ConfigYamlScheduleStore(path)

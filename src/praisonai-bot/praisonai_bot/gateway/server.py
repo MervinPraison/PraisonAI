@@ -234,12 +234,24 @@ class _ChannelBotOS:
         bot = self._channel_bots.get(platform)
         if bot is not None:
             return bot
-        # Case-insensitive fallback mirrors the gateway's prior lookup so a
-        # configured "Telegram" resolves a "telegram" target and vice versa.
-        for name, candidate in self._channel_bots.items():
-            if name.lower() == platform.lower():
-                return candidate
-        return None
+        # Only the adapter lookup uses the configured name. The original
+        # platform remains the recipient key for routing and notification policy.
+        name = self.routes().get(platform.lower())
+        return self._channel_bots.get(name) if name is not None else None
+
+    def routes(self) -> Dict[str, str]:
+        """Map explicit names and unambiguous platform aliases to configured bots."""
+        names = {name.lower(): name for name in self._channel_bots}
+        aliases = {}
+        for name, bot in self._channel_bots.items():
+            platform = getattr(bot, "platform", None)
+            if isinstance(platform, str) and platform:
+                key = platform.lower()
+                aliases[key] = name if key not in aliases else None
+        for key, name in aliases.items():
+            if name is not None:
+                names.setdefault(key, name)
+        return names
 
 
 def _delivery_text_digest(text: str) -> str:
@@ -8590,18 +8602,7 @@ class WebSocketGateway:
     # ── Scheduled delivery ────────────────────────────────────────────
 
     def _scheduled_channels(self) -> Dict[str, str]:
-        """Map explicit names and unambiguous platform aliases to configured bots."""
-        names = {name.lower(): name for name in self._channel_bots}
-        aliases = {}
-        for name, bot in self._channel_bots.items():
-            platform = getattr(bot, "platform", None)
-            if isinstance(platform, str) and platform:
-                key = platform.lower()
-                aliases[key] = name if key not in aliases else None
-        for key, name in aliases.items():
-            if name is not None:
-                names.setdefault(key, name)
-        return names
+        return _ChannelBotOS(self._channel_bots).routes()
 
     async def _run_scheduled_delivery_handoff(self) -> None:
         from .port_utils import resolve_state_dir
@@ -8728,17 +8729,13 @@ class WebSocketGateway:
         if router is None:
             return "failed"
         target = entry.target
-        channel_id = target.channel_id
-        thread_id = target.thread_id
+        platform = target.channel.lower()
+        channel_id = (target.channel_id or router.directory.get_home_channel(platform)
+                      or router.directory.get_home_channel(channel))
         if not channel_id:
-            try:
-                channel, channel_id, resolved_thread = router.resolve(channel)
-            except ValueError as exc:
-                logger.warning("Could not resolve scheduled delivery target: %s", exc)
-                return "failed"
-            if thread_id is None:
-                thread_id = resolved_thread
-        origin = SessionSource(platform=channel.lower(), channel_id=channel_id, thread_id=thread_id)
+            logger.warning("No home channel for scheduled delivery to %s", platform)
+            return "failed"
+        origin = SessionSource(platform=platform, channel_id=channel_id, thread_id=target.thread_id)
         # The router also returns True for policy suppression. Its existing
         # callback runs only after the adapter actually accepts the message.
         status = "suppressed"

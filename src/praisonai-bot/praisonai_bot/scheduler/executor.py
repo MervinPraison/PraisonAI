@@ -1630,7 +1630,7 @@ class ScheduledAgentExecutor:
                 if route and route.channel:
                     delivery = replace(
                         delivery, channel=route.channel, channel_id=route.channel_id,
-                        thread_id=route.thread_id or delivery.thread_id,
+                        thread_id=route.thread_id if route.channel_id else delivery.thread_id,
                     )
                 elif route and route.deliver == "all":
                     raise ValueError("Scheduled handoff requires a single destination")

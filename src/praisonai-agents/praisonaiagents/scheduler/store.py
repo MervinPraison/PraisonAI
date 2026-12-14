@@ -91,26 +91,23 @@ class _ScheduleStoreQueries:
 
     def _log_history_record(self, record: RunRecord) -> None:
         """Merge history writers without replacing the cached schedule state."""
-        with self._lock, self._file_lock():
-            # Reload under the cross-process lock so concurrent writers (e.g.
-            # the scheduler daemon and a CLI process) don't drop each other's
-            # records (last-writer-wins). Records whose earlier save failed are
-            # carried forward so they are retried, not discarded.
+        with self._lock:
             pending = ([record] + self._unsaved)[:self._max_history]
-            on_disk = self._read_history()
-            if on_disk is None:
-                # Unreadable history: never overwrite saved records with a
-                # partial view. Keep the new record in memory for a retry.
-                self._history = ([record] + self._history)[:self._max_history]
-                self._unsaved = pending
-                return
-            # Retried records may be older than ones other processes wrote
-            # since; sort so history stays newest-first before trimming.
-            merged = sorted(
-                pending + on_disk, key=lambda r: r.timestamp, reverse=True
-            )
-            self._history = merged[:self._max_history]
-            self._unsaved = [] if self._save_history() else pending
+            try:
+                # Another process may have saved newer history since our last read.
+                with self._file_lock():
+                    on_disk = self._read_history()
+                    if on_disk is not None:
+                        merged = sorted(pending + on_disk, key=lambda r: r.timestamp, reverse=True)
+                        self._history = merged[:self._max_history]
+                        self._unsaved = [] if self._save_history() else pending
+                        return
+            except OSError as exc:
+                logger.warning("Could not persist schedule history: %s", exc)
+            # An unreadable file or unavailable lock must not stop the scheduler
+            # or overwrite other writers. Retain the record for the next save.
+            self._history = ([record] + self._history)[:self._max_history]
+            self._unsaved = pending
 
     def get_history(
         self,

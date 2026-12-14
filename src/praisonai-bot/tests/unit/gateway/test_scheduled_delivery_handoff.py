@@ -75,9 +75,10 @@ async def test_standalone_result_reaches_live_adapter(monkeypatch, state_dir):
 
 
 @pytest.mark.asyncio
-async def test_route_token_overrides_stale_destination(state_dir):
+@pytest.mark.parametrize("token, thread", [("relay:new:17", "17"), ("relay:new", None)])
+async def test_route_token_overrides_stale_destination(state_dir, token, thread):
     target = DeliveryTarget.from_dict({
-        "channel": "telegram", "channel_id": "old", "deliver": "relay:new:17",
+        "channel": "telegram", "channel_id": "old", "thread_id": "stale", "deliver": token,
     })
     result = JobResult(job=SimpleNamespace(id="report", delivery=target))
     executor = ScheduledAgentExecutor(runner=None, agent_resolver=lambda _: None)
@@ -85,7 +86,7 @@ async def test_route_token_overrides_stale_destination(state_dir):
     gateway = WebSocketGateway()
     gateway._channel_bots["relay"] = adapter = Adapter()
     await gateway._drain_scheduled_deliveries(ScheduledDeliveryHandoff(state_dir))
-    assert adapter.messages == [("new", "report", "17")]
+    assert adapter.messages == [("new", "report", thread)]
 
 
 @pytest.mark.asyncio
@@ -230,13 +231,15 @@ async def test_unrelated_gateway_does_not_block_working_standalone_sender(monkey
 
 
 @pytest.mark.asyncio
-async def test_handoff_home_chat_preserves_thread(state_dir):
+@pytest.mark.parametrize("home_key", ["relay", "personal"])
+async def test_handoff_home_chat_preserves_thread(state_dir, home_key):
     handoff = ScheduledDeliveryHandoff(state_dir)
     handoff.enqueue("threaded", DeliveryTarget(channel="relay", thread_id="42"), "text", "agent")
     gateway = WebSocketGateway()
     adapter = Adapter()
-    gateway._channel_bots["relay"] = adapter
-    gateway.delivery_router.directory.set_home_channel("relay", "home")
+    adapter.platform = "relay"
+    gateway._channel_bots["personal"] = adapter
+    gateway.delivery_router.directory.set_home_channel(home_key, "home")
 
     await gateway._drain_scheduled_deliveries(handoff)
 
@@ -465,9 +468,13 @@ async def test_suppression_does_not_create_a_delivery_receipt_or_session(state_d
     handoff.enqueue("quiet", DeliveryTarget(channel="relay", channel_id="room"), "text", "agent")
     gateway = WebSocketGateway()
     adapter = Adapter()
-    gateway._channel_bots["relay"] = adapter
+    adapter.platform = "relay"
+    gateway._channel_bots["personal"] = adapter
     gateway._seed_continuable_session = Mock()
-    gateway.delivery_router.set_notifications({"defaults": {"categories": []}})
+    gateway.delivery_router.set_notifications({
+        "defaults": {"categories": ["agent_finished"]},
+        "recipients": {"relay:room": {"categories": []}},
+    })
 
     await gateway._drain_scheduled_deliveries(handoff)
 
