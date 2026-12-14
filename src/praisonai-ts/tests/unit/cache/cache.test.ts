@@ -104,6 +104,23 @@ describe('MemoryCache', () => {
       expect(await cache.listLength('mylist')).toBe(2);
     });
 
+    it('reports removal of a list-only key', async () => {
+      await cache.listPush('mylist', 'item');
+
+      expect(await cache.delete('mylist')).toBe(true);
+      expect(await cache.listRange('mylist', 0)).toEqual([]);
+      expect(await cache.delete('mylist')).toBe(false);
+    });
+
+    it('removes both values when a scalar and list share a key', async () => {
+      await cache.set('mylist', 'scalar');
+      await cache.listPush('mylist', 'item');
+
+      expect(await cache.delete('mylist')).toBe(true);
+      expect(await cache.get('mylist')).toBeUndefined();
+      expect(await cache.listRange('mylist', 0)).toEqual([]);
+    });
+
     it('should get list range', async () => {
       await cache.listPush('mylist', 'a');
       await cache.listPush('mylist', 'b');
@@ -117,6 +134,37 @@ describe('MemoryCache', () => {
       expect(await cache.listLength('nonexistent')).toBe(0);
       expect(await cache.listRange('nonexistent', 0)).toEqual([]);
     });
+  });
+});
+
+describe('MemoryCache expired capacity', () => {
+  afterEach(() => jest.useRealTimers());
+
+  it('reclaims expired entries before evicting the oldest live entry', async () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(1_000);
+    const cache = new MemoryCache({ maxSize: 2 });
+    await cache.set('oldest-live', 'keep');
+    await cache.set('expires-first', 'discard', 50);
+    jest.setSystemTime(1_051);
+    await cache.set('new', 'new');
+
+    expect(await cache.keys()).toEqual(['oldest-live', 'new']);
+    expect(await cache.get('oldest-live')).toBe('keep');
+  });
+
+  it.each([
+    ['size', 1],
+    ['keys', ['live']],
+  ] as const)('%s excludes expired values without requiring a read first', async (method, expected) => {
+    jest.useFakeTimers();
+    jest.setSystemTime(1_000);
+    const cache = new MemoryCache();
+    await cache.set('expired', 'discard', 10);
+    await cache.set('live', 'keep');
+    jest.setSystemTime(1_011);
+
+    expect(await cache[method]()).toEqual(expected);
   });
 });
 

@@ -12,7 +12,7 @@ Demonstrates:
 7. OpenTelemetry tracing
 
 Prerequisites:
-- pip install praisonai[serve]
+- pip install praisonai[api]
 - Set OPENAI_API_KEY environment variable
 
 Usage:
@@ -297,7 +297,7 @@ print("Registry reloaded")
         
     except ImportError as e:
         print(f"⚠ Import error: {e}")
-        print("  Install with: pip install praisonai[serve]")
+        print("  Install with: pip install praisonai[api]")
 
 
 def main():

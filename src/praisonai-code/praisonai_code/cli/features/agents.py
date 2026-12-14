@@ -218,7 +218,7 @@ class MultiAgentHandler:
                     backstory=f"You are a skilled {config['role']}.",
                     instructions=config.get('instructions', ''),
                     tools=tools if tools else None,
-                    llm=config.get('llm') or llm or os.environ.get('OPENAI_MODEL_NAME', 'gpt-4o-mini'),
+                    llm=config.get('llm') or llm or os.environ.get('OPENAI_MODEL_NAME', 'gpt-6-luna'),
                     output="verbose" if self.verbose else "silent"
                 )
                 agents.append(agent)

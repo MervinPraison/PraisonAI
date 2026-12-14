@@ -736,6 +736,6 @@ def check_model_env_vars(config: DoctorConfig) -> CheckResult:
             title="Model Configuration",
             category=CheckCategory.ENVIRONMENT,
             status=CheckStatus.PASS,
-            message="Using default model configuration (gpt-4o-mini)",
-            metadata={"default_model": "gpt-4o-mini"},
+            message="Using default model configuration (gpt-6-luna)",
+            metadata={"default_model": "gpt-6-luna"},
         )

@@ -176,6 +176,7 @@ class ChannelHealthMonitor:
         self._health_check_fn = health_check_fn
         self._restart_fn = restart_fn
         self._channels: Dict[str, Any] = {}  # name -> bot
+        self._probe_generation: Dict[str, object] = {}
         self._restart_history: Dict[str, ChannelRestartHistory] = {}
         self._running = False
         self._task: Optional[asyncio.Task] = None
@@ -200,6 +201,7 @@ class ChannelHealthMonitor:
             bot: Bot instance
         """
         self._channels[name] = bot
+        self._probe_generation[name] = object()
         if name not in self._restart_history:
             self._restart_history[name] = ChannelRestartHistory()
         logger.debug(f"Health monitor: registered channel '{name}'")
@@ -211,6 +213,7 @@ class ChannelHealthMonitor:
             name: Channel name
         """
         self._channels.pop(name, None)
+        self._probe_generation.pop(name, None)
         self._last_check_time.pop(name, None)
         self._suspended_channels.discard(name)
         logger.debug(f"Health monitor: unregistered channel '{name}'")
@@ -224,6 +227,7 @@ class ChannelHealthMonitor:
             name: Channel name
         """
         self._suspended_channels.add(name)
+        self._probe_generation.pop(name, None)
         logger.info(f"Health monitor: suspended monitoring for channel '{name}'")
     
     def resume_channel(self, name: str) -> None:
@@ -233,6 +237,8 @@ class ChannelHealthMonitor:
             name: Channel name
         """
         self._suspended_channels.discard(name)
+        if name in self._channels:
+            self._probe_generation[name] = object()
         logger.info(f"Health monitor: resumed monitoring for channel '{name}'")
     
     async def start(self) -> None:
@@ -287,7 +293,7 @@ class ChannelHealthMonitor:
         
         for name, bot in list(self._channels.items()):
             # Skip suspended channels
-            if name in self._suspended_channels:
+            if name in self._suspended_channels or self._channels.get(name) is not bot:
                 continue
             
             try:
@@ -321,7 +327,8 @@ class ChannelHealthMonitor:
             bot: Bot instance
             current_time: Current timestamp
         """
-        # Get health status
+        # A pause and resume can both happen during one probe of the same bot.
+        generation = self._probe_generation.get(name)
         if self._health_check_fn:
             try:
                 health = await self._health_check_fn(name, bot)
@@ -340,6 +347,14 @@ class ChannelHealthMonitor:
                 # No health check available
                 return
         
+        # The probe can yield while the channel is replaced or put into maintenance.
+        if (
+            name in self._suspended_channels
+            or self._channels.get(name) is not bot
+            or self._probe_generation.get(name) is not generation
+        ):
+            return
+
         # Evaluate health
         reason = evaluate_channel_health(
             health,

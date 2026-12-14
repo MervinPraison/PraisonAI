@@ -53,8 +53,12 @@ def _resolve_tools(
     for item in names or []:
         tool = None
         if isinstance(item, str):
-            if tools_dict and item in tools_dict:
-                tool = tools_dict[item]
+            # Preserve an explicit key before trying the YAML resolver's spelling.
+            if tools_dict:
+                if item in tools_dict:
+                    tool = tools_dict[item]
+                elif normalized := item.strip():
+                    tool = tools_dict.get(normalized)
         elif callable(item):
             tool = item
         if tool is None:

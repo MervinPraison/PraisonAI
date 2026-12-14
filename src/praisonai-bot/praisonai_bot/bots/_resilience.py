@@ -12,10 +12,12 @@ import logging
 import random
 import re
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Optional, Set
 
 logger = logging.getLogger(__name__)
+_outbox_managed_send = ContextVar("outbox_managed_send", default=False)
 
 
 @dataclass
@@ -556,6 +558,10 @@ class ConnectionMonitor:
         }
 
 
+# A placeholder is obsolete as soon as the final message is delivered.
+_sending_preview = ContextVar("sending_preview", default=False)
+
+
 async def deliver_with_retry(
     send_func,
     *,
@@ -584,12 +590,16 @@ async def deliver_with_retry(
     Raises:
         The original exception if non-recoverable or max attempts exceeded
     """
+    if _sending_preview.get():
+        parked_store = None
     if policy is None:
         policy = BackoffPolicy(max_attempts=3)  # Default to 3 attempts for outbound
     
     if is_recoverable is None:
         is_recoverable = lambda e: is_recoverable_error(e, platform)
     
+    if _outbox_managed_send.get():
+        parked_store = None
     last_error = None
     attempt = 0
     

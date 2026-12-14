@@ -262,7 +262,7 @@ class InteractiveTestHarness:
     
     def create_executor(
         self,
-        model: str = "gpt-4o-mini",
+        model: str = "gpt-6-luna",
         approval_mode: str = "auto",
         agents: Optional[List[Dict[str, Any]]] = None,
         workflow: Optional[Dict[str, Any]] = None,
@@ -309,7 +309,7 @@ class InteractiveTestHarness:
     def run(
         self,
         prompts: List[str],
-        model: str = "gpt-4o-mini",
+        model: str = "gpt-6-luna",
         approval_mode: str = "auto",
         agents: Optional[List[Dict[str, Any]]] = None,
         workflow: Optional[Dict[str, Any]] = None,

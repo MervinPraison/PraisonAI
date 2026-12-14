@@ -30,7 +30,8 @@ export abstract class PubSub {
  */
 export class EventEmitterPubSub extends PubSub {
   private emitter: EventEmitter;
-  private handlers: Map<string, Set<EventHandler>> = new Map();
+  private handlers = new Map<string, Map<EventHandler, EventHandler>>();
+  private pendingWaits = new Set<() => void>();
 
   constructor(existingEmitter?: EventEmitter) {
     super();
@@ -50,21 +51,44 @@ export class EventEmitterPubSub extends PubSub {
   }
 
   async subscribe(topic: string, handler: EventHandler): Promise<void> {
-    if (!this.handlers.has(topic)) {
-      this.handlers.set(topic, new Set());
+    let handlers = this.handlers.get(topic);
+    if (!handlers) {
+      handlers = new Map();
+      this.handlers.set(topic, handlers);
     }
-    this.handlers.get(topic)!.add(handler);
-    this.emitter.on(topic, handler);
+    if (handlers.has(handler)) return;
+    const listener = handler.bind(this.emitter);
+    handlers.set(handler, listener);
+    try {
+      this.emitter.on(topic, listener);
+    } catch (error) {
+      if (this.handlers.get(topic)?.get(handler) === listener) {
+        handlers.delete(handler);
+        if (handlers.size === 0) this.handlers.delete(topic);
+      }
+      throw error;
+    }
+    // newListener can close or unsubscribe before the emitter inserts the listener.
+    if (this.handlers.get(topic)?.get(handler) !== listener) {
+      this.emitter.off(topic, listener);
+    }
   }
 
   async unsubscribe(topic: string, handler: EventHandler): Promise<void> {
-    this.handlers.get(topic)?.delete(handler);
-    this.emitter.off(topic, handler);
+    const handlers = this.handlers.get(topic);
+    const listener = handlers?.get(handler);
+    if (!handlers || !listener) return;
+    handlers.delete(handler);
+    if (handlers.size === 0) this.handlers.delete(topic);
+    this.emitter.off(topic, listener);
   }
 
   async close(): Promise<void> {
-    this.emitter.removeAllListeners();
+    for (const [topic, handlers] of this.handlers) {
+      for (const listener of handlers.values()) this.emitter.off(topic, listener);
+    }
     this.handlers.clear();
+    for (const cancel of this.pendingWaits) cancel();
   }
 
   /**
@@ -72,18 +96,37 @@ export class EventEmitterPubSub extends PubSub {
    */
   async waitFor(topic: string, timeout?: number): Promise<Event> {
     return new Promise((resolve, reject) => {
-      const timer = timeout ? setTimeout(() => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let settled = false;
+      const finish = (complete: () => void) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== undefined) clearTimeout(timer);
+        this.pendingWaits.delete(cancel);
+        complete();
         this.emitter.off(topic, handler);
-        reject(new Error(`Timeout waiting for event: ${topic}`));
-      }, timeout) : null;
-
-      const handler = (event: Event) => {
-        if (timer) clearTimeout(timer);
-        this.emitter.off(topic, handler);
-        resolve(event);
       };
+      const handler = (event: Event) => finish(() => resolve(event));
+      const cancel = () => finish(() => reject(new Error(`PubSub closed while waiting for event: ${topic}`)));
 
-      this.emitter.once(topic, handler);
+      this.pendingWaits.add(cancel);
+      try {
+        this.emitter.once(topic, handler);
+      } catch (error) {
+        finish(() => reject(error));
+        return;
+      }
+      if (settled) {
+        // A synchronous newListener hook can cancel before once registers.
+        this.emitter.off(topic, handler);
+        return;
+      }
+      if (timeout) {
+        timer = setTimeout(
+          () => finish(() => reject(new Error(`Timeout waiting for event: ${topic}`))),
+          timeout,
+        );
+      }
     });
   }
 

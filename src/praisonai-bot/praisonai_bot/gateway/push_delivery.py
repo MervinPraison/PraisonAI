@@ -60,29 +60,37 @@ class SqlitePushStore:
     def _init_schema(self) -> None:
         with self._lock, closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
-            conn.execute("""
+            schema = """
                 CREATE TABLE IF NOT EXISTS push_delivery (
-                    event_id TEXT PRIMARY KEY,
-                    client_id TEXT,
+                    event_id TEXT NOT NULL,
+                    client_id TEXT NOT NULL DEFAULT '',
                     ts REAL NOT NULL,
                     payload TEXT NOT NULL,
                     dead_lettered_at REAL,
-                    retry_count INTEGER NOT NULL DEFAULT 0
+                    retry_count INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY(event_id, client_id)
                 )
-            """)
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_push_ts ON push_delivery(ts)")
-            # Backfill the recipient column for stores created before the
-            # durable-recipient fix so pre-existing rows still load cleanly.
-            cols = {
-                row[1]
-                for row in conn.execute("PRAGMA table_info(push_delivery)").fetchall()
+            """
+            conn.execute(schema)
+            # Existing stores key only by event. Preserve the recipient, retry
+            # budget and terminal status when switching to a per-recipient key.
+            columns = {
+                row[1]: row for row in conn.execute("PRAGMA table_info(push_delivery)")
             }
-            if "client_id" not in cols:
-                conn.execute("ALTER TABLE push_delivery ADD COLUMN client_id TEXT")
-            if "dead_lettered_at" not in cols:
-                conn.execute("ALTER TABLE push_delivery ADD COLUMN dead_lettered_at REAL")
-            if "retry_count" not in cols:
-                conn.execute("ALTER TABLE push_delivery ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0")
+            if not columns.get("client_id") or not columns["client_id"][5]:
+                client = "COALESCE(client_id, '')" if "client_id" in columns else "''"
+                terminal = "dead_lettered_at" if "dead_lettered_at" in columns else "NULL"
+                retries = "retry_count" if "retry_count" in columns else "0"
+                conn.execute("ALTER TABLE push_delivery RENAME TO push_delivery_legacy")
+                conn.execute(schema)
+                conn.execute(
+                    "INSERT INTO push_delivery "
+                    "(event_id, client_id, ts, payload, dead_lettered_at, retry_count) "
+                    f"SELECT event_id, {client}, ts, payload, {terminal}, {retries} "
+                    "FROM push_delivery_legacy"
+                )
+                conn.execute("DROP TABLE push_delivery_legacy")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_push_ts ON push_delivery(ts)")
             conn.commit()
 
     def put(
@@ -97,15 +105,16 @@ class SqlitePushStore:
             conn.execute(
                 "INSERT OR REPLACE INTO push_delivery(event_id, client_id, ts, payload) "
                 "VALUES (?, ?, ?, ?)",
-                (event_id, client_id, ts, json.dumps(payload)),
+                (event_id, client_id or "", ts, json.dumps(payload)),
             )
             conn.commit()
 
-    def delete(self, event_id: str) -> None:
-        """Remove an event once acknowledged or expired."""
+    def delete(self, event_id: str, client_id: str) -> None:
+        """Remove one recipient's acknowledged delivery."""
         with self._lock, closing(self._connect()) as conn:
             conn.execute(
-                "DELETE FROM push_delivery WHERE event_id = ?", (event_id,)
+                "DELETE FROM push_delivery WHERE event_id = ? AND client_id = ?",
+                (event_id, client_id),
             )
             conn.commit()
 
@@ -133,16 +142,17 @@ class SqlitePushStore:
         """Delete events older than ``cutoff`` (unless still in ``keep``)."""
         with self._lock, closing(self._connect()) as conn:
             rows = conn.execute(
-                "SELECT event_id FROM push_delivery WHERE ts < ?", (cutoff,)
+                "SELECT DISTINCT event_id FROM push_delivery WHERE ts < ?", (cutoff,)
             ).fetchall()
             purged = 0
             for (eid,) in rows:
                 if keep and eid in keep:
                     continue
-                conn.execute(
-                    "DELETE FROM push_delivery WHERE event_id = ?", (eid,)
+                cursor = conn.execute(
+                    "DELETE FROM push_delivery WHERE event_id = ? AND ts < ?",
+                    (eid, cutoff),
                 )
-                purged += 1
+                purged += cursor.rowcount
             conn.commit()
             return purged
 
@@ -164,7 +174,7 @@ class SqlitePushStore:
         events: List[tuple[Optional[str], GatewayEvent, int]] = []
         for client_id, payload, retry_count in rows:
             try:
-                events.append((client_id, GatewayEvent.from_dict(json.loads(payload)), retry_count))
+                events.append((client_id or None, GatewayEvent.from_dict(json.loads(payload)), retry_count))
             except Exception:  # pragma: no cover - defensive
                 continue
         return events
@@ -350,10 +360,10 @@ class DeliveryGuaranteeManager:
 
         # Evict from the durable store so acked events are not reloaded and
         # redelivered after a restart.
-        if self._sqlite_store is not None and not still_pending:
+        if self._sqlite_store is not None:
             try:
                 await asyncio.get_event_loop().run_in_executor(
-                    None, self._sqlite_store.delete, event_id,
+                    None, self._sqlite_store.delete, event_id, client_id,
                 )
             except Exception as e:  # pragma: no cover - defensive
                 logger.error("SQLite push store delete failed: %s", e)
@@ -385,14 +395,14 @@ class DeliveryGuaranteeManager:
             return [p.event for p in entries]
 
     async def retry_unacknowledged(self, client_id: str) -> int:
-        """Redeliver all unacknowledged messages to a client."""
+        """Redeliver unacknowledged messages and count accepted frames."""
         events = await self.get_unacknowledged(client_id)
         count = 0
         for event in events:
             event_dict = event.to_dict()
             event_dict["_redelivered"] = True
-            await self._gateway._send_to_client(client_id, event_dict)
-            count += 1
+            if await self._gateway._send_to_client(client_id, event_dict):
+                count += 1
         return count
 
     async def purge_acknowledged(self, max_age_seconds: int = 86400) -> int:

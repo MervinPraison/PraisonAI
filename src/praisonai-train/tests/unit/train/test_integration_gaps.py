@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from packaging.requirements import Requirement
 
 ROOT = Path(__file__).resolve().parents[3]
 REPO = ROOT.parents[1]
@@ -90,7 +91,9 @@ def test_importing_the_train_module_alone_registers_every_command():
         del sys.modules[mod]
     app = importlib.import_module("praisonai_train.cli.commands.train").app
 
+    # `serve` is a group (serve [run] | serve lora load/unload), the rest are commands.
     names = {c.name or c.callback.__name__ for c in app.registered_commands}
+    names |= {g.name for g in app.registered_groups}
     for expected in ("llm", "models", "checkpoints", "infer", "serve",
                      "benchmark", "generate", "dedup", "validate"):
         assert expected in names, f"`praisonai train {expected}` is unreachable"
@@ -167,3 +170,10 @@ def test_the_llm_extra_pulls_no_other_praisonai_package():
     llm = data["project"]["optional-dependencies"]["llm"]
     names = {re.split(r"[<>=!\[ ]", spec)[0].strip() for spec in llm}
     assert not {n for n in names if n.startswith("praisonai")}, names
+
+
+def test_classification_extra_supports_sentencepiece_tokenizers():
+    data = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    classification = data["project"]["optional-dependencies"]["classification"]
+    requirements = {req.name: req for req in map(Requirement, classification)}
+    assert "sentencepiece" in requirements["transformers"].extras

@@ -118,7 +118,7 @@ export class OpenAIVoiceProvider extends BaseVoiceProvider {
       : audio;
     
     formData.append('file', audioBlob as Blob, 'audio.mp3');
-    formData.append('model', options?.model || 'whisper-1');
+    formData.append('model', options?.model || 'gpt-transcribe');
     if (options?.language) {
       formData.append('language', options.language);
     }

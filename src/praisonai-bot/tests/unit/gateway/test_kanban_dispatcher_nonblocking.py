@@ -22,22 +22,13 @@ class _Stub(kd.KanbanDispatcher):
         return ["true"]
 
 
-async def _heartbeat(gaps, stop):
-    last = time.monotonic()
-    while not stop.is_set():
-        await asyncio.sleep(0.05)
-        now = time.monotonic()
-        gaps.append(now - last)
-        last = now
-
-
 @pytest.fixture
 def slow_git(tmp_path, monkeypatch):
     """Patch ``run_guarded`` with a synchronous sleep, recording overlap."""
     monkeypatch.setenv("PRAISONAI_KANBAN_DB", str(tmp_path / "kanban.db"))
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
-    state = {"active": 0, "max_active": 0, "calls": []}
+    state = {"active": 0, "max_active": 0, "calls": [], "threads": set()}
     lock = threading.Lock()
 
     def fake(cmd, *, timeout=None, cwd=None, **kw):
@@ -45,6 +36,7 @@ def slow_git(tmp_path, monkeypatch):
             state["active"] += 1
             state["max_active"] = max(state["max_active"], state["active"])
             state["calls"].append(" ".join(cmd[:3]))
+            state["threads"].add(threading.get_ident())
         try:
             time.sleep(GIT_DELAY)
             if list(cmd[1:3]) == ["worktree", "add"]:
@@ -65,20 +57,15 @@ async def test_dispatch_does_not_block_event_loop(slow_git):
     store.create_task({"id": "w1", "title": "isolated", "status": "ready",
                        "workspace_kind": "worktree"})
     d = _Stub(max_concurrent=1)
-    gaps, stop = [], asyncio.Event()
-    hb = asyncio.create_task(_heartbeat(gaps, stop))
-    await asyncio.sleep(0.1)
+    event_loop_thread = threading.get_ident()
 
     assert await d.dispatch_once() == 1          # spawn: rev-parse + worktree add
     await asyncio.to_thread(d.running_tasks["w1"].wait)
     await d.dispatch_once()                      # completion: commit/merge/cleanup
-    await asyncio.sleep(0.1)
-    stop.set()
-    await hb
 
     assert "git worktree add" in slow_git["calls"]
     assert "git merge --no-ff" in slow_git["calls"]
-    assert max(gaps) < 0.3, f"event loop stalled for {max(gaps):.2f}s"
+    assert event_loop_thread not in slow_git["threads"]
 
 
 async def test_blocking_work_is_serialised(slow_git):

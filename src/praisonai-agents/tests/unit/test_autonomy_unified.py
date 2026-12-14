@@ -448,7 +448,7 @@ class TestAutonomySmokeTests:
         assert result.completion_reason == "promise"
         assert result.iterations == 3
 
-    @patch("praisonaiagents.agent.agent.Agent.chat")
+    @patch("praisonaiagents.agent.agent.Agent.achat")
     def test_timeout_stops_execution(self, mock_chat):
         import time
         from praisonaiagents import Agent

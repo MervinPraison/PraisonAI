@@ -1386,7 +1386,7 @@ GUIDELINES:
         if self.provider == Provider.GEMINI:
             interaction = self.gemini_client.interactions.create(
                 input=f"{clarifying_prompt}\n\nUser query: {query}",
-                model=model or "gemini-2.5-flash"
+                model=model or "gemini-3.8-flash"
             )
             return interaction.outputs[-1].text if interaction.outputs else ""
         else:
@@ -1430,7 +1430,7 @@ GUIDELINES:
         if self.provider == Provider.GEMINI:
             interaction = self.gemini_client.interactions.create(
                 input=f"{rewriting_prompt}\n\nUser query: {query}",
-                model=model or "gemini-2.5-flash"
+                model=model or "gemini-3.8-flash"
             )
             return interaction.outputs[-1].text if interaction.outputs else ""
         else:

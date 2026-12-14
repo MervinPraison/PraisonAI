@@ -177,6 +177,63 @@ def _jsonl(path, rows):
     return str(path)
 
 
+def test_load_dataset_holds_out_complete_anchors(monkeypatch):
+    Dataset = pytest.importorskip("datasets").Dataset
+    rows = [{"query": f"q{i}", "pos": f"p{i}-{j}", "neg": f"n{i}-{j}"}
+            for i in range(8) for j in range(3)]
+    monkeypatch.setattr(emb.common, "load_raw_dataset", lambda config: Dataset.from_list(rows))
+    trainer = emb.EmbeddingTrainer(config={
+        "model_name": "m", "dataset": "d", "eval_size": 0.25,
+    })
+
+    train, evaluation = trainer.load_dataset()
+
+    assert len(train) == 18
+    assert len(evaluation) == 6
+    assert set(train["anchor"]).isdisjoint(evaluation["anchor"])
+    assert set(train["positive"]) | set(evaluation["positive"]) == {row["pos"] for row in rows}
+    assert {(a, p, n) for a, p, n in zip(evaluation["anchor"], evaluation["positive"], evaluation["negative"])} == {
+        (row["query"], row["pos"], row["neg"]) for row in rows if row["query"] in set(evaluation["anchor"])
+    }
+    assert trainer.load_dataset()[1]["anchor"][:] == evaluation["anchor"][:]
+
+
+@pytest.mark.parametrize(("anchors", "eval_size"), [
+    (["q", "q"], 0.5),
+    (["q", "q", "r"], 2),
+    (["q", "q", "r"], 0.9),
+])
+def test_load_dataset_leaves_no_viable_anchor_split_unsplit(tmp_path, monkeypatch, anchors, eval_size):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    Dataset = pytest.importorskip("datasets").Dataset
+    rows = [{"anchor": anchor, "positive": str(i)} for i, anchor in enumerate(anchors)]
+    monkeypatch.setattr(emb.common, "load_raw_dataset", lambda config: Dataset.from_list(rows))
+    trainer = emb.EmbeddingTrainer(config={"model_name": "m", "dataset": "d", "eval_size": eval_size})
+
+    train, evaluation = trainer.load_dataset()
+
+    assert list(train) == rows
+    assert evaluation is None
+
+
+@pytest.mark.parametrize("external_corpus", [False, True])
+def test_heldout_retrieval_preserves_all_positives_for_repeated_anchor(external_corpus):
+    anchors = ["a", "b", "a", "a"]
+    positives = ["x", "z", "y", "x"]
+    if external_corpus:
+        queries, corpus, relevant = emb.ir_eval_with_corpus(anchors, positives, {"given": "x"})
+    else:
+        queries, corpus, relevant = emb.ir_eval_inputs(anchors, positives)
+
+    assert queries == {"q0": "a", "q1": "b"}
+    assert {corpus[doc_id] for doc_id in relevant["q0"]} == {"x", "y"}
+    assert {corpus[doc_id] for doc_id in relevant["q1"]} == {"z"}
+    assert len(corpus) == 3
+    if external_corpus:
+        assert "given" in relevant["q0"]
+
+
 def test_eval_queries_keep_every_relevant_id_and_drop_unknown(tmp_path, caplog):
     """modalities-ft: BioASQ questions have several relevant passages each."""
     corpus = emb.load_eval_corpus(_jsonl(tmp_path / "c.jsonl", [
@@ -247,3 +304,33 @@ def test_tiny_run_with_eval_files_trains_on_every_row(tmp_path, monkeypatch):
     assert report["train_rows"] == 20 and report["eval_rows"] == 0
     assert report["eval_queries"] == 5 and report["eval_corpus"] == 30
     assert "eval_cosine_accuracy@1" in report["tuned"]
+
+
+def test_eval_corpus_rejects_duplicate_normalized_ids(tmp_path):
+    path = _jsonl(tmp_path / "corpus.jsonl", [
+        {"id": 1, "text": "First document"},
+        {"id": "1", "text": "Second document"},
+    ])
+    with pytest.raises(ValueError, match="duplicate.*1"):
+        emb.load_eval_corpus(path)
+
+
+def test_eval_queries_rejects_duplicate_explicit_ids(tmp_path):
+    path = _jsonl(tmp_path / "queries.jsonl", [
+        {"id": 1, "query": "First query", "relevant": ["a"]},
+        {"id": "1", "query": "Second query", "relevant": ["a"]},
+    ])
+    with pytest.raises(ValueError, match="duplicate.*1"):
+        emb.load_eval_queries(path, {"a": "answer"})
+
+
+def test_implicit_query_ids_cannot_overwrite_explicit_ids(tmp_path):
+    path = _jsonl(tmp_path / "queries.jsonl", [
+        {"query": "First query", "relevant": ["a"]},
+        {"id": "q0", "query": "Second query", "relevant": ["b"]},
+    ])
+    queries, relevant = emb.load_eval_queries(path, {"a": "first", "b": "second"})
+    assert queries["q0"] == "Second query"
+    assert {query: relevant[qid] for qid, query in queries.items()} == {
+        "First query": {"a"}, "Second query": {"b"},
+    }

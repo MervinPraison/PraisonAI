@@ -57,7 +57,7 @@ def _bridge_unreachable_message(port: int = 8765) -> str:
 def start_server(
     port: int = typer.Option(8765, "--port", "-p", help="Port to listen on"),
     host: str = typer.Option("127.0.0.1", "--host", "-H", help="Host to bind to"),
-    model: str = typer.Option("gpt-4o-mini", "--model", "-m", help="LLM model to use"),
+    model: str = typer.Option("gpt-6-luna", "--model", "-m", help="LLM model to use"),
     max_steps: int = typer.Option(20, "--max-steps", help="Maximum steps per session"),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Enable verbose logging"),
 ):
@@ -478,7 +478,7 @@ def run_agent(
     goal: str = typer.Argument(..., help="Goal to execute"),
     url: str = typer.Option("https://www.google.com", "--url", "-u", help="Start URL"),
     extension_path: str = typer.Option(None, "--extension", "-e", help="Extension dist path"),
-    model: str = typer.Option("gpt-4o-mini", "--model", "-m", help="LLM model"),
+    model: str = typer.Option("gpt-6-luna", "--model", "-m", help="LLM model"),
     max_steps: int = typer.Option(20, "--max-steps", help="Maximum steps"),
     timeout: int = typer.Option(120, "--timeout", "-t", help="Timeout in seconds"),
     headless: bool = typer.Option(False, "--headless", help="Run headless (experimental)"),
@@ -2265,7 +2265,7 @@ def doctor_api_keys(
     # Validate with actual API call
     if validate:
         console.print("\n[dim]Validating with API call...[/dim]")
-        test_model = model or "gpt-4o-mini"
+        test_model = model or "gpt-6-luna"
         result = check_api_key_valid(test_model)
         
         if result.status.value == "pass":
@@ -2318,7 +2318,7 @@ def doctor_env():
 
 @doctor_app.command("agent")
 def doctor_agent(
-    model: str = typer.Option("gpt-4o-mini", "--model", "-m", help="LLM model to test"),
+    model: str = typer.Option("gpt-6-luna", "--model", "-m", help="LLM model to test"),
 ):
     """Test agent LLM capability.
     
@@ -2362,7 +2362,7 @@ def doctor_agent(
 def doctor_flow(
     bridge_port: int = typer.Option(8765, "--bridge-port", help="Bridge server port"),
     chrome_port: int = typer.Option(9222, "--chrome-port", help="Chrome debug port"),
-    model: str = typer.Option("gpt-4o-mini", "--model", "-m", help="LLM model"),
+    model: str = typer.Option("gpt-6-luna", "--model", "-m", help="LLM model"),
     skip_llm: bool = typer.Option(False, "--skip-llm", help="Skip LLM API test"),
     json_output: bool = typer.Option(False, "--json", help="Output as JSON"),
 ):
@@ -2443,7 +2443,7 @@ def doctor_all(
         doctor_flow(
             bridge_port=8765,
             chrome_port=9222,
-            model="gpt-4o-mini",
+            model="gpt-6-luna",
             skip_llm=True,  # Skip by default for speed
             json_output=json_output,
         )
@@ -2458,7 +2458,7 @@ def launch_browser(
     goal: Optional[str] = typer.Argument(None, help="Goal to execute (optional)"),
     url: str = typer.Option("https://www.google.com", "--url", "-u", help="Start URL"),
     extension_path: Optional[str] = typer.Option(None, "--extension", "-e", help="Extension dist path"),
-    model: str = typer.Option("gpt-4o-mini", "--model", "-m", help="LLM model"),
+    model: str = typer.Option("gpt-6-luna", "--model", "-m", help="LLM model"),
     max_steps: int = typer.Option(20, "--max-steps", help="Maximum steps"),
     timeout: float = typer.Option(120.0, "--timeout", "-t", help="Timeout in seconds for automation"),
     port: int = typer.Option(9222, "--port", "-p", help="Chrome debug port"),

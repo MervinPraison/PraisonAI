@@ -131,6 +131,23 @@ class JobConditionProtocol(Protocol):
 
 
 @runtime_checkable
+class SessionActivityProtocol(Protocol):
+    """Reports whether a live session is busy, for jobs with ``idle_only``.
+
+    The gateway or bot layer supplies this. The core decides with
+    :func:`~praisonaiagents.scheduler.due.is_session_idle`.
+    """
+
+    def is_session_busy(self, session_id: str) -> bool:
+        """Return ``True`` when a turn is in flight for ``session_id``."""
+        ...
+
+    def seconds_since_activity(self, session_id: str) -> Optional[float]:
+        """Seconds since the last user or agent activity (``None`` if unknown)."""
+        ...
+
+
+@runtime_checkable
 class SchedulerProviderProtocol(Protocol):
     """Protocol for a scheduler *trigger* backend — decides **when** to fire.
 

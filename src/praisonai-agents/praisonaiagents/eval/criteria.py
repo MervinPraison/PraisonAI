@@ -10,7 +10,8 @@ from typing import Callable, Literal, Optional, Union, TYPE_CHECKING
 
 from .base import BaseEvaluator
 from .results import CriteriaResult, CriteriaScore
-from .grader import parse_score_reasoning
+from .grader import _normalize_litellm_params, parse_score_reasoning
+from ..llm.model_providers import DEFAULT_MODEL
 
 if TYPE_CHECKING:
     from ..agent.agent import Agent
@@ -52,7 +53,7 @@ class CriteriaEvaluator(BaseEvaluator):
             scoring_type: "numeric" (1-10 scale) or "binary" (pass/fail)
             threshold: Score threshold for passing (numeric mode only)
             num_iterations: Number of evaluation iterations
-            model: LLM model to use for judging (defaults to gpt-4o-mini)
+            model: LLM model to use for judging (defaults to gpt-6-luna)
             on_fail: Callback function called when evaluation fails
             name: Name for this evaluation
             save_results_path: Path to save results
@@ -67,7 +68,7 @@ class CriteriaEvaluator(BaseEvaluator):
         self.scoring_type = scoring_type
         self.threshold = threshold
         self.num_iterations = num_iterations
-        self.model = model or os.getenv("OPENAI_MODEL_NAME", "gpt-4o-mini")
+        self.model = model or os.getenv("OPENAI_MODEL_NAME", DEFAULT_MODEL)
         self.on_fail = on_fail
     
     def _get_output(self) -> str:
@@ -138,10 +139,12 @@ REASONING: [brief explanation]"""
 
         # Use litellm for unified multi-provider support
         response = litellm.completion(
-            model=self.model,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.1,
-            max_tokens=200
+            **_normalize_litellm_params({
+                "model": self.model,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.1,
+                "max_tokens": 200,
+            })
         )
         
         response_text = response.choices[0].message.content or ""

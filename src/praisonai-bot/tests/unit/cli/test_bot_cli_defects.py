@@ -669,7 +669,15 @@ class TestSecurityBannerMatchesPolicy:
 
 
 @pytest.mark.parametrize("platform", ["telegram", "discord", "slack"])
-def test_bot_start_passes_opted_in_todo_streaming_to_adapter(platform, clean_env, tmp_path):
+@pytest.mark.parametrize(
+    "mode, option, value",
+    [
+        ("progress", "show_todos", True),
+        ("draft", "stream_min_initial_chars", 20),
+        ("draft", "stream_min_preview_dwell_ms", 1000),
+    ],
+)
+def test_bot_start_passes_opted_in_streaming_to_adapter(platform, mode, option, value, clean_env, tmp_path):
     from praisonai_bot import bots
     from praisonai_bot.cli.features import bots_cli
 
@@ -690,13 +698,13 @@ def test_bot_start_passes_opted_in_todo_streaming_to_adapter(platform, clean_env
     config_file = tmp_path / "bot.yaml"
     config_file.write_text(
         f"channels:\n  {platform}:\n    platform: {platform}\n    token: test-token\n"
-        "    streaming:\n      mode: progress\n      min_interval: 0.7\n      show_todos: true\n"
+        f"    streaming:\n      mode: {mode}\n      min_interval: 0.7\n      {option}: {value}\n"
         "agent:\n  name: assistant\n  instructions: Be helpful.\n"
     )
 
     result = CliRunner().invoke(bot_app, ["start", "--config", str(config_file)])
     assert result.exit_code == 0, result.output
     assert len(configs) == 1
-    assert configs[0].show_todos is True
-    assert configs[0].mode.value == "progress"
+    assert getattr(configs[0], option) == value
+    assert configs[0].mode.value == mode
     assert configs[0].min_interval == 0.7

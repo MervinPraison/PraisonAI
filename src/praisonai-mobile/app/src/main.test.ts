@@ -1512,7 +1512,7 @@ test("on a device with nothing configured, the first message reaches the in-proc
 
   assert.deepEqual(prompts, ["capital of france?"], "the typed message must reach the Agent verbatim");
   assert.equal(configs.length, 1, "one Agent, built on the first turn -- not at boot");
-  assert.equal(configs[0]?.llm, "gpt-4o-mini", "with the model the settings default to");
+  assert.equal(configs[0]?.llm, "gpt-6-luna", "with the model the settings default to");
   const answer = dom.find((n) => n.textContent.includes("Paris") && n.className.includes("row"));
   assert.ok(answer, "the Agent's answer must reach the transcript");
   assert.equal(dom.find((n) => n.className.includes("row-error")), null, "and nothing must fail on the way");

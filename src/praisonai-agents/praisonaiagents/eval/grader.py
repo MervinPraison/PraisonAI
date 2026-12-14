@@ -15,7 +15,22 @@ from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+from ..llm.model_providers import DEFAULT_MODEL
+
 logger = get_logger(__name__)
+
+
+def _normalize_litellm_params(params: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalize litellm completion kwargs via the shared Chat Completions helper."""
+    from ..llm.openai_client import _normalize_chat_params
+
+    _normalize_chat_params(params)
+    if "reasoning_effort" in params:
+        allowed = list(params.get("allowed_openai_params") or [])
+        if "reasoning_effort" not in allowed:
+            allowed.append("reasoning_effort")
+        params["allowed_openai_params"] = allowed
+    return params
 
 # Tolerant matcher for judge field labels. Handles markdown bolding (**SCORE:**),
 # leading bullets/whitespace, and case variations - the default output style of
@@ -136,11 +151,11 @@ If no suggestions are needed, write "SUGGESTIONS: None"
         Initialize the grader.
         
         Args:
-            model: LLM model to use for grading (default: gpt-4o-mini)
+            model: LLM model to use for grading (default: gpt-6-luna)
             temperature: Temperature for LLM calls (default: 0.1 for consistency)
             max_tokens: Maximum tokens for LLM response
         """
-        self.model = model or os.getenv("OPENAI_MODEL_NAME", "gpt-4o-mini")
+        self.model = model or os.getenv("OPENAI_MODEL_NAME", DEFAULT_MODEL)
         self.temperature = temperature
         self.max_tokens = max_tokens
     
@@ -257,10 +272,12 @@ EXPECTED OUTPUT (ideal response):
         
         try:
             response = litellm.completion(
-                model=self.model,
-                messages=messages,
-                temperature=self.temperature,
-                max_tokens=self.max_tokens,
+                **_normalize_litellm_params({
+                    "model": self.model,
+                    "messages": messages,
+                    "temperature": self.temperature,
+                    "max_tokens": self.max_tokens,
+                })
             )
             
             return response.choices[0].message.content or ""
@@ -292,10 +309,12 @@ EXPECTED OUTPUT (ideal response):
         
         try:
             response = litellm.completion(
-                model=self.model,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=self.temperature,
-                max_tokens=self.max_tokens,
+                **_normalize_litellm_params({
+                    "model": self.model,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "temperature": self.temperature,
+                    "max_tokens": self.max_tokens,
+                })
             )
             
             response_text = response.choices[0].message.content or ""
@@ -335,10 +354,12 @@ EXPECTED OUTPUT (ideal response):
         
         try:
             response = await litellm.acompletion(
-                model=self.model,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=self.temperature,
-                max_tokens=self.max_tokens,
+                **_normalize_litellm_params({
+                    "model": self.model,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "temperature": self.temperature,
+                    "max_tokens": self.max_tokens,
+                })
             )
             
             response_text = response.choices[0].message.content or ""

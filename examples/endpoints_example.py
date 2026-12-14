@@ -9,7 +9,7 @@ This example demonstrates how to:
 3. Invoke recipes via HTTP
 
 Prerequisites:
-- pip install praisonai[serve]
+- pip install praisonai[api]
 - Set OPENAI_API_KEY environment variable
 
 Usage:

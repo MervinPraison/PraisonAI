@@ -10,7 +10,7 @@ from abc import ABC, abstractmethod
 from .models import ContextLedger, OptimizerStrategy, OptimizationResult
 from .tokens import estimate_messages_tokens, get_estimator
 from .compressor import ContextCompressor
-from ..llm.model_providers import default_auxiliary_model
+from ..llm.model_providers import DEFAULT_MODEL, default_auxiliary_model
 
 logger = logging.getLogger(__name__)
 
@@ -153,13 +153,20 @@ class SlidingWindowOptimizer(BaseOptimizer):
         # Add messages from end until target reached
         non_system = [m for m in messages if m.get("role") != "system"]
         
+        kept_any = False
         for msg in reversed(non_system):
             test_result = result + [msg]
             if estimate_messages_tokens(test_result) <= target_tokens:
                 result.insert(len([m for m in result if m.get("role") == "system"]), msg)
+                kept_any = True
             else:
                 break
-        
+
+        # Never return an empty tail: an oversized newest message (e.g. the
+        # user's current prompt) is kept rather than silently dropped.
+        if not kept_any and non_system:
+            result.append(non_system[-1])
+
         # Ensure order (skip a leading orphaned tool result in the tail).
         system_msgs = [m for m in result if m.get("role") == "system"]
         other_msgs = _skip_leading_tool_messages(
@@ -378,10 +385,13 @@ class SummarizeOptimizer(BaseOptimizer):
         
         result = list(system_msgs)
         
-        # Keep recent messages
-        recent = other_msgs[-self.preserve_recent:]
-        older = other_msgs[:-self.preserve_recent] if len(other_msgs) > self.preserve_recent else []
-        
+        # Keep a parallel group of tool results with the assistant call that
+        # requested them, even when the recent window cuts through the group.
+        split = max(0, len(other_msgs) - self.preserve_recent) if self.preserve_recent else 0
+        while 0 < split < len(other_msgs) and other_msgs[split].get("role") == "tool":
+            split -= 1
+        older, recent = other_msgs[:split], other_msgs[split:]
+
         if older:
             # Try LLM summarization first
             summary = self._create_summary(older)
@@ -548,7 +558,7 @@ class LLMSummarizeOptimizer(SummarizeOptimizer):
         self,
         preserve_recent: int = 5,
         llm_client: Optional[Any] = None,
-        model: str = "gpt-4o-mini",
+        model: str = DEFAULT_MODEL,
         max_summary_tokens: int = 500,
     ):
         """
@@ -599,11 +609,15 @@ Conversation:
 Summary:"""
         
         try:
+            from ..llm.openai_client import _normalize_chat_params
+
             response = self.llm_client.chat.completions.create(
-                model=self.model,
-                messages=[{"role": "user", "content": summarize_prompt}],
-                max_tokens=max_tokens,
-                temperature=0.3,
+                **_normalize_chat_params({
+                    "model": self.model,
+                    "messages": [{"role": "user", "content": summarize_prompt}],
+                    "max_tokens": max_tokens,
+                    "temperature": 0.3,
+                })
             )
             summary = response.choices[0].message.content
             return f"[AI Summary of {len(messages)} previous messages]\n{summary}"

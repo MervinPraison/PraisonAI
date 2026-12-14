@@ -566,6 +566,32 @@ def test_build_agent_specs_applies_per_agent_wrap():
     assert seen == {"alpha": True, "beta": True}
 
 
+def test_build_agent_specs_preserves_exact_keys_and_wraps_trimmed_yaml_tools():
+    from praisonai.framework_adapters._config_builder import build_agent_specs
+
+    def lookup():
+        return "standard"
+
+    def custom():
+        return "explicit"
+
+    def wrap(tool):
+        return lambda: ("guarded", tool())
+
+    config = {"roles": {"alpha": {
+        "tools": [" lookup ", "unknown", "   "],
+        "tasks": {"search": {"tools": [" lookup ", "lookup "]}}
+    }}}
+    specs = build_agent_specs(
+        config, "topic", {"lookup": lookup, "lookup ": custom, "": custom},
+        lambda text, topic: text, agent_tool_wrap_resolver=lambda key: wrap,
+    )
+    assert [tool() for tool in specs[0].tools] == [("guarded", "standard")]
+    assert [tool() for tool in specs[0].tasks[0].tools] == [
+        ("guarded", "standard"), ("guarded", "explicit"),
+    ]
+
+
 def test_build_agent_specs_no_wrap_when_resolver_absent():
     from praisonai.framework_adapters._config_builder import build_agent_specs
 

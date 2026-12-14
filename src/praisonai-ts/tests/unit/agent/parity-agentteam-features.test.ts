@@ -263,7 +263,7 @@ describe('AgentTeam planning', () => {
     const results = await team.start();
 
     // The planner ran on the Python default planning model.
-    expect(promptsFor('gpt-4o-mini')[0]).toContain('Create a step-by-step plan for: research whales');
+    expect(promptsFor('gpt-6-luna')[0]).toContain('Create a step-by-step plan for: research whales');
     // The steps, not the task, are what the member was asked to do.
     const member = promptsFor('member-model');
     expect(member).toHaveLength(2);
@@ -278,7 +278,7 @@ describe('AgentTeam planning', () => {
     mockLlm.responder = planningResponder;
     const team = makeTeam(undefined);
     await team.start();
-    expect(promptsFor('gpt-4o-mini')).toHaveLength(0);
+    expect(promptsFor('gpt-6-luna')).toHaveLength(0);
     expect(promptsFor('member-model')[0]).toContain('research whales');
     expect(team.getPlan()).toBeUndefined();
   });
@@ -438,7 +438,7 @@ describe('AgentTeam planning lifecycle', () => {
 
     // The second planning request is still the configured task, proving the
     // plan steps did not permanently replace it.
-    expect(promptsFor('gpt-4o-mini')[0]).toContain('Create a step-by-step plan for: research whales');
+    expect(promptsFor('gpt-6-luna')[0]).toContain('Create a step-by-step plan for: research whales');
   });
 
   it('marks only the plan steps whose task completed, not every todo', async () => {

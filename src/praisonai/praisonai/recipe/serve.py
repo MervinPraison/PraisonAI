@@ -2,7 +2,7 @@
 Recipe HTTP Server
 
 Provides HTTP endpoints for recipe execution.
-Optional dependency - requires: pip install praisonai[serve]
+Optional dependency - requires: pip install praisonai[api]
 
 Endpoints:
 - GET  /health              - Health check
@@ -477,7 +477,7 @@ def create_app(config: Optional[Dict[str, Any]] = None) -> Any:
         from starlette.middleware.cors import CORSMiddleware
     except ImportError:
         raise ImportError(
-            "Serve dependencies not installed. Run: pip install praisonai[serve]"
+            "Serve dependencies not installed. Run: pip install praisonai[api]"
         )
     
     config = config or {}
@@ -967,7 +967,7 @@ def serve(
         import uvicorn
     except ImportError:
         raise ImportError(
-            "Serve dependencies not installed. Run: pip install praisonai[serve]"
+            "Serve dependencies not installed. Run: pip install praisonai[api]"
         )
     
     from praisonaiagents.agent.launch_security import require_bind_token

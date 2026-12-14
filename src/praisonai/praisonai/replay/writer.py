@@ -6,11 +6,14 @@ Thread-safe with buffered writes for performance.
 """
 
 import json
+import logging
 import threading
 from pathlib import Path
 from typing import List, Optional
 
 from .storage import get_trace_path
+
+logger = logging.getLogger(__name__)
 
 
 class ContextTraceWriter:
@@ -54,7 +57,8 @@ class ContextTraceWriter:
         self._buffer: List[str] = []
         self._lock = threading.Lock()
         self._closed = False
-        
+        self._flush_failing = False
+
         # Clear existing file to prevent appending old traces
         if self._path.exists():
             self._path.unlink()
@@ -76,9 +80,13 @@ class ContextTraceWriter:
         try:
             event_dict = event.to_dict()
             json_line = json.dumps(event_dict, default=str)
-        except Exception:
+        except Exception as exc:
+            logger.warning(
+                "[praisonai.replay] dropping unserialisable event (%s): %s",
+                type(event).__name__, exc,
+            )
             return
-        
+
         with self._lock:
             self._buffer.append(json_line)
             
@@ -100,15 +108,28 @@ class ContextTraceWriter:
                 for line in self._buffer:
                     f.write(line + "\n")
             self._buffer.clear()
-        except Exception:
-            pass
-    
+            self._flush_failing = False
+        except OSError as exc:
+            # Keep the buffer so a later flush can still deliver the events;
+            # warn once per failure transition to avoid log spam.
+            if not self._flush_failing:
+                logger.warning(
+                    "[praisonai.replay] flush to %s failed (%s); retaining %d buffered events",
+                    self._path, exc, len(self._buffer),
+                )
+            self._flush_failing = True
+
     def close(self) -> None:
         """Close the writer and flush remaining events."""
         if self._closed:
             return
-        
+
         self.flush()
+        if self._buffer:
+            logger.warning(
+                "[praisonai.replay] closing with %d unwritten events; trace file %s is incomplete",
+                len(self._buffer), self._path,
+            )
         self._closed = True
     
     @property
