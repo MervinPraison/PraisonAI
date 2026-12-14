@@ -1,6 +1,7 @@
 """Failed operator-token attempts are rate limited per source (Issue #7574)."""
 
 import asyncio
+from threading import get_ident
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -76,5 +77,57 @@ def test_direct_loopback_peer_is_never_locked_out(monkeypatch, tmp_path):
                 assert bad.status_code == 403
             good = await client.get("/info", headers={"Authorization": f"Bearer {TOKEN}"})
             assert good.status_code == 200
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("endpoint", ["/info", "/api/pairing/pending", "/ws"])
+def test_redis_operator_check_uses_a_worker(monkeypatch, tmp_path, endpoint):
+    from praisonai_bot.gateway import rate_limiter
+
+    threads = []
+
+    def pttl(_key):
+        threads.append(get_ident())
+        return -2
+
+    limiter = rate_limiter.RedisAuthRateLimiter(SimpleNamespace(pttl=pttl))
+    first_limiter = iter([limiter])
+    builder = rate_limiter.build_auth_rate_limiter
+
+    def build(*args, **kwargs):
+        existing = next(first_limiter, None)
+        return existing if existing is not None else builder(*args, **kwargs)
+
+    monkeypatch.setattr(rate_limiter, "build_auth_rate_limiter", build)
+
+    async def scenario():
+        app = await build_app(monkeypatch, tmp_path)
+        event_loop_thread = get_ident()
+        auth = f"Bearer {TOKEN}"
+        if endpoint == "/ws":
+            received = iter([
+                {"type": "websocket.connect"},
+                {"type": "websocket.disconnect", "code": 1000},
+            ])
+            sent = []
+
+            async def receive():
+                return next(received)
+
+            async def send(message):
+                sent.append(message)
+
+            await app({
+                "type": "websocket", "scheme": "ws", "path": endpoint,
+                "query_string": b"", "headers": [(b"authorization", auth.encode())],
+                "client": REMOTE,
+            }, receive, send)
+            assert sent[0]["type"] == "websocket.accept"
+        else:
+            async with _client(app, REMOTE) as client:
+                response = await client.get(endpoint, headers={"Authorization": auth})
+                assert response.status_code == 200
+        assert threads and event_loop_thread not in threads
 
     asyncio.run(scenario())
