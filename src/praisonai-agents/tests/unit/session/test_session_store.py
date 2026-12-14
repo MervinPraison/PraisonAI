@@ -1061,6 +1061,17 @@ class TestRetentionPolicy:
             assert session.messages[0].metadata["compacted_count"] == 120
             assert len(session.archived_messages) == 120
 
+    def test_bulk_rollup_counts_empty_turns_without_displacing_excerpts(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(DefaultSessionStore, "_spill_dir", lambda self: str(tmp_path / "spill"))
+        store = DefaultSessionStore(session_dir=str(tmp_path), active_window=4)
+        history = [{"role": "user", "content": "keep this"}]
+        history.extend({"role": "assistant", "content": ""} for _ in range(10))
+        history.extend({"role": "user", "content": f"fresh {i}"} for i in range(4))
+        assert store.set_chat_history("s", history)
+        summary = store.get_session("s").messages[0]
+        assert summary.metadata["compacted_count"] == 11
+        assert summary.metadata["recent_excerpts"] == [history[0]]
+
     def test_rollup_after_clear_with_null_content(self, tmp_path, monkeypatch):
         monkeypatch.setattr(DefaultSessionStore, "_spill_dir", lambda self: str(tmp_path / "spill"))
         store = DefaultSessionStore(session_dir=str(tmp_path), active_window=4)

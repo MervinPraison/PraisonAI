@@ -855,10 +855,13 @@ class DefaultSessionStore:
         # Keep conversation data out of the system prompt. Only carry excerpts
         # through the active summary, which is discarded by clear_session.
         previous = prior_summary.metadata.get("recent_excerpts", []) if prior_summary else []
-        excerpts = [
-            {"role": m.role, "content": m.content[:200]}
-            for m in new_turns[-10:] if isinstance(m.content, str) and m.content
-        ]
+        excerpts = []
+        for m in reversed(new_turns):
+            if isinstance(m.content, str) and m.content:
+                excerpts.append({"role": m.role, "content": m.content[:200]})
+                if len(excerpts) == 10:
+                    break
+        excerpts.reverse()
         summary_text = f"Previous conversation: {count} messages archived."
 
         return SessionMessage(
