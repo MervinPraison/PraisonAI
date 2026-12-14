@@ -180,7 +180,7 @@ uuid = { version = "1", features = ["v4"] }       # Session IDs
 reqwest = { version = "0.12", default-features = false, features = [
     "json", "stream", "charset", "http2", "macos-system-configuration",
     "rustls-tls-native-roots", "rustls-tls-webpki-roots",
-] }                                                # HTTP client (rustls, no OpenSSL; system + bundled CA roots)
+] }                                                # HTTP client (rustls, no OpenSSL; trusts the system store plus the bundled Mozilla roots)
 ```
 
 ---

@@ -186,25 +186,29 @@ pub(crate) fn shared_http_client() -> reqwest::Client {
         once_cell::sync::Lazy::new(|| Mutex::new(HashMap::new()));
 
     let key = tokio::runtime::Handle::try_current().ok().map(|h| h.id());
+    if let Some(c) = CLIENTS.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return c.clone();
+    }
+    // Build outside the lock: loading the root store can take a while.
+    let built = reqwest::Client::new();
     let mut clients = CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
-    client_for(&mut clients, key)
+    client_for(&mut clients, key, built)
 }
 
-/// At most this many runtimes' clients are cached; runtimes that have ended
-/// leave entries behind, so the map is cleared when it fills.
+/// At most this many runtimes' clients are cached. Runtimes that have ended
+/// leave entries behind, so the map is cleared when it fills; live runtimes
+/// then build a new client on their next request (in-flight clones stay valid).
 const MAX_CACHED_CLIENTS: usize = 32;
 
 fn client_for<K: std::hash::Hash + Eq>(
     clients: &mut std::collections::HashMap<K, reqwest::Client>,
     key: K,
+    built: reqwest::Client,
 ) -> reqwest::Client {
     if !clients.contains_key(&key) && clients.len() >= MAX_CACHED_CLIENTS {
         clients.clear();
     }
-    clients
-        .entry(key)
-        .or_insert_with(reqwest::Client::new)
-        .clone()
+    clients.entry(key).or_insert(built).clone()
 }
 
 /// Resolve the API base URL: the explicit value, else `OPENAI_BASE_URL`, else
@@ -824,13 +828,13 @@ mod tests {
     #[test]
     fn one_cached_client_per_runtime_and_bounded() {
         let mut map = std::collections::HashMap::new();
-        client_for(&mut map, 1);
-        client_for(&mut map, 1);
+        client_for(&mut map, 1, reqwest::Client::new());
+        client_for(&mut map, 1, reqwest::Client::new());
         assert_eq!(map.len(), 1);
-        client_for(&mut map, 2);
+        client_for(&mut map, 2, reqwest::Client::new());
         assert_eq!(map.len(), 2);
         for k in 3..=MAX_CACHED_CLIENTS + 1 {
-            client_for(&mut map, k);
+            client_for(&mut map, k, reqwest::Client::new());
         }
         assert!(map.len() <= MAX_CACHED_CLIENTS);
     }
