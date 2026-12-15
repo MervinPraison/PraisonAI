@@ -19,7 +19,7 @@ import json
 import asyncio
 import threading
 from typing import Any, Dict, List, Optional, Union, AsyncIterator, Iterator, Callable, Tuple, NoReturn, TYPE_CHECKING
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from dataclasses import dataclass, fields, is_dataclass
 from types import SimpleNamespace
 from datetime import date, time as datetime_time
@@ -178,6 +178,9 @@ def _media_content_key(model_type: type, serialized: dict) -> str:
     if issubclass(model_type, BaseModel) and model_type.model_config.get("serialize_by_alias"):
         field = model_type.model_fields.get("content")
         if field is not None and field.serialization_alias and field.serialization_alias in serialized:
+            # A model serializer can keep canonical content alongside unrelated alias data.
+            if isinstance(serialized.get("content"), list) and model_type.__pydantic_decorators__.model_serializers:
+                return "content"
             return field.serialization_alias
     return "content"
 
@@ -235,7 +238,9 @@ def _dump_media_model(value: BaseModel) -> Any:
                 )
             return schema
 
-    return MediaResult.__pydantic_serializer__.to_python(value, mode="json")
+    # Match model_dump() on Pydantic versions that predate serialize_by_alias.
+    by_alias = None if "serialize_by_alias" in ConfigDict.__annotations__ else False
+    return MediaResult.__pydantic_serializer__.to_python(value, mode="json", by_alias=by_alias)
 
 
 def _is_binary_image(part):

@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
-from pydantic import BaseModel, Field, field_serializer, model_serializer
+from pydantic import BaseModel, ConfigDict, Field, field_serializer, model_serializer
 
 import praisonaiagents.llm.openai_client as oc
 from praisonaiagents.llm.openai_client import OpenAIClient
@@ -308,8 +308,8 @@ async def test_distinguishes_image_bytes_from_matching_base64_text(monkeypatch, 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('mode', ['sync', 'async', 'stream'])
 @pytest.mark.parametrize('data', ['YWJj', b'abc'])
-@pytest.mark.parametrize('custom', [False, True])
-async def test_media_preserves_content_serialization_alias(monkeypatch, mode, data, custom):
+@pytest.mark.parametrize('render', ['default', 'alias', 'both'])
+async def test_media_preserves_content_serialization_alias(monkeypatch, mode, data, render):
     class Report(BaseModel):
         model_config = {'serialize_by_alias': True}
         content: list = Field(serialization_alias='attachments')
@@ -318,15 +318,20 @@ async def test_media_preserves_content_serialization_alias(monkeypatch, mode, da
     class Rendered(Report):
         @model_serializer
         def render(self):
+            if render == 'both':
+                return {'attachments': ['another attachment'], 'content': self.content, 'status': 'ok'}
             return {'attachments': self.content, 'status': self.status}
 
     note = {'finding': 'warning'}
-    report = (Rendered if custom else Report)(
+    report = (Rendered if render != 'default' else Report)(
         content=[{'type': 'image', 'data': data}, note], status='ok',
     )
-    messages = await assert_tool_result(
-        monkeypatch, mode, report, json.dumps({'status': 'ok', 'attachments': [note]}),
-    )
+    if render == 'both':
+        expected = {'attachments': ['another attachment'], 'status': 'ok', 'content': [note]}
+    else:
+        key = 'attachments' if render == 'alias' or 'serialize_by_alias' in ConfigDict.__annotations__ else 'content'
+        expected = {'status': 'ok', key: [note]}
+    messages = await assert_tool_result(monkeypatch, mode, report, json.dumps(expected))
     images = [p['image_url']['url'] for m in messages if isinstance(m['content'], list)
               for p in m['content'] if p['type'] == 'image_url']
     assert images == ['data:image/png;base64,YWJj']
