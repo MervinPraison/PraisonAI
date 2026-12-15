@@ -172,6 +172,7 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             **kwargs: Additional arguments for forward compatibility
         """
         # B9: Store extra kwargs for forward compatibility
+        self._configure_session_bridge(kwargs)
         self._extra_kwargs = kwargs
         self._token = token
         self._app_token = app_token
@@ -521,6 +522,10 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             adapter=self
         )
         
+        if self._session_bridge is not None:
+            from ..bridge.sources import slack_middleware
+            self._app.middleware(slack_middleware(self, self._session_bridge))
+
         @self._app.event("message")
         async def handle_message(event, say):
             _subtype = event.get("subtype")

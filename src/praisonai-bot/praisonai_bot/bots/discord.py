@@ -104,6 +104,7 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             **kwargs: Additional arguments for forward compatibility
         """
         # B9: Store extra kwargs for forward compatibility
+        self._configure_session_bridge(kwargs)
         self._extra_kwargs = kwargs
         self._token = token
         self._agent = agent
@@ -308,6 +309,10 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             # Add channel type for pairing system
             bot_message._channel_type = "discord"
             
+            if self._session_bridge is not None:
+                from ..bridge.sources import intercept
+                if await intercept(self, bot_message, workspace=str(getattr(message.guild, "id", ""))):
+                    return
             if self.fire_message_received(bot_message).get("drop"):
                 logger.debug("Message dropped by MESSAGE_RECEIVED hook")
                 return

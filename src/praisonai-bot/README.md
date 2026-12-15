@@ -15,6 +15,110 @@ the bot applies pair-based loop protection. A positive
 `bot_loop_protection.max_hops` also caps consecutive bot turns per conversation
 when the installed core supports that budget.
 
+### Session Bridge
+
+Deliver selected human updates to an existing coding session. The gateway owns
+the Slack connection. A separate worker handles model turns, retries and
+receipts. Leave the feature unconfigured to keep existing bot behaviour.
+
+From a monorepo checkout with this feature, install the matching packages.
+
+```bash
+python -m pip install ./src/praisonai-agents './src/praisonai-bot[gateway]' ./src/praisonai-code slack-bolt
+```
+
+Merge the following under the **existing** Slack adapter in gateway YAML.
+Replace the sample IDs and workspace slug. Use a unique channel, explicit
+authors, a fixed session ID and a private directory shared by the gateway and
+worker. Subscribe the Slack app to `message.channels` or `message.groups`
+as appropriate, invite it to the channel and use only one Socket Mode receiver.
+
+```yaml
+channels:
+  slack:
+    platform: slack
+    token: ${SLACK_BOT_TOKEN}
+    app_token: ${SLACK_APP_TOKEN}
+    allowed_channels: ["CTEAM"]
+    allowed_users: ["UALICE"]
+    allow_shell: false
+    session_bridge:
+      workspace: TWORK
+      channel: CTEAM
+      authors: ["UALICE"]
+      slug: example
+      session_id: ${CODEX_THREAD_ID}
+      mode: notify
+      include_text: false
+      include_threads: true
+      batch_size: 5
+      daily_limit: 20
+      # keywords: ["blocked", "review"]
+      # socket: /absolute/path/to/the/owning/app-server.sock
+```
+
+The Slack route consumes messages and mentions in the selected channel before
+commands or agent dispatch. Other channels keep their normal handlers.
+Human file shares produce attachment metadata. Files, edits and bot posts are
+never forwarded. Channel and user policy still apply. Pairing challenges are
+not sent on this route. Use explicit author IDs. The default notification
+includes source identifiers, an observation time and a permalink.
+
+```bash
+praisonai-bot gateway bridge -c gateway.yaml status
+praisonai-bot gateway bridge -c gateway.yaml pending
+```
+
+Choose one delivery path.
+
+* **Host handoff** requires no socket. An authorized desktop host runs
+  `claim --session "$CODEX_THREAD_ID"` under the command prefix above,
+  delivers the returned prompt to that exact session using its native
+  interface, verifies the batch ID in the conversation and then calls
+  `confirm BATCH_ID TURN_ID`. A claim reserves a batch and never sends it.
+  The CLI cannot wake an arbitrary desktop app on its own.
+* **Codex worker** requires a trusted, owner-controlled Unix socket on macOS
+  or Linux with the target already loaded in that server. Add the socket to
+  the route before intake. Run `praisonai-bot gateway bridge -c gateway.yaml test`
+  and then `praisonai-bot gateway bridge -c gateway.yaml start`. The worker
+  checks idle state before and after attachment. It never spawns a server,
+  chooses the latest session, or steers an active turn. A standalone server
+  reading the same history cannot establish desktop ownership. Use
+  `start --once` for a single delivery or reconciliation step.
+
+For response drafting set `mode: draft` and explicitly set `include_text: true`.
+This opts into storing up to 2,000 characters after inbound hooks and
+sharing them with the destination model. Treat content as untrusted, use
+a dedicated restricted session with external tools disabled and avoid secrets.
+A read-only sandbox alone cannot constrain every connected service. Review the
+draft, save the exact approved text privately and run
+`praisonai-bot gateway bridge -c gateway.yaml approve MESSAGE_TS --reply-file reply.txt`.
+The CLI requires a human terminal confirmation and only replies to the
+original Slack thread. A failed send with an uncertain outcome requires
+inspection. There is no automatic Slack reply.
+
+The SDK accepts the same route as `SessionBridge(source="slack", **options)`.
+Pass the instance as `session_bridge` to `SlackBot`. For a different destination,
+supply a matching provider and session ID and call `await bridge.step(destination)`
+with a `SessionDestinationProtocol` implementation. Discord and Telegram
+support normalized inbound messages using quoted string IDs. Set workspace to
+the Discord guild ID or the Telegram chat ID. Dedicated platform command
+handlers remain separate. The unified CLI also exposes `praisonai gateway bridge`.
+
+The private outbox is under `PRAISONAI_HOME/session-bridge` by default.
+Scope or socket changes isolate old pending messages. Drain old routes before
+changing them. The rolling 24-hour limit counts batches per destination,
+including manual claims. It limits turns, not dollars. A known turn is checked
+again after reconnect. A delivery without a returned turn ID stays uncertain
+and blocks further claims at that destination until verified. Never confirm
+a missing turn. After manual inspection, run `dismiss BATCH_ID` to close a lost claim as failed without replaying it. Bodies are cleared from active rows on submission or
+confirmation. Old pending rows expire after seven days during maintenance.
+Protect the SQLite directory and backups since data is not encrypted by the SDK.
+
+For the offline App Server integration test, install the Codex CLI and run
+`PRAISONAI_CODEX_E2E=1 python -m pytest src/praisonai-bot/tests/integration/gateway/test_session_bridge_app_server.py`
+from the repository root. This uses a temporary Codex home and loopback model.
+
 ### Give each room member its own bot
 
 By default a room answers with one combined `**speaker**: text` message. Map

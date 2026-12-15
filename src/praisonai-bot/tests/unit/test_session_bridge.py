@@ -1,0 +1,422 @@
+import asyncio
+from types import SimpleNamespace
+
+import pytest
+from praisonai_bot import SessionBridge
+from praisonai_bot.bots.slack import SlackBot
+from praisonai_bot.bridge.sources import slack_middleware
+from praisonaiagents.bots import BotConfig
+
+
+@pytest.fixture
+def route(tmp_path):
+    return {
+        "source": "slack",
+        "workspace": "TWORK",
+        "channel": "CTEAM",
+        "authors": ["UALICE"],
+        "slug": "example",
+        "session_id": "desktop",
+        "directory": str(tmp_path / "private"),
+    }
+
+
+def event(**changes):
+    return {
+        "team_id": "TWORK",
+        "type": "event_callback",
+        "event": {
+            "type": "message",
+            "user": "UALICE",
+            "channel": "CTEAM",
+            "ts": "1700000000.000001",
+            "text": "private raw content",
+            **changes,
+        },
+    }
+
+
+def listener(bridge, decision=None, **config):
+    pytest.importorskip("slack_bolt")
+    bot = SlackBot(
+        "example",
+        session_bridge=bridge,
+        config=BotConfig(token="example", **{"allowed_users": ["UALICE"], **config}),
+    )
+    bot.fire_message_received = lambda _: decision or {}
+    return slack_middleware(bot, bot._session_bridge)
+
+
+async def dispatch(middleware, body):
+    async def next_handler():
+        return SimpleNamespace(status=299)
+
+    return (await middleware(body=body, next=next_handler)).status
+
+
+async def test_slack_exclusive_retry_and_privacy(route):
+    bridge = SessionBridge(**route)
+    handle = listener(bridge)
+    assert await dispatch(handle, event(channel="COTHER")) == 299
+    for changes in (
+        {"user": "UBOB"},
+        {"user": "B123"},
+        {"app_id": "A123"},
+        {"bot_id": "B123"},
+        {"subtype": "message_changed"},
+        {"type": "app_mention"},
+        {"subtype": "message_deleted"},
+        {"ts": "broken"},
+    ):
+        assert await dispatch(handle, event(**changes)) == 200
+    await dispatch(handle, {**event(), "team_id": "TOTHER"})
+    await dispatch(listener(bridge, allowed_users=[]), event())
+    await dispatch(listener(bridge, allowed_channels=["COTHER"]), event())
+    await dispatch(listener(bridge, {"drop": True}), event())
+    assert bridge.status() == {}
+    for _ in range(2):
+        assert (
+            await dispatch(
+                handle,
+                event(
+                    subtype="file_share", text="", files=[{"url_private": "private"}]
+                ),
+            )
+            == 200
+        )
+    assert bridge.status() == {"pending": 1}
+    assert SessionBridge(**{**route, "session_id": "other"}).claim() is None
+    assert SessionBridge(**{**route, "channel": "COTHER"}).claim() is None
+    assert SessionBridge(**{**route, "authors": ["UBOB"]}).claim() is None
+    claim = bridge.claim()
+    assert "https://example.slack.com/archives/CTEAM/p1700000000000001" in claim.prompt
+    assert "private" not in claim.prompt and "attachment" in claim.prompt
+    assert not bridge.claim()
+    assert not bridge.confirm("other", "turn")
+    assert bridge.confirm(claim.id, "turn")
+    assert bridge.status() == {"sent": 1}
+
+
+class Destination:
+    session_id = "desktop"
+    provider = "codex"
+    available = False
+
+    def __init__(self):
+        self.prompts = []
+
+    result = "inProgress"
+
+    async def ready(self):
+        return self.available
+
+    async def submit(self, prompt):
+        self.prompts.append(prompt)
+        return "turn123"
+
+    async def outcome(self, turn_id):
+        assert turn_id == "turn123"
+        return self.result
+
+
+async def test_recovery_and_budget(route):
+    route.update(mode="draft", include_text=True, batch_size=2, daily_limit=1)
+    bridge = SessionBridge(**route)
+    handler = listener(bridge, {"content": "redacted"})
+    for index in range(3):
+        await dispatch(handler, event(ts=f"170000000{index}.000001"))
+    assert "redacted" not in str(bridge.pending())
+    dest = Destination()
+    dest.prompts = []
+    assert await bridge.step(dest) == "busy"
+    dest.available = True
+    assert await bridge.step(dest) == "submitted"
+    assert bridge.status() == {"submitted": 2, "pending": 1}
+    [prompt] = dest.prompts
+    assert prompt.count("redacted") == 2 and "private raw" not in prompt
+    restarted = SessionBridge(**route)
+    assert await restarted.step(dest) == "inProgress"
+    dest.result = "completed"
+    assert await restarted.step(dest) == "sent"
+    assert await restarted.step(dest) == "limited"
+    assert len(dest.prompts) == 1
+    assert restarted.status() == {"sent": 2, "pending": 1}
+
+
+async def test_ambiguous_never_replays(route):
+    bridge = SessionBridge(**route)
+    await dispatch(listener(bridge), event())
+    dest = Destination()
+    dest.available = True
+
+    async def lost(prompt):
+        raise ConnectionError
+
+    dest.submit = lost
+    with pytest.raises(ConnectionError):
+        await bridge.step(dest)
+    assert await SessionBridge(**route).step(dest) == "uncertain"
+    assert bridge.status() == {"uncertain": 1}
+    dest.session_id = "other"
+    with pytest.raises(ValueError):
+        await bridge.step(dest)
+
+
+async def test_atomic_claim(route):
+    bridge = SessionBridge(**route)
+    await dispatch(listener(bridge), event())
+    claimed = await asyncio.gather(
+        *(asyncio.to_thread(SessionBridge(**route).claim) for _ in range(5))
+    )
+    assert sum(bool(c) for c in claimed) == 1
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"mode": "auto"},
+        {"include_text": "false"},
+        {"mode": "draft"},
+        {"authors": []},
+        {"authors": "UALICE"},
+        {"daily_limit": 0},
+        {"channel": "DSECRET"},
+        {"slug": "bad/domain"},
+        {"session_id": "${MISSING}"},
+    ],
+)
+def test_invalid_routes_fail_closed(route, overrides):
+    with pytest.raises(ValueError):
+        SessionBridge(**{**route, **overrides})
+
+
+async def test_review_required_and_thread_locked(route):
+    from unittest.mock import AsyncMock
+
+    bridge = SessionBridge(**route, mode="draft", include_text=True)
+    await dispatch(listener(bridge), event(thread_ts="1700000000.000000"))
+    claim = bridge.claim()
+    assert bridge.confirm(claim.id, "turn1")
+    client = AsyncMock()
+    client.auth_test.return_value = {"team_id": "TOTHER"}
+    mid = "1700000000.000001"
+    with pytest.raises(ValueError):
+        await bridge.approve(mid, "reviewed", client=client)
+    with pytest.raises(ValueError):
+        await bridge.approve(mid, "reviewed", client=client, confirmed=True)
+    client.auth_test.return_value = {"team_id": "TWORK"}
+    client.chat_postMessage.return_value = {
+        "channel": "CTEAM",
+        "ts": "1700000002.000001",
+    }
+    with pytest.raises(ValueError):
+        await bridge.approve(
+            "1700000099.000001", "reviewed", client=client, confirmed=True
+        )
+    client.chat_postMessage.assert_not_awaited()
+    await bridge.approve(mid, "reviewed", client=client, confirmed=True)
+    with pytest.raises(ValueError):
+        await bridge.approve(mid, "reviewed", client=client, confirmed=True)
+    client.chat_postMessage.assert_awaited_once()
+    sent = client.chat_postMessage.call_args.kwargs
+    assert sent["thread_ts"] == "1700000000.000000"
+    assert sent["channel"] == "CTEAM" and sent["text"] == "reviewed"
+
+
+async def test_bolt_failure_is_not_acknowledged(route, monkeypatch):
+    bridge = SessionBridge(**route)
+
+    async def broken(*args, **kwargs):
+        raise OSError("storage unavailable")
+
+    monkeypatch.setattr(bridge._queue, "enqueue", broken)
+    assert await dispatch(listener(bridge), event()) == 503
+
+
+@pytest.mark.parametrize(
+    "source,workspace,channel", [("discord", "11", "22"), ("telegram", "-11", "-11")]
+)
+async def test_normalized_sources(source, workspace, channel, tmp_path):
+    from praisonai_bot.bridge.sources import intercept
+    from praisonaiagents.bots import BotChannel, BotMessage, BotUser
+
+    bridge = SessionBridge(
+        source=source,
+        workspace=workspace,
+        channel=channel,
+        authors=["23"],
+        session_id="test",
+        directory=str(tmp_path / "private"),
+        include_threads=False,
+        keywords=["issue"],
+    )
+    bot = SimpleNamespace(
+        _session_bridge=bridge,
+        config=BotConfig(token="test", allowed_users=["23"]),
+        fire_message_received=lambda message: {},
+    )
+    msg = BotMessage(
+        message_id="101",
+        sender=BotUser(user_id="23"),
+        channel=BotChannel(channel_id=channel),
+        content="routine",
+    )
+    assert await intercept(bot, msg, workspace=workspace)
+    assert bridge.status() == {}
+    msg.content = "Issue found"
+    msg.thread_id = "100"
+    await intercept(bot, msg, workspace=workspace)
+    assert bridge.status() == {}
+    msg.thread_id = None
+    await intercept(bot, msg, workspace=workspace)
+    assert bridge.status() == {"pending": 1}
+
+
+async def test_gateway_yaml_and_cli(tmp_path, route):
+    pytest.importorskip("slack_bolt")
+    import json
+
+    import yaml
+    from praisonai_bot.cli.commands.gateway import app
+    from praisonai_bot.gateway.server import WebSocketGateway
+    from typer.testing import CliRunner
+
+    route.pop("source")
+    cfg = {
+        "platform": "slack",
+        "token": "sample",
+        "allowed_users": ["UALICE"],
+        "session_bridge": route,
+    }
+    path = tmp_path / "gateway.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {"agents": {"default": {"name": "agent"}}, "channels": {"slack": cfg}}
+        )
+    )
+    gateway = WebSocketGateway(host="127.0.0.1", port=8888)
+    channel = gateway.load_gateway_config(str(path))["channels"]["slack"]
+    bot = gateway._build_channel_adapter(
+        "slack",
+        "sample",
+        None,
+        BotConfig(token="sample", allowed_users=["UALICE"]),
+        channel,
+    )
+    assert isinstance(bot._session_bridge, SessionBridge)
+    await dispatch(slack_middleware(bot, bot._session_bridge), event())
+    runner = CliRunner()
+
+    def run(*args):
+        return runner.invoke(app, ["bridge", "-c", str(path), *args])
+
+    assert run("claim", "--session", "wrong").exit_code != 0
+    assert json.loads(run("status").stdout)["counts"] == {"pending": 1}
+    assert len(json.loads(run("pending").stdout)) == 1
+    batch = json.loads(run("claim", "--session", "desktop").stdout)
+    assert batch["session_id"] == "desktop"
+    assert run("confirm", batch["id"], "host-turn").exit_code == 0
+    assert json.loads(run("status").stdout)["counts"] == {"sent": 1}
+
+
+async def test_real_bolt_socket_dispatch_without_network(route, monkeypatch):
+    pytest.importorskip("slack_bolt")
+    import logging
+    from unittest.mock import AsyncMock
+
+    from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
+    from slack_sdk.socket_mode.request import SocketModeRequest
+    from slack_sdk.web.async_client import AsyncWebClient
+
+    bridge = SessionBridge(**route)
+    bot = SlackBot(
+        "xoxb-example",
+        app_token="xapp-example",
+        session_bridge=bridge,
+        config=BotConfig(token="example", allowed_users=["UALICE"]),
+    )
+    auth = {
+        "ok": True,
+        "team_id": "TWORK",
+        "user": "demo",
+        "user_id": "UBOT",
+        "bot_id": "BBOT",
+        "url": "https://example.slack.com/",
+    }
+    from slack_sdk.web.async_slack_response import AsyncSlackResponse
+
+    response = AsyncSlackResponse(
+        client=None,
+        http_verb="POST",
+        api_url="https://example.invalid",
+        req_args={},
+        data=auth,
+        headers={},
+        status_code=200,
+    )
+    monkeypatch.setattr(AsyncWebClient, "auth_test", AsyncMock(return_value=response))
+
+    async def replay(handler):
+        async def ack(response):
+            assert bridge.status() == {"pending": 1}
+
+        socket = SimpleNamespace(
+            send_socket_mode_response=AsyncMock(side_effect=ack),
+            logger=logging.getLogger("bridge"),
+        )
+        for i in range(2):
+            await handler.handle(
+                socket,
+                SocketModeRequest(
+                    type="events_api",
+                    envelope_id=str(i),
+                    payload=event(subtype="file_share", files=[{"name": "example"}]),
+                ),
+            )
+        assert socket.send_socket_mode_response.await_count == 2
+        await handler.close_async()
+
+    monkeypatch.setattr(AsyncSocketModeHandler, "start_async", replay)
+    await bot.start()
+    await bot.stop()
+
+
+@pytest.mark.network
+async def test_optional_agent_drafts_synthetic_update(route):
+    """Only synthetic text is shared. No Slack client or messaging tool is attached."""
+    import os
+
+    if os.environ.get("PRAISONAI_AGENTIC_TEST") != "1" or not os.getenv(
+        "OPENAI_API_KEY"
+    ):
+        pytest.skip("Opt in to the live drafting test")
+    from praisonaiagents import Agent
+
+    bridge = SessionBridge(**route, mode="draft", include_text=True)
+    await dispatch(listener(bridge), event(text="Build ORCHID-17 passed on Linux."))
+    batch = bridge.claim()
+    agent = Agent(
+        name="Reviewer",
+        instructions="Draft a single short reply mentioning the exact build ID. Never claim to have sent it.",
+        llm="gpt-4o-mini",
+        tools=[],
+    )
+    draft = await asyncio.to_thread(agent.start, batch.prompt)
+    assert "ORCHID-17" in str(draft)
+    assert bridge.status() == {"uncertain": 1}  # drafting never confirms or sends
+
+
+async def test_manual_dismiss_preserves_deduplication(route):
+    from praisonaiagents.gateway import SessionDestinationProtocol
+
+    assert isinstance(Destination(), SessionDestinationProtocol)
+    bridge = SessionBridge(**route)
+    handler = listener(bridge)
+    await dispatch(handler, event())
+    batch = bridge.claim()
+    with pytest.raises(ValueError):
+        bridge.dismiss(batch.id)
+    assert bridge.dismiss(batch.id, confirmed=True)
+    await dispatch(handler, event())
+    assert bridge.status() == {"failed": 1}
+    assert not bridge.claim()
