@@ -343,15 +343,13 @@ def knowledge_list(
     # Check for knowledge directories
     from praisonai_code.cli.configuration.paths import (
         LEGACY_PROJECT_DATA_DIRNAME,
-        _canonical_project_dirname,
+        PROJECT_DATA_DIRNAME,
     )
-    _canon = _canonical_project_dirname()
     knowledge_dirs = [
-        f"./{_canon}/knowledge",
+        f"./{PROJECT_DATA_DIRNAME}/knowledge",
         f"./{LEGACY_PROJECT_DATA_DIRNAME}/knowledge",
-        f"./{_canon}/rag",
+        f"./{PROJECT_DATA_DIRNAME}/rag",
         f"./{LEGACY_PROJECT_DATA_DIRNAME}/rag",
-        f"./{_canon}",
         f"./{LEGACY_PROJECT_DATA_DIRNAME}",
     ]
     collections = set()

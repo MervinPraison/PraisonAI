@@ -87,7 +87,7 @@ def rag_index(
             
             # Build config - use unified knowledge path
             knowledge_config = {
-"vector_store": _chroma_store_config(collection),
+                "vector_store": _chroma_store_config(collection),
                 # --chunking and --chunk-size were declared, shown in this
                 # command's own example, and never read: knowledge_config
                 # carried only vector_store, so Knowledge used its defaults
@@ -213,7 +213,7 @@ def rag_query(
             
             # Build config - use unified knowledge path
             knowledge_config = {
-"vector_store": _chroma_store_config(collection)
+                "vector_store": _chroma_store_config(collection),
             }
             
             # Add hybrid retrieval config if enabled
