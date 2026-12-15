@@ -165,14 +165,27 @@ class SessionOutbox(OutboundQueue):
                 (receipt, self.route, message),
             )
 
-    def transition(self, batch: str, state: str, turn: str) -> bool:
+    def dismiss(self, batch: str, turn: str | None) -> bool:
+        # Require the operator to name a known remote turn. A stale operation
+        # must not dismiss a batch that advanced while the prompt was open.
+        return self.transition(
+            batch,
+            "failed",
+            turn or "operator-dismissed",
+            expected="submitted" if turn else "uncertain",
+        )
+
+    def transition(
+        self, batch: str, state: str, turn: str, *, expected: str | None = None
+    ) -> bool:
         if not isinstance(turn, str) or not turn.strip():
             raise ValueError("Missing delivery receipt")
         with self.transaction() as db:
             saved = db.execute(
                 "UPDATE batches SET state=?,turn=? WHERE id=? AND route=? AND "
+                "(? IS NULL OR state=?) AND "
                 "(state='uncertain' OR (state='submitted' AND turn=? AND ?!='submitted'))",
-                (state, turn, batch, self.route, turn, state),
+                (state, turn, batch, self.route, expected, expected, turn, state),
             )
             if not saved.rowcount:
                 return False

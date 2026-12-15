@@ -420,3 +420,161 @@ async def test_manual_dismiss_preserves_deduplication(route):
     await dispatch(handler, event())
     assert bridge.status() == {"failed": 1}
     assert not bridge.claim()
+
+
+async def test_explicit_access_restrictions_win_over_open_default(route):
+    bridge = SessionBridge(**route)
+    await dispatch(
+        listener(bridge, allowed_users=["UOTHER"], unknown_user_policy="allow"), event()
+    )
+    assert bridge.status() == {}
+
+
+async def test_dismiss_unrecoverable_submitted_turn(route):
+    bridge = SessionBridge(**route)
+    handle = listener(bridge)
+    await dispatch(handle, event())
+    dest = Destination()
+    dest.available = True
+    assert await bridge.step(dest) == "submitted"
+    dest.result = "unknown"
+    assert await bridge.step(dest) == "unknown"
+    receipt = bridge.receipt()
+    assert not bridge.dismiss(receipt["id"], confirmed=True)
+    assert not bridge.dismiss(receipt["id"], confirmed=True, turn="wrong")
+    assert bridge.dismiss(receipt["id"], confirmed=True, turn=receipt["turn"])
+    await dispatch(handle, event(ts="1700000001.000001"))
+    assert bridge.claim() is not None
+    assert len(dest.prompts) == 1
+
+
+async def test_worker_pauses_without_reconnecting_on_unacknowledged_claim(
+    route, monkeypatch
+):
+    bridge = SessionBridge(**route, socket="/tmp/example.sock")
+    await dispatch(listener(bridge), event())
+    assert bridge.claim()
+
+    def unexpected_connect(self):
+        pytest.fail("Unacknowledged submissions require operator inspection")
+
+    monkeypatch.setattr(SessionBridge, "connect", unexpected_connect)
+    assert [state async for state in bridge.run(once=True)] == ["uncertain"]
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [
+        {"enabled": False},
+        {"allowed_users": ["UOTHER"]},
+        {"allowed_channels": ["COTHER"]},
+    ],
+)
+async def test_cli_checks_current_channel_policy(route, tmp_path, policy):
+    import yaml
+    from praisonai_bot.cli.commands.gateway import app
+    from typer.testing import CliRunner
+
+    bridge = SessionBridge(**route)
+    await dispatch(listener(bridge), event())
+    route.pop("source")
+    cfg = {
+        "platform": "slack",
+        "token": "local",
+        "allowed_users": ["UALICE"],
+        "session_bridge": route,
+        **policy,
+    }
+    path = tmp_path / "review.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {"agents": {"default": {"name": "agent"}}, "channels": {"slack": cfg}}
+        )
+    )
+    result = CliRunner().invoke(
+        app, ["bridge", "-c", str(path), "claim", "--session", "desktop"]
+    )
+    assert result.exit_code != 0
+    assert bridge.status() == {"pending": 1}
+
+
+async def test_worker_no_longer_owns_claim_after_operator_resolution(route):
+    bridge = SessionBridge(**route)
+    await dispatch(listener(bridge), event())
+    dest = Destination()
+    dest.available = True
+    assert await bridge.step(dest) == "submitted"
+
+    async def observed(turn):
+        receipt = bridge.receipt()
+        assert bridge.confirm(receipt["id"], turn)
+        return "failed"
+
+    dest.outcome = observed
+    assert await bridge.step(dest) == "resolved"
+    assert bridge.status() == {"sent": 1}
+
+
+def test_worker_stops_when_access_policy_changes(route, tmp_path, monkeypatch):
+    import yaml
+    from praisonai_bot.cli.commands.gateway import app
+    from typer.testing import CliRunner
+
+    path = tmp_path / "worker.yaml"
+    route.pop("source")
+    cfg = {
+        "platform": "slack",
+        "token": "sample",
+        "allowed_users": ["UALICE"],
+        "session_bridge": route,
+    }
+    route["socket"] = "/tmp/example.sock"
+    path.write_text(
+        yaml.safe_dump(
+            {"agents": {"default": {"name": "agent"}}, "channels": {"slack": cfg}}
+        )
+    )
+
+    async def change_policy(_interval):
+        if path.read_text() == "channels: {}":
+            pytest.fail("Worker continued after a policy edit")
+        path.write_text("channels: {}")
+
+    monkeypatch.setattr(asyncio, "sleep", change_policy)
+    result = CliRunner().invoke(app, ["bridge", "-c", str(path), "start"])
+    assert result.exit_code != 0
+    assert "configuration changed" in result.output.lower()
+
+
+async def test_worker_survives_a_transient_storage_lock(route, monkeypatch):
+    import sqlite3
+
+    bridge = SessionBridge(**route, socket="/tmp/test.sock")
+
+    def locked(self):
+        raise sqlite3.OperationalError("locked")
+
+    monkeypatch.setattr(SessionBridge, "receipt", locked)
+    assert [v async for v in bridge.run(once=True)] == ["unavailable"]
+
+
+async def test_permission_change_while_waiting_for_destination(route):
+    bridge = SessionBridge(**route)
+    await dispatch(listener(bridge), event())
+    dest = Destination()
+    permitted = True
+
+    async def ready():
+        nonlocal permitted
+        permitted = False
+        return True
+
+    def check():
+        if not permitted:
+            raise ValueError("route disabled")
+
+    dest.ready = ready
+    with pytest.raises(ValueError, match="route disabled"):
+        await bridge.step(dest, check_policy=check)
+    assert bridge.status() == {"pending": 1}
+    assert not dest.prompts

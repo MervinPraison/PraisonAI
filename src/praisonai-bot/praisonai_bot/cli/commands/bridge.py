@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import sys
 from dataclasses import asdict
@@ -24,13 +25,30 @@ def configure(
     channel: str = typer.Option("slack", "--channel"),
 ):
     """Select a named channel from gateway.yaml."""
-    from praisonai_bot.bridge.sources import from_config
+    from praisonai_bot.bridge.sources import gateway_route
     from praisonai_bot.gateway.server import WebSocketGateway
 
     try:
+        path = Path(config)
+        digest = hashlib.sha256(path.read_bytes()).digest()
+
+        def check_policy():
+            try:
+                if hashlib.sha256(path.read_bytes()).digest() == digest:
+                    return
+            except OSError as exc:
+                raise typer.BadParameter(
+                    "Cannot recheck gateway configuration"
+                ) from exc
+            raise typer.BadParameter(
+                "Gateway configuration changed. Restart the bridge worker."
+            )
+
         cfg = WebSocketGateway.load_gateway_config(config)["channels"][channel]
+        ctx.meta["check_policy"] = check_policy
         ctx.meta["channel"] = cfg
-        ctx.obj = from_config(cfg.get("platform") or channel, cfg["session_bridge"])
+        ctx.obj = gateway_route(channel, cfg)
+        check_policy()
     except (KeyError, TypeError, ValueError, OSError) as exc:
         raise typer.BadParameter(
             f"Check channel and bridge configuration ({type(exc).__name__})"
@@ -67,13 +85,13 @@ def confirm(ctx: typer.Context, batch: str, turn: str):
 
 
 @app.command()
-def dismiss(ctx: typer.Context, batch: str):
+def dismiss(ctx: typer.Context, batch: str, turn: str = typer.Option("", "--turn")):
     """After manual investigation, close a lost claim without replaying it."""
     if not sys.stdin.isatty() or not typer.confirm(
         "Close this unacknowledged batch as failed without resending?"
     ):
         raise typer.Abort()
-    if not ctx.obj.dismiss(batch, confirmed=True):
+    if not ctx.obj.dismiss(batch, confirmed=True, turn=turn or None):
         raise typer.BadParameter("No matching unacknowledged batch")
     typer.echo("failed")
 
@@ -101,7 +119,9 @@ def start(
     """Run the delivery worker. The existing gateway owns ingestion."""
 
     async def worker():
-        async for result in ctx.obj.run(interval=interval, once=once):
+        async for result in ctx.obj.run(
+            interval=interval, once=once, check_policy=ctx.meta["check_policy"]
+        ):
             typer.echo(result)
             if result in {"uncertain", "failed", "unknown", "unavailable"} and once:
                 raise typer.Exit(1)
@@ -137,6 +157,7 @@ def approve(
         or not typer.confirm("Send this exact Slack thread reply?")
     ):
         raise typer.Abort()
+    ctx.meta["check_policy"]()
     client = AsyncWebClient(token=ctx.meta["channel"]["token"], retry_handlers=[])
     typer.echo(
         asyncio.run(bridge.approve(message, text, client=client, confirmed=True))

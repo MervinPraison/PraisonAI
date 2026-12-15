@@ -18,6 +18,37 @@ def from_config(source, value):
     return value
 
 
+def permitted(config, channel: str, user: str) -> bool:
+    """An open default never widens an explicit bridge allowlist."""
+    return config.is_channel_allowed(channel) and (
+        config.is_explicitly_allowed(user)
+        or (not config.allowed_users and config.unknown_user_policy == "allow")
+    )
+
+
+def gateway_route(name: str, cfg: dict) -> SessionBridge:
+    """Recheck current permissions before a worker can access an old queue."""
+    from praisonaiagents.bots import BotConfig
+
+    def ids(key):
+        value = cfg.get(key) or []
+        if isinstance(value, str):
+            return [v.strip() for v in value.split(",") if v.strip()]
+        return list(value)
+
+    if cfg.get("enabled", True) is not True:
+        raise ValueError("Disabled bridge channel")
+    config = BotConfig(
+        allowed_channels=ids("allowed_channels"),
+        allowed_users=ids("allowed_users"),
+        unknown_user_policy=cfg.get("unknown_user_policy") or "deny",
+    )
+    bridge = from_config(cfg.get("platform") or name, cfg["session_bridge"])
+    if not all(permitted(config, bridge.channel, user) for user in bridge.authors):
+        raise ValueError("Bridge route conflicts with the channel access policy")
+    return bridge
+
+
 async def intercept(bot, message, *, workspace, attachment=False):
     """Consume the entire bound channel, including filtered messages, before agent dispatch."""
     bridge = bot._session_bridge
@@ -27,11 +58,7 @@ async def intercept(bot, message, *, workspace, attachment=False):
     if (
         workspace == bridge.workspace
         and user in bridge.authors
-        and bot.config.is_channel_allowed(bridge.channel)
-        and (
-            bot.config.is_explicitly_allowed(user)
-            or bot.config.unknown_user_policy == "allow"
-        )
+        and permitted(bot.config, bridge.channel, user)
     ):
         decision = bot.fire_message_received(message)
         if not decision.get("drop"):

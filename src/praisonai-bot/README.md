@@ -111,7 +111,13 @@ changing them. The rolling 24-hour limit counts batches per destination,
 including manual claims. It limits turns, not dollars. A known turn is checked
 again after reconnect. A delivery without a returned turn ID stays uncertain
 and blocks further claims at that destination until verified. Never confirm
-a missing turn. After manual inspection, run `dismiss BATCH_ID` to close a lost claim as failed without replaying it. Bodies are cleared from active rows on submission or
+a missing turn. After manual inspection, run `dismiss BATCH_ID` to close a lost
+claim as failed without replaying it. For a known turn that can no longer be
+looked up, also supply `--turn TURN_ID` from `status`. A worker stops when its
+configuration file changes. Restart it after reviewing permissions and changes
+to credentials or environment variables. The CLI rejects routes that conflict
+with the channel or user allowlist.
+Bodies are cleared from active rows on submission or
 confirmation. Old pending rows expire after seven days during maintenance.
 Protect the SQLite directory and backups since data is not encrypted by the SDK.
 
