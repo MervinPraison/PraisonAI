@@ -432,25 +432,26 @@ class ScheduledAgentExecutor:
         return None
 
     def _session_is_idle(self, job: "ScheduleJob") -> bool:
-        """Apply the core idle-only rule; fail open when it cannot be evaluated."""
-        if self._session_activity is None or not getattr(job, "idle_only", False):
+        """Apply the core idle-only rule, requiring evidence for explicit targets."""
+        if not getattr(job, "idle_only", False):
             return True
+        bound = getattr(job, "session_target", None) == "main" and bool(getattr(job, "session_id", None))
         try:
             from praisonaiagents.scheduler.due import is_session_idle
         except ImportError:
             logger.warning(
                 "Job '%s' sets idle_only but praisonaiagents is too old to "
-                "enforce it; running anyway", job.id,
+                "enforce it", job.id,
             )
-            return True
+            return not bound
         try:
             return is_session_idle(job, self._session_activity)
         except Exception as e:
             logger.warning(
-                "Session activity probe failed for job '%s': %s; running anyway",
+                "Session activity probe failed for job '%s': %s",
                 job.id, e,
             )
-            return True
+            return not bound
 
     async def _run_pinned(
         self, job: "ScheduleJob", agent: Any, message: str, started: float,

@@ -93,4 +93,5 @@ schedules:
 Schedules default to an isolated turn. For an existing main-session job,
 `deliver.session_id` remains the fallback when the agent supports selecting
 a session and the job has no explicit session ID. Use `idle_only: true` for
-sessions whose activity can be observed by the gateway.
+sessions whose activity can be observed by the gateway. An explicitly bound
+schedule skips the slot when the gateway cannot verify inactivity.

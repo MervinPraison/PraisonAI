@@ -396,15 +396,15 @@ class TestScheduleManageTools:
         assert store.get_by_name("reminder").delete_after_run is True
 
     @pytest.mark.parametrize("schedule, once", [("in 20 minutes", True), ("*/30m", False)])
-    def test_silent_job_records_session_after_reopen(self, tmp_path, schedule, once):
+    def test_silent_tool_job_stays_unbound_after_reopen(self, tmp_path, schedule, once):
         from praisonaiagents.tools.schedule_tools import schedule_add
         with patch('praisonaiagents.tools.schedule_tools._get_store',
                    return_value=self._store(tmp_path)):
             result = schedule_add(name="recheck", schedule=schedule, message="x",
                                   session_id="case-17", once=once)
-        assert "Session 'case-17' recorded" in result
+        assert "Schedule 'recheck' added" in result
         job = self._store(tmp_path).get_by_name("recheck")
-        assert job.session_id == "case-17"
+        assert job.session_id is None
         assert job.delivery is None
         # Model-created jobs never bind to a conversation on their own.
         assert job.session_target == "isolated"

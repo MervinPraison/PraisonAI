@@ -132,11 +132,9 @@ def schedule_add(
         channel_id: Target chat/channel/group ID on the platform.
         agent_id: Which agent should execute this job. If empty, the
                   executor uses its default agent.
-        session_id: Optional conversation for this job, recorded on the job
-                    independently of delivery (no channel is needed). Jobs
-                    created here still run isolated: only a trusted author
-                    (YAML / Python ``session_target="main"``) can bind a run
-                    to an existing conversation's history.
+        session_id: Optional session ID for delivery. Jobs created by this
+                    tool run in an isolated context. A trusted YAML or Python
+                    configuration can bind a main-session job to a conversation.
         accept_suggestion: If set, accept the suggestion with this ID
             after the job is successfully added.
         continuable: When True (default), a delivered result seeds a resumable
@@ -233,9 +231,6 @@ def schedule_add(
             delete_after_run=once,
             max_runs=max_runs if max_runs and max_runs > 0 else None,
             until=until or None,
-            # Execution target, kept separate from delivery. The job stays
-            # isolated: a model-supplied id must not open another conversation.
-            session_id=session_id or None,
         )
 
         store = _get_store()
@@ -255,11 +250,6 @@ def schedule_add(
         agent_note = f" agent={agent_id}" if agent_id else ""
         timezone_note = f" tz={tz}" if tz else ""
         confirmation = f"Schedule '{name}' added (id: {job.id}, {schedule}{timezone_note}{agent_note}{delivery_note})."
-        if session_id:
-            confirmation += (
-                f" Session '{session_id}' recorded; the run starts a fresh "
-                "conversation (an operator can bind it with session_target='main')."
-            )
 
         # ── Suggestion acceptance integration ─────────────────────
         if accept_suggestion:

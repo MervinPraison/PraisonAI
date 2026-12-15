@@ -671,15 +671,19 @@ class ScheduleJob:
             context_from = [str(r).strip() for r in context_from if str(r).strip()]
             if not context_from:
                 context_from = None
+        session_target = d.get("session_target", "isolated")
+        saved_session_id = d.get("session_id")
+        session_id = saved_session_id.strip() if isinstance(saved_session_id, str) else None
+        invalid_binding = session_target == "main" and saved_session_id is not None and not session_id
         job = cls(
             id=d.get("id", uuid.uuid4().hex[:12]),
             name=d.get("name", ""),
             schedule=Schedule.from_dict(sched_data) if isinstance(sched_data, dict) else Schedule(),
             message=d.get("message", ""),
             agent_id=d.get("agent_id"),
-            session_target=d.get("session_target", "isolated"),
-            session_id=d.get("session_id") or None,
-            enabled=d.get("enabled", True),
+            session_target=session_target,
+            session_id=session_id or None,
+            enabled=False if invalid_binding else d.get("enabled", True),
             delete_after_run=d.get("delete_after_run", False),
             max_runs=d.get("max_runs"),
             run_count=d.get("run_count", 0),

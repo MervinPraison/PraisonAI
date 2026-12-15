@@ -138,3 +138,37 @@ def test_bound_session_normalizes_whitespace_and_rejects_blank():
     with pytest.raises(ValueError, match="session_id must be a non-empty string"):
         _job(session_target="main", session_id="  ")
     assert _job(session_target="main", session_id=" A ").execution_session_id == "A"
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("observable", [False, True])
+async def test_idle_gate_requires_observed_idle_for_explicit_session(observable):
+    class Probe:
+        def is_session_busy(self, session_id):
+            return False
+
+        def seconds_since_activity(self, session_id):
+            return 120 if observable and session_id == "A" else None
+
+    agent = SessionAgent()
+    executor, delivered = _executor(agent, session_activity=Probe())
+    job = _job(session_target="main", session_id="A", idle_only=True)
+    result = await executor._execute_one(job)
+    assert result.status == ("succeeded" if observable else "skipped")
+    assert agent.sessions == (["A"] if observable else [])
+    assert delivered == []
+
+
+def test_malformed_saved_binding_preserves_other_schedules(tmp_path):
+    import json
+
+    malformed = _job(session_target="main", session_id="A").to_dict()
+    malformed["session_id"] = "  "
+    unrelated = _job().to_dict()
+    path = tmp_path / "jobs.json"
+    path.write_text(json.dumps([malformed, unrelated]))
+    restored = FileScheduleStore(store_dir=str(tmp_path))
+
+    assert restored.get(malformed["id"]).enabled is False
+    assert restored.get(unrelated["id"]).enabled is True
