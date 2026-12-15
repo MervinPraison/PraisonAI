@@ -29,7 +29,7 @@ class Member:
         return text
 
     def clone_for_channel(self):
-        return Member(self.name, self.mention, self.reply)
+        return type(self)(self.name, self.mention, self.reply)
 
 
 def _room(writer_reply=None):
@@ -167,6 +167,7 @@ def test_a_running_session_is_not_dropped(monkeypatch):
         assert "a" in reply.sessions  # still running, so kept over the cap
         gate.set()
         await asyncio.gather(busy, second)
+        assert len(reply.sessions) == 1  # back under the cap once both finish
 
     asyncio.run(go())
 
@@ -377,3 +378,17 @@ def test_mcp_clients_are_closed_and_one_failure_does_not_stop_the_rest():
 
     _close_mcp([Client("a", fail=True), Client("b")])
     assert closed == ["b"]
+
+
+def test_turns_a_viewer_saw_stay_in_history_when_a_later_member_fails():
+    class Broken(Member):
+        def chat(self, prompt, **_):
+            raise RuntimeError("model down")
+
+    members = {"lead": Member("lead", mention="writer"), "writer": Broken("writer")}
+    room = GatewayRoom(RoomConfig(name="team", roster=["lead", "writer"], lead="lead"), members)
+    seen = []
+    with pytest.raises(RuntimeError, match="model down"):
+        asyncio.run(room.achat("plan it", on_turn=_collect(seen)))
+    assert seen == [("lead", "lead here @writer")]
+    assert [m["content"] for m in room.chat_history] == ["plan it", "lead: lead here @writer"]

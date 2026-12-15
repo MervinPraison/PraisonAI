@@ -112,16 +112,23 @@ def make_reply(room: Any, post: TurnPoster) -> Callable[[Any], Awaitable[None]]:
             return
         if sid not in sessions:
             sessions[sid] = (fresh(), asyncio.Lock())
-            # Drop the least recently used idle sessions; a running one stays,
-            # so it never gets a second room with a split history.
-            for old in [k for k, (_, held) in sessions.items() if k != sid and not held.locked()]:
-                if len(sessions) <= MAX_SESSIONS:
-                    break
-                del sessions[old]
+            trim(sid)
         sessions.move_to_end(sid)
         team, lock = sessions[sid]
-        async with lock:
-            await run(team, str(msg))
+        try:
+            async with lock:
+                await run(team, str(msg))
+        finally:
+            trim(sid)  # a burst of busy sessions may have pushed past the limit
+
+    def trim(keep: str) -> None:
+        # Drop the least recently used idle sessions; a running one (and the
+        # one just used, which may have messages queued) stays, so it never
+        # gets a second room with a split history.
+        for old in [k for k, (_, held) in sessions.items() if k != keep and not held.locked()]:
+            if len(sessions) <= MAX_SESSIONS:
+                break
+            del sessions[old]
 
     reply.sessions = sessions  # type: ignore[attr-defined]  # one room per session
     return reply

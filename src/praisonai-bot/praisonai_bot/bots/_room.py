@@ -393,6 +393,7 @@ class GatewayRoom:
         # what the primary reply still carries ("" = handled by the voice).
         outcomes: List[tuple] = []
         shown = False  # any part of any turn reached the chat
+        viewed = False  # an on_turn callback showed a turn to its viewer
         pending_reply = False
 
         def voiced(aid: str, speak: Any) -> Any:
@@ -400,7 +401,7 @@ class GatewayRoom:
                 return speak
 
             async def reply(transcript: str) -> str:
-                nonlocal shown, pending_reply
+                nonlocal shown, viewed, pending_reply
                 content = await speak(transcript) or ""
                 said.append(RoomEvent(speaker=aid, content=content, passed=not content.strip()))
                 if not content.strip():
@@ -408,6 +409,7 @@ class GatewayRoom:
                 if on_turn is not None:
                     try:
                         await on_turn(aid, content)
+                        viewed = True
                     except Exception:  # a viewer's error must not stop the team
                         logger.warning("Room %r on_turn failed for %r", self.config.name, aid, exc_info=True)
                 if target is None:
@@ -435,18 +437,19 @@ class GatewayRoom:
         room.transcript = self._to_events(self.chat_history)
         opener = await self._opener(prompt, cancel_token)
         stopped = False
+        failure: Optional[BaseException] = None
         try:
             turns = await room.on_message(opener)
-        except Exception:  # includes a cancel (InterruptedError)
-            if not shown:
+        except Exception as exc:  # includes a cancel (InterruptedError)
+            if not (shown or viewed):
                 raise  # nothing reached the group: the turn stays retryable
-            # The group already saw some turns: keep them in history and end
-            # the turn here instead of reposting them on a retry.
+            # Someone already saw some turns: keep them in history so a retry
+            # does not redo them.
             logger.warning(
                 "Room %r stopped early; keeping %d finished turn(s)",
                 self.config.name, len(said), exc_info=True,
             )
-            turns, stopped = list(said), True
+            turns, stopped, failure = list(said), True, exc
 
         spoken = [t for t in turns if t.content and not t.passed]
         history = list(self.chat_history or [])
@@ -465,6 +468,8 @@ class GatewayRoom:
         self.chat_history = history
         combined = "\n\n".join(f"**{t.speaker}**: {t.content}" for t in spoken)
         if target is None:
+            if failure is not None:
+                raise failure  # turns are saved; the caller still sees the error
             return combined
         # Per-turn outcomes, in turn order: only what no voice delivered
         # (including the unsent tail of a partly posted turn) is sent again.
