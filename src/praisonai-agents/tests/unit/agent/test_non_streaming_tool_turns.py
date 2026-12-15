@@ -4,6 +4,7 @@ import asyncio
 from dataclasses import dataclass
 from threading import Event
 from types import SimpleNamespace
+from uuid import UUID
 
 import pytest
 
@@ -110,6 +111,25 @@ async def test_tool_retry_keeps_key_within_one_call(as_async):
     assert all(key and run_id and key == metadata_key for _, key, run_id, metadata_key in seen)
     assert first[2] == another_call[2] != another_turn[2]
     assert len({first[1], another_call[1], another_turn[1]}) == 3
+
+
+@pytest.mark.parametrize("decorated", [False, True], ids=["function", "base-tool"])
+def test_sync_tool_preserves_normalized_caller_key(decorated):
+    def lookup(idempotency_key: UUID | None = None) -> str:
+        """Return the UUID received by the tool."""
+        return idempotency_key.hex
+
+    agent = Agent(
+        name="lookup", llm="gpt-4o-mini", rules=False,
+        tools=[tool(lookup) if decorated else lookup], output="silent",
+    )
+    caller_key = UUID("01234567-89ab-4cde-8123-456789abcdef")
+    result = agent.execute_tool("lookup", {"idempotency_key=": str(caller_key)})
+    assert result == caller_key.hex
+
+    generated_key = agent.execute_tool("lookup", {})
+    assert UUID(generated_key).hex == generated_key
+    assert generated_key != caller_key.hex
 
 
 @pytest.mark.asyncio

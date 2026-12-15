@@ -1049,9 +1049,9 @@ class ToolExecutionMixin:
                         current.append(skill)
                 self._skills = current
 
-    def _cast_arguments(self, func, arguments):
-        """Cast arguments to their expected types based on function signature."""
-        if not callable(func) or not arguments:
+    def _cast_arguments(self, func, arguments, *, bind_idempotency_key=False):
+        """Normalize argument names, optionally bind a tool key, and cast values."""
+        if not callable(func) or (not arguments and not bind_idempotency_key):
             return arguments
         
         try:
@@ -1085,6 +1085,10 @@ class ToolExecutionMixin:
                 else:
                     sanitized[clean] = arg_value
             arguments = sanitized
+            if bind_idempotency_key:
+                from ..tools.injected import get_current_state
+
+                arguments = _with_tool_idempotency_key(func, arguments, get_current_state())
             
             for param_name, arg_value in arguments.items():
                 if param_name in sig.parameters:
@@ -4085,10 +4089,6 @@ class ToolExecutionMixin:
             bind_target = func
             bind_arguments = arguments
             try:
-                from ..tools.injected import get_current_state
-
-                state = get_current_state()
-
                 # Any of the callables below (BaseTool.run, LangChain .run,
                 # CrewAI ._run, or a plain function) may be `async def`. On this
                 # sync tool-calling path we must await it, otherwise a bare
@@ -4116,26 +4116,25 @@ class ToolExecutionMixin:
                     # function) so casting and key injection match
                     # plain functions instead of seeing run(**kwargs).
                     sig_target = func._signature_target()
-                    keyed_arguments = _with_tool_idempotency_key(sig_target, arguments, state)
-                    casted_arguments = self._cast_arguments(sig_target, keyed_arguments)
+                    casted_arguments = self._cast_arguments(sig_target, arguments, bind_idempotency_key=True)
                     bind_arguments = casted_arguments
                     return _invoke_approved(func.run, casted_arguments)
                 
                 method_name = _class_tool_method(func)
                 if method_name:
+                    from ..tools.injected import get_current_state, inject_into_plain_callable
+
                     bind_target = getattr(func(), method_name)
                     run_params = _class_tool_arguments(bind_target, arguments)
                     casted_params = self._cast_arguments(bind_target, run_params)
-                    keyed_params = _with_tool_idempotency_key(bind_target, casted_params, state)
-                    from ..tools.injected import inject_into_plain_callable
+                    keyed_params = _with_tool_idempotency_key(bind_target, casted_params, get_current_state())
                     bind_arguments = inject_into_plain_callable(bind_target, keyed_params)
                     return _invoke_approved(bind_target, bind_arguments)
 
                 # Otherwise treat as regular function
                 elif callable(func):
                     bind_target = func
-                    keyed_arguments = _with_tool_idempotency_key(func, arguments, state)
-                    casted_arguments = self._cast_arguments(func, keyed_arguments)
+                    casted_arguments = self._cast_arguments(func, arguments, bind_idempotency_key=True)
                     from ..tools.injected import inject_into_plain_callable
                     casted_arguments = inject_into_plain_callable(func, casted_arguments)
                     bind_arguments = casted_arguments

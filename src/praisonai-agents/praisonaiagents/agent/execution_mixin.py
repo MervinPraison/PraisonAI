@@ -1695,9 +1695,12 @@ Write the complete compiled report:"""
         """
         holder = {}
         token = _model_facing_holder.set(holder)
+        # Middleware can call its downstream handler more than once per dispatch.
+        key_token = _tool_retry_key.set(uuid4().hex)
         try:
             result = await self._execute_tool_async_hooked(function_name, arguments, tool_call_id, tools_override)
         finally:
+            _tool_retry_key.reset(key_token)
             _model_facing_holder.reset(token)
         return _swap_in_model_facing(result, holder)
 
@@ -1978,14 +1981,11 @@ Write the complete compiled report:"""
         _trace_emitter = get_context_emitter()
         _trace_emitter.tool_call_start(self.name, function_name, arguments)
         _tool_start_time = time.time()
-        key_token = _tool_retry_key.set(uuid4().hex)
         try:
             result = await self._execute_tool_async_retry_loop(function_name, arguments, tool_call_id, tools_override)
         except BaseException as e:  # incl. asyncio.CancelledError, so the START is always closed
             _trace_emitter.tool_call_end(self.name, function_name, None, (time.time() - _tool_start_time) * 1000, str(e) or type(e).__name__)
             raise
-        finally:
-            _tool_retry_key.reset(key_token)
         if _trace_emitter.enabled:
             _trace_emitter.tool_call_end(self.name, function_name, str(result) if result else None, (time.time() - _tool_start_time) * 1000)
         return result
