@@ -1946,7 +1946,7 @@ class ChatMixin:
             return result
         return prompt
 
-    def _extract_llm_response_content(self, response) -> Optional[str]:
+    def _extract_llm_response_content(self, response, *, record_stop_reason=True) -> Optional[str]:
         """Return assistant message text, or a tool-call summary.
 
         A well-formed response that simply carries no content -- a content filter,
@@ -1975,7 +1975,7 @@ class ChatMixin:
                     # ``finish_reason`` -- surface it so an empty answer isn't silent.
                     finish_reason = getattr(choice, "finish_reason", None)
                     refusal = getattr(msg, "refusal", None)
-                    if refusal or finish_reason not in (None, "stop"):
+                    if record_stop_reason and (refusal or finish_reason not in (None, "stop")):
                         logger.warning(
                             f"Agent {self.name}: model returned no content "
                             f"(finish_reason={finish_reason!r}, refused={bool(refusal)})"
@@ -7927,7 +7927,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     response_format, stream_callback=stream_callback,
                     emit_events=emit_events, cancel_token=cancel_token,
                 )
-                extracted = result if isinstance(result, str) else (self._extract_llm_response_content(result) or "")
+                extracted = result if isinstance(result, str) else (
+                    self._extract_llm_response_content(result, record_stop_reason=False) or ""
+                )
                 return ModelResponse(
                     content=extracted,
                     model=str(getattr(self, 'llm', '') or ''),
@@ -8124,7 +8126,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     loop,
                 )
                 result = fut.result()
-                extracted = result if isinstance(result, str) else (self._extract_llm_response_content(result) or "")
+                extracted = result if isinstance(result, str) else (
+                    self._extract_llm_response_content(result, record_stop_reason=False) or ""
+                )
                 return ModelResponse(
                     content=extracted,
                     model=str(getattr(self, 'llm', '') or ''),

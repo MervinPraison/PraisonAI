@@ -148,3 +148,24 @@ async def test_async_observer_and_rewrite_preserve_temperature_and_str_content(m
     assert core_temps == [None]
     assert seen_contents == ["hello"]
     assert isinstance(seen_contents[0], str)
+
+
+
+def test_middleware_does_not_publish_stop_reason_from_discarded_attempt(monkeypatch):
+    @wrap_model_call
+    def retry_empty(req, next_fn):
+        first = next_fn(req)
+        return first if first.content else next_fn(req)
+
+    agent = Agent(
+        name="Retry", instructions="test", llm="gpt-4o-mini", hooks=[retry_empty], output="silent",
+    )
+    discarded = _fake_completion("")
+    discarded.choices[0].finish_reason = "length"
+    accepted = _fake_completion("OK")
+    accepted.choices[0].finish_reason = "stop"
+    completions = iter([discarded, accepted])
+    monkeypatch.setattr(agent, "_chat_completion_with_retry_core", lambda *a, **kw: next(completions))
+
+    assert agent.chat("hello", stream=False) == "OK"
+    assert agent.last_stop_reason == "completed"
