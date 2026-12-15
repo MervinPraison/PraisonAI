@@ -1,11 +1,10 @@
 """Regression tests for Issue #7612 (Gap 2): Task & Agent guardrail contracts.
 
 Covers:
-1. Exhausted task guardrail retries fail closed (raise instead of returning
-   rejected output) and actually execute `1 + max_retries` attempts across
-   both sync `start()` and async `astart()`.
-2. A passing task guardrail returning `(True, str)` preserves or re-parses
-   `output.pydantic` / `output.json_dict` instead of clearing them to `None`.
+1. Exhausted task guardrail retries fail without changing the attempt budget
+   in sync `start()` or async `astart()`.
+2. Passing guardrails preserve or re-parse structured data and publish the
+   accepted result to dependent tasks.
 3. `Agent(guardrails=fn)` accepts a `GuardrailResult` return value directly,
    matching `Task._process_guardrail`.
 """
@@ -176,4 +175,94 @@ def test_guardrail_invalid_modified_json_fails_closed():
     )
     with pytest.raises(Exception, match="failed Pydantic validation"):
         AgentTeam(agents=[agent], tasks=[task], output="silent").start()
+    assert task.status == "failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["start", "astart"])
+@pytest.mark.parametrize("form", ["replacement", "mutation"])
+async def test_guardrail_publishes_the_validated_task_output(entry, form):
+    rewritten = '{"name": "bob", "age": 42}'
+
+    def rewrite(output):
+        if form == "replacement":
+            return True, output.model_copy(update={"raw": rewritten})
+        output.raw = rewritten
+        return GuardrailResult(success=True, result=None)
+
+    task = Task(
+        description="Extract a person",
+        agent=Agent(instructions="Extract a person", llm=ScriptedModel(['{"name": "alice", "age": 30}']), output="silent"),
+        guardrail=rewrite,
+        output_pydantic=_Person,
+        output_variable="person",
+        async_execution=entry == "astart",
+    )
+    observed = []
+
+    def downstream(context):
+        observed.append(context.variables["person"])
+        return "read"
+
+    reader = Task(name="reader", description="Read the person", handler=downstream, context=[task])
+    team = AgentTeam(agents=[task.agent], tasks=[task, reader], output="silent")
+    if entry == "astart":
+        await team.astart()
+    else:
+        team.start()
+
+    assert task.result.pydantic == _Person(name="bob", age=42)
+    assert observed == [rewritten]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["start", "astart"])
+async def test_guardrail_replacement_is_validated_before_publishing(entry):
+    task = Task(
+        description="Extract a person",
+        agent=Agent(instructions="Extract a person", llm=ScriptedModel(['{"name": "alice", "age": 30}']), output="silent"),
+        guardrail=lambda out: (True, out.model_copy(update={"raw": '{"name": "bob"}'})),
+        max_retries=0,
+        output_pydantic=_Person,
+        output_variable="person",
+        async_execution=entry == "astart",
+    )
+    team = AgentTeam(agents=[task.agent], tasks=[task], output="silent")
+    with pytest.raises(Exception, match="failed Pydantic validation"):
+        if entry == "astart":
+            await team.astart()
+        else:
+            team.start()
+
+    assert task.status == "failed"
+    assert "person" not in team.variables
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["start", "astart"])
+async def test_guardrail_rejection_respects_attempts_used_by_completion_check(entry):
+    model = ScriptedModel(["first attempt", "second attempt"])
+    agent = Agent(instructions="Produce a response", llm=model, output="silent")
+    task = Task(
+        description="Produce a response",
+        agent=agent,
+        max_retries=2,
+        retry_delay=0,
+        async_execution=entry == "astart",
+        guardrail=lambda _: (False, "Rejected on the final attempt"),
+    )
+    completion_checks = iter([False, True])
+    team = AgentTeam(
+        agents=[agent], tasks=[task], output="silent",
+        hooks={"completion_checker": lambda *_: next(completion_checks)},
+    )
+
+    with pytest.raises(Exception, match="Rejected on the final attempt"):
+        if entry == "astart":
+            await team.astart()
+        else:
+            team.start()
+
+    assert len(model.requests) == 2
     assert task.status == "failed"

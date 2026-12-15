@@ -266,6 +266,15 @@ def _task_has_custom_handler(task):
     )
 
 
+def _publish_task_variable(team, task, output):
+    """Expose the task result to dependent tasks and their conditions."""
+    name = getattr(task, "output_variable", None)
+    if name:
+        if getattr(team, "variables", None) is None:
+            team.variables = {}
+        team.variables[name] = output.raw
+
+
 def _reparse_structured_output(agents_instance, task, task_id, task_output, raw_text):
     """Populate json_dict / pydantic on task_output from raw_text according to task schema.
 
@@ -691,13 +700,8 @@ def _process_task_result(agents_instance, context, agent_output):
 
         task.result = task_output
 
-        # Expose the task output under its output_variable so downstream tasks /
-        # should_run gates can read it (mirrors the Workflow engine).
-        output_variable = getattr(task, 'output_variable', None)
-        if output_variable:
-            if getattr(agents_instance, 'variables', None) is None:
-                agents_instance.variables = {}
-            agents_instance.variables[output_variable] = agent_output
+        if not getattr(task, "_guardrail_fn", None):
+            _publish_task_variable(agents_instance, task, task_output)
 
         # Fail-closed: when structured output was requested but not produced,
         # the task did not fulfil its contract. Surface it as a failed result so
@@ -1732,106 +1736,66 @@ class AgentTeam(SpawnAnnounceProtocol):
         }
         return task_output, True
 
-    def _apply_task_guardrail(self, task, task_id, task_output):
-        """Apply guardrail validation to task output.
-        
-        Returns:
-            tuple: (task_output, should_retry) where should_retry is True if task should be retried
-            
-        Raises:
-            Exception: If guardrail validation fails after max retries
-        """
+    def _apply_task_guardrail(self, task, task_id, task_output, *, final_attempt=False):
+        """Validate the task result, retrying only when the runner has attempts left."""
         if not task._guardrail_fn:
             return task_output, False
-            
-        task_max = _task_retry_limit(self, task)
-        attempt_limit = 1 if task_max == 0 else task_max
-        max_guardrail_retries = attempt_limit - 1
-        # Snapshot raw text before invoking the guardrail so in-place mutations
-        # (`out.raw = ...; return (True, out.raw)`) are still detected for re-parsing.
-        original_raw = getattr(task_output, "raw", None)
+
+        original_output = task_output
+        original_raw = task_output.raw
+        processing_error = None
         try:
             guardrail_result = task._process_guardrail(task_output)
-        except Exception as e:
-            logger.error(f"Task {task_id}: Error in guardrail processing: {e}")
-            # Handle guardrail failure with retry logic
-            if task.retry_count >= max_guardrail_retries:
-                task.status = "failed"
-                raise Exception(
-                    f"Task failed due to guardrail processing error after {task_max} retries. "
-                    f"Last error: {e}"
-                ) from e
-            task.retry_count += 1
-            task.status = "in progress"
-            logger.warning(f"Task {task_id}: Guardrail processing error (retry {task.retry_count}/{max_guardrail_retries}): {e}")
-            return task_output, True  # Signal retry needed
+        except Exception as exc:
+            processing_error = exc
+            error = str(exc)
+        else:
+            error = None
+            if not guardrail_result.success:
+                error = guardrail_result.error or "Guardrail validation failed"
+            else:
+                result = guardrail_result.result
+                if isinstance(result, TaskOutput):
+                    task_output = result
+                elif isinstance(result, str):
+                    task_output.raw = result
 
-        if not guardrail_result.success:
-            if task.retry_count >= max_guardrail_retries:
-                task.status = "failed"
-                raise Exception(
-                    f"Task failed guardrail validation after {task_max} retries. "
-                    f"Last error: {guardrail_result.error}"
-                )
-            
-            task.retry_count += 1
-            task.status = "in progress"  # Keep task in progress for retry
-            # Carry the reason into the re-run. Without this the whole-task
-            # retry re-asks the identical prompt and the model has no way to
-            # know what was wrong; Process._build_task_context turns this
-            # dict into "Previous attempt failed validation with reason: ...".
-            task.validation_feedback = {
-                'validation_response': guardrail_result.error,
-                'validated_task': task.name or task.description,
-                'rejected_output': getattr(task_output, 'raw', str(task_output)),
-            }
-            logger.warning(f"Task {task_id}: Guardrail validation failed (retry {task.retry_count}/{max_guardrail_retries}): {guardrail_result.error}")
-            return task_output, True  # Signal retry needed
-        
-        # If guardrail passed and returned a modified result
-        if guardrail_result.result is not None:
-            if isinstance(guardrail_result.result, str):
-                if guardrail_result.result != original_raw:
-                    # Update the task output with the modified result and re-parse structured fields
-                    task_output.raw = guardrail_result.result
-                    if hasattr(task_output, 'json_dict'):
+                if task_output is not original_output or task_output.raw != original_raw:
+                    if task.output_json or task.output_pydantic:
                         task_output.json_dict = None
-                    if hasattr(task_output, 'pydantic'):
                         task_output.pydantic = None
-                    json_err, pyd_err = _reparse_structured_output(
-                        self, task, task_id, task_output, guardrail_result.result
-                    )
-                    reparse_err = None
-                    if task.output_pydantic and getattr(task_output, "pydantic", None) is None:
-                        reparse_err = f"Guardrail-modified output failed Pydantic validation: {pyd_err}"
-                    elif task.output_json and getattr(task_output, "json_dict", None) is None:
-                        reparse_err = f"Guardrail-modified output failed JSON validation: {json_err}"
-                    if reparse_err is not None:
-                        if task.retry_count >= max_guardrail_retries:
-                            task.status = "failed"
-                            raise Exception(
-                                f"Task failed guardrail validation after {task_max} retries. "
-                                f"Last error: {reparse_err}"
-                            )
-                        task.retry_count += 1
-                        task.status = "in progress"
-                        task.validation_feedback = {
-                            'validation_response': reparse_err,
-                            'validated_task': task.name or task.description,
-                            'rejected_output': task_output.raw,
-                        }
-                        logger.warning(f"Task {task_id}: {reparse_err} (retry {task.retry_count}/{max_guardrail_retries})")
-                        return task_output, True
-                task.result = task_output
-            elif hasattr(guardrail_result.result, 'raw'):
-                # Replace with the new task output
-                task_output = guardrail_result.result
-                task.result = task_output
-        
-        logger.info(f"Task {task_id}: Guardrail validation passed")
-        return task_output, False  # No retry needed
+                        task_output.output_format = "RAW"
+                        json_error, pydantic_error = _reparse_structured_output(
+                            self, task, task_id, task_output, task_output.raw
+                        )
+                        if pydantic_error is not None:
+                            error = f"Guardrail-modified output failed Pydantic validation: {pydantic_error}"
+                        elif json_error is not None:
+                            error = f"Guardrail-modified output failed JSON validation: {json_error}"
 
-    async def _aapply_task_guardrail(self, task, task_id, task_output):
+        if error is None:
+            task.result = task_output
+            logger.info("Task %s: Guardrail validation passed", task_id)
+            return task_output, False
+
+        if final_attempt or task.retry_count >= _task_retry_limit(self, task):
+            task.status = "failed"
+            failure = "due to guardrail processing error" if processing_error else "guardrail validation"
+            raise Exception(
+                f"Task failed {failure} after {task.retry_count} retries. Last error: {error}"
+            ) from processing_error
+
+        task.retry_count += 1
+        task.status = "in progress"
+        task.validation_feedback = {
+            "validation_response": error,
+            "validated_task": task.name or task.description,
+            "rejected_output": task_output.raw,
+        }
+        logger.warning("Task %s: Guardrail validation failed (retry %s): %s", task_id, task.retry_count, error)
+        return task_output, True
+
+    async def _aapply_task_guardrail(self, task, task_id, task_output, *, final_attempt=False):
         """Async wrapper for _apply_task_guardrail.
 
         A string/LLMGuardrail guardrail fires a *blocking* LLM call inside
@@ -1849,7 +1813,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         return await loop.run_in_executor(
             None,
             copy_context_to_callable(
-                lambda: self._apply_task_guardrail(task, task_id, task_output)
+                lambda: self._apply_task_guardrail(task, task_id, task_output, final_attempt=final_attempt)
             ),
         )
 
@@ -1982,7 +1946,9 @@ class AgentTeam(SpawnAnnounceProtocol):
                 if task_output and self.completion_checker(task, task_output.raw):
                     # Apply guardrail validation using shared helper (offloaded to
                     # a thread so a blocking LLM guardrail does not stall the loop)
-                    task_output, should_retry = await self._aapply_task_guardrail(task, task_id, task_output)
+                    task_output, should_retry = await self._aapply_task_guardrail(
+                        task, task_id, task_output, final_attempt=retries + 1 == attempt_limit
+                    )
                     if not should_retry:
                         # A person reviews only what already passed the automatic
                         # checks, mirroring run_task. Without this an async task
@@ -1993,6 +1959,8 @@ class AgentTeam(SpawnAnnounceProtocol):
                         continue
                     
                     task.status = "completed"
+                    if task._guardrail_fn:
+                        _publish_task_variable(self, task, task_output)
                     # Run execute_callback for memory operations
                     try:
                         await task.execute_callback(task_output)
@@ -2635,7 +2603,9 @@ class AgentTeam(SpawnAnnounceProtocol):
                 task_output = self.execute_task(task_id)
                 if task_output and self.completion_checker(task, task_output.raw):
                     # Apply guardrail validation using shared helper
-                    task_output, should_retry = self._apply_task_guardrail(task, task_id, task_output)
+                    task_output, should_retry = self._apply_task_guardrail(
+                        task, task_id, task_output, final_attempt=retries + 1 == attempt_limit
+                    )
                     if not should_retry:
                         # A person reviews only what already passed the automatic
                         # checks: waking someone to reject output a guardrail
@@ -2647,6 +2617,8 @@ class AgentTeam(SpawnAnnounceProtocol):
                         continue
                     
                     task.status = "completed"
+                    if task._guardrail_fn:
+                        _publish_task_variable(self, task, task_output)
                     # Run execute_callback for memory operations
                     try:
                         # Use the new sync wrapper to avoid pending coroutine issues
