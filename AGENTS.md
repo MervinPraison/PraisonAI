@@ -1,20 +1,12 @@
 # Agent Instructions
 
-You are working on the PraisonAI project.
+## Project guidelines
 
-## Project Guidelines
-- Follow the existing code style and conventions
-- Be concise and helpful in responses  
-- Test implementation thoroughly
-- Ensure backward compatibility with existing APIs
-- Follow protocol-driven design. Use the routing table to find the owning package and [ARCHITECTURE.md](ARCHITECTURE.md) §2 for dependency direction.
-- Preserve old `praisonai.*` imports and CLI entry points when moving code between packages. See §2.3 of the [Python SDK guide](src/praisonai-agents/AGENTS.md) and the [shim helpers](src/praisonai/praisonai/cli/_shim.py).
-- When reviewing a PR or an issue, evaluate whether the change addresses a framework concern or a user goal, and design its surface (params, naming, defaults) accordingly
-- The aim of this package is to stay **lightweight and powerful**. Do a critical review at each stage — when triaging an issue, when planning a fix, and when reviewing/implementing a PR. Reject scope creep for the sake of adding features: if a capability already exists (e.g. via existing Agent params like `instructions`/`backstory`/`tools`/`hooks`/`memory`), prefer it over a new API surface. A change must genuinely strengthen the SDK (simpler, more robust, more user-friendly) — do not add knobs, params, modules, or exports that have no live consumer or that merely duplicate existing behaviour.
+Follow conventions, preserve public behavior and test affected entry points thoroughly. Use the routing table and [ARCHITECTURE.md](ARCHITECTURE.md) §2 for dependency direction. Keep core light and protocol-driven. Reject scope creep in triage, design and review. Match the API to a framework need or user goal. Prefer existing `instructions`, `backstory`, `tools`, `hooks` and `memory`. New surface requires a real consumer and distinct benefit. Preserve legacy `praisonai.*` imports and CLI entry points using the [Python SDK guide](src/praisonai-agents/AGENTS.md) §2.3 and the [shim helpers](src/praisonai/praisonai/cli/_shim.py).
 
 ## Issue and PR routing
 
-Read the [Python SDK guide](src/praisonai-agents/AGENTS.md) for Python changes and the linked manifest when a package boundary is involved. Run the commands below from the listed package directory and run wrapper compatibility tests for any changed legacy entry points. See the Python SDK guide §9 for test isolation and live test requirements.
+Read the [Python SDK guide](src/praisonai-agents/AGENTS.md) for Python changes. Read the linked manifest for cross-package work. Test from the listed directory and check wrapper compatibility for legacy paths. See the SDK guide §9 for test isolation and live tests.
 
 | Area | Source | Package guidance and validation |
 |------|--------|---------------------------------|
@@ -41,14 +33,9 @@ For TS/JS issues and PRs, always read the TypeScript SDK guide. Implement fixes 
 
 ## Reviewing a pull request
 
-- Use the [PR maintenance runbook](.github/PR_MAINTENANCE.md) for hourly queue reviews and merge verification.
-- Use the review instructions from `main` and record the PR head SHA you reviewed. Read the full diff and the guides for each package it affects.
-- Trace changes to public APIs, dependencies, entry points or shared protocols into the packages and legacy paths that consume them.
-- Report actionable findings with file and line references. List which tests ran, their results and any unavailable checks. A green shard establishes coverage only for the tests it collects.
-- Grade SDK value as **Strong** for a material, evidenced user or framework benefit in the owning package, **Marginal** for a limited or weakly evidenced benefit, or **Insufficient** for duplicate behavior, unjustified API surface, or work in the wrong package. Report merge readiness separately from SDK value.
-- Keep review-only requests read-only. Apply or push fixes only when asked.
-- **Claude Assistant** automatically triages newly opened issues from first-time external reporters (`NONE`, read-only) using the root and package guides from `main`, posting a link to the Actions run summary. Issues opened by established contributors (`OWNER`/`MEMBER`/`COLLABORATOR`/`CONTRIBUTOR`) or labeled `claude` by the owner automatically run `fix-issue` and open a ready-for-review PR. Same-repo non-draft PRs targeting `main` automatically run read-only `review-pr` using `main`'s trusted policy, and owner `@claude` comments on open same-repo PRs run `fix-pr` on the PR branch. Daily UTC defaults are 20 automatic issue runs (`vars.CLAUDE_MAX_DAILY_RUNS`) and 75 automatic PR review runs (`vars.CLAUDE_MAX_DAILY_PR_REVIEWS`). Earlier active PR runs reserve slots during setup. Completed runs count once if their `Run Claude` step started. Manual `workflow_dispatch` and owner `@claude` comments bypass the cap.
-- The owner can also manually dispatch `triage-issue`, `review-pr` (advisory SDK value grade on a specific PR commit), `fix-issue`, or `fix-pr` from `main`. Supply a `validation` command to run the affected package tests before publication. When the command is omitted, PR CI checks run automatically on the opened PR.
+Follow the [PR maintenance runbook](.github/PR_MAINTENANCE.md). Use trusted `main` policy, read the full diff and applicable guides, and record the reviewed SHA. Grade SDK value and readiness separately. Strong means material, evidenced user or framework benefit in the owning package. Marginal means limited benefit or evidence. Insufficient means duplication, unjustified surface or wrong ownership. Trace APIs, dependencies, entry points and shared protocols to consumers and legacy paths. Cite findings with file and line references. Record test results, including failures, and unavailable checks. A green shard covers only the tests it runs. Keep review-only requests read-only. Apply or push fixes only when asked.
+
+The [Claude Assistant workflow](.github/workflows/claude.yml) runs read-only triage for first-time external issues (`NONE`) using the guides from `main`. Issues from `OWNER`, `MEMBER`, `COLLABORATOR` or `CONTRIBUTOR`, or owner-labeled `claude`, run `fix-issue` and open a ready PR. Same-repo ready PRs to `main` run read-only `review-pr`. Owner `@claude` comments run `fix-pr` on open same-repo PR branches. Owners can dispatch `triage-issue`, `review-pr`, `fix-issue` or `fix-pr` from `main`. Supply a `validation` command for affected package tests, or let PR CI run. UTC daily defaults are 20 issue runs and 75 reviews (`vars.CLAUDE_MAX_DAILY_RUNS`, `vars.CLAUDE_MAX_DAILY_PR_REVIEWS`). Earlier active PR runs reserve review slots. A completed run counts once if `Run Claude` started. Manual dispatch and owner `@claude` bypass the cap.
 
 ## Before you build
 
@@ -71,10 +58,11 @@ Check these before writing code. If a check fails, move the code or drop the cha
 - Before merging several PRs together, merge them in a scratch worktree and run every touched test file; two green PRs can break `main` together.
 - No feature is removed without a deprecation cycle. Prefer delegate, shim or alias.
 - Guard and ratchet tests (`tests/unit/named_loggers/`, `test_silent_except_ratchet.py`, `tests/unit/contract/`, `tests/unit/security/`, `tools/test_outbound_fetch_guard.py`, `test_tier_dependencies.py`) encode decisions. Fix the code, not the guard.
+- When editing this guide, run the [rules budget test](src/praisonai-agents/tests/unit/memory/test_repository_guide.py).
 
 ## Security
 
-- Report and discuss vulnerabilities only through private advisories, as `SECURITY.md` describes. Do not describe an unfixed vulnerability in a public issue, PR title, PR body or commit message; use a neutral title.
+- Report and discuss vulnerabilities only through the private advisories in [SECURITY.md](SECURITY.md). Do not describe an unfixed vulnerability in a public issue, PR title, PR body or commit message; use a neutral title.
 - Fix the class, not one input: a path check, URL check, bind default or approval gate belongs in one shared helper with a test that covers every caller.
 - A new network server defaults to loopback (`127.0.0.1`); a non-loopback bind needs authentication.
 
