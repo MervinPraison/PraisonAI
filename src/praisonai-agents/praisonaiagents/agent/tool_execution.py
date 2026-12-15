@@ -21,7 +21,7 @@ import concurrent.futures
 import threading
 import random
 from typing import List, Optional, Any, Dict, Union, TYPE_CHECKING
-from ..errors import ToolExecutionError
+from ..errors import PraisonAIError, ToolExecutionError
 from ..config.feature_configs import DEFAULT_TOOL_OUTPUT_LIMIT
 from ..llm._helpers import tool_parse_error_message  # noqa: F401 - re-exported for chat_mixin
 
@@ -149,10 +149,15 @@ def _scalar_types():
             uuid.UUID, decimal.Decimal, pathlib.PurePath)
 
 
+class _ToolArgumentError(ValueError, PraisonAIError):
+    """A model-typed tool argument failed validation; reported to the LLM as the tool error."""
+
+
 def _coerce_value(value, annotation):
     """Best-effort cast of an LLM-supplied value to ``annotation``.
 
-    Returns ``value`` unchanged when it cannot be converted.
+    Returns ``value`` unchanged when it cannot be converted, except that a dict
+    failing validation for a Pydantic model raises ``_ToolArgumentError``.
     """
     import collections.abc as cabc
     import types
@@ -166,7 +171,10 @@ def _coerce_value(value, annotation):
         if value is None or any(isinstance(a, type) and isinstance(value, a) for a in members):
             return value
         for arg in members:
-            coerced = _coerce_value(value, arg)
+            try:
+                coerced = _coerce_value(value, arg)
+            except _ToolArgumentError:
+                continue  # another union member may accept the value
             # Inside a union, skip lossy scalar casts ("1.5"->1, "5"->False).
             if arg is int and coerced is not value and not _int_cast_exact(value, coerced):
                 continue
@@ -205,7 +213,10 @@ def _coerce_value(value, annotation):
             if stripped[:1] in ('[', '{'):
                 value = json.loads(stripped)
         if is_model and isinstance(value, dict):
-            return container.model_validate(value)
+            try:
+                return container.model_validate(value)
+            except ValueError as e:  # pydantic.ValidationError: field paths and messages
+                raise _ToolArgumentError(f"Invalid {container.__name__} argument: {e}") from e
         if isinstance(value, dict) and dataclasses.is_dataclass(container):
             hints = typing.get_type_hints(container)
             return container(**{k: _coerce_value(v, hints[k]) if k in hints else v
@@ -223,6 +234,8 @@ def _coerce_value(value, annotation):
                 return [_coerce_value(v, args[0]) for v in value]
         # Keep parsed JSON only if it matches the container (e.g. bare ``list``).
         return value if isinstance(value, container) else original
+    except _ToolArgumentError:
+        raise
     except (ValueError, TypeError):
         return original
     except Exception as e:  # e.g. pydantic.ValidationError, json.JSONDecodeError
@@ -1081,6 +1094,8 @@ class ToolExecutionMixin:
                     casted_args[param_name] = arg_value
             
             return casted_args
+        except _ToolArgumentError:
+            raise  # surfaced to the model as the tool error so it can retry
         except Exception as e:
             logger.debug(f"Type casting failed for {getattr(func, '__name__', 'unknown function')}: {e}")
             return arguments

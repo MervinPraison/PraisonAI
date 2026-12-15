@@ -134,10 +134,7 @@ def annotation_to_json_schema(annotation: Any) -> dict:
     # Handle Pydantic models, dataclasses and TypedDicts
     if isinstance(annotation, type):
         if hasattr(annotation, "model_json_schema"):
-            schema = annotation.model_json_schema()
-            if "$defs" in schema:
-                # Nested $refs point at the root document; keep it a plain object
-                return {"type": "object"}
+            schema = _inline_refs(annotation.model_json_schema())
             schema.pop("title", None)
             return schema
         if dataclasses.is_dataclass(annotation) or hasattr(annotation, "__required_keys__"):
@@ -173,6 +170,30 @@ _MAPPING_TYPES = (_cabc.Mapping, _cabc.MutableMapping)
 
 # Classes currently being expanded, so recursive types stop at a plain object
 _EXPANDING: contextvars.ContextVar = contextvars.ContextVar("_schema_expanding", default=frozenset())
+
+
+def _inline_refs(schema: dict) -> dict:
+    """Inline local ``$defs`` refs so nested models and Enums keep their fields.
+
+    A recursive reference stops at a plain object.
+    """
+    defs = schema.get("$defs") or {}
+
+    def walk(node, seen):
+        if isinstance(node, list):
+            return [walk(v, seen) for v in node]
+        if not isinstance(node, dict):
+            return node
+        ref = node.get("$ref")
+        if isinstance(ref, str) and ref.startswith("#/$defs/"):
+            name = ref.rsplit("/", 1)[-1]
+            if name in seen or name not in defs:
+                return {"type": "object"}
+            extra = {k: v for k, v in node.items() if k != "$ref"}
+            return {**walk(defs[name], seen | {name}), **walk(extra, seen)}
+        return {k: walk(v, seen) for k, v in node.items() if k != "$defs"}
+
+    return walk(schema, frozenset())
 
 
 def _object_schema_from_hints(cls: type) -> dict:

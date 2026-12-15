@@ -180,21 +180,46 @@ class RateLimiter:
         tokens_needed = num_tokens - self._api_tokens
         return tokens_needed / self._token_rate
 
+    def _take_or_wait(self) -> float:
+        """Take a request slot and return 0, or return the seconds to wait first.
+
+        Uses thread locks only, so sync and async callers share one critical
+        section and the limiter is not bound to any event loop.
+        """
+        with self._sync_api_tokens_lock:
+            self._refill_api_tokens()
+            if self._api_tokens < 0:  # usage recorded past the quota
+                return -self._api_tokens / self._token_rate
+        if self.requests_per_minute is None:
+            return 0.0
+        with self._sync_lock:
+            self._refill()
+            if self._tokens >= 1.0:
+                self._tokens -= 1.0
+                return 0.0
+            return self._wait_time()
+
+    def record_tokens(self, num_tokens: int) -> None:
+        """Debit API tokens actually used; the next request waits while over quota."""
+        if self.tokens_per_minute is None or not num_tokens:
+            return
+        with self._sync_api_tokens_lock:
+            self._refill_api_tokens()
+            self._api_tokens -= num_tokens
+
     def acquire(self) -> None:
         """Acquire a request token, blocking if necessary.
 
+        Also waits while recorded token usage exceeds ``tokens_per_minute``.
         This is the synchronous version. Use acquire_async() for async code.
         """
-        if self.requests_per_minute is None:
+        if self.requests_per_minute is None and self.tokens_per_minute is None:
             return
 
         while True:
-            with self._sync_lock:
-                self._refill()
-                if self._tokens >= 1.0:
-                    self._tokens -= 1.0
-                    return
-                wait = self._wait_time()
+            wait = self._take_or_wait()
+            if wait <= 0:
+                return
             logger.debug(f"Rate limit: waiting {wait:.2f}s before next request")
             self._sleep(wait)
 
@@ -229,19 +254,15 @@ class RateLimiter:
 
         This is the async version. Use acquire() for sync code.
         """
-        if self.requests_per_minute is None:
+        if self.requests_per_minute is None and self.tokens_per_minute is None:
             return
 
-        async with self._get_lock():
-            self._refill()
-
-            wait = self._wait_time()
-            if wait > 0:
-                logger.debug(f"Rate limit: waiting {wait:.2f}s before next request")
-                await self._async_sleep(wait)
-                self._refill()
-
-            self._tokens -= 1.0
+        while True:
+            wait = self._take_or_wait()
+            if wait <= 0:
+                return
+            logger.debug(f"Rate limit: waiting {wait:.2f}s before next request")
+            await self._async_sleep(wait)
 
     async def acquire_tokens_async(self, num_tokens: int) -> None:
         """Acquire API tokens asynchronously.
@@ -257,17 +278,16 @@ class RateLimiter:
         if self.tokens_per_minute is None:
             return
 
-        async with self._get_api_tokens_lock():
-            self._refill_api_tokens()
-
-            wait = self._wait_time_for_tokens(num_tokens)
-            if wait > 0:
-                # Do NOT cap internal wait time - this ensures correct rate limiting
-                logger.debug(f"Token limit: waiting {wait:.2f}s for {num_tokens} tokens")
-                await self._async_sleep(wait)
+        while True:
+            with self._sync_api_tokens_lock:
                 self._refill_api_tokens()
-
-            self._api_tokens -= num_tokens
+                if self._api_tokens >= num_tokens:
+                    self._api_tokens -= num_tokens
+                    return
+                wait = self._wait_time_for_tokens(num_tokens)
+            # Do NOT cap internal wait time - this ensures correct rate limiting
+            logger.debug(f"Token limit: waiting {wait:.2f}s for {num_tokens} tokens")
+            await self._async_sleep(wait)
 
     def try_acquire(self) -> bool:
         """Try to acquire a token without blocking.

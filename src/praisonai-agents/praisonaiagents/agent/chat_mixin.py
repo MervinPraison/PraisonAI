@@ -3016,6 +3016,11 @@ class ChatMixin:
             budget_exceeded = self._max_budget and self._total_cost >= self._max_budget
             current_cost = self._total_cost
 
+        # Debit real usage so a ``tokens_per_minute`` limiter delays the next request.
+        limiter = getattr(self, "_rate_limiter", None)
+        if limiter is not None and hasattr(limiter, "record_tokens"):
+            limiter.record_tokens((prompt_tokens or 0) + (completion_tokens or 0))
+
         if budget_exceeded:
             if self._on_budget_exceeded == "stop":
                 raise BudgetExceededError(
