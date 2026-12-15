@@ -463,9 +463,12 @@ class GatewayRoom:
             turns = list(room.transcript[start:])
             if inflight is not None:
                 turns.append(inflight)  # stopped while it was being shown
-            logger.warning(
+            # A user's stop is normal: no traceback. A real error keeps one.
+            user_stop = isinstance(exc, (asyncio.CancelledError, InterruptedError))
+            logger.log(
+                logging.INFO if user_stop else logging.WARNING,
                 "Room %r stopped early; keeping %d finished turn(s)",
-                self.config.name, len(turns), exc_info=True,
+                self.config.name, len(turns), exc_info=not user_stop,
             )
             stopped, failure = True, exc
 
