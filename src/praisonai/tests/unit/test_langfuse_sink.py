@@ -540,12 +540,22 @@ class TestLangfuseOwner:
 
         monkeypatch.setenv("PRAISONAI_OBSERVE", "langfuse")
         sink_instances = []
+        bridge_instances = []
         emitter_instances = []
         set_calls = []
+        state = {"current": None}
+
+        class FakeBridge:
+            pass
 
         class FakeSink:
             def __init__(self):
+                self.bridge = FakeBridge()
+                bridge_instances.append(self.bridge)
                 sink_instances.append(self)
+
+            def context_sink(self):
+                return self.bridge
 
         class FakeEmitter:
             def __init__(self, sink, enabled):
@@ -553,9 +563,19 @@ class TestLangfuseOwner:
                 self.enabled = enabled
                 emitter_instances.append(self)
 
+        def _set_emitter(emitter):
+            set_calls.append(emitter)
+            state["current"] = emitter
+            return object()
+
+        def _reset_emitter(token):
+            state["current"] = None
+
         fake_context_events = types.ModuleType("praisonaiagents.trace.context_events")
         fake_context_events.ContextTraceEmitter = FakeEmitter
-        fake_context_events.set_context_emitter = set_calls.append
+        fake_context_events.set_context_emitter = _set_emitter
+        fake_context_events.get_context_emitter = lambda: state["current"]
+        fake_context_events.reset_context_emitter = _reset_emitter
 
         monkeypatch.setattr(langfuse_obs, "LangfuseSink", FakeSink)
         monkeypatch.setitem(sys.modules, "praisonaiagents.trace.context_events", fake_context_events)
@@ -565,9 +585,12 @@ class TestLangfuseOwner:
 
         assert first is second
         assert len(sink_instances) == 1
+        assert len(bridge_instances) == 1
         assert len(emitter_instances) == 1
-        assert first.sink is sink_instances[0]
-        assert set_calls == [first, first]
+        # ContextEvents must be delivered through the bridge, not the raw sink.
+        assert first.sink is bridge_instances[0]
+        assert first.sink is not sink_instances[0]
+        assert set_calls == [first]
         assert langfuse_obs.get_context_emitter() is first
 
     def test_get_sink_degrades_when_langfuse_package_missing(self, monkeypatch):

@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import sys
@@ -13,46 +14,161 @@ from praisonai.observability import langfuse as langfuse_obs
 
 @pytest.fixture(autouse=True)
 def _reset_langfuse_owner():
+    from praisonaiagents.trace.context_events import (
+        ContextNoOpSink,
+        ContextTraceEmitter,
+        set_context_emitter,
+    )
+
     langfuse_obs.reset_langfuse_observability_for_tests()
+    disabled = ContextTraceEmitter(sink=ContextNoOpSink(), enabled=False)
+    set_context_emitter(disabled)
     yield
     langfuse_obs.reset_langfuse_observability_for_tests()
+    set_context_emitter(disabled)
+
+
+class _FakeBridge:
+    def __init__(self, owner):
+        self.owner = owner
+        self.events = []
+        self.flushed = 0
+        self.closed = 0
+
+    def emit(self, event):
+        self.events.append(event)
+
+    def flush(self):
+        self.flushed += 1
+
+    def close(self):
+        self.closed += 1
+
+
+def _install_fake_langfuse_sink(monkeypatch):
+    sink_instances = []
+
+    class FakeSink:
+        def __init__(self):
+            self.bridge = _FakeBridge(self)
+            sink_instances.append(self)
+
+        def context_sink(self):
+            return self.bridge
+
+    monkeypatch.setattr(langfuse_obs, "LangfuseSink", FakeSink)
+    return sink_instances
 
 
 def test_flow_langfuse_context_observability_reuses_single_emitter(monkeypatch):
     monkeypatch.setenv("PRAISONAI_OBSERVE", "langfuse")
+    sink_instances = _install_fake_langfuse_sink(monkeypatch)
 
-    sink_instances = []
-    set_calls = []
-
-    class FakeSink:
-        def __init__(self):
-            sink_instances.append(self)
-
-    class FakeContextTraceEmitter:
-        def __init__(self, sink, enabled):
-            self.sink = sink
-            self.enabled = enabled
-
-    fake_context_events_module = types.ModuleType("praisonaiagents.trace.context_events")
-    fake_context_events_module.ContextTraceEmitter = FakeContextTraceEmitter
-    fake_context_events_module.set_context_emitter = set_calls.append
-
-    monkeypatch.setattr(langfuse_obs, "LangfuseSink", FakeSink)
-    monkeypatch.setitem(sys.modules, "praisonaiagents.trace.context_events", fake_context_events_module)
+    from praisonaiagents.trace.context_events import get_context_emitter
 
     flow_helpers.setup_langfuse_context_observability()
     flow_helpers.setup_langfuse_context_observability()
 
     assert len(sink_instances) == 1
-    assert len(set_calls) == 2
-    assert set_calls[0] is set_calls[1]
-    assert set_calls[0] is flow_helpers.get_langfuse_context_emitter()
+    emitter = flow_helpers.get_langfuse_context_emitter()
+    assert emitter is flow_helpers.get_langfuse_context_emitter()
+    assert emitter is get_context_emitter()
+    assert emitter is langfuse_obs.get_context_emitter()
+    # The emitter must receive ContextEvents through the bridge, not the raw sink.
+    assert emitter._sink is sink_instances[0].bridge
+    assert emitter._sink is not sink_instances[0]
     assert langfuse_obs.get_sink() is sink_instances[0]
 
     # The flow helper must delegate all owner state to observability/langfuse.py.
     assert not hasattr(flow_helpers, "_LANGFUSE_CONTEXT_EMITTER")
     assert not hasattr(flow_helpers, "_LANGFUSE_OBS_LOCK")
     assert not hasattr(flow_helpers, "reset_langfuse_context_observability_for_tests")
+
+
+def test_install_context_emitter_uses_context_sink_bridge(monkeypatch):
+    monkeypatch.setenv("PRAISONAI_OBSERVE", "langfuse")
+    sink_instances = _install_fake_langfuse_sink(monkeypatch)
+
+    emitter = langfuse_obs.install_context_emitter()
+
+    assert emitter is langfuse_obs.get_context_emitter()
+    assert emitter._sink is sink_instances[0].bridge
+    assert emitter._sink is not sink_instances[0]
+
+
+def test_activate_context_emitter_preserves_active_emitter_and_restores(monkeypatch):
+    monkeypatch.setenv("PRAISONAI_OBSERVE", "langfuse")
+    sink_instances = _install_fake_langfuse_sink(monkeypatch)
+    from praisonaiagents.trace.context_events import (
+        ContextTraceEmitter,
+        get_context_emitter,
+        set_context_emitter,
+    )
+
+    recorded = []
+
+    class RecordingSink:
+        def emit(self, event):
+            recorded.append(event)
+
+        def flush(self):
+            pass
+
+        def close(self):
+            pass
+
+    original_sink = RecordingSink()
+    active = ContextTraceEmitter(sink=original_sink, session_id="replay-run", enabled=True)
+    set_context_emitter(active)
+
+    activation = langfuse_obs.activate_context_emitter()
+    assert activation is not None
+    assert activation.emitter is active
+    assert get_context_emitter() is active
+    active.agent_start("Researcher")
+
+    assert len(recorded) == 1
+    assert len(sink_instances[0].bridge.events) == 1
+    assert sink_instances[0].bridge.events[0] is recorded[0]
+    assert recorded[0].sequence_num == 0
+    assert recorded[0].session_id == "replay-run"
+
+    activation.restore()
+    assert get_context_emitter() is active
+    assert active._sink is original_sink
+    active.agent_end("Researcher")
+    assert len(recorded) == 2
+    assert len(sink_instances[0].bridge.events) == 1
+
+
+def test_observability_session_keeps_replay_recording_with_langfuse(monkeypatch, tmp_path):
+    monkeypatch.setenv("PRAISONAI_OBSERVE", "langfuse")
+    monkeypatch.setenv("PRAISONAI_TRACES_DIR", str(tmp_path))
+    sink_instances = _install_fake_langfuse_sink(monkeypatch)
+    from praisonai.replay import record
+    from praisonaiagents.trace.context_events import get_context_emitter
+
+    with record(run_id="run-langfuse-replay") as rec:
+        with hooks.observability_session("test"):
+            assert get_context_emitter() is rec.emitter
+            get_context_emitter().agent_start("Researcher")
+        assert get_context_emitter() is rec.emitter
+        get_context_emitter().agent_end("Researcher")
+
+    assert not get_context_emitter().enabled
+    events = [
+        json.loads(line)
+        for line in rec.path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert [event["event_type"] for event in events] == [
+        "session_start",
+        "agent_start",
+        "agent_end",
+        "session_end",
+    ]
+    assert len(sink_instances[0].bridge.events) == 1
+    assert sink_instances[0].bridge.events[0].event_type.value == "agent_start"
 
 
 def test_flow_langfuse_setup_is_noop_when_observe_disabled(monkeypatch):
@@ -123,7 +239,16 @@ assert not hasattr(client_module, "HTTPBasicAuth")
 
 def test_init_observability_wires_langfuse_owner_without_breaking_stack(monkeypatch):
     calls = []
-    monkeypatch.setattr(langfuse_obs, "install_context_emitter", lambda: calls.append("install"))
+
+    class FakeActivation:
+        def restore(self):
+            calls.append("restore")
+
+    monkeypatch.setattr(
+        langfuse_obs,
+        "activate_context_emitter",
+        lambda: calls.append("activate") or FakeActivation(),
+    )
     monkeypatch.setattr(hooks, "discover_observability_sinks", lambda: [])
     monkeypatch.setattr(hooks, "_init_agentops", lambda *args, **kwargs: None)
     monkeypatch.setattr(hooks, "_end_agentops", lambda *args, **kwargs: None)
@@ -132,10 +257,11 @@ def test_init_observability_wires_langfuse_owner_without_breaking_stack(monkeypa
     try:
         run = hooks.init_observability("test-framework")
         try:
-            assert calls == ["install"]
+            assert calls == ["activate"]
             assert hooks._get_run_stack() == [run]
         finally:
             hooks.finalize_observability("test-framework", run=run)
+        assert calls == ["activate", "restore"]
         assert hooks._get_run_stack() == []
     finally:
         hooks._run_stack.reset(token)

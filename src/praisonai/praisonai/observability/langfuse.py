@@ -339,6 +339,121 @@ class LangfuseSink:
 _observability_lock = threading.Lock()
 _sink: Optional[LangfuseSink] = None
 _context_emitter: Optional[Any] = None
+_context_bridge: Optional[Any] = None
+
+
+class _ContextSinkFanout:
+    """ContextTraceSink that forwards events to several sinks.
+
+    Used when another active emitter (for example the replay recorder) already
+    owns the current context: its sink stays in place and Langfuse is attached
+    alongside it so both destinations receive the same event stream. The
+    owner-managed primary sink is the only one closed by :meth:`close`; the
+    attached Langfuse bridge is process-wide and must stay reusable.
+    """
+
+    __slots__ = ("_sinks",)
+
+    def __init__(self, *sinks: Any):
+        self._sinks = tuple(sinks)
+
+    def emit(self, event: Any) -> None:
+        for sink in self._sinks:
+            try:
+                sink.emit(event)
+            except Exception:  # noqa: BLE001 -- tracing must not crash agent work
+                logger.debug(
+                    "Context trace sink failed to emit %s",
+                    getattr(event, "event_type", None),
+                    exc_info=True,
+                )
+
+    def flush(self) -> None:
+        for sink in self._sinks:
+            try:
+                sink.flush()
+            except Exception:  # noqa: BLE001
+                logger.debug("Context trace sink flush failed", exc_info=True)
+
+    def close(self) -> None:
+        if self._sinks:
+            try:
+                self._sinks[0].close()
+            except Exception:  # noqa: BLE001
+                logger.debug("Context trace sink close failed", exc_info=True)
+
+
+class ContextEmitterActivation:
+    """Handle returned from a run-scoped context-emitter installation.
+
+    ``restore()`` undoes the installation without closing any sink: it resets
+    the contextvar token when Langfuse installed its own emitter, or restores
+    the previous sink on an already-active emitter that Langfuse fanned out to.
+    """
+
+    __slots__ = (
+        "emitter",
+        "_token",
+        "_wrapped_emitter",
+        "_previous_sink",
+        "_fanout",
+        "_reset_emitter",
+    )
+
+    def __init__(
+        self,
+        emitter: Any,
+        *,
+        token: Any = None,
+        wrapped_emitter: Any = None,
+        previous_sink: Any = None,
+        fanout: Any = None,
+        reset_emitter: Any = None,
+    ) -> None:
+        self.emitter = emitter
+        self._token = token
+        self._wrapped_emitter = wrapped_emitter
+        self._previous_sink = previous_sink
+        self._fanout = fanout
+        self._reset_emitter = reset_emitter
+
+    def restore(self) -> None:
+        if self._wrapped_emitter is not None:
+            def _restore_sink() -> None:
+                if getattr(self._wrapped_emitter, "_sink", None) is self._fanout:
+                    self._wrapped_emitter._sink = self._previous_sink
+
+            lock = getattr(self._wrapped_emitter, "_lock", None)
+            if lock is not None:
+                with lock:
+                    _restore_sink()
+            else:
+                _restore_sink()
+            self._wrapped_emitter = None
+            self._previous_sink = None
+            self._fanout = None
+        if self._token is not None:
+            try:
+                self._reset_emitter(self._token)
+            except (LookupError, ValueError):
+                # Finalized from a different context than the one that installed it.
+                logger.debug("Context emitter token belongs to another context", exc_info=True)
+            self._token = None
+
+
+def _contains_sink(sink: Any, target: Any) -> bool:
+    if sink is target:
+        return True
+    return any(_contains_sink(child, target) for child in getattr(sink, "_sinks", ()))
+
+
+def _get_context_bridge(sink: Any) -> Any:
+    """Return the cached ContextTraceSink bridge for ``sink``."""
+    global _context_bridge
+    with _observability_lock:
+        if _context_bridge is None:
+            _context_bridge = sink.context_sink()
+        return _context_bridge
 
 
 def get_sink() -> Optional[LangfuseSink]:
@@ -364,12 +479,19 @@ def get_sink() -> Optional[LangfuseSink]:
         return _sink
 
 
-def install_context_emitter() -> Optional[Any]:
-    """Install the process-wide Langfuse context emitter once.
+def activate_context_emitter() -> Optional[ContextEmitterActivation]:
+    """Install Langfuse context tracing for the current context.
 
-    No-op unless ``PRAISONAI_OBSERVE=langfuse`` and the optional dependencies are
-    available. Repeated calls reuse the same sink and emitter and re-apply the
-    emitter to the current context.
+    Returns an activation handle whose ``restore()`` undoes the change, or
+    ``None`` when Langfuse is disabled/unavailable. Behaviour:
+
+    - No active emitter: install the cached Langfuse emitter (uses
+      ``sink.context_sink()`` so ContextEvents are bridged to ActionEvents).
+    - Our Langfuse emitter already active: reuse it, nothing to undo.
+    - Another enabled emitter active (e.g. the replay recorder): keep that
+      emitter and its sequence/session state, fan its sink out to both the
+      existing destination and the Langfuse bridge, and restore the previous
+      sink on ``restore()``.
     """
     sink = get_sink()
     if sink is None:
@@ -378,7 +500,11 @@ def install_context_emitter() -> Optional[Any]:
     try:
         from praisonaiagents.trace.context_events import (
             ContextTraceEmitter,
+            reset_context_emitter,
             set_context_emitter,
+        )
+        from praisonaiagents.trace.context_events import (
+            get_context_emitter as get_active_context_emitter,
         )
     except ImportError:
         logger.debug(
@@ -387,14 +513,60 @@ def install_context_emitter() -> Optional[Any]:
         )
         return None
 
+    bridge = _get_context_bridge(sink)
     global _context_emitter
     with _observability_lock:
         if _context_emitter is None:
-            _context_emitter = ContextTraceEmitter(sink=sink, enabled=True)
-        emitter = _context_emitter
+            _context_emitter = ContextTraceEmitter(sink=bridge, enabled=True)
+        langfuse_emitter = _context_emitter
 
-    set_context_emitter(emitter)
-    return emitter
+    try:
+        current = get_active_context_emitter()
+    except Exception:  # noqa: BLE001 -- missing accessor on older cores
+        current = None
+
+    if current is langfuse_emitter:
+        return ContextEmitterActivation(langfuse_emitter)
+
+    if current is None or not getattr(current, "enabled", False):
+        token = set_context_emitter(langfuse_emitter)
+        return ContextEmitterActivation(
+            langfuse_emitter,
+            token=token,
+            reset_emitter=reset_context_emitter,
+        )
+
+    # Another active emitter owns this context (e.g. replay recorder). Keep its
+    # sequence/session state intact and attach Langfuse via a sink fanout.
+    if not _contains_sink(getattr(current, "_sink", None), bridge):
+        previous_sink = getattr(current, "_sink", None)
+        if previous_sink is not None:
+            fanout = _ContextSinkFanout(previous_sink, bridge)
+            lock = getattr(current, "_lock", None)
+            if lock is not None:
+                with lock:
+                    current._sink = fanout
+            else:
+                current._sink = fanout
+            return ContextEmitterActivation(
+                current,
+                wrapped_emitter=current,
+                previous_sink=previous_sink,
+                fanout=fanout,
+            )
+    return ContextEmitterActivation(current)
+
+
+def install_context_emitter() -> Optional[Any]:
+    """Install the process-wide Langfuse context emitter once.
+
+    No-op unless ``PRAISONAI_OBSERVE=langfuse`` and the optional dependencies are
+    available. Repeated calls reuse the same sink and emitter and never replace
+    an already-active context emitter; see :func:`activate_context_emitter` for
+    the run-scoped handle used by observability teardown.
+    """
+    activation = activate_context_emitter()
+    return activation.emitter if activation is not None else None
 
 
 def get_context_emitter() -> Optional[Any]:
@@ -405,10 +577,11 @@ def get_context_emitter() -> Optional[Any]:
 
 def reset_langfuse_observability_for_tests() -> None:
     """Clear cached sink/emitter state so tests can isolate owner behavior."""
-    global _sink, _context_emitter
+    global _sink, _context_emitter, _context_bridge
     with _observability_lock:
         _sink = None
         _context_emitter = None
+        _context_bridge = None
 
 
 class _ContextToActionBridge:
