@@ -20,7 +20,16 @@
 
 [2M+ downloads](https://pepy.tech/projects/praisonai) · [9.3K stars](https://github.com/MervinPraison/PraisonAI) · [600+ releases in the last year](https://github.com/MervinPraison/PraisonAI/releases) · [80+ contributors](https://github.com/MervinPraison/PraisonAI/graphs/contributors) · MIT
 
-**New:** [AI team chat](#ai-team-chat) in Telegram.
+## AI team chat
+
+Four agents in one Telegram group, each posting as its own bot, with spend caps and a 07:00 local-time run.
+
+```bash
+pip install "praisonai-bot[gateway,bot]"
+praisonai-bot gateway start --config examples/yaml/team-chat.yaml
+```
+
+Setup steps are at the top of [`team-chat.yaml`](examples/yaml/team-chat.yaml).
 
 <table>
 <tr>
@@ -70,17 +79,6 @@
   <br />
   <sub>A real run with <code>pip install praisonai</code>: a local Llama 3.2 model through Ollama, with no API key set.</sub>
 </p>
-
-## AI team chat
-
-Four agents in one Telegram group, each posting as its own bot, with spend caps and a 07:00 local-time run.
-
-```bash
-pip install "praisonai-bot[gateway,bot]"
-praisonai-bot gateway start --config examples/yaml/team-chat.yaml
-```
-
-Setup steps are at the top of [`team-chat.yaml`](examples/yaml/team-chat.yaml).
 
 ## How it fits together
 
