@@ -413,3 +413,37 @@ def test_budget_stop_reports_completed_stream_to_after_llm(tmp_path, monkeypatch
 
     assert [item.response for item in seen] == (["", "done"] if after_tool else ["done"])
     assert seen[-1].tokens_used == 5
+
+
+def test_custom_stream_budgets_and_sends_the_hook_accepted_prompt(tmp_path, monkeypatch):
+    agent, _ = _agent(tmp_path, monkeypatch, [])
+    agent._using_custom_llm = True
+    observed = []
+    sent = []
+
+    def stream(**kwargs):
+        sent.append(kwargs)
+        yield "ok"
+
+    def compact(messages, **kwargs):
+        observed.append([message["content"] for message in messages])
+        return [{"role": "user", "content": "short accepted prompt"}], {}
+
+    agent.llm_instance = types.SimpleNamespace(model="fake/model", get_response_stream=stream)
+    monkeypatch.setattr(agent, "_apply_context_management", compact)
+    monkeypatch.setattr(agent, "context_manager", object())
+
+    def rewrite(data):
+        data.messages[-1] = {"role": "user", "content": "accepted prompt"}
+        return HookResult.allow()
+
+    registry = agent._hook_runner.registry
+    hook_id = registry.register_function(HookEvent.BEFORE_LLM, rewrite, sequential=True)
+    try:
+        assert "".join(agent.iter_stream("original prompt")) == "ok"
+    finally:
+        registry.unregister(hook_id)
+
+    assert observed == [["accepted prompt"]]
+    assert sent[0]["prompt"] == "short accepted prompt"
+    assert sent[0]["chat_history"] == []

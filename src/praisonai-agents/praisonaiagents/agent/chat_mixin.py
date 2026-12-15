@@ -6692,15 +6692,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         tool_param,
                         memory_prefetch_context=memory_prefetch_context,
                     )
-                    if self.context_manager:
-                        stream_history, _ = self._apply_context_management(
-                            messages=self.chat_history,
-                            system_prompt=stream_system_prompt or "",
-                            tools=tool_param,
-                        )
-                        stream_history = list(stream_history)
-                    else:
-                        stream_history = self.chat_history
+                    stream_history = self.chat_history
                     durable_context = self._get_durable_run_context()
                     if durable_context is not None:
                         stream_history = durable_context.restore_messages(
@@ -6776,6 +6768,22 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         )
                         if _blocked:
                             return "failed"
+
+                    if self.context_manager:
+                        # Budget the accepted request before storing the original user turn.
+                        request_history = [
+                            *stream_llm_kwargs["chat_history"],
+                            {"role": "user", "content": stream_llm_kwargs["prompt"]},
+                        ]
+                        compacted, _ = self._apply_context_management(
+                            messages=request_history,
+                            system_prompt=stream_llm_kwargs["system_prompt"] or "",
+                            tools=stream_tools,
+                        )
+                        if compacted and compacted[-1].get("role") == "user":
+                            stream_llm_kwargs["prompt"] = compacted[-1]["content"]
+                            compacted = compacted[:-1]
+                        stream_llm_kwargs["chat_history"] = list(compacted)
 
                     if self._add_to_chat_history_if_not_duplicate("user", normalized_content):
                         # Pair partial streamed output with its accepted prompt on resume.
