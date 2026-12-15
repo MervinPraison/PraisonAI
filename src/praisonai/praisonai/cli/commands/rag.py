@@ -123,7 +123,14 @@ def rag_index(
                         result = knowledge.add(source, **scope)
                         count = len(result.get("results", [])) if isinstance(result, dict) else 0
                         if count:
-                            console.print(f"[green]✓[/green] Indexed {source}: {count} chunks")
+                            if result.get("failed_chunks") or result.get("errors"):
+                                failed.append(source)
+                                console.print(
+                                    f"[yellow]![/yellow] Indexed {count} chunks from {source}, "
+                                    "but some files or chunks failed"
+                                )
+                            else:
+                                console.print(f"[green]✓[/green] Indexed {source}: {count} chunks")
                         else:
                             # Zero chunks is not success. Knowledge swallows per-file
                             # failures, so this is the only place a user can be told
@@ -139,8 +146,6 @@ def rag_index(
                     progress.remove_task(task)
             
             if failed:
-                # "Indexing complete!" printed unconditionally, so a run in
-                # which every source failed still ended green, exit 0.
                 console.print(
                     f"\n[bold red]Indexing finished with {len(failed)} "
                     f"failed source(s)[/bold red] Collection: {collection}"
