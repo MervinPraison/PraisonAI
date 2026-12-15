@@ -143,6 +143,54 @@ def test_old_sessions_are_dropped(monkeypatch):
     assert list(reply.sessions) == ["a", "c"]  # "b" was used least recently
 
 
+def test_a_running_session_is_not_dropped(monkeypatch):
+    from praisonai_bot.integration import team_chat
+
+    monkeypatch.setattr(team_chat, "MAX_SESSIONS", 1)
+    gate = asyncio.Event()
+
+    async def post(member, text):
+        await gate.wait()
+
+    reply = make_reply(_room(), post)
+
+    async def go():
+        busy = asyncio.create_task(reply(_Msg("slow", "a")))
+        await asyncio.sleep(0)  # "a" now holds its lock
+        second = asyncio.create_task(reply(_Msg("hi", "b")))
+        await asyncio.sleep(0)
+        assert "a" in reply.sessions  # still running, so kept over the cap
+        gate.set()
+        await asyncio.gather(busy, second)
+
+    asyncio.run(go())
+
+
+def test_voices_and_on_turn_together_keep_the_telegram_path():
+    """A live group still gets each turn from its own bot, in order."""
+    from praisonai_bot.bots._room import VoicePost, reply_target
+
+    sent, seen = [], []
+
+    async def sender(channel, chat_id, thread_id, text):
+        sent.append((channel, text))
+        return VoicePost(shown=True)
+
+    members = {"lead": Member("lead", mention="writer"), "writer": Member("writer")}
+    config = RoomConfig(name="team", roster=["lead", "writer"], lead="lead")
+    room = GatewayRoom(config, members, voices={"lead": "tg_lead", "writer": "tg_writer"}, voice_sender=sender)
+
+    async def go():
+        with reply_target(room, "42", "", "supergroup") as target:
+            out = await room.achat("find flats", on_turn=_collect(seen))
+        return out, target.delivered
+
+    out, delivered = asyncio.run(go())
+    assert sent == [("tg_lead", "lead here @writer"), ("tg_writer", "writer here")]
+    assert seen == [("lead", "lead here @writer"), ("writer", "writer here")]
+    assert delivered and out == "**lead**: lead here @writer\n\n**writer**: writer here"
+
+
 def test_load_team_needs_a_room(tmp_path):
     cfg = tmp_path / "g.yaml"
     cfg.write_text(

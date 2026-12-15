@@ -12,7 +12,9 @@ import praisonaiui as aiui
 from praisonai_bot.integration.host_app import configure_host, create_host_app
 from praisonai_bot.integration.team_chat import SAMPLE_REQUEST, load_team, make_reply
 
-CONFIG = os.environ["PRAISONAI_TEAM_CONFIG"]
+CONFIG = os.environ.get("PRAISONAI_TEAM_CONFIG")
+if not CONFIG:
+    raise SystemExit("Run this app with: praisonai-bot claw --config team-chat.yaml")
 ROOM = load_team(CONFIG)
 MEMBERS = ", ".join(m.capitalize() for m in ROOM.config.roster)
 
