@@ -2693,19 +2693,11 @@ Write the complete compiled report:"""
 
             except Exception as e:
                 logger.error(f"Error executing {function_name}: {str(e)}", exc_info=True)
-                # Circuit breaker (failure on raised exception) — a raised tool
-                # exception is a failure just like an error-dict result, and the
-                # sync path's ``breaker.call`` counts it. Approval/permission/
-                # policy/guardrail denials surface as error dicts (handled
-                # above), not raises, so this path only ever sees genuine tool
-                # failures.
-                #
-                # Again only when the breaker wrapper did not run: ``acall``
-                # records the failure and re-raises, so the exception arriving
-                # here has already been counted once.
+                # The breaker counts failures from acall itself. Caller
+                # errors such as invalid arguments never count against a tool.
                 breaker_record = (
                     getattr(self, '_circuit_breaker_record', None)
-                    if breaker is None else None
+                    if breaker is None and not isinstance(e, _CALLER_ERROR_TYPES) else None
                 )
                 if breaker_record is not None:
                     breaker_record(function_name, False)

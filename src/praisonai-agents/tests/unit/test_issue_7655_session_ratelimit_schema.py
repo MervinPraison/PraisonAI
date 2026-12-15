@@ -226,3 +226,24 @@ def test_best_effort_coercion_returns_unconverted_model_input():
 
     invalid = {"item": "x"}
     assert _coerce_value(invalid, Order) is invalid
+
+
+@pytest.mark.asyncio
+async def test_invalid_model_arguments_do_not_open_async_tool_breaker(clean):
+    calls = []
+
+    async def create(order: Order) -> str:
+        """Create an order."""
+        calls.append(order)
+        return order.ship_to.city
+
+    agent = Agent(name="a", instructions="x", tools=[create])
+    for i in range(5):
+        invalid = await agent.execute_tool_async("create", {"order": {"item": str(i)}})
+        assert "ship_to" in invalid["error"]
+    assert not calls
+
+    valid = {"order": {"item": "x", "ship_to": {"street": "s", "city": "c"}}}
+    result = await agent.execute_tool_async("create", valid)
+    assert result.splitlines()[0] == "c"
+    assert len(calls) == 1
