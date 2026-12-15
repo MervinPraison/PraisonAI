@@ -403,7 +403,7 @@ def test_cli_idle_schedule_uses_yaml_contract(tmp_path):
     spec = yaml.safe_load(target.read_text())["schedules"]["digest"]
     job = schedule_job_from_config("digest", spec)
     assert (job.idle_only, job.idle_threshold_seconds) == (True, 120)
-    assert (job.session_target, job.delivery.session_id) == ("main", "live")
+    assert (job.session_target, job.session_id, job.delivery.session_id) == ("main", "live", "live")
 
 
 def test_idle_schedule_retains_legacy_numeric_interval_and_channel():

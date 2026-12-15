@@ -1037,6 +1037,8 @@ class GatewayHandler:
                         print("Error: --session-id requires --channel")
                         return 1
                     deliver["session_id"] = session_id
+                    if session_target == "main":
+                        entry["session_id"] = session_id
                 if session_target:
                     entry["session_target"] = session_target
                 if idle_only:
