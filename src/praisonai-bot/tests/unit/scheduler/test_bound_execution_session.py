@@ -5,16 +5,18 @@ import pytest
 
 from praisonaiagents import Agent, MemoryConfig
 from praisonaiagents.model_harness.scripted import ScriptedModel
+from praisonaiagents.scheduler import FileScheduleStore
 from praisonaiagents.scheduler.models import DeliveryTarget, Schedule, ScheduleJob
 from praisonai_bot.scheduler.executor import ScheduledAgentExecutor
 
 
-def _executor(agent):
+def _executor(agent, *, session_activity=None):
     delivered = []
     executor = ScheduledAgentExecutor(
         Mock(spec=["mark_run"]),
         agent_resolver=lambda agent_id: agent,
         delivery_handler=lambda target, text: delivered.append(text),
+        session_activity=session_activity,
     )
     return executor, delivered
 
@@ -40,15 +42,29 @@ def agent_in_session_a(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_silent_bound_job_continues_its_session_without_sending(agent_in_session_a):
+@pytest.mark.parametrize("schedule", [
+    Schedule(kind="at", at="2030-01-01T09:00:00Z"),
+    Schedule(kind="every", every_seconds=60),
+])
+async def test_silent_bound_job_continues_after_reopening_store(agent_in_session_a, tmp_path, schedule):
     agent, worker = agent_in_session_a
-    executor, delivered = _executor(agent)
+    agent._session_store.add_user_message("B", "Fact for B: reserve is 91")
+    store_dir = str(tmp_path / "schedules")
+    job = _job(session_target="main", session_id="A")
+    job.schedule = schedule
+    FileScheduleStore(store_dir=store_dir).add(job)
+    restored = FileScheduleStore(store_dir=store_dir).get(job.id)
+    assert restored.execution_session_id == "A"
+    assert restored.delivery is None
 
-    result = await executor._execute_one(_job(session_target="main", session_id="A"))
+    executor, delivered = _executor(agent)
+    result = await executor._execute_one(restored)
 
     assert result.status == "succeeded"
     assert delivered == []
-    assert any("budget is 40" in str(m.get("content")) for m in worker.requests[-1].messages)
+    messages = [str(m.get("content")) for m in worker.requests[-1].messages]
+    assert any("budget is 40" in text for text in messages)
+    assert all("reserve is 91" not in text for text in messages)
 
 
 @pytest.mark.asyncio
@@ -93,3 +109,25 @@ async def test_delivery_does_not_choose_the_execution_session(target, job_sessio
 
     assert agent.sessions == [expected or f"cron_{job.id}"]
     assert delivered == ["done"]
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delivery", [None, DeliveryTarget(channel="telegram", session_id="idle")])
+async def test_idle_gate_follows_the_running_session(delivery):
+    class BusyProbe:
+        def is_session_busy(self, session_id):
+            return session_id == "A"
+
+        def seconds_since_activity(self, session_id):
+            return None
+
+    agent = SessionAgent()
+    executor, delivered = _executor(agent, session_activity=BusyProbe())
+    result = await executor._execute_one(
+        _job(session_target="main", session_id="A", delivery=delivery, idle_only=True)
+    )
+    assert result.status == "skipped"
+    assert result.error == "session_active"
+    assert agent.sessions == []
+    assert delivered == []

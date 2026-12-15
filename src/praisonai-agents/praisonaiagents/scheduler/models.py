@@ -492,6 +492,13 @@ class ScheduleJob:
                 raise ValueError("idle_threshold_seconds must be finite and nonnegative")
             self.idle_threshold_seconds = value
 
+    @property
+    def execution_session_id(self) -> Optional[str]:
+        """Conversation continued by a main-session job."""
+        if self.session_target != "main":
+            return None
+        return self.session_id or (self.delivery.session_id if self.delivery else None)
+
     # ── bounded-run retirement ───────────────────────────────────────
 
     def should_retire(self, now: Optional[float] = None) -> bool:

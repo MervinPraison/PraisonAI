@@ -262,13 +262,13 @@ def is_session_idle(job: Any, probe: Any) -> bool:
 
     A session is active when a turn is in flight or the last activity was
     less than ``idle_threshold_seconds`` ago (default 60s). Jobs without
-    ``idle_only``, jobs without a ``delivery.session_id``, and callers without
-    a probe always return ``True``: busy cannot be proven, so the job runs.
+    ``idle_only``, jobs without a session, and callers without a probe always
+    return ``True``. Isolated jobs continue to watch their delivery session.
     """
     if not getattr(job, "idle_only", False) or probe is None:
         return True
     delivery = getattr(job, "delivery", None)
-    session_id = getattr(delivery, "session_id", None) if delivery else None
+    session_id = getattr(job, "execution_session_id", None) or getattr(delivery, "session_id", None)
     if not session_id:
         return True
     if probe.is_session_busy(session_id):

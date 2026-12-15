@@ -438,3 +438,15 @@ def test_yaml_session_requires_main_target(overrides):
 
     with pytest.raises(ValueError, match="session_id requires"):
         schedule_job_from_config("recheck", _spec(**overrides))
+
+
+
+def test_yaml_idle_guard_accepts_silent_execution_session():
+    from praisonai_bot.scheduler.config_loader import schedule_job_from_config
+
+    job = schedule_job_from_config(
+        "recheck", _spec(deliver=None, session_target="main", session_id="case-17", idle_only=True),
+    )
+    assert job.idle_only
+    assert job.execution_session_id == "case-17"
+    assert job.delivery is None

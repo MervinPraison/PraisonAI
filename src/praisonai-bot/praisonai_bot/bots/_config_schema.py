@@ -483,8 +483,9 @@ class ScheduleConfigSchema(BaseModel):
             raise ValueError("session_id requires a non-empty value and session_target: main")
         if self.idle_threshold_seconds is not None and not self.idle_only:
             raise ValueError("idle_threshold_seconds requires idle_only")
-        if self.idle_only and not (self.deliver and (self.deliver.session_id or "").strip()):
-            raise ValueError("idle_only requires deliver.session_id")
+        delivery_session = (self.deliver.session_id or "").strip() if self.deliver else ""
+        if self.idle_only and not (self.session_id or delivery_session):
+            raise ValueError("idle_only requires session_id or deliver.session_id")
         return self
 
 

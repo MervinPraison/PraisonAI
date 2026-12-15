@@ -72,3 +72,25 @@ the selected agent IDs in session metadata alongside the transcript. After a
 restart, an automatic room using the default disk store can replay that
 completed turn without another selection call. Each assistant reply keeps its
 usual `speaker: text` format.
+
+
+### Run a schedule with conversation context and no notification
+
+In `gateway.yaml`, name the conversation on the job itself and omit
+`deliver` to keep the run silent. The agent must already be configured for
+that session or support selecting it at call time.
+
+```yaml
+schedules:
+  recheck:
+    agent: personal
+    every: 30m
+    message: Check the open decisions.
+    session_target: main
+    session_id: decisions
+    idle_only: true
+```
+
+Schedules default to an isolated turn. For an existing main-session job,
+`deliver.session_id` remains the fallback when the agent supports selecting
+a session and the job has no explicit session ID.
