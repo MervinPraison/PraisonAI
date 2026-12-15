@@ -247,6 +247,47 @@ def test_permanent_install_survives_temporary_langfuse_restore(monkeypatch):
     assert get_context_emitter().enabled
 
 
+def test_permanent_install_inside_record_is_invalidated_after_scope(monkeypatch, tmp_path):
+    monkeypatch.setenv("PRAISONAI_OBSERVE", "langfuse")
+    monkeypatch.setenv("PRAISONAI_TRACES_DIR", str(tmp_path))
+    _install_fake_langfuse_sink(monkeypatch)
+    from praisonai.replay import record
+    from praisonaiagents.trace.context_events import get_context_emitter
+
+    with record(run_id="run-perm-record") as rec:
+        flow_helpers.setup_langfuse_context_observability()
+        assert get_context_emitter() is rec.emitter
+    assert not get_context_emitter().enabled
+
+    # A later temporary observability run must still restore the disabled
+    # context; a permanent install from inside record() must not leak.
+    with hooks.observability_session("test"):
+        pass
+    assert not get_context_emitter().enabled
+
+
+def test_successive_record_permanent_installs_release_previous_emitter(monkeypatch, tmp_path):
+    monkeypatch.setenv("PRAISONAI_OBSERVE", "langfuse")
+    monkeypatch.setenv("PRAISONAI_TRACES_DIR", str(tmp_path))
+    _install_fake_langfuse_sink(monkeypatch)
+    from praisonai.replay import record
+
+    with record(run_id="run-first-perm") as first:
+        flow_helpers.setup_langfuse_context_observability()
+        first_emitter = first.emitter
+        first_writer = first.writer
+
+    with record(run_id="run-second-perm") as second:
+        flow_helpers.setup_langfuse_context_observability()
+        assert len(langfuse_obs._fanout_attachments) <= 1
+        # The previous recording emitter's fanout was released when the new
+        # permanent installation replaced the stale one.
+        assert first_emitter._sink is first_writer
+        assert second.emitter._sink is not second.writer
+
+    assert len(langfuse_obs._fanout_attachments) <= 1
+
+
 def test_observability_session_keeps_replay_recording_with_langfuse(monkeypatch, tmp_path):
     monkeypatch.setenv("PRAISONAI_OBSERVE", "langfuse")
     monkeypatch.setenv("PRAISONAI_TRACES_DIR", str(tmp_path))

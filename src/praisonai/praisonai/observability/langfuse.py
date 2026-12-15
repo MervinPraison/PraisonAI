@@ -345,8 +345,8 @@ _context_bridge: Optional[Any] = None
 _active_run_key_var: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
     "praisonai_langfuse_run_key", default=None
 )
-_permanent_context_var: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "praisonai_langfuse_permanent", default=False
+_permanent_install_var: contextvars.ContextVar[Optional["_PermanentInstall"]] = contextvars.ContextVar(
+    "praisonai_langfuse_permanent", default=None
 )
 _fanout_attachments: Dict[int, Any] = {}
 
@@ -412,6 +412,33 @@ class _FanoutAttachment:
         self.permanent = permanent
 
 
+class _PermanentInstall:
+    """A context-local permanent Langfuse installation.
+
+    Tied to the emitter that was active when ``install_context_emitter()`` ran so
+    that an outer scope resetting the context emitter (e.g. leaving ``record()``)
+    invalidates the installation instead of leaving a sticky flag behind.
+    """
+
+    __slots__ = ("emitter", "attachment")
+
+    def __init__(self, emitter: Any, attachment: Optional["_FanoutAttachment"] = None) -> None:
+        self.emitter = emitter
+        self.attachment = attachment
+
+
+def _cleanup_stale_permanent_install(current_emitter: Any) -> None:
+    """Release a permanent install whose target emitter is no longer active."""
+    permanent = _permanent_install_var.get()
+    if permanent is None:
+        return
+    if current_emitter is permanent.emitter:
+        return
+    if permanent.attachment is not None:
+        _release_fanout_attachment(permanent.attachment)
+    _permanent_install_var.set(None)
+
+
 class ContextEmitterActivation:
     """Handle returned from a run-scoped context-emitter installation.
 
@@ -452,9 +479,10 @@ class ContextEmitterActivation:
             _release_fanout_attachment(self._attachment)
             self._attachment = None
         if self._token is not None:
-            # A process-wide/permanent Langfuse installation in this context
-            # must survive teardown of an earlier temporary activation.
-            if not _permanent_context_var.get():
+            # A permanent Langfuse installation for THIS emitter must survive
+            # teardown of an earlier temporary activation that installed it.
+            permanent = _permanent_install_var.get()
+            if not (permanent is not None and permanent.emitter is self.emitter):
                 try:
                     self._reset_emitter(self._token)
                 except (LookupError, ValueError):
@@ -570,6 +598,8 @@ def _activate_context_emitter(*, run_scoped: bool) -> Optional[ContextEmitterAct
     except Exception:  # noqa: BLE001 -- missing accessor on older cores
         current = None
 
+    _cleanup_stale_permanent_install(current)
+
     run_key_token = None
     reset_run_key = None
     if run_scoped:
@@ -587,12 +617,16 @@ def _activate_context_emitter(*, run_scoped: bool) -> Optional[ContextEmitterAct
             **kwargs,
         )
 
+    permanent_marker = None
     if not run_scoped:
-        # Permanent installation is context-local: later temporary activation
-        # teardown in this context must not undo it.
-        _permanent_context_var.set(True)
+        # Permanent installation is context-local and tied to the emitter it
+        # was paired with; leaving an outer scope that resets that emitter
+        # invalidates the marker on the next activation.
+        permanent_marker = _PermanentInstall(current if current is not None else langfuse_emitter)
 
     if current is langfuse_emitter:
+        if permanent_marker is not None:
+            _permanent_install_var.set(permanent_marker)
         return _make_activation(langfuse_emitter)
 
     if current is None or not getattr(current, "enabled", False):
@@ -605,6 +639,7 @@ def _activate_context_emitter(*, run_scoped: bool) -> Optional[ContextEmitterAct
             )
         # Permanent installation: install without a restorable token.
         set_context_emitter(langfuse_emitter)
+        _permanent_install_var.set(_PermanentInstall(langfuse_emitter))
         return _make_activation(langfuse_emitter)
 
     # Another active emitter owns this context (e.g. replay recorder). Keep its
@@ -622,6 +657,7 @@ def _activate_context_emitter(*, run_scoped: bool) -> Optional[ContextEmitterAct
                 and tracked.emitter is current
                 and _contains_sink(previous_sink, tracked.fanout)
             )
+            chosen_attachment = None
             if not _contains_sink(previous_sink, bridge):
                 fanout = _ContextSinkFanout(previous_sink, bridge)
                 _swap_emitter_sink(current, fanout)
@@ -631,6 +667,8 @@ def _activate_context_emitter(*, run_scoped: bool) -> Optional[ContextEmitterAct
                 _fanout_attachments[id(current)] = new_attachment
                 if run_scoped:
                     attachment = new_attachment
+                else:
+                    chosen_attachment = new_attachment
             elif tracked_valid:
                 if run_scoped:
                     tracked.refcount += 1
@@ -640,6 +678,12 @@ def _activate_context_emitter(*, run_scoped: bool) -> Optional[ContextEmitterAct
                     # run teardown never releases.
                     tracked.permanent = True
                     tracked.refcount += 1
+                    chosen_attachment = tracked
+                else:
+                    chosen_attachment = tracked
+            if permanent_marker is not None:
+                permanent_marker.attachment = chosen_attachment
+                _permanent_install_var.set(permanent_marker)
     return _make_activation(current, attachment=attachment)
 
 
@@ -688,7 +732,7 @@ def reset_langfuse_observability_for_tests() -> None:
         _context_bridge = None
         _fanout_attachments.clear()
     _active_run_key_var.set(None)
-    _permanent_context_var.set(False)
+    _permanent_install_var.set(None)
 
 
 class _ContextToActionBridge:
