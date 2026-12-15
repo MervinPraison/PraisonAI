@@ -208,14 +208,30 @@ def test_legacy_default_app_modules_still_build_their_preset(app_dir, preset_nam
     """``praisonai.ui_bot.default_app`` and friends keep working, from the registry."""
     from praisonai.integration import host_app
 
+    module_name = f"praisonai.{app_dir}.default_app"
+    # Importing the shim here caches it with ``app = ("built", preset)``. Save
+    # whatever was in ``sys.modules`` beforehand so the stub can be undone
+    # afterwards: ``monkeypatch.delitem`` records no restore when the shim was
+    # not imported yet, which would leave the fake cached for later tests that
+    # expect a real ``build_ui_app`` result.
+    original = sys.modules.get(module_name)
     monkeypatch.setattr(host_app, "build_ui_app", lambda preset: ("built", preset))
-    monkeypatch.delitem(sys.modules, f"praisonai.{app_dir}.default_app", raising=False)
+    monkeypatch.delitem(sys.modules, module_name, raising=False)
 
-    module = importlib.import_module(f"praisonai.{app_dir}.default_app")
+    try:
+        module = importlib.import_module(module_name)
 
-    built, preset = module.app
-    assert built == "built"
-    assert preset is get_preset(preset_name)
+        built, preset = module.app
+        assert built == "built"
+        assert preset is get_preset(preset_name)
+    finally:
+        if original is None:
+            sys.modules.pop(module_name, None)
+        else:
+            sys.modules[module_name] = original
+
+    # The stubbed module must not survive into later tests.
+    assert sys.modules.get(module_name) is not module
 
 
 @pytest.mark.parametrize("app_dir", sorted(SHIMS))
