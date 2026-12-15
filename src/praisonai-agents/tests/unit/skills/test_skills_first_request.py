@@ -8,7 +8,7 @@ while the system prompt was assembled, after tools were snapshotted.
 
 import asyncio
 from copy import deepcopy
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from threading import Event
 
 import pytest
