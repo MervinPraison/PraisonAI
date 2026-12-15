@@ -1727,6 +1727,16 @@ version: 1.0.0
         self._validator.clear_cache()
         self._discovered = False
 
+    def __deepcopy__(self, memo):
+        """Copy the in-memory index with a fresh lock for pending mutations."""
+        from copy import deepcopy
+
+        clone = type(self).__new__(type(self))
+        memo[id(self)] = clone
+        memo[id(self._pending_lock)] = threading.Lock()
+        clone.__dict__.update(deepcopy(self.__dict__, memo))
+        return clone
+
     def __len__(self) -> int:
         """Get number of loaded skills."""
         return len(self._skills)

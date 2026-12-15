@@ -7,6 +7,7 @@ while the system prompt was assembled, after tools were snapshotted.
 """
 
 import asyncio
+from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 
@@ -172,6 +173,18 @@ def test_stream_and_astart_include_skills_on_first_request(project):
             list(agent.start("first", stream=True))
         assert SKILL_NAME in model.requests[0].system_prompt
         assert model.requests[0].tool_names == ("read_file",)
+
+
+def test_agent_with_initialized_skills_can_be_deepcopied(project):
+    agent = Agent(instructions="Helper.", skills=SkillsConfig(auto_discover=True))
+    assert SKILL_NAME in agent.get_skills_prompt()
+
+    clone = deepcopy(agent)
+
+    assert SKILL_NAME in clone.get_skills_prompt()
+    assert clone.skill_manager is not agent.skill_manager
+    clone.skill_manager.clear()
+    assert SKILL_NAME in agent.get_skills_prompt()
 
 
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
