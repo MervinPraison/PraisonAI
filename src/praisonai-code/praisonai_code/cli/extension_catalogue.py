@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 
 _EXTRA_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _PACKAGE = "praisonai-tools"
+_NORMALIZE_NAME = re.compile(r"[-_.]+")
 
 
 @dataclass(frozen=True)
@@ -32,6 +33,10 @@ class CatalogueEntry:
         return f"{_PACKAGE}[{','.join(self.extras)}]"
 
 
+def _canonical_name(name: str) -> str:
+    return _NORMALIZE_NAME.sub("-", name).lower()
+
+
 def load_catalogue() -> List[CatalogueEntry]:
     """Return shipped ``praisonai-tools`` entries with a valid declared extra."""
     try:
@@ -40,28 +45,39 @@ def load_catalogue() -> List[CatalogueEntry]:
     except ImportError:
         return []
 
-    entries = []
     try:
-        # The merged catalogue also lists third-party entry points; keep only
-        # names exported by praisonai-tools and not claimed by another dist.
-        external_names = {
-            ep.name for ep in metadata.entry_points(group="praisonai.tools")
-            if getattr(getattr(ep, "dist", None), "name", None) != _PACKAGE
+        declared_extras = {
+            _canonical_name(extra)
+            for extra in metadata.metadata(_PACKAGE).get_all("Provides-Extra", [])
         }
-        official_names = set(shipped_names) - external_names
-        for item in list_tools():
-            get = item.get if isinstance(item, dict) else (lambda k, d=None, i=item: getattr(i, k, d))
-            name, extras, summary = get("name"), get("extras") or (), get("summary") or ""
+        official_names = set(shipped_names) - {
+            ep.name for ep in metadata.entry_points(group="praisonai.tools")
+            if _canonical_name(getattr(getattr(ep, "dist", None), "name", None) or "") != _PACKAGE
+        }
+        items = list_tools()
+    except Exception as exc:
+        logger.debug("PraisonAI-Tools catalogue unavailable: %s", exc)
+        return []
+
+    entries = []
+    for item in items:
+        try:
+            if isinstance(item, dict):
+                name, extras, summary = item.get("name"), item.get("extras"), item.get("summary")
+            else:
+                name, extras, summary = item.name, item.extras, getattr(item, "summary", "")
             if (
                 isinstance(name, str) and name in official_names
                 and isinstance(extras, (list, tuple)) and extras
-                and all(isinstance(x, str) and _EXTRA_RE.fullmatch(x) for x in extras)
+                and all(
+                    isinstance(extra, str) and _EXTRA_RE.fullmatch(extra)
+                    and _canonical_name(extra) in declared_extras
+                    for extra in extras
+                )
             ):
-                entries.append(CatalogueEntry(
-                    name=name, extras=tuple(extras), summary=summary if isinstance(summary, str) else "",
-                ))
-    except Exception as exc:
-        logger.debug("praisonai_tools catalogue unavailable: %s", exc)
+                entries.append(CatalogueEntry(name, tuple(extras), summary if isinstance(summary, str) else ""))
+        except Exception as exc:
+            logger.debug("Skipping unreadable PraisonAI-Tools catalogue entry: %s", exc)
     return entries
 
 

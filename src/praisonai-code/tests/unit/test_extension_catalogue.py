@@ -3,6 +3,7 @@
 import importlib.metadata
 import sys
 import types
+from email.message import Message
 
 import pytest
 from typer.testing import CliRunner
@@ -30,6 +31,10 @@ def _first_party(monkeypatch, items, exported=None, entry_points=()):
     shipped.__all__ = exported if exported is not None else [i["name"] for i in items]
     monkeypatch.setitem(sys.modules, shipped.__name__, shipped)
     monkeypatch.setattr(importlib.metadata, "entry_points", lambda **kw: list(entry_points))
+    distribution = Message()
+    for extra in ("wordpress", "google-search", "amb", "other"):
+        distribution["Provides-Extra"] = extra
+    monkeypatch.setattr(importlib.metadata, "metadata", lambda name: distribution)
 
 
 def _resolver(monkeypatch, available):
@@ -58,13 +63,32 @@ def test_only_shipped_tools_with_declared_extras_are_installable(monkeypatch):
         entry_points=[
             types.SimpleNamespace(name="OtherTool"),
             types.SimpleNamespace(name="AmbiguousTool", dist=types.SimpleNamespace(name="third-party")),
-            types.SimpleNamespace(name="WordPressTool", dist=types.SimpleNamespace(name="praisonai-tools")),
+            types.SimpleNamespace(name="WordPressTool", dist=types.SimpleNamespace(name="PraisonAI_Tools")),
         ],
     )
     assert [e.name for e in cat.load_catalogue()] == ["WordPressTool"]
     assert cat.get_entry("WordPressTool").requirement == "praisonai-tools[wordpress]"
     assert cat.get_entry("JiraTool") is None
     assert [e.name for e in cat.search_catalogue("posts")] == ["WordPressTool"]
+
+
+def test_unknown_extra_and_unreadable_entry_do_not_remove_valid_neighbours(monkeypatch):
+    class Unreadable:
+        @property
+        def name(self):
+            raise ValueError("bad catalogue entry")
+
+    _first_party(
+        monkeypatch,
+        [
+            {"name": "WordPressTool", "extras": ["wordpress"]},
+            Unreadable(),
+            {"name": "JiraTool", "extras": ["jira"]},
+            {"name": "GoogleSearchTool", "extras": ["Google_Search"]},
+        ],
+        exported=["WordPressTool", "JiraTool", "GoogleSearchTool"],
+    )
+    assert [entry.name for entry in cat.load_catalogue()] == ["WordPressTool", "GoogleSearchTool"]
 
 
 def test_search_keeps_jira_discoverable_and_lists_wordpress_install(monkeypatch):
