@@ -390,7 +390,7 @@ def create_lazy_getattr(registry: PluginRegistry[T]) -> Callable[[str], T]:
         
     Example:
         # In __init__.py:
-        from ._registry import create_lazy_getattr
+        from praisonaiagents.plugins.registry import create_lazy_getattr
         
         # Assuming you have a registry instance
         __getattr__ = create_lazy_getattr(my_registry)
