@@ -1,16 +1,8 @@
 # Agent Instructions
 
-You are working on the PraisonAI project.
+## Project guidelines
 
-## Project Guidelines
-- Follow the existing code style and conventions
-- Be concise and helpful in responses  
-- Test implementation thoroughly
-- Ensure backward compatibility with existing APIs
-- Follow protocol-driven design. Use the routing table to find the owning package and [ARCHITECTURE.md](ARCHITECTURE.md) §2 for dependency direction.
-- Preserve old `praisonai.*` imports and CLI entry points when moving code between packages. See §2.3 of the [Python SDK guide](src/praisonai-agents/AGENTS.md) and the [shim helpers](src/praisonai/praisonai/cli/_shim.py).
-- When reviewing a PR or an issue, evaluate whether the change addresses a framework concern or a user goal, and design its surface (params, naming, defaults) accordingly
-- The aim of this package is to stay **lightweight and powerful**. Do a critical review at each stage — when triaging an issue, when planning a fix, and when reviewing/implementing a PR. Reject scope creep for the sake of adding features: if a capability already exists (e.g. via existing Agent params like `instructions`/`backstory`/`tools`/`hooks`/`memory`), prefer it over a new API surface. A change must genuinely strengthen the SDK (simpler, more robust, more user-friendly) — do not add knobs, params, modules, or exports that have no live consumer or that merely duplicate existing behaviour.
+Follow existing conventions, preserve public behavior and test affected entry points. Place changes in the owning package and follow the dependency direction in [ARCHITECTURE.md](ARCHITECTURE.md) §2. Keep core protocol-driven and lightweight. During triage, design and review, prefer existing Agent capabilities and require a real consumer for any new surface. Preserve legacy `praisonai.*` imports and CLI entry points using the [Python SDK guide](src/praisonai-agents/AGENTS.md) §2.3 and the [shim helpers](src/praisonai/praisonai/cli/_shim.py).
 
 ## Issue and PR routing
 
@@ -41,14 +33,9 @@ For TS/JS issues and PRs, always read the TypeScript SDK guide. Implement fixes 
 
 ## Reviewing a pull request
 
-- Use the [PR maintenance runbook](.github/PR_MAINTENANCE.md) for hourly queue reviews and merge verification.
-- Use the review instructions from `main` and record the PR head SHA you reviewed. Read the full diff and the guides for each package it affects.
-- Trace changes to public APIs, dependencies, entry points or shared protocols into the packages and legacy paths that consume them.
-- Report actionable findings with file and line references. List which tests ran, their results and any unavailable checks. A green shard establishes coverage only for the tests it collects.
-- Grade SDK value as **Strong** for a material, evidenced user or framework benefit in the owning package, **Marginal** for a limited or weakly evidenced benefit, or **Insufficient** for duplicate behavior, unjustified API surface, or work in the wrong package. Report merge readiness separately from SDK value.
-- Keep review-only requests read-only. Apply or push fixes only when asked.
-- **Claude Assistant** automatically triages newly opened issues from first-time external reporters (`NONE`, read-only) using the root and package guides from `main`, posting a link to the Actions run summary. Issues opened by established contributors (`OWNER`/`MEMBER`/`COLLABORATOR`/`CONTRIBUTOR`) or labeled `claude` by the owner automatically run `fix-issue` and open a ready-for-review PR. Same-repo non-draft PRs targeting `main` automatically run read-only `review-pr` using `main`'s trusted policy, and owner `@claude` comments on open same-repo PRs run `fix-pr` on the PR branch. Daily UTC defaults are 20 automatic issue runs (`vars.CLAUDE_MAX_DAILY_RUNS`) and 75 automatic PR review runs (`vars.CLAUDE_MAX_DAILY_PR_REVIEWS`). Earlier active PR runs reserve slots during setup. Completed runs count once if their `Run Claude` step started. Manual `workflow_dispatch` and owner `@claude` comments bypass the cap.
-- The owner can also manually dispatch `triage-issue`, `review-pr` (advisory SDK value grade on a specific PR commit), `fix-issue`, or `fix-pr` from `main`. Supply a `validation` command to run the affected package tests before publication. When the command is omitted, PR CI checks run automatically on the opened PR.
+Follow the [PR maintenance runbook](.github/PR_MAINTENANCE.md). Use trusted `main` policy, read the full diff and applicable package guides, and record the reviewed SHA. Grade SDK value (Strong, Marginal or Insufficient) and merge readiness independently. Trace affected APIs, dependencies and legacy paths. Cite findings with locations and report what passed, skipped or could not run. Edit or push only when authorized.
+
+The [Claude Assistant workflow](.github/workflows/claude.yml) and [runbook](.github/PR_MAINTENANCE.md) cover hosted review. First-time external issues get read-only triage. Contributor or owner-labeled issues can get fixes. Same-repo, ready PRs to `main` get advisory reviews. Owners can use `@claude` on a same-repo PR or dispatch a supported mode from `main` and supply a package test command. Daily UTC defaults are 20 issue runs and 75 PR reviews (`CLAUDE_MAX_DAILY_RUNS`, `CLAUDE_MAX_DAILY_PR_REVIEWS`). Earlier active reviews reserve slots. A completed run counts once if its Claude step started. Manual runs and owner comments bypass the cap.
 
 ## Before you build
 
@@ -73,6 +60,8 @@ Check these before writing code. If a check fails, move the code or drop the cha
 - Guard and ratchet tests (`tests/unit/named_loggers/`, `test_silent_except_ratchet.py`, `tests/unit/contract/`, `tests/unit/security/`, `tools/test_outbound_fetch_guard.py`, `test_tier_dependencies.py`) encode decisions. Fix the code, not the guard.
 
 ## Security
+
+Follow the private reporting process in [SECURITY.md](SECURITY.md).
 
 - Report and discuss vulnerabilities only through private advisories, as `SECURITY.md` describes. Do not describe an unfixed vulnerability in a public issue, PR title, PR body or commit message; use a neutral title.
 - Fix the class, not one input: a path check, URL check, bind default or approval gate belongs in one shared helper with a test that covers every caller.
