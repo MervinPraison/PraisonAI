@@ -147,9 +147,10 @@ class ModelOverride:
         """Explicit provider, else the provider inferred from the model name."""
         return self.provider or _resolve_provider(self.model)
 
-    def fingerprint(self) -> tuple[str, str | None, str | None, bool]:
+    def fingerprint(self) -> tuple[str, str, str | None, str | None, bool]:
         return (
             self.api_model,
+            self.runtime_model,
             self.provider,
             self.base_url,
             self.allow_existing_credentials,

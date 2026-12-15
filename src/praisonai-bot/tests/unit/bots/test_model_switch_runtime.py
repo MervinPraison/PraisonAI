@@ -507,6 +507,10 @@ async def test_shared_group_session_skips_unapproved_endpoint(tmp_path):
     # The group shares its transcript: the sender's new endpoint must not be
     # installed for the group turn, so the configured model stays in use.
     await mgr.chat(agent, "alice", "hello", chat_id="-100123", thread_id="")
+    turn = agent.seen[-1]
+    assert turn["llm"] == "gpt-4o"
+    assert turn["llm_instance"] is None
+    assert turn["openai_client"] is None
     assert agent.llm == "gpt-4o"
 
 
@@ -556,3 +560,37 @@ async def test_failed_override_read_is_not_cached_as_a_miss(tmp_path):
     second._store.get_session = flaky
     assert second.get_model_override("u1") is None
     assert second.get_model_override("u1") is not None
+
+
+@pytest.mark.asyncio
+async def test_cancelled_turn_keeps_model_until_worker_stops():
+    import asyncio
+    import threading
+
+    class BlockingAgent(_EndpointAgent):
+        def __init__(self):
+            super().__init__("gpt-4o")
+            self.started = threading.Event()
+            self.release = threading.Event()
+
+        def chat(self, prompt):
+            if prompt == "slow":
+                self.started.set()
+                self.release.wait(2)
+            return super().chat(prompt)
+
+    agent = BlockingAgent()
+    mgr = BotSessionManager(platform="telegram")
+    handle_model_command(mgr, "u1", "gpt-4o-mini", agent)
+
+    task = asyncio.create_task(mgr.chat(agent, "u1", "slow"))
+    await asyncio.to_thread(agent.started.wait, 2)
+    task.cancel()
+    await asyncio.sleep(0.05)
+    assert not task.done()
+    assert agent.llm == "gpt-4o-mini"
+
+    agent.release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert agent.llm == "gpt-4o"

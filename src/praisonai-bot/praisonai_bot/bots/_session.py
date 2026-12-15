@@ -1967,6 +1967,7 @@ class BotSessionManager:
                         _restore_model = None
                         _clarify_token = None
                         _clarify_asked: List[Any] = []
+                        _worker_future = None
                         # Capture the unchanged configured settings before this
                         # turn swaps any model/client on the shared agent.
                         self._remember_agent_config(agent)
@@ -2150,16 +2151,27 @@ class BotSessionManager:
                                     _chat_kwargs['attachments'] = attachments
                                 chat_call = partial(agent.chat, turn_prompt, **_chat_kwargs)
                                 
-                                # Run with timeout and interruption support
+                                # Run with timeout and interruption support. Keep
+                                # the worker future shielded so a timeout/cancel
+                                # cannot orphan it while it still holds this
+                                # turn's messages; restoration waits for worker
+                                # completion in the finally below.
+                                _worker_future = loop.run_in_executor(
+                                    None, _ctx.run, chat_call
+                                )
                                 try:
                                     response = await asyncio.wait_for(
-                                        loop.run_in_executor(None, _ctx.run, chat_call),
+                                        asyncio.shield(_worker_future),
                                         timeout=self._run_timeout if self._run_timeout > 0 else None,
                                     )
                                 except asyncio.TimeoutError:
                                     if controller:
                                         controller.request("run timeout")
                                     raise BotRunTimeout(f"Agent run timed out after {self._run_timeout}s")
+                                except asyncio.CancelledError:
+                                    if controller:
+                                        controller.request("cancelled")
+                                    raise
                                 finally:
                                     if progress_emitter is not None and progress_callback is not None:
                                         try:
@@ -2191,6 +2203,19 @@ class BotSessionManager:
                                     )
                             raise
                         finally:
+                            # A cancelled/timed-out executor worker can still be
+                            # running with this turn's messages. Do not restore
+                            # the shared client or release the agent lock until
+                            # the worker has actually stopped, or a later user's
+                            # endpoint override could receive those messages.
+                            if _worker_future is not None and not _worker_future.done():
+                                while not _worker_future.done():
+                                    try:
+                                        await asyncio.shield(_worker_future)
+                                    except asyncio.CancelledError:
+                                        continue
+                                    except Exception:
+                                        break
                             agent.chat_history = saved_history
                             if _clarify_token is not None:
                                 from praisonaiagents.tools.clarify import reset_clarify_handler
