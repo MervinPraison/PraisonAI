@@ -162,7 +162,8 @@ def _encode_structured_tool_result(value: Any, *, media: bool = False) -> Any:
     if isinstance(value, BaseModel):
         if not isinstance(content, list) or not any(_is_binary_image(p) for p in content):
             return value.model_dump(mode="json")
-        if "content" not in type(value).model_fields:
+        model_type = type(value)
+        if "content" not in model_type.model_fields and not model_type.__pydantic_decorators__.model_serializers:
             if value.model_extra and "content" in value.model_extra:
                 value = value.model_copy(update={"content": [_json_media_part(p) for p in content]})
             return value.model_dump(mode="json")
@@ -175,7 +176,7 @@ def _encode_structured_tool_result(value: Any, *, media: bool = False) -> Any:
 
 
 def _contains_image_parts(parts: Any) -> bool:
-    return isinstance(parts, list) and any(
+    return isinstance(parts, (list, tuple)) and any(
         isinstance(part, dict) and part.get("type") in ("image", "image_url")
         for part in parts
     )
@@ -202,11 +203,22 @@ def _dump_media_model(value: BaseModel) -> Any:
     from pydantic_core import core_schema
 
     model_type = type(value)
+    content_field = model_type.model_fields.get("content")
+    media_keys = {"content"}
+    if content_field is not None and model_type.model_config.get("serialize_by_alias"):
+        alias = content_field.serialization_alias
+        if alias:
+            media_keys.add(alias)
 
     def encode_images(parts):
-        if isinstance(parts, list):
+        if isinstance(parts, (list, tuple)):
             return [_json_media_part(part) for part in parts]
         return parts
+
+    def encode_extra_content(candidate):
+        if isinstance(candidate, BaseModel) and candidate.model_extra and "content" in candidate.model_extra:
+            return candidate.model_copy(update={"content": encode_images(candidate.model_extra["content"])})
+        return candidate
 
     # Adapt content before JSON encoding, including when a model serializer
     # supplies its own result instead of delegating to the field serializer.
@@ -218,14 +230,24 @@ def _dump_media_model(value: BaseModel) -> Any:
             render_model = model_serializer.get("function")
             if render_model is not None:
                 def serialize_model(*args):
+                    if content_field is None and model_serializer["type"] == "function-wrap":
+                        instance, delegate, *rest = args
+                        # Adapt only the handler input so the custom serializer sees its original bytes.
+
+                        def encode_handler_input(candidate, *tail):
+                            return delegate(encode_extra_content(candidate), *tail)
+
+                        args = (instance, encode_handler_input, *rest)
                     result = render_model(*args)
                     if isinstance(result, dict):
-                        key = _media_content_key(model_type, result)
-                        if isinstance(result.get(key), list):
-                            return {**result, key: encode_images(result[key])}
+                        return {key: encode_images(part) if key in media_keys else part
+                                for key, part in result.items()}
                     return result
 
                 schema["serialization"] = {**model_serializer, "function": serialize_model}
+            if content_field is None:
+                return schema
+
             model = schema["schema"]
             while "schema" in model and model["type"] != "model-fields":
                 model = model["schema"]

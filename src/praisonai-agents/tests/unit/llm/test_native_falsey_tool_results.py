@@ -346,6 +346,55 @@ async def test_media_preserves_content_serialization_alias(monkeypatch, mode, da
     assert images == ['data:image/png;base64,YWJj']
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["sync", "async", "stream"])
+@pytest.mark.parametrize("wrapped", [False, True])
+async def test_extra_media_model_serializer_gets_original_bytes(monkeypatch, mode, wrapped):
+    import base64
+
+    class Extra(BaseModel):
+        model_config = {"extra": "allow"}
+
+    def render(parts):
+        image, = parts
+        return [{"type": "image", "data": base64.b64encode(image["data"]).decode()}]
+
+    class Plain(Extra):
+        @model_serializer
+        def serialize_model(self):
+            return {"content": render(self.content)}
+
+    class Wrapped(Extra):
+        @model_serializer(mode="wrap")
+        def serialize_model(self, handler):
+            return {**handler(self), "content": render(self.content)}
+
+    report = (Wrapped if wrapped else Plain)(content=[{"type": "image", "data": b"\xff\x00"}])
+    messages = await assert_tool_result(monkeypatch, mode, report, "[tool returned media; see attached content]")
+    images = [p["image_url"]["url"] for m in messages if isinstance(m["content"], list)
+              for p in m["content"] if p["type"] == "image_url"]
+    assert images == ["data:image/png;base64,/wA="]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["sync", "async", "stream"])
+async def test_media_tuples_under_content_alias_are_encoded(monkeypatch, mode):
+    class Report(BaseModel):
+        model_config = {"serialize_by_alias": True}
+        content: list = Field(serialization_alias="attachments")
+
+        @model_serializer
+        def render(self):
+            return {"content": self.content, "attachments": tuple(self.content)}
+
+    report = Report(content=[{"type": "image", "data": b"\xff\x00"}])
+    expected = json.dumps({"content": [{"type": "image", "data": "data:image/png;base64,/wA="}]})
+    messages = await assert_tool_result(monkeypatch, mode, report, expected)
+    images = [p["image_url"]["url"] for m in messages if isinstance(m["content"], list)
+              for p in m["content"] if p["type"] == "image_url"]
+    assert images == ["data:image/png;base64,/wA="]
+
+
 async def assert_tool_result(monkeypatch, mode, value, expected):
     client = OpenAIClient(api_key='sk-test-not-real')
     tool = SimpleNamespace(id='call-result', type='function',
