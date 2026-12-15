@@ -869,6 +869,22 @@ def _clean_commit_message(raw: str) -> str:
         msg = "\n".join(lines).strip()
     return msg
 
+def _resolve_legacy_cli_model(explicit_model: str | None = None) -> str:
+    """Preserve configured models and only migrate the native OpenAI fallback."""
+    configured_model = explicit_model or os.getenv("MODEL_NAME") or os.getenv("OPENAI_MODEL_NAME")
+    if configured_model:
+        return configured_model
+
+    base_url = os.getenv("OPENAI_BASE_URL") or os.getenv("OPENAI_API_BASE")
+    if base_url and base_url.rstrip("/") != "https://api.openai.com/v1":
+        # A compatible endpoint can still serve this ID after OpenAI retires it.
+        return "gpt-4o-mini"
+
+    from praisonaiagents.llm.model_providers import DEFAULT_MODEL
+
+    return DEFAULT_MODEL
+
+
 def handle_commit_command(self, args: list):
     """
     Handle AI commit message generation.
@@ -995,12 +1011,7 @@ Format:
 
 Keep the first line under 72 characters.
 Be specific about what changed and why.""",
-            llm=(
-                getattr(getattr(self, 'args', None), 'llm', None)
-                or os.environ.get("MODEL_NAME")
-                or os.environ.get("OPENAI_MODEL_NAME")
-                or "gpt-4o-mini"
-            )
+            llm=_resolve_legacy_cli_model(getattr(getattr(self, 'args', None), 'llm', None))
         )
         
         prompt = f"""Generate a commit message for these changes:
@@ -1107,7 +1118,7 @@ def handle_context_command(self, url: str, goal: str, auto_analyze: bool = False
         
         # Use the same model configuration pattern as other CLI commands
         # Priority order: MODEL_NAME > OPENAI_MODEL_NAME for model selection
-        model_name = os.environ.get("MODEL_NAME") or os.environ.get("OPENAI_MODEL_NAME", "gpt-4o-mini")
+        model_name = _resolve_legacy_cli_model()
         
         # Create ContextAgent with user's LLM configuration
         agent = ContextAgent(llm=model_name, auto_analyze=auto_analyze)
