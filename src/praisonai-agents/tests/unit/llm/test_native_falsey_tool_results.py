@@ -114,6 +114,30 @@ async def test_media_keeps_unrecognized_content(monkeypatch, mode, model, data, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['sync', 'async', 'stream'])
+@pytest.mark.parametrize('model', [False, True])
+async def test_media_keeps_embedded_resource_values(monkeypatch, mode, model):
+    @dataclass
+    class Report:
+        content: list
+
+    class ReportModel(BaseModel):
+        content: list
+
+    resource = {'type': 'resource', 'resource': {'uri': 'note://report', 'text': 'critical'}}
+    report = (ReportModel if model else Report)(
+        content=[{'type': 'image', 'data': 'YWJj'}, resource])
+    messages = await assert_tool_result(
+        monkeypatch, mode, report,
+        json.dumps({'content': [resource]}) + '\n[file: file (application/octet-stream)]',
+    )
+    followup = next(m for m in messages if m['role'] == 'user' and isinstance(m['content'], list))
+    assert [p['image_url']['url'] for p in followup['content'] if p['type'] == 'image_url'] == [
+        'data:image/png;base64,YWJj'
+    ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('mode', ['async', 'stream'])
 @pytest.mark.parametrize('drop', [True, False])
 @pytest.mark.parametrize('when', ['always', 'json'])

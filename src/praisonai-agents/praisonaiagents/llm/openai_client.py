@@ -255,8 +255,10 @@ def _with_media_metadata(value: Any, serialized: str) -> Any:
     if not isinstance(metadata, dict) or not isinstance(metadata.get("content"), list):
         return None
     parts = metadata.pop("content")
-    # The media formatter skips unrecognized entries once it finds an image.
-    remaining = [part for part in parts if not _coerce_parts([part])]
+    # The media formatter skips unrecognized entries once it finds an image and
+    # renders file/resource entries as a name/MIME placeholder only.
+    remaining = [part for part in parts
+                 if not any(p["type"] in ("text", "image", "image_url") for p in _coerce_parts([part]))]
     if remaining:
         metadata["content"] = remaining
     if not metadata:
