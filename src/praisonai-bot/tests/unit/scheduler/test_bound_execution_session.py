@@ -131,3 +131,10 @@ async def test_idle_gate_follows_the_running_session(delivery):
     assert result.error == "session_active"
     assert agent.sessions == []
     assert delivered == []
+
+
+
+def test_bound_session_normalizes_whitespace_and_rejects_blank():
+    with pytest.raises(ValueError, match="session_id must be a non-empty string"):
+        _job(session_target="main", session_id="  ")
+    assert _job(session_target="main", session_id=" A ").execution_session_id == "A"

@@ -484,6 +484,10 @@ class ScheduleJob:
     session_id: Optional[str] = None
 
     def __post_init__(self) -> None:
+        if self.session_id is not None:
+            if not isinstance(self.session_id, str) or not self.session_id.strip():
+                raise ValueError("session_id must be a non-empty string")
+            self.session_id = self.session_id.strip()
         if not isinstance(self.idle_only, bool):
             raise ValueError("idle_only must be a boolean")
         if self.idle_threshold_seconds is not None:
@@ -564,11 +568,11 @@ class ScheduleJob:
             "created_at": self.created_at,
             "last_run_at": self.last_run_at,
         }
+        if self.session_id:
+            d["session_id"] = self.session_id
         # Bounded-run stop conditions. Only persist when configured / non-zero
         # so unbounded jobs stay byte-for-byte unchanged and fully backward
         # compatible; ``run_count`` is persisted only once it starts counting.
-        if self.session_id:
-            d["session_id"] = self.session_id
         if self.max_runs is not None:
             d["max_runs"] = self.max_runs
         if self.run_count:
