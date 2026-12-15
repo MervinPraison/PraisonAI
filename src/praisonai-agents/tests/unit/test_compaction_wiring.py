@@ -80,6 +80,36 @@ class TestCompactionMaxTokensResolution:
         # Must be far above the old flat 8000 for a large-context model.
         assert resolved > 8000
 
+    def test_unset_keeps_room_when_output_reserve_fills_window(self, monkeypatch):
+        """litellm reports max_output_tokens == window for many local models."""
+        from praisonaiagents.config.feature_configs import ExecutionConfig
+        from praisonaiagents.compaction import ContextCompactor
+        from praisonaiagents.context import budgeter
+
+        monkeypatch.setattr(budgeter, "get_model_limit", lambda model: 8192)
+        monkeypatch.setattr(budgeter, "get_output_reserve", lambda model: 8192)
+        agent = self._make_agent("ollama/llama3")
+        cfg = ExecutionConfig(context_compaction=True)
+        resolved = agent._resolve_compaction_max_tokens(cfg)
+        assert resolved == 8192 // 4
+
+        compactor = ContextCompactor(max_tokens=resolved)
+        msgs = [
+            {"role": "system", "content": "You are helpful."},
+            {"role": "user", "content": "hi"},
+        ]
+        assert compactor.needs_compaction(msgs) is False
+
+    def test_unset_unchanged_when_reserve_leaves_room(self, monkeypatch):
+        from praisonaiagents.config.feature_configs import ExecutionConfig
+        from praisonaiagents.context import budgeter
+
+        monkeypatch.setattr(budgeter, "get_model_limit", lambda model: 128000)
+        monkeypatch.setattr(budgeter, "get_output_reserve", lambda model: 16384)
+        agent = self._make_agent("gpt-4o")
+        cfg = ExecutionConfig(context_compaction=True)
+        assert agent._resolve_compaction_max_tokens(cfg) == int(128000 * 0.8) - 16384
+
     @staticmethod
     def _content_for_tokens(compactor, target_tokens):
         """Build text whose size is measured by the compactor's own tokeniser.
