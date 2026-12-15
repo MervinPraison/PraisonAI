@@ -16,6 +16,7 @@ import math
 import os
 import re
 import secrets
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -1889,22 +1890,31 @@ class WebSocketGateway:
             # Only a presented credential is an attempt: a request with no
             # token at all is answered 401 and must not spend the client's
             # guess budget, nor turn into a 429 on a later unauthenticated
-            # call from the same address.
-            if not await asyncio.to_thread(
-                _operator_rate.allow, "operator_token", client_ip
-            ):
+            # call from the same address. The check and the successful reset
+            # run as one critical section per client inside the worker thread:
+            # offloading them separately would let concurrent valid requests
+            # all observe an incremented bucket before any reset runs and get
+            # 429 despite every token being correct.
+            def _verify_operator_token() -> int:
+                with _operator_client_lock(client_ip):
+                    if not _operator_rate.allow("operator_token", client_ip):
+                        return 429
+                    if not secrets.compare_digest(token, self.config.auth_token):
+                        return 403
+                    _operator_rate.reset("operator_token", client_ip)
+                    return 0
+
+            status = await asyncio.to_thread(_verify_operator_token)
+            if status == 429:
                 return JSONResponse(
                     {"error": "Too many authentication attempts"},
                     status_code=429,
                 )
-            if not secrets.compare_digest(token, self.config.auth_token):
+            if status == 403:
                 return JSONResponse(
                     {"error": "Invalid authentication token"},
                     status_code=403,
                 )
-            await asyncio.to_thread(
-                _operator_rate.reset, "operator_token", client_ip
-            )
             return None
 
         def _extract_request_token(request) -> Optional[str]:
@@ -2372,6 +2382,23 @@ class WebSocketGateway:
         _operator_rate = build_auth_rate_limiter(
             _auth_redis, max_attempts=10, window_seconds=60
         )
+        # Per-client critical sections serialize an operator-token check with
+        # its successful reset without holding the event loop; different
+        # clients still proceed concurrently in worker threads.
+        _operator_auth_locks: dict[str, threading.Lock] = {}
+        _operator_auth_locks_guard = threading.Lock()
+
+        def _operator_client_lock(client_ip: str) -> threading.Lock:
+            with _operator_auth_locks_guard:
+                lock = _operator_auth_locks.get(client_ip)
+                if lock is None:
+                    if len(_operator_auth_locks) >= 1024:
+                        for key, candidate in list(_operator_auth_locks.items()):
+                            if not candidate.locked():
+                                _operator_auth_locks.pop(key, None)
+                    lock = threading.Lock()
+                    _operator_auth_locks[client_ip] = lock
+                return lock
         # Issue #2620: pre-auth concurrent-connection budget per source IP.
         from .rate_limiter import PreauthConnectionBudget
         _preauth_budget = PreauthConnectionBudget(
