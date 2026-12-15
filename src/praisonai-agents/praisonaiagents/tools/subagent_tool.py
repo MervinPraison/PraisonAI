@@ -103,6 +103,119 @@ def _messenger_delivery(messenger: Any) -> Callable[[Any], None]:
     return _deliver
 
 
+# Bound on the finished job's text fed back into the resumed turn.
+_CONTINUATION_MAX_CHARS = 4000
+_continuation_store: Any = None
+_continuation_store_lock = threading.Lock()
+
+
+def _get_continuation_store() -> Any:
+    """Lazy process-wide idempotency store for continuation turns, so one job
+    completion admits at most one continuation turn even if it is re-fired."""
+    global _continuation_store
+    with _continuation_store_lock:
+        if _continuation_store is None:
+            from praisonaiagents.gateway.protocols import InMemoryIdempotencyStore
+
+            _continuation_store = InMemoryIdempotencyStore()
+        return _continuation_store
+
+
+def _continuation_prompt(info: Any, task: str) -> str:
+    """Build the bounded, secret-redacted turn input for a finished job."""
+    from praisonaiagents.secrets import redact_secrets
+
+    result = info.result
+    if info.error:
+        status, body = "failed", info.error
+    elif isinstance(result, dict) and not result.get("success", True):
+        status, body = "failed", result.get("error")
+    else:
+        status = "completed"
+        body = result.get("output") if isinstance(result, dict) else result
+    text = redact_secrets(str(body if body is not None else "(no output)"))
+    if len(text) > _CONTINUATION_MAX_CHARS:
+        text = text[:_CONTINUATION_MAX_CHARS] + "\n...[truncated]"
+    return (
+        f"[Background task {info.job_id} {status}]\n"
+        f"Task: {task}\n"
+        f"Result:\n{text}\n\n"
+        "Review this outcome and continue with any next step of your plan."
+    )
+
+
+def _continuation_callback(
+    parent: Any, task: str, deliver_cb: Optional[Callable[[Any], None]]
+) -> Callable[[Any], None]:
+    """Build an ``on_complete`` callback that runs any delivery callback, then
+    resumes ``parent`` with the finished job as a new turn.
+
+    The turn runs on its own thread (never holding a job-runner worker) and is
+    serialised behind any active turn by the agent's turn lock. It is bound to
+    the spawning turn's session context, outbound messenger and send policy;
+    when a messenger is bound and the policy allows ``"origin"``, the
+    continuation's reply is sent back to the originating chat. Admission is
+    keyed ``jobdone:<job_id>`` so a re-fired completion never starts a second
+    turn.
+    """
+    from praisonaiagents.session.context import (
+        get_outbound_messenger,
+        get_send_policy,
+        get_session_context,
+    )
+
+    session_ctx = get_session_context()
+    messenger = get_outbound_messenger()
+    send_policy = get_send_policy()
+
+    def _run_turn(info: Any, key: str) -> None:
+        import dataclasses
+
+        from praisonaiagents.session import context as _sc
+
+        store = _get_continuation_store()
+        try:
+            # Runs in a fresh contextvars.Context, so no reset is needed.
+            _sc.set_session_context(**{
+                f.name: getattr(session_ctx, f.name)
+                for f in dataclasses.fields(session_ctx)
+            })
+            _sc.register_outbound_messenger(messenger)
+            _sc.register_send_policy(send_policy)
+            reply = parent.chat(_continuation_prompt(info, task))
+            if reply and messenger is not None:
+                from .messaging_tools import _check_send_policy, _run_async
+
+                if _check_send_policy("origin") is None:
+                    _run_async(messenger.send("origin", str(reply)))
+            store.record(key)
+        except Exception as e:  # noqa: BLE001 - runs off-thread; never propagate
+            store.release(key)
+            logger.warning("Continuation turn for job %s failed: %s", info.job_id, e)
+
+    def _on_complete(info: Any) -> None:
+        delivery_error: Optional[BaseException] = None
+        if deliver_cb is not None:
+            try:
+                deliver_cb(info)
+            except Exception as e:  # noqa: BLE001 - re-raised after continuing
+                delivery_error = e
+        key = f"jobdone:{info.job_id}"
+        if _get_continuation_store().reserve(key):
+            import contextvars
+
+            threading.Thread(
+                target=contextvars.Context().run,
+                args=(_run_turn, info, key),
+                name=f"praisonai-continue-{info.job_id}",
+                daemon=True,
+            ).start()
+        if delivery_error is not None:
+            raise delivery_error
+
+    return _on_complete
+
+
 def create_subagent_tool(
     agent_factory: Optional[Callable[..., Any]] = None,
     allowed_agents: Optional[List[str]] = None,
@@ -317,6 +430,7 @@ def create_subagent_tool(
         chat_id: str = "",
         thread_id: str = "",
         session_id: str = "",
+        continue_on_complete: bool = False,
     ) -> Dict[str, Any]:
         """
         Spawn a subagent to handle a specific task.
@@ -343,7 +457,13 @@ def create_subagent_tool(
             chat_id: Origin chat/channel id captured for ``deliver="origin"``.
             thread_id: Optional origin thread id.
             session_id: Optional origin session id to preserve context.
-            
+            continue_on_complete: Only with ``background=True``. When True,
+                the job's completion resumes the spawning agent as a new turn
+                with the bounded, redacted result as its input, so the agent
+                can act on the outcome and chain the next step. Independent
+                of ``deliver`` (which still sends the raw result when set).
+                Defaults to False (unchanged pull/deliver behaviour).
+
         Returns:
             Result from the subagent execution. When ``background=True`` a
             ``{"success": True, "job_id": ..., "status": "running"}`` handle
@@ -376,6 +496,19 @@ def create_subagent_tool(
 
         parent = (_active_turn_cancel.get() or (None,))[0]
         hook_session_id = session_id or _get_parent_session_id(parent)
+
+        if continue_on_complete and not background:
+            return {
+                "success": False,
+                "error": "continue_on_complete requires background=True",
+                "output": None,
+            }
+        if continue_on_complete and not callable(getattr(parent, "chat", None)):
+            return {
+                "success": False,
+                "error": "continue_on_complete needs an active agent turn to resume",
+                "output": None,
+            }
 
         if background:
             # Enqueue on the existing background job runner. Depth and
@@ -449,6 +582,9 @@ def create_subagent_tool(
                     ):
                         job_on_complete = _messenger_delivery(messenger)
 
+            if continue_on_complete:
+                job_on_complete = _continuation_callback(parent, task, job_on_complete)
+
             job_manager.start_job(
                 _job,
                 job_id=job_id,
@@ -466,6 +602,8 @@ def create_subagent_tool(
             }
             if deliver:
                 handle["deliver"] = deliver
+            if continue_on_complete:
+                handle["continue_on_complete"] = True
             return handle
 
         # A foreground subagent is work the parent turn must not be superseded
@@ -605,6 +743,11 @@ def create_subagent_tool(
                 "deliver": {
                     "type": "string",
                     "description": "Optional delivery target for a background job's result when it finishes (e.g. 'origin', 'all', 'telegram:12345'). When set, the completed result is proactively delivered back to that chat with no active turn required. Empty means pull-only via subagent_result.",
+                },
+                "continue_on_complete": {
+                    "type": "boolean",
+                    "description": "Only with background=true. When true, you are resumed with the job's result as a new turn when it finishes, so you can act on it and chain the next step without polling.",
+                    "default": False,
                 },
             },
             "required": ["task"],
