@@ -1182,8 +1182,11 @@ class ContextCompactor:
             # NOT len(messages) of the pre-compaction input. Using the input
             # length made the iterative branch compare two differently-based
             # lengths, so later passes sliced the wrong window and silently
-            # dropped intervening conversation turns.
-            self._previous_summary_global_idx = len(result)
+            # dropped intervening conversation turns. The kept recent tail
+            # is not in the summary, so the baseline stops before it; the
+            # next pass then summarizes those messages once they leave the
+            # tail instead of dropping them.
+            self._previous_summary_global_idx = len(result) - len(recent)
         return result
 
     async def _llm_summarize_async(self, messages: List[Dict[str, Any]], focus_topic: str = "") -> List[Dict[str, Any]]:
@@ -1349,8 +1352,11 @@ class ContextCompactor:
         if summary_written:
             # Baseline for the NEXT iterative pass is the length of the
             # compacted list we return, not len(messages) of the input, so
-            # subsequent passes summarize (not silently drop) new turns.
-            self._previous_summary_global_idx = len(result)
+            # subsequent passes summarize (not silently drop) new turns. The
+            # baseline stops before the kept recent tail, which the summary
+            # does not cover, so the next pass summarizes it once it leaves
+            # the tail.
+            self._previous_summary_global_idx = len(result) - len(recent)
         return result
 
     def _format_messages_for_summary(self, messages: List[Dict[str, Any]]) -> str:
