@@ -1,6 +1,6 @@
 # Documentation Parity Tracker (Rust)
 
-> **Categories:** 69 | **Documented:** 68 | **Parity:** 98.6%
+> **Categories:** 69 | **Documented:** 69 | **Parity:** 100.0%
 
 This report compares **Rust SDK feature categories** against **Rust documentation** (docs/rust/).
 
@@ -9,9 +9,9 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | Metric | Count |
 |--------|-------|
 | Feature Categories | 69 |
-| **Documented Categories** | **68** |
-| **Undocumented Categories** | **1** |
-| **Parity** | **98.6%** |
+| **Documented Categories** | **69** |
+| **Undocumented Categories** | **0** |
+| **Parity** | **100.0%** |
 
 ## Documented Categories
 
@@ -49,6 +49,7 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | ✅ Handoffs | 13 | 1 | 276 |
 | ✅ Hooks | 12 | 1 | 339 |
 | ✅ Image | 4 | 1 | 85 |
+| ✅ Jobs | 11 | 1 | 233 |
 | ✅ Knowledge | 12 | 1 | 150 |
 | ✅ LLM | 10 | 1 | 241 |
 | ✅ Loops | 7 | 1 | 134 |
@@ -86,17 +87,11 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | ✅ Web | 5 | 2 | 185 |
 | ✅ Workflows | 5 | 1 | 69 |
 
-## Undocumented Categories (Need Documentation)
-
-| Category | Features |
-|----------|----------|
-| ❌ Jobs | 11 |
-
 ## Documentation Without Features
 
 These docs exist but don't match any implemented feature category:
 
-- ℹ️ CLI (1 docs, 122 lines)
+- ℹ️ CLI (1 docs, 162 lines)
 
 ---
 
