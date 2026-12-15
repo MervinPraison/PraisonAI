@@ -21,6 +21,7 @@ import hashlib
 import json
 import logging
 import re
+import threading
 import time
 import weakref
 from contextlib import asynccontextmanager
@@ -368,6 +369,9 @@ class BotSessionManager:
         # storage_keys whose durable override still needs a successful clear
         # (a failed metadata write stays retryable instead of being forgotten).
         self._model_override_pending_clear: set[str] = set()
+        # Serializes model-override state transitions and durable writes across
+        # the event loop (set/clear/get) and executor-thread history loads.
+        self._model_override_lock = threading.RLock()
         # Unchanged configured LLM snapshot per agent, captured before a turn
         # swaps the shared agent, so /model builds from stable settings even
         # while another user's turn is in flight.
@@ -857,10 +861,14 @@ class BotSessionManager:
                     agent, storage_key, resolved, kind, client,
                     settings_key=getattr(view, "_snapshot_key", None),
                 )
-        self._model_overrides[storage_key] = resolved
-        self._model_override_loaded.add(storage_key)
-        self._model_override_pending_clear.discard(storage_key)
-        persisted = self._persist_model_override(storage_key, resolved)
+        with self._model_override_lock:
+            self._model_overrides[storage_key] = resolved
+            self._model_override_loaded.add(storage_key)
+            persisted = self._persist_model_override(storage_key, resolved)
+            if persisted:
+                # Only a successful durable write supersedes an older pending
+                # clear; otherwise the later retry must not erase this switch.
+                self._model_override_pending_clear.discard(storage_key)
         return resolved, persisted
 
     def get_model_override(self, user_id: str) -> ModelOverride | None:
@@ -870,17 +878,20 @@ class BotSessionManager:
         process, which is what makes a switch survive a gateway restart.
         """
         storage_key = self._storage_key(user_id)
-        if storage_key in self._model_overrides:
-            return self._model_overrides[storage_key]
-        if storage_key in self._model_override_pending_clear:
-            # A prior durable clear failed; retry it until it succeeds, and do
-            # not rehydrate the stale record back into memory while pending.
-            if self._clear_durable_model_override(storage_key):
-                self._model_override_pending_clear.discard(storage_key)
-            return None
-        if storage_key not in self._model_override_loaded:
-            self._rehydrate_model_override(storage_key)
-        return self._model_overrides.get(storage_key)
+        with self._model_override_lock:
+            if storage_key in self._model_overrides:
+                return self._model_overrides[storage_key]
+            if storage_key in self._model_override_pending_clear:
+                # A prior durable clear failed; retry it until it succeeds, and
+                # do not rehydrate the stale record back into memory while
+                # pending. The shared lock keeps this write ordered with a new
+                # set_model_override write.
+                if self._clear_durable_model_override(storage_key):
+                    self._model_override_pending_clear.discard(storage_key)
+                return None
+            if storage_key not in self._model_override_loaded:
+                self._rehydrate_model_override(storage_key)
+            return self._model_overrides.get(storage_key)
 
     def _has_durable_metadata(self) -> bool:
         return callable(getattr(self._store, "update_session_metadata", None))
@@ -900,26 +911,30 @@ class BotSessionManager:
         retried by later reads/resets instead of being treated as complete.
         """
         storage_key = self._storage_key(user_id)
-        override = self._model_overrides.pop(storage_key, None)
-        if override is None and storage_key not in self._model_override_pending_clear:
-            override = self.get_model_override(user_id)
-            self._model_overrides.pop(storage_key, None)
-        self._model_override_loaded.add(storage_key)
-        for cached_agent in list(self._model_override_clients):
-            self._model_override_clients[cached_agent].pop(storage_key, None)
-        had_override = override is not None
-        if had_override or storage_key in self._model_override_pending_clear:
-            if self._clear_durable_model_override(storage_key):
-                self._model_override_pending_clear.discard(storage_key)
-            else:
-                self._model_override_pending_clear.add(storage_key)
-                logger.warning(
-                    "Failed to clear persisted model override for %s; "
-                    "keeping the clear pending for retry",
-                    storage_key,
-                )
-                return False
-        return had_override
+        with self._model_override_lock:
+            override = self._model_overrides.pop(storage_key, None)
+            if (
+                override is None
+                and storage_key not in self._model_override_pending_clear
+            ):
+                override = self.get_model_override(user_id)
+                self._model_overrides.pop(storage_key, None)
+            self._model_override_loaded.add(storage_key)
+            for cached_agent in list(self._model_override_clients):
+                self._model_override_clients[cached_agent].pop(storage_key, None)
+            had_override = override is not None
+            if had_override or storage_key in self._model_override_pending_clear:
+                if self._clear_durable_model_override(storage_key):
+                    self._model_override_pending_clear.discard(storage_key)
+                else:
+                    self._model_override_pending_clear.add(storage_key)
+                    logger.warning(
+                        "Failed to clear persisted model override for %s; "
+                        "keeping the clear pending for retry",
+                        storage_key,
+                    )
+                    return False
+            return had_override
 
     def _persist_model_override(
         self, storage_key: str, override: ModelOverride | None
@@ -945,33 +960,35 @@ class BotSessionManager:
 
     def _maybe_rehydrate_model_override(self, storage_key: str) -> ModelOverride | None:
         """Restore a persisted switch once per process (cheap after the first)."""
-        if storage_key in self._model_override_pending_clear:
-            if self._clear_durable_model_override(storage_key):
-                self._model_override_pending_clear.discard(storage_key)
-            return self._model_overrides.get(storage_key)
-        if storage_key in self._model_override_loaded:
-            return self._model_overrides.get(storage_key)
-        return self._rehydrate_model_override(storage_key)
+        with self._model_override_lock:
+            if storage_key in self._model_override_pending_clear:
+                if self._clear_durable_model_override(storage_key):
+                    self._model_override_pending_clear.discard(storage_key)
+                return self._model_overrides.get(storage_key)
+            if storage_key in self._model_override_loaded:
+                return self._model_overrides.get(storage_key)
+            return self._rehydrate_model_override(storage_key)
 
     def _rehydrate_model_override(self, storage_key: str) -> ModelOverride | None:
         """Restore a persisted switch for *storage_key* once per process."""
-        self._model_override_loaded.add(storage_key)
-        store = self._store
-        get_session = getattr(store, "get_session", None)
-        if not callable(get_session):
-            return None
-        try:
-            session = get_session(self._persist_key(storage_key))
-        except Exception as e:  # noqa: BLE001 - a bad record must not block chat
-            logger.debug("Could not read persisted model override: %s", e)
-            return None
-        metadata = getattr(session, "metadata", None) or {}
-        override = ModelOverride.from_metadata(
-            metadata.get(MODEL_OVERRIDE_METADATA_KEY)
-        )
-        if override is not None:
-            self._model_overrides[storage_key] = override
-        return override
+        with self._model_override_lock:
+            self._model_override_loaded.add(storage_key)
+            store = self._store
+            get_session = getattr(store, "get_session", None)
+            if not callable(get_session):
+                return None
+            try:
+                session = get_session(self._persist_key(storage_key))
+            except Exception as e:  # noqa: BLE001 - a bad record must not block chat
+                logger.debug("Could not read persisted model override: %s", e)
+                return None
+            metadata = getattr(session, "metadata", None) or {}
+            override = ModelOverride.from_metadata(
+                metadata.get(MODEL_OVERRIDE_METADATA_KEY)
+            )
+            if override is not None:
+                self._model_overrides[storage_key] = override
+            return override
 
     def _cache_override_client(
         self,
@@ -2857,15 +2874,16 @@ class BotSessionManager:
         # every user fresh on the agent's configured model (Issue #4318),
         # including the durable copy that would otherwise come back on restart.
         # Also retry any previously pending durable clears.
-        for storage_key in set(self._model_overrides) | set(
-            self._model_override_pending_clear
-        ):
-            if self._clear_durable_model_override(storage_key):
-                self._model_override_pending_clear.discard(storage_key)
-            else:
-                self._model_override_pending_clear.add(storage_key)
-        self._model_overrides.clear()
-        self._model_override_clients.clear()
+        with self._model_override_lock:
+            for storage_key in set(self._model_overrides) | set(
+                self._model_override_pending_clear
+            ):
+                if self._clear_durable_model_override(storage_key):
+                    self._model_override_pending_clear.discard(storage_key)
+                else:
+                    self._model_override_pending_clear.add(storage_key)
+            self._model_overrides.clear()
+            self._model_override_clients.clear()
         return count
 
     @property

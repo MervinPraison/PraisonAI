@@ -450,3 +450,26 @@ async def test_failed_override_application_restores_history_and_tools(monkeypatc
 
     assert agent.chat_history == [{"role": "user", "content": "old"}]
     assert agent.tools == ["a", "b"]
+
+
+@pytest.mark.asyncio
+async def test_subscription_auth_with_custom_endpoint_is_rejected():
+    agent = _EndpointAgent("claude-sonnet-4")
+    agent.auth = "claude-code"
+    agent._llm_init_params = {
+        "model": "claude-sonnet-4",
+        "auth": "claude-code",
+        "base_url": "https://api.anthropic.com",
+    }
+    mgr = BotSessionManager(platform="telegram")
+
+    reply = handle_model_command(
+        mgr,
+        "u1",
+        "claude-sonnet-4 --provider anthropic --base-url https://proxy.example/v1",
+        agent,
+    )
+
+    assert reply.startswith("⚠️")
+    assert "base-url" in reply
+    assert mgr._storage_key("u1") not in mgr._model_overrides

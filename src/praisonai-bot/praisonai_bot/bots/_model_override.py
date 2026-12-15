@@ -551,6 +551,14 @@ def _new_llm(agent: Any, override: ModelOverride) -> Any:
         options[key] = value
 
     auth = _agent_auth(agent) if _same_provider(agent, override) else None
+    if auth and override.base_url:
+        # Subscription auth resolves its own vendor endpoint and replaces a
+        # custom base_url at request time, so pretending the proxy took effect
+        # would be wrong. Reject the combination instead of reporting success.
+        raise ModelSwitchError(
+            f"Cannot combine subscription auth ({auth}) with a custom "
+            "--base-url; use an API key or omit the endpoint."
+        )
     if auth is not None:
         options["auth"] = auth
 
