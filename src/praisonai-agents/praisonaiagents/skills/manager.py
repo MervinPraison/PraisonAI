@@ -2,7 +2,7 @@
 
 import logging
 import threading
-from typing import List, Optional, Dict, TYPE_CHECKING
+from typing import List, Optional, Dict, Set, Tuple, TYPE_CHECKING
 
 logger = logging.getLogger(__name__)
 
@@ -11,7 +11,7 @@ from .models import ParseError, SkillMetadata, SkillState, ValidationError
 if TYPE_CHECKING:
     from .bundles import BundleManifest
     from .models import SkillProperties
-from .discovery import discover_skills, get_default_skill_dirs
+from .discovery import _scan_skills, discover_skills, get_default_skill_dirs
 from .parser import _properties_from_frontmatter, find_skill_md, parse_frontmatter
 from .loader import SkillLoader, LoadedSkill
 from .prompt import generate_skills_xml
@@ -113,7 +113,13 @@ class SkillManager:
         Returns:
             Number of skills discovered
         """
-        props_list = discover_skills(skill_dirs, include_defaults)
+        count, _ = self._discover(skill_dirs, include_defaults)
+        return count
+
+    def _discover(
+        self, skill_dirs: Optional[List[str]], include_defaults: bool,
+    ) -> Tuple[int, Set[str]]:
+        props_list, explicit_names = _scan_skills(skill_dirs, include_defaults)
 
         for props in props_list:
             self._discovered_names.add(props.name)
@@ -128,7 +134,7 @@ class SkillManager:
         self._discover_dirs = list(skill_dirs) if skill_dirs else None
         self._discover_include_defaults = include_defaults
         self._discovered = True
-        return len(props_list)
+        return len(props_list), explicit_names
 
     def reload(self) -> Dict[str, List[str]]:
         """Re-scan skill sources and refresh the in-memory index.

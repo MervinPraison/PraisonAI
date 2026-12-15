@@ -111,8 +111,11 @@ def test_disabled_skill_tools_still_advertise_without_reader(project, monkeypatc
     assert "read_file" not in req.tool_names
 
 
-@pytest.mark.parametrize("selection", ["auto", "path", "directory"])
-def test_script_tool_requires_explicit_skill_selection(project, selection):
+@pytest.mark.parametrize(
+    "selection,offers_scripts",
+    [("auto", False), ("project_root", False), ("path", True), ("directory", True)],
+)
+def test_script_tool_requires_explicit_skill_selection(project, selection, offers_scripts):
     path = project / "SKILL.md"
     path.write_text(
         f"---\nname: {SKILL_NAME}\ndescription: Project playbook.\n"
@@ -122,6 +125,7 @@ def test_script_tool_requires_explicit_skill_selection(project, selection):
     model = ScriptedModel(["ok"])
     settings = {
         "auto": {},
+        "project_root": {"dirs": ["."]},
         "path": {"paths": [str(project)]},
         "directory": {"dirs": [str(project.parent)]},
     }
@@ -131,7 +135,7 @@ def test_script_tool_requires_explicit_skill_selection(project, selection):
     agent.start("first")
 
     assert SKILL_NAME in model.requests[0].system_prompt
-    expected = ("read_file",) if selection == "auto" else ("read_file", "run_skill_script")
+    expected = ("read_file", "run_skill_script") if offers_scripts else ("read_file",)
     assert model.requests[0].tool_names == expected
 
 
@@ -141,14 +145,14 @@ def test_skill_initialization_is_shared_across_threads(project, monkeypatch):
     entered = Event()
     release = Event()
     second_started = Event()
-    discover = SkillManager.discover
+    discover = SkillManager._discover
 
     def paused_discovery(manager, *args, **kwargs):
         entered.set()
         assert release.wait(5)
         return discover(manager, *args, **kwargs)
 
-    monkeypatch.setattr(SkillManager, "discover", paused_discovery)
+    monkeypatch.setattr(SkillManager, "_discover", paused_discovery)
     agent = Agent(instructions="Helper.", llm=ScriptedModel(["ok"]), skills=SkillsConfig(auto_discover=True))
 
     def inspect_skills(started=None):

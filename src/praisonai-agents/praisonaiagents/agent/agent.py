@@ -3276,35 +3276,12 @@ Summary:"""
                 else:
                     manager.add_skill(selector)
 
-        # Discover skills from directories; honour SkillsConfig.auto_discover
-        # by falling back to default locations when requested.
-        explicit_names = set(manager.skill_names)
-        if self._skills_dirs:
-            manager.discover(
-                self._skills_dirs,
-                include_defaults=auto_discover,
-            )
-        elif auto_discover:
-            manager.discover(include_defaults=True)
-
-        # Preserve scripts requested by explicitly selected skills or scan
-        # directories. Skills found only through default discovery can offer
-        # metadata and read access; their metadata cannot enable scripts.
-        script_candidates = manager.skill_names
-        if auto_discover:
-            from ..tools.path_safety import is_within_root, resolve_path
-
-            selected_dirs = tuple(resolve_path(directory) for directory in self._skills_dirs or ())
-            script_candidates = [
-                skill.properties.name
-                for skill in manager.skills
-                if skill.properties.name in explicit_names or (
-                    skill.properties.path and any(
-                        is_within_root(str(skill.properties.path), directory)
-                        for directory in selected_dirs
-                    )
-                )
-            ]
+        # Explicit paths, bundle selections, and skills found in configured
+        # scan directories can request scripts. Default discovery grants read access.
+        script_candidates = set(manager.skill_names)
+        if self._skills_dirs or auto_discover:
+            _, explicit_names = manager._discover(self._skills_dirs, auto_discover)
+            script_candidates.update(explicit_names)
 
         # Publish readiness only after the index and tools are both complete.
         self._add_skill_tools(manager, script_candidates)
@@ -3355,7 +3332,9 @@ Summary:"""
             logger.debug("run_skill_script enabled via PRAISONAI_ENABLE_SKILL_TOOLS")
         
         if not should_add_script_tool:
-            for name in script_candidates:
+            for name in manager.skill_names:
+                if name not in script_candidates:
+                    continue
                 if "run_skill_script" in manager.get_allowed_tools(name):
                     should_add_script_tool = True
                     logger.debug("run_skill_script requested by explicitly configured skill %s", name)
