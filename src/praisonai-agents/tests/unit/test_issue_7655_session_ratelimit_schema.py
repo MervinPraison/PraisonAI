@@ -218,3 +218,11 @@ async def test_invalid_optional_model_stops_before_tool_call(clean, asynchronous
         result = agent.execute_tool("create", args)
     assert not calls
     assert isinstance(result, dict) and "ship_to" in result.get("error", "")
+
+
+
+def test_best_effort_coercion_returns_unconverted_model_input():
+    from praisonaiagents.agent.tool_execution import _coerce_value
+
+    invalid = {"item": "x"}
+    assert _coerce_value(invalid, Order) is invalid

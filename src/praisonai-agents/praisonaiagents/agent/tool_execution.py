@@ -156,9 +156,9 @@ class _ToolArgumentError(ValueError, PraisonAIError):
 def _coerce_value(value, annotation, *, strict_model=False):
     """Best-effort cast of an LLM-supplied value to ``annotation``.
 
-    Returns ``value`` unchanged when it cannot be converted. A structured
-    argument that fails Pydantic validation raises ``_ToolArgumentError``.
-    At tool dispatch, apply the same validation to JSON-encoded arguments.
+    Outside tool dispatch, failed conversions return ``value`` unchanged.
+    A tool argument that fails Pydantic validation raises ``_ToolArgumentError``
+    when ``strict_model`` is enabled.
     """
     import collections.abc as cabc
     import types
@@ -228,7 +228,7 @@ def _coerce_value(value, annotation, *, strict_model=False):
             try:
                 return container.model_validate(value)
             except ValueError as e:  # pydantic.ValidationError: field paths and messages
-                if isinstance(original, str) and not strict_model:
+                if not strict_model:
                     return original
                 raise _ToolArgumentError(f"Invalid {container.__name__} argument: {e}") from e
         if isinstance(value, dict) and dataclasses.is_dataclass(container):

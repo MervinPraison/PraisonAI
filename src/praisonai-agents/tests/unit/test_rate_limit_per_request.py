@@ -314,3 +314,53 @@ async def test_cancelled_limiter_wait_accounts_for_usage_even_over_budget(cancel
     assert limiter.acquires == 2
     assert agent.cost_summary == {"tokens_in": 10, "tokens_out": 3, "cost": 0.02, "llm_calls": 1}
     assert not agent.chat_history
+
+
+
+@pytest.mark.parametrize("entry", ["chat", "achat"])
+def test_reported_token_usage_delays_next_request(entry):
+    from praisonaiagents.llm import RateLimiter
+
+    now = 0.0
+    calls = []
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    async def advance_async(seconds):
+        advance(seconds)
+
+    limiter = RateLimiter(tokens_per_minute=60, burst=1)
+    limiter._get_time = lambda: now
+    limiter._sleep = advance
+    limiter._async_sleep = advance_async
+    limiter.reset()
+
+    async def complete(**_kwargs):
+        calls.append(now)
+        response = _response()
+        response.usage = SimpleNamespace(prompt_tokens=10, completion_tokens=3)
+        return response
+
+    agent = Agent(
+        model="gpt-4o-mini", instructions="Answer", rules=False, output="silent",
+        execution=ExecutionConfig(rate_limiter=limiter),
+    )
+
+    async def chat_twice():
+        assert await agent.achat("first", stream=False) == "done"
+        assert await agent.achat("second", stream=False) == "done"
+
+    with (
+        patch.object(OpenAIClient, "_use_responses_api", return_value=False),
+        patch.object(OpenAIClient, "async_client", new_callable=PropertyMock,
+                     return_value=_provider(AsyncMock(side_effect=complete))),
+    ):
+        if entry == "chat":
+            assert agent.chat("first", stream=False) == "done"
+            assert agent.chat("second", stream=False) == "done"
+        else:
+            asyncio.run(chat_twice())
+
+    assert calls == [0.0, 12.0]

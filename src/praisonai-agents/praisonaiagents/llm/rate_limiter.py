@@ -205,7 +205,11 @@ class RateLimiter:
             return self._wait_time()
 
     def record_tokens(self, num_tokens: int) -> None:
-        """Debit API tokens actually used; the next request waits while over quota."""
+        """Debit actual usage so subsequent requests wait for the bucket to refill.
+
+        Usage is measured after the request, so concurrent in-flight requests may
+        exceed the allowance together. The resulting debt delays later requests.
+        """
         if self.tokens_per_minute is None or not num_tokens:
             return
         with self._sync_api_tokens_lock:
