@@ -80,15 +80,24 @@ class TestCompactionMaxTokensResolution:
         # Must be far above the old flat 8000 for a large-context model.
         assert resolved > 8000
 
-    def test_unset_keeps_room_when_output_reserve_fills_window(self, monkeypatch):
-        """litellm reports max_output_tokens == window for many local models."""
+    @pytest.mark.parametrize("model", ["local-8k", "unlisted-8k"])
+    def test_unset_keeps_room_when_output_reserve_fills_window(
+        self, model, monkeypatch, tmp_path
+    ):
+        """litellm reports max_output_tokens == window for many local models,
+        and the 8000 default reserve nearly fills an unlisted 8k model."""
         import sys
         from praisonaiagents.config.feature_configs import ExecutionConfig
         from praisonaiagents.compaction import ContextCompactor
 
-        fake_cost = {"local-8k": {"max_input_tokens": 8192, "max_output_tokens": 8192}}
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+        monkeypatch.chdir(tmp_path)
+        fake_cost = {
+            "local-8k": {"max_input_tokens": 8192, "max_output_tokens": 8192},
+            "unlisted-8k": {"max_input_tokens": 8192},
+        }
         monkeypatch.setitem(sys.modules, "litellm", type("m", (), {"model_cost": fake_cost}))
-        agent = self._make_agent("local-8k")
+        agent = self._make_agent(model)
         cfg = ExecutionConfig(context_compaction=True)
         resolved = agent._resolve_compaction_max_tokens(cfg)
         assert resolved == int(8192 * 0.8) - 8192 // 4

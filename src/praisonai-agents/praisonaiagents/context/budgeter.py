@@ -340,15 +340,18 @@ def _raw_output_reserve(model: str) -> int:
 
 
 def _fit_reserve_to_window(model: str, reserve: int) -> int:
-    """Keep room for input when the reserve would take the whole window.
+    """Keep room for input when the reserve would take (nearly) the whole window.
 
     litellm lists several local models (``ollama/llama3``, ``ollama/mistral``)
-    with ``max_output_tokens`` equal to the context window, and a probed local
-    window can be smaller than the listed output limit. Reserving all of it
-    leaves zero usable tokens, so every turn looks 100% full and is compacted.
+    with ``max_output_tokens`` equal to the context window, a probed local
+    window can be smaller than the listed output limit, and the 8000-token
+    default reserve almost fills an unlisted 8k model. Reserving that much
+    leaves little or no usable input, so every turn looks full and is
+    compacted. When less than a quarter of the window would be left for
+    input, reserve a quarter of it for output instead.
     """
     limit = get_model_limit(model)
-    if reserve >= limit:
+    if limit - reserve < limit // 4:
         return max(limit // 4, 1)
     return reserve
 
