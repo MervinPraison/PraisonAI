@@ -1,57 +1,70 @@
-"""praisonai rag index passes scope to knowledge.add (#7635)."""
-import os
-import tempfile
+"""praisonai rag index uses the same scope as query (#7635)."""
 
 import pytest
 from typer.testing import CliRunner
-
-os.environ.setdefault("OPENAI_API_KEY", "sk-test-not-real")
 
 import praisonaiagents.knowledge as knowledge_module
 import praisonai.cli.commands.rag as rag
 
 
 @pytest.fixture
-def src_dir():
-    with tempfile.TemporaryDirectory() as d:
-        with open(os.path.join(d, "doc.md"), "w", encoding="utf-8") as fh:
-            fh.write("scope test\n")
-        yield d
+def index_source(tmp_path, monkeypatch):
+    source = tmp_path / "doc.md"
+    source.write_text("scope test\n", encoding="utf-8")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-not-real")
+    return source
 
 
-def test_rag_index_passes_user_id_to_add(src_dir, monkeypatch):
-    seen = {}
+@pytest.mark.parametrize(
+    ("flags", "yaml_scope", "expected"),
+    [
+        ([], None, {}),
+        (["-u", "user", "-a", "agent", "-r", "run"], None,
+         {"user_id": "user", "agent_id": "agent", "run_id": "run"}),
+        ([], "user_id: yaml-user\nrun_id: yaml-run\n",
+         {"user_id": "yaml-user", "run_id": "yaml-run"}),
+        (["-u", "cli-user"], "user_id: yaml-user\nagent_id: yaml-agent\n",
+         {"user_id": "cli-user", "agent_id": "yaml-agent"}),
+    ],
+)
+def test_rag_index_passes_scope_to_knowledge(
+    index_source, monkeypatch, flags, yaml_scope, expected,
+):
+    calls = []
 
-    class _K:
-        def __init__(self, config=None, verbose=False):
-            seen["config"] = config
-
-        def add(self, source, **kwargs):
-            seen["add_kwargs"] = kwargs
-            return {"results": ["id1"]}
-
-    monkeypatch.setattr(knowledge_module, "Knowledge", _K)
-    runner = CliRunner()
-    result = runner.invoke(rag.app, ["index", src_dir, "-c", "c1", "-u", "tenant-x"])
-    assert result.exit_code == 0, result.output
-    assert seen.get("add_kwargs", {}).get("user_id") == "tenant-x"
-
-
-def test_rag_index_scope_from_yaml(src_dir, monkeypatch, tmp_path):
-    seen = {}
-
-    class _K:
+    class Knowledge:
         def __init__(self, config=None, verbose=False):
             pass
 
-        def add(self, source, **kwargs):
-            seen["add_kwargs"] = kwargs
+        def add(self, source, **scope):
+            calls.append((source, scope))
             return {"results": ["id1"]}
 
-    monkeypatch.setattr(knowledge_module, "Knowledge", _K)
-    cfg = tmp_path / "k.yaml"
-    cfg.write_text("user_id: yaml-tenant\n", encoding="utf-8")
-    runner = CliRunner()
-    result = runner.invoke(rag.app, ["index", src_dir, "-f", str(cfg)])
+    monkeypatch.setattr(knowledge_module, "Knowledge", Knowledge)
+    args = ["index", str(index_source), *flags]
+    if yaml_scope is not None:
+        config = index_source.with_suffix(".yaml")
+        config.write_text(yaml_scope, encoding="utf-8")
+        args.extend(["-f", str(config)])
+    result = CliRunner().invoke(rag.app, args)
+
     assert result.exit_code == 0, result.output
-    assert seen["add_kwargs"]["user_id"] == "yaml-tenant"
+    assert calls == [(str(index_source), expected)]
+
+
+@pytest.mark.parametrize("failure", [{"failed_chunks": 1}, {"errors": ["unreadable"]}])
+def test_rag_index_reports_partial_failure(index_source, monkeypatch, failure):
+    class Knowledge:
+        def __init__(self, config=None, verbose=False):
+            pass
+
+        def add(self, source, **scope):
+            return {"results": ["id1"], **failure}
+
+    monkeypatch.setattr(knowledge_module, "Knowledge", Knowledge)
+    result = CliRunner().invoke(rag.app, ["index", str(index_source), "-u", "user"])
+
+    assert result.exit_code == 1
+    assert "1 failed source(s)" in result.output
+    assert "Indexed 1 chunks" in result.output
+    assert "Indexing complete!" not in result.output
