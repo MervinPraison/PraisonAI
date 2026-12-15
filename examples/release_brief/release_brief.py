@@ -47,8 +47,8 @@ def make_source_reader(project):
             relative = files[name]
             directory = resolve_inside(root, str(relative.parent))
             text = Path(resolve_inside(directory, relative.name)).read_text(encoding="utf-8")
-        except (ValueError, OSError) as exc:
-            return json.dumps({"source": name, "error": str(exc)})
+        except (ValueError, OSError):
+            return json.dumps({"source": name, "error": "Release-brief source is unavailable"})
         try:
             data = json.loads(text)
         except ValueError:
@@ -125,7 +125,7 @@ def build_python_agent(project, llm=LIVE_MODEL):
     return Agent(
         name="Release Writer",
         instructions="You write short, factual release briefs from project records only.",
-        llm=llm,
+        model=llm,
         tools=[make_source_reader(project)],
         rules=RulesConfig(workspace_path=str(project)),
         skills=SkillsConfig(dirs=[str(project / "skills")], auto_discover=False),

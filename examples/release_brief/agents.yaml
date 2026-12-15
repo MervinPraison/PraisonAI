@@ -10,3 +10,7 @@ roles:
       - read_project_source
     skills:
       - skills/release-brief
+    tasks:
+      write_brief:
+        description: Write a release brief using the release-brief skill and current project sources.
+        expected_output: One JSON object with product, playbook, owner, date, source revision and missing facts.

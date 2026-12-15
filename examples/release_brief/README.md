@@ -19,8 +19,11 @@ python examples/release_brief/release_brief.py
 ```
 
 The command prints the JSON brief and `CHECK PASSED`, and exits 0. Offline runs use
-a scripted model that reads the same tool results a real model would. Add
-`--via python` to build the agent in Python instead of from `agents.yaml`.
+a scripted model to verify the tool calls, first-turn skill context and checked
+output. Real-model quality is assessed separately below. Add `--via python` to
+build the agent in Python instead of from `agents.yaml`. The regression suite
+also exercises `praisonai run agents.yaml` with a scripted model and the same
+scoped tool registered for the CLI invocation.
 
 The job offers only `read_project_source`, which reads the two synthetic source
 files and the playbook. The model sees the playbook's description on the first
