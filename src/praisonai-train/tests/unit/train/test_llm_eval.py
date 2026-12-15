@@ -137,7 +137,7 @@ def test_read_rows_json_list_and_jsonl(tmp_path):
         assert ev.read_rows(str(tmp_path / name)) == [{"x": 1}, {"x": 2}]
 
 
-@pytest.mark.parametrize("data", [{"id": 1}, "context", None])
+@pytest.mark.parametrize("data", [{"id": 1}, "context", None, [], [{"id": 1}]])
 def test_single_json_record_can_contain_a_data_field(tmp_path, data):
     row = {"instruction": "Describe the data", "output": "answer", "data": data}
     path = tmp_path / "record.json"

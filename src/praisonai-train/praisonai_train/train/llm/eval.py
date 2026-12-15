@@ -129,7 +129,12 @@ def read_rows(name, *, data_files=None, split="train", fmt=None, limit=None):
                 body = None   # not one object: JSON Lines in a .json file
             if isinstance(body, dict):
                 data = body.get("data")
-                return list(islice(data if isinstance(data, list) else [body], limit))
+                # A recognized training row may have a list-valued metadata field.
+                if isinstance(data, list) and not any(
+                    key in body for key in ("messages", "conversations", "instruction", "prompt", "text")
+                ):
+                    return list(islice(data, limit))
+                return list(islice([body], limit))
         lines = (line for line in text.splitlines() if line.strip())
         return [json.loads(line) for line in islice(lines, limit)]
     try:
