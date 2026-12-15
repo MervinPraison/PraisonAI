@@ -8,7 +8,6 @@ and response processing. Extracted from agent.py for maintainability.
 import asyncio
 import contextlib
 import contextvars
-import inspect
 from functools import wraps
 import os
 import re
@@ -1570,9 +1569,6 @@ Your Role: {self.role}"""
             return self._prune_denied_tools(cached_tools)
             
         formatted_tools = []
-        from ..tools.base import BaseTool
-        from ..tools.schema import build_tool_definition, python_function_tool_name
-
         # Provider-hosted tool specs have no local callable; the provider
         # executes them after this formatter forwards the allowlisted dict.
         try:
@@ -1616,9 +1612,7 @@ Your Role: {self.role}"""
                     formatted_tools.extend(openai_tools)
                 elif openai_tools is not None:
                     formatted_tools.append(openai_tools)
-            elif isinstance(tool, BaseTool):
-                formatted_tools.append(tool.get_schema())
-            # Handle third-party tool instances
+            # Handle BaseTool-style instances (ClarifyTool, etc.)
             elif getattr(tool, "name", None) and hasattr(tool, "run"):
                 tool_def = self._generate_tool_definition(tool.name)
                 if tool_def:
@@ -1627,11 +1621,7 @@ Your Role: {self.role}"""
                     logger.warning(
                         "Could not generate definition for tool: %s", tool.name
                     )
-            elif (name := python_function_tool_name(tool)) is not None:
-                tool_def = build_tool_definition(tool, name)
-                if tool_def:
-                    formatted_tools.append(tool_def)
-            # Handle other callable objects
+            # Handle callable functions
             elif callable(tool):
                 fname = getattr(tool, "name", None) or getattr(tool, "__name__", None)
                 if not fname:
@@ -1854,12 +1844,9 @@ Your Role: {self.role}"""
             return True
         perm_deny = getattr(self, "_perm_deny", None)
         perm_allow = getattr(self, "_perm_allow", None)
-        if not perm_deny and perm_allow is None and getattr(self, "_permission_manager", None) is None:
-            return True
-        names = self._tool_permission_names(name)
-        if perm_deny and not perm_deny.isdisjoint(names):
+        if perm_deny and name in perm_deny:
             return False
-        if perm_allow is not None and perm_allow.isdisjoint(names):
+        if perm_allow is not None and name not in perm_allow:
             return False
         # Consult the pattern-based PermissionManager (rules loaded from
         # .praisonai/permissions/, YAML or Python). A tool whose effective
@@ -1869,7 +1856,7 @@ Your Role: {self.role}"""
         manager = getattr(self, "_permission_manager", None)
         if manager is not None:
             try:
-                if any(manager.is_denied(n, getattr(self, "name", None)) for n in names):
+                if manager.is_denied(name, getattr(self, "name", None)):
                     return False
             except Exception as e:  # noqa: BLE001
                 logger.debug("permission manager is_denied failed for %s: %s", name, e)

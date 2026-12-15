@@ -2127,10 +2127,7 @@ Write the complete compiled report:"""
 
             # Check if approval is required for this tool (protocol-driven)
             try:
-                if tools_override is None:
-                    result = await self._check_tool_approval_async(function_name, arguments)
-                else:
-                    result = await self._check_tool_approval_async(function_name, arguments, tools_override)
+                result = await self._check_tool_approval_async(function_name, arguments)
                 if isinstance(result, dict):
                     return result  # Error dict
                 _, arguments = result
@@ -2212,7 +2209,20 @@ Write the complete compiled report:"""
             else:
                 tools_to_search = self.tools
             from ..tools.base import BaseTool
-            _, func = self._match_named_tool(function_name, self._named_tool_candidates(tools_to_search))
+            plugin_owners = getattr(self, "_plugin_tool_owners", None)
+            for tool in tools_to_search:
+                if plugin_owners and not self._is_plugin_tool_active(tool):
+                    continue
+                if isinstance(tool, BaseTool) and getattr(tool, 'name', None) == function_name:
+                    func = tool
+                    break
+                if hasattr(tool, 'name') and getattr(tool, 'name', None) == function_name:
+                    func = tool
+                    break
+                if (callable(tool) and getattr(tool, '__name__', '') == function_name) or \
+                   (inspect.isclass(tool) and tool.__name__ == function_name):
+                    func = tool
+                    break
 
             # Name self-repair — parity with the sync path. A slightly hallucinated
             # tool name (e.g. 'WebSearch' for 'web_search') is re-matched instead of

@@ -8,10 +8,10 @@ defaults (for example ``resolve_caching(None)`` returns ``None``).
 
 import logging
 import os
-from ..errors import PraisonAIError
 from typing import Any, Dict, List, Optional, Tuple
 
 from .._logging import get_logger
+from ..errors import PraisonAIError
 from .feature_configs import (
     CachingConfig, ExecutionConfig, GuardrailConfig, HooksConfig, KnowledgeConfig, LearnConfig, LLMConfig,
     MemoryConfig, OutputConfig, PlanningConfig, ReflectionConfig, SkillsConfig, TemplateConfig, WebConfig,
@@ -1129,7 +1129,31 @@ def resolve_agent_llm_init_params(
 
 
 class DuplicateToolNameError(ValueError, PraisonAIError):
-    """Raised when distinct tools on an agent advertise the same name."""
+    """Raised when distinct Python callables share an advertised tool name."""
+
+
+def _deduplicate_python_tools(tools, agent_name):
+    """Check names that both the native and LiteLLM formatters advertise."""
+    from inspect import isfunction, ismethod
+
+    names = {}
+    unique = []
+    for tool in tools:
+        if isfunction(tool) or ismethod(tool):
+            name = tool.__name__
+            if getattr(tool, "name", None) in (None, "", name):
+                identity = (id(tool.__func__), id(tool.__self__)) if ismethod(tool) else (id(tool),)
+                previous = names.get(name)
+                if previous is not None:
+                    if previous != identity:
+                        raise DuplicateToolNameError(
+                            f"Duplicate tool name {name!r} for agent {agent_name!r}. "
+                            "Rename one of the tools before registering both."
+                        )
+                    continue
+                names[name] = identity
+        unique.append(tool)
+    return unique
 
 
 def resolve_agent_tools(
@@ -1144,8 +1168,6 @@ def resolve_agent_tools(
     already present. A ``ToolResolutionError`` propagates unchanged; other
     resolution or import failures are re-raised naming *agent_name*.
     """
-    from ..tools.schema import python_function_tool_name
-
     if callable(tools):
         # If a single function/callable is passed, wrap it in a list
         resolved = [tools]
@@ -1156,27 +1178,9 @@ def resolve_agent_tools(
         # Resolve tool-name strings PER ELEMENT. An all-or-nothing `all(...)`
         # test silently left every name unresolved as soon as one callable
         # was present, so `tools=[my_tool, 'read_file']` dropped 'read_file'.
-        from ..tools.base import BaseTool
-
-        resolved = []
-        callable_tools_by_name = {}
-        for tool in resolve_list(tools):
-            name = python_function_tool_name(tool)
-            if isinstance(tool, BaseTool):
-                name = tool.name
-            elif name is None:
-                resolved.append(tool)
-                continue
-            if name in callable_tools_by_name:
-                previous = callable_tools_by_name[name]
-                if previous != tool:
-                    raise DuplicateToolNameError(
-                        f"Duplicate tool name {name!r} for agent {agent_name!r}. "
-                        "Rename one of the tools before registering both."
-                    )
-                continue
-            callable_tools_by_name[name] = tool
-            resolved.append(tool)
+        resolved = resolve_list(tools)
+        if len(resolved) > 1:
+            resolved = _deduplicate_python_tools(resolved, agent_name)
     else:
         resolved = tools or []
 
@@ -1194,9 +1198,7 @@ def resolve_agent_tools(
             # Remove duplicates with existing tools
             existing_tool_names = set()
             for tool in resolved:
-                name = python_function_tool_name(tool)
-                if name is None:
-                    name = getattr(tool, 'name', getattr(tool, '__name__', str(tool)))
+                name = getattr(tool, 'name', getattr(tool, '__name__', str(tool)))
                 existing_tool_names.add(name)
 
             unique_tool_names = [name for name in toolset_tool_names if name not in existing_tool_names]

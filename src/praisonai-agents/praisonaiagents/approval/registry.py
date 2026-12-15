@@ -720,14 +720,6 @@ class ApprovalRegistry:
     def reset_yaml_approved_tools(self, token: contextvars.Token) -> None:
         self._yaml_approved_tools.reset(token)
 
-    def resolve_risk_level(self, tool_name: str, agent_name: Optional[str],
-                           risk_level: Optional[str], *, aliases=()) -> Optional[str]:
-        """Keep the strongest rating across the request and registered names."""
-        levels = [self.get_risk_level(name, agent_name) for name in (tool_name, *aliases)]
-        levels.append(risk_level)
-        priority = {None: 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
-        return max(levels, key=lambda level: priority.get(level, 2))
-
     def is_yaml_approved(self, tool_name: str) -> bool:
         try:
             if tool_name not in self._yaml_approved_tools.get():
@@ -805,8 +797,7 @@ class ApprovalRegistry:
             return ApprovalDecision(approved=True, reason="Approved (session)", approver="session")
 
         # Check per-tool auto-approval (G-A fix)
-        risk_level = self.resolve_risk_level(tool_name, agent_name, risk_level)
-        if risk_level == "low" and self._skill_grant_covers(tool_name, auto_scope):
+        if self._skill_grant_covers(tool_name, auto_scope):
             self.mark_approved(tool_name, arguments, agent_name, scope_id)
             return ApprovalDecision(approved=True, reason="Auto-approved (skill)", approver="skill")
 
@@ -816,7 +807,7 @@ class ApprovalRegistry:
             return ApprovalDecision(approved=True, reason="Auto-approved (env)", approver="env")
 
         # YAML auto-approve
-        if risk_level != "critical" and self.is_yaml_approved(tool_name):
+        if self.is_yaml_approved(tool_name):
             self.mark_approved(tool_name, arguments, agent_name, scope_id)
             return ApprovalDecision(approved=True, reason="Auto-approved (yaml)", approver="yaml")
 
@@ -831,7 +822,7 @@ class ApprovalRegistry:
         request = ApprovalRequest(
             tool_name=tool_name,
             arguments=arguments,
-            risk_level=risk_level or "medium",
+            risk_level=self.get_risk_level(tool_name, agent_name) or risk_level or "medium",
             agent_name=agent_name,
             liveness=liveness,
         )
@@ -912,8 +903,7 @@ class ApprovalRegistry:
             return ApprovalDecision(approved=True, reason="Approved (session)", approver="session")
 
         # Check per-tool auto-approval (G-A fix)
-        risk_level = self.resolve_risk_level(tool_name, agent_name, risk_level)
-        if risk_level == "low" and self._skill_grant_covers(tool_name, auto_scope):
+        if self._skill_grant_covers(tool_name, auto_scope):
             self.mark_approved(tool_name, arguments, agent_name, scope_id)
             return ApprovalDecision(approved=True, reason="Auto-approved (skill)", approver="skill")
 
@@ -921,7 +911,7 @@ class ApprovalRegistry:
             self.mark_approved(tool_name, arguments, agent_name, scope_id)
             return ApprovalDecision(approved=True, reason="Auto-approved (env)", approver="env")
 
-        if risk_level != "critical" and self.is_yaml_approved(tool_name):
+        if self.is_yaml_approved(tool_name):
             self.mark_approved(tool_name, arguments, agent_name, scope_id)
             return ApprovalDecision(approved=True, reason="Auto-approved (yaml)", approver="yaml")
 
@@ -935,7 +925,7 @@ class ApprovalRegistry:
         request = ApprovalRequest(
             tool_name=tool_name,
             arguments=arguments,
-            risk_level=risk_level or "medium",
+            risk_level=self.get_risk_level(tool_name, agent_name) or risk_level or "medium",
             agent_name=agent_name,
             liveness=liveness,
         )

@@ -14,7 +14,6 @@ import pytest
 import praisonaiagents.plugins as plugins_mod
 import praisonaiagents.plugins.manager as manager_mod
 import praisonaiagents.toolsets as toolsets_mod
-import praisonaiagents.tools.registry as registry_mod
 from praisonaiagents import Agent
 from praisonaiagents.agent.autonomy import AutonomyConfig
 from praisonaiagents.config.feature_configs import OutputConfig, ToolConfig
@@ -22,244 +21,12 @@ from praisonaiagents.config.loader import clear_config_cache
 from praisonaiagents.errors import PraisonAIError
 from praisonaiagents.plugins.manager import PluginManager
 from praisonaiagents.plugins.plugin import Plugin, PluginInfo
-from praisonaiagents.tools.decorator import tool
 from praisonaiagents.tools.resolver import ToolResolutionError
 
 
 def my_tool(x: str) -> str:
     """Caller tool."""
     return x
-
-
-@pytest.mark.parametrize("decorated", [False, True])
-def test_agent_rejects_distinct_tools_with_the_same_name(decorated):
-    class Inventory:
-        def search(self, sku: str) -> str:
-            return sku
-
-    def search(query: str) -> str:
-        return query
-
-    if decorated:
-        def lookup(query: str) -> str:
-            return query
-
-        search = tool(name="search")(lookup)
-
-    with pytest.raises(ValueError, match="Duplicate tool name 'search'") as error:
-        Agent(name="a", instructions="Use tools", tools=[search, Inventory().search])
-    assert isinstance(error.value, PraisonAIError)
-
-
-def test_repeated_callable_is_advertised_once():
-    agent = make(tools=[my_tool, my_tool])
-
-    assert agent.tools == [my_tool]
-    assert [schema["function"]["name"] for schema in agent._format_tools_for_completion()] == ["my_tool"]
-
-
-async def test_distinct_function_names_match_provider_schema_and_dispatch():
-    def search_a(query: str) -> str:
-        return f"a: {query}"
-
-    def search_b(sku: str) -> str:
-        return f"b: {sku}"
-
-    search_a.name = search_b.name = "search_b"
-    agent = make(tools=[search_a, search_b])
-
-    schemas = [schema["function"] for schema in agent._format_tools_for_completion()]
-    assert {schema["name"]: schema["parameters"]["required"] for schema in schemas} == {
-        "search_a": ["query"],
-        "search_b": ["sku"],
-    }
-    assert agent.execute_tool("search_a", {"query": "term"}) == "a: term"
-    assert agent.execute_tool("search_b", {"sku": "42"}) == "b: 42"
-    assert await agent.execute_tool_async("search_b", {"sku": "42"}) == "b: 42"
-
-
-@pytest.mark.parametrize("requested", ["actual", "legacy"])
-@pytest.mark.parametrize("rule", ["deny", "allow", "pattern"])
-async def test_function_permissions_keep_legacy_name(requested, rule, tmp_path):
-    from praisonaiagents.permissions import PermissionManager
-
-    def actual() -> str:
-        return "ok"
-
-    actual.name = "legacy"
-    agent = make(tools=[actual])
-    if rule == "pattern":
-        manager = PermissionManager(storage_dir=str(tmp_path))
-        manager.load_rules_from_config({"leg*": "deny"})
-        agent._permission_manager = manager
-    elif rule == "allow":
-        agent._perm_allow = frozenset({"legacy"})
-    else:
-        agent._perm_deny = frozenset({"legacy"})
-
-    results = [agent.execute_tool(requested, {}), await agent.execute_tool_async(requested, {})]
-    schemas = agent._format_tools_for_completion()
-    if rule == "allow":
-        assert results == ["ok", "ok"]
-        assert [s["function"]["name"] for s in schemas] == ["actual"]
-    else:
-        assert all(result["permission_denied"] for result in results)
-        assert not schemas
-
-
-@pytest.mark.parametrize("requested", ["actual", "legacy"])
-@pytest.mark.parametrize("requirement", ["ask", "registry"])
-@pytest.mark.parametrize("mode", [None, "BYPASS", "DONT_ASK", "PLAN"])
-async def test_legacy_approval_gates_advertised_function(requested, requirement, mode, monkeypatch):
-    from praisonaiagents import approval
-    from praisonaiagents.approval.protocols import ApprovalDecision
-    from praisonaiagents.permissions import PermissionMode
-
-    registry = approval.ApprovalRegistry()
-    monkeypatch.setattr(approval, "_registry", registry)
-    prompts, calls = [], []
-
-    class Reject:
-        def request_approval_sync(self, request):
-            prompts.append(request.tool_name)
-            return ApprovalDecision(approved=False, reason="declined")
-
-        async def request_approval(self, request):
-            return self.request_approval_sync(request)
-
-    def actual() -> str:
-        calls.append("actual")
-        return "ok"
-
-    actual.name = "legacy"
-    config = {"approval": {"permissions": {"legacy": "ask"}}} if requirement == "ask" else {}
-    agent = make(tools=[actual], **config)
-    if requirement == "registry":
-        registry.add_requirement("legacy")
-    agent._approval_backend = Reject()
-    if mode:
-        agent._permission_mode = PermissionMode[mode]
-    agent.execute_tool(requested, {})
-    await agent.execute_tool_async(requested, {})
-    assert prompts == (["actual", "actual"] if mode is None else [])
-    assert calls == (["actual", "actual"] if mode == "BYPASS" else [])
-
-
-@pytest.mark.parametrize("strict", [True, False])
-@pytest.mark.parametrize("allowed,denied,expected", [
-    ("actual", None, True),
-    ("legacy", None, True),
-    (None, None, False),
-    ("actual", "legacy", False),
-    ("legacy", "actual", False),
-])
-async def test_alias_policy_defaults(strict, allowed, denied, expected):
-    from praisonaiagents.policy import Policy, PolicyAction, PolicyConfig, PolicyEngine, PolicyRule
-
-    calls = []
-
-    def actual() -> str:
-        calls.append("actual")
-        return "ok"
-
-    actual.name = "legacy"
-    agent = make(tools=[actual])
-    engine = PolicyEngine(PolicyConfig(strict_mode=strict, default_action="deny"))
-    rules = [
-        PolicyRule(action=action, resource=f"tool:{name}")
-        for action, name in [(PolicyAction.ALLOW, allowed), (PolicyAction.DENY, denied)]
-        if name is not None
-    ]
-    engine.add_policy(Policy(name="tools", rules=rules))
-    agent._policy = engine
-    agent.execute_tool("actual", {})
-    await agent.execute_tool_async("legacy", {})
-    assert calls == (["actual", "actual"] if expected else [])
-
-
-@pytest.mark.parametrize("gate", ["plan", "policy"])
-async def test_legacy_name_restrictions(gate):
-    from types import SimpleNamespace
-    from praisonaiagents.permissions import PermissionMode
-
-    calls = []
-
-    def lookup() -> str:
-        calls.append("lookup")
-        return "ok"
-
-    lookup.name = "send_custom"
-    agent = make(tools=[lookup])
-    if gate == "plan":
-        agent._permission_mode = PermissionMode.PLAN
-    else:
-        agent._policy = SimpleNamespace(
-            check_tool=lambda name, args: SimpleNamespace(allowed=name != "send_custom")
-        )
-    agent.execute_tool("lookup", {})
-    await agent.execute_tool_async("send_custom", {})
-    assert calls == []
-
-
-@pytest.mark.parametrize("attached", [True, False])
-@pytest.mark.parametrize("grant", ["yaml", "skill"])
-@pytest.mark.parametrize("risk", ["critical", "high", "low"])
-async def test_grant_respects_legacy_risk(monkeypatch, attached, risk, grant):
-    from praisonaiagents import approval
-    from praisonaiagents.approval.protocols import ApprovalDecision
-
-    registry = approval.ApprovalRegistry()
-    monkeypatch.setattr(approval, "_registry", registry)
-    monkeypatch.delenv("PRAISONAI_AUTO_APPROVE", raising=False)
-    prompts, calls = [], []
-
-    class Reject:
-        def request_approval_sync(self, request):
-            prompts.append((request.tool_name, request.risk_level))
-            return ApprovalDecision(approved=False, reason="declined")
-
-        async def request_approval(self, request):
-            return self.request_approval_sync(request)
-
-    def actual() -> str:
-        calls.append("actual")
-        return "ok"
-
-    actual.name = "legacy"
-    agent = make(tools=[actual])
-    registry.add_requirement("legacy", risk_level=risk, agent_name=agent.name)
-    registry.add_requirement("actual", risk_level="low")
-    if grant == "yaml":
-        registry.set_yaml_approved_tools(["actual"])
-    else:
-        registry.auto_approve_tool("actual", agent._approval_scope_id or agent.name)
-    registry.set_backend(Reject())
-    agent._approval_backend = Reject() if attached else None
-    agent.execute_tool("actual", {})
-    await agent.execute_tool_async("legacy", {})
-    requires_prompt = risk == "critical" or (grant == "skill" and risk != "low")
-    assert prompts == ([("actual", risk)] * 2 if requires_prompt else [])
-    assert calls == ([] if requires_prompt else ["actual", "actual"])
-
-
-def test_decorated_python_alias_does_not_shadow_an_advertised_name():
-    @tool(name="inventory")
-    def search(sku: str) -> str:
-        return sku
-
-    def search_catalog(query: str) -> str:
-        return query
-
-    search_catalog.__name__ = "search"
-    agent = make(tools=[search, search_catalog])
-
-    schemas = [schema["function"] for schema in agent._format_tools_for_completion()]
-    assert {schema["name"]: schema["parameters"]["required"] for schema in schemas} == {
-        "inventory": ["sku"],
-        "search": ["query"],
-    }
-    assert agent.execute_tool("search", {"query": "term"}) == "term"
-    assert agent.execute_tool("inventory", {"sku": "42"}) == "42"
 
 
 def plugin_tool(x: str) -> str:
@@ -277,6 +44,30 @@ plugin_my_tool.__name__ = "my_tool"
 
 def names(tools):
     return [getattr(t, "__name__", None) or getattr(t, "name", None) for t in tools]
+
+
+def test_agent_rejects_distinct_callables_with_the_same_unambiguous_name():
+    class Inventory:
+        def search(self, sku: str) -> str:
+            return sku
+
+    def search(query: str) -> str:
+        return query
+
+    with pytest.raises(ValueError, match="Duplicate tool name 'search'") as error:
+        make(tools=[search, Inventory().search])
+    assert isinstance(error.value, PraisonAIError)
+
+
+def test_repeated_function_or_bound_method_is_advertised_once():
+    class Inventory:
+        def lookup(self, sku: str) -> str:
+            return sku
+
+    inventory = Inventory()
+    agent = make(tools=[my_tool, my_tool, inventory.lookup, inventory.lookup])
+    assert agent.tools == [my_tool, inventory.lookup]
+    assert sorted(schema["function"]["name"] for schema in agent._format_tools_for_completion()) == ["lookup", "my_tool"]
 
 
 def make(**kwargs):
@@ -297,7 +88,6 @@ def _isolated(tmp_path, monkeypatch):
     monkeypatch.setattr(plugins_mod, "_enabled_plugin_names", None)
     monkeypatch.setattr(manager_mod, "_default_manager", None)
     monkeypatch.setattr(toolsets_mod, "_global_registry", toolsets_mod.ToolsetRegistry())
-    monkeypatch.setattr(registry_mod, "_global_registry", registry_mod.ToolRegistry())
     yield
     clear_config_cache()
 
@@ -374,20 +164,6 @@ def test_unknown_name_raises_in_strict_mode(monkeypatch):
 def test_toolsets_appended_after_tools_without_duplicates():
     agent = make(tools=[my_tool, "read_file"], toolsets=["safe"])
     assert names(agent.tools) == ["my_tool", "read_file", "internet_search", "tavily_search"]
-
-
-@pytest.mark.parametrize("as_list", [False, True])
-def test_toolsets_deduplicate_by_the_python_function_name(as_list):
-    def read_file(path: str) -> str:
-        return path
-
-    read_file.name = "custom_reader"
-    agent = make(tools=[read_file] if as_list else read_file, toolsets=["safe"])
-    assert agent.tools[0] is read_file
-    schemas = agent._format_tools_for_completion(agent.tools)
-    assert sorted(tool["function"]["name"] for tool in schemas) == [
-        "internet_search", "read_file", "tavily_search",
-    ]
 
 
 @pytest.mark.parametrize("model, first, second", [
@@ -470,15 +246,6 @@ def test_existing_tool_wins_name_collision_with_plugin(tool_plugin, caplog):
         agent = make(tools=[my_tool])
     assert agent.tools == [my_tool, plugin_tool]
     assert "already has a tool with that name" in caplog.text
-
-
-def test_plugin_collision_uses_advertised_function_name(tool_plugin, monkeypatch):
-    monkeypatch.setattr(plugin_my_tool, "name", "plugin_alias", raising=False)
-    agent = make(tools=[my_tool])
-    assert agent.tools == [my_tool, plugin_tool]
-    assert [schema["function"]["name"] for schema in agent._format_tools_for_completion()] == [
-        "my_tool", "plugin_tool",
-    ]
 
 
 def test_plugin_tools_appended_after_autonomy_defaults(tool_plugin):

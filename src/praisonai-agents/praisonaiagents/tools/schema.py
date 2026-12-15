@@ -27,13 +27,6 @@ from typing import Any, Union, Literal, get_origin, get_args, get_type_hints, Ca
 logger = logging.getLogger(__name__)
 
 
-def python_function_tool_name(tool: Any) -> Optional[str]:
-    """Return the schema name of a Python function or bound method."""
-    if inspect.isfunction(tool) or inspect.ismethod(tool):
-        return tool.__name__
-    return None
-
-
 def annotation_to_json_schema(annotation: Any) -> dict:
     """Convert Python type annotation to JSON Schema format.
     
