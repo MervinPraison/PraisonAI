@@ -3239,14 +3239,14 @@ Summary:"""
         """Build the configured index while holding the skill initialization lock."""
         auto_discover = bool(getattr(self, "_skills_auto_discover", False))
         from ..skills import SkillManager
-        self._skill_manager = SkillManager()
+        manager = SkillManager()
 
         # Discover bundles so '@bundle' selectors in self._skills can be
         # expanded into their member skill names before injection. Honour
         # the configured discovery scope: only fall back to default skill
         # dirs when auto_discover is enabled or no explicit dirs are set.
         try:
-            self._skill_manager.discover_bundles(
+            manager.discover_bundles(
                 self._skills_dirs,
                 include_defaults=auto_discover or not self._skills_dirs,
             )
@@ -3263,8 +3263,8 @@ Summary:"""
             from ..skills.bundles import is_bundle_selector
             for selector in self._skills:
                 if is_bundle_selector(selector):
-                    for member in self._skill_manager.resolve([selector]):
-                        loaded = self._skill_manager.add_skill_by_name(
+                    for member in manager.resolve([selector]):
+                        loaded = manager.add_skill_by_name(
                             member, self._skills_dirs,
                             include_defaults=auto_discover,
                         )
@@ -3274,23 +3274,44 @@ Summary:"""
                                 "found; skipping.", member, selector,
                             )
                 else:
-                    self._skill_manager.add_skill(selector)
+                    manager.add_skill(selector)
 
         # Discover skills from directories; honour SkillsConfig.auto_discover
         # by falling back to default locations when requested.
+        explicit_names = set(manager.skill_names)
         if self._skills_dirs:
-            self._skill_manager.discover(
+            manager.discover(
                 self._skills_dirs,
                 include_defaults=auto_discover,
             )
         elif auto_discover:
-            self._skill_manager.discover(include_defaults=True)
+            manager.discover(include_defaults=True)
+
+        # Preserve scripts requested by explicitly selected skills or scan
+        # directories. Skills found only through default discovery can offer
+        # metadata and read access; their metadata cannot enable scripts.
+        script_candidates = manager.skill_names
+        if auto_discover:
+            from ..tools.path_safety import is_within_root, resolve_path
+
+            selected_dirs = tuple(resolve_path(directory) for directory in self._skills_dirs or ())
+            script_candidates = [
+                skill.properties.name
+                for skill in manager.skills
+                if skill.properties.name in explicit_names or (
+                    skill.properties.path and any(
+                        is_within_root(str(skill.properties.path), directory)
+                        for directory in selected_dirs
+                    )
+                )
+            ]
 
         # Publish readiness only after the index and tools are both complete.
-        self._add_skill_tools()
+        self._add_skill_tools(manager, script_candidates)
+        self._skill_manager = manager
         self._skills_initialized = True
 
-    def _add_skill_tools(self):
+    def _add_skill_tools(self, manager, script_candidates):
         """Add tools required for skill execution (read_file, run_skill_script).
 
         Uses lazy imports from praisonaiagents.tools to avoid performance impact
@@ -3299,7 +3320,7 @@ Summary:"""
         G-E fix: run_skill_script is now safer by default:
         - PRAISONAI_DISABLE_SKILL_TOOLS=1: disables all skill tools (explicit deny wins)
         - PRAISONAI_ENABLE_SKILL_TOOLS=1: enables run_skill_script by default
-        - With auto-discovery off, an explicitly configured skill can request it
+        - Skills from explicit selections or directories can request it
         - Otherwise: only read_file is added (safer default)
         """
         import os as _os
@@ -3333,14 +3354,11 @@ Summary:"""
             should_add_script_tool = True
             logger.debug("run_skill_script enabled via PRAISONAI_ENABLE_SKILL_TOOLS")
         
-        # Automatic discovery grants only the reader. Project metadata cannot
-        # opt the host into offering a script execution tool.
-        if self._skill_manager and not should_add_script_tool and not self._skills_auto_discover:
-            for skill in self._skill_manager.skills:
-                allowed_tools = self._skill_manager.get_allowed_tools(skill.properties.name)
-                if "run_skill_script" in allowed_tools:
+        if not should_add_script_tool:
+            for name in script_candidates:
+                if "run_skill_script" in manager.get_allowed_tools(name):
                     should_add_script_tool = True
-                    logger.debug(f"run_skill_script enabled by skill '{skill.properties.name}' allowed-tools")
+                    logger.debug("run_skill_script requested by explicitly configured skill %s", name)
                     break
         
         # Add run_skill_script if conditions are met

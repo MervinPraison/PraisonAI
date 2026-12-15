@@ -111,7 +111,8 @@ def test_disabled_skill_tools_still_advertise_without_reader(project, monkeypatc
     assert "read_file" not in req.tool_names
 
 
-def test_discovery_offers_only_the_reader_by_default(project):
+@pytest.mark.parametrize("selection", ["auto", "path", "directory"])
+def test_script_tool_requires_explicit_skill_selection(project, selection):
     path = project / "SKILL.md"
     path.write_text(
         f"---\nname: {SKILL_NAME}\ndescription: Project playbook.\n"
@@ -119,12 +120,19 @@ def test_discovery_offers_only_the_reader_by_default(project):
         encoding="utf-8",
     )
     model = ScriptedModel(["ok"])
-    agent = Agent(instructions="Helper.", llm=model, skills=SkillsConfig(auto_discover=True))
+    settings = {
+        "auto": {},
+        "path": {"paths": [str(project)]},
+        "directory": {"dirs": [str(project.parent)]},
+    }
+    config = SkillsConfig(auto_discover=True, **settings[selection])
+    agent = Agent(instructions="Helper.", llm=model, skills=config)
 
     agent.start("first")
 
     assert SKILL_NAME in model.requests[0].system_prompt
-    assert model.requests[0].tool_names == ("read_file",)
+    expected = ("read_file",) if selection == "auto" else ("read_file", "run_skill_script")
+    assert model.requests[0].tool_names == expected
 
 
 def test_skill_initialization_is_shared_across_threads(project, monkeypatch):
