@@ -23,7 +23,9 @@ today — ``routes: {group: room:standup}``, ``Bot(agent=room)`` or
 * **Turn callback (optional, async only)** — ``achat(..., on_turn=fn)`` awaits
   ``fn(member, text)`` inline as each member finishes a non-blank turn (before
   any voice post), so a caller such as the browser team chat can show the
-  turns one by one. Keep it quick.
+  turns one by one. Keep it quick. Without a group target, if a member fails
+  after a turn was shown, the shown turns are kept in ``chat_history`` and the
+  error is re-raised, so do not resend the same prompt on retry.
 """
 
 from __future__ import annotations
