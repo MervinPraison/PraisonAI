@@ -14,7 +14,7 @@ import logging
 import secrets
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
-from typing import Any, Dict
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -88,7 +88,7 @@ def make_reply(room: Any, post: TurnPoster) -> Callable[[Any], Awaitable[None]]:
     from praisonai_bot.bots._room import GatewayRoom
 
     sessions: OrderedDict[str, tuple] = OrderedDict()  # id -> (room, lock)
-    busy: Dict[str, int] = {}  # id -> requests running or waiting on its lock
+    busy: dict[str, int] = {}  # id -> requests running or waiting on its lock
 
     def fresh() -> Any:
         return GatewayRoom(room.config, room.agents, routing=room.routing)
