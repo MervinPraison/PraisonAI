@@ -3348,6 +3348,20 @@ Summary:"""
             except ImportError as e:
                 logger.warning(f"Could not import skill_tools: {e}")
     
+    def _skills_pending(self) -> bool:
+        """True when skills are configured but the manager is not yet built."""
+        return getattr(self, "_skill_manager", None) is None and bool(
+            getattr(self, "_skills", None)
+            or getattr(self, "_skills_dirs", None)
+            or getattr(self, "_skills_auto_discover", False)
+        )
+
+    def _ensure_skills_ready(self) -> None:
+        """Build the skill manager before a request so the first turn sees the
+        skill index and the permitted reader tool. No-op without skills."""
+        if self._skills_pending():
+            self.skill_manager
+
     def get_skills_prompt(self) -> str:
         """Get the XML prompt for available skills.
         

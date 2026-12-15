@@ -1,0 +1,117 @@
+"""Skills and their reader tool must be visible on the FIRST model request.
+
+Regression for: auto-discovered skills were never advertised (the prompt
+guard ignored ``auto_discover``), and on the sync path explicit skills only
+offered ``read_file`` from the second turn because the manager was built
+while the system prompt was assembled, after tools were snapshotted.
+"""
+
+import asyncio
+
+import pytest
+
+from praisonaiagents import Agent
+from praisonaiagents.config.feature_configs import SkillsConfig
+from praisonaiagents.model_harness import ScriptedModel
+
+
+SKILL_NAME = "project-proof"
+SKILL_BODY_MARKER = "PROOF-BODY-7674"
+
+
+@pytest.fixture
+def project(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PRAISONAI_HOME", str(home / ".praisonai"))
+    monkeypatch.delenv("PRAISONAI_DISABLE_SKILL_TOOLS", raising=False)
+    monkeypatch.delenv("PRAISONAI_ENABLE_SKILL_TOOLS", raising=False)
+    proj = tmp_path / "proj"
+    skill_dir = proj / ".praisonai" / "skills" / SKILL_NAME
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        f"---\nname: {SKILL_NAME}\n"
+        "description: Proof playbook for first-turn skill availability.\n---\n\n"
+        f"# Body\n{SKILL_BODY_MARKER}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(proj)
+    return skill_dir.resolve()
+
+
+def _configs(skill_dir):
+    return {
+        "auto_discover": SkillsConfig(auto_discover=True),
+        "explicit_path": [str(skill_dir)],
+    }
+
+
+def _run(agent, prompt, use_async):
+    if use_async:
+        return asyncio.run(agent.achat(prompt))
+    return agent.start(prompt)
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("config_kind", ["auto_discover", "explicit_path"])
+def test_first_request_advertises_skill_and_offers_reader(project, config_kind, use_async):
+    model = ScriptedModel(["ok", "ok"], model="gpt-4o")
+    agent = Agent(instructions="Helper.", llm=model, skills=_configs(project)[config_kind])
+
+    _run(agent, "first", use_async)
+    _run(agent, "second", use_async)
+
+    for req in model.requests:
+        assert SKILL_NAME in (req.system_prompt or "")
+        # Metadata only: the body is loaded on demand.
+        assert SKILL_BODY_MARKER not in (req.system_prompt or "")
+        assert req.tool_names.count("read_file") == 1
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+def test_first_turn_scripted_read_of_skill_succeeds(project, use_async):
+    skill_md = str(project / "SKILL.md")
+    model = ScriptedModel(
+        [ScriptedModel.tool_call("read_file", {"filepath": skill_md}), "done"],
+        model="gpt-4o",
+    )
+    agent = Agent(instructions="Helper.", llm=model, skills=SkillsConfig(auto_discover=True))
+
+    _run(agent, "use the playbook", use_async)
+
+    assert "read_file" in model.requests[0].tool_names
+    results = model.requests[1].tool_results
+    assert any(SKILL_BODY_MARKER in str(m.get("content")) for m in results)
+
+
+def test_existing_reader_is_reused_once(project):
+    from praisonaiagents.tools import read_file
+
+    model = ScriptedModel(["ok"], model="gpt-4o")
+    agent = Agent(
+        instructions="Helper.", llm=model, tools=[read_file],
+        skills=SkillsConfig(auto_discover=True),
+    )
+    agent.start("hi")
+    assert model.requests[0].tool_names.count("read_file") == 1
+
+
+def test_disabled_skill_tools_still_advertise_without_reader(project, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_DISABLE_SKILL_TOOLS", "1")
+    model = ScriptedModel(["ok"], model="gpt-4o")
+    agent = Agent(instructions="Helper.", llm=model, skills=SkillsConfig(auto_discover=True))
+    agent.start("hi")
+    req = model.requests[0]
+    assert SKILL_NAME in (req.system_prompt or "")
+    assert "read_file" not in req.tool_names
+
+
+def test_skills_off_stays_lazy(project):
+    model = ScriptedModel(["ok"], model="gpt-4o")
+    agent = Agent(instructions="Helper.", llm=model)
+    agent.start("hi")
+    req = model.requests[0]
+    assert SKILL_NAME not in (req.system_prompt or "")
+    assert "read_file" not in req.tool_names
+    assert agent._skill_manager is None
