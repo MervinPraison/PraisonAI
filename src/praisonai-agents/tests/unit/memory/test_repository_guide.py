@@ -14,12 +14,11 @@ def test_root_guide_fits_default_rules_context(tmp_path, monkeypatch):
     guide = root / "AGENTS.md"
     if not (root / "ARCHITECTURE.md").is_file():
         pytest.skip("requires the monorepo checkout")
-    monkeypatch.chdir(tmp_path)
+    monkeypatch.chdir(root)
+    monkeypatch.setenv("HOME", str(tmp_path / "user"))
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
-    monkeypatch.setattr(RulesManager, "_find_git_root", lambda self: None)
     text = guide.read_text(encoding="utf-8")
-    (tmp_path / guide.name).write_text(text, encoding="utf-8")
-    manager = RulesManager(workspace_path=str(tmp_path), global_rules_path=str(tmp_path / "global"))
+    manager = RulesManager(workspace_path=str(root), global_rules_path=str(tmp_path / "global"))
 
     context = manager.build_rules_context()
 
@@ -41,4 +40,5 @@ def test_root_guide_fits_default_rules_context(tmp_path, monkeypatch):
         for target in re.findall(r"\]\(([^)]+)\)", text)
         if (link := urlsplit(target)).path and not link.scheme and not link.netloc
     }
-    assert all((root / path).exists() for path in local_paths)
+    missing_links = sorted(path for path in local_paths if not (root / path).exists())
+    assert not missing_links, missing_links
