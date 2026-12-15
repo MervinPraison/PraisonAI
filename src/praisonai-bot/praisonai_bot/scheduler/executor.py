@@ -587,7 +587,9 @@ class ScheduledAgentExecutor:
             delivery = getattr(job, "delivery", None)
             # Older core releases store a main session on the delivery target.
             session_id = None
+            explicit_session = None
             if session_target == "main":
+                explicit_session = getattr(job, "session_id", None)
                 session_id = getattr(
                     job, "execution_session_id", getattr(delivery, "session_id", None),
                 )
@@ -601,17 +603,22 @@ class ScheduledAgentExecutor:
                 chat_params = inspect.signature(agent.chat).parameters
             except (TypeError, ValueError):  # C-callable or builtin
                 chat_params = {}
-            supports_session_id = (
-                "session_id" in chat_params
-                or any(p.kind == inspect.Parameter.VAR_KEYWORD
-                       for p in chat_params.values())
+            # Generic kwargs do not establish that an adapter can switch sessions.
+            supports_session_id = "session_id" in chat_params or (
+                not explicit_session and any(
+                    param.kind == inspect.Parameter.VAR_KEYWORD
+                    for param in chat_params.values()
+                )
             )
             if supports_session_id:
                 chat_kwargs["session_id"] = session_id or f"cron_{job.id}"
-            elif session_target == "main" and getattr(job, "session_id", None):
-                # A new explicit execution binding must match a native agent.
-                # Legacy delivery addresses do not override its configured session.
-                if session_id != getattr(agent, "_session_id", None):
+            elif explicit_session:
+                current_session = getattr(agent, "session_id", None)
+                if callable(current_session):
+                    current_session = current_session()
+                elif current_session is None:
+                    current_session = getattr(agent, "_session_id", None)
+                if session_id != current_session:
                     raise RuntimeError(
                         f"Session '{session_id}' is unavailable: agent "
                         f"'{getattr(job, 'agent_id', None) or 'default'}' cannot switch "

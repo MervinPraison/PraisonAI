@@ -172,3 +172,27 @@ def test_malformed_saved_binding_preserves_other_schedules(tmp_path):
 
     assert restored.get(malformed["id"]).enabled is False
     assert restored.get(unrelated["id"]).enabled is True
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("current_session", ["A", "B"])
+async def test_kwargs_only_agent_uses_its_public_session_accessor(current_session):
+    class FixedSessionAgent:
+        def __init__(self):
+            self.calls = []
+
+        def session_id(self):
+            return current_session
+
+        def chat(self, prompt, **kwargs):
+            self.calls.append(kwargs)
+            return "done"
+
+    agent = FixedSessionAgent()
+    executor, delivered = _executor(agent)
+    result = await executor._execute_one(_job(session_target="main", session_id="A"))
+
+    assert result.status == ("succeeded" if current_session == "A" else "failed")
+    assert agent.calls == ([{}] if current_session == "A" else [])
+    assert delivered == []
