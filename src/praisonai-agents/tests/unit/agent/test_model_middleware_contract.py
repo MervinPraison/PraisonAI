@@ -16,7 +16,11 @@ from praisonaiagents.hooks import ModelResponse, after_model, before_model, wrap
 
 
 @pytest.fixture(autouse=True)
-def _fake_api_key(monkeypatch):
+def _isolated_agent_environment(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
 
 

@@ -20,7 +20,8 @@ import warnings
 from praisonaiagents._logging import get_logger
 from ..errors import BudgetExceededError, ToolExecutionError
 from ..llm._helpers import (
-    _RequestLimitCancelled, _StreamToolCalls, _capture_tool_turns, _tool_turns_for_response,
+    _RequestLimitCancelled, _StreamToolCalls, _capture_tool_turns, _rebind_tool_turns,
+    _tool_turns_for_response,
 )
 from ..llm.model_providers import DEFAULT_MODEL
 from .tool_execution import _active_turn_cancel
@@ -5064,10 +5065,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 # Use non-streaming to get complete JSON response
                                 reflection_response = self._chat_completion(messages, temperature=temperature, tools=None, stream=False, reasoning_steps=False, task_name=task_name, task_description=task_description, task_id=task_id, cancel_token=cancel_token)
                                 
-                                if not reflection_response or not reflection_response.choices:
+                                if isinstance(reflection_response, str):
+                                    reflection_content = reflection_response
+                                elif reflection_response and reflection_response.choices:
+                                    reflection_content = reflection_response.choices[0].message.content
+                                else:
                                     raise Exception("No response from reflection request")
-                                
-                                reflection_content = reflection_response.choices[0].message.content
                                 reflection_text = reflection_content.strip() if reflection_content else ""
                                 
                                 # Clean the JSON output
@@ -5138,7 +5141,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             # and to avoid streaming complexity during regeneration process
                             use_stream = False
                             response = self._chat_completion(messages, temperature=temperature, tools=None, stream=use_stream, task_name=task_name, task_description=task_description, task_id=task_id, cancel_token=cancel_token)
-                            content = response.choices[0].message.content
+                            content = response if isinstance(response, str) else response.choices[0].message.content
                             response_text = content.strip() if content else ""
                             reflection_count += 1
                             continue  # Continue the loop for more reflections
@@ -7891,14 +7894,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         if not isinstance(response, ModelResponse):
             return response
         raw = response.extra.get("raw")
-        if raw is None or isinstance(raw, str):
-            # Short-circuited ModelResponse or string raw; hook edits live on content.
-            return response.content
-        # Non-string raw: return raw only if content still matches the text
-        # extracted from it (i.e. hook didn't rewrite content).
         synthesized = response.extra.get("_synthesized_content")
-        if synthesized is not None and response.content == synthesized:
-            return raw
+        if raw is not None:
+            if synthesized is not None and response.content == synthesized:
+                return raw
+            _rebind_tool_turns(raw, response.content)
         return response.content
 
     def _chat_completion_with_retry(self, messages, temperature=None, tools=None, stream=None, reasoning_steps=False, task_name=None, task_description=None, task_id=None, response_format=None, stream_callback=None, emit_events=True, cancel_token=None):
