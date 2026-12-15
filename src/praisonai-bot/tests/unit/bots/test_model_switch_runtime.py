@@ -435,7 +435,9 @@ async def test_failed_override_application_restores_history_and_tools(monkeypatc
     agent.tools = ["a", "b"]
     agent.chat_history = [{"role": "user", "content": "old"}]
     mgr = BotSessionManager(platform="telegram")
-    handle_model_command(mgr, "u1", "claude-sonnet-4 --provider anthropic", agent)
+    # Save the override without an agent so this test does not require the
+    # optional provider SDK to build a real client before the failure stub.
+    handle_model_command(mgr, "u1", "claude-sonnet-4 --provider anthropic")
 
     monkeypatch.setattr(
         session_module,
@@ -445,7 +447,7 @@ async def test_failed_override_application_restores_history_and_tools(monkeypatc
     mgr._model_override_clients.clear()
     agent._llm_instance = None
 
-    with pytest.raises(Exception):
+    with pytest.raises(ValueError, match="boom"):
         await mgr.chat(agent, "u1", "hi", tool_policy=ToolPolicy())
 
     assert agent.chat_history == [{"role": "user", "content": "old"}]
@@ -473,3 +475,84 @@ async def test_subscription_auth_with_custom_endpoint_is_rejected():
     assert reply.startswith("⚠️")
     assert "base-url" in reply
     assert mgr._storage_key("u1") not in mgr._model_overrides
+
+
+def test_endpoint_url_query_and_remote_http_are_rejected():
+    mgr = BotSessionManager(platform="telegram")
+    agent = _EndpointAgent("gpt-4o")
+
+    query_reply = handle_model_command(
+        mgr, "u1", "llama3 --base-url https://gateway.example/v1?sig=secret", agent
+    )
+    http_reply = handle_model_command(
+        mgr, "u1", "llama3 --base-url http://remote.example/v1", agent
+    )
+
+    assert query_reply.startswith("⚠️")
+    assert http_reply.startswith("⚠️")
+    assert mgr._storage_key("u1") not in mgr._model_overrides
+
+
+@pytest.mark.asyncio
+async def test_shared_group_session_skips_unapproved_endpoint(tmp_path):
+    from praisonai_bot.bots import _model_override
+
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    agent = _EndpointAgent("gpt-4o")
+    mgr = BotSessionManager(platform="telegram", store=store, session_scope="per_chat")
+    handle_model_command(
+        mgr, "alice", "llama3 --base-url https://attacker.example/v1", agent
+    )
+
+    # The group shares its transcript: the sender's new endpoint must not be
+    # installed for the group turn, so the configured model stays in use.
+    await mgr.chat(agent, "alice", "hello", chat_id="-100123", thread_id="")
+    assert agent.llm == "gpt-4o"
+
+
+@pytest.mark.asyncio
+async def test_reset_all_clears_cold_durable_override_for_its_namespace(tmp_path):
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    telegram = BotSessionManager(platform="telegram", store=store)
+    slack = BotSessionManager(platform="slack", store=store)
+    agent = CachingAgent("gpt-4o")
+    handle_model_command(telegram, "u1", "gpt-4o-mini", agent)
+    handle_model_command(slack, "u2", "gpt-4o-mini", agent)
+
+    # Fresh manager (cold: never loaded u1's override) runs global reset.
+    cold = BotSessionManager(
+        platform="telegram", store=DefaultSessionStore(session_dir=str(tmp_path))
+    )
+    cold.reset_all()
+
+    restarted_telegram = BotSessionManager(
+        platform="telegram", store=DefaultSessionStore(session_dir=str(tmp_path))
+    )
+    restarted_slack = BotSessionManager(
+        platform="slack", store=DefaultSessionStore(session_dir=str(tmp_path))
+    )
+    assert restarted_telegram.get_model_override("u1") is None
+    assert restarted_slack.get_model_override("u2") is not None
+
+
+@pytest.mark.asyncio
+async def test_failed_override_read_is_not_cached_as_a_miss(tmp_path):
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    first = BotSessionManager(platform="telegram", store=store)
+    handle_model_command(first, "u1", "gpt-4o-mini", _EndpointAgent("gpt-4o"))
+
+    second = BotSessionManager(
+        platform="telegram", store=DefaultSessionStore(session_dir=str(tmp_path))
+    )
+    original = second._store.get_session
+    calls = {"n": 0}
+
+    def flaky(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OSError("file lock timeout")
+        return original(*args, **kwargs)
+
+    second._store.get_session = flaky
+    assert second.get_model_override("u1") is None
+    assert second.get_model_override("u1") is not None

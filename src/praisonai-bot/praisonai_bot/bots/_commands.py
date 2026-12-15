@@ -1215,7 +1215,7 @@ def handle_model_command(
         if current.provider:
             lines.append(f"Provider: {current.provider}")
         if current.base_url:
-            lines.append(f"Endpoint: {current.base_url}")
+            lines.append(f"Endpoint: {current.display_base_url}")
         lines.append(
             "Use /model <name> [--provider <p>] [--base-url <url>] to switch "
             "(e.g., /model gpt-4o)"
@@ -1255,13 +1255,13 @@ def handle_model_command(
     if override.provider:
         lines.append(f"Provider: {override.provider}")
     if override.base_url:
-        lines.append(f"Endpoint: {override.base_url}")
+        lines.append(f"Endpoint: {override.display_base_url}")
     if persisted:
         lines.append("This switch is saved and will survive a gateway restart.")
     else:
         lines.append(
-            "This switch is kept in memory only: the active session store "
-            "cannot persist it, so a restart reverts to the configured model."
+            "This switch is kept in memory only: it was not saved, and a "
+            "previously saved switch may return after a restart."
         )
     return "\n".join(lines)
 

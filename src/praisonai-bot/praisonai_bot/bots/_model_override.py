@@ -34,6 +34,7 @@ that address.
 from __future__ import annotations
 
 import dataclasses
+import ipaddress
 import logging
 import shlex
 from collections.abc import Callable
@@ -55,6 +56,17 @@ class ModelSwitchError(ValueError):
     """The requested runtime model switch cannot be applied."""
 
 
+def _is_local_host(host: str) -> bool:
+    host = (host or "").lower()
+    if host == "localhost":
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return address.is_loopback or address.is_private
+
+
 def _validate_base_url(url: str) -> str:
     """Validate an endpoint URL without echoing credentials in errors."""
     try:
@@ -70,6 +82,14 @@ def _validate_base_url(url: str) -> str:
     if parts.scheme.lower() not in ("http", "https") or not host:
         raise ModelSwitchError(
             "The endpoint URL must be an http(s) URL with a host."
+        )
+    if parts.query or parts.fragment:
+        raise ModelSwitchError(
+            "Endpoint URLs with query parameters or fragments are not supported."
+        )
+    if parts.scheme.lower() == "http" and not _is_local_host(host):
+        raise ModelSwitchError(
+            "Endpoint URL must use HTTPS (plain HTTP is allowed only for local addresses)."
         )
     return url
 
@@ -127,8 +147,18 @@ class ModelOverride:
         """Explicit provider, else the provider inferred from the model name."""
         return self.provider or _resolve_provider(self.model)
 
-    def fingerprint(self) -> tuple[str, str | None, str | None]:
-        return (self.api_model, self.provider, self.base_url)
+    def fingerprint(self) -> tuple[str, str | None, str | None, bool]:
+        return (
+            self.api_model,
+            self.provider,
+            self.base_url,
+            self.allow_existing_credentials,
+        )
+
+    @property
+    def display_base_url(self) -> str | None:
+        """Credential-free endpoint suitable for chat replies."""
+        return _redacted_base_url(self.base_url) if self.base_url else None
 
     def to_metadata(self) -> dict[str, Any]:
         """Non-secret parts persisted on the session record."""
@@ -494,6 +524,24 @@ def _may_use_agent_credentials(agent: Any, override: ModelOverride) -> bool:
     return bool(configured and _same_origin(configured, override.base_url))
 
 
+def override_allowed_in_shared_session(agent: Any, override: ModelOverride) -> bool:
+    """Whether *override* may receive a shared (per_chat) transcript.
+
+    Model-only switches on the configured provider/connection stay on the
+    approved destination. A different provider or unapproved endpoint would
+    send the group's shared history somewhere else, so it is refused for
+    shared sessions unless a trusted operator explicitly approved the endpoint.
+    """
+    if override.allow_existing_credentials:
+        return True
+    if not _same_provider(agent, override):
+        return False
+    if not override.base_url:
+        return True
+    configured = _agent_base_url(agent)
+    return bool(configured and _same_origin(configured, override.base_url))
+
+
 def _custom_runtime_model(agent: Any, override: ModelOverride) -> str:
     """litellm model name for the custom path, keeping the agent's provider.
 
@@ -531,12 +579,22 @@ def _new_llm(agent: Any, override: ModelOverride) -> Any:
     option_raw = getattr(agent, "_llm_option_kwargs", None)
     option_kwargs = dict(option_raw) if isinstance(option_raw, dict) else {}
 
-    base_url = (
-        override.base_url
-        or _first_nonempty(init.get("base_url"))
-        or _agent_base_url(agent)
-    )
-    api_key = _first_nonempty(init.get("api_key")) or _agent_api_key(agent)
+    same_provider = _same_provider(agent, override)
+    if same_provider:
+        base_url = (
+            override.base_url
+            or _first_nonempty(init.get("base_url"))
+            or _agent_base_url(agent)
+        )
+        api_key = _first_nonempty(init.get("api_key")) or _agent_api_key(agent)
+        auth = _agent_auth(agent)
+    else:
+        # A different provider resolves its own endpoint/key; carrying the
+        # original provider's endpoint or key over would send its credential
+        # to the wrong vendor.
+        base_url = override.base_url
+        api_key = None
+        auth = None
     if override.base_url and not _may_use_agent_credentials(agent, override):
         # Never attach the operator's key (nor let LLM fall back to an env key)
         # for an endpoint the user just supplied.
@@ -550,7 +608,6 @@ def _new_llm(agent: Any, override: ModelOverride) -> Any:
             continue
         options[key] = value
 
-    auth = _agent_auth(agent) if _same_provider(agent, override) else None
     if auth and override.base_url:
         # Subscription auth resolves its own vendor endpoint and replaces a
         # custom base_url at request time, so pretending the proxy took effect
@@ -585,12 +642,16 @@ def _new_openai_client(agent: Any, override: ModelOverride) -> Any:
     option_raw = getattr(agent, "_llm_option_kwargs", None)
     option_kwargs = dict(option_raw) if isinstance(option_raw, dict) else {}
 
-    base_url = (
-        override.base_url
-        or _first_nonempty(init.get("base_url"))
-        or _agent_base_url(agent)
-    )
-    api_key = _first_nonempty(init.get("api_key")) or _agent_api_key(agent)
+    if _same_provider(agent, override):
+        base_url = (
+            override.base_url
+            or _first_nonempty(init.get("base_url"))
+            or _agent_base_url(agent)
+        )
+        api_key = _first_nonempty(init.get("api_key")) or _agent_api_key(agent)
+    else:
+        base_url = override.base_url
+        api_key = None
     if override.base_url and not _may_use_agent_credentials(agent, override):
         api_key = _NON_SECRET_API_KEY
 
