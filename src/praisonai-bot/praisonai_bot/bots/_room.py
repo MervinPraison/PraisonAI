@@ -20,6 +20,9 @@ today — ``routes: {group: room:standup}``, ``Bot(agent=room)`` or
   supergroup caller that opens :func:`reply_target` gets this. A turn that is
   not fully posted (and every turn after it, to keep the order) goes into the
   primary reply, minus any part a voice already delivered.
+* **Turn callback (optional)** — ``achat(..., on_turn=fn)`` awaits
+  ``fn(member, text)`` as each member finishes a non-blank turn, so a caller
+  such as the browser team chat can show the turns one by one.
 """
 
 from __future__ import annotations
@@ -53,6 +56,9 @@ class VoicePost:
 
 # ``(channel, chat_id, thread_id, text) -> VoicePost`` — supplied by the gateway.
 VoiceSender = Callable[[str, str, str, str], Awaitable[VoicePost]]
+
+# ``(member, text) -> None`` — awaited as each member finishes a non-blank turn.
+TurnCallback = Callable[[str, str], Awaitable[None]]
 
 # Room voices post as separate bots, which only makes sense in a shared chat.
 VOICE_CHAT_TYPES = frozenset({"group", "supergroup"})
@@ -363,12 +369,18 @@ class GatewayRoom:
         prompt: str,
         attachments: Optional[List[str]] = None,
         cancel_token: Any = None,
+        on_turn: Optional[TurnCallback] = None,
         **_: Any,
     ) -> str:
-        return await self._run(prompt, False, attachments, cancel_token)
+        return await self._run(prompt, False, attachments, cancel_token, on_turn)
 
     async def _run(
-        self, prompt: str, blocking: bool, attachments: Any, cancel_token: Any
+        self,
+        prompt: str,
+        blocking: bool,
+        attachments: Any,
+        cancel_token: Any,
+        on_turn: Optional[TurnCallback] = None,
     ) -> str:
         opts = {k: v for k, v in (("attachments", attachments), ("cancel_token", cancel_token)) if v}
         if cancel_token is not None and cancel_token.is_set():
@@ -382,7 +394,7 @@ class GatewayRoom:
         pending_reply = False
 
         def voiced(aid: str, speak: Any) -> Any:
-            if target is None:
+            if target is None and on_turn is None:
                 return speak
 
             async def reply(transcript: str) -> str:
@@ -391,6 +403,13 @@ class GatewayRoom:
                 said.append(RoomEvent(speaker=aid, content=content, passed=not content.strip()))
                 if not content.strip():
                     return content  # a blank turn has nothing to show
+                if on_turn is not None:
+                    try:
+                        await on_turn(aid, content)
+                    except Exception:  # a viewer's error must not stop the team
+                        logger.warning("Room %r on_turn failed for %r", self.config.name, aid, exc_info=True)
+                if target is None:
+                    return content
                 if pending_reply:
                     # An earlier turn is waiting for the primary reply; posting
                     # this one now would show the group the turns out of order.

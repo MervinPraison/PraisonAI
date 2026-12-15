@@ -7,9 +7,11 @@ Usage:
     praisonai dashboard                # Dashboard on :8082 (or: praisonai claw)
     praisonai dashboard --port 9000    # Custom port
     praisonai dashboard --app my.py    # Custom app file
+    praisonai dashboard --config team-chat.yaml  # Chat with a gateway config's team
 """
 
 import hashlib
+import os
 import sys
 from pathlib import Path
 from typing import Optional
@@ -143,6 +145,10 @@ def claw(
         None, "--app", "-a", help="Custom app.py file (default: ~/.praisonai/claw/app.py)"
     ),
     reload: bool = typer.Option(False, "--reload", "-r", help="Enable auto-reload"),
+    config: Optional[str] = typer.Option(
+        None, "--config", "-c",
+        help="Gateway YAML with a 'rooms:' team; opens a chat with that team (no tokens needed)",
+    ),
 ):
     """
     Launch the PraisonAI 🦅 Dashboard (same app as ``praisonai dashboard``).
@@ -154,6 +160,7 @@ def claw(
         praisonai dashboard          # or: praisonai claw
         praisonai dashboard --port 9000
         praisonai dashboard --app my-dashboard.py
+        praisonai dashboard --config examples/yaml/team-chat.yaml
     """
     if ctx.invoked_subcommand is not None:
         return
@@ -169,7 +176,18 @@ def claw(
         sys.exit(1)
 
     # 2. Resolve app file
-    if app_file:
+    if not isinstance(config, str):
+        config = None  # called as a function (praisonai dashboard) without it
+    if config and app_file:
+        print("\033[91mERROR: use --config or --app, not both\033[0m")
+        sys.exit(1)
+    if config:
+        if not Path(config).is_file():
+            print(f"\033[91mERROR: Config file not found: {config}\033[0m")
+            sys.exit(1)
+        os.environ["PRAISONAI_TEAM_CONFIG"] = str(Path(config).resolve())
+        resolved = Path(__file__).parent.parent.parent / "claw" / "team_app.py"
+    elif app_file:
         resolved = Path(app_file)
         if not resolved.exists():
             print(f"\033[91mERROR: App file not found: {app_file}\033[0m")

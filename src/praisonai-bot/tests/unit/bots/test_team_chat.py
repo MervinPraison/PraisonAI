@@ -1,0 +1,174 @@
+"""Browser team chat: per-turn callback, per-session rooms and ``claw --config``."""
+
+import asyncio
+import importlib.util
+import subprocess
+from pathlib import Path
+
+import pytest
+import typer
+from praisonai_bot.bots._room import GatewayRoom
+from praisonai_bot.cli.commands import claw as claw_mod
+from praisonai_bot.integration.team_chat import load_team, make_reply
+from praisonaiagents.rooms import RoomConfig
+
+
+class Member:
+    def __init__(self, name, mention=None, reply=None):
+        self.name, self.mention, self.reply = name, mention, reply
+        self.chat_history, self.tools, self.calls = [], [], 0
+
+    def chat(self, prompt, **_):
+        self.calls += 1
+        if self.reply is not None:
+            return self.reply
+        text = f"{self.name} here"
+        if self.mention and self.calls == 1:
+            text += f" @{self.mention}"
+        return text
+
+    def clone_for_channel(self):
+        return Member(self.name, self.mention, self.reply)
+
+
+def _room(writer_reply=None):
+    members = {"lead": Member("lead", mention="writer"), "writer": Member("writer", reply=writer_reply)}
+    return GatewayRoom(RoomConfig(name="team", roster=["lead", "writer"], lead="lead"), members)
+
+
+def _collect(seen):
+    async def post(member, text):
+        seen.append((member, text))
+
+    return post
+
+
+def test_on_turn_sees_each_finished_turn_in_order():
+    seen = []
+    out = asyncio.run(_room().achat("find flats", on_turn=_collect(seen)))
+    assert seen == [("lead", "lead here @writer"), ("writer", "writer here")]
+    assert out == "**lead**: lead here @writer\n\n**writer**: writer here"
+
+
+def test_on_turn_skips_blank_turns():
+    seen = []
+    asyncio.run(_room(writer_reply="  ").achat("find flats", on_turn=_collect(seen)))
+    assert seen == [("lead", "lead here @writer")]
+
+
+def test_a_failing_on_turn_does_not_stop_the_team():
+    async def broken(member, text):
+        raise RuntimeError("viewer gone")
+
+    out = asyncio.run(_room().achat("find flats", on_turn=broken))
+    assert out.endswith("**writer**: writer here")
+
+
+class _Msg:
+    def __init__(self, text, session_id):
+        self.text, self.session_id = text, session_id
+
+    def __str__(self):
+        return self.text
+
+
+def test_each_browser_session_gets_its_own_room():
+    seen = []
+    reply = make_reply(_room(), _collect(seen))
+
+    async def go():
+        await reply(_Msg("one", "a"))
+        await reply(_Msg("two", "b"))
+        await reply(_Msg("three", "a"))
+
+    asyncio.run(go())
+    # Session "b" got fresh members (the lead's first reply mentions the
+    # writer); session "a"'s second turn reused its own lead, which only
+    # mentions the writer once.
+    assert seen[2:4] == [("lead", "lead here @writer"), ("writer", "writer here")]
+    assert seen[4:] == [("lead", "lead here")]
+    # Session "a" kept its own history; session "b" started fresh.
+    sessions = reply.sessions
+    assert set(sessions) == {"a", "b"}
+    users = lambda r: [m["content"] for m in r.chat_history if m["role"] == "user"]
+    assert users(sessions["a"]) == ["one", "three"]
+    assert users(sessions["b"]) == ["two"]
+
+
+def test_load_team_needs_a_room(tmp_path):
+    cfg = tmp_path / "g.yaml"
+    cfg.write_text(
+        "agents:\n  a:\n    instructions: hi\n"
+        "channels:\n  t:\n    platform: telegram\n    token: x\n"
+    )
+    with pytest.raises(ValueError, match="rooms"):
+        load_team(str(cfg))
+
+
+def test_load_team_builds_the_example_without_tokens(tmp_path, monkeypatch):
+    example = Path(__file__).resolve().parents[5] / "examples" / "yaml" / "team-chat.yaml"
+    if not example.exists():
+        pytest.skip("example config not present in this checkout")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / ".praisonai"))
+    for key in ("TG_LEAD", "TG_RESEARCHER", "TG_WRITER", "TG_CRITIC", "TG_GROUP_ID"):
+        monkeypatch.delenv(key, raising=False)
+    room = load_team(str(example))
+    assert room.config.roster == ["lead", "researcher", "writer", "critic"]
+
+
+@pytest.fixture
+def launch(monkeypatch):
+    real_find_spec = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, *a, **k: object() if name == "praisonaiui" else real_find_spec(name, *a, **k),
+    )
+    calls = []
+
+    class _FakePopen:
+        def __init__(self, cmd, **kw):
+            calls.append(cmd)
+
+        def wait(self, timeout=None):
+            return 0
+
+        def poll(self):
+            return 0
+
+    monkeypatch.setattr(subprocess, "Popen", _FakePopen)
+    monkeypatch.delenv("PRAISONAI_TEAM_CONFIG", raising=False)
+    ctx = typer.Context(typer.main.get_command(claw_mod.app))
+
+    def run(**kw):
+        claw_mod.claw(ctx, port=9001, host="127.0.0.1", reload=False, **kw)
+        return calls
+
+    return run
+
+
+def test_claw_config_opens_the_team_app(launch, tmp_path, monkeypatch):
+    import os
+
+    cfg = tmp_path / "team.yaml"
+    cfg.write_text("rooms: {}\n")
+    calls = launch(app_file=None, config=str(cfg))
+    app = Path(calls[0][4])
+    assert app.name == "team_app.py" and app.exists()
+    assert os.environ["PRAISONAI_TEAM_CONFIG"] == str(cfg.resolve())
+
+
+def test_claw_config_and_app_are_exclusive(launch, tmp_path):
+    cfg = tmp_path / "team.yaml"
+    cfg.write_text("")
+    with pytest.raises(SystemExit):
+        launch(app_file=str(cfg), config=str(cfg))
+
+
+def test_claw_called_without_config_still_works(launch, tmp_path):
+    """``praisonai dashboard`` calls claw() without the new option."""
+    app = tmp_path / "app.py"
+    app.write_text("")
+    calls = launch(app_file=str(app))
+    assert calls[0][4] == str(app)

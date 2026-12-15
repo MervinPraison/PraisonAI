@@ -22,14 +22,14 @@
 
 ## AI team chat
 
-Four agents in one Telegram group, each posting as its own bot, with spend caps and a 07:00 local-time run.
+Four agents work as one team, each taking its turn under its own name, with spend caps. Try it in your browser:
 
 ```bash
-pip install "praisonai-bot[gateway,bot]"
-praisonai-bot gateway start --config examples/yaml/team-chat.yaml
+pip install "praisonai[dashboard]"
+praisonai-bot claw --config examples/yaml/team-chat.yaml
 ```
 
-Setup steps are at the top of [`team-chat.yaml`](examples/yaml/team-chat.yaml).
+Then run the same team in a Telegram group, each agent as its own bot, with a 07:00 local-time run: `praisonai-bot gateway start --config examples/yaml/team-chat.yaml`. Setup steps are at the top of [`team-chat.yaml`](examples/yaml/team-chat.yaml).
 
 <table>
 <tr>
