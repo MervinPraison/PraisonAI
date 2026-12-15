@@ -155,7 +155,7 @@ OPERATOR = frozenset({
     "praisonai/praisonai/cli/features/endpoints.py::EndpointsHandler._make_request::urlopen",
     "praisonai/praisonai/cli/features/endpoints.py::EndpointsHandler._stream_request::urlopen",
     "praisonai/praisonai/cli/features/tools.py::ToolsHandler.action_add::urlopen",
-    "praisonai/praisonai/cli/langfuse_client.py::LangfuseClient.__init__::requests.Session",
+    "praisonai/praisonai/cli/langfuse_client.py::LangfuseClient._get_session::requests.Session",
     "praisonai/praisonai/endpoints/providers/a2a.py::A2AProvider.invoke_stream::urlopen",
     "praisonai/praisonai/endpoints/providers/a2u.py::A2UProvider.invoke_stream::urlopen",
     "praisonai/praisonai/endpoints/providers/base.py::BaseProvider._make_request::urlopen",
