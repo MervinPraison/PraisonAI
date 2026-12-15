@@ -145,9 +145,11 @@ def test_skill_initialization_is_shared_across_threads(project, monkeypatch):
     entered = Event()
     release = Event()
     second_started = Event()
+    discoveries = []
     discover = SkillManager._discover
 
     def paused_discovery(manager, *args, **kwargs):
+        discoveries.append(manager)
         entered.set()
         assert release.wait(5)
         return discover(manager, *args, **kwargs)
@@ -172,7 +174,34 @@ def test_skill_initialization_is_shared_across_threads(project, monkeypatch):
             release.set()
         assert SKILL_NAME in first.result(timeout=5)
         assert SKILL_NAME in second.result(timeout=5)
+    assert len(discoveries) == 1
     assert [tool.__name__ for tool in agent.tools] == ["read_file"]
+
+
+def test_a_transient_discovery_error_leaves_no_partial_index(project, monkeypatch):
+    from praisonaiagents.skills import SkillManager
+
+    discover = SkillManager._discover
+    attempts = 0
+
+    def discover_after_retry(manager, *args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OSError("Skill folders temporarily unavailable")
+        return discover(manager, *args, **kwargs)
+
+    model = ScriptedModel(["ok"])
+    monkeypatch.setattr(SkillManager, "_discover", discover_after_retry)
+    agent = Agent(instructions="Helper.", llm=model, skills=SkillsConfig(auto_discover=True))
+    with pytest.raises(OSError, match="temporarily unavailable"):
+        agent.start("first")
+    assert agent._skill_manager is None
+    assert not model.requests
+
+    agent.start("retry")
+    assert SKILL_NAME in model.requests[0].system_prompt
+    assert model.requests[0].tool_names == ("read_file",)
 
 
 def test_stream_and_astart_include_skills_on_first_request(project):
