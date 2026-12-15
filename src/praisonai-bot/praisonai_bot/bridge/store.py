@@ -28,6 +28,25 @@ class SessionOutbox(OutboundQueue):
         ):
             raise ValueError("Use an owner-only bridge directory (0700)")
         path = directory / (destination + ".sqlite")
+        self._ensure_private(path)
+        self._dispatch_path = directory / (destination + ".dispatch")
+        self.route = route
+        # Do not recover another worker's claims. Receipt lookup owns recovery.
+        super().__init__(path, read_only=True, ttl_seconds=7 * 86400)
+        with self.transaction() as db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS batches (id TEXT PRIMARY KEY, "
+                "route TEXT, started REAL, state TEXT, turn TEXT)"
+            )
+
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS replies (route TEXT, message TEXT, "
+                "started REAL, receipt TEXT, PRIMARY KEY(route,message))"
+            )
+            self._evict_expired_locked(db)
+
+    @staticmethod
+    def _ensure_private(path):
         if path.is_symlink():
             raise ValueError("Refusing symlinked bridge storage")
         fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
@@ -44,20 +63,19 @@ class SessionOutbox(OutboundQueue):
                 raise ValueError("Use a private bridge database")
         finally:
             os.close(fd)
-        self.route = route
-        # Do not recover another worker's claims. Receipt lookup owns recovery.
-        super().__init__(path, read_only=True, ttl_seconds=7 * 86400)
-        with self.transaction() as db:
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS batches (id TEXT PRIMARY KEY, "
-                "route TEXT, started REAL, state TEXT, turn TEXT)"
-            )
 
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS replies (route TEXT, message TEXT, "
-                "started REAL, receipt TEXT, PRIMARY KEY(route,message))"
-            )
-            self._evict_expired_locked(db)
+    def try_dispatch_lock(self):
+        """A crash releases this separate writer lock without blocking intake."""
+        self._ensure_private(self._dispatch_path)
+        db = sqlite3.connect(self._dispatch_path, timeout=0, check_same_thread=False)
+        try:
+            db.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as exc:
+            db.close()
+            if "locked" in str(exc):
+                return None
+            raise
+        return db
 
     def _evict_expired_locked(self, conn):
         # Remove abandoned bodies as well as terminal receipts. Never release
@@ -92,11 +110,12 @@ class SessionOutbox(OutboundQueue):
                 )
             )
 
-    def current(self):
+    def current(self, *, previous_route=False):
+        comparison = "!=" if previous_route else "="
         with closing(self._connect()) as db:
             db.row_factory = sqlite3.Row
             return db.execute(
-                "SELECT id, state, turn FROM batches WHERE route=? "
+                f"SELECT id, state, turn FROM batches WHERE route{comparison}? "
                 "AND state IN ('uncertain','submitted')",
                 (self.route,),
             ).fetchone()
@@ -139,6 +158,19 @@ class SessionOutbox(OutboundQueue):
             )
             return batch, [json.loads(row["payload"]) for row in rows]
 
+    def release_unsubmitted(self, batch: str):
+        """Undo a claim when access changed before the first transport call."""
+        with self.transaction() as db:
+            if db.execute(
+                "DELETE FROM batches WHERE id=? AND route=? AND state='uncertain'",
+                (batch, self.route),
+            ).rowcount:
+                db.execute(
+                    "UPDATE outbound_queue SET status='pending',lane_key=target "
+                    "WHERE lane_key=? AND target=? AND status='uncertain'",
+                    (batch, self.route),
+                )
+
     def reject(self, batch: str) -> bool:
         """Retry only confirmed refusals. A bad batch must not starve later updates."""
         with self.transaction() as db:
@@ -178,6 +210,13 @@ class SessionOutbox(OutboundQueue):
                 raise ValueError("Reply already attempted. Check the original thread.")
             return parent
 
+    def release_reply(self, message: str):
+        with self.transaction() as db:
+            db.execute(
+                "DELETE FROM replies WHERE route=? AND message=? AND receipt IS NULL",
+                (self.route, message),
+            )
+
     def replied(self, message: str, receipt: str):
         with self.transaction() as db:
             db.execute(
@@ -185,7 +224,17 @@ class SessionOutbox(OutboundQueue):
                 (receipt, self.route, message),
             )
 
-    def dismiss(self, batch: str, turn: str | None) -> bool:
+    def dismiss(self, batch: str, turn: str | None, *, previous_route=False) -> bool:
+        route = self.route
+        if previous_route:
+            with closing(self._connect()) as db:
+                row = db.execute(
+                    "SELECT route FROM batches WHERE id=? AND route!=?",
+                    (batch, self.route),
+                ).fetchone()
+                if not row:
+                    return False
+                route = row[0]
         # Require the operator to name a known remote turn. A stale operation
         # must not dismiss a batch that advanced while the prompt was open.
         return self.transition(
@@ -193,11 +242,19 @@ class SessionOutbox(OutboundQueue):
             "failed",
             turn or "operator-dismissed",
             expected="submitted" if turn else "uncertain",
+            route=route,
         )
 
     def transition(
-        self, batch: str, state: str, turn: str, *, expected: str | None = None
+        self,
+        batch: str,
+        state: str,
+        turn: str,
+        *,
+        expected: str | None = None,
+        route: str | None = None,
     ) -> bool:
+        route = route or self.route
         if not isinstance(turn, str) or not turn.strip():
             raise ValueError("Missing delivery receipt")
         with self.transaction() as db:
@@ -205,7 +262,7 @@ class SessionOutbox(OutboundQueue):
                 "UPDATE batches SET state=?,turn=? WHERE id=? AND route=? AND "
                 "(? IS NULL OR state=?) AND "
                 "(state='uncertain' OR (state='submitted' AND turn=? AND ?!='submitted'))",
-                (state, turn, batch, self.route, expected, expected, turn, state),
+                (state, turn, batch, route, expected, expected, turn, state),
             )
             if not saved.rowcount:
                 return False
@@ -213,6 +270,6 @@ class SessionOutbox(OutboundQueue):
             db.execute(
                 "UPDATE outbound_queue SET status=?,payload='{}',sent_at=? "
                 "WHERE lane_key=? AND target=?",
-                (state, time.time(), batch, self.route),
+                (state, time.time(), batch, route),
             )
             return True

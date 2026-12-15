@@ -8,11 +8,14 @@ import os
 from pathlib import Path
 from typing import Literal
 
+_REJECTED = object()
+
 
 class CodexSession:
     provider = "codex"
 
-    def __init__(self, socket: Path, session_id: str):
+    def __init__(self, socket: Path, session_id: str, *, exclusive: bool = False):
+        self.exclusive = exclusive
         self.socket = socket
         self.session_id = session_id
         self._request_id = 0
@@ -104,10 +107,13 @@ class CodexSession:
                         and "result" not in msg
                         and isinstance(error, dict)
                         and type(error.get("code")) is int
+                        and error["code"] in {-32601, -32602}
                         and isinstance(error.get("message"), str)
                     ):
-                        return False
+                        return _REJECTED
                     raise RuntimeError(f"Codex rejected {method}")
+                if "result" not in msg:
+                    raise RuntimeError("Missing Codex response")
                 return msg["result"]
 
     async def _thread(self, method="thread/read", **kwargs):
@@ -127,6 +133,8 @@ class CodexSession:
         ] == "idle"
 
     async def submit(self, prompt: str) -> str | Literal[False]:
+        if self.exclusive is not True:
+            raise ValueError("Use host handoff for shared Codex sessions")
         result = await self._call(
             "turn/start",
             {
@@ -136,7 +144,13 @@ class CodexSession:
                 "sandboxPolicy": {"type": "readOnly", "networkAccess": False},
             },
         )
-        return False if result is False else result["turn"]["id"]
+        if result is _REJECTED:
+            return False
+        turn = result.get("turn") if isinstance(result, dict) else None
+        receipt = turn.get("id") if isinstance(turn, dict) else None
+        if not isinstance(receipt, str) or not receipt.strip():
+            raise RuntimeError("Unverified Codex turn receipt")
+        return receipt
 
     async def outcome(
         self, turn_id: str
@@ -145,16 +159,17 @@ class CodexSession:
         # Request only turn headers. Loading the whole thread can expose history
         # and exceed WebSocket limits for long-lived development sessions.
         params = {"threadId": self.session_id, "limit": 50, "itemsView": "notLoaded"}
-        for _ in range(10):
-            if status is not None:
-                break
+        seen = set()
+        while status is None:
             page = await self._call("thread/turns/list", params.copy())
             status = next(
                 (t["status"] for t in page["data"] if t["id"] == turn_id), None
             )
-            if not page.get("nextCursor"):
+            cursor = page.get("nextCursor")
+            if not cursor or cursor in seen:
                 break
-            params["cursor"] = page["nextCursor"]
+            seen.add(cursor)
+            params["cursor"] = cursor
         if status in ("failed", "interrupted"):
             return "failed"
         return status if status in ("completed", "inProgress") else "unknown"

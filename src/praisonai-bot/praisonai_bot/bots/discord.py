@@ -311,7 +311,10 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             
             if self._session_bridge is not None:
                 from ..bridge.sources import intercept
-                if await intercept(self, bot_message, workspace=str(getattr(message.guild, "id", ""))):
+                if await intercept(
+                    self, bot_message, workspace=str(getattr(message.guild, "id", "")),
+                    attachment=bool(getattr(message, "attachments", None)),
+                ):
                     return
             if self.fire_message_received(bot_message).get("drop"):
                 logger.debug("Message dropped by MESSAGE_RECEIVED hook")

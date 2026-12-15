@@ -54,6 +54,7 @@ channels:
       batch_size: 5
       daily_limit: 20
       # keywords: ["blocked", "review"]
+      # exclusive_session: true  # Dedicated worker sessions only
       # socket: /absolute/path/to/the/owning/app-server.sock
 ```
 
@@ -80,11 +81,13 @@ Choose one delivery path.
   include text, host claims require `--allow-text`. Only pass that flag when
   the host has restricted tools and can safely handle untrusted content.
 * **Codex worker** requires a trusted, owner-controlled Unix socket on macOS
-  or Linux with the target already loaded in that server. Add the socket to
-  the route before intake. Run `praisonai-bot gateway bridge -c gateway.yaml test`
+  or Linux with the target already loaded in that server. Dedicate the session
+  to the bridge and configure both the socket and `exclusive_session: true`.
+  This is an operator guarantee. The server cannot atomically check idle state
+  and submit. Use host handoff for a shared desktop chat. Run `praisonai-bot gateway bridge -c gateway.yaml test`
   and then `praisonai-bot gateway bridge -c gateway.yaml start`. The worker
   checks idle state before and after attachment. It never spawns a server,
-  chooses the latest session, or steers an active turn. A standalone server
+  chooses the latest session, or calls the turn steering API. A standalone server
   reading the same history cannot establish desktop ownership. Use
   `start --once` for a single delivery or reconciliation step.
 
@@ -97,7 +100,8 @@ draft, save the exact approved text privately and run
 `praisonai-bot gateway bridge -c gateway.yaml approve MESSAGE_TS --reply-file reply.txt`.
 The CLI requires a human terminal confirmation and only replies to the
 original Slack thread. A failed send with an uncertain outcome requires
-inspection. There is no automatic Slack reply.
+inspection. A definite Slack refusal such as a missing scope allows a new
+manual approval after correcting the problem. There is no automatic Slack reply.
 
 The SDK accepts the same route as `SessionBridge(source="slack", **options)`.
 Pass the instance as `session_bridge` to `SlackBot`. For a different destination,
@@ -117,7 +121,10 @@ as failed. Other eligible messages can proceed between attempts. A delivery with
 and blocks further claims at that destination until verified. Never confirm
 a missing turn. After manual inspection, run `dismiss BATCH_ID` to close a lost
 claim as failed without replaying it. For a known turn that can no longer be
-looked up, also supply `--turn TURN_ID` from `status`. A worker stops when its
+looked up, also supply `--turn TURN_ID` from `status`. If a route was revoked,
+`status` shows the previous receipt under `blocker` without revealing its content.
+After checking it, add `--previous-route` to the dismissal command. This can only
+close it as failed. Live worker submissions cannot be dismissed. A worker stops when its
 configuration file changes. Restart it after reviewing permissions and changes
 to credentials or environment variables. The CLI rejects routes that conflict
 with the channel or user allowlist.

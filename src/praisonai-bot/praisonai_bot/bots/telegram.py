@@ -2730,7 +2730,13 @@ async def process_inbound_telegram_message(
     # Fire message received event (inbound gate: may drop or redact)
     if getattr(bot, "_session_bridge", None) is not None:
         from ..bridge.sources import intercept
-        if await intercept(bot, message, workspace=str(update.message.chat.id)):
+        if await intercept(
+            bot, message, workspace=str(update.message.chat.id),
+            attachment=any(
+                getattr(update.message, key, None)
+                for key in ("photo", "document", "audio", "voice", "video", "animation", "sticker", "video_note")
+            ),
+        ):
             return None
     if bot.fire_message_received(message).get("drop"):
         logger.debug("Message dropped by MESSAGE_RECEIVED hook")

@@ -30,6 +30,8 @@ def gateway_route(name: str, cfg: dict) -> SessionBridge:
     """Recheck current permissions before a worker can access an old queue."""
     from praisonaiagents.bots import BotConfig
 
+    from praisonai_bot.bots._config_schema import _normalize_unknown_user_policy
+
     def ids(key):
         value = cfg.get(key) or []
         if isinstance(value, str):
@@ -41,9 +43,14 @@ def gateway_route(name: str, cfg: dict) -> SessionBridge:
     config = BotConfig(
         allowed_channels=ids("allowed_channels"),
         allowed_users=ids("allowed_users"),
-        unknown_user_policy=cfg.get("unknown_user_policy") or "deny",
+        unknown_user_policy=_normalize_unknown_user_policy(
+            cfg.get("unknown_user_policy")
+        )
+        or "deny",
     )
-    bridge = from_config(cfg.get("platform") or name, cfg["session_bridge"])
+    bridge = from_config(
+        str(cfg.get("platform") or name).strip().lower(), cfg["session_bridge"]
+    )
     if not all(permitted(config, bridge.channel, user) for user in bridge.authors):
         raise ValueError("Bridge route conflicts with the channel access policy")
     return bridge

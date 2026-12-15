@@ -731,26 +731,6 @@ class ChannelConfigSchema(BaseModel):
             return ""
         return result.value
     
-    @field_validator("unknown_user_policy")
-    @classmethod
-    def validate_unknown_user_policy(cls, v: str) -> str:
-        """Fail-closed on an unknown access policy selector (Issue #5092).
-
-        The runtime ``BotConfig`` rejects anything outside deny/allow/pair, so
-        a typo (``alow``/``dney``) must be caught at load time here rather than
-        passing schema validation, being reported as ``deny`` by the startup
-        banner, and then silently disabling the channel when ``BotConfig`` is
-        constructed later.
-        """
-        allowed = {"deny", "allow", "pair"}
-        normalized = (v or "deny").strip().lower()
-        if normalized not in allowed:
-            raise ValueError(
-                f"Invalid unknown_user_policy '{v}'. Must be one of: "
-                f"{', '.join(sorted(allowed))}"
-            )
-        return normalized
-
     @field_validator("group_policy")
     @classmethod
     def validate_group_policy(cls, v: str) -> str:

@@ -161,7 +161,7 @@ async def test_codex_transport_offline():
                 if socket.exists() or proc.returncode is not None:
                     break
                 await asyncio.sleep(0.03)
-            async with CodexSession(socket, "new-fixture") as client:
+            async with CodexSession(socket, "new-fixture", exclusive=True) as client:
                 created = await client._call(
                     "thread/start",
                     {
@@ -185,6 +185,7 @@ async def test_codex_transport_offline():
                     slug="example",
                     session_id=thread_id,
                     socket=str(socket),
+                    exclusive_session=True,
                     directory=str(root / "private"),
                 )
                 message = BotMessage(

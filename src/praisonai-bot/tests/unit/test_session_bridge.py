@@ -8,6 +8,15 @@ from praisonai_bot.bridge.sources import slack_middleware
 from praisonaiagents.bots import BotConfig
 
 
+@pytest.fixture(autouse=True)
+def isolated_home(tmp_path, monkeypatch):
+    from praisonai_bot.gateway import pairing
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / ".praisonai"))
+    monkeypatch.setattr(pairing, "_DEFAULT_STORE_DIR", str(tmp_path / "pairing"))
+
+
 @pytest.fixture
 def route(tmp_path):
     return {
@@ -318,6 +327,7 @@ async def test_gateway_yaml_and_cli(tmp_path, route, include_text):
     if include_text:
         assert run("claim", "--session", "desktop").exit_code != 0
         assert bot._session_bridge.status() == {"pending": 1}
+    assert not bot._session_bridge.pending()[0]["attachment"]
     flags = ["--allow-text"] if include_text else []
     batch = json.loads(run("claim", "--session", "desktop", *flags).stdout)
     assert batch["session_id"] == "desktop"
@@ -457,7 +467,7 @@ async def test_dismiss_unrecoverable_submitted_turn(route):
 async def test_worker_pauses_without_reconnecting_on_unacknowledged_claim(
     route, monkeypatch
 ):
-    bridge = SessionBridge(**route, socket="/tmp/example.sock")
+    bridge = SessionBridge(**route, socket="/tmp/example.sock", exclusive_session=True)
     await dispatch(listener(bridge), event())
     assert bridge.claim()
 
@@ -535,6 +545,7 @@ def test_worker_stops_when_access_policy_changes(route, tmp_path, monkeypatch):
         "session_bridge": route,
     }
     route["socket"] = "/tmp/example.sock"
+    route["exclusive_session"] = True
     path.write_text(
         yaml.safe_dump(
             {"agents": {"default": {"name": "agent"}}, "channels": {"slack": cfg}}
@@ -555,7 +566,7 @@ def test_worker_stops_when_access_policy_changes(route, tmp_path, monkeypatch):
 async def test_worker_survives_a_transient_storage_lock(route, monkeypatch):
     import sqlite3
 
-    bridge = SessionBridge(**route, socket="/tmp/test.sock")
+    bridge = SessionBridge(**route, socket="/tmp/test.sock", exclusive_session=True)
 
     def locked(self):
         raise sqlite3.OperationalError("locked")
@@ -660,6 +671,7 @@ async def test_telegram_adapter_consumes_authorized_message(tmp_path):
         chat=SimpleNamespace(id=-11, type="group", title="tests"),
         message_id=42,
         text="hello",
+        photo=[object()],
         voice=None,
         audio=None,
         date=None,
@@ -673,6 +685,7 @@ async def test_telegram_adapter_consumes_authorized_message(tmp_path):
         is None
     )
     assert bot._session_bridge.status() == {"pending": 1}
+    assert bot._session_bridge.pending()[0]["attachment"]
 
 
 async def test_discord_adapter_consumes_authorized_message(tmp_path, monkeypatch):
@@ -705,6 +718,7 @@ async def test_discord_adapter_consumes_authorized_message(tmp_path, monkeypatch
     await bot.start()
     msg = SimpleNamespace(
         guild=SimpleNamespace(id=11),
+        attachments=[object()],
         channel=SimpleNamespace(id=22),
         id=42,
         content="hello",
@@ -713,3 +727,107 @@ async def test_discord_adapter_consumes_authorized_message(tmp_path, monkeypatch
     )
     await handlers["on_message"](msg)
     assert bot._session_bridge.status() == {"pending": 1}
+    assert bot._session_bridge.pending()[0]["attachment"]
+
+
+async def test_live_claim_cannot_be_dismissed_or_confirmed(route):
+    bridge = SessionBridge(**route)
+    await dispatch(listener(bridge), event())
+    dest = Destination()
+    dest.available = True
+
+    async def submit(prompt):
+        batch = bridge.receipt()["id"]
+        assert not bridge.dismiss(batch, confirmed=True)
+        assert not bridge.confirm(batch, "wrong")
+        return "mine"
+
+    dest.submit = submit
+    assert await bridge.step(dest) == "submitted"
+    assert bridge.receipt()["turn"] == "mine"
+
+
+async def test_policy_change_after_claim_does_not_leave_an_uncertain_batch(route):
+    bridge = SessionBridge(**route)
+    await dispatch(listener(bridge), event())
+    dest = Destination()
+    dest.available = True
+
+    def validate():
+        if bridge.receipt():
+            raise ValueError("permissions changed")
+
+    with pytest.raises(ValueError, match="permissions changed"):
+        await bridge.step(dest, check_policy=validate)
+    assert not dest.prompts
+    assert bridge.receipt() is None
+    assert bridge.status() == {"pending": 1}
+
+
+async def test_retired_route_can_be_closed_without_exposing_its_payload(route):
+    previous = SessionBridge(**route, include_text=True)
+    await dispatch(listener(previous), event())
+    batch = previous.claim()
+    current = SessionBridge(**route)
+    await dispatch(listener(current), event(ts="1700000000.000002"))
+    assert current.receipt() is None
+    assert current.blocker() == {"id": batch.id, "turn": None, "state": "uncertain"}
+    assert not current.dismiss(batch.id, confirmed=True)
+    assert current.dismiss(batch.id, confirmed=True, previous_route=True)
+    assert current.claim()
+
+
+async def test_structured_content_is_never_stringified(route):
+    bridge = SessionBridge(**route, include_text=True)
+    handle = listener(bridge, {"content": {"hidden": "secret"}})
+    assert await dispatch(handle, event()) == 200
+    assert "secret" not in bridge.claim().prompt
+
+
+def test_platform_and_policy_match_gateway_normalization(route):
+    from praisonai_bot.bridge.sources import gateway_route
+
+    route.pop("source")
+    assert (
+        gateway_route(
+            "team",
+            {
+                "platform": " Slack ",
+                "unknown_user_policy": " ALLOW ",
+                "session_bridge": route,
+            },
+        ).source
+        == "slack"
+    )
+
+
+def test_shared_chat_requires_host_handoff(route):
+    with pytest.raises(ValueError, match="exclusive_session"):
+        SessionBridge(**route, socket="/tmp/own.sock").connect()
+
+
+async def test_renew_reply_only_after_proven_refusal(route):
+    from unittest.mock import AsyncMock
+
+    bridge = SessionBridge(**route, mode="draft", include_text=True)
+    await dispatch(listener(bridge), event())
+    assert bridge.confirm(bridge.claim().id, "verified")
+    client = AsyncMock()
+    client.auth_test.return_value = {"team_id": "TWORK"}
+    error = RuntimeError("missing scope")
+    error.response = {"ok": False, "error": "missing_scope"}
+    client.chat_postMessage.side_effect = [error, TimeoutError()]
+    mid = "1700000000.000001"
+
+    def revoked():
+        raise ValueError("access revoked")
+
+    with pytest.raises(ValueError, match="access revoked"):
+        await bridge.approve(
+            mid, "reviewed", client=client, confirmed=True, check_policy=revoked
+        )
+    client.chat_postMessage.assert_not_awaited()
+    for fault in (RuntimeError, TimeoutError, ValueError):
+        with pytest.raises(fault):
+            await bridge.approve(mid, "reviewed", client=client, confirmed=True)
+    assert client.chat_postMessage.await_count == 2

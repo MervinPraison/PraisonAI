@@ -58,7 +58,10 @@ def configure(
 @app.command()
 def status(ctx: typer.Context):
     """Show counts and any outstanding receipt. Never print queued text."""
-    typer.echo(json.dumps({"counts": ctx.obj.status(), "receipt": ctx.obj.receipt()}))
+    result = {"counts": ctx.obj.status(), "receipt": ctx.obj.receipt()}
+    if blocker := ctx.obj.blocker():
+        result["blocker"] = blocker
+    typer.echo(json.dumps(result))
 
 
 @app.command()
@@ -93,13 +96,20 @@ def confirm(ctx: typer.Context, batch: str, turn: str):
 
 
 @app.command()
-def dismiss(ctx: typer.Context, batch: str, turn: str = typer.Option("", "--turn")):
+def dismiss(
+    ctx: typer.Context,
+    batch: str,
+    turn: str = typer.Option("", "--turn"),
+    previous_route: bool = typer.Option(False, "--previous-route"),
+):
     """After manual investigation, close a lost claim without replaying it."""
     if not sys.stdin.isatty() or not typer.confirm(
         "Close this unacknowledged batch as failed without resending?"
     ):
         raise typer.Abort()
-    if not ctx.obj.dismiss(batch, confirmed=True, turn=turn or None):
+    if not ctx.obj.dismiss(
+        batch, confirmed=True, turn=turn or None, previous_route=previous_route
+    ):
         raise typer.BadParameter("No matching unacknowledged batch")
     typer.echo("failed")
 
@@ -132,7 +142,15 @@ def start(
         ):
             typer.echo(result)
             if (
-                result in {"uncertain", "failed", "unknown", "unavailable", "rejected"}
+                result
+                in {
+                    "uncertain",
+                    "failed",
+                    "unknown",
+                    "unavailable",
+                    "rejected",
+                    "blocked",
+                }
                 and once
             ):
                 raise typer.Exit(1)
@@ -171,5 +189,13 @@ def approve(
     ctx.meta["check_policy"]()
     client = AsyncWebClient(token=ctx.meta["channel"]["token"], retry_handlers=[])
     typer.echo(
-        asyncio.run(bridge.approve(message, text, client=client, confirmed=True))
+        asyncio.run(
+            bridge.approve(
+                message,
+                text,
+                client=client,
+                confirmed=True,
+                check_policy=ctx.meta["check_policy"],
+            )
+        )
     )

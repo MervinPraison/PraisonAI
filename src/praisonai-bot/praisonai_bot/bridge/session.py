@@ -8,6 +8,7 @@ import json
 import os
 import re
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import cached_property
@@ -49,6 +50,7 @@ class SessionBridge:
     daily_limit: int = 20
     directory: str | None = None
     socket: str | None = None
+    exclusive_session: bool = False
 
     def __post_init__(self):
         for name in ("authors", "keywords"):
@@ -83,8 +85,9 @@ class SessionBridge:
         if (
             type(self.include_text) is not bool
             or type(self.include_threads) is not bool
+            or type(self.exclusive_session) is not bool
         ):
-            raise ValueError("Use booleans for content and thread options")
+            raise ValueError("Use booleans for content, thread and exclusivity options")
         if self.mode not in {"draft", "notify"} or (
             self.mode == "draft" and not self.include_text
         ):
@@ -149,7 +152,7 @@ class SessionBridge:
             or (message.thread_id and not re.fullmatch(pattern, message.thread_id))
         ):
             return False
-        content = (message.content or "").strip()
+        content = message.content.strip() if isinstance(message.content, str) else ""
         if self.keywords and not any(
             k.casefold() in content.casefold() for k in self.keywords
         ):
@@ -193,6 +196,11 @@ class SessionBridge:
         row = self._queue.current()
         return dict(row) if row else None
 
+    def blocker(self) -> dict | None:
+        """Only expose the receipt that prevents claims after route rotation."""
+        row = self._queue.current(previous_route=True)
+        return dict(row) if row else None
+
     def claim(self) -> Claim | None:
         """Reserve one batch for a trusted host. Confirm only after observing delivery."""
         result = self._queue.take(self.batch_size, self.daily_limit)
@@ -213,17 +221,30 @@ class SessionBridge:
         return Claim(batch, self.session_id, prompt)
 
     def confirm(self, batch: str, turn: str) -> bool:
-        return self._queue.transition(batch, "sent", turn)
+        lock = self._queue.try_dispatch_lock()
+        if lock is None:
+            return False
+        with closing(lock):
+            return self._queue.transition(batch, "sent", turn)
 
     def dismiss(
-        self, batch: str, *, confirmed: bool = False, turn: str | None = None
+        self,
+        batch: str,
+        *,
+        confirmed: bool = False,
+        turn: str | None = None,
+        previous_route: bool = False,
     ) -> bool:
         """Close an inspected, unacknowledged batch without retrying or claiming success."""
         if confirmed is not True:
             raise ValueError(
                 "Explicit confirmation required to dismiss an ambiguous batch"
             )
-        return self._queue.dismiss(batch, turn)
+        lock = self._queue.try_dispatch_lock()
+        if lock is None:
+            return False
+        with closing(lock):
+            return self._queue.dismiss(batch, turn, previous_route=previous_route)
 
     async def step(
         self,
@@ -250,6 +271,8 @@ class SessionBridge:
                     return "resolved"
                 return state
             return outcome
+        if await asyncio.to_thread(self.blocker):
+            return "blocked"
         if not (await asyncio.to_thread(self.status)).get("pending"):
             return "empty"
         if not await destination.ready():
@@ -257,9 +280,24 @@ class SessionBridge:
         # Readiness can involve several remote calls. Recheck before taking ownership.
         if check_policy is not None:
             check_policy()
+        lock = await asyncio.to_thread(self._queue.try_dispatch_lock)
+        if lock is None:
+            return "busy"
+        try:
+            return await self._submit(destination, check_policy)
+        finally:
+            await asyncio.to_thread(lock.close)
+
+    async def _submit(self, destination, check_policy):
         claim = await asyncio.to_thread(self.claim)
         if not claim:
             return "limited"
+        if check_policy is not None:
+            try:
+                check_policy()
+            except Exception:
+                await asyncio.to_thread(self._queue.release_unsubmitted, claim.id)
+                raise
         turn = await destination.submit(claim.prompt)
         if turn is False:
             return (
@@ -280,7 +318,13 @@ class SessionBridge:
         return self._queue.reply_target(_digest(self._queue.route, message))
 
     async def approve(
-        self, message: str, text: str, *, client, confirmed: bool = False
+        self,
+        message: str,
+        text: str,
+        *,
+        client,
+        confirmed: bool = False,
+        check_policy: Callable[[], None] | None = None,
     ) -> str:
         """Send the exact human-approved draft once, as a reply in its source thread."""
         if confirmed is not True or not text.strip() or len(text) > 3000:
@@ -292,15 +336,41 @@ class SessionBridge:
             raise ValueError("Slack workspace mismatch")
         key = _digest(self._queue.route, message)
         await asyncio.to_thread(self._queue.reply_target, key, reserve=True)
-        result = await client.chat_postMessage(
-            channel=self.channel,
-            thread_ts=parent,
-            text=text,
-            reply_broadcast=False,
-            unfurl_links=False,
-            unfurl_media=False,
-            mrkdwn=False,
-        )
+        if check_policy is not None:
+            try:
+                check_policy()
+            except Exception:
+                await asyncio.to_thread(self._queue.release_reply, key)
+                raise
+        try:
+            result = await client.chat_postMessage(
+                channel=self.channel,
+                thread_ts=parent,
+                text=text,
+                reply_broadcast=False,
+                unfurl_links=False,
+                unfurl_media=False,
+                mrkdwn=False,
+            )
+        except Exception as exc:
+            # Only proven pre-delivery refusals permit renewed human approval.
+            response = getattr(exc, "response", None)
+            if (
+                hasattr(response, "get")
+                and response.get("ok") is False
+                and response.get("error")
+                in {
+                    "missing_scope",
+                    "not_authed",
+                    "invalid_auth",
+                    "channel_not_found",
+                    "not_in_channel",
+                    "is_archived",
+                    "no_permission",
+                }
+            ):
+                await asyncio.to_thread(self._queue.release_reply, key)
+            raise
         if result.get("channel") != self.channel or not result.get("ts"):
             raise RuntimeError(
                 "Unverified Slack response. Inspect the original thread."
@@ -308,16 +378,23 @@ class SessionBridge:
         await asyncio.to_thread(self._queue.replied, key, result["ts"])
         return result["ts"]
 
-    def connect(self):
-        """Open an optional local Codex transport. Custom integrations use step directly."""
+    def _validate_worker(self):
         if self.provider != "codex" or not self.socket:
             raise ValueError(
                 "Configure a Codex socket or use host-managed claim/confirm"
             )
+        if not self.exclusive_session:
+            raise ValueError(
+                "Automatic delivery requires exclusive_session: true. Use host handoff for shared chats."
+            )
+
+    def connect(self):
+        """Open an optional local Codex transport. Custom integrations use step directly."""
+        self._validate_worker()
         from praisonai_bot._code_bridge import import_code_module
 
         mod = import_code_module("praisonai_code.cli_backends.codex_session")
-        return mod.CodexSession(Path(self.socket), self.session_id)
+        return mod.CodexSession(Path(self.socket), self.session_id, exclusive=True)
 
     async def run(
         self,
@@ -331,8 +408,7 @@ class SessionBridge:
 
         from aiohttp import ClientError
 
-        if self.provider != "codex" or not self.socket:
-            raise ValueError("Worker requires an owning App Server socket")
+        self._validate_worker()
         if interval < 1:
             raise ValueError("Polling interval must be at least one second")
         while True:
@@ -342,6 +418,8 @@ class SessionBridge:
                 receipt = await asyncio.to_thread(self.receipt)
                 if receipt and receipt["state"] == "uncertain":
                     result = "uncertain"
+                elif not receipt and await asyncio.to_thread(self.blocker):
+                    result = "blocked"
                 elif not receipt and not (await asyncio.to_thread(self.status)).get(
                     "pending"
                 ):

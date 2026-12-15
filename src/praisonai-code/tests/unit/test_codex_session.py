@@ -52,7 +52,7 @@ def test_codex_distinguishes_rejection_from_transport_loss():
     from types import SimpleNamespace
 
     aiohttp = pytest.importorskip("aiohttp")
-    client = CodexSession(Path("unused"), "desk")
+    client = CodexSession(Path("unused"), "desk", exclusive=True)
     client.connection = AsyncMock()
     client.connection.receive.return_value = SimpleNamespace(
         type=aiohttp.WSMsgType.TEXT,
@@ -62,3 +62,43 @@ def test_codex_distinguishes_rejection_from_transport_loss():
     client.connection.receive.side_effect = ConnectionError()
     with pytest.raises(ConnectionError):
         asyncio.run(client.submit("sample"))
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        {"error": {"code": -32603, "message": "outcome unknown"}},
+        {"result": False},
+        {"result": {"turn": {"id": ""}}},
+        {"result": None},
+    ],
+)
+def test_uncertain_rpc_outcomes_are_never_retried(response):
+    import json
+    from types import SimpleNamespace
+
+    aiohttp = pytest.importorskip("aiohttp")
+    client = CodexSession(Path("unused"), "desk", exclusive=True)
+    client.connection = AsyncMock()
+    client.connection.receive.return_value = SimpleNamespace(
+        type=aiohttp.WSMsgType.TEXT, data=json.dumps({"id": 1, **response})
+    )
+    with pytest.raises(RuntimeError):
+        asyncio.run(client.submit("sample"))
+
+
+def test_shared_session_refuses_automatic_submit():
+    client = CodexSession(Path("unused"), "desk")
+    client._call = AsyncMock()
+    with pytest.raises(ValueError):
+        asyncio.run(client.submit("sample"))
+    client._call.assert_not_awaited()
+
+
+def test_old_turn_still_reconciles():
+    client = CodexSession(Path("unused"), "desk")
+    client._call = AsyncMock(
+        side_effect=[{"data": [], "nextCursor": str(i)} for i in range(15)]
+        + [{"data": [{"id": "old", "status": "completed"}]}]
+    )
+    assert asyncio.run(client.outcome("old")) == "completed"
