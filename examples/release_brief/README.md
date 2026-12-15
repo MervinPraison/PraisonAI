@@ -7,7 +7,7 @@ checker confirms the brief before the example reports success.
 |------|---------|
 | `sources/inventory.json` | Two synthetic products |
 | `sources/strategy.json` | Dated strategy record: owner, focus product, playbook, release date |
-| `skills/release-brief/SKILL.md` | The brief template the agent follows (`/release-brief`) |
+| `skills/release-brief/SKILL.md` | The brief template the agent reads on its first job |
 | `agents.yaml` | The agent, its model, tool and skill |
 | `release_brief.py` | Read-only `read_project_source` tool, checker and command line |
 
@@ -21,6 +21,15 @@ python examples/release_brief/release_brief.py
 The command prints the JSON brief and `CHECK PASSED`, and exits 0. Offline runs use
 a scripted model that reads the same tool results a real model would. Add
 `--via python` to build the agent in Python instead of from `agents.yaml`.
+
+The job offers only `read_project_source`, which reads the two synthetic source
+files and the playbook. The model sees the playbook's description on the first
+request and reads the template when it needs the body.
+
+For project-specific reads from Python while keeping the host's working directory
+fixed, pass `RulesConfig(workspace_path=...)` and
+`SkillsConfig(dirs=[...], auto_discover=False)`, as this example does. Session
+history and skill write destinations have their own settings.
 
 ## Try a change
 

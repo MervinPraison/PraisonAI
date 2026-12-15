@@ -3,7 +3,9 @@
 import importlib.util
 import json
 import shutil
+import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -68,8 +70,10 @@ def test_python_agent_follows_owner_change_in_one_conversation(example, project)
         "missing_facts": [],
     }
     first = model.requests[0]
-    assert "missing_facts" in first.last_user_message  # skill template reached the model
-    assert "read_project_source" in first.tool_names
+    assert "release-brief" in first.system_prompt
+    assert "source_revision" not in first.system_prompt
+    assert first.tool_names == ("read_project_source",)
+    assert any("source_revision" in str(item["content"]) for item in model.requests[1].tool_results)
 
     _edit_strategy(project, owner="Jordan Patel", revision="2026-11-09")
     model.extend(example.job_script())
@@ -87,17 +91,21 @@ def test_yaml_loader_builds_the_agent_with_skill_and_scoped_tool(example, projec
     reply, result = example.run_job(agent, project)
     assert result.passed, result.problems
     assert example.parse_brief(reply)["product_name"] == "Lumen Desk Lamp"
-    assert "missing_facts" in model.requests[0].last_user_message
+    assert "release-brief" in model.requests[0].system_prompt
+    assert model.requests[0].tool_names == ("read_project_source",)
 
 
 @pytest.mark.parametrize("via", ["yaml", "python"])
-def test_cli_passes_then_fails_when_a_fact_is_missing(example, project, capsys, via):
-    assert example.main(["--project", str(project), "--via", via]) == 0
-    assert "CHECK PASSED" in capsys.readouterr().out
+def test_cli_passes_then_fails_when_a_fact_is_missing(project, via):
+    cmd = [sys.executable, str(project / "release_brief.py"), "--via", via]
+    success = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
+    assert success.returncode == 0, success.stderr
+    assert "CHECK PASSED" in success.stdout
 
     _edit_strategy(project, release_date=None)
-    assert example.main(["--project", str(project), "--via", via]) == 1
-    out = capsys.readouterr().out
+    failure = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
+    assert failure.returncode == 1, failure.stderr
+    out = failure.stdout
     assert "CHECK FAILED" in out
     assert "sources are missing release_date" in out
     assert "brief does not flag" not in out  # the brief named the gap itself
@@ -121,3 +129,36 @@ def test_source_reader_is_limited_to_the_sources_folder(example, project):
     assert json.loads(read("strategy.json"))["data"]["owner"] == "Avery Chen"
     assert "error" in json.loads(read("../agents.yaml"))
     assert "error" in json.loads(read(str(project / "agents.yaml")))
+
+
+def test_concurrent_agents_keep_project_reads_separate(example, project, tmp_path):
+    other = tmp_path / "other"
+    shutil.copytree(project, other)
+    projects = (project, other)
+    models = [example.offline_model() for _ in projects]
+    agents = []
+    for index, (directory, model) in enumerate(zip(projects, models)):
+        (directory / "AGENTS.md").write_text(f"Project rules marker {index}", encoding="utf-8")
+        skill = directory / example.TEMPLATE
+        skill.write_text(skill.read_text(encoding="utf-8").replace(
+            "Write a release brief from", f"Project playbook marker {index}. Write a release brief from",
+        ), encoding="utf-8")
+        agents.append(example.build_python_agent(directory, model))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        runs = [pool.submit(example.run_job, agent, directory) for agent, directory in zip(agents, projects)]
+        assert all(run.result(timeout=15)[1].passed for run in runs)
+    for index, model in enumerate(models):
+        prompt = model.requests[0].system_prompt
+        assert f"Project rules marker {index}" in prompt
+        assert f"Project playbook marker {index}" in prompt
+        assert f"Project rules marker {1 - index}" not in prompt
+        assert f"Project playbook marker {1 - index}" not in prompt
+
+
+def test_checker_rejects_an_incorrect_missing_facts_report(example, project):
+    reply, result = example.run_job(example.build_python_agent(project, example.offline_model()), project)
+    assert result.passed
+    brief = example.parse_brief(reply)
+    brief["missing_facts"] = ["owner"]
+    assert not example.check_brief(json.dumps(brief), project).passed

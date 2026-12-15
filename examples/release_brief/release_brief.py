@@ -20,23 +20,33 @@ from typing import Any, Dict, List
 
 HERE = Path(__file__).resolve().parent
 LIVE_MODEL = "openai/gpt-4o-mini"  # the model agents.yaml names
-REQUEST = "/release-brief"
+REQUEST = "Write a release brief. Use the release-brief skill and read the current project sources."
+TEMPLATE = "skills/release-brief/SKILL.md"
 
 
 def make_source_reader(project):
-    """Return a read-only tool limited to ``<project>/sources``."""
+    """Return a read-only tool for the two source files and the playbook."""
     from praisonaiagents.tools.path_safety import resolve_inside
 
-    sources = Path(project).resolve() / "sources"
+    root = Path(project).resolve()
+    files = {
+        "inventory.json": Path("sources/inventory.json"),
+        "strategy.json": Path("sources/strategy.json"),
+        "release-brief": Path(TEMPLATE),
+    }
 
     def read_project_source(name: str) -> str:
-        """Read one file from the project's sources folder.
+        """Read the project's inventory, strategy or release-brief playbook.
 
         Args:
-            name: File name inside sources/, for example "strategy.json".
+            name: "inventory.json", "strategy.json", or "release-brief" for the skill.
         """
+        if name not in files:
+            return json.dumps({"source": name, "error": "Unknown release-brief source"})
         try:
-            text = Path(resolve_inside(sources, name)).read_text(encoding="utf-8")
+            relative = files[name]
+            directory = resolve_inside(root, str(relative.parent))
+            text = Path(resolve_inside(directory, relative.name)).read_text(encoding="utf-8")
         except (ValueError, OSError) as exc:
             return json.dumps({"source": name, "error": str(exc)})
         try:
@@ -67,6 +77,8 @@ def _latest_sources(request) -> Dict[str, Any]:
 
 def _write_brief(request) -> str:
     sources = _latest_sources(request)
+    if not sources.get("release-brief"):
+        return "The release-brief playbook could not be read."
     strategy = sources.get("strategy.json")
     strategy = strategy if isinstance(strategy, dict) else {}
     inventory = sources.get("inventory.json")
@@ -90,6 +102,7 @@ def job_script() -> list:
     from praisonaiagents.model_harness import ScriptedModel
 
     return [
+        ScriptedModel.tool_call("read_project_source", {"name": "release-brief"}),
         ScriptedModel.tool_call("read_project_source", {"name": "strategy.json"}),
         ScriptedModel.tool_call("read_project_source", {"name": "inventory.json"}),
         _write_brief,
@@ -106,6 +119,7 @@ def offline_model():
 
 def build_python_agent(project, llm=LIVE_MODEL):
     from praisonaiagents import Agent
+    from praisonaiagents.config import RulesConfig, SkillsConfig
 
     project = Path(project).resolve()
     return Agent(
@@ -113,7 +127,8 @@ def build_python_agent(project, llm=LIVE_MODEL):
         instructions="You write short, factual release briefs from project records only.",
         llm=llm,
         tools=[make_source_reader(project)],
-        skills=[str(project / "skills" / "release-brief")],
+        rules=RulesConfig(workspace_path=str(project)),
+        skills=SkillsConfig(dirs=[str(project / "skills")], auto_discover=False),
     )
 
 
@@ -194,20 +209,30 @@ def check_brief(text, project) -> CheckResult:
         "source_revision": strategy.get("revision"),
     }
     flagged = brief.get("missing_facts")
-    flagged = flagged if isinstance(flagged, list) else []
     problems = []
+    if set(brief) != {*expected, "missing_facts"}:
+        problems.append("brief fields do not match the template")
+    missing = []
     for name, want in expected.items():
         if not want:
+            missing.append(name)
             problems.append(f"sources are missing {name}")
-            if name not in flagged:
-                problems.append(f"brief does not flag missing {name}")
+            if brief.get(name) not in ("", None):
+                problems.append(f"brief invents {name}")
         elif brief.get(name) != want:
             problems.append(f"{name} is {brief.get(name)!r}, sources say {want!r}")
+    if not isinstance(flagged, list) or sorted(map(str, flagged)) != sorted(missing):
+        problems.append("brief does not flag the correct missing facts")
     return CheckResult(not problems, problems)
 
 
 def run_job(agent, project, request=REQUEST):
-    reply = agent.start(request)
+    # Skill discovery may add a generic file reader. This job uses its scoped
+    # project reader for both the data and the playbook.
+    tools = [tool for tool in agent.tools if getattr(tool, "__name__", "") == "read_project_source"]
+    if not tools:
+        return "", CheckResult(False, ["project reader is missing"])
+    reply = agent.start(request, tools=tools)
     return reply, check_brief(reply, project)
 
 
