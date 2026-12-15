@@ -848,10 +848,10 @@ class BotSessionManager:
         with self._model_override_locks_guard:
             lock = self._model_override_locks.get(storage_key)
             if lock is None:
-                if len(self._model_override_locks) >= 1024:
-                    for key, candidate in list(self._model_override_locks.items()):
-                        if not candidate._is_owned():
-                            self._model_override_locks.pop(key, None)
+                # Keep every per-key lock registered for the manager's lifetime;
+                # evicting one that is held by a history worker (or has waiters)
+                # would let a new switch get a different lock for the same key
+                # and be overwritten by the older read.
                 lock = threading.RLock()
                 self._model_override_locks[storage_key] = lock
             return lock

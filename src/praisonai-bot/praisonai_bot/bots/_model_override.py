@@ -167,7 +167,9 @@ class ModelOverride:
             payload["provider"] = self.provider
         if self.base_url:
             payload["base_url"] = _redacted_base_url(self.base_url)
-        if self.allow_existing_credentials and self.base_url:
+        if self.allow_existing_credentials:
+            # Persist operator approval for endpoint-less provider switches too
+            # so shared-session authorization survives a restart.
             payload["allow_existing_credentials"] = True
         return payload
 
