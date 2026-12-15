@@ -1744,27 +1744,33 @@ class AgentTeam(SpawnAnnounceProtocol):
         if not task._guardrail_fn:
             return task_output, False
             
+        task_max = _task_retry_limit(self, task)
+        attempt_limit = 1 if task_max == 0 else task_max
+        max_guardrail_retries = attempt_limit - 1
+        # Snapshot raw text before invoking the guardrail so in-place mutations
+        # (`out.raw = ...; return (True, out.raw)`) are still detected for re-parsing.
+        original_raw = getattr(task_output, "raw", None)
         try:
             guardrail_result = task._process_guardrail(task_output)
         except Exception as e:
             logger.error(f"Task {task_id}: Error in guardrail processing: {e}")
             # Handle guardrail failure with retry logic
-            if task.retry_count >= _task_retry_limit(self, task):
+            if task.retry_count >= max_guardrail_retries:
                 task.status = "failed"
                 raise Exception(
-                    f"Task failed due to guardrail processing error after {_task_retry_limit(self, task)} retries. "
+                    f"Task failed due to guardrail processing error after {task_max} retries. "
                     f"Last error: {e}"
                 ) from e
             task.retry_count += 1
             task.status = "in progress"
-            logger.warning(f"Task {task_id}: Guardrail processing error (retry {task.retry_count}/{_task_retry_limit(self, task)}): {e}")
+            logger.warning(f"Task {task_id}: Guardrail processing error (retry {task.retry_count}/{max_guardrail_retries}): {e}")
             return task_output, True  # Signal retry needed
 
         if not guardrail_result.success:
-            if task.retry_count >= _task_retry_limit(self, task):
+            if task.retry_count >= max_guardrail_retries:
                 task.status = "failed"
                 raise Exception(
-                    f"Task failed guardrail validation after {_task_retry_limit(self, task)} retries. "
+                    f"Task failed guardrail validation after {task_max} retries. "
                     f"Last error: {guardrail_result.error}"
                 )
             
@@ -1779,20 +1785,43 @@ class AgentTeam(SpawnAnnounceProtocol):
                 'validated_task': task.name or task.description,
                 'rejected_output': getattr(task_output, 'raw', str(task_output)),
             }
-            logger.warning(f"Task {task_id}: Guardrail validation failed (retry {task.retry_count}/{_task_retry_limit(self, task)}): {guardrail_result.error}")
+            logger.warning(f"Task {task_id}: Guardrail validation failed (retry {task.retry_count}/{max_guardrail_retries}): {guardrail_result.error}")
             return task_output, True  # Signal retry needed
         
         # If guardrail passed and returned a modified result
         if guardrail_result.result is not None:
             if isinstance(guardrail_result.result, str):
-                if guardrail_result.result != task_output.raw:
+                if guardrail_result.result != original_raw:
                     # Update the task output with the modified result and re-parse structured fields
                     task_output.raw = guardrail_result.result
                     if hasattr(task_output, 'json_dict'):
                         task_output.json_dict = None
                     if hasattr(task_output, 'pydantic'):
                         task_output.pydantic = None
-                    _reparse_structured_output(self, task, task_id, task_output, guardrail_result.result)
+                    json_err, pyd_err = _reparse_structured_output(
+                        self, task, task_id, task_output, guardrail_result.result
+                    )
+                    reparse_err = None
+                    if task.output_pydantic and getattr(task_output, "pydantic", None) is None:
+                        reparse_err = f"Guardrail-modified output failed Pydantic validation: {pyd_err}"
+                    elif task.output_json and getattr(task_output, "json_dict", None) is None:
+                        reparse_err = f"Guardrail-modified output failed JSON validation: {json_err}"
+                    if reparse_err is not None:
+                        if task.retry_count >= max_guardrail_retries:
+                            task.status = "failed"
+                            raise Exception(
+                                f"Task failed guardrail validation after {task_max} retries. "
+                                f"Last error: {reparse_err}"
+                            )
+                        task.retry_count += 1
+                        task.status = "in progress"
+                        task.validation_feedback = {
+                            'validation_response': reparse_err,
+                            'validated_task': task.name or task.description,
+                            'rejected_output': task_output.raw,
+                        }
+                        logger.warning(f"Task {task_id}: {reparse_err} (retry {task.retry_count}/{max_guardrail_retries})")
+                        return task_output, True
                 task.result = task_output
             elif hasattr(guardrail_result.result, 'raw'):
                 # Replace with the new task output
@@ -1942,10 +1971,9 @@ class AgentTeam(SpawnAnnounceProtocol):
             _record_skipped_task(self, task)
             return "skipped"
 
-        # Initial attempt plus task_max retries so _apply_task_guardrail's
-        # exhausted-retry raise is reachable for every max_retries >= 0.
+        # A zero-retry task still gets its initial attempt.
         task_max = _task_retry_limit(self, task)
-        attempt_limit = task_max + 1
+        attempt_limit = 1 if task_max == 0 else task_max
         retries = 0
         while task.status != "completed" and retries < attempt_limit:
             logger.debug(f"Attempt {retries+1} for task {task_id}")
@@ -2597,10 +2625,9 @@ class AgentTeam(SpawnAnnounceProtocol):
             _record_skipped_task(self, task)
             return "skipped"
 
-        # Initial attempt plus task_max retries so _apply_task_guardrail's
-        # exhausted-retry raise is reachable for every max_retries >= 0.
+        # A zero-retry task still gets its initial attempt.
         task_max = _task_retry_limit(self, task)
-        attempt_limit = task_max + 1
+        attempt_limit = 1 if task_max == 0 else task_max
         retries = 0
         while task.status != "completed" and retries < attempt_limit:
             logger.debug(f"Attempt {retries+1} for task {task_id}")

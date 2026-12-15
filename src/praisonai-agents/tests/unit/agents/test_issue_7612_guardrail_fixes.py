@@ -30,9 +30,9 @@ def _isolate_env(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
 
 
-@pytest.mark.parametrize("max_retries", [0, 1, 2])
-def test_sync_task_guardrail_exhausted_raises_and_honors_retry_count(max_retries):
-    model = ScriptedModel(["BAD-OUTPUT"] * (max_retries + 1))
+@pytest.mark.parametrize("max_retries,expected_attempts", [(0, 1), (1, 1), (2, 2), (3, 3)])
+def test_sync_task_guardrail_exhausted_raises_and_honors_retry_count(max_retries, expected_attempts):
+    model = ScriptedModel(["BAD-OUTPUT"] * expected_attempts)
     agent = Agent(name="A", instructions="test", llm=model, output="silent")
     task = Task(
         description="produce output",
@@ -46,13 +46,13 @@ def test_sync_task_guardrail_exhausted_raises_and_honors_retry_count(max_retries
         team.start()
 
     assert task.status == "failed"
-    assert len(model.requests) == max_retries + 1
+    assert len(model.requests) == expected_attempts
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("max_retries", [0, 1, 2])
-async def test_async_task_guardrail_exhausted_raises_and_honors_retry_count(max_retries):
-    model = ScriptedModel(["BAD-OUTPUT"] * (max_retries + 1))
+@pytest.mark.parametrize("max_retries,expected_attempts", [(0, 1), (1, 1), (2, 2), (3, 3)])
+async def test_async_task_guardrail_exhausted_raises_and_honors_retry_count(max_retries, expected_attempts):
+    model = ScriptedModel(["BAD-OUTPUT"] * expected_attempts)
     agent = Agent(name="A", instructions="test", llm=model, output="silent")
     task = Task(
         description="produce output",
@@ -67,7 +67,7 @@ async def test_async_task_guardrail_exhausted_raises_and_honors_retry_count(max_
         await team.astart()
 
     assert task.status == "failed"
-    assert len(model.requests) == max_retries + 1
+    assert len(model.requests) == expected_attempts
 
 
 def test_sync_passing_guardrail_str_preserves_and_reparses_structured_output():
@@ -141,3 +141,39 @@ def test_agent_guardrail_accepts_guardrail_result_instance():
     assert isinstance(res, GuardrailResult)
     assert res.success is True
     assert res.result == "hello world"
+
+
+def test_guardrail_in_place_raw_mutation_triggers_reparse():
+    model = ScriptedModel(['{"name": "alice", "age": 30}'])
+    agent = Agent(name="A", instructions="test", llm=model, output="silent")
+
+    def mutate_in_place(out):
+        out.raw = '{"name": "dave", "age": 50}'
+        return (True, out.raw)
+
+    task = Task(
+        description="extract person",
+        expected_output="json",
+        agent=agent,
+        output_pydantic=_Person,
+        guardrail=mutate_in_place,
+    )
+    AgentTeam(agents=[agent], tasks=[task], output="silent").start()
+    assert task.status == "completed"
+    assert task.result.pydantic == _Person(name="dave", age=50)
+
+
+def test_guardrail_invalid_modified_json_fails_closed():
+    model = ScriptedModel(['{"name": "alice", "age": 30}'])
+    agent = Agent(name="A", instructions="test", llm=model, output="silent")
+    task = Task(
+        description="extract person",
+        expected_output="json",
+        agent=agent,
+        max_retries=0,
+        output_pydantic=_Person,
+        guardrail=lambda out: (True, "not valid json"),
+    )
+    with pytest.raises(Exception, match="failed Pydantic validation"):
+        AgentTeam(agents=[agent], tasks=[task], output="silent").start()
+    assert task.status == "failed"
