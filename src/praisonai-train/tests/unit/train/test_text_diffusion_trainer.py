@@ -344,5 +344,5 @@ def test_refused_on_mlx_with_a_clear_reason(monkeypatch):
 def test_missing_unsloth_names_the_extra(monkeypatch):
     monkeypatch.setitem(sys.modules, "unsloth", None)
     t = td.TextDiffusionTrainer(config={"model": "m", "dataset": "d"})
-    with pytest.raises(RuntimeError, match=r"praisonai-train\[llm\]"):
+    with pytest.raises(RuntimeError, match=r"praisonai-train\[cuda\]"):
         t.load_model()

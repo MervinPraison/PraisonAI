@@ -59,7 +59,7 @@ Private AI that earns trust one task at a time. Each task moves to your own AI o
 <td valign="top">
 <a href="src/praisonai-train"><b>Train</b></a><br />
 <sub>Fine-tune an open model on your own GPUs, and train agents on past runs.</sub><br />
-<code>pip install "praisonai-train[llm]"</code><br />
+<code>pip install "praisonai-train[cuda]"</code><br />
 <code>praisonai-train --help</code>
 </td>
 <td valign="top">
