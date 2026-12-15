@@ -11,7 +11,8 @@ variable set.
 import os
 
 app = None
-if __name__ != "praisonai_bot.claw.team_app" and os.environ.get("PRAISONAI_TEAM_CONFIG"):
+# Any package import (praisonai_bot.claw.team_app or an alias) ends in ".team_app".
+if not __name__.endswith(".team_app") and os.environ.get("PRAISONAI_TEAM_CONFIG"):
     from praisonai_bot.integration.team_chat import build_app
 
     app = build_app(os.environ["PRAISONAI_TEAM_CONFIG"])

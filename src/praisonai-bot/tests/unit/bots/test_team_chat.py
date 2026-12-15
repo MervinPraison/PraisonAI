@@ -243,8 +243,11 @@ def test_display_names():
 
 
 @pytest.mark.parametrize("text", ["agents: [unclosed\n", "rooms: {team: {agents: 5}}\n"])
-def test_build_app_turns_a_bad_config_into_one_line(tmp_path, text):
+def test_build_app_turns_a_bad_config_into_one_line(tmp_path, monkeypatch, text):
     from praisonai_bot.integration.team_chat import build_app
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / ".praisonai"))
 
     cfg = tmp_path / "bad.yaml"
     cfg.write_text(text)
@@ -342,3 +345,17 @@ def test_sync_chat_refuses_on_turn():
     room = _room()
     with pytest.raises(TypeError, match="achat"):
         room.chat("hi", on_turn=_collect([]))
+
+
+def test_team_app_under_an_alias_name_does_nothing(monkeypatch):
+    """A shim that loads the file as ``praisonai.claw.team_app`` must not start the team."""
+    import importlib.util
+
+    import praisonai_bot.claw
+
+    monkeypatch.setenv("PRAISONAI_TEAM_CONFIG", "/nowhere/team-chat.yaml")
+    path = Path(praisonai_bot.claw.__file__).parent / "team_app.py"
+    spec = importlib.util.spec_from_file_location("praisonai.claw.team_app", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert mod.app is None
