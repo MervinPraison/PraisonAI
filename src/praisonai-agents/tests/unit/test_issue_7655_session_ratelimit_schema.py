@@ -6,7 +6,7 @@ import asyncio
 import enum
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from praisonaiagents import Agent, ExecutionConfig, Session
 from praisonaiagents.llm import RateLimiter
@@ -163,6 +163,22 @@ def test_nested_and_enum_models_keep_full_schema():
     tree = annotation_to_json_schema(Tree)  # recursive: stops at a plain object
     assert "name" in tree["properties"]
     assert tree["properties"]["children"]["items"] == {"type": "object"}
+
+
+def test_schema_inlining_preserves_aliased_fields_and_literal_values():
+    literal = {"$defs": {"value": 1}}
+
+    class Request(BaseModel):
+        address: Address = Field(alias="$defs")
+        metadata: dict = Field(default=literal, examples=[literal])
+
+    schema = annotation_to_json_schema(Request)
+
+    assert "$defs" not in schema
+    assert schema["required"] == ["$defs"]
+    assert set(schema["properties"]["$defs"]["properties"]) == {"street", "city"}
+    assert schema["properties"]["metadata"]["default"] == literal
+    assert schema["properties"]["metadata"]["examples"] == [literal]
 
 
 def test_invalid_model_argument_is_returned_as_tool_error(clean):

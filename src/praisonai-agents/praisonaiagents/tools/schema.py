@@ -179,19 +179,34 @@ def _inline_refs(schema: dict) -> dict:
     """
     defs = schema.get("$defs") or {}
 
+    schema_maps = {"properties", "patternProperties", "dependentSchemas"}
+    schema_lists = {"allOf", "anyOf", "oneOf", "prefixItems"}
+    schema_values = {
+        "additionalProperties", "contains", "contentSchema", "else", "if",
+        "items", "not", "propertyNames", "then", "unevaluatedItems", "unevaluatedProperties",
+    }
+
     def walk(node, seen):
-        if isinstance(node, list):
-            return [walk(v, seen) for v in node]
         if not isinstance(node, dict):
             return node
-        ref = node.get("$ref")
+        fields = {key: value for key, value in node.items() if key != "$defs"}
+        ref = fields.get("$ref")
+        resolved = {}
         if isinstance(ref, str) and ref.startswith("#/$defs/"):
-            name = ref.rsplit("/", 1)[-1]
-            if name in seen or name not in defs:
-                return {"type": "object"}
-            extra = {k: v for k, v in node.items() if k != "$ref"}
-            return {**walk(defs[name], seen | {name}), **walk(extra, seen)}
-        return {k: walk(v, seen) for k, v in node.items() if k != "$defs"}
+            name = ref[len("#/$defs/"):].replace("~1", "/").replace("~0", "~")
+            resolved = (
+                {"type": "object"} if name in seen or name not in defs
+                else walk(defs[name], seen | {name})
+            )
+            fields.pop("$ref")
+        for key, value in fields.items():
+            if key in schema_maps:
+                fields[key] = {name: walk(subschema, seen) for name, subschema in value.items()}
+            elif key in schema_lists:
+                fields[key] = [walk(subschema, seen) for subschema in value]
+            elif key in schema_values:
+                fields[key] = walk(value, seen)
+        return {**resolved, **fields}
 
     return walk(schema, frozenset())
 
