@@ -12,6 +12,7 @@ import asyncio
 import atexit
 import logging
 import secrets
+import shlex
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -181,7 +182,7 @@ def build_app(config_path: str) -> Any:
     async def _welcome():
         await aiui.say(
             f"Your team: {members}. Ask for something and watch them take turns. "
-            f"To run it in Telegram: praisonai-bot gateway start --config {name}"
+            f"To run it in Telegram: praisonai-bot gateway start --config {shlex.quote(config_path)}"
         )
 
     return create_host_app()
