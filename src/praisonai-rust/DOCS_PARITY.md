@@ -1,6 +1,6 @@
 # Documentation Parity Tracker (Rust)
 
-> **Categories:** 68 | **Documented:** 68 | **Parity:** 100.0%
+> **Categories:** 69 | **Documented:** 68 | **Parity:** 98.6%
 
 This report compares **Rust SDK feature categories** against **Rust documentation** (docs/rust/).
 
@@ -8,17 +8,17 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 
 | Metric | Count |
 |--------|-------|
-| Feature Categories | 68 |
+| Feature Categories | 69 |
 | **Documented Categories** | **68** |
-| **Undocumented Categories** | **0** |
-| **Parity** | **100.0%** |
+| **Undocumented Categories** | **1** |
+| **Parity** | **98.6%** |
 
 ## Documented Categories
 
 | Category | Features | Docs | Lines |
 |----------|----------|------|-------|
 | ✅ AGUI | 6 | 1 | 53 |
-| ✅ Agent | 39 | 5 | 635 |
+| ✅ Agent | 39 | 5 | 636 |
 | ✅ Agent-to-Agent (A2A) | 6 | 1 | 85 |
 | ✅ Approval | 2 | 1 | 163 |
 | ✅ Audio | 3 | 1 | 101 |
@@ -32,7 +32,7 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | ✅ Code Execution | 5 | 1 | 104 |
 | ✅ Conditions | 1 | 1 | 132 |
 | ✅ Configuration | 2 | 1 | 128 |
-| ✅ Context Management | 21 | 1 | 83 |
+| ✅ Context Management | 21 | 1 | 96 |
 | ✅ Criteria | 4 | 1 | 70 |
 | ✅ Database | 2 | 1 | 198 |
 | ✅ Display | 12 | 1 | 64 |
@@ -50,7 +50,7 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | ✅ Hooks | 12 | 1 | 339 |
 | ✅ Image | 4 | 1 | 85 |
 | ✅ Knowledge | 12 | 1 | 150 |
-| ✅ LLM | 10 | 1 | 151 |
+| ✅ LLM | 10 | 1 | 207 |
 | ✅ Loops | 7 | 1 | 134 |
 | ✅ MCP | 11 | 1 | 200 |
 | ✅ Memory | 11 | 1 | 273 |
@@ -65,7 +65,7 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | ✅ Providers | 3 | 1 | 74 |
 | ✅ Query | 5 | 1 | 57 |
 | ✅ RAG | 6 | 1 | 78 |
-| ✅ Realtime | 3 | 1 | 66 |
+| ✅ Realtime | 3 | 1 | 87 |
 | ✅ Reflection | 4 | 1 | 129 |
 | ✅ Retrieval | 4 | 1 | 72 |
 | ✅ Routing | 1 | 1 | 78 |
@@ -85,6 +85,12 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | ✅ Vision | 3 | 1 | 66 |
 | ✅ Web | 5 | 2 | 185 |
 | ✅ Workflows | 5 | 1 | 69 |
+
+## Undocumented Categories (Need Documentation)
+
+| Category | Features |
+|----------|----------|
+| ❌ Jobs | 11 |
 
 ## Documentation Without Features
 

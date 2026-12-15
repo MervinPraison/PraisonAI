@@ -151,7 +151,9 @@ def decode(logits: Sequence[Sequence[float]], names: Sequence[str],
     """Predicted class name per row, or the list of names over ``threshold``."""
     cut = math.log(threshold / (1 - threshold))  # sigmoid(x) >= threshold
     out: List[Any] = []
-    for row in logits:
+    for index, row in enumerate(logits, 1):
+        if len(row) != len(names):
+            raise ValueError(f"Logit row {index} has {len(row)} values; expected {len(names)} labels.")
         if multi_label:
             out.append([n for n, x in zip(names, row) if x >= cut])
         else:

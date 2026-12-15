@@ -62,7 +62,7 @@ check_daily_limit() {
     default_limit=20
     max_daily="${CLAUDE_MAX_DAILY_RUNS:-}"
   elif [[ "$event" == 'pull_request' ]]; then
-    default_limit=50
+    default_limit=75
     max_daily="${CLAUDE_MAX_DAILY_PR_REVIEWS:-}"
   else
     return 0

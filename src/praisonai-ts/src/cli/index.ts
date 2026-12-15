@@ -7,7 +7,7 @@
  * Package: praisonai (npm)
  */
 
-import { validateCommand, COMMANDS, GLOBAL_FLAGS, EXIT_CODES, CLI_SPEC_VERSION } from './spec/cli-spec';
+import { validateCommand, COMMANDS, getAllFlags, EXIT_CODES, CLI_SPEC_VERSION } from './spec/cli-spec';
 import { exitInvalidArgs, exitError } from './runtime/exit';
 import { outputJson, formatError } from './output/json';
 import { ERROR_CODES, normalizeError } from './output/errors';
@@ -35,35 +35,24 @@ function parseArgs(argv: string[]): ParsedArgs {
   while (i < argv.length) {
     const arg = argv[i];
 
-    if (arg.startsWith('--')) {
-      // Long flag
-      const flagName = arg.slice(2);
+    const isLongFlag = arg.startsWith('--');
+    if (isLongFlag || (arg.startsWith('-') && arg.length === 2)) {
+      const key = arg.slice(isLongFlag ? 2 : 1);
+      const matches = (flag: { name: string; short?: string }) =>
+        (isLongFlag ? flag.name : flag.short) === key;
+      const command = COMMANDS[result.command];
+      const subcommandFlags = result.subcommand
+        ? command?.subcommands?.[result.subcommand]?.flags
+        : undefined;
+      // Keep the chat and run aliases usable before the command name.
+      const flag = getAllFlags(result.command).find(matches)
+        ?? subcommandFlags?.find(matches)
+        ?? COMMANDS.chat.flags?.find(matches)
+        ?? COMMANDS.run.flags?.find(matches);
+      const flagName = flag?.name ?? key;
       const nextArg = argv[i + 1];
-      
-      // Check if it's a boolean flag or has a value
-      if (!nextArg || nextArg.startsWith('-')) {
-        result.options[flagName] = true;
-      } else {
-        result.options[flagName] = nextArg;
-        i++;
-      }
-    } else if (arg.startsWith('-') && arg.length === 2) {
-      // Short flag
-      const shortFlag = arg.slice(1);
-      const nextArg = argv[i + 1];
-      
-      // Find the corresponding long flag name from global flags and command-specific flags
-      const globalFlag = GLOBAL_FLAGS.find(f => f.short === shortFlag);
-      // Also check command-specific flags (e.g., -m for model in chat command)
-      const commandShortFlags: Record<string, string> = {
-        'm': 'model',
-        's': 'stream',
-        'a': 'agent',
-        't': 'tools'
-      };
-      const flagName = globalFlag?.name || commandShortFlags[shortFlag] || shortFlag;
-      
-      if (!nextArg || nextArg.startsWith('-')) {
+
+      if (flag?.type === 'boolean' || !nextArg || nextArg.startsWith('-')) {
         result.options[flagName] = true;
       } else {
         result.options[flagName] = nextArg;

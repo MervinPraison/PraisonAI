@@ -684,7 +684,7 @@ def recipe_serve(
         
     except ImportError as e:
         print(f"❌ Missing dependency: {e}")
-        print("   Install with: pip install praisonai[serve]")
+        print("   Install with: pip install praisonai[api]")
         raise typer.Exit(1)
     except Exception as e:
         print(f"❌ Error: {e}")

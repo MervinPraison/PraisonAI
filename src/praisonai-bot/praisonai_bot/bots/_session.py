@@ -2004,6 +2004,7 @@ class BotSessionManager:
         last_response = ""
         last_decision = decision
         pending_processed: List[str] = []
+        resume_pending = getattr(type(self._run_control), "_resume_pending", None)
 
         while True:
             run_generation = None
@@ -2062,8 +2063,15 @@ class BotSessionManager:
                 if run_generation is not None:
                     await self._run_control.finish_run(user_id, run_generation)
 
-            pending = self._run_control.next_pending(user_id)
-            if not pending:
+            if resume_pending is not None:
+                pending = await resume_pending(self._run_control, user_id)
+                last_decision = RunDecision.RUN_NOW
+            else:
+                # Preserve the existing interface for injected run controllers.
+                pending = self._run_control.next_pending(user_id)
+                if pending:
+                    last_decision = await self._run_control.submit(user_id, pending)
+            if not pending or last_decision not in (RunDecision.RUN_NOW, RunDecision.INTERRUPTED):
                 break
 
             pending_processed.append(
@@ -2073,7 +2081,6 @@ class BotSessionManager:
             # A pending follow-up is a distinct, later message — drop the original
             # arrival time so it is stamped with its own (now()) receive time.
             current_received_at = None
-            last_decision = await self._run_control.submit(user_id, pending)
 
         metadata: Dict[str, Any] = {
             "run_control": True,

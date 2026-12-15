@@ -10,6 +10,7 @@ import re
 
 _ANSWER = re.compile(r"<answer>(.*?)</answer>", re.DOTALL)
 _STRICT = re.compile(r"^<reasoning>\n.*?\n</reasoning>\n<answer>\n.*?\n</answer>\n?$", re.DOTALL)
+_FORMAT_TAGS = re.compile(r"</?(?:reasoning|answer)>")
 _SOFT = re.compile(r"<reasoning>.*?</reasoning>\s*<answer>.*?</answer>", re.DOTALL)
 
 
@@ -41,7 +42,13 @@ def int_answer(prompts, completions, **kwargs):
 
 def strict_format(prompts, completions, **kwargs):
     """0.5 for exactly <reasoning>, <answer>, each tag on its own line."""
-    return [0.5 if _STRICT.match(_text(c)) else 0.0 for c in completions]
+    scores = []
+    for completion in completions:
+        text = _text(completion)
+        # The block regex can absorb additional tags inside its text matches.
+        valid = _STRICT.match(text) and len(_FORMAT_TAGS.findall(text)) == 4
+        scores.append(0.5 if valid else 0.0)
+    return scores
 
 
 def soft_format(prompts, completions, **kwargs):

@@ -1912,8 +1912,10 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         self.max_reflect = max_reflect
         self.min_reflect = min_reflect
         self.reflect_prompt = reflect_prompt
-        # Use the same model selection logic for reflect_llm (cached for performance)
-        self.reflect_llm = reflect_llm or Agent._get_default_model()
+        # Reflect on the agent's own model unless one is named; the SDK default
+        # may not be served by the agent's endpoint.
+        _own_model = self.llm if isinstance(self.llm, str) else None
+        self.reflect_llm = reflect_llm or _own_model or Agent._get_default_model()
         self._console = None  # Lazy load console when needed
         
         # Initialize system prompt
@@ -6866,21 +6868,22 @@ Answer:"""
                 is_resume=session_id in started_sessions,
             )
             
-            # Get system prompt from agent configuration
             system_prompt = None
-            if hasattr(self, 'system_prompt') and self.system_prompt:
-                system_prompt = self.system_prompt
-            elif self.backstory or self.role or self.goal:
-                # Build system prompt from agent identity
-                parts = []
-                if self.backstory:
-                    parts.append(self.backstory)
-                if self.role:
-                    parts.append(f"Your Role: {self.role}")
-                if self.goal:
-                    parts.append(f"Your Goal: {self.goal}")
-                system_prompt = "\n".join(parts)
-            
+            if self.use_system_prompt:
+                if self.system_template:
+                    system_prompt = self._append_system_prompt_suffix(self.system_template)
+                elif getattr(self, "system_prompt", None):
+                    system_prompt = self.system_prompt
+                elif self.backstory or self.role or self.goal:
+                    parts = []
+                    if self.backstory:
+                        parts.append(self.backstory)
+                    if self.role:
+                        parts.append(f"Your Role: {self.role}")
+                    if self.goal:
+                        parts.append(f"Your Goal: {self.goal}")
+                    system_prompt = "\n".join(parts)
+
             # Extract images from attachments (if any)
             images = kwargs.get('attachments')
             if images:
@@ -6906,7 +6909,7 @@ Answer:"""
 
             # Execute CLI backend
             result = await backend.execute(
-                prompt=prompt,
+                prompt=self._apply_prompt_templates(prompt),
                 session=session_binding,
                 images=images,
                 system_prompt=system_prompt,

@@ -72,7 +72,7 @@ def schedule_job_from_config(job_key: str, spec: Dict[str, Any]):
     from praisonaiagents.scheduler.models import DeliveryTarget, ScheduleJob
     from praisonaiagents.scheduler.parser import parse_schedule
 
-    sched = parse_schedule(_schedule_expr(spec))
+    sched = parse_schedule(_schedule_expr(spec), tz=spec.get("tz") or None)
 
     def _target(key: str) -> Optional[DeliveryTarget]:
         deliver = spec.get(key)

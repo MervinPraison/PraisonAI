@@ -12,6 +12,7 @@ import pytest
 
 from praisonaiagents import Agent
 from praisonaiagents.hooks import HookEvent, HookResult
+from praisonaiagents.llm.llm import LLM
 
 
 class _Delta:
@@ -276,44 +277,53 @@ def test_custom_llm_stream_fires_before_and_after_llm(tmp_path, monkeypatch):
 
 
 def test_custom_llm_stream_applies_tool_definition_hook(tmp_path, monkeypatch):
-    captured = {}
+    calls = []
 
-    class _CustomLLM:
-        model = "fake/model"
+    def lookup_order(order_id: str) -> str:
+        """Get an order."""
+        return order_id
 
-        def get_response_stream(self, **kwargs):
-            captured.update(kwargs)
-            yield "ok"
-
-    def read_file(path: str) -> str:
-        """Read a file."""
-        return path
-
-    def delete_file(path: str) -> str:
-        """Delete a file."""
-        return path
+    def lookup_customer(customer_id: str) -> str:
+        """Get a customer."""
+        return customer_id
 
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
     agent = Agent(
         name="s", instructions="x", llm="gpt-4o-mini",
-        tools=[read_file, delete_file],
+        tools=[lookup_order, lookup_customer], output="silent",
     )
-    agent._using_custom_llm = True
-    agent.llm_instance = _CustomLLM()
-    registry = agent._hook_runner.registry
+    client = LLM(model="anthropic/claude-sonnet-4-20250514")
+    monkeypatch.setattr(agent, "_using_custom_llm", True)
+    monkeypatch.setattr(agent, "llm_instance", client)
 
-    def drop_delete(data):
+    def complete(**kwargs):
+        calls.append(kwargs)
+        message = types.SimpleNamespace(content="ok", tool_calls=None)
+        return types.SimpleNamespace(
+            choices=[types.SimpleNamespace(message=message, finish_reason="stop")],
+        )
+
+    monkeypatch.setattr(client, "_completion_with_retry", complete)
+    registry = agent._hook_runner.registry
+    observed = []
+
+    def filter_tools(data):
+        observed.extend(data.tool_definitions)
         data.tool_definitions[:] = [
             tool for tool in data.tool_definitions
-            if getattr(tool, "__name__", "") != "delete_file"
+            if tool["function"]["name"] == "lookup_order"
         ]
         return HookResult.allow()
 
-    hook_id = registry.register_function(HookEvent.BEFORE_TOOL_DEFINITIONS, drop_delete)
+    hook_id = registry.register_function(HookEvent.BEFORE_TOOL_DEFINITIONS, filter_tools)
     try:
         assert "".join(agent.iter_stream("hi")) == "ok"
     finally:
         registry.unregister(hook_id)
 
-    assert [getattr(tool, "__name__", "") for tool in captured["tools"]] == ["read_file"]
+    assert [tool["function"]["name"] for tool in observed] == ["lookup_order", "lookup_customer"]
+    sent, = calls
+    tool, = sent["tools"]
+    assert tool["function"]["name"] == "lookup_order"
+    assert tool["function"]["parameters"]["properties"]["order_id"]["type"] == "string"

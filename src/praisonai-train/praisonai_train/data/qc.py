@@ -39,7 +39,6 @@ def score(rows: Iterable[dict], cfg: dict | None = None) -> dict[str, Any]:
         if key in seen:
             drops["exact_dup"] += 1
             continue
-        seen.add(key)
         # Per-row context: expose the generator's ground-truth ``task_type`` (when
         # the row carries one) so task-aware checks can prefer metadata over text
         # detection. Existing checks ignore the extra key.
@@ -52,6 +51,9 @@ def score(rows: Iterable[dict], cfg: dict | None = None) -> dict[str, Any]:
                 break
         if dropped:
             continue
+        # Rejected rows must not reserve a key: a later copy can have task
+        # metadata that makes it pass the row checks.
+        seen.add(key)
         for c in flag_checks:
             if c.triggered(ins, inp, out, rcfg):
                 flags[c.name] += 1

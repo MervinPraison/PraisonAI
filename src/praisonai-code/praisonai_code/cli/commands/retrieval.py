@@ -79,10 +79,41 @@ def retrieval_profiler(profile: bool, profile_out: Optional[Path], profile_top: 
         console.print(f"[dim]Profile saved to: {profile_out}[/dim]")
 
 
+_SCOPE_KEYS = ("user_id", "agent_id", "run_id")
+
+
+def resolve_scope(file_config: Optional[dict] = None, **flags: Optional[str]) -> dict:
+    """Merge CLI scope flags over top-level config-file scope keys.
+
+    Returns only the keys that are set, so callers can pass the result
+    straight to ``knowledge.add``/``search`` or ``query`` as ``**kwargs``.
+    No default scope is invented: an unscoped call stays unscoped.
+    """
+    cfg = file_config if isinstance(file_config, dict) else {}
+    scope = {}
+    for key in _SCOPE_KEYS:
+        value = flags.get(key) or cfg.get(key)
+        if value:
+            scope[key] = str(value)
+    return scope
+
+
+def _load_config(config: Optional[Path]) -> dict:
+    if not (config and config.exists()):
+        return {}
+    import yaml
+    with open(config) as f:
+        data = yaml.safe_load(f)
+    return data if isinstance(data, dict) else {}
+
+
 @app.command("index")
 def index_command(
     sources: List[str] = typer.Argument(..., help="Source files, directories, or URLs to index"),
     collection: str = typer.Option("default", "--collection", "-c", help="Collection/knowledge base name"),
+    user_id: Optional[str] = typer.Option(None, "--user-id", "-u", help="User ID for scoping"),
+    agent_id: Optional[str] = typer.Option(None, "--agent-id", "-a", help="Agent ID for scoping"),
+    run_id: Optional[str] = typer.Option(None, "--run-id", "-r", help="Run ID for scoping"),
     config: Optional[Path] = typer.Option(None, "--config", "-f", help="Config file path"),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Verbose output"),
     profile: bool = typer.Option(False, "--profile", help="Enable performance profiling"),
@@ -119,15 +150,13 @@ def index_command(
                 }
             }
             
-            if config and config.exists():
-                import yaml
-                with open(config) as f:
-                    file_config = yaml.safe_load(f)
-                    if "knowledge" in file_config:
-                        knowledge_config.update(file_config["knowledge"])
-            
+            file_config = _load_config(config)
+            if "knowledge" in file_config:
+                knowledge_config.update(file_config["knowledge"])
+            scope = resolve_scope(file_config, user_id=user_id, agent_id=agent_id, run_id=run_id)
+
             knowledge = Knowledge(config=knowledge_config, verbose=verbose)
-            
+
             with Progress(
                 SpinnerColumn(),
                 TextColumn("[progress.description]{task.description}"),
@@ -138,7 +167,7 @@ def index_command(
                 for source in sources:
                     task = progress.add_task(f"Indexing {source}...", total=None)
                     try:
-                        result = knowledge.add(source)
+                        result = knowledge.add(source, **scope)
                         ids = [x for x in result.get("results", []) if x] if isinstance(result, dict) else []
                         if not ids:
                             failures += 1
@@ -188,6 +217,9 @@ def query_command(
     citations: bool = typer.Option(True, "--citations/--no-citations", help="Include citations"),
     citations_mode: str = typer.Option("append", "--citations-mode", help="Citations mode: append, inline, hidden"),
     max_context_tokens: int = typer.Option(4000, "--max-context-tokens", help="Maximum context tokens"),
+    user_id: Optional[str] = typer.Option(None, "--user-id", "-u", help="User ID for scoping (use the same scope as index)"),
+    agent_id: Optional[str] = typer.Option(None, "--agent-id", "-a", help="Agent ID for scoping"),
+    run_id: Optional[str] = typer.Option(None, "--run-id", "-r", help="Run ID for scoping"),
     config: Optional[Path] = typer.Option(None, "--config", "-f", help="Config file path"),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Verbose output"),
     profile: bool = typer.Option(False, "--profile", help="Enable performance profiling"),
@@ -231,14 +263,12 @@ def query_command(
                 collection_name=collection,
             )
             
-            if config and config.exists():
-                import yaml
-                with open(config) as f:
-                    file_config = yaml.safe_load(f)
-                    if "retrieval" in file_config:
-                        for key, value in file_config["retrieval"].items():
-                            if hasattr(retrieval_config, key):
-                                setattr(retrieval_config, key, value)
+            file_config = _load_config(config)
+            if "retrieval" in file_config:
+                for key, value in file_config["retrieval"].items():
+                    if hasattr(retrieval_config, key):
+                        setattr(retrieval_config, key, value)
+            scope = resolve_scope(file_config, user_id=user_id, agent_id=agent_id, run_id=run_id)
             
             # Build Agent using only constructor params the installed
             # praisonaiagents version actually supports. The Agent-first API
@@ -279,7 +309,11 @@ def query_command(
                 rerank_str = " with reranking" if rerank else ""
                 console.print(f"[dim]Querying collection '{collection}' using {strategy_str}{rerank_str}, top_k={top_k}...[/dim]")
             
-            result = agent.query(question)
+            if scope:
+                # Match the indexing scope without adding the new Agent's IDs.
+                scope.setdefault("user_id", None)
+                scope.setdefault("agent_id", None)
+            result = agent.query(question, **scope)
             
             console.print(Panel(
                 Markdown(result.answer),
@@ -323,6 +357,9 @@ def search_command(
     collection: str = typer.Option("default", "--collection", "-c", help="Collection to search"),
     top_k: int = typer.Option(5, "--top-k", "-k", help="Number of results to retrieve"),
     hybrid: bool = typer.Option(False, "--hybrid", help="Use hybrid retrieval (dense + keyword)"),
+    user_id: Optional[str] = typer.Option(None, "--user-id", "-u", help="User ID for scoping (use the same scope as index)"),
+    agent_id: Optional[str] = typer.Option(None, "--agent-id", "-a", help="Agent ID for scoping"),
+    run_id: Optional[str] = typer.Option(None, "--run-id", "-r", help="Run ID for scoping"),
     config: Optional[Path] = typer.Option(None, "--config", "-f", help="Config file path"),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Verbose output"),
 ):
@@ -357,19 +394,17 @@ def search_command(
         if hybrid:
             knowledge_config["retrieval"] = {"strategy": "hybrid"}
         
-        if config and config.exists():
-            import yaml
-            with open(config) as f:
-                file_config = yaml.safe_load(f)
-                if "knowledge" in file_config:
-                    knowledge_config.update(file_config["knowledge"])
-        
+        file_config = _load_config(config)
+        if "knowledge" in file_config:
+            knowledge_config.update(file_config["knowledge"])
+        scope = resolve_scope(file_config, user_id=user_id, agent_id=agent_id, run_id=run_id)
+
         knowledge = Knowledge(config=knowledge_config, verbose=verbose)
-        
+
         if verbose:
             console.print(f"[dim]Searching collection '{collection}' for: {query}[/dim]")
-        
-        results = knowledge.search(query)
+
+        results = knowledge.search(query, **scope)
         
         # Normalize search results to a list of dicts.
         # Knowledge.search() may return a typed SearchResult dataclass,
