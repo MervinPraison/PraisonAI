@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+from typing import Literal
 
 
 class CodexSession:
@@ -96,6 +97,16 @@ class CodexSession:
                 continue
             if msg.get("id") == request_id:
                 if "error" in msg:
+                    error = msg["error"]
+                    # Only a well-formed, matching RPC rejection proves no turn was accepted.
+                    if (
+                        method == "turn/start"
+                        and "result" not in msg
+                        and isinstance(error, dict)
+                        and type(error.get("code")) is int
+                        and isinstance(error.get("message"), str)
+                    ):
+                        return False
                     raise RuntimeError(f"Codex rejected {method}")
                 return msg["result"]
 
@@ -115,7 +126,7 @@ class CodexSession:
             "type"
         ] == "idle"
 
-    async def submit(self, prompt: str) -> str:
+    async def submit(self, prompt: str) -> str | Literal[False]:
         result = await self._call(
             "turn/start",
             {
@@ -125,9 +136,11 @@ class CodexSession:
                 "sandboxPolicy": {"type": "readOnly", "networkAccess": False},
             },
         )
-        return result["turn"]["id"]
+        return False if result is False else result["turn"]["id"]
 
-    async def outcome(self, turn_id: str) -> str:
+    async def outcome(
+        self, turn_id: str
+    ) -> Literal["completed", "failed", "inProgress", "unknown"]:
         status = self._results.pop(turn_id, None)
         # Request only turn headers. Loading the whole thread can expose history
         # and exceed WebSocket limits for long-lived development sessions.

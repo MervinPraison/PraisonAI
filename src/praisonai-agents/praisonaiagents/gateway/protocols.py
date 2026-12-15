@@ -8340,8 +8340,8 @@ class SessionDestinationProtocol(Protocol):
         """Only true for an attached, idle session."""
         ...
 
-    async def submit(self, prompt: str) -> str:
-        """Return the remote turn ID as soon as accepted."""
+    async def submit(self, prompt: str) -> Union[str, Literal[False]]:
+        """Return a turn ID, or False only for a definitive refusal. Raise if uncertain."""
         ...
 
     async def outcome(self, turn_id: str) -> Literal["completed", "failed", "inProgress", "unknown"]:

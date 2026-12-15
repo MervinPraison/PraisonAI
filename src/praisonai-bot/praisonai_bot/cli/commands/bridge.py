@@ -68,10 +68,18 @@ def pending(ctx: typer.Context, limit: int = typer.Option(20, min=1, max=100)):
 
 
 @app.command()
-def claim(ctx: typer.Context, session: str = typer.Option(..., "--session")):
+def claim(
+    ctx: typer.Context,
+    session: str = typer.Option(..., "--session"),
+    allow_text: bool = typer.Option(False, "--allow-text"),
+):
     """Reserve a batch for trusted delivery into this exact host session."""
     if session != ctx.obj.session_id:
         raise typer.BadParameter("Host session does not match route")
+    if ctx.obj.include_text and not allow_text:
+        raise typer.BadParameter(
+            "Untrusted message text requires --allow-text and a restricted host"
+        )
     batch = ctx.obj.claim()
     typer.echo(json.dumps(asdict(batch) if batch else None))
 
@@ -123,7 +131,10 @@ def start(
             interval=interval, once=once, check_policy=ctx.meta["check_policy"]
         ):
             typer.echo(result)
-            if result in {"uncertain", "failed", "unknown", "unavailable"} and once:
+            if (
+                result in {"uncertain", "failed", "unknown", "unavailable", "rejected"}
+                and once
+            ):
                 raise typer.Exit(1)
 
     asyncio.run(worker())

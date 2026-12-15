@@ -45,3 +45,20 @@ def test_reconcile_is_read_only_and_exact():
         assert call.args[0] == "thread/turns/list"
         assert call.args[1]["threadId"] == "desk"
         assert call.args[1]["itemsView"] == "notLoaded"
+
+
+def test_codex_distinguishes_rejection_from_transport_loss():
+    import json
+    from types import SimpleNamespace
+
+    aiohttp = pytest.importorskip("aiohttp")
+    client = CodexSession(Path("unused"), "desk")
+    client.connection = AsyncMock()
+    client.connection.receive.return_value = SimpleNamespace(
+        type=aiohttp.WSMsgType.TEXT,
+        data=json.dumps({"id": 1, "error": {"code": -32602, "message": "invalid"}}),
+    )
+    assert asyncio.run(client.submit("sample")) is False
+    client.connection.receive.side_effect = ConnectionError()
+    with pytest.raises(ConnectionError):
+        asyncio.run(client.submit("sample"))

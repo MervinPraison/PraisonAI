@@ -272,7 +272,8 @@ async def test_normalized_sources(source, workspace, channel, tmp_path):
     assert bridge.status() == {"pending": 1}
 
 
-async def test_gateway_yaml_and_cli(tmp_path, route):
+@pytest.mark.parametrize("include_text", [False, True])
+async def test_gateway_yaml_and_cli(tmp_path, route, include_text):
     pytest.importorskip("slack_bolt")
     import json
 
@@ -282,6 +283,7 @@ async def test_gateway_yaml_and_cli(tmp_path, route):
     from typer.testing import CliRunner
 
     route.pop("source")
+    route["include_text"] = include_text
     cfg = {
         "platform": "slack",
         "token": "sample",
@@ -313,7 +315,11 @@ async def test_gateway_yaml_and_cli(tmp_path, route):
     assert run("claim", "--session", "wrong").exit_code != 0
     assert json.loads(run("status").stdout)["counts"] == {"pending": 1}
     assert len(json.loads(run("pending").stdout)) == 1
-    batch = json.loads(run("claim", "--session", "desktop").stdout)
+    if include_text:
+        assert run("claim", "--session", "desktop").exit_code != 0
+        assert bot._session_bridge.status() == {"pending": 1}
+    flags = ["--allow-text"] if include_text else []
+    batch = json.loads(run("claim", "--session", "desktop", *flags).stdout)
     assert batch["session_id"] == "desktop"
     assert run("confirm", batch["id"], "host-turn").exit_code == 0
     assert json.loads(run("status").stdout)["counts"] == {"sent": 1}
@@ -578,3 +584,132 @@ async def test_permission_change_while_waiting_for_destination(route):
         await bridge.step(dest, check_policy=check)
     assert bridge.status() == {"pending": 1}
     assert not dest.prompts
+
+
+async def test_confirmed_rejection_retries_without_blocking_other_messages(
+    route, monkeypatch
+):
+    import time
+
+    bridge = SessionBridge(**route, batch_size=1)
+    handler = listener(bridge)
+    await dispatch(handler, event())
+    await dispatch(handler, event(ts="1700000000.000002"))
+    dest = Destination()
+    dest.available = True
+
+    async def refused(prompt):
+        return False
+
+    dest.submit = refused
+    assert await bridge.step(dest) == "rejected"
+    assert bridge.receipt() is None
+    assert bridge.status() == {"pending": 2}
+    batch = bridge.claim()
+    assert "1700000000.000002" in batch.prompt
+    assert bridge.confirm(batch.id, "turn2")
+    now = time.time()
+    for retry in (1, 2):
+        monkeypatch.setattr(time, "time", lambda retry=retry: now + retry * 120)
+        assert await bridge.step(dest) == "rejected"
+    assert bridge.status() == {"failed": 1, "sent": 1}
+
+
+async def test_storage_runs_outside_event_loop(route, monkeypatch):
+    import threading
+    from pathlib import Path
+
+    from praisonai_bot.bridge.store import SessionOutbox
+
+    bridge = SessionBridge(**route)
+    assert not Path(route["directory"]).exists()
+    loop_thread = threading.get_ident()
+    original = SessionOutbox._connect
+
+    def checked(self):
+        assert threading.get_ident() != loop_thread
+        return original(self)
+
+    monkeypatch.setattr(SessionOutbox, "_connect", checked)
+    await dispatch(listener(bridge), event())
+    dest = Destination()
+    dest.available = True
+    assert await bridge.step(dest) == "submitted"
+    dest.result = "completed"
+    assert await bridge.step(dest) == "sent"
+
+
+async def test_telegram_adapter_consumes_authorized_message(tmp_path):
+    from praisonai_bot.bots.telegram import (
+        TelegramBot,
+        process_inbound_telegram_message,
+    )
+
+    bot = TelegramBot(
+        "example",
+        config=BotConfig(allowed_users=["23"]),
+        session_bridge={
+            "workspace": "-11",
+            "channel": "-11",
+            "authors": ["23"],
+            "session_id": "desk",
+            "directory": str(tmp_path / "tg"),
+        },
+    )
+    msg = SimpleNamespace(
+        chat=SimpleNamespace(id=-11, type="group", title="tests"),
+        message_id=42,
+        text="hello",
+        voice=None,
+        audio=None,
+        date=None,
+        message_thread_id=None,
+        from_user=SimpleNamespace(
+            id=23, first_name="test", is_bot=False, username="test"
+        ),
+    )
+    assert (
+        await process_inbound_telegram_message(SimpleNamespace(message=msg), bot)
+        is None
+    )
+    assert bot._session_bridge.status() == {"pending": 1}
+
+
+async def test_discord_adapter_consumes_authorized_message(tmp_path, monkeypatch):
+    import sys
+    from unittest.mock import AsyncMock, MagicMock
+
+    from praisonai_bot.bots.discord import DiscordBot
+
+    handlers = {}
+    client = SimpleNamespace(
+        user=None,
+        start=AsyncMock(),
+        event=lambda fn: handlers.setdefault(fn.__name__, fn),
+    )
+    discord = MagicMock()
+    discord.ext.commands.Bot.return_value = client
+    monkeypatch.setitem(sys.modules, "discord", discord)
+    monkeypatch.setitem(sys.modules, "discord.ext", discord.ext)
+    bot = DiscordBot(
+        "example",
+        config=BotConfig(allowed_users=["23"]),
+        session_bridge={
+            "workspace": "11",
+            "channel": "22",
+            "authors": ["23"],
+            "session_id": "desk",
+            "directory": str(tmp_path / "dc"),
+        },
+    )
+    await bot.start()
+    msg = SimpleNamespace(
+        guild=SimpleNamespace(id=11),
+        channel=SimpleNamespace(id=22),
+        id=42,
+        content="hello",
+        created_at=None,
+        author=SimpleNamespace(id=23, name="test", display_name="test", bot=False),
+    )
+    await handlers["on_message"](msg)
+    assert bot._session_bridge.status() == {"pending": 1}

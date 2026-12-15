@@ -76,7 +76,9 @@ Choose one delivery path.
   delivers the returned prompt to that exact session using its native
   interface, verifies the batch ID in the conversation and then calls
   `confirm BATCH_ID TURN_ID`. A claim reserves a batch and never sends it.
-  The CLI cannot wake an arbitrary desktop app on its own.
+  The CLI cannot wake an arbitrary desktop app on its own. For routes that
+  include text, host claims require `--allow-text`. Only pass that flag when
+  the host has restricted tools and can safely handle untrusted content.
 * **Codex worker** requires a trusted, owner-controlled Unix socket on macOS
   or Linux with the target already loaded in that server. Add the socket to
   the route before intake. Run `praisonai-bot gateway bridge -c gateway.yaml test`
@@ -109,7 +111,9 @@ The private outbox is under `PRAISONAI_HOME/session-bridge` by default.
 Scope or socket changes isolate old pending messages. Drain old routes before
 changing them. The rolling 24-hour limit counts batches per destination,
 including manual claims. It limits turns, not dollars. A known turn is checked
-again after reconnect. A delivery without a returned turn ID stays uncertain
+again after reconnect. A confirmed submission refusal puts the messages back
+in the queue with delays of 10 and 20 seconds. A third refusal ends delivery
+as failed. Other eligible messages can proceed between attempts. A delivery without a returned turn ID stays uncertain
 and blocks further claims at that destination until verified. Never confirm
 a missing turn. After manual inspection, run `dismiss BATCH_ID` to close a lost
 claim as failed without replaying it. For a known turn that can no longer be

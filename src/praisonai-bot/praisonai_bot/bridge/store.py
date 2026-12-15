@@ -122,8 +122,9 @@ class SessionOutbox(OutboundQueue):
                 return None
             rows = db.execute(
                 "SELECT id,payload FROM outbound_queue WHERE target=? "
-                "AND status='pending' ORDER BY id LIMIT ?",
-                (self.route, size),
+                "AND status='pending' AND (last_attempt IS NULL OR last_attempt + 10*attempts <= ?) "
+                "ORDER BY id LIMIT ?",
+                (self.route, now, size),
             ).fetchall()
             if not rows:
                 return None
@@ -137,6 +138,25 @@ class SessionOutbox(OutboundQueue):
                 [(batch, row["id"]) for row in rows],
             )
             return batch, [json.loads(row["payload"]) for row in rows]
+
+    def reject(self, batch: str) -> bool:
+        """Retry only confirmed refusals. A bad batch must not starve later updates."""
+        with self.transaction() as db:
+            updated = db.execute(
+                "UPDATE batches SET state='failed' WHERE id=? AND route=? "
+                "AND state='uncertain'",
+                (batch, self.route),
+            )
+            if not updated.rowcount:
+                return False
+            db.execute(
+                "UPDATE outbound_queue SET attempts=attempts+1,last_attempt=?,lane_key=target,"
+                "status=CASE WHEN attempts>=2 THEN 'failed' ELSE 'pending' END,"
+                "payload=CASE WHEN attempts>=2 THEN '{}' ELSE payload END "
+                "WHERE lane_key=? AND target=? AND status='uncertain'",
+                (time.time(), batch, self.route),
+            )
+            return True
 
     def reply_target(self, message: str, *, reserve=False) -> str:
         with self.transaction() as db:

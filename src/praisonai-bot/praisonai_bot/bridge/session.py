@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
 import re
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -47,7 +49,6 @@ class SessionBridge:
     daily_limit: int = 20
     directory: str | None = None
     socket: str | None = None
-    _queue: SessionOutbox = field(init=False, repr=False, compare=False)
 
     def __post_init__(self):
         for name in ("authors", "keywords"):
@@ -98,6 +99,9 @@ class SessionBridge:
             raise ValueError("Expected batch_size 1–20 and daily_limit 1–1000")
         if self.socket and not Path(self.socket).is_absolute():
             raise ValueError("Use an absolute path to the owning App Server socket")
+
+    @cached_property
+    def _queue(self) -> SessionOutbox:
         directory = (
             Path(self.directory).expanduser()
             if self.directory
@@ -120,7 +124,7 @@ class SessionBridge:
             self.keywords,
             self.socket,
         )
-        object.__setattr__(self, "_queue", SessionOutbox(directory, dest, route))
+        return SessionOutbox(directory, dest, route)
 
     async def receive(
         self, message: BotMessage, *, workspace: str, attachment: bool = False
@@ -165,8 +169,9 @@ class SessionBridge:
             )
         if self.include_text:
             record["text"] = content[:2000]
-        route = self._queue.route
-        await self._queue.enqueue(
+        queue = await asyncio.to_thread(lambda: self._queue)
+        route = queue.route
+        await queue.enqueue(
             _digest(route, mid), route, record, metadata={"parent": record["parent"]}
         )
         return True
@@ -232,29 +237,39 @@ class SessionBridge:
             self.session_id,
         ):
             raise ValueError("Wrong session destination")
-        receipt = self.receipt()
+        receipt = await asyncio.to_thread(self.receipt)
         if receipt:
             if not receipt["turn"]:
                 return "uncertain"
             outcome = await destination.outcome(receipt["turn"])
             if outcome in {"completed", "failed"}:
                 state = "sent" if outcome == "completed" else "failed"
-                if not self._queue.transition(receipt["id"], state, receipt["turn"]):
+                if not await asyncio.to_thread(
+                    self._queue.transition, receipt["id"], state, receipt["turn"]
+                ):
                     return "resolved"
                 return state
             return outcome
-        if not self.status().get("pending"):
+        if not (await asyncio.to_thread(self.status)).get("pending"):
             return "empty"
         if not await destination.ready():
             return "busy"
         # Readiness can involve several remote calls. Recheck before taking ownership.
         if check_policy is not None:
             check_policy()
-        claim = self.claim()
+        claim = await asyncio.to_thread(self.claim)
         if not claim:
             return "limited"
         turn = await destination.submit(claim.prompt)
-        if not self._queue.transition(claim.id, "submitted", turn):
+        if turn is False:
+            return (
+                "rejected"
+                if await asyncio.to_thread(self._queue.reject, claim.id)
+                else "resolved"
+            )
+        if not await asyncio.to_thread(
+            self._queue.transition, claim.id, "submitted", turn
+        ):
             raise RuntimeError("Concurrent receipt change")
         return "submitted"
 
@@ -272,11 +287,11 @@ class SessionBridge:
             raise ValueError(
                 "Explicitly approve a non-empty reply up to 3000 characters"
             )
-        parent = self.reply_target(message)
+        parent = await asyncio.to_thread(self.reply_target, message)
         if (await client.auth_test()).get("team_id") != self.workspace:
             raise ValueError("Slack workspace mismatch")
         key = _digest(self._queue.route, message)
-        self._queue.reply_target(key, reserve=True)
+        await asyncio.to_thread(self._queue.reply_target, key, reserve=True)
         result = await client.chat_postMessage(
             channel=self.channel,
             thread_ts=parent,
@@ -290,7 +305,7 @@ class SessionBridge:
             raise RuntimeError(
                 "Unverified Slack response. Inspect the original thread."
             )
-        self._queue.replied(key, result["ts"])
+        await asyncio.to_thread(self._queue.replied, key, result["ts"])
         return result["ts"]
 
     def connect(self):
@@ -312,7 +327,6 @@ class SessionBridge:
         check_policy: Callable[[], None] | None = None,
     ):
         """Independent worker. No network calls inside the platform ACK path."""
-        import asyncio
         import sqlite3
 
         from aiohttp import ClientError
@@ -325,10 +339,12 @@ class SessionBridge:
             if check_policy is not None:
                 check_policy()
             try:
-                receipt = self.receipt()
+                receipt = await asyncio.to_thread(self.receipt)
                 if receipt and receipt["state"] == "uncertain":
                     result = "uncertain"
-                elif not receipt and not self.status().get("pending"):
+                elif not receipt and not (await asyncio.to_thread(self.status)).get(
+                    "pending"
+                ):
                     result = "empty"
                 else:
                     async with self.connect() as destination:
@@ -340,7 +356,9 @@ class SessionBridge:
             except (OSError, asyncio.TimeoutError, RuntimeError, ClientError):
                 result = "unavailable"
                 try:
-                    if (self.receipt() or {}).get("state") == "uncertain":
+                    if (await asyncio.to_thread(self.receipt) or {}).get(
+                        "state"
+                    ) == "uncertain":
                         result = "uncertain"
                 except sqlite3.OperationalError:
                     result = "unavailable"
