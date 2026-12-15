@@ -146,6 +146,40 @@ def test_default_stream_chunks_keep_order_without_hooks(tmp_path, monkeypatch):
     assert len(client.completions.calls) == 1
 
 
+@pytest.mark.parametrize("after_tool", [False, True])
+def test_closing_native_stream_releases_provider(tmp_path, monkeypatch, after_tool):
+    def add(a: int, b: int) -> int:
+        """Add two numbers."""
+        return a + b
+
+    agent, client = _agent(tmp_path, monkeypatch, [], tools=[add] if after_tool else None)
+    closed = []
+
+    class ProviderStream:
+        def __iter__(self):
+            return iter(_text_response("first", "second"))
+
+        def close(self):
+            closed.append(True)
+
+    streams = iter(
+        [iter([_ToolChunk("call_1", "add", '{"a": 2, "b": 3}')]), ProviderStream()]
+        if after_tool else [ProviderStream()]
+    )
+    monkeypatch.setattr(client.completions, "create", lambda **kwargs: next(streams))
+    seen = []
+    hook_id = _record(agent, HookEvent.AFTER_LLM, seen)
+    try:
+        stream = agent.iter_stream("hi")
+        assert next(stream) == "first"
+        stream.close()
+    finally:
+        agent._hook_runner.registry.unregister(hook_id)
+
+    assert closed == [True]
+    assert [item.response for item in seen] == ([""] if after_tool else [])
+
+
 def test_before_llm_rewrite_reaches_streamed_request(tmp_path, monkeypatch):
     agent, client = _agent(tmp_path, monkeypatch, [_text_response("ok")])
     registry = agent._hook_runner.registry

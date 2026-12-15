@@ -6891,6 +6891,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 # (emitter, start) of an llm_request with no llm_response yet,
                 # so a failed stream still closes its trace pair (F-11).
                 _open_llm_call = None
+                provider_stream = None
                 try:
                     # Check if OpenAI client is available
                     if self._openai_client is None:
@@ -6969,7 +6970,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     _open_llm_call = (_stream_trace, request_start_perf)
                     # Local setup errors can still fall back before this first request.
                     _no_replay = self._native_endpoint_retries() == 0
-                    completion = self._openai_client.sync_client.chat.completions.create(**completion_args)
+                    provider_stream = self._openai_client.sync_client.chat.completions.create(**completion_args)
                     
                     # Emit HEADERS_RECEIVED event
                     self.stream_emitter.emit(StreamEvent(
@@ -6992,7 +6993,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     active_stream = {"text": "", "after_tools": False}
                     
                     _stream_usage = None
-                    for chunk in completion:
+                    for chunk in provider_stream:
                         if getattr(chunk, "usage", None):
                             _stream_usage = chunk
                         # Azure opens with a content-filter chunk and usage
@@ -7331,7 +7332,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             while True:
                                 _check_chat_cancelled(_stream_cancel_token)
                                 try:
-                                    followup = self._openai_client.sync_client.chat.completions.create(**followup_args)
+                                    provider_stream = self._openai_client.sync_client.chat.completions.create(**followup_args)
                                     break
                                 except Exception as exc:
                                     delay = self._followup_delay(exc, attempt)
@@ -7341,7 +7342,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     if getattr(self, "_rate_limiter", None) is not None:
                                         self._rate_limiter.acquire()
                                     attempt += 1
-                            for followup_chunk in followup:
+                            for followup_chunk in provider_stream:
                                 if getattr(followup_chunk, "usage", None):
                                     _followup_usage = followup_chunk
                                 if not followup_chunk.choices:
@@ -7480,6 +7481,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             if i + chunk_size < len(words):
                                 chunk += ' '
                             yield chunk
+                finally:
+                    close_stream = getattr(provider_stream, "close", None)
+                    if callable(close_stream):
+                        try:
+                            close_stream()
+                        except Exception:
+                            logger.debug("Failed to close native provider stream", exc_info=True)
             
             # Restore original verbose mode
             self.verbose = original_verbose
