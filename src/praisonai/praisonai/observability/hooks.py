@@ -240,8 +240,15 @@ def init_observability(
 
     _push_run(run)
 
+    # Wire Langfuse context observability through its single owner. No-op unless
+    # PRAISONAI_OBSERVE=langfuse; telemetry failures must never break the run.
+    try:
+        from .langfuse import install_context_emitter
+        install_context_emitter()
+    except Exception:  # noqa: BLE001 -- telemetry must not crash the caller
+        logger.debug("Langfuse observability setup failed", exc_info=True)
+
     # Future: Add other observability providers here
-    # _init_langfuse(framework_tag, tags)
     # _init_wandb(framework_tag, tags)
     return run
 
@@ -335,7 +342,6 @@ def finalize_observability(
     run._emitter_swapped = False
 
     # Future: Add other observability providers here
-    # _end_langfuse(status)
     # _end_wandb(status)
 
 

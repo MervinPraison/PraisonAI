@@ -17,12 +17,19 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from praisonaiagents.trace.protocol import ActionEvent, ActionEventType, TraceSinkProtocol
+from praisonai.observability import langfuse as langfuse_obs
 from praisonai.observability.langfuse import LangfuseSink, LangfuseSinkConfig, _ContextToActionBridge
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+@pytest.fixture(autouse=True)
+def _reset_langfuse_owner():
+    langfuse_obs.reset_langfuse_observability_for_tests()
+    yield
+    langfuse_obs.reset_langfuse_observability_for_tests()
 
 def _make_event(event_type, agent_name="agent1", **kwargs):
     """Create an ActionEvent for testing."""
@@ -493,3 +500,102 @@ class TestContextToActionBridge:
         sink._client.flush.reset_mock()
         bridge.close()
         sink._client.flush.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Process-wide owner tests
+# ---------------------------------------------------------------------------
+
+class TestLangfuseOwner:
+    def test_get_sink_noop_when_observe_not_langfuse(self, monkeypatch):
+        monkeypatch.delenv("PRAISONAI_OBSERVE", raising=False)
+        monkeypatch.setattr(
+            langfuse_obs,
+            "LangfuseSink",
+            lambda *a, **k: pytest.fail("LangfuseSink must not be constructed"),
+        )
+        assert langfuse_obs.get_sink() is None
+        assert langfuse_obs.install_context_emitter() is None
+        assert langfuse_obs.get_context_emitter() is None
+
+    def test_get_sink_caches_single_instance(self, monkeypatch):
+        monkeypatch.setenv("PRAISONAI_OBSERVE", "langfuse")
+        instances = []
+
+        class FakeSink:
+            def __init__(self):
+                instances.append(self)
+
+        monkeypatch.setattr(langfuse_obs, "LangfuseSink", FakeSink)
+
+        first = langfuse_obs.get_sink()
+        second = langfuse_obs.get_sink()
+
+        assert first is second
+        assert len(instances) == 1
+
+    def test_install_context_emitter_caches_single_emitter(self, monkeypatch):
+        import sys
+        import types
+
+        monkeypatch.setenv("PRAISONAI_OBSERVE", "langfuse")
+        sink_instances = []
+        emitter_instances = []
+        set_calls = []
+
+        class FakeSink:
+            def __init__(self):
+                sink_instances.append(self)
+
+        class FakeEmitter:
+            def __init__(self, sink, enabled):
+                self.sink = sink
+                self.enabled = enabled
+                emitter_instances.append(self)
+
+        fake_context_events = types.ModuleType("praisonaiagents.trace.context_events")
+        fake_context_events.ContextTraceEmitter = FakeEmitter
+        fake_context_events.set_context_emitter = set_calls.append
+
+        monkeypatch.setattr(langfuse_obs, "LangfuseSink", FakeSink)
+        monkeypatch.setitem(sys.modules, "praisonaiagents.trace.context_events", fake_context_events)
+
+        first = langfuse_obs.install_context_emitter()
+        second = langfuse_obs.install_context_emitter()
+
+        assert first is second
+        assert len(sink_instances) == 1
+        assert len(emitter_instances) == 1
+        assert first.sink is sink_instances[0]
+        assert set_calls == [first, first]
+        assert langfuse_obs.get_context_emitter() is first
+
+    def test_get_sink_degrades_when_langfuse_package_missing(self, monkeypatch):
+        monkeypatch.setenv("PRAISONAI_OBSERVE", "langfuse")
+
+        def _missing():
+            raise ImportError("Langfuse is not installed")
+
+        monkeypatch.setattr(langfuse_obs, "LangfuseSink", _missing)
+
+        assert langfuse_obs.get_sink() is None
+        assert langfuse_obs.install_context_emitter() is None
+        # A failed construction must not be cached; retrying is allowed.
+        assert langfuse_obs.get_sink() is None
+
+    def test_reset_clears_cached_sink_and_emitter(self, monkeypatch):
+        monkeypatch.setenv("PRAISONAI_OBSERVE", "langfuse")
+        instances = []
+
+        class FakeSink:
+            def __init__(self):
+                instances.append(self)
+
+        monkeypatch.setattr(langfuse_obs, "LangfuseSink", FakeSink)
+
+        first = langfuse_obs.get_sink()
+        langfuse_obs.reset_langfuse_observability_for_tests()
+        second = langfuse_obs.get_sink()
+
+        assert first is not second
+        assert len(instances) == 2

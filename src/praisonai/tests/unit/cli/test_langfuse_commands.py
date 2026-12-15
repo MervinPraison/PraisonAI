@@ -11,6 +11,8 @@ Tests verify:
 """
 
 import json
+import sys
+import types
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -23,6 +25,55 @@ from typer.testing import CliRunner
 from praisonai.cli.commands.langfuse import app
 
 runner = CliRunner()
+
+
+@pytest.fixture(autouse=True)
+def _ensure_requests_for_patching(monkeypatch):
+    """Keep tests runnable when the optional ``requests`` extra is absent."""
+    try:
+        import requests  # noqa: F401
+    except ImportError:
+        requests_mod = types.ModuleType("requests")
+
+        class RequestException(Exception):
+            pass
+
+        class HTTPError(RequestException):
+            pass
+
+        class ConnectionError(RequestException):
+            pass
+
+        class Timeout(RequestException):
+            pass
+
+        class Session:
+            def __init__(self):
+                self.auth = None
+
+            def get(self, *args, **kwargs):
+                raise RuntimeError("requests.Session.get was not patched")
+
+            def close(self):
+                pass
+
+        class HTTPBasicAuth:
+            def __init__(self, username, password):
+                self.username = username
+                self.password = password
+
+        auth_mod = types.ModuleType("requests.auth")
+        auth_mod.HTTPBasicAuth = HTTPBasicAuth
+        requests_mod.auth = auth_mod
+        requests_mod.Session = Session
+        requests_mod.exceptions = types.SimpleNamespace(
+            RequestException=RequestException,
+            HTTPError=HTTPError,
+            ConnectionError=ConnectionError,
+            Timeout=Timeout,
+        )
+        monkeypatch.setitem(sys.modules, "requests", requests_mod)
+        monkeypatch.setitem(sys.modules, "requests.auth", auth_mod)
 
 
 # -----------------------------------------------------------------------------
@@ -136,7 +187,7 @@ def sample_trace_detail():
 class TestLangfuseAPIClient:
     """Tests for the Langfuse API client module."""
     
-    @patch("praisonai.cli.langfuse_client.requests.Session.get")
+    @patch("requests.Session.get")
     def test_fetch_traces_success(self, mock_get, sample_traces):
         """Test successful trace fetching."""
         mock_get.return_value = MagicMock(
@@ -160,7 +211,7 @@ class TestLangfuseAPIClient:
         assert traces[0]["id"] == "trace-001"
         mock_get.assert_called_once()
     
-    @patch("praisonai.cli.langfuse_client.requests.Session.get")
+    @patch("requests.Session.get")
     def test_fetch_traces_with_session_filter(self, mock_get, sample_traces):
         """Test fetching traces filtered by session ID."""
         mock_get.return_value = MagicMock(
@@ -183,7 +234,7 @@ class TestLangfuseAPIClient:
         call_args = mock_get.call_args
         assert "sessionId" in str(call_args)
     
-    @patch("praisonai.cli.langfuse_client.requests.Session.get")
+    @patch("requests.Session.get")
     def test_fetch_sessions_success(self, mock_get, sample_sessions):
         """Test successful session fetching."""
         mock_get.return_value = MagicMock(
@@ -205,7 +256,7 @@ class TestLangfuseAPIClient:
         assert len(sessions) == 2
         assert sessions[0]["id"] == "session-abc"
     
-    @patch("praisonai.cli.langfuse_client.requests.Session.get")
+    @patch("requests.Session.get")
     def test_fetch_trace_detail_success(self, mock_get, sample_trace_detail):
         """Test fetching detailed trace information."""
         mock_get.return_value = MagicMock(
@@ -227,7 +278,7 @@ class TestLangfuseAPIClient:
         assert trace["id"] == "trace-001"
         assert "observations" in trace
     
-    @patch("praisonai.cli.langfuse_client.requests.Session.get")
+    @patch("requests.Session.get")
     def test_api_error_handling(self, mock_get):
         """Test graceful handling of API errors."""
         mock_get.return_value = MagicMock(

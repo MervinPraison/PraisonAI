@@ -41,3 +41,31 @@ def test_praisonai_agents_component():
     assert built_agents.process == "sequential"
     assert len(built_agents.agents) == 1
     assert len(built_agents.tasks) == 1
+
+
+def test_agent_component_setup_observability_delegates_to_flow_helper(monkeypatch):
+    from praisonai.flow import helpers
+
+    calls = []
+    monkeypatch.setattr(
+        helpers,
+        "setup_langfuse_context_observability",
+        lambda: calls.append("agent"),
+    )
+    agent_comp = PraisonAIAgentComponent()
+    agent_comp._setup_observability()
+    assert calls == ["agent"]
+
+
+def test_agents_component_setup_observability_delegates_to_flow_helper(monkeypatch):
+    from praisonai.flow import helpers
+
+    calls = []
+    monkeypatch.setattr(
+        helpers,
+        "setup_langfuse_context_observability",
+        lambda: calls.append("agents"),
+    )
+    agents_comp = PraisonAIAgentsComponent()
+    agents_comp._setup_observability()
+    assert calls == ["agents"]

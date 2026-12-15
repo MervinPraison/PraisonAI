@@ -12,6 +12,7 @@ Architecture:
 
 import json
 import logging
+import os
 import threading
 import time
 from collections import defaultdict
@@ -327,6 +328,87 @@ class LangfuseSink:
     def context_sink(self) -> "ContextTraceSinkProtocol":
         """Return a ContextTraceSinkProtocol that forwards to this sink."""
         return _ContextToActionBridge(self)
+
+
+# ---------------------------------------------------------------------------
+# Process-wide observability owner
+# ---------------------------------------------------------------------------
+# Langfuse setup (sink + context emitter) lives here so flow helpers, hooks and
+# other entry points share one lazily initialised instance and one env surface.
+
+_observability_lock = threading.Lock()
+_sink: Optional[LangfuseSink] = None
+_context_emitter: Optional[Any] = None
+
+
+def get_sink() -> Optional[LangfuseSink]:
+    """Return the cached Langfuse sink when ``PRAISONAI_OBSERVE=langfuse``.
+
+    Returns ``None`` when observability is disabled or the optional ``langfuse``
+    package is not installed. The sink is created once per process under a lock.
+    """
+    if os.getenv("PRAISONAI_OBSERVE", "") != "langfuse":
+        return None
+
+    global _sink
+    with _observability_lock:
+        if _sink is None:
+            try:
+                _sink = LangfuseSink()
+            except ImportError:
+                logger.debug(
+                    "Langfuse package not installed; skipping observability setup",
+                    exc_info=True,
+                )
+                return None
+        return _sink
+
+
+def install_context_emitter() -> Optional[Any]:
+    """Install the process-wide Langfuse context emitter once.
+
+    No-op unless ``PRAISONAI_OBSERVE=langfuse`` and the optional dependencies are
+    available. Repeated calls reuse the same sink and emitter and re-apply the
+    emitter to the current context.
+    """
+    sink = get_sink()
+    if sink is None:
+        return None
+
+    try:
+        from praisonaiagents.trace.context_events import (
+            ContextTraceEmitter,
+            set_context_emitter,
+        )
+    except ImportError:
+        logger.debug(
+            "Context trace emitter unavailable; skipping Langfuse observability setup",
+            exc_info=True,
+        )
+        return None
+
+    global _context_emitter
+    with _observability_lock:
+        if _context_emitter is None:
+            _context_emitter = ContextTraceEmitter(sink=sink, enabled=True)
+        emitter = _context_emitter
+
+    set_context_emitter(emitter)
+    return emitter
+
+
+def get_context_emitter() -> Optional[Any]:
+    """Return the cached Langfuse context emitter, if one was installed."""
+    with _observability_lock:
+        return _context_emitter
+
+
+def reset_langfuse_observability_for_tests() -> None:
+    """Clear cached sink/emitter state so tests can isolate owner behavior."""
+    global _sink, _context_emitter
+    with _observability_lock:
+        _sink = None
+        _context_emitter = None
 
 
 class _ContextToActionBridge:
