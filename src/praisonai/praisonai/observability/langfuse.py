@@ -17,6 +17,7 @@ import os
 import threading
 import time
 import uuid
+import weakref
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
@@ -392,10 +393,18 @@ class _ContextSinkFanout:
                 logger.debug("Context trace sink close failed", exc_info=True)
 
 
+def _emitter_weakref(emitter: Any):
+    """Weak reference to an emitter, with a strong fallback if unsupported."""
+    try:
+        return weakref.ref(emitter)
+    except TypeError:
+        return lambda: emitter
+
+
 class _FanoutAttachment:
     """Reference-counted Langfuse fanout attached to a shared active emitter."""
 
-    __slots__ = ("emitter", "previous_sink", "fanout", "refcount", "permanent")
+    __slots__ = ("_emitter_ref", "previous_sink", "fanout", "refcount", "permanent")
 
     def __init__(
         self,
@@ -405,11 +414,15 @@ class _FanoutAttachment:
         *,
         permanent: bool = False,
     ) -> None:
-        self.emitter = emitter
+        self._emitter_ref = _emitter_weakref(emitter)
         self.previous_sink = previous_sink
         self.fanout = fanout
         self.refcount = 1
         self.permanent = permanent
+
+    @property
+    def emitter(self) -> Any:
+        return self._emitter_ref()
 
 
 class _PermanentInstall:
@@ -417,26 +430,36 @@ class _PermanentInstall:
 
     Tied to the emitter that was active when ``install_context_emitter()`` ran so
     that an outer scope resetting the context emitter (e.g. leaving ``record()``)
-    invalidates the installation instead of leaving a sticky flag behind.
+    invalidates the installation instead of leaving a sticky flag behind. The
+    emitter reference is weak so finished recordings are not kept alive by the
+    permanent marker.
     """
 
-    __slots__ = ("emitter", "attachment")
+    __slots__ = ("_emitter_ref", "attachment")
 
     def __init__(self, emitter: Any, attachment: Optional["_FanoutAttachment"] = None) -> None:
-        self.emitter = emitter
+        self._emitter_ref = _emitter_weakref(emitter)
         self.attachment = attachment
 
+    @property
+    def emitter(self) -> Any:
+        return self._emitter_ref()
 
-def _cleanup_stale_permanent_install(current_emitter: Any) -> None:
-    """Release a permanent install whose target emitter is no longer active."""
+
+def _cleanup_stale_permanent_install() -> None:
+    """Release a permanent install whose target emitter has been collected."""
     permanent = _permanent_install_var.get()
-    if permanent is None:
-        return
-    if current_emitter is permanent.emitter:
+    if permanent is None or permanent.emitter is not None:
         return
     if permanent.attachment is not None:
         _release_fanout_attachment(permanent.attachment)
     _permanent_install_var.set(None)
+
+
+def _purge_dead_fanout_attachments_locked() -> None:
+    """Remove attachment tracking for emitters that no longer exist."""
+    for key in [key for key, att in _fanout_attachments.items() if att.emitter is None]:
+        _fanout_attachments.pop(key, None)
 
 
 class ContextEmitterActivation:
@@ -550,8 +573,10 @@ def _release_fanout_attachment(attachment: _FanoutAttachment) -> None:
         if attachment.refcount > 0:
             return
         emitter = attachment.emitter
-        if _fanout_attachments.get(id(emitter)) is attachment:
+        if emitter is not None and _fanout_attachments.get(id(emitter)) is attachment:
             _fanout_attachments.pop(id(emitter), None)
+        if emitter is None:
+            return
         lock = getattr(emitter, "_lock", None)
 
         def _restore_sink() -> None:
@@ -598,7 +623,9 @@ def _activate_context_emitter(*, run_scoped: bool) -> Optional[ContextEmitterAct
     except Exception:  # noqa: BLE001 -- missing accessor on older cores
         current = None
 
-    _cleanup_stale_permanent_install(current)
+    _cleanup_stale_permanent_install()
+    with _observability_lock:
+        _purge_dead_fanout_attachments_locked()
 
     run_key_token = None
     reset_run_key = None

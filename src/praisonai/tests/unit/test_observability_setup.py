@@ -267,6 +267,9 @@ def test_permanent_install_inside_record_is_invalidated_after_scope(monkeypatch,
 
 
 def test_successive_record_permanent_installs_release_previous_emitter(monkeypatch, tmp_path):
+    import gc
+    import weakref
+
     monkeypatch.setenv("PRAISONAI_OBSERVE", "langfuse")
     monkeypatch.setenv("PRAISONAI_TRACES_DIR", str(tmp_path))
     _install_fake_langfuse_sink(monkeypatch)
@@ -274,18 +277,39 @@ def test_successive_record_permanent_installs_release_previous_emitter(monkeypat
 
     with record(run_id="run-first-perm") as first:
         flow_helpers.setup_langfuse_context_observability()
-        first_emitter = first.emitter
-        first_writer = first.writer
+        first_emitter_ref = weakref.ref(first.emitter)
+        first_writer_ref = weakref.ref(first.writer)
+    del first
+    gc.collect()
+    assert first_emitter_ref() is None
 
     with record(run_id="run-second-perm") as second:
         flow_helpers.setup_langfuse_context_observability()
         assert len(langfuse_obs._fanout_attachments) <= 1
-        # The previous recording emitter's fanout was released when the new
-        # permanent installation replaced the stale one.
-        assert first_emitter._sink is first_writer
         assert second.emitter._sink is not second.writer
 
+    gc.collect()
+    assert first_writer_ref() is None
     assert len(langfuse_obs._fanout_attachments) <= 1
+
+
+def test_permanent_install_in_outer_record_survives_inner_record(monkeypatch, tmp_path):
+    monkeypatch.setenv("PRAISONAI_OBSERVE", "langfuse")
+    monkeypatch.setenv("PRAISONAI_TRACES_DIR", str(tmp_path))
+    sink_instances = _install_fake_langfuse_sink(monkeypatch)
+    from praisonai.replay import record
+    from praisonaiagents.trace.context_events import get_context_emitter
+
+    with record(run_id="run-outer-perm") as outer:
+        flow_helpers.setup_langfuse_context_observability()
+        bridge = sink_instances[0].bridge
+        with record(run_id="run-inner-temp"):
+            with hooks.observability_session("test"):
+                pass
+        assert get_context_emitter() is outer.emitter
+        before = len(bridge.events)
+        outer.emitter.agent_start("OuterAgent")
+        assert len(bridge.events) == before + 1
 
 
 def test_observability_session_keeps_replay_recording_with_langfuse(monkeypatch, tmp_path):
