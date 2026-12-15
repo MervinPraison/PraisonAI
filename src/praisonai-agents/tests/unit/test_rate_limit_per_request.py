@@ -376,3 +376,48 @@ def test_reported_token_usage_delays_next_request(entry, tool_followup):
 
     assert calls == [0.0, 12.0]
     assert limiter.available_api_tokens == pytest.approx(-13.0)
+
+
+@pytest.mark.parametrize("entry", ["chat", "achat"])
+def test_token_limited_responses_does_not_fall_back_after_budget_stop(entry):
+    from praisonaiagents.llm import RateLimiter
+
+    response = {
+        "status": "completed",
+        "output": [{
+            "type": "function_call", "call_id": "lookup-1",
+            "name": "_lookup", "arguments": "{}",
+        }],
+        "usage": {"input_tokens": 10, "output_tokens": 3, "total_tokens": 13},
+    }
+    primary = AsyncMock(return_value=response)
+    fallback = AsyncMock(return_value=_response())
+    limiter = RateLimiter(tokens_per_minute=600, burst=100)
+    agent = Agent(
+        model="gpt-4o-mini", instructions="Check status", tools=[_lookup],
+        output="silent", rules=False,
+        execution=ExecutionConfig(
+            rate_limiter=limiter, max_budget=0.01, on_budget_exceeded="stop",
+        ),
+    )
+
+    def actual_cost(_prompt_tokens, _completion_tokens, *, response=None, **_kwargs):
+        return 0.02 if response is not None else 0.0
+
+    with (
+        patch.object(OpenAIClient, "_use_responses_api", return_value=True),
+        patch.object(OpenAIClient, "async_client", new_callable=PropertyMock,
+                     return_value=_provider(fallback, responses=primary)),
+        patch.object(agent, "_calculate_llm_cost", side_effect=actual_cost),
+    ):
+        if entry == "chat":
+            with pytest.raises(BudgetExceededError):
+                agent.chat("Check status", stream=False)
+        else:
+            with pytest.warns(FutureWarning, match="BudgetExceededError"):
+                assert asyncio.run(agent.achat("Check status", stream=False)) is None
+            assert isinstance(agent._last_error, BudgetExceededError)
+
+    primary.assert_awaited_once()
+    fallback.assert_not_awaited()
+    assert agent.cost_summary == {"tokens_in": 10, "tokens_out": 3, "cost": 0.02, "llm_calls": 1}

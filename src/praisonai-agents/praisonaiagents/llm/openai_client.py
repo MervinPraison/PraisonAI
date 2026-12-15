@@ -2534,14 +2534,7 @@ class OpenAIClient:
             )
 
             async def _before_request() -> None:
-                nonlocal _unreported_usage
                 if not _is_cancelled():
-                    # A follow-up must see the preceding response's token debit.
-                    # The agent still owns accounting for the terminal response.
-                    if (getattr(rate_limiter, "tokens_per_minute", None) is not None
-                            and usage_callback is not None and _unreported_usage is not None):
-                        preceding, _unreported_usage = _unreported_usage, None
-                        usage_callback(preceding)
                     try:
                         if acquire_async is None:
                             await asyncio.to_thread(rate_limiter.acquire)
@@ -2588,6 +2581,13 @@ class OpenAIClient:
                     # Return every truncated piece gathered so far, not just the last.
                     final_response.choices[0].message.content = _continuation.text
                 break
+            # Charge the previous round before acquiring more tokens. Do this
+            # outside the transport fallback so a budget stop ends the turn.
+            if (getattr(rate_limiter, "tokens_per_minute", None) is not None
+                    and usage_callback is not None and _unreported_usage is not None):
+                preceding, _unreported_usage = _unreported_usage, None
+                usage_callback(preceding)
+
             # G2: Mid-run steering - inject pending steering notes before next call.
             _inject_steering(messages)
             # Trigger LLM callback for status/trace output (mirrors the sync
