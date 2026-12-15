@@ -92,3 +92,43 @@ def make_reply(room: Any, post: TurnPoster) -> Callable[[Any], Awaitable[None]]:
 
     reply.sessions = sessions  # type: ignore[attr-defined]  # one room per session
     return reply
+
+
+def build_app(config_path: str) -> Any:
+    """Configure the dashboard for the team in ``config_path``; return the app.
+
+    Raises:
+        SystemExit: the file is missing, invalid or has no ``rooms:``.
+    """
+    import os
+
+    import praisonaiui as aiui
+
+    from praisonai_bot.integration.host_app import configure_host, create_host_app
+
+    try:
+        room = load_team(config_path)
+    except (OSError, ValueError) as exc:  # missing file, no rooms:, invalid config
+        raise SystemExit(f"Cannot open the team chat: {exc}") from None
+    members = ", ".join(m.capitalize() for m in room.config.roster)
+
+    configure_host(pages=["chat"], title="PraisonAI team chat", layout="chat")
+
+    async def post_turn(member: str, text: str) -> None:
+        await aiui.Message(content=text, author=member.capitalize()).send()
+
+    aiui.reply(make_reply(room, post_turn))
+
+    @aiui.starters
+    def _starters():
+        return [{"label": SAMPLE_REQUEST, "message": SAMPLE_REQUEST}]
+
+    @aiui.welcome
+    async def _welcome():
+        await aiui.say(
+            f"Your team: {members}. Ask for something and watch them take turns. "
+            "Want this in your Telegram group? Setup steps are at the top of "
+            f"{os.path.basename(config_path)}."
+        )
+
+    return create_host_app()

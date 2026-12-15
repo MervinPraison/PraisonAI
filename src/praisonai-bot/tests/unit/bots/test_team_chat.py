@@ -191,6 +191,18 @@ def test_voices_and_on_turn_together_keep_the_telegram_path():
     assert delivered and out == "**lead**: lead here @writer\n\n**writer**: writer here"
 
 
+def test_team_app_import_without_config_does_nothing(monkeypatch):
+    """The praisonai.claw shim imports every claw submodule; this one must not fail."""
+    import importlib
+    import sys
+
+    monkeypatch.delenv("PRAISONAI_TEAM_CONFIG", raising=False)
+    sys.modules.pop("praisonai_bot.claw.team_app", None)
+    mod = importlib.import_module("praisonai_bot.claw.team_app")
+    assert mod.app is None
+    sys.modules.pop("praisonai_bot.claw.team_app", None)
+
+
 def test_load_team_needs_a_room(tmp_path):
     cfg = tmp_path / "g.yaml"
     cfg.write_text(
