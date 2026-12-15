@@ -406,6 +406,29 @@ def test_cli_idle_schedule_uses_yaml_contract(tmp_path):
     assert (job.session_target, job.session_id, job.delivery.session_id) == ("main", "live", "live")
 
 
+def test_cli_rejects_new_session_binding_on_older_core(monkeypatch, tmp_path):
+    from typer.testing import CliRunner
+
+    from praisonaiagents.scheduler import models
+    from praisonai_bot.cli.commands.gateway import app
+
+    class LegacyScheduleJob:
+        pass
+
+    monkeypatch.setattr(models, "ScheduleJob", LegacyScheduleJob)
+    target = tmp_path / "gateway.yaml"
+    target.write_text("schedules: {}\n")
+    result = CliRunner().invoke(app, [
+        "schedule", "add", "digest", "--every", "10s", "--agent", "test",
+        "--prompt", "news", "--config", str(target), "--channel", "telegram",
+        "--session-id", "live", "--session-target", "main",
+    ])
+
+    assert result.exit_code != 0
+    assert "session_id requires a newer praisonaiagents package" in result.output
+    assert target.read_text() == "schedules: {}\n"
+
+
 def test_idle_schedule_retains_legacy_numeric_interval_and_channel():
     from praisonai_bot.scheduler.config_loader import schedule_job_from_config
 
