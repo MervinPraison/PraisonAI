@@ -666,8 +666,9 @@ class OnboardWizard:
                 console.print("  [dim]Kept existing file[/dim]")
                 return
 
-        with open(self.config_path, "w") as f:
-            f.write(yaml_content)
+        from ...gateway.admin import _replace_gateway_config
+
+        _replace_gateway_config(self.config_path, yaml_content)
         console.print(f"  [green]✓[/green] Written to [cyan]{self.config_path}[/cyan]")
 
         # Step 5c: Verify a real agent turn (#4042). The channel probe above
@@ -1155,8 +1156,9 @@ class OnboardWizard:
         default_bot_config_path = import_code_module("praisonai_code.cli._paths").default_bot_config_path
         cfg_path = default_bot_config_path()
         os.makedirs(cfg_path.parent, exist_ok=True)
-        with open(cfg_path, "w") as f:
-            f.write(yaml_content)
+        from ...gateway.admin import _replace_gateway_config
+
+        _replace_gateway_config(cfg_path, yaml_content)
         print(f"\n✓ Written to {cfg_path}")
         if env_file:
             print(f"✓ Secrets saved to {env_file} (chmod 600)")
