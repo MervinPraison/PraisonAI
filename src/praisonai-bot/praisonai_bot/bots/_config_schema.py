@@ -89,7 +89,10 @@ class AgentConfigSchema(BaseModel):
     web_search: bool = False
     web_search_provider: str = "duckduckgo"
     auto_approve: bool = False
-    
+    # Limits passed to the SDK's own ``ExecutionConfig`` (gateway agents).
+    max_budget: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False, strict=True)  # USD per agent instance (each channel or room copy), until restart
+    max_execution_time: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False, strict=True)  # seconds per turn
+
     @model_validator(mode="after")
     def handle_model_aliases(self):
         """Handle model/llm aliases."""
@@ -421,6 +424,9 @@ class ScheduleConfigSchema(BaseModel):
     cron: Optional[str] = None
     every: Optional[str] = None
     at: Optional[str] = None
+    # IANA zone for cron/at wall-clock times (e.g. "Europe/London"); unset
+    # falls back to PRAISONAI_SCHEDULE_TIMEZONE, then UTC.
+    tz: Optional[str] = None
     deliver: Optional[DeliveryTargetSchema] = None
     # Separate lane for failure / recovery / hold notices; ``channel: none``
     # suppresses them. Unset falls back to ``deliver``.
@@ -437,6 +443,16 @@ class ScheduleConfigSchema(BaseModel):
         description="Skip a busy session's slot and count it toward the run limit, including one-shot jobs.",
     )
     idle_threshold_seconds: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+
+    @field_validator("tz")
+    @classmethod
+    def validate_tz(cls, value):
+        if value is None:
+            return value
+        from praisonaiagents.scheduler.due import resolve_schedule_timezone
+
+        resolve_schedule_timezone(value)  # raises ValueError for an unknown zone
+        return value
 
     @field_validator("idle_threshold_seconds", mode="before")
     @classmethod
@@ -1199,8 +1215,10 @@ class GatewayConfigSchema(BaseModel):
     schedules: Optional[Dict[str, Dict[str, Any]]] = None
 
     # Multi-agent conversation rooms (Issue #5768). Each ``rooms.<name>`` entry
-    # (``agents:``/``roster:``, ``max_rounds``, ``max_messages``) is parsed by
-    # core ``RoomConfig.from_dict`` and bound like an agent via ``room:<name>``.
+    # (``agents:``/``roster:``, ``max_rounds``, ``max_messages``, ``lead``) is
+    # parsed by core ``RoomConfig.from_dict`` and bound like an agent via
+    # ``room:<name>``. ``voices: {member: channel}`` posts each member's turn
+    # through that channel's bot.
     rooms: Optional[Dict[str, Dict[str, Any]]] = None
 
     # Downstream MCP tool servers (Issue #6004). Each ``mcp_servers.<name>``
@@ -1226,12 +1244,13 @@ class GatewayConfigSchema(BaseModel):
         """Reject an unbuildable room at load time, naming it (Issue #5768)."""
         if v:
             from praisonaiagents.rooms import RoomConfig
-            from ._room import _validate_routing
+            from ._room import _validate_routing, _validate_voices
 
             for name, data in v.items():
                 try:
-                    RoomConfig.from_dict(str(name), data or {})
+                    config = RoomConfig.from_dict(str(name), data or {})
                     _validate_routing((data or {}).get("routing", "mentions"))
+                    _validate_voices(config.name, (data or {}).get("voices"), config.roster)
                 except (TypeError, ValueError) as e:
                     raise ValueError(f"rooms.{name}: {e}") from e
         return v
@@ -1708,6 +1727,26 @@ class GatewayConfigSchema(BaseModel):
                     raise ValueError(
                         f"channel '{ch_name}' binding -> unknown agent "
                         f"'{target}'; {_hint(target)}"
+                    )
+        # A room voice must name a declared channel, or its turns would
+        # silently fall back into the combined reply. Case-insensitive, like
+        # the runtime lookup (``_resolve_channel_bot``).
+        declared = {
+            str(c).lower(): str(getattr(cfg, "platform", "") or c).lower()
+            for c, cfg in (self.channels or {}).items()
+        }
+        for room_name, data in (self.rooms or {}).items():
+            for member, channel in ((data or {}).get("voices") or {}).items():
+                if str(channel).lower() not in declared:
+                    valid = ", ".join(sorted(self.channels or {})) or "none declared"
+                    raise ValueError(
+                        f"rooms.{room_name}.voices.{member} -> unknown channel "
+                        f"'{channel}'; valid channels: {valid}"
+                    )
+                if declared[str(channel).lower()] != "telegram":
+                    raise ValueError(
+                        f"rooms.{room_name}.voices.{member} -> channel '{channel}' "
+                        "is not a Telegram channel; voices post only in Telegram groups"
                     )
 
 

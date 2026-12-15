@@ -20,15 +20,9 @@
 
 [2M+ downloads](https://pepy.tech/projects/praisonai) · [9.3K stars](https://github.com/MervinPraison/PraisonAI) · [600+ releases in the last year](https://github.com/MervinPraison/PraisonAI/releases) · [80+ contributors](https://github.com/MervinPraison/PraisonAI/graphs/contributors) · MIT
 
+**New:** [AI team chat](#ai-team-chat) in Telegram.
+
 <table>
-<tr>
-<td colspan="3">
-<b>Private AI</b> <i>(early access)</i><br />
-Private AI that earns trust one task at a time. Each task moves to your own AI only after it passes a test. If quality slips, it moves back automatically, and every step is recorded for regulators. For banks, insurers and hospitals.<br />
-<a href="https://praison.ai/enterprise/"><img src=".github/images/readme/talk-to-us.svg" alt="Talk to us" width="168" height="40" align="right" /></a>
-<a href="#how-the-handover-works-early-access">How the handover works</a> · <a href="#whats-new">What's new</a>
-</td>
-</tr>
 <tr>
 <td width="33%" valign="top">
 <a href="src/praisonai-agents"><b>Agents</b></a><br />
@@ -76,6 +70,17 @@ Private AI that earns trust one task at a time. Each task moves to your own AI o
   <br />
   <sub>A real run with <code>pip install praisonai</code>: a local Llama 3.2 model through Ollama, with no API key set.</sub>
 </p>
+
+## AI team chat
+
+Four agents in one Telegram group, each posting as its own bot, with spend caps and a 07:00 local-time run.
+
+```bash
+pip install "praisonai-bot[gateway,bot]"
+praisonai-bot gateway start --config examples/yaml/team-chat.yaml
+```
+
+Setup steps are at the top of [`team-chat.yaml`](examples/yaml/team-chat.yaml).
 
 ## How it fits together
 
