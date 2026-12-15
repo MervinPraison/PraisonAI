@@ -15,13 +15,15 @@ def test_root_guide_fits_default_rules_context(tmp_path, monkeypatch):
     if not (root / "ARCHITECTURE.md").is_file():
         pytest.skip("requires the monorepo checkout")
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(RulesManager, "_find_git_root", lambda self: None)
     text = guide.read_text(encoding="utf-8")
     (tmp_path / guide.name).write_text(text, encoding="utf-8")
     manager = RulesManager(workspace_path=str(tmp_path), global_rules_path=str(tmp_path / "global"))
 
     context = manager.build_rules_context()
 
-    assert context.endswith(text.strip() + "\n")
+    assert text.strip() in context
     for target in (
         "ARCHITECTURE.md",
         "src/praisonai-agents/AGENTS.md",

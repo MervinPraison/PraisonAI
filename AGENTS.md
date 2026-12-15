@@ -2,7 +2,7 @@
 
 ## Project guidelines
 
-Follow existing conventions, preserve public behavior and test affected entry points. Place changes in the owning package and follow the dependency direction in [ARCHITECTURE.md](ARCHITECTURE.md) §2. Keep core protocol-driven and lightweight. During triage, design and review, prefer existing Agent capabilities and require a real consumer for any new surface. Preserve legacy `praisonai.*` imports and CLI entry points using the [Python SDK guide](src/praisonai-agents/AGENTS.md) §2.3 and the [shim helpers](src/praisonai/praisonai/cli/_shim.py).
+Follow existing conventions, preserve public behavior and test affected entry points. Place changes in the owning package and follow the dependency direction in [ARCHITECTURE.md](ARCHITECTURE.md) §2. Keep core protocol-driven and lightweight. Match the API to the framework concern or user goal. Prefer existing Agent capabilities such as `instructions`, `tools` and `hooks`. New surface requires a real consumer and a distinct benefit. Preserve legacy `praisonai.*` imports and CLI entry points using the [Python SDK guide](src/praisonai-agents/AGENTS.md) §2.3 and the [shim helpers](src/praisonai/praisonai/cli/_shim.py).
 
 ## Issue and PR routing
 
@@ -33,9 +33,9 @@ For TS/JS issues and PRs, always read the TypeScript SDK guide. Implement fixes 
 
 ## Reviewing a pull request
 
-Follow the [PR maintenance runbook](.github/PR_MAINTENANCE.md). Use trusted `main` policy, read the full diff and applicable package guides, and record the reviewed SHA. Grade SDK value (Strong, Marginal or Insufficient) and merge readiness independently. Trace affected APIs, dependencies and legacy paths. Cite findings with locations and report what passed, skipped or could not run. Edit or push only when authorized.
+Follow the [PR maintenance runbook](.github/PR_MAINTENANCE.md). Use trusted `main` policy, read the full diff and applicable package guides, and record the reviewed SHA. Grade SDK value separately from merge readiness. Strong means demonstrated benefit in the owning package. Marginal means limited benefit or evidence. Insufficient means duplication, unjustified surface or wrong ownership. Trace affected APIs, dependencies and legacy paths. Cite findings with locations and report what passed, skipped or could not run. A green shard covers only the tests it runs. Edit or push only when authorized.
 
-The [Claude Assistant workflow](.github/workflows/claude.yml) and [runbook](.github/PR_MAINTENANCE.md) cover hosted review. First-time external issues get read-only triage. Contributor or owner-labeled issues can get fixes. Same-repo, ready PRs to `main` get advisory reviews. Owners can use `@claude` on a same-repo PR or dispatch a supported mode from `main` and supply a package test command. Daily UTC defaults are 20 issue runs and 75 PR reviews (`CLAUDE_MAX_DAILY_RUNS`, `CLAUDE_MAX_DAILY_PR_REVIEWS`). Earlier active reviews reserve slots. A completed run counts once if its Claude step started. Manual runs and owner comments bypass the cap.
+The [Claude Assistant workflow](.github/workflows/claude.yml) handles hosted review. First-time external issues get read-only triage. Contributor or owner-labeled issues can get fixes. Same-repo, ready PRs to `main` get advisory reviews. Owners can use `@claude` on a same-repo PR or dispatch `triage-issue`, `review-pr`, `fix-issue` or `fix-pr` from `main`. Supply a validation command or let PR CI run. Daily UTC defaults are 20 issue runs and 75 PR reviews (`CLAUDE_MAX_DAILY_RUNS`, `CLAUDE_MAX_DAILY_PR_REVIEWS`). Earlier active reviews reserve slots. A completed run counts once if its Claude step started. Manual runs and owner comments bypass the cap.
 
 ## Before you build
 
@@ -61,9 +61,7 @@ Check these before writing code. If a check fails, move the code or drop the cha
 
 ## Security
 
-Follow the private reporting process in [SECURITY.md](SECURITY.md).
-
-- Report and discuss vulnerabilities only through private advisories, as `SECURITY.md` describes. Do not describe an unfixed vulnerability in a public issue, PR title, PR body or commit message; use a neutral title.
+- Report and discuss vulnerabilities only through the private advisories in [SECURITY.md](SECURITY.md). Do not describe an unfixed vulnerability in a public issue, PR title, PR body or commit message; use a neutral title.
 - Fix the class, not one input: a path check, URL check, bind default or approval gate belongs in one shared helper with a test that covers every caller.
 - A new network server defaults to loopback (`127.0.0.1`); a non-loopback bind needs authentication.
 
