@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
-from pydantic import BaseModel, field_serializer, model_serializer
+from pydantic import BaseModel, Field, field_serializer, model_serializer
 
 import praisonaiagents.llm.openai_client as oc
 from praisonaiagents.llm.openai_client import OpenAIClient
@@ -303,6 +303,33 @@ async def test_distinguishes_image_bytes_from_matching_base64_text(monkeypatch, 
               for p in m['content'] if p['type'] == 'image_url']
     expected = ['data:image/png;base64,WVdKag==', 'data:image/png;base64,YWJj']
     assert images == (expected[::-1] if reverse else expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['sync', 'async', 'stream'])
+@pytest.mark.parametrize('data', ['YWJj', b'abc'])
+@pytest.mark.parametrize('custom', [False, True])
+async def test_media_preserves_content_serialization_alias(monkeypatch, mode, data, custom):
+    class Report(BaseModel):
+        model_config = {'serialize_by_alias': True}
+        content: list = Field(serialization_alias='attachments')
+        status: str
+
+    class Rendered(Report):
+        @model_serializer
+        def render(self):
+            return {'attachments': self.content, 'status': self.status}
+
+    note = {'finding': 'warning'}
+    report = (Rendered if custom else Report)(
+        content=[{'type': 'image', 'data': data}, note], status='ok',
+    )
+    messages = await assert_tool_result(
+        monkeypatch, mode, report, json.dumps({'status': 'ok', 'attachments': [note]}),
+    )
+    images = [p['image_url']['url'] for m in messages if isinstance(m['content'], list)
+              for p in m['content'] if p['type'] == 'image_url']
+    assert images == ['data:image/png;base64,YWJj']
 
 
 async def assert_tool_result(monkeypatch, mode, value, expected):

@@ -174,8 +174,18 @@ def _encode_structured_tool_result(value: Any, *, media: bool = False) -> Any:
     return result
 
 
+def _media_content_key(model_type: type, serialized: dict) -> str:
+    if issubclass(model_type, BaseModel) and model_type.model_config.get("serialize_by_alias"):
+        field = model_type.model_fields.get("content")
+        if field is not None and field.serialization_alias and field.serialization_alias in serialized:
+            return field.serialization_alias
+    return "content"
+
+
 def _dump_media_model(value: BaseModel) -> Any:
     from pydantic_core import core_schema
+
+    model_type = type(value)
 
     def encode_images(parts):
         if isinstance(parts, list):
@@ -184,7 +194,7 @@ def _dump_media_model(value: BaseModel) -> Any:
 
     # Adapt content before JSON encoding, including when a model serializer
     # supplies its own result instead of delegating to the field serializer.
-    class MediaResult(type(value)):
+    class MediaResult(model_type):
         @classmethod
         def __get_pydantic_core_schema__(cls, source, handler):
             schema = handler(source)
@@ -193,8 +203,10 @@ def _dump_media_model(value: BaseModel) -> Any:
             if render_model is not None:
                 def serialize_model(*args):
                     result = render_model(*args)
-                    if isinstance(result, dict) and isinstance(result.get("content"), list):
-                        return {**result, "content": encode_images(result["content"])}
+                    if isinstance(result, dict):
+                        key = _media_content_key(model_type, result)
+                        if isinstance(result.get(key), list):
+                            return {**result, key: encode_images(result[key])}
                     return result
 
                 schema["serialization"] = {**model_serializer, "function": serialize_model}
@@ -252,15 +264,18 @@ def _with_media_metadata(value: Any, serialized: str) -> Any:
     if not isinstance(content, list) or not content:
         return value
     metadata = json.loads(serialized)
-    if not isinstance(metadata, dict) or not isinstance(metadata.get("content"), list):
+    if not isinstance(metadata, dict):
         return None
-    parts = metadata.pop("content")
+    key = _media_content_key(type(value), metadata)
+    parts = metadata.pop(key, None)
+    if not isinstance(parts, list):
+        return None
     # The media formatter skips unrecognized entries once it finds an image and
     # renders file/resource entries as a name/MIME placeholder only.
     remaining = [part for part in parts
                  if not any(p["type"] in ("text", "image", "image_url") for p in _coerce_parts([part]))]
     if remaining:
-        metadata["content"] = remaining
+        metadata[key] = remaining
     if not metadata:
         return SimpleNamespace(content=parts)
     return SimpleNamespace(content=[{"type": "text", "text": json.dumps(metadata)}, *parts])
