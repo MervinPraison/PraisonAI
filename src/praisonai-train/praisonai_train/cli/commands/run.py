@@ -119,7 +119,7 @@ def infer(
     except ImportError as exc:
         _out().print_error(
             "Inference dependencies not installed",
-            remediation='pip install "praisonai-train[llm]"')
+            remediation='pip install "praisonai-train[cuda]"')
         raise typer.Exit(1) from exc
 
     cfg = {}
