@@ -196,3 +196,25 @@ def test_invalid_model_argument_is_returned_as_tool_error(clean):
 
     ok = agent.execute_tool("create", {"order": {"item": "x", "ship_to": {"street": "s", "city": "c"}}})
     assert ok == "c" and isinstance(got["order"], Order)
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("payload", [{"item": "x"}, '{"item":"x"}'])
+async def test_invalid_optional_model_stops_before_tool_call(clean, asynchronous, payload):
+    calls = []
+
+    def create(order: Order | None = None) -> str:
+        """Create an order."""
+        calls.append(order)
+        return "unexpected"
+
+    agent = Agent(name="a", instructions="x", tools=[create])
+    args = {"order": payload}
+    if asynchronous:
+        result = await agent.execute_tool_async("create", args)
+    else:
+        result = agent.execute_tool("create", args)
+    assert not calls
+    assert isinstance(result, dict) and "ship_to" in result.get("error", "")

@@ -153,11 +153,12 @@ class _ToolArgumentError(ValueError, PraisonAIError):
     """A model-typed tool argument failed validation; reported to the LLM as the tool error."""
 
 
-def _coerce_value(value, annotation):
+def _coerce_value(value, annotation, *, strict_model=False):
     """Best-effort cast of an LLM-supplied value to ``annotation``.
 
     Returns ``value`` unchanged when it cannot be converted. A structured
     argument that fails Pydantic validation raises ``_ToolArgumentError``.
+    At tool dispatch, apply the same validation to JSON-encoded arguments.
     """
     import collections.abc as cabc
     import types
@@ -173,10 +174,14 @@ def _coerce_value(value, annotation):
             for a in members
         ):
             return value
+        model_error = None
         for arg in members:
+            if arg is typing.Any:
+                return value
             try:
-                coerced = _coerce_value(value, arg)
-            except _ToolArgumentError:
+                coerced = _coerce_value(value, arg, strict_model=strict_model)
+            except _ToolArgumentError as e:
+                model_error = e
                 continue  # another union member may accept the value
             # Inside a union, skip lossy scalar casts ("1.5"->1, "5"->False).
             if arg is int and coerced is not value and not _int_cast_exact(value, coerced):
@@ -188,6 +193,10 @@ def _coerce_value(value, annotation):
             # Only accept a member's result if it actually produced that type.
             if coerced is not value and (not isinstance(target, type) or isinstance(coerced, target)):
                 return coerced
+            if model_error is not None and isinstance(target, type) and isinstance(value, target):
+                return value
+        if strict_model and model_error is not None:
+            raise model_error
         return value
     original = value  # returned whenever conversion does not succeed
     try:
@@ -219,24 +228,24 @@ def _coerce_value(value, annotation):
             try:
                 return container.model_validate(value)
             except ValueError as e:  # pydantic.ValidationError: field paths and messages
-                if isinstance(original, str):
+                if isinstance(original, str) and not strict_model:
                     return original
                 raise _ToolArgumentError(f"Invalid {container.__name__} argument: {e}") from e
         if isinstance(value, dict) and dataclasses.is_dataclass(container):
             hints = typing.get_type_hints(container)
-            return container(**{k: _coerce_value(v, hints[k]) if k in hints else v
+            return container(**{k: _coerce_value(v, hints[k], strict_model=strict_model) if k in hints else v
                                 for k, v in value.items()})
         if isinstance(value, (list, tuple)) and not isinstance(value, str):
             if container is tuple and args and Ellipsis not in args:
                 if len(args) != len(value):
                     return original
-                return tuple(_coerce_value(v, a) for v, a in zip(value, args))
+                return tuple(_coerce_value(v, a, strict_model=strict_model) for v, a in zip(value, args))
             if container in (set, frozenset, tuple):
                 item_ann = args[0] if args else None
-                items = [_coerce_value(v, item_ann) for v in value] if item_ann else list(value)
+                items = [_coerce_value(v, item_ann, strict_model=strict_model) for v in value] if item_ann else list(value)
                 return container(items)
             if container is list and args:
-                return [_coerce_value(v, args[0]) for v in value]
+                return [_coerce_value(v, args[0], strict_model=strict_model) for v in value]
         # Keep parsed JSON only if it matches the container (e.g. bare ``list``).
         return value if isinstance(value, container) else original
     except _ToolArgumentError:
@@ -1092,7 +1101,7 @@ class ToolExecutionMixin:
                     param = sig.parameters[param_name]
                     if param.annotation != inspect.Parameter.empty:
                         annotation = hints.get(param_name, param.annotation)
-                        casted_args[param_name] = _coerce_value(arg_value, annotation)
+                        casted_args[param_name] = _coerce_value(arg_value, annotation, strict_model=True)
                     else:
                         casted_args[param_name] = arg_value
                 else:

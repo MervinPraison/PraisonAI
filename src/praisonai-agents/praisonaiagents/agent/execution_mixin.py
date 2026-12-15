@@ -2308,6 +2308,7 @@ Write the complete compiled report:"""
             # An exception in that window would otherwise raise NameError here
             # and mask the original failure.
             breaker_saw_outcome = {"done": False}
+            breaker = None
 
             try:
                 method_name = _class_tool_method(func)
@@ -2432,7 +2433,6 @@ Write the complete compiled report:"""
                 # CircuitBreakerException is surfaced as an error dict carrying
                 # circuit_open=True, which the retry loop in
                 # _execute_tool_async_with_retry already treats as terminal.
-                breaker = None
                 # Sentinel exception type so the `except` clause below is always a
                 # valid type even when the circuit_breaker module is unavailable
                 # (a never-raised local class never matches a real exception).
