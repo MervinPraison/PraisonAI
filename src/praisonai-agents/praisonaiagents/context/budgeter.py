@@ -319,6 +319,10 @@ def get_output_reserve(model: str) -> int:
     Returns:
         Output reserve in tokens
     """
+    return _fit_reserve_to_window(get_model_limit(model), _raw_output_reserve(model))
+
+
+def _raw_output_reserve(model: str) -> int:
     # Prefer data-driven lookup via litellm (output reserve = max_output_tokens)
     info = _litellm_model_info(model)
     if info:
@@ -333,6 +337,22 @@ def get_output_reserve(model: str) -> int:
             return reserve
     
     return OUTPUT_RESERVES["default"]
+
+
+def _fit_reserve_to_window(limit: int, reserve: int) -> int:
+    """Keep room for input when the reserve would take (nearly) the whole window.
+
+    litellm lists several local models (``ollama/llama3``, ``ollama/mistral``)
+    with ``max_output_tokens`` equal to the context window, a probed local
+    window can be smaller than the listed output limit, and the 8000-token
+    default reserve almost fills an unlisted 8k model. Reserving that much
+    leaves little or no usable input, so every turn looks full and is
+    compacted. When less than a quarter of the window would be left for
+    input, reserve a quarter of it for output instead.
+    """
+    if limit - reserve < limit // 4:
+        return max(limit // 4, 1)
+    return reserve
 
 
 class ContextBudgeter:
@@ -382,7 +402,9 @@ class ContextBudgeter:
         """
         self.model = model
         self.model_limit = model_limit or get_model_limit(model)
-        self.output_reserve = output_reserve or get_output_reserve(model)
+        self.output_reserve = output_reserve or _fit_reserve_to_window(
+            self.model_limit, _raw_output_reserve(model),
+        )
         
         self.system_prompt_budget = system_prompt_budget
         self.rules_budget = rules_budget
