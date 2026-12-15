@@ -179,6 +179,7 @@ class _HandoffSource(SessionSource):
     """Route through the configured account but honor the requested recipient."""
 
     notification_platform: str
+    send_started: bool = False
 
 
 class ChannelDirectory:
@@ -955,6 +956,8 @@ class DeliveryRouter:
 
             try:
                 send = bot.send_message
+                if isinstance(origin, _HandoffSource):
+                    origin.send_started = True
                 if _outbox_progress is not None:
                     send = partial(self._send_outbox, bot, limiter, _outbox_progress)
                 # Thread the resolved thread_id through so a target that names a

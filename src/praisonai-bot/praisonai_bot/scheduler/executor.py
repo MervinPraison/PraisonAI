@@ -1697,7 +1697,7 @@ class ScheduledAgentExecutor:
         self, delivery: "DeliveryTarget", text: str, authored_by: str = "agent",
         *, job: Optional["ScheduleJob"] = None,
     ) -> Optional[bool]:
-        """Return True for sent, False for rejected, or None for queued output.
+        """Return True for sent, False for rejected, or None for queued or previously claimed output.
 
         Incident notices omit job because their state transitions require a
         synchronous acknowledgement. Live handlers keep their existing contract.
@@ -1713,45 +1713,55 @@ class ScheduledAgentExecutor:
                 raise ValueError("Scheduled delivery needs a single destination")
             delivery = replace(delivery, channel=route.channel, channel_id=route.channel_id,
                                thread_id=route.thread_id)
-        if self._deliver is not None:
-            kwargs = {}
-            if authored_by != "agent":
-                try:
-                    if "authored_by" in inspect.signature(self._deliver).parameters:
-                        kwargs["authored_by"] = authored_by
-                except (TypeError, ValueError):  # pragma: no cover - builtins
-                    pass
-            result = self._deliver(delivery, text, **kwargs)
-            if inspect.isawaitable(result):
-                result = await result
-            return result is not False
-        from ._standalone_sender import resolve_standalone_sender
-
         channel = getattr(delivery, "channel", "")
-        sender = resolve_standalone_sender(channel)
-        if job is not None and channel:
+        sender = self._deliver
+        kwargs = {}
+        if sender is None:
+            from ._standalone_sender import resolve_standalone_sender
+
+            sender = resolve_standalone_sender(channel)
+        elif authored_by != "agent":
+            try:
+                if "authored_by" in inspect.signature(sender).parameters:
+                    kwargs["authored_by"] = authored_by
+            except (TypeError, ValueError):  # pragma: no cover - builtins
+                pass
+
+        # Only a spent claim can be retried with the same timestamp after a crash.
+        claimed = getattr(job, "_run_counted", False) and job.last_run_at is not None
+        retryable = claimed and getattr(job, "_retiring", 0) != 0
+        offer = job is not None and self._deliver is None and bool(channel)
+        if offer or retryable:
             from ..gateway.port_utils import resolve_state_dir
             from ._handoff import SQLiteHandoff
 
-            def hand_off():
-                queue = SQLiteHandoff(resolve_state_dir())
-                # The claim time identifies retries. Manual runs have no claim.
-                claimed = getattr(job, "_run_counted", False) and job.last_run_at is not None
-                key = f"{job.id}:{job.last_run_at!r}" if claimed else uuid.uuid4().hex
+            queue = SQLiteHandoff(resolve_state_dir())
+            key = f"{job.id}:{job.last_run_at!r}" if claimed else uuid.uuid4().hex
+            if offer:
                 home = os.getenv(f"{channel.upper()}_HOME_CHANNEL", "").strip()
                 target = replace(delivery, channel_id=home) if home and not delivery.channel_id else delivery
-                return queue._offer(target, text, key, authored_by, standalone=sender is not None)
+                if await asyncio.to_thread(
+                    queue._offer, target, text, key, authored_by, standalone=sender is not None,
+                ):
+                    return None
 
-            if await asyncio.to_thread(hand_off):
-                return None
         if sender is None:
-            raise RuntimeError(
-                "no live adapter and no standalone sender for channel "
-                f"{getattr(delivery, 'channel', '')!r}"
-            )
-        result = sender(delivery, text)
-        if inspect.isawaitable(result):  # plugin senders may be sync (#6099)
+            raise RuntimeError(f"no live adapter and no standalone sender for channel {channel!r}")
+        if retryable:
+            owner = uuid.uuid4().hex
+            if not await asyncio.to_thread(queue._reserve_direct, key, channel, owner):
+                return None
+
+        result = sender(delivery, text, **kwargs)
+        if inspect.isawaitable(result):
             result = await result
+        if retryable:
+            outcome = "failed" if result is False else "delivered"
+            try:
+                await asyncio.to_thread(queue.settle, key, outcome, owner=owner)
+            except Exception:
+                # The committed reservation still prevents replay.
+                logger.warning("Cannot record direct delivery outcome for %s", key, exc_info=True)
         return result is not False
 
     def _incident_tracker(self) -> Optional[Any]:

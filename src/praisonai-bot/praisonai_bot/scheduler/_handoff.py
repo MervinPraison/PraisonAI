@@ -21,7 +21,7 @@ class SQLiteHandoff:
         self.path = home / "state" / "delivery_handoff.sqlite"
 
     @contextmanager
-    def _db(self):
+    def _db(self, *, timeout: float = 5.0):
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         # SQLite inherits the database mode for its WAL and shared memory.
         if not self.path.exists():
@@ -35,7 +35,7 @@ class SQLiteHandoff:
                 except FileNotFoundError:
                     if not suffix:
                         raise
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with closing(sqlite3.connect(self.path, timeout=timeout)) as db, db:
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("""
                 CREATE TABLE IF NOT EXISTS deliveries (
@@ -97,6 +97,14 @@ class SQLiteHandoff:
             """, (key, route, payload))
         return True
 
+    def _reserve_direct(self, key: str, channel: str, owner: str) -> bool:
+        """Claim the same key as queued delivery before calling a direct sender."""
+        with self._db() as db:
+            return db.execute("""
+                INSERT INTO deliveries(key, channel, owner, status) VALUES (?, ?, ?, 'unknown')
+                ON CONFLICT(key) DO NOTHING
+            """, (key, channel, owner)).rowcount == 1
+
     def status(self, key: str) -> Optional[str]:
         if not self.path.is_file():
             return None
@@ -126,7 +134,8 @@ class SQLiteHandoff:
                     media=data["media"], authored_by=data["authored_by"])
 
     def settle(self, key: str, outcome: str, *, owner: str) -> None:
-        with self._db() as db:
+        # The gateway budgets release retries against its shutdown deadline.
+        with self._db(timeout=0 if outcome == "pending" else 5.0) as db:
             # Only the claiming worker can release an unstarted send.
             db.execute("""
                 UPDATE deliveries SET status=?, owner=NULL,

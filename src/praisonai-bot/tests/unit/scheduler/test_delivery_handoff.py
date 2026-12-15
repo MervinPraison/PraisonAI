@@ -1,6 +1,7 @@
 """Standalone scheduler to live gateway delivery (issue #6691)."""
 
 import asyncio
+import sqlite3
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -76,6 +77,60 @@ async def test_resident_gateway_beats_http_and_live_handler_still_wins(home, mon
     job.last_run_at = 124.0
     assert (await executor._execute_one(job)).delivered
     sender.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", ["live", "standalone", "queued", "no_attempt"])
+async def test_one_shot_retry_shares_delivery_record(home, monkeypatch, first):
+    from praisonaiagents.scheduler.store import FileScheduleStore
+
+    store = FileScheduleStore(str(home))
+    job = ScheduleJob(name="once", schedule=Schedule(kind="every", every_seconds=60),
+                      delete_after_run=True, message="report", delivery=DeliveryTarget.parse("relay:room"))
+    store.add(job)
+    original, = store.claim_due(123.0, owner_id="first", lease_seconds=1)
+    queue = SQLiteHandoff(home)
+    key = f"{job.id}:{original.last_run_at!r}"
+
+    async def check_reserved(*args):
+        assert queue.status(key) == "unknown"
+        return True
+
+    send = AsyncMock(side_effect=check_reserved)
+    live = ScheduledAgentExecutor(Mock(), Mock(), delivery_handler=send)
+    worker = ScheduledAgentExecutor(Mock(), Mock())
+    monkeypatch.setattr(_standalone_sender, "resolve_standalone_sender",
+                        lambda _: send if first == "standalone" else None)
+    if first != "no_attempt":
+        executor = live if first == "live" else worker
+        await executor._dispatch_delivery(original.delivery, "report", job=original)
+        assert queue.status(key) == ("pending" if first == "queued" else "delivered")
+
+    # Simulate a crash before mark_run, then reclaim the same occurrence.
+    retry, = FileScheduleStore(str(home)).claim_due(125.0, owner_id="next")
+    monkeypatch.setattr(_standalone_sender, "resolve_standalone_sender", lambda _: None)
+    executor = worker if first in ("live", "standalone") else live
+    await executor._dispatch_delivery(retry.delivery, "report", job=retry)
+    gateway = WebSocketGateway()
+    gateway._channel_bots["relay"] = Mock(send_message=send)
+    await gateway._drain_handoff(SQLiteHandoff(home))
+    send.assert_awaited_once()
+    assert queue.status(key) == "delivered"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("live", [True, False])
+async def test_one_shot_reservation_failure_prevents_send(home, monkeypatch, live):
+    job = job_for("relay:room")
+    job._retiring = 1
+    send = AsyncMock(return_value=True)
+    monkeypatch.setattr(_standalone_sender, "resolve_standalone_sender", lambda _: send)
+    monkeypatch.setattr(SQLiteHandoff, "_db", Mock(side_effect=sqlite3.OperationalError("disk full")))
+    executor = ScheduledAgentExecutor(Mock(), lambda _: SimpleNamespace(chat=lambda text: "news"),
+                                      delivery_handler=send if live else None)
+    result = await executor._execute_one(job)
+    assert result.delivery_error == "disk full"
+    send.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -182,8 +237,10 @@ async def test_stop_joins_handoff_before_unlock(home):
 
 
 @pytest.mark.asyncio
-async def test_claim_cancelled_before_send_is_released(home, monkeypatch):
+@pytest.mark.parametrize("cancel", [True, False])
+async def test_claim_cancelled_before_send_is_released(home, monkeypatch, cancel):
     import threading
+    from contextlib import closing
 
     queue = SQLiteHandoff(home)
     queue.enqueue(DeliveryTarget.parse("relay:room:7"), "text", idempotency_key="job")
@@ -198,19 +255,101 @@ async def test_claim_cancelled_before_send_is_released(home, monkeypatch):
         assert resume.wait(5)
         return row
 
+    settle = queue.settle
+
+    def locked_once(key, outcome, *, owner):
+        if outcome == "pending" and queue.settle.call_count == 1:
+            # Another writer holds the database for the first release only.
+            with closing(sqlite3.connect(queue.path)) as writer:
+                writer.execute("BEGIN IMMEDIATE")
+                return settle(key, outcome, owner=owner)
+        return settle(key, outcome, owner=owner)
+
+    monkeypatch.setattr(queue, "settle", Mock(side_effect=locked_once))
     monkeypatch.setattr(queue, "claim_next", blocked)
     task = asyncio.create_task(gateway._drain_handoff(queue))
     try:
         assert await asyncio.to_thread(started.wait, 5)
-        task.cancel()
+        if cancel:
+            task.cancel()
+        else:
+            gateway._draining = True
     finally:
         resume.set()
-    with pytest.raises(asyncio.CancelledError):
+    if cancel:
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
         await task
+        gateway._draining = False
     bot.send_message.assert_not_called()
+    assert queue.settle.call_count == 2
     assert queue.status("job") == "pending"
     await gateway._drain_handoff(queue)
     bot.send_message.assert_awaited_once_with("room", "text", thread_id="7")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error, deadline", [("database is locked", 0), ("disk I/O error", None)])
+async def test_release_stops_on_deadline_or_non_lock_error(home, error, deadline):
+    gateway = WebSocketGateway()
+    gateway._shutdown_deadline_at = deadline
+    queue = Mock()
+    queue.settle.side_effect = sqlite3.OperationalError(error)
+    await gateway._release_handoff(queue, "job", "owner")
+    queue.settle.assert_called_once_with("job", "pending", owner="owner")
+
+
+@pytest.mark.asyncio
+async def test_repeated_shutdown_waits_for_release(home, monkeypatch):
+    gateway = WebSocketGateway()
+    queue = Mock()
+    queue.settle.side_effect = [sqlite3.OperationalError("database is locked"), None]
+    retrying, resume = asyncio.Event(), asyncio.Event()
+    sleep = asyncio.sleep
+
+    async def backoff(_):
+        retrying.set()
+        await resume.wait()
+
+    monkeypatch.setattr(asyncio, "sleep", backoff)
+    task = asyncio.create_task(gateway._release_handoff(queue, "job", "owner"))
+    await asyncio.wait_for(retrying.wait(), 5)
+    for _ in range(2):
+        task.cancel()
+        await sleep(0)
+    resume.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert queue.settle.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_rate_limit_releases_unstarted_handoff(home, monkeypatch):
+    queue = SQLiteHandoff(home)
+    queue.enqueue(DeliveryTarget.parse("relay:room:7"), "news", idempotency_key="job")
+    gateway = WebSocketGateway()
+    gateway._channel_bots["relay"] = bot = Mock(send_message=AsyncMock(return_value=True))
+    waiting = asyncio.Event()
+
+    async def acquire(channel_id):
+        waiting.set()
+        await asyncio.Event().wait()
+
+    router = gateway.delivery_router
+    monkeypatch.setattr(router, "_rate_limiter_for", lambda _: Mock(acquire=acquire))
+    gateway._handoff_task = asyncio.create_task(gateway._drain_handoff(queue))
+    try:
+        await asyncio.wait_for(waiting.wait(), 5)
+    finally:
+        await gateway._cancel_handoff()
+    bot.send_message.assert_not_called()
+    assert queue.status("job") == "pending"
+
+    monkeypatch.setattr(router, "_rate_limiter_for", lambda _: None)
+    await gateway._drain_handoff(queue)
+    bot.send_message.assert_awaited_once_with("room", "news", thread_id="7")
+    assert queue.status("job") == "delivered"
 
 
 @pytest.mark.asyncio
@@ -270,17 +409,24 @@ async def test_bound_account_and_sender_fallback(home, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_alias_notification_policy_suppresses_text_and_media(home):
+@pytest.mark.parametrize("platform", ["relay", "ReLaY"])
+@pytest.mark.parametrize("rules", [
+    {"relay:Room": {"categories": []}},
+    {"ReLaY:Room": {"categories": []}},
+    # The canonical spelling takes precedence over a conflicting alias.
+    {"relay:Room": {"categories": []}, "ReLaY:Room": {"categories": ["agent_finished"]}},
+])
+async def test_alias_notification_policy_suppresses_text_and_media(home, platform, rules):
     from collections import UserList
 
     queue = SQLiteHandoff(home)
-    queue.enqueue(DeliveryTarget.parse("relay:room"), "news", idempotency_key="job",
+    queue.enqueue(DeliveryTarget.parse(f"{platform}:Room"), "news", idempotency_key="job",
                   media=UserList(["report.pdf"]))
     gateway = WebSocketGateway()
     gateway._channel_bots["work"] = bot = Mock(platform="relay", send_message=AsyncMock())
     gateway.delivery_router.set_notifications({
         "defaults": {"categories": ["agent_finished"]},
-        "recipients": {"relay:room": {"categories": []}},
+        "recipients": {**rules, "relay:room": {"categories": ["agent_finished"]}},
     })
     gateway.delivery_router.send_media = AsyncMock()
     gateway._seed_continuable_session = Mock()

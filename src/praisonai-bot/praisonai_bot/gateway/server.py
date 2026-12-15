@@ -8625,6 +8625,42 @@ class WebSocketGateway:
                 logger.exception("Scheduled delivery handoff failed")
             await asyncio.sleep(2)
 
+    async def _release_handoff(self, queue: DeliveryHandoffProtocol, key: str, owner: str) -> None:
+        """Return an unstarted send to the queue before releasing the gateway lock."""
+        import sqlite3
+
+        # Match SQLite's usual five-second wait, leaving room for teardown.
+        deadline = time.monotonic() + 5.0
+        shutdown = getattr(self, "_shutdown_deadline_at", None)
+        if shutdown is not None:
+            deadline = min(deadline, shutdown - 1.0)
+
+        async def release():
+            while True:
+                try:
+                    await asyncio.to_thread(queue.settle, key, "pending", owner=owner)
+                    return
+                except sqlite3.OperationalError as exc:
+                    # Python 3.10 only exposes the error message.
+                    code = getattr(exc, "sqlite_errorname", "")
+                    busy = code.startswith(("SQLITE_BUSY", "SQLITE_LOCKED")) or "locked" in str(exc).lower()
+                    if not busy or time.monotonic() + 0.05 >= deadline:
+                        logger.exception("Cannot release unstarted scheduled delivery %s", key)
+                        return
+                    await asyncio.sleep(0.05)
+
+        # Shutdown can cancel a worker already releasing a claim during drain.
+        task = asyncio.create_task(release())
+        cancelled = None
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+        task.result()
+        if cancelled is not None:
+            raise cancelled
+
     async def _drain_handoff(self, queue: DeliveryHandoffProtocol) -> None:
         from ..scheduler._handoff import SQLiteHandoff
         from .home_channels import HomeChannelRegistry
@@ -8666,7 +8702,7 @@ class WebSocketGateway:
                     # its claim only while no adapter call has been attempted.
                     row = await claim
                     if row:
-                        await asyncio.to_thread(queue.settle, row["key"], "pending", owner=owner)
+                        await self._release_handoff(queue, row["key"], owner)
                     raise
                 except Exception:
                     if row is None:
@@ -8675,12 +8711,14 @@ class WebSocketGateway:
                     await asyncio.to_thread(queue.settle, row["key"], "failed", owner=owner)
                     continue
                 if self._draining:
-                    await asyncio.to_thread(queue.settle, row["key"], "pending", owner=owner)
+                    await self._release_handoff(queue, row["key"], owner)
                     return
-                outcome = await self._send_handoff(row, routes[row["route"]])
+                outcome = await self._send_handoff(row, routes[row["route"]], queue, owner)
                 await asyncio.to_thread(queue.settle, row["key"], outcome, owner=owner)
 
-    async def _send_handoff(self, row: HandoffRow, account: str) -> str:
+    async def _send_handoff(
+        self, row: HandoffRow, account: str, queue: DeliveryHandoffProtocol, owner: str,
+    ) -> str:
         from ..bots._resilience import _outbox_managed_send
         from ..bots.delivery import _HandoffSource
 
@@ -8714,6 +8752,11 @@ class WebSocketGateway:
                 if not await router.send_media("origin", path, origin=origin):
                     return "failed"
             return "delivered"
+        except asyncio.CancelledError:
+            # A rate-limit wait can be cancelled before the adapter is called.
+            if not origin.send_started:
+                await self._release_handoff(queue, row["key"], owner)
+            raise
         finally:
             _outbox_managed_send.reset(token)
 
