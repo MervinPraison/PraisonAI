@@ -308,7 +308,7 @@ async def test_distinguishes_image_bytes_from_matching_base64_text(monkeypatch, 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('mode', ['sync', 'async', 'stream'])
 @pytest.mark.parametrize('data', ['YWJj', b'abc'])
-@pytest.mark.parametrize('render', ['default', 'alias', 'both'])
+@pytest.mark.parametrize('render', ['default', 'alias', 'canonical_and_alias', 'wrap_alias'])
 async def test_media_preserves_content_serialization_alias(monkeypatch, mode, data, render):
     class Report(BaseModel):
         model_config = {'serialize_by_alias': True}
@@ -318,19 +318,28 @@ async def test_media_preserves_content_serialization_alias(monkeypatch, mode, da
     class Rendered(Report):
         @model_serializer
         def render(self):
-            if render == 'both':
+            if render == 'canonical_and_alias':
                 return {'attachments': ['another attachment'], 'content': self.content, 'status': 'ok'}
             return {'attachments': self.content, 'status': self.status}
 
+    class Wrapped(Report):
+        @model_serializer(mode='wrap')
+        def wrap(self, handler):
+            return {**handler(self), 'content': []}
+
     note = {'finding': 'warning'}
-    report = (Rendered if render != 'default' else Report)(
-        content=[{'type': 'image', 'data': data}, note], status='ok',
-    )
-    if render == 'both':
+    model = {'default': Report, 'wrap_alias': Wrapped}.get(render, Rendered)
+    report = model(content=[{'type': 'image', 'data': data}, note], status='ok')
+    if render == 'canonical_and_alias':
         expected = {'attachments': ['another attachment'], 'status': 'ok', 'content': [note]}
     else:
-        key = 'attachments' if render == 'alias' or 'serialize_by_alias' in ConfigDict.__annotations__ else 'content'
+        alias_enabled = 'serialize_by_alias' in ConfigDict.__annotations__
+        if render == 'wrap_alias' and not alias_enabled:
+            pytest.skip("Pydantic does not support serialize_by_alias")
+        key = 'attachments' if render == 'alias' or alias_enabled else 'content'
         expected = {'status': 'ok', key: [note]}
+        if render == 'wrap_alias':
+            expected = {'status': 'ok', 'content': [], key: [note]}
     messages = await assert_tool_result(monkeypatch, mode, report, json.dumps(expected))
     images = [p['image_url']['url'] for m in messages if isinstance(m['content'], list)
               for p in m['content'] if p['type'] == 'image_url']

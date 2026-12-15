@@ -174,14 +174,27 @@ def _encode_structured_tool_result(value: Any, *, media: bool = False) -> Any:
     return result
 
 
+def _contains_image_parts(parts: Any) -> bool:
+    return isinstance(parts, list) and any(
+        isinstance(part, dict) and part.get("type") in ("image", "image_url")
+        for part in parts
+    )
+
+
 def _media_content_key(model_type: type, serialized: dict) -> str:
     if issubclass(model_type, BaseModel) and model_type.model_config.get("serialize_by_alias"):
         field = model_type.model_fields.get("content")
         if field is not None and field.serialization_alias and field.serialization_alias in serialized:
-            # A model serializer can keep canonical content alongside unrelated alias data.
-            if isinstance(serialized.get("content"), list) and model_type.__pydantic_decorators__.model_serializers:
+            alias = field.serialization_alias
+            # Custom serializers can return both keys. Keep the configured
+            # alias unless only the canonical field carries the image.
+            if (
+                model_type.__pydantic_decorators__.model_serializers
+                and _contains_image_parts(serialized.get("content"))
+                and not _contains_image_parts(serialized[alias])
+            ):
                 return "content"
-            return field.serialization_alias
+            return alias
     return "content"
 
 
