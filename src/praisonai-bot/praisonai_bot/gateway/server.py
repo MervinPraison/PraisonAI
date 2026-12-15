@@ -1894,16 +1894,20 @@ class WebSocketGateway:
             # offloading them separately would let concurrent valid requests
             # all observe an incremented bucket before any reset runs and get
             # 429 despite every token being correct.
-            async with _operator_client_lock(client_ip):
-                def _verify_operator_token() -> int:
-                    if not _operator_rate.allow("operator_token", client_ip):
-                        return 429
-                    if not secrets.compare_digest(token, self.config.auth_token):
-                        return 403
-                    _operator_rate.reset("operator_token", client_ip)
-                    return 0
+            entry = _operator_auth_begin(client_ip)
+            try:
+                async with entry["lock"]:
+                    def _verify_operator_token() -> int:
+                        if not _operator_rate.allow("operator_token", client_ip):
+                            return 429
+                        if not secrets.compare_digest(token, self.config.auth_token):
+                            return 403
+                        _operator_rate.reset("operator_token", client_ip)
+                        return 0
 
-                status = await asyncio.to_thread(_verify_operator_token)
+                    status = await asyncio.to_thread(_verify_operator_token)
+            finally:
+                _operator_auth_end(client_ip, entry)
             if status == 429:
                 return JSONResponse(
                     {"error": "Too many authentication attempts"},
@@ -2384,18 +2388,23 @@ class WebSocketGateway:
         # Per-client async locks serialize an operator-token check with its
         # successful reset without holding the event loop OR occupying a worker
         # thread while waiting; different clients still proceed concurrently.
-        _operator_auth_locks: dict[str, asyncio.Lock] = {}
+        # Entries track all users (including waiters) and are removed only when
+        # the last user leaves, so pruning can never split one IP across two
+        # locks while a waiter is still queued.
+        _operator_auth_locks: dict[str, dict[str, Any]] = {}
 
-        def _operator_client_lock(client_ip: str) -> asyncio.Lock:
-            lock = _operator_auth_locks.get(client_ip)
-            if lock is None:
-                if len(_operator_auth_locks) >= 1024:
-                    for key, candidate in list(_operator_auth_locks.items()):
-                        if not candidate.locked():
-                            _operator_auth_locks.pop(key, None)
-                lock = asyncio.Lock()
-                _operator_auth_locks[client_ip] = lock
-            return lock
+        def _operator_auth_begin(client_ip: str) -> dict[str, Any]:
+            entry = _operator_auth_locks.get(client_ip)
+            if entry is None:
+                entry = {"lock": asyncio.Lock(), "users": 0}
+                _operator_auth_locks[client_ip] = entry
+            entry["users"] += 1
+            return entry
+
+        def _operator_auth_end(client_ip: str, entry: dict[str, Any]) -> None:
+            entry["users"] -= 1
+            if entry["users"] <= 0 and _operator_auth_locks.get(client_ip) is entry:
+                _operator_auth_locks.pop(client_ip, None)
         # Issue #2620: pre-auth concurrent-connection budget per source IP.
         from .rate_limiter import PreauthConnectionBudget
         _preauth_budget = PreauthConnectionBudget(
@@ -8934,18 +8943,32 @@ class WebSocketGateway:
         except Exception as e:  # pragma: no cover - defensive
             logger.warning("Failed to load declarative schedules: %s", e)
 
-    def _channel_session_entries(self, channel: str | None = None) -> list[tuple[Any, str]]:
-        """Return ``(BotSessionManager, account)`` for each matching channel bot.
+    def _channel_session_records(
+        self, channel: str | None = None
+    ) -> list[tuple[Any, str, str]]:
+        """Return ``(BotSessionManager, account, channel_name)`` matches.
 
         Channel adapters expose the manager as ``_session`` or
         ``_session_mgr``, sometimes behind the ``Bot`` wrapper's ``_adapter``.
-        Same discovery as ``_seed_continuable_session`` so activity reads and
-        delivery seeding stay aligned. The account is the one ``chat()`` uses
-        when building a per-chat storage key.
+        A delivery may address either a configured channel name (e.g.
+        ``work_chat``) or a platform name (e.g. ``telegram``). Resolve the
+        configured name first, then fall back to platform matching, mirroring
+        the channel-bot lookup used for delivery.
         """
-        entries: list[tuple[Any, str]] = []
+        name_targets: set[str] | None = None
+        if channel:
+            matches = {
+                str(name)
+                for name in self._channel_bots
+                if str(name).lower() == str(channel).lower()
+            }
+            if matches:
+                name_targets = matches
+        entries: list[tuple[Any, str, str]] = []
         seen: set[int] = set()
-        for bot in self._channel_bots.values():
+        for bot_name, bot in self._channel_bots.items():
+            if name_targets is not None and str(bot_name) not in name_targets:
+                continue
             for holder in (bot, getattr(bot, "_adapter", None)):
                 if holder is None:
                     continue
@@ -8959,18 +8982,64 @@ class WebSocketGateway:
                         continue
                     manager_platform = getattr(manager, "_platform", None)
                     if (
-                        channel
+                        name_targets is None
+                        and channel
                         and str(manager_platform or "").lower()
                         != str(channel).lower()
                     ):
                         continue
                     seen.add(id(manager))
-                    entries.append((manager, str(account)))
+                    entries.append((manager, str(account), str(bot_name)))
         return entries
+
+    def _channel_session_entries(self, channel: str | None = None) -> list[tuple[Any, str]]:
+        """Return ``(BotSessionManager, account)`` for each matching channel bot."""
+        return [
+            (manager, account)
+            for manager, account, _name in self._channel_session_records(channel)
+        ]
 
     def _channel_session_managers(self, channel: str | None = None) -> list[Any]:
         """Return the live ``BotSessionManager`` behind each channel bot."""
         return [manager for manager, _account in self._channel_session_entries(channel)]
+
+    def _profile_namespaces_for_delivery(
+        self,
+        channel_name: str,
+        platform: str | None,
+        account: str,
+        channel_id: str,
+        thread_id: str | None,
+    ) -> list[str]:
+        """Resolve route profile namespaces from the delivery's route facts."""
+        bindings = self._routing_bindings.get(channel_name) or []
+        if not bindings:
+            return []
+        try:
+            from praisonai_bot.bots.delivery import detect_chat_type
+        except Exception:  # pragma: no cover - defensive
+            detect_chat_type = None
+        detected = (
+            detect_chat_type(platform or "", str(channel_id))
+            if callable(detect_chat_type)
+            else "unknown"
+        )
+        chat_type = {
+            "direct": "dm",
+            "group": "group",
+            "channel": "channel",
+        }.get(detected, "default")
+        facts = self._build_route_facts(
+            chat_type,
+            channel_id=str(channel_id) if channel_id else None,
+            account=account or None,
+            thread_id=str(thread_id) if thread_id else None,
+            parent_channel_id=str(channel_id) if thread_id else None,
+        )
+        if facts is None:
+            return []
+        profile = self._resolve_profile_for_message(channel_name, facts=facts)
+        return [profile] if profile else []
 
     @staticmethod
     def _session_activity_keys(
@@ -8980,6 +9049,7 @@ class WebSocketGateway:
         chat_id: str | None = None,
         thread_id: str | None = None,
         account: str = "",
+        profile_namespaces: list[str] | None = None,
     ) -> set[str]:
         """Candidate storage keys for a configured delivery session id.
 
@@ -8987,12 +9057,14 @@ class WebSocketGateway:
         under the resolved key ``{platform}:acct:{account}:chat:{chat_id}:{thread}``.
         The delivery may carry that group id in ``channel_id`` (or directly as
         ``session_id``), so include both the user-keyed and per-chat keys.
+        Profile-routed turns prefix the key with ``profile:<name>:``; include
+        those prefixed candidates for the resolved delivery profile too.
         """
-        keys = {session_id}
+        base_keys = {session_id}
         storage_key = getattr(manager, "_storage_key", None)
         if callable(storage_key):
             try:
-                keys.add(storage_key(session_id))
+                base_keys.add(storage_key(session_id))
             except Exception as e:  # noqa: BLE001 - best-effort key lookup
                 logger.debug(
                     "Session key resolution failed for %r: %s", session_id, e,
@@ -9005,7 +9077,7 @@ class WebSocketGateway:
                 chat_candidates.add(str(session_id))
             for candidate_chat in chat_candidates:
                 try:
-                    keys.add(
+                    base_keys.add(
                         storage_key(
                             session_id,
                             account=account or "",
@@ -9018,6 +9090,10 @@ class WebSocketGateway:
                         "Per-chat session key resolution failed for %r: %s",
                         candidate_chat, e,
                     )
+        keys = set(base_keys)
+        for profile in profile_namespaces or []:
+            for base in base_keys:
+                keys.add(f"profile:{profile}:{base}")
         return keys
 
     def is_session_busy(
@@ -9038,10 +9114,19 @@ class WebSocketGateway:
             session._is_executing or session._inflight_unstarted or not session._inbox.empty()
         )):
             return True
-        for manager, account in self._channel_session_entries(channel):
+        route_chat_id = chat_id or session_id
+        for manager, account, channel_name in self._channel_session_records(channel):
+            profiles = self._profile_namespaces_for_delivery(
+                channel_name,
+                getattr(manager, "_platform", None),
+                account,
+                str(route_chat_id),
+                thread_id,
+            )
             keys = self._session_activity_keys(
                 manager, session_id,
                 chat_id=chat_id, thread_id=thread_id, account=account,
+                profile_namespaces=profiles,
             )
             probe = getattr(manager, "is_session_busy", None)
             if callable(probe):
@@ -9071,13 +9156,22 @@ class WebSocketGateway:
             messages = session.get_messages(limit=1)
             last_message = messages[0].timestamp if messages else session.created_at
             gaps.append(max(0.0, time.time() - last_message))
-        for manager, account in self._channel_session_entries(channel):
+        route_chat_id = chat_id or session_id
+        for manager, account, channel_name in self._channel_session_records(channel):
             probe = getattr(manager, "seconds_since_activity", None)
             if not callable(probe):
                 continue
+            profiles = self._profile_namespaces_for_delivery(
+                channel_name,
+                getattr(manager, "_platform", None),
+                account,
+                str(route_chat_id),
+                thread_id,
+            )
             keys = self._session_activity_keys(
                 manager, session_id,
                 chat_id=chat_id, thread_id=thread_id, account=account,
+                profile_namespaces=profiles,
             )
             for key in keys:
                 gap = probe(key)

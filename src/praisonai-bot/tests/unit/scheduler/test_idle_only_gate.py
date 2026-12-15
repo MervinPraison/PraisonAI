@@ -398,3 +398,48 @@ def test_positional_only_channel_parameter_is_not_passed_as_keyword():
     probe = PositionalOnlyProbe()
     assert is_session_idle(make_job(), probe)
     assert probe.calls == [("live", None), ("live", None)]
+
+
+def test_configured_channel_name_resolves_its_registered_platform_manager():
+    from types import SimpleNamespace
+
+    from praisonai_bot.bots._session import BotSessionManager
+    from praisonai_bot.gateway.server import WebSocketGateway
+    from praisonaiagents.scheduler.due import is_session_idle
+
+    gateway = WebSocketGateway()
+    telegram = BotSessionManager(platform="telegram")
+    gateway._channel_bots["work_chat"] = SimpleNamespace(_session=telegram)
+    telegram._active_runs["live"] = object()
+    job = make_job(
+        delivery=DeliveryTarget(
+            channel="work_chat", channel_id="1", session_id="live"
+        )
+    )
+    assert not is_session_idle(job, gateway)
+
+
+def test_profile_prefixed_activity_is_visible_to_the_probe():
+    from types import SimpleNamespace
+
+    from praisonai_bot.bots._session import BotSessionManager
+    from praisonai_bot.gateway.server import WebSocketGateway
+    from praisonaiagents.gateway import RouteBinding
+    from praisonaiagents.scheduler.due import is_session_idle
+
+    gateway = WebSocketGateway()
+    telegram = BotSessionManager(platform="telegram", session_scope="per_chat")
+    gateway._channel_bots["telegram"] = SimpleNamespace(_session=telegram)
+    gateway._routing_bindings["telegram"] = [
+        RouteBinding(agent="a", channel_id="-100123", profile="tenant-X")
+    ]
+    base = telegram._storage_key(
+        "-100123", account="default", chat_id="-100123", thread_id=""
+    )
+    telegram._active_runs[f"profile:tenant-X:{base}"] = object()
+    job = make_job(
+        delivery=DeliveryTarget(
+            channel="telegram", channel_id="-100123", session_id="-100123"
+        )
+    )
+    assert not is_session_idle(job, gateway)
