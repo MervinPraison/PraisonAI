@@ -1888,6 +1888,8 @@ class BotSessionManager:
         _admission_cm = None
         _admission_active = False
         _deferred_agent_cleanup = False
+        _human_wait_scope = None
+        _human_wait_prev = None
         # Issue #3804: mark this session in-flight for the duration of the turn
         # so the memory-pressure sweep never soft-evicts a cache with a live
         # turn executing against it. Set inside the user_lock below, cleared in
@@ -1908,6 +1910,12 @@ class BotSessionManager:
                 # is configured, so legacy behaviour is preserved exactly.
                 _admission_cm = self._admission_context(user_id)
                 try:
+                    try:
+                        from praisonaiagents.approval.registry import HUMAN_WAIT_SCOPE
+                        _human_wait_scope = HUMAN_WAIT_SCOPE
+                        _human_wait_prev = HUMAN_WAIT_SCOPE.get()
+                    except Exception:  # pragma: no cover - older core
+                        _human_wait_scope = None
                     await _admission_cm.__aenter__()
                     _admission_active = True
                 except AdmissionRejected as _rej:
@@ -2230,6 +2238,16 @@ class BotSessionManager:
                                 )
                                 if deferred_admission is not None:
                                     _admission_active = False
+                                    # The admission generator owns a HUMAN_WAIT_SCOPE
+                                    # token bound in THIS context; its later reset
+                                    # from the background task will fail, so detach
+                                    # the caller's binding now. The slot itself is
+                                    # still released by the background __aexit__.
+                                    if _human_wait_scope is not None:
+                                        try:
+                                            _human_wait_scope.set(_human_wait_prev)
+                                        except Exception:  # pragma: no cover
+                                            pass
                                 deferred_state = (
                                     saved_history,
                                     _restore_tools,
@@ -2240,6 +2258,7 @@ class BotSessionManager:
                                 )
 
                                 async def _finish_deferred_turn():
+                                    d_admission_cm = deferred_state[5]
                                     try:
                                         while not _worker_future.done():
                                             try:
@@ -2254,7 +2273,7 @@ class BotSessionManager:
                                             d_restore_model,
                                             d_controller,
                                             d_storage_key,
-                                            d_admission_cm,
+                                            _d_admission,
                                         ) = deferred_state
                                         agent.chat_history = d_saved_history
                                         if d_restore_tools is not None:
