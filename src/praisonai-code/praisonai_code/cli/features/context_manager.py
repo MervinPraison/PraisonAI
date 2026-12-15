@@ -40,7 +40,7 @@ class ContextManagerHandler:
     
     def __init__(
         self,
-        model: str = "gpt-4o-mini",
+        model: str = "gpt-6-luna",
         session_id: str = "",
         agent_name: str = "Assistant",
         config_file: Optional[str] = None,
@@ -267,7 +267,7 @@ def handle_context_command(
         context_manager = session_state.get("context_manager")
         if context_manager is None:
             context_manager = ContextManagerHandler(
-                model=session_state.get("current_model", "gpt-4o-mini"),
+                model=session_state.get("current_model", "gpt-6-luna"),
                 session_id=session_state.get("session_id", ""),
             )
             session_state["context_manager"] = context_manager

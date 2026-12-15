@@ -1,0 +1,66 @@
+"""PraisonAI Agents adapter (used for PyPI baseline A, source build B, and the wrapper)."""
+import os
+
+BASE_URL = None
+MODEL = "gpt-4o-mini"
+IMPORT = "from praisonaiagents import Agent"
+_m = {}
+
+
+def do_import():
+    from praisonaiagents import Agent, Task, AgentTeam
+    _m.update(Agent=Agent, Task=Task, AgentTeam=AgentTeam)
+
+
+def get_weather(city: str) -> str:
+    """Get the current weather for a city."""
+    return f"Sunny, 21 C in {city}"
+
+
+def _env():
+    os.environ["OPENAI_BASE_URL"] = BASE_URL
+    os.environ.setdefault("OPENAI_API_KEY", "sk-bench")
+
+
+def make_agent(instructions, tools=False):
+    _env()
+    return _m["Agent"](instructions=instructions, model=MODEL, output="silent",
+                       tools=[get_weather] if tools else None)
+
+
+def task(agent, prompt):
+    agent.clear_history()  # independent task: no carried-over history
+    return agent.start(prompt)
+
+
+async def atask(agent, prompt):
+    agent.clear_history()
+    return await agent.achat(prompt)
+
+
+def new_conversation(agent):
+    agent.clear_history()
+    return None
+
+
+def chat(agent, state, prompt):
+    agent.start(prompt)
+    return state
+
+
+def multistep(instructions, prompt):
+    """One agent, three sequential tasks, each receiving the previous output (AgentTeam)."""
+    _env()
+    A, T = _m["Agent"], _m["Task"]
+    ag = A(name="worker", instructions=instructions, model=MODEL, output="silent")
+    ts = [T(description=f"Step {i + 1}: {prompt}", expected_output="text", agent=ag) for i in range(3)]
+    return _m["AgentTeam"](agents=[ag], tasks=ts, process="sequential", output="silent").start()
+
+
+def multiagent(instructions, prompt):
+    """Three agents in a sequential pipeline (AgentTeam)."""
+    _env()
+    A, T = _m["Agent"], _m["Task"]
+    ags = [A(name=f"agent{i}", instructions=instructions, model=MODEL, output="silent") for i in range(3)]
+    ts = [T(description=f"Step {i + 1}: {prompt}", expected_output="text", agent=ags[i]) for i in range(3)]
+    return _m["AgentTeam"](agents=ags, tasks=ts, process="sequential", output="silent").start()

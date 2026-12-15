@@ -561,7 +561,7 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                                 config=self._streaming_config,
                                 platform="discord",
                             )
-                            placeholder_message_id = await streamer.start()
+                            await streamer.start()
                             try:
                                 response = await self._session.chat(
                                     self._agent, user_id, text_to_send,
@@ -575,12 +575,7 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                                     channel_id, str(response),
                                 )
                                 if send_result["cancel"]:
-                                    try:
-                                        await self.delete_message(
-                                            channel_id, placeholder_message_id
-                                        )
-                                    except Exception:
-                                        pass
+                                    await streamer.abort()
                                     return
                                 final_content = send_result["content"]
                                 # Over-cap answers are chunked by the shared
@@ -588,12 +583,7 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                                 await streamer.finalize(final_content)
                                 self.fire_message_sent(channel_id, final_content)
                             except Exception:
-                                try:
-                                    await self.delete_message(
-                                        channel_id, placeholder_message_id
-                                    )
-                                except Exception:
-                                    pass
+                                await streamer.abort()
                                 raise
                             if ack_ctx:
                                 await self._ack.done(

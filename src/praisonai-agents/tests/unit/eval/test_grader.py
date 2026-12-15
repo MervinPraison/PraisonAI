@@ -87,11 +87,12 @@ class TestGradeResult:
 class TestBaseLLMGrader:
     """Tests for BaseLLMGrader."""
     
-    def test_grader_initialization(self):
+    def test_grader_initialization(self, monkeypatch):
         """Test grader initialization with defaults."""
+        monkeypatch.delenv("OPENAI_MODEL_NAME", raising=False)
         grader = BaseLLMGrader()
         
-        assert grader.model == "gpt-4o-mini"
+        assert grader.model == "gpt-6-luna"
         assert grader.temperature == 0.1
         assert grader.max_tokens == 500
     

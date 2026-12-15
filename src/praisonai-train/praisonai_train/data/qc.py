@@ -39,7 +39,6 @@ def score(rows: Iterable[dict], cfg: dict | None = None) -> dict[str, Any]:
         if key in seen:
             drops["exact_dup"] += 1
             continue
-        seen.add(key)
         # Per-row context: expose the generator's ground-truth ``task_type`` (when
         # the row carries one) so task-aware checks can prefer metadata over text
         # detection. Existing checks ignore the extra key.
@@ -52,6 +51,9 @@ def score(rows: Iterable[dict], cfg: dict | None = None) -> dict[str, Any]:
                 break
         if dropped:
             continue
+        # Rejected rows must not reserve a key: a later copy can have task
+        # metadata that makes it pass the row checks.
+        seen.add(key)
         for c in flag_checks:
             if c.triggered(ins, inp, out, rcfg):
                 flags[c.name] += 1
@@ -67,10 +69,13 @@ def score(rows: Iterable[dict], cfg: dict | None = None) -> dict[str, Any]:
 
     lens = [len((fields(r)[2] or "").split()) for r in kept]
     cv = st.pstdev(lens) / max(st.mean(lens), 1) if lens else 0.0
-    toks = [t for r in kept for t in norm(fields(r)[0]).split()]
-    bigrams = list(zip(toks, toks[1:]))
-    distinct2 = len(set(bigrams)) / max(len(bigrams), 1)
-    prefixes = Counter(" ".join(norm(fields(r)[0]).split()[:5]) for r in kept)
+    bigrams: Counter = Counter()
+    prefixes: Counter = Counter()
+    for row in kept:
+        tokens = norm(fields(row)[0]).split()
+        bigrams.update(zip(tokens, tokens[1:]))
+        prefixes[" ".join(tokens[:5])] += 1
+    distinct2 = len(bigrams) / max(sum(bigrams.values()), 1)
     top_prefix = prefixes.most_common(1)[0][1] / max(len(kept), 1) if kept else 0.0
 
     # Translation composition of the clean corpus. Computed with the SAME detector

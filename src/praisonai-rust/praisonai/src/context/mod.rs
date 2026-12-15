@@ -12,7 +12,7 @@
 //! use praisonai::{ContextManager, ContextConfig, OptimizerStrategy};
 //!
 //! let config = ContextConfig::new()
-//!     .model("gpt-4o")
+//!     .model("gpt-6-luna")
 //!     .strategy(OptimizerStrategy::Smart);
 //!
 //! let manager = ContextManager::new(config);
@@ -214,7 +214,7 @@ pub struct ContextConfig {
 }
 
 fn default_model() -> String {
-    "gpt-4o".to_string()
+    "gpt-6-luna".to_string()
 }
 
 fn default_output_reserve_pct() -> f64 {
@@ -224,7 +224,7 @@ fn default_output_reserve_pct() -> f64 {
 impl Default for ContextConfig {
     fn default() -> Self {
         Self {
-            model: "gpt-4o".to_string(),
+            model: "gpt-6-luna".to_string(),
             max_tokens: 0,
             strategy: OptimizerStrategy::Smart,
             monitoring: false,
@@ -276,7 +276,13 @@ impl ContextConfig {
 
 /// Get context limit for a model.
 pub fn get_model_limit(model: &str) -> usize {
-    match model {
+    let bare = model.rsplit('/').next().unwrap_or(model);
+    match bare {
+        // GPT-6 / GPT-5 / GPT-4.1 / o3 / o4 variants
+        m if m.starts_with("gpt-6") => 922_000,
+        m if m.starts_with("gpt-5") => 272_000,
+        m if m.starts_with("gpt-4.1") => 1_047_576,
+        m if m.starts_with("o3") || m.starts_with("o4") => 200_000,
         // GPT-4 variants
         "gpt-4o" | "gpt-4o-2024-05-13" | "gpt-4o-2024-08-06" => 128_000,
         "gpt-4o-mini" | "gpt-4o-mini-2024-07-18" => 128_000,
@@ -302,7 +308,16 @@ pub fn get_model_limit(model: &str) -> usize {
 
 /// Get recommended output reserve for a model.
 pub fn get_output_reserve(model: &str) -> usize {
-    match model {
+    let bare = model.rsplit('/').next().unwrap_or(model);
+    match bare {
+        m if m.starts_with("gpt-6")
+            || m.starts_with("gpt-5")
+            || m.starts_with("gpt-4.1")
+            || m.starts_with("o3")
+            || m.starts_with("o4") =>
+        {
+            32_768
+        }
         "gpt-4o" | "gpt-4o-mini" => 16_384,
         "gpt-4-turbo" => 4_096,
         "gpt-4" => 2_048,
@@ -716,7 +731,7 @@ impl Default for FastContextConfig {
     fn default() -> Self {
         Self {
             workspace_path: None,
-            model: "gpt-4o-mini".to_string(),
+            model: "gpt-6-luna".to_string(),
             max_turns: 4,
             max_parallel: 8,
             timeout: 30.0,
@@ -782,8 +797,14 @@ mod tests {
     #[test]
     fn test_context_config_defaults() {
         let config = ContextConfig::new();
-        assert_eq!(config.model, "gpt-4o");
+        assert_eq!(config.model, "gpt-6-luna");
         assert_eq!(config.strategy, OptimizerStrategy::Smart);
+
+        let deserialized: ContextConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(deserialized.model, "gpt-6-luna");
+
+        let fast_config = FastContextConfig::default();
+        assert_eq!(fast_config.model, "gpt-6-luna");
     }
 
     #[test]
@@ -802,10 +823,22 @@ mod tests {
 
     #[test]
     fn test_model_limits() {
+        assert_eq!(get_model_limit("gpt-6-luna"), 922_000);
+        assert_eq!(get_model_limit("openai/gpt-6-luna"), 922_000);
+        assert_eq!(get_model_limit("gpt-5"), 272_000);
+        assert_eq!(get_model_limit("gpt-4.1-mini"), 1_047_576);
+        assert_eq!(get_model_limit("o3-mini"), 200_000);
+        assert_eq!(get_model_limit("o4-mini"), 200_000);
         assert_eq!(get_model_limit("gpt-4o"), 128_000);
         assert_eq!(get_model_limit("gpt-4"), 8_192);
         assert_eq!(get_model_limit("claude-3-opus"), 200_000);
         assert_eq!(get_model_limit("unknown"), 8_192);
+
+        assert_eq!(get_output_reserve("gpt-6-luna"), 32_768);
+        assert_eq!(get_output_reserve("gpt-5"), 32_768);
+        assert_eq!(get_output_reserve("gpt-4.1"), 32_768);
+        assert_eq!(get_output_reserve("o3-mini"), 32_768);
+        assert_eq!(get_output_reserve("o4-mini"), 32_768);
     }
 
     #[test]

@@ -22,7 +22,7 @@ async fn main() -> anyhow::Result<()> {
     let agent = Agent::new()
         .name("memory-agent")
         .instructions("You are a helpful assistant that remembers our conversation.")
-        .model("gpt-4o-mini")
+        .model("gpt-6-luna")
         .memory_config(memory_config)
         .build()?;
 

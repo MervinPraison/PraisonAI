@@ -66,7 +66,7 @@ async function boot(os, { engineState = 'ready', reason, tail } = {}) {
       w.fetch = async (url) => {
         const u = String(url);
         const body = u.includes('/settings')
-          ? { model: 'gpt-4o-mini', theme: 'system', temperature: 0.7,
+          ? { model: 'gpt-6-luna', theme: 'system', temperature: 0.7,
               approval_mode: 'ask', approval_timeout: 300 }
           : u.includes('/chats') ? { chats: [] }
           : u.includes('/update') ? { current: '0.1.0', checked: false, message: 'x' }

@@ -378,13 +378,14 @@ describe('computeContextBudget (Python reference numbers)', () => {
     });
   });
 
-  // Python: BALANCED_POLICY.compute_context_budget([], model="gpt-4o-mini")
+  // Default model is gpt-6-luna (922000 limit - 32768 output reserve = 889232)
   it('empty history has zero utilization', () => {
     const r = BALANCED_POLICY.computeContextBudget([]);
     expect(r.route).toBe(CompactionRoute.FITS);
     expect(r.currentTokens).toBe(0);
-    expect(r.availableTokens).toBe(111616);
+    expect(r.availableTokens).toBe(889232);
     expect(r.utilization).toBe(0);
+    expect(r.details.model).toBe('gpt-6-luna');
   });
 
   // Python: BALANCED_POLICY.compute_context_budget([user 'a'*410000], model="gpt-4o-mini")

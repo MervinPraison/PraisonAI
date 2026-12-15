@@ -74,25 +74,6 @@ def test_drain_times_out_with_in_flight_turns():
     assert abandoned == 2
 
 
-def test_drain_passes_in_flight_inventory_to_policy(monkeypatch):
-    """Drain hands the policy a categorised WorkInventory (#7013)."""
-    from praisonaiagents.gateway import protocols
-
-    seen = []
-    original = protocols.DrainTimeoutPolicy.should_keep_draining
-
-    def spy(self, **kwargs):
-        seen.append(kwargs.get("in_flight"))
-        return original(self, **kwargs)
-
-    monkeypatch.setattr(protocols.DrainTimeoutPolicy, "should_keep_draining", spy)
-    botos = BotOS(drain_timeout=1)
-    botos._bots = {"fake": _FakeBot(_FakeSession(active_runs={"u1": object()}))}
-    assert asyncio.run(botos.drain(timeout=1)) == 1
-    assert seen and all(isinstance(i, protocols.WorkInventory) for i in seen)
-    assert seen[-1].by_kind == {"agent_run": 1}
-
-
 def test_drain_waits_then_completes_when_turn_finishes():
     botos = BotOS(drain_timeout=5)
     session = _FakeSession(active_runs={"u1": object()})
@@ -209,3 +190,13 @@ def test_drain_timeout_from_constructor_used_by_default():
     botos._bots = {"fake": _FakeBot(_FakeSession(active_runs={"u1": object()}))}
     abandoned = asyncio.run(botos.drain())  # no explicit timeout -> use ctor value
     assert abandoned == 1
+
+
+@pytest.mark.asyncio
+async def test_drain_timeout_distinguishes_scheduled_and_session_work(caplog):
+    botos = BotOS()
+    botos._running_schedules = 1
+    botos._bots = {"fake": _FakeBot(_FakeSession(active_runs={"u1": object()}))}
+
+    assert await botos.drain(timeout=0.01) == 2
+    assert "agent_turns=1, scheduled_runs=1" in caplog.text

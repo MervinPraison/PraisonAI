@@ -334,7 +334,7 @@ class TestAudioAgentProviders:
         """Test Gemini TTS configuration."""
         from praisonaiagents import AudioAgent
         
-        agent = AudioAgent(llm="gemini/gemini-2.5-flash-preview-tts")
+        agent = AudioAgent(llm="gemini/gemini-3.8-flash-tts")
         assert "gemini" in agent.llm
 
 

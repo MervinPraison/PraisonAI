@@ -125,3 +125,52 @@ def test_a_checkpoint_cut_short_mid_save_is_skipped(tmp_path):
     assert tl.last_checkpoint().endswith("checkpoint-250")
     (root / "checkpoint-250" / "state.pt").unlink()
     assert tl.last_checkpoint().endswith("checkpoint-200")
+
+
+@pytest.mark.parametrize("bad_state", ["{", "[]", '{"stages": []}'])
+def test_corrupt_resume_metadata_never_discards_checkpoints(tmp_path, bad_state):
+    cfg = _cfg(tmp_path)
+    timeline = Timeline(str(tmp_path), cfg)
+    checkpoint = tmp_path / "checkpoints" / timeline.fp / "checkpoint-5"
+    checkpoint.mkdir(parents=True)
+    marker = checkpoint / "trainer_state.json"
+    marker.write_text("{}")
+    (tmp_path / "timeline.json").write_text(bad_state)
+
+    with pytest.raises(ValueError, match="timeline.json"):
+        Timeline(str(tmp_path), cfg)
+
+    assert marker.read_text() == "{}"
+    assert (tmp_path / "timeline.json").read_text() == bad_state
+
+
+@pytest.mark.parametrize("marker_name", ["trainer_state.json", "state.pt"])
+def test_missing_resume_metadata_preserves_matching_checkpoints(tmp_path, monkeypatch, marker_name):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    cfg = _cfg(tmp_path)
+    checkpoint = tmp_path / "checkpoints" / fingerprint(cfg) / "checkpoint-5"
+    checkpoint.mkdir(parents=True)
+    marker = checkpoint / marker_name
+    marker.write_bytes(b"checkpoint")
+
+    with pytest.raises(ValueError, match=r"Cannot resume from .*timeline\.json.*preserved"):
+        common.open_timeline(cfg)
+
+    assert marker.read_bytes() == b"checkpoint"
+    assert not (tmp_path / "timeline.json").exists()
+    fresh = common.open_timeline({**cfg, "resume": False})
+    assert fresh.last_checkpoint() is None
+    assert not checkpoint.exists()
+
+
+def test_missing_timeline_with_empty_checkpoint_root_starts_fresh(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    cfg = _cfg(tmp_path)
+    (tmp_path / "checkpoints" / fingerprint(cfg)).mkdir(parents=True)
+
+    timeline = common.open_timeline(cfg)
+
+    assert timeline.last_checkpoint() is None
+    assert timeline.state == {"fingerprint": fingerprint(cfg), "stages": {}}

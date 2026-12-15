@@ -1362,7 +1362,11 @@ class TemplateConfig:
     """
     Configuration for prompt templates.
     
-    Consolidates: system_template, prompt_template, response_template, use_system_prompt
+    The system template replaces the default persona. Other system context,
+    such as rules and memory, is still included when use_system_prompt is true.
+    The prompt template substitutes literal {input} or prefixes the input if
+    that placeholder is absent. The response template adds a format instruction
+    to the model request.
     
     Usage:
         Agent(templates=TemplateConfig(

@@ -41,7 +41,7 @@ class TestGeminiCLIIntegration:
         
         integration = GeminiCLIIntegration()
         assert integration.output_format == "json"
-        assert integration.model == "gemini-2.5-flash-lite"
+        assert integration.model == "gemini-3.5-flash-lite"
 
     def test_default_model_reads_environment(self):
         """Test default model is read from environment when not explicitly set."""

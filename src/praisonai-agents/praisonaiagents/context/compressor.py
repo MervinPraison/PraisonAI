@@ -376,22 +376,20 @@ Provide a concise summary under {max_tokens} tokens that preserves the essential
                 return response.get("content")
             
             else:
+                from ..llm.openai_client import _normalize_chat_params
+
+                _req_params = _normalize_chat_params({
+                    "model": default_auxiliary_model(model),
+                    "messages": [{"role": "user", "content": summary_prompt}],
+                    "max_tokens": max_tokens,
+                    "temperature": 0.3,
+                })
                 # Try common OpenAI-compatible interface - check if async
                 if hasattr(self.llm.chat.completions, 'acreate'):
-                    response = await self.llm.chat.completions.acreate(
-                        model=default_auxiliary_model(model),
-                        messages=[{"role": "user", "content": summary_prompt}],
-                        max_tokens=max_tokens,
-                        temperature=0.3,
-                    )
+                    response = await self.llm.chat.completions.acreate(**_req_params)
                 else:
                     # Fallback to sync create (blocking in async context)
-                    response = self.llm.chat.completions.create(
-                        model=default_auxiliary_model(model),
-                        messages=[{"role": "user", "content": summary_prompt}],
-                        max_tokens=max_tokens,
-                        temperature=0.3,
-                    )
+                    response = self.llm.chat.completions.create(**_req_params)
                 return response.choices[0].message.content
                 
         except Exception as e:

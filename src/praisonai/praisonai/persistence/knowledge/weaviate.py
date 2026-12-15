@@ -7,16 +7,38 @@ Install: pip install weaviate-client
 
 import logging
 import os
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
 
 from .base import KnowledgeStore, KnowledgeDocument
 
 logger = logging.getLogger(__name__)
 
+_DEFAULT_PORT = 8080
+_DEFAULT_GRPC_PORT = 50051
+
+
+def _split_url(url: str) -> Tuple[str, Optional[int], bool]:
+    """Return ``(host, port, secure)`` for a Weaviate URL.
+
+    The URL may omit the scheme (``host:9090``) and may carry a trailing slash or
+    a path, neither of which changes the port.
+    """
+    parts = urlsplit(url if "://" in url else f"//{url}")
+    port = parts.port
+    if port == 0:
+        raise ValueError("Weaviate port must be greater than zero")
+    host = parts.hostname or "localhost"
+    if ":" in host:
+        host = f"[{host}]"
+    return host, port, parts.scheme == "https"
+
 
 class WeaviateKnowledgeStore(KnowledgeStore):
     """
     Weaviate-based knowledge store for vector search.
+
+    Self-hosted instances can override the separate gRPC port with ``grpc_port``.
     
     Example:
         store = WeaviateKnowledgeStore(
@@ -29,6 +51,8 @@ class WeaviateKnowledgeStore(KnowledgeStore):
         url: Optional[str] = None,
         api_key: Optional[str] = None,
         additional_headers: Optional[Dict[str, str]] = None,
+        *,
+        grpc_port: int = _DEFAULT_GRPC_PORT,
     ):
         try:
             import weaviate
@@ -42,13 +66,22 @@ class WeaviateKnowledgeStore(KnowledgeStore):
         api_key = api_key or os.getenv("WEAVIATE_API_KEY")
         
         auth = weaviate.auth.AuthApiKey(api_key) if api_key else None
-        self._client = weaviate.connect_to_custom(
-            http_host=url.replace("http://", "").replace("https://", "").split(":")[0],
-            http_port=int(url.split(":")[-1]) if ":" in url.split("/")[-1] else 8080,
-            http_secure=url.startswith("https"),
-            auth_credentials=auth,
-            additional_headers=additional_headers,
-        )
+        host, port, secure = _split_url(url)
+        if secure and port in (None, 443) and host.endswith(".weaviate.cloud"):
+            self._client = weaviate.connect_to_weaviate_cloud(
+                cluster_url=host, auth_credentials=auth, headers=additional_headers,
+            )
+        else:
+            self._client = weaviate.connect_to_custom(
+                http_host=host,
+                http_port=port if port is not None else _DEFAULT_PORT,
+                http_secure=secure,
+                grpc_host=host,
+                grpc_port=grpc_port,
+                grpc_secure=secure,
+                auth_credentials=auth,
+                headers=additional_headers,
+            )
         logger.info(f"Connected to Weaviate at {url}")
     
     def create_collection(

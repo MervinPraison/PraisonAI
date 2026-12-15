@@ -10,6 +10,7 @@ from praisonaiagents._logging import get_logger
 from typing import Dict, List, Optional, Tuple
 from dataclasses import dataclass
 from enum import IntEnum
+from .model_providers import DEFAULT_MODEL
 
 logger = get_logger(__name__)
 
@@ -48,6 +49,15 @@ class ModelRouter:
     DEFAULT_MODELS = [
         # Lightweight/cheap models for simple tasks
         ModelProfile(
+            name="gpt-6-luna",
+            provider="openai",
+            complexity_range=(TaskComplexity.SIMPLE, TaskComplexity.MODERATE),
+            cost_per_1k_tokens=0.0003,  # Average of $0.0001 input, $0.0005 output ($0.10/$0.50 per 1M)
+            strengths=["speed", "cost-effective", "multimodal", "basic-reasoning"],
+            capabilities=["text", "vision", "function-calling"],
+            context_window=1000000
+        ),
+        ModelProfile(
             name="gpt-4o-mini",
             provider="openai",
             complexity_range=(TaskComplexity.SIMPLE, TaskComplexity.MODERATE),
@@ -57,19 +67,19 @@ class ModelRouter:
             context_window=128000
         ),
         ModelProfile(
-            name="gemini/gemini-1.5-flash",
+            name="gemini/gemini-3.5-flash-lite",
             provider="google",
             complexity_range=(TaskComplexity.SIMPLE, TaskComplexity.MODERATE),
-            cost_per_1k_tokens=0.000125,  # Very cost-effective
+            cost_per_1k_tokens=0.0014,  # Average of $0.0003 input, $0.0025 output ($0.30/$2.50 per 1M)
             strengths=["speed", "cost-effective", "multimodal"],
             capabilities=["text", "vision", "function-calling"],
             context_window=1048576
         ),
         ModelProfile(
-            name="claude-3-haiku-20240307",
+            name="claude-haiku-4-5-20251001",
             provider="anthropic",
             complexity_range=(TaskComplexity.SIMPLE, TaskComplexity.MODERATE),
-            cost_per_1k_tokens=0.0008,  # Average of $0.00025 input, $0.00125 output
+            cost_per_1k_tokens=0.003,  # Average of $0.001 input, $0.005 output ($1/$5 per 1M)
             strengths=["speed", "instruction-following"],
             capabilities=["text", "function-calling"],
             context_window=200000
@@ -86,10 +96,10 @@ class ModelRouter:
             context_window=128000
         ),
         ModelProfile(
-            name="claude-3-5-sonnet-20241022",
+            name="claude-sonnet-5-5",
             provider="anthropic",
             complexity_range=(TaskComplexity.MODERATE, TaskComplexity.VERY_COMPLEX),
-            cost_per_1k_tokens=0.009,  # Average of $0.003 input, $0.015 output
+            cost_per_1k_tokens=0.006,  # Average of $0.002 input, $0.01 output ($2/$10 per 1M)
             strengths=["reasoning", "code-generation", "analysis", "writing"],
             capabilities=["text", "vision", "function-calling"],
             context_window=200000
@@ -97,19 +107,19 @@ class ModelRouter:
         
         # High-end models for complex tasks
         ModelProfile(
-            name="gemini/gemini-1.5-pro",
+            name="gemini/gemini-3.8-flash",
             provider="google",
             complexity_range=(TaskComplexity.COMPLEX, TaskComplexity.VERY_COMPLEX),
-            cost_per_1k_tokens=0.00625,  # Average of $0.00125 input, $0.005 output
+            cost_per_1k_tokens=0.00225,  # Average of $0.00075 input, $0.00375 output ($0.75/$3.75 per 1M)
             strengths=["reasoning", "long-context", "multimodal"],
             capabilities=["text", "vision", "function-calling"],
             context_window=2097152  # 2M context
         ),
         ModelProfile(
-            name="claude-3-opus-20240229",
+            name="claude-opus-5-5",
             provider="anthropic",
             complexity_range=(TaskComplexity.COMPLEX, TaskComplexity.VERY_COMPLEX),
-            cost_per_1k_tokens=0.045,  # Average of $0.015 input, $0.075 output
+            cost_per_1k_tokens=0.012,  # Average of $0.004 input, $0.02 output ($4/$20 per 1M)
             strengths=["deep-reasoning", "complex-analysis", "creative-writing"],
             capabilities=["text", "vision", "function-calling"],
             context_window=200000
@@ -142,7 +152,7 @@ class ModelRouter:
             preferred_providers: List of preferred providers in order
         """
         self.models = models or self.DEFAULT_MODELS
-        self.default_model = default_model or os.getenv('OPENAI_MODEL_NAME', 'gpt-4o-mini')
+        self.default_model = default_model or os.getenv('OPENAI_MODEL_NAME', DEFAULT_MODEL)
         self.cost_threshold = cost_threshold
         self.preferred_providers = preferred_providers or []
         

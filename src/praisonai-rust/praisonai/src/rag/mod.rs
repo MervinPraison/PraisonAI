@@ -406,7 +406,12 @@ impl TokenBudget {
 
 /// Get model context window size.
 pub fn get_model_context_window(model: &str) -> usize {
-    match model {
+    let bare = model.rsplit('/').next().unwrap_or(model);
+    match bare {
+        m if m.starts_with("gpt-6") => 922_000,
+        m if m.starts_with("gpt-5") => 272_000,
+        m if m.starts_with("gpt-4.1") => 1_047_576,
+        m if m.starts_with("o3") || m.starts_with("o4") => 200_000,
         m if m.contains("gpt-4o") => 128000,
         m if m.contains("gpt-4-turbo") => 128000,
         m if m.contains("gpt-4") => 8192,
@@ -485,7 +490,7 @@ impl Default for RAG {
     fn default() -> Self {
         Self {
             config: RAGConfig::default(),
-            model: "gpt-4o-mini".to_string(),
+            model: "gpt-6-luna".to_string(),
             sources: Vec::new(),
         }
     }
@@ -590,7 +595,7 @@ impl RAGBuilder {
     pub fn build(self) -> Result<RAG> {
         Ok(RAG {
             config: self.config,
-            model: self.model.unwrap_or_else(|| "gpt-4o-mini".to_string()),
+            model: self.model.unwrap_or_else(|| "gpt-6-luna".to_string()),
             sources: self.sources,
         })
     }
@@ -715,6 +720,12 @@ mod tests {
 
     #[test]
     fn test_model_context_window() {
+        assert_eq!(get_model_context_window("gpt-6-luna"), 922_000);
+        assert_eq!(get_model_context_window("openai/gpt-6-luna"), 922_000);
+        assert_eq!(get_model_context_window("gpt-5"), 272_000);
+        assert_eq!(get_model_context_window("gpt-4.1"), 1_047_576);
+        assert_eq!(get_model_context_window("o3-mini"), 200_000);
+        assert_eq!(get_model_context_window("o4-mini"), 200_000);
         assert_eq!(get_model_context_window("gpt-4o"), 128000);
         assert_eq!(get_model_context_window("claude-3-opus"), 200000);
         assert_eq!(get_model_context_window("unknown-model"), 8192);
@@ -740,6 +751,13 @@ mod tests {
         assert_eq!(rag.model, "gpt-4o");
         assert_eq!(rag.sources.len(), 1);
         assert_eq!(rag.config.top_k, 10);
+    }
+
+    #[test]
+    fn test_rag_default_model() {
+        assert_eq!(RAG::default().model, "gpt-6-luna");
+        let built = RAG::new().build().unwrap();
+        assert_eq!(built.model, "gpt-6-luna");
     }
 
     #[test]

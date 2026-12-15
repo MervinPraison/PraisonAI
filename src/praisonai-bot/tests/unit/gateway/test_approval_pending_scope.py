@@ -148,3 +148,51 @@ def test_generated_report_requires_approval_scope(monkeypatch, tmp_path):
         await future
 
     asyncio.run(scenario())
+
+
+def test_cli_resolves_parked_request_through_gateway_routes(monkeypatch, tmp_path):
+    from typer.testing import CliRunner
+
+    from praisonai_bot.cli.commands.gateway import app as cli
+
+    monkeypatch.chdir(tmp_path)
+
+    async def scenario():
+        app, manager, _ = await build_app(monkeypatch, tmp_path, ["approvals"])
+        request_id, pending = await manager.register(
+            tool_name="inspect_record", arguments={"record": "report-12"},
+        )
+        loop = asyncio.get_running_loop()
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://gateway") as client:
+            class Connection:
+                def __init__(self, host, port, timeout):
+                    pass
+
+                def request(self, method, path, data, headers):
+                    request = client.request(method, path, content=data, headers=headers)
+                    self.response = asyncio.run_coroutine_threadsafe(request, loop).result(timeout=5)
+
+                def getresponse(self):
+                    return SimpleNamespace(
+                        status=self.response.status_code, read=lambda: self.response.content,
+                    )
+
+                def close(self):
+                    pass
+
+            monkeypatch.setattr("http.client.HTTPConnection", Connection)
+            runner = CliRunner()
+            listing = await asyncio.to_thread(runner.invoke, cli, ["approvals", "list"])
+            assert listing.exit_code == 0, listing.output
+            assert request_id in listing.output and '"record": "report-12"' in listing.output
+
+            decision = await asyncio.to_thread(
+                runner.invoke, cli, ["approvals", "deny", request_id, "--reason", "later"],
+            )
+            assert decision.exit_code == 0, decision.output
+            assert f"Denied {request_id}" in decision.output
+            resolution = await asyncio.wait_for(pending, timeout=1)
+            assert resolution.approved is False and resolution.reason == "later"
+
+    asyncio.run(scenario())

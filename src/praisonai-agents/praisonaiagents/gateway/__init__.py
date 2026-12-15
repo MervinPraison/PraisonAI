@@ -108,7 +108,6 @@ _LAZY_IMPORTS = {
     # Agent-facing live status/health (Issue #3688)
     "GatewayStatusProtocol": ("praisonaiagents.gateway.protocols", "GatewayStatusProtocol"),
     "GatewayStatus": ("praisonaiagents.gateway.protocols", "GatewayStatus"),
-    "WorkInventory": ("praisonaiagents.gateway.protocols", "WorkInventory"),
     # Inbound route binding (Issue #2225)
     "RouteBinding": ("praisonaiagents.gateway.protocols", "RouteBinding"),
     "RouteFacts": ("praisonaiagents.gateway.protocols", "RouteFacts"),
@@ -206,6 +205,7 @@ _LAZY_IMPORTS = {
     "NullGatewayTraceHook": ("praisonaiagents.gateway.protocols", "NullGatewayTraceHook"),
     "NULL_GATEWAY_TRACE_HOOK": ("praisonaiagents.gateway.protocols", "NULL_GATEWAY_TRACE_HOOK"),
     "resolve_trace_hook": ("praisonaiagents.gateway.protocols", "resolve_trace_hook"),
+    "EventBusGatewayTraceHook": ("praisonaiagents.gateway.trace_events", "EventBusGatewayTraceHook"),
     # Gateway self-lifecycle command guardrail (Issue #2753)
     "LifecycleCommandDecision": ("praisonaiagents.gateway.protocols", "LifecycleCommandDecision"),
     "LifecycleCommandPolicyProtocol": ("praisonaiagents.gateway.protocols", "LifecycleCommandPolicyProtocol"),
@@ -483,7 +483,6 @@ __all__ = [
     # Agent-facing live status/health (Issue #3688)
     "GatewayStatusProtocol",
     "GatewayStatus",
-    "WorkInventory",
     # Inbound route binding (Issue #2225)
     "RouteBinding",
     "RouteFacts",
@@ -579,6 +578,7 @@ __all__ = [
     "NullGatewayTraceHook",
     "NULL_GATEWAY_TRACE_HOOK",
     "resolve_trace_hook",
+    "EventBusGatewayTraceHook",
     # Gateway self-lifecycle command guardrail (Issue #2753)
     "LifecycleCommandDecision",
     "LifecycleCommandPolicyProtocol",

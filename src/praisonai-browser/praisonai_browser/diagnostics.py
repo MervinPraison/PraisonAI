@@ -97,11 +97,11 @@ def check_api_keys() -> List[DiagnosticResult]:
     return results
 
 
-def check_api_key_valid(model: str = "gpt-4o-mini") -> DiagnosticResult:
+def check_api_key_valid(model: str = "gpt-6-luna") -> DiagnosticResult:
     """Test if API key for given model is valid by making a minimal call.
     
     Args:
-        model: Model name to test (e.g., "gpt-4o-mini", "gemini/gemini-2.0-flash")
+        model: Model name to test (e.g., "gpt-6-luna", "gemini/gemini-2.0-flash")
     
     Returns:
         DiagnosticResult with validation status
@@ -109,12 +109,21 @@ def check_api_key_valid(model: str = "gpt-4o-mini") -> DiagnosticResult:
     try:
         import litellm
         
+        from ._model_utils import is_gpt6_luna_model, is_reasoning_model
         # Minimal test call
-        response = litellm.completion(
-            model=model,
-            messages=[{"role": "user", "content": "Say 'ok'"}],
-            max_tokens=5,
-        )
+        _kwargs = {
+            "model": model,
+            "messages": [{"role": "user", "content": "Say 'ok'"}],
+        }
+        if is_gpt6_luna_model(model):
+            _kwargs["max_completion_tokens"] = 16
+            _kwargs["reasoning_effort"] = "none"
+            _kwargs["allowed_openai_params"] = ["reasoning_effort"]
+        elif is_reasoning_model(model):
+            _kwargs["max_completion_tokens"] = 16
+        else:
+            _kwargs["max_tokens"] = 5
+        response = litellm.completion(**_kwargs)
         
         return DiagnosticResult(
             name="api_key_valid",
@@ -421,7 +430,7 @@ async def check_extension_loaded(port: int = 9222) -> DiagnosticResult:
 # AGENT / LLM CAPABILITY
 # =============================================================================
 
-async def check_agent_llm(model: str = "gpt-4o-mini") -> DiagnosticResult:
+async def check_agent_llm(model: str = "gpt-6-luna") -> DiagnosticResult:
     """Test agent's LLM capability with a mock observation.
     
     Sends a minimal observation and checks if agent returns valid action.
@@ -501,7 +510,7 @@ def check_vision_capability(model: str) -> DiagnosticResult:
         DiagnosticResult
     """
     # Vision-capable models
-    vision_patterns = ["gpt-4", "gemini", "claude", "vision"]
+    vision_patterns = ["gpt-4", "gpt-5", "gpt-6", "gemini", "claude", "vision"]
     
     model_lower = model.lower()
     is_vision_capable = any(p in model_lower for p in vision_patterns)
@@ -559,7 +568,7 @@ def get_environment_info() -> DiagnosticResult:
 async def run_all_diagnostics(
     bridge_port: int = 8765,
     chrome_port: int = 9222,
-    model: str = "gpt-4o-mini",
+    model: str = "gpt-6-luna",
     skip_llm: bool = False,
 ) -> Dict[str, Any]:
     """Run all diagnostic checks and return summary.

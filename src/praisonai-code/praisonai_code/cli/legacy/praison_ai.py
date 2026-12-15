@@ -2303,7 +2303,7 @@ class PraisonAI:
                     goal=agent_config.get('goal', ''),
                     backstory=agent_config.get('backstory', ''),
                     instructions=agent_config.get('instructions', ''),
-                    llm=agent_config.get('llm', 'gpt-4o-mini'), output="minimal"
+                    llm=agent_config.get('llm', 'gpt-6-luna'), output="minimal"
                 )
                 agents_dict[agent_id] = agent
                 agents_list.append(agent)

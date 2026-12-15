@@ -12,6 +12,7 @@
 import { outputJson, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
 import { ERROR_CODES } from '../output/errors';
+import { FALLBACK_DEFAULT_MODEL } from '../../llm/default-model';
 
 export interface BenchmarkOptions {
   verbose?: boolean;
@@ -441,7 +442,7 @@ async function measureLatency(iterations: number, useReal: boolean): Promise<Ben
       const start = performance.now();
       // Simulate backend resolution
       const { resolveBackend } = await import('../../llm/backend-resolver');
-      await resolveBackend('openai/gpt-4o-mini');
+      await resolveBackend(`openai/${FALLBACK_DEFAULT_MODEL}`);
       const end = performance.now();
       times.push(end - start);
     }

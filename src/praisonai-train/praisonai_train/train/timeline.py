@@ -124,11 +124,24 @@ class Timeline:
     def _read(self) -> Optional[dict]:
         try:
             with open(self.path) as fh:
-                return json.load(fh)
-        except FileNotFoundError:
-            return None
+                state = json.load(fh)
+            if (not isinstance(state, dict) or not isinstance(state.get("fingerprint"), str)
+                    or not isinstance(state.get("stages"), dict)
+                    or any(not isinstance(stage, dict) for stage in state["stages"].values())):
+                raise ValueError("invalid timeline structure")
+            return state
         except (OSError, ValueError) as exc:
-            logger.warning("Unreadable %s (%s): starting a fresh timeline.", self.path, exc)
+            missing = isinstance(exc, FileNotFoundError)
+            if os.path.isdir(self.checkpoint_dir) and (
+                not missing or os.listdir(self.checkpoint_dir)
+            ):
+                raise ValueError(
+                    f"Cannot resume from {self.path}: {exc}. Existing checkpoints "
+                    "were preserved. Restore the timeline or set resume: false "
+                    "to start a fresh run."
+                ) from exc
+            if not missing:
+                logger.warning("Unreadable %s (%s): starting a fresh timeline.", self.path, exc)
             return None
 
     def _write(self) -> None:

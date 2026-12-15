@@ -219,6 +219,25 @@ def test_load_prunes_removed_config_job():
     assert len(store.jobs) == 1
 
 
+def test_failed_update_keeps_declared_schedule_and_prunes_only_removed_jobs(monkeypatch):
+    from praisonai_bot.scheduler import load_schedules_into_store
+
+    store = _FakeStore()
+    load_schedules_into_store({"schedules": {"keep": _spec(), "remove": _spec()}}, store)
+    old = next(job for job in store.jobs.values() if job.name == "keep")
+    old.last_run_at = 1000.0
+
+    def fail_update(job):
+        raise OSError("temporary update failure")
+
+    monkeypatch.setattr(store, "update", fail_update)
+    assert load_schedules_into_store(
+        {"schedules": {"keep": _spec(prompt="New prompt")}}, store
+    ) == 0
+    assert list(store.jobs.values()) == [old]
+    assert old.last_run_at == 1000.0
+
+
 def test_prune_leaves_chat_created_jobs_untouched():
     """Reconciliation only prunes config-owned (cfg-*) jobs (#4913)."""
     from praisonai_bot.scheduler import load_schedules_into_store
@@ -319,3 +338,43 @@ def test_cli_schedule_remove_refuses_to_clobber_broken_config(tmp_path):
     ))
     assert code == 1
     assert config_path.read_text() == "- broken\n"
+
+
+def test_cli_idle_schedule_uses_yaml_contract(tmp_path):
+    from typer.testing import CliRunner
+
+    from praisonai_bot.cli.commands.gateway import app
+    from praisonai_bot.scheduler.config_loader import schedule_job_from_config
+
+    target = tmp_path / "gateway.yaml"
+    args = [
+        "schedule", "add", "digest", "--every", "10s", "--agent", "test",
+        "--prompt", "news", "--config", str(target), "--idle-only",
+    ]
+    runner = CliRunner()
+    result = runner.invoke(app, args)
+    assert result.exit_code != 0
+    assert not target.exists()
+    result = runner.invoke(app, args + [
+        "--channel", "telegram", "--channel-id", "42", "--session-id", "live",
+        "--session-target", "main", "--idle-threshold", "120",
+    ])
+    assert result.exit_code == 0, (result.output, result.exception)
+    spec = yaml.safe_load(target.read_text())["schedules"]["digest"]
+    job = schedule_job_from_config("digest", spec)
+    assert (job.idle_only, job.idle_threshold_seconds) == (True, 120)
+    assert (job.session_target, job.delivery.session_id) == ("main", "live")
+
+
+def test_idle_schedule_retains_legacy_numeric_interval_and_channel():
+    from praisonai_bot.scheduler.config_loader import schedule_job_from_config
+
+    job = schedule_job_from_config("digest", {
+        "every": 3600,
+        "idle_only": True,
+        "session_target": "main",
+        "deliver": {"channel": "telegram", "channel_id": 42, "session_id": "live"},
+    })
+    assert job.schedule.every_seconds == 3600
+    assert job.delivery.channel_id == "42"
+    assert job.idle_only and job.session_target == "main"

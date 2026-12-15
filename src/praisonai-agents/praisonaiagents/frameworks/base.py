@@ -45,7 +45,7 @@ class BaseFrameworkAdapter:
     # lack of a native async path. Overridable per subclass / instance.
     _THREAD_OFFLOAD_MAX_WORKERS: int = 4
 
-    DEFAULT_MODEL = "openai/gpt-4o-mini"
+    DEFAULT_MODEL = "openai/gpt-6-luna"
 
     def __init__(self) -> None:
         self._thread_pool: Optional[ThreadPoolExecutor] = None

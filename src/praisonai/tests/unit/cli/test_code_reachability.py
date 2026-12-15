@@ -25,7 +25,7 @@ def _tui():
 
 def _long_history(n=120):
     return [
-        {"role": "user" if i % 2 == 0 else "assistant", "content": "x " * 4000}
+        {"role": "user" if i % 2 == 0 else "assistant", "content": "x " * 20000}
         for i in range(n)
     ]
 
