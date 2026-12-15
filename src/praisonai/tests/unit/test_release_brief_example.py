@@ -1,4 +1,4 @@
-"""Offline check of examples/release_brief through Python, the YAML loader and its CLI."""
+"""Offline check of examples/cookbooks/release_brief through Python, the YAML loader and its CLI."""
 
 import importlib.util
 import json
@@ -12,19 +12,24 @@ import pytest
 
 pytest.importorskip("praisonaiagents")
 
-EXAMPLE_DIR = Path(__file__).resolve().parents[4] / "examples" / "release_brief"
+EXAMPLE_DIR = Path(__file__).resolve().parents[4] / "examples" / "cookbooks" / "release_brief"
 if not EXAMPLE_DIR.is_dir():
-    pytest.skip("examples/release_brief is not in this checkout", allow_module_level=True)
+    pytest.skip("examples/cookbooks/release_brief is not in this checkout", allow_module_level=True)
 
 
 @pytest.fixture
 def example(project, monkeypatch):
     name = "release_brief_example"
-    spec = importlib.util.spec_from_file_location(name, project / "release_brief.py")
+    spec = importlib.util.spec_from_file_location(
+        name, project / "release_brief.py", submodule_search_locations=[str(project)],
+    )
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, name, module)
     spec.loader.exec_module(module)
-    return module
+    try:
+        yield module
+    finally:
+        sys.modules.pop(f"{name}.tools", None)
 
 
 @pytest.fixture
@@ -119,10 +124,9 @@ def test_praisonai_run_uses_release_brief_yaml(example, project, monkeypatch):
     from praisonaiagents import Agent
     from praisonaiagents.model_harness import no_model_requests
     from praisonai_code.cli.commands.run import app
-    from praisonai_code.tool_resolver import ToolResolver, scoped_resolver
-    from praisonai.tool_registry import ToolRegistry
 
     monkeypatch.chdir(project)
+    monkeypatch.setenv("PRAISONAI_ALLOW_LOCAL_TOOLS", "true")
     monkeypatch.setenv("PRAISONAI_DISABLE_SKILL_TOOLS", "1")
     model = example.offline_model()
     initialize = Agent.__init__
@@ -134,10 +138,7 @@ def test_praisonai_run_uses_release_brief_yaml(example, project, monkeypatch):
         initialize(self, *args, **kwargs)
 
     monkeypatch.setattr(Agent, "__init__", use_scripted_model)
-    registry = ToolRegistry()
-    registry.register_function("read_project_source", example.make_source_reader(project))
-
-    with scoped_resolver(ToolResolver(registry=registry)), no_model_requests():
+    with no_model_requests():
         result = CliRunner().invoke(app, ["--no-save", "--no-checkpoint", "--output", "json", "agents.yaml"])
 
     assert result.exit_code == 0, (result.output, result.exception)
@@ -176,7 +177,7 @@ def test_concurrent_agents_keep_project_reads_separate(example, project, tmp_pat
     agents = []
     for index, (directory, model) in enumerate(zip(projects, models)):
         (directory / "AGENTS.md").write_text(f"Project rules marker {index}", encoding="utf-8")
-        skill = directory / example.TEMPLATE
+        skill = directory / "skills" / "release-brief" / "SKILL.md"
         skill.write_text(skill.read_text(encoding="utf-8").replace(
             "Write a release brief from", f"Project playbook marker {index}. Write a release brief from",
         ), encoding="utf-8")

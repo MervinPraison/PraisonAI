@@ -2,7 +2,7 @@
 
 First command (offline: no API key, no network):
 
-    python examples/release_brief/release_brief.py
+    python examples/cookbooks/release_brief/release_brief.py
 
 The agent reads ``sources/`` through a read-only tool that is scoped to that folder,
 follows the ``release-brief`` skill and returns a JSON brief. A deterministic checker
@@ -18,44 +18,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List
 
+if __package__:
+    from .tools import _make_source_reader as make_source_reader
+else:
+    from tools import _make_source_reader as make_source_reader
+
 HERE = Path(__file__).resolve().parent
 LIVE_MODEL = "openai/gpt-4o-mini"  # the model agents.yaml names
 REQUEST = "Write a release brief. Use the release-brief skill and read the current project sources."
-TEMPLATE = "skills/release-brief/SKILL.md"
-
-
-def make_source_reader(project):
-    """Return a read-only tool for the two source files and the playbook."""
-    from praisonaiagents.tools.path_safety import resolve_inside
-
-    root = Path(project).resolve()
-    files = {
-        "inventory.json": Path("sources/inventory.json"),
-        "strategy.json": Path("sources/strategy.json"),
-        "release-brief": Path(TEMPLATE),
-    }
-
-    def read_project_source(name: str) -> str:
-        """Read the project's inventory, strategy or release-brief playbook.
-
-        Args:
-            name: "inventory.json", "strategy.json", or "release-brief" for the skill.
-        """
-        if name not in files:
-            return json.dumps({"source": name, "error": "Unknown release-brief source"})
-        try:
-            relative = files[name]
-            directory = resolve_inside(root, str(relative.parent))
-            text = Path(resolve_inside(directory, relative.name)).read_text(encoding="utf-8")
-        except (ValueError, OSError):
-            return json.dumps({"source": name, "error": "Release-brief source is unavailable"})
-        try:
-            data = json.loads(text)
-        except ValueError:
-            data = text
-        return json.dumps({"source": name, "data": data})
-
-    return read_project_source
 
 
 # ---- offline model: reads the tool results it was given, nothing else ----
@@ -98,7 +68,7 @@ def _write_brief(request) -> str:
 
 
 def job_script() -> list:
-    """Scripted turns for one brief: read both sources, then answer."""
+    """Scripted turns for one brief: read the playbook and sources, then answer."""
     from praisonaiagents.model_harness import ScriptedModel
 
     return [
