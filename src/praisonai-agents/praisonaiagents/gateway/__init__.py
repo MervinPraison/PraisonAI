@@ -32,6 +32,7 @@ _LAZY_IMPORTS = {
     # Multi-observer session sharing (Issue #5192)
     "SessionVisibility": ("praisonaiagents.gateway.protocols", "SessionVisibility"),
     "SessionSharingRole": ("praisonaiagents.gateway.protocols", "SessionSharingRole"),
+    "SessionDestinationProtocol": ("praisonaiagents.gateway.protocols", "SessionDestinationProtocol"),
     "SessionObserverProtocol": ("praisonaiagents.gateway.protocols", "SessionObserverProtocol"),
     # Session-projection reducer (Issue #5324)
     "SessionProjection": ("praisonaiagents.gateway.session_projection", "SessionProjection"),
@@ -413,6 +414,7 @@ __all__ = [
     # Multi-observer session sharing (Issue #5192)
     "SessionVisibility",
     "SessionSharingRole",
+    "SessionDestinationProtocol",
     "SessionObserverProtocol",
     # Session-projection reducer (Issue #5324)
     "SessionProjection",

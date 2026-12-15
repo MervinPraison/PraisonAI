@@ -66,6 +66,7 @@ def test_codex_resume_order():
     session = CliSessionBinding(session_id="sess-1", is_resume=True)
     cmd = backend._build_command("do it", session=session)
     exec_idx = cmd.index("exec")
+    assert cmd.index("-C") < exec_idx  # resume rejects exec-local -C
     assert cmd[exec_idx + 1] == "resume"
     assert cmd[exec_idx + 2] == "sess-1"
     # exec's own flags come after the resume subcommand

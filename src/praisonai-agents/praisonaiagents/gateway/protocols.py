@@ -8324,3 +8324,26 @@ class StopResult:
 RemoteMediaResolverProtocol = RemoteMediaResolver
 RelayTransportProtocol = RelayTransport
 GatewayTraceHookProtocol = GatewayTraceHook
+
+
+@runtime_checkable
+class SessionDestinationProtocol(Protocol):
+    """An existing session supporting asynchronous submission and receipt lookup."""
+
+    @property
+    def provider(self) -> str: ...
+
+    @property
+    def session_id(self) -> str: ...
+
+    async def ready(self) -> bool:
+        """Only true for an attached, idle session."""
+        ...
+
+    async def submit(self, prompt: str) -> str:
+        """Return the remote turn ID as soon as accepted."""
+        ...
+
+    async def outcome(self, turn_id: str) -> Literal["completed", "failed", "inProgress", "unknown"]:
+        """Look up a previous turn without starting another."""
+        ...
