@@ -310,3 +310,51 @@ async def test_guardrail_exhaustion_preserves_async_dependent_policy(dependent_a
     assert first.status == "failed"
     assert "answer" not in team.variables
     assert second.status == ("completed" if on_error == "continue" else "failed")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["start", "astart"])
+@pytest.mark.parametrize("initial", [{}, {"answer": "caller default"}])
+async def test_fresh_run_clears_task_output_but_keeps_caller_variables(entry, initial):
+    model = ScriptedModel([
+        "first accepted", "batch rejection one", "batch rejection two",
+        "next run rejection one", "next run rejection two",
+    ])
+    agent = Agent(instructions="Give an answer", llm=model, output="silent")
+    producer = Task(
+        name="producer", description="Give an answer", agent=agent, max_retries=2,
+        async_execution=entry == "astart", output_variable="answer",
+        guardrail=lambda output: (True, output) if output.raw.startswith("first") else (False, "Rejected"),
+    )
+    observed = []
+
+    def read(context):
+        observed.append((context.variables.get("answer"), context.variables["kept"]))
+        return "read"
+
+    consumer = Task(
+        name="consumer", description="Read the answer", handler=read,
+        context=[producer], on_error="continue",
+    )
+    team = AgentTeam(agents=[agent], tasks=[producer, consumer], output="silent",
+                     variables={"kept": "caller input", **initial})
+    if entry == "astart":
+        await team.astart()
+        await team.astart_for_each([{"kept": "batch input"}])
+    else:
+        team.start()
+        team.start_for_each([{"kept": "batch input"}])
+    assert team.variables["answer"] == "first accepted"
+
+    if entry == "astart":
+        await team.astart()
+    else:
+        team.start()
+
+    assert producer.status == "failed"
+    assert team.variables == {"kept": "caller input", **initial}
+    assert observed == [
+        ("first accepted", "caller input"),
+        (initial.get("answer"), "batch input"),
+        (initial.get("answer"), "caller input"),
+    ]

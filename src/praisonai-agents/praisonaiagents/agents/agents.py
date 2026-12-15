@@ -266,13 +266,24 @@ def _task_has_custom_handler(task):
     )
 
 
+_MISSING_TASK_VARIABLE = object()
+
+
 def _publish_task_variable(team, task, output):
     """Expose the task result to dependent tasks and their conditions."""
     name = getattr(task, "output_variable", None)
-    if name:
-        if getattr(team, "variables", None) is None:
-            team.variables = {}
-        team.variables[name] = output.raw
+    if not name:
+        return
+    if getattr(team, "variables", None) is None:
+        team.variables = {}
+    active = getattr(team, "_task_variable_publications", None)
+    if active is None or active[0] is not team.variables:
+        active = team._task_variable_publications = (team.variables, {})
+    publications = active[1]
+    current = team.variables.get(name, _MISSING_TASK_VARIABLE)
+    previous, published = publications.get(name, (current, current))
+    publications[name] = (previous if current is published else current, output.raw)
+    team.variables[name] = output.raw
 
 
 def _reparse_structured_output(agents_instance, task, task_id, task_output, raw_text):
@@ -349,11 +360,7 @@ def _finalize_task_handler_result(agents_instance, task, result):
     )
     task.result = task_output
 
-    output_variable = getattr(task, 'output_variable', None)
-    if output_variable:
-        if getattr(agents_instance, 'variables', None) is None:
-            agents_instance.variables = {}
-        agents_instance.variables[output_variable] = raw
+    _publish_task_variable(agents_instance, task, task_output)
 
     task.status = "completed"
     return TaskResult(task_output=task_output, success=True)
@@ -3103,12 +3110,25 @@ class AgentTeam(SpawnAnnounceProtocol):
         Clearing ``variables`` lets the current item's global ``variables``
         re-propagate (see ``_run_task_start_hook``).
         """
+        self._task_variable_publications = None
         for task in self.tasks.values():
             task.status = "not started"
             task.result = None
             if hasattr(task, "retry_count"):
                 task.retry_count = 0
             task.variables = {}
+
+    def _restore_variable_inputs(self, variables):
+        """Remove the previous run's publications, keeping caller inputs and edits."""
+        active = getattr(self, "_task_variable_publications", None)
+        if active is None or active[0] is not self.variables:
+            return
+        for name, (previous, published) in active[1].items():
+            if variables.get(name, _MISSING_TASK_VARIABLE) is published:
+                if previous is _MISSING_TASK_VARIABLE:
+                    variables.pop(name)
+                else:
+                    variables[name] = previous
 
     def _reset_if_previous_run_finished(self):
         """Make a repeated ``start()``/``astart()`` a fresh run.
@@ -3123,6 +3143,8 @@ class AgentTeam(SpawnAnnounceProtocol):
         """
         injected = getattr(self, "_injected_content", [])
         if getattr(self, "_previous_run_finished", False):
+            self._restore_variable_inputs(self.variables)
+            self._task_variable_publications = None
             propagated = getattr(self, "_propagated_variables", {})
             for task_id, task in self.tasks.items():
                 task.status = "not started"
@@ -3233,6 +3255,9 @@ class AgentTeam(SpawnAnnounceProtocol):
         # guard on this same thread (see _guard_execution) rather than deadlocking.
         with self._guard_execution():
             saved_variables = self.variables
+            saved_publications = getattr(self, "_task_variable_publications", None)
+            base_variables = dict(saved_variables)
+            self._restore_variable_inputs(base_variables)
             task_snapshot = self._snapshot_task_state()
             items = []
             try:
@@ -3241,7 +3266,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                               "output": None, "error": None}
                     try:
                         item_vars = self._validate_batch_input(item_input, index)
-                        self.variables = {**saved_variables, **item_vars}
+                        self.variables = {**base_variables, **item_vars}
                         self._reset_task_state_for_item()
                         result["output"] = self.start(output=output, **kwargs)
                         result["success"] = True
@@ -3252,6 +3277,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                     items.append(result)
             finally:
                 self.variables = saved_variables
+                self._task_variable_publications = saved_publications
                 self._restore_task_state(task_snapshot)
 
         return self._build_batch_result(batch_id, items)
@@ -3280,6 +3306,9 @@ class AgentTeam(SpawnAnnounceProtocol):
         # the per-item astart() re-enters the guard on the same thread ident.
         with self._guard_execution():
             saved_variables = self.variables
+            saved_publications = getattr(self, "_task_variable_publications", None)
+            base_variables = dict(saved_variables)
+            self._restore_variable_inputs(base_variables)
             task_snapshot = self._snapshot_task_state()
             items = []
             try:
@@ -3288,7 +3317,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                               "output": None, "error": None}
                     try:
                         item_vars = self._validate_batch_input(item_input, index)
-                        self.variables = {**saved_variables, **item_vars}
+                        self.variables = {**base_variables, **item_vars}
                         self._reset_task_state_for_item()
                         result["output"] = await self.astart(**kwargs)
                         result["success"] = True
@@ -3299,6 +3328,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                     items.append(result)
             finally:
                 self.variables = saved_variables
+                self._task_variable_publications = saved_publications
                 self._restore_task_state(task_snapshot)
 
         return self._build_batch_result(batch_id, items)
