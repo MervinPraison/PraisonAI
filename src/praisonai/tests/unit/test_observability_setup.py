@@ -266,6 +266,56 @@ def test_permanent_install_inside_record_is_invalidated_after_scope(monkeypatch,
     assert not get_context_emitter().enabled
 
 
+def test_out_of_order_finalize_keeps_langfuse_emitter_for_other_run(monkeypatch):
+    monkeypatch.setenv("PRAISONAI_OBSERVE", "langfuse")
+    _install_fake_langfuse_sink(monkeypatch)
+    from praisonaiagents.trace.context_events import get_context_emitter
+
+    token = hooks._run_stack.set(None)
+    try:
+        run_a = hooks.init_observability("a")
+        emitter = get_context_emitter()
+        assert emitter is langfuse_obs.get_context_emitter()
+        assert emitter.enabled
+
+        run_b = hooks.init_observability("b")
+        assert get_context_emitter() is emitter
+
+        # Explicit finalize supports out-of-order teardown: A finishing first
+        # must not remove the emitter still used by B.
+        hooks.finalize_observability("a", run=run_a)
+        assert get_context_emitter() is emitter
+        assert get_context_emitter().enabled
+
+        hooks.finalize_observability("b", run=run_b)
+        assert not get_context_emitter().enabled
+    finally:
+        hooks._run_stack.reset(token)
+
+
+def test_nested_permanent_install_preserves_outer_langfuse_marker(monkeypatch, tmp_path):
+    monkeypatch.setenv("PRAISONAI_OBSERVE", "langfuse")
+    monkeypatch.setenv("PRAISONAI_TRACES_DIR", str(tmp_path))
+    _install_fake_langfuse_sink(monkeypatch)
+    from praisonai.replay import record
+    from praisonaiagents.trace.context_events import get_context_emitter
+
+    activation = langfuse_obs.activate_context_emitter()
+    assert get_context_emitter() is langfuse_obs.get_context_emitter()
+    langfuse_obs.install_context_emitter()  # permanent on the Langfuse emitter
+
+    with record(run_id="run-nested-permanent") as rec:
+        langfuse_obs.install_context_emitter()  # permanent on recorder emitter
+        assert get_context_emitter() is rec.emitter
+
+    # record() restored the Langfuse emitter; its permanent marker must have
+    # survived the nested permanent installation on the recorder emitter.
+    assert get_context_emitter() is langfuse_obs.get_context_emitter()
+    activation.restore()
+    assert get_context_emitter() is langfuse_obs.get_context_emitter()
+    assert get_context_emitter().enabled
+
+
 def test_successive_record_permanent_installs_release_previous_emitter(monkeypatch, tmp_path):
     import gc
     import weakref

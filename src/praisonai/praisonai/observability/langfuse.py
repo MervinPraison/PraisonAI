@@ -346,8 +346,11 @@ _context_bridge: Optional[Any] = None
 _active_run_key_var: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
     "praisonai_langfuse_run_key", default=None
 )
-_permanent_install_var: contextvars.ContextVar[Optional["_PermanentInstall"]] = contextvars.ContextVar(
-    "praisonai_langfuse_permanent", default=None
+_permanent_install_var: contextvars.ContextVar[tuple["_PermanentInstall", ...]] = contextvars.ContextVar(
+    "praisonai_langfuse_permanent", default=()
+)
+_shared_install_var: contextvars.ContextVar[Optional["_SharedLangfuseInstall"]] = contextvars.ContextVar(
+    "praisonai_langfuse_shared_install", default=None
 )
 _fanout_attachments: Dict[int, Any] = {}
 
@@ -446,20 +449,93 @@ class _PermanentInstall:
         return self._emitter_ref()
 
 
+class _SharedLangfuseInstall:
+    """Context-local holder for the cached Langfuse emitter's reset token.
+
+    Multiple overlapping activations in the same context may share the cached
+    emitter; the token is reset only when the last activation releases it, so
+    out-of-order explicit finalization does not disable an emitter still used
+    by another run.
+    """
+
+    __slots__ = ("emitter", "token", "reset_emitter", "active_ids")
+
+    def __init__(self, emitter: Any, token: Any, reset_emitter: Any, active_ids: frozenset) -> None:
+        self.emitter = emitter
+        self.token = token
+        self.reset_emitter = reset_emitter
+        self.active_ids = active_ids
+
+
+def _find_permanent_install(emitter: Any) -> Optional["_PermanentInstall"]:
+    if emitter is None:
+        return None
+    for permanent in _permanent_install_var.get():
+        if permanent.emitter is emitter:
+            return permanent
+    return None
+
+
+def _set_permanent_install(marker: "_PermanentInstall") -> None:
+    """Record a permanent marker without dropping markers for other emitters."""
+    existing = _permanent_install_var.get()
+    kept = tuple(
+        permanent
+        for permanent in existing
+        if permanent.emitter is not None and permanent.emitter is not marker.emitter
+    )
+    _permanent_install_var.set(kept + (marker,))
+
+
 def _cleanup_stale_permanent_install() -> None:
-    """Release a permanent install whose target emitter has been collected."""
-    permanent = _permanent_install_var.get()
-    if permanent is None or permanent.emitter is not None:
+    """Release permanent installs whose target emitter has been collected."""
+    installs = _permanent_install_var.get()
+    if not installs:
         return
-    if permanent.attachment is not None:
-        _release_fanout_attachment(permanent.attachment)
-    _permanent_install_var.set(None)
+    live = []
+    dead = []
+    for permanent in installs:
+        if permanent.emitter is None:
+            dead.append(permanent)
+        else:
+            live.append(permanent)
+    if not dead:
+        return
+    for permanent in dead:
+        if permanent.attachment is not None:
+            _release_fanout_attachment(permanent.attachment)
+    _permanent_install_var.set(tuple(live))
 
 
 def _purge_dead_fanout_attachments_locked() -> None:
     """Remove attachment tracking for emitters that no longer exist."""
     for key in [key for key, att in _fanout_attachments.items() if att.emitter is None]:
         _fanout_attachments.pop(key, None)
+
+
+def _release_shared_install(install_id: str, emitter: Any, reset_emitter: Any) -> None:
+    token = None
+    reset = reset_emitter
+    with _observability_lock:
+        install = _shared_install_var.get()
+        if install is not None and install.emitter is emitter:
+            remaining = install.active_ids - {install_id}
+            if remaining:
+                _shared_install_var.set(
+                    _SharedLangfuseInstall(install.emitter, install.token, install.reset_emitter, remaining)
+                )
+                return
+            _shared_install_var.set(None)
+            token = install.token
+            reset = install.reset_emitter or reset_emitter
+    if token is None:
+        return
+    if _find_permanent_install(emitter) is not None:
+        return
+    try:
+        reset(token)
+    except (LookupError, ValueError):
+        logger.debug("Context emitter token belongs to another context", exc_info=True)
 
 
 class ContextEmitterActivation:
@@ -476,6 +552,7 @@ class ContextEmitterActivation:
         "_token",
         "_attachment",
         "_reset_emitter",
+        "_shared_install_id",
         "_run_key_token",
         "_reset_run_key",
     )
@@ -487,6 +564,7 @@ class ContextEmitterActivation:
         token: Any = None,
         attachment: Any = None,
         reset_emitter: Any = None,
+        shared_install_id: Any = None,
         run_key_token: Any = None,
         reset_run_key: Any = None,
     ) -> None:
@@ -494,6 +572,7 @@ class ContextEmitterActivation:
         self._token = token
         self._attachment = attachment
         self._reset_emitter = reset_emitter
+        self._shared_install_id = shared_install_id
         self._run_key_token = run_key_token
         self._reset_run_key = reset_run_key
 
@@ -504,14 +583,16 @@ class ContextEmitterActivation:
         if self._token is not None:
             # A permanent Langfuse installation for THIS emitter must survive
             # teardown of an earlier temporary activation that installed it.
-            permanent = _permanent_install_var.get()
-            if not (permanent is not None and permanent.emitter is self.emitter):
+            if _find_permanent_install(self.emitter) is None:
                 try:
                     self._reset_emitter(self._token)
                 except (LookupError, ValueError):
                     # Finalized from a different context than the one that installed it.
                     logger.debug("Context emitter token belongs to another context", exc_info=True)
             self._token = None
+        if self._shared_install_id is not None:
+            _release_shared_install(self._shared_install_id, self.emitter, self._reset_emitter)
+            self._shared_install_id = None
         if self._run_key_token is not None:
             try:
                 self._reset_run_key(self._run_key_token)
@@ -651,22 +732,50 @@ def _activate_context_emitter(*, run_scoped: bool) -> Optional[ContextEmitterAct
         # invalidates the marker on the next activation.
         permanent_marker = _PermanentInstall(current if current is not None else langfuse_emitter)
 
+    shared_install_id = None
     if current is langfuse_emitter:
         if permanent_marker is not None:
-            _permanent_install_var.set(permanent_marker)
-        return _make_activation(langfuse_emitter)
+            _set_permanent_install(permanent_marker)
+        if run_scoped:
+            install_id = uuid.uuid4().hex
+            with _observability_lock:
+                install = _shared_install_var.get()
+                if install is not None and install.emitter is langfuse_emitter:
+                    _shared_install_var.set(
+                        _SharedLangfuseInstall(
+                            install.emitter,
+                            install.token,
+                            install.reset_emitter,
+                            install.active_ids | {install_id},
+                        )
+                    )
+                    shared_install_id = install_id
+        return _make_activation(
+            langfuse_emitter,
+            shared_install_id=shared_install_id,
+            reset_emitter=reset_context_emitter if shared_install_id else None,
+        )
 
     if current is None or not getattr(current, "enabled", False):
         if run_scoped:
             token = set_context_emitter(langfuse_emitter)
+            install_id = uuid.uuid4().hex
+            _shared_install_var.set(
+                _SharedLangfuseInstall(
+                    langfuse_emitter,
+                    token,
+                    reset_context_emitter,
+                    frozenset({install_id}),
+                )
+            )
             return _make_activation(
                 langfuse_emitter,
-                token=token,
                 reset_emitter=reset_context_emitter,
+                shared_install_id=install_id,
             )
         # Permanent installation: install without a restorable token.
         set_context_emitter(langfuse_emitter)
-        _permanent_install_var.set(_PermanentInstall(langfuse_emitter))
+        _set_permanent_install(_PermanentInstall(langfuse_emitter))
         return _make_activation(langfuse_emitter)
 
     # Another active emitter owns this context (e.g. replay recorder). Keep its
@@ -677,6 +786,7 @@ def _activate_context_emitter(*, run_scoped: bool) -> Optional[ContextEmitterAct
         # installation/tracking so two threads sharing one emitter cannot
         # install competing fanouts from stale sink snapshots.
         previous_sink = getattr(current, "_sink", None)
+        chosen_attachment = None
         if previous_sink is not None:
             tracked = _fanout_attachments.get(id(current))
             tracked_valid = (
@@ -684,7 +794,6 @@ def _activate_context_emitter(*, run_scoped: bool) -> Optional[ContextEmitterAct
                 and tracked.emitter is current
                 and _contains_sink(previous_sink, tracked.fanout)
             )
-            chosen_attachment = None
             if not _contains_sink(previous_sink, bridge):
                 fanout = _ContextSinkFanout(previous_sink, bridge)
                 _swap_emitter_sink(current, fanout)
@@ -708,9 +817,9 @@ def _activate_context_emitter(*, run_scoped: bool) -> Optional[ContextEmitterAct
                     chosen_attachment = tracked
                 else:
                     chosen_attachment = tracked
-            if permanent_marker is not None:
-                permanent_marker.attachment = chosen_attachment
-                _permanent_install_var.set(permanent_marker)
+        if permanent_marker is not None:
+            permanent_marker.attachment = chosen_attachment
+            _set_permanent_install(permanent_marker)
     return _make_activation(current, attachment=attachment)
 
 
@@ -759,7 +868,8 @@ def reset_langfuse_observability_for_tests() -> None:
         _context_bridge = None
         _fanout_attachments.clear()
     _active_run_key_var.set(None)
-    _permanent_install_var.set(None)
+    _permanent_install_var.set(())
+    _shared_install_var.set(None)
 
 
 class _ContextToActionBridge:
