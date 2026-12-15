@@ -128,7 +128,7 @@ def build_app(config_path: str) -> Any:
 
     try:
         room = load_team(config_path)
-    except (OSError, ValueError, TypeError, KeyError, yaml.YAMLError) as exc:
+    except (ImportError, OSError, ValueError, TypeError, KeyError, yaml.YAMLError) as exc:
         # Missing file, bad YAML or config, no rooms:: one line, no traceback.
         raise SystemExit(f"Cannot open the team chat from {config_path}: {exc}") from None
     members = ", ".join(display_name(m) for m in room.config.roster)
