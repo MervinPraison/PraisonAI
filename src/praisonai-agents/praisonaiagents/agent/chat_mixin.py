@@ -960,7 +960,7 @@ class ChatMixin:
             system_prompt += f"\n\n## Recalled memories\n{memory_prefetch_context}"
         
         # Add skills prompt if skills are configured
-        if self._skills or self._skills_dirs:
+        if self._skills or self._skills_dirs or getattr(self, "_skills_auto_discover", False):
             skills_prompt = self.get_skills_prompt()
             if skills_prompt:
                 system_prompt += f"\n\n## Available Skills\n{skills_prompt}"
@@ -5438,6 +5438,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         """Sync counterpart of ``_aprepare_before_agent_prompt``."""
         from ..hooks import HookEvent
 
+        # Load skills before tools are snapshotted for this turn.
+        if getattr(self, "_skills_pending", None) and self._skills_pending():
+            self._ensure_skills_ready()
         if not self._hook_runner.registry.has_hooks(HookEvent.BEFORE_AGENT):
             return True, prompt
         results = self._hook_runner.execute_sync(
@@ -5448,6 +5451,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
     async def _aprepare_before_agent_prompt(self, prompt, tools=None):
         from ..hooks import HookEvent
 
+        # Load skills (disk discovery) off-loop before tools are snapshotted.
+        if getattr(self, "_skills_pending", None) and self._skills_pending():
+            await asyncio.to_thread(self._ensure_skills_ready)
         if not self._hook_runner.registry.has_hooks(HookEvent.BEFORE_AGENT):
             return True, prompt
         results = await self._hook_runner.execute(
