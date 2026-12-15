@@ -90,7 +90,7 @@ Orchestration cross-links: [`PRAISONAI_DEPLOY_MANIFEST.md`](PRAISONAI_DEPLOY_MAN
 | Install | Bots/Gateway |
 |---------|--------------|
 | `pip install praisonaiagents` | Protocols only |
-| `pip install praisonai-bot` | Standalone gateway + Telegram (`praisonai-bot gateway start`); `[bot]` adds Discord and Slack |
+| `pip install praisonai-bot` | Standalone gateway + Telegram polling (`praisonai-bot gateway start`); `[bot]` adds Discord, Slack and Telegram webhooks |
 | `pip install praisonai` | Full stack via dep + shims |
 | `pip install praisonai[bot]` | Alias → `praisonai-bot[bot]` |
 
