@@ -141,6 +141,55 @@ def test_activate_context_emitter_preserves_active_emitter_and_restores(monkeypa
     assert len(sink_instances[0].bridge.events) == 1
 
 
+def test_activate_context_emitter_refcounts_overlapping_runs(monkeypatch):
+    import contextvars
+
+    monkeypatch.setenv("PRAISONAI_OBSERVE", "langfuse")
+    sink_instances = _install_fake_langfuse_sink(monkeypatch)
+    from praisonaiagents.trace.context_events import (
+        ContextTraceEmitter,
+        set_context_emitter,
+    )
+
+    recorded = []
+
+    class RecordingSink:
+        def emit(self, event):
+            recorded.append(event)
+
+        def flush(self):
+            pass
+
+        def close(self):
+            pass
+
+    original_sink = RecordingSink()
+    active = ContextTraceEmitter(sink=original_sink, session_id="replay-overlap", enabled=True)
+    set_context_emitter(active)
+
+    ctx_a = contextvars.copy_context()
+    ctx_b = contextvars.copy_context()
+    activation_a = ctx_a.run(langfuse_obs.activate_context_emitter)
+    activation_b = ctx_b.run(langfuse_obs.activate_context_emitter)
+
+    assert activation_a is not None and activation_b is not None
+    assert activation_a.emitter is active and activation_b.emitter is active
+    key_a = ctx_a.run(lambda: langfuse_obs._active_run_key_var.get())
+    key_b = ctx_b.run(lambda: langfuse_obs._active_run_key_var.get())
+    assert key_a and key_b and key_a != key_b
+
+    ctx_a.run(activation_a.restore)
+    active.agent_start("Researcher")
+    assert len(recorded) == 1
+    assert len(sink_instances[0].bridge.events) == 1
+
+    ctx_b.run(activation_b.restore)
+    assert active._sink is original_sink
+    active.agent_end("Researcher")
+    assert len(recorded) == 2
+    assert len(sink_instances[0].bridge.events) == 1
+
+
 def test_observability_session_keeps_replay_recording_with_langfuse(monkeypatch, tmp_path):
     monkeypatch.setenv("PRAISONAI_OBSERVE", "langfuse")
     monkeypatch.setenv("PRAISONAI_TRACES_DIR", str(tmp_path))

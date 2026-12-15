@@ -10,11 +10,13 @@ Architecture:
 - Pattern: Protocol-driven design per AGENTS.md §4.1
 """
 
+import contextvars
 import json
 import logging
 import os
 import threading
 import time
+import uuid
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
@@ -340,6 +342,10 @@ _observability_lock = threading.Lock()
 _sink: Optional[LangfuseSink] = None
 _context_emitter: Optional[Any] = None
 _context_bridge: Optional[Any] = None
+_active_run_key_var: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "praisonai_langfuse_run_key", default=None
+)
+_fanout_attachments: Dict[int, Any] = {}
 
 
 class _ContextSinkFanout:
@@ -383,21 +389,34 @@ class _ContextSinkFanout:
                 logger.debug("Context trace sink close failed", exc_info=True)
 
 
+class _FanoutAttachment:
+    """Reference-counted Langfuse fanout attached to a shared active emitter."""
+
+    __slots__ = ("emitter", "previous_sink", "fanout", "refcount")
+
+    def __init__(self, emitter: Any, previous_sink: Any, fanout: Any) -> None:
+        self.emitter = emitter
+        self.previous_sink = previous_sink
+        self.fanout = fanout
+        self.refcount = 1
+
+
 class ContextEmitterActivation:
     """Handle returned from a run-scoped context-emitter installation.
 
     ``restore()`` undoes the installation without closing any sink: it resets
-    the contextvar token when Langfuse installed its own emitter, or restores
-    the previous sink on an already-active emitter that Langfuse fanned out to.
+    the contextvar token when Langfuse installed its own emitter, releases its
+    reference to a shared fanout attachment, and restores the previous sink
+    only after the last active run releases the emitter.
     """
 
     __slots__ = (
         "emitter",
         "_token",
-        "_wrapped_emitter",
-        "_previous_sink",
-        "_fanout",
+        "_attachment",
         "_reset_emitter",
+        "_run_key_token",
+        "_reset_run_key",
     )
 
     def __init__(
@@ -405,33 +424,22 @@ class ContextEmitterActivation:
         emitter: Any,
         *,
         token: Any = None,
-        wrapped_emitter: Any = None,
-        previous_sink: Any = None,
-        fanout: Any = None,
+        attachment: Any = None,
         reset_emitter: Any = None,
+        run_key_token: Any = None,
+        reset_run_key: Any = None,
     ) -> None:
         self.emitter = emitter
         self._token = token
-        self._wrapped_emitter = wrapped_emitter
-        self._previous_sink = previous_sink
-        self._fanout = fanout
+        self._attachment = attachment
         self._reset_emitter = reset_emitter
+        self._run_key_token = run_key_token
+        self._reset_run_key = reset_run_key
 
     def restore(self) -> None:
-        if self._wrapped_emitter is not None:
-            def _restore_sink() -> None:
-                if getattr(self._wrapped_emitter, "_sink", None) is self._fanout:
-                    self._wrapped_emitter._sink = self._previous_sink
-
-            lock = getattr(self._wrapped_emitter, "_lock", None)
-            if lock is not None:
-                with lock:
-                    _restore_sink()
-            else:
-                _restore_sink()
-            self._wrapped_emitter = None
-            self._previous_sink = None
-            self._fanout = None
+        if self._attachment is not None:
+            _release_fanout_attachment(self._attachment)
+            self._attachment = None
         if self._token is not None:
             try:
                 self._reset_emitter(self._token)
@@ -439,12 +447,12 @@ class ContextEmitterActivation:
                 # Finalized from a different context than the one that installed it.
                 logger.debug("Context emitter token belongs to another context", exc_info=True)
             self._token = None
-
-
-def _contains_sink(sink: Any, target: Any) -> bool:
-    if sink is target:
-        return True
-    return any(_contains_sink(child, target) for child in getattr(sink, "_sinks", ()))
+        if self._run_key_token is not None:
+            try:
+                self._reset_run_key(self._run_key_token)
+            except (LookupError, ValueError):
+                logger.debug("Langfuse run-key token belongs to another context", exc_info=True)
+            self._run_key_token = None
 
 
 def _get_context_bridge(sink: Any) -> Any:
@@ -479,20 +487,43 @@ def get_sink() -> Optional[LangfuseSink]:
         return _sink
 
 
-def activate_context_emitter() -> Optional[ContextEmitterActivation]:
-    """Install Langfuse context tracing for the current context.
+def _contains_sink(sink: Any, target: Any) -> bool:
+    if sink is target:
+        return True
+    return any(_contains_sink(child, target) for child in getattr(sink, "_sinks", ()))
 
-    Returns an activation handle whose ``restore()`` undoes the change, or
-    ``None`` when Langfuse is disabled/unavailable. Behaviour:
 
-    - No active emitter: install the cached Langfuse emitter (uses
-      ``sink.context_sink()`` so ContextEvents are bridged to ActionEvents).
-    - Our Langfuse emitter already active: reuse it, nothing to undo.
-    - Another enabled emitter active (e.g. the replay recorder): keep that
-      emitter and its sequence/session state, fan its sink out to both the
-      existing destination and the Langfuse bridge, and restore the previous
-      sink on ``restore()``.
-    """
+def _swap_emitter_sink(emitter: Any, new_sink: Any) -> None:
+    lock = getattr(emitter, "_lock", None)
+    if lock is not None:
+        with lock:
+            emitter._sink = new_sink
+    else:
+        emitter._sink = new_sink
+
+
+def _release_fanout_attachment(attachment: _FanoutAttachment) -> None:
+    with _observability_lock:
+        attachment.refcount -= 1
+        if attachment.refcount > 0:
+            return
+        emitter = attachment.emitter
+        if _fanout_attachments.get(id(emitter)) is attachment:
+            _fanout_attachments.pop(id(emitter), None)
+        lock = getattr(emitter, "_lock", None)
+
+        def _restore_sink() -> None:
+            if getattr(emitter, "_sink", None) is attachment.fanout:
+                emitter._sink = attachment.previous_sink
+
+        if lock is not None:
+            with lock:
+                _restore_sink()
+        else:
+            _restore_sink()
+
+
+def _activate_context_emitter(*, run_scoped: bool) -> Optional[ContextEmitterActivation]:
     sink = get_sink()
     if sink is None:
         return None
@@ -525,12 +556,29 @@ def activate_context_emitter() -> Optional[ContextEmitterActivation]:
     except Exception:  # noqa: BLE001 -- missing accessor on older cores
         current = None
 
+    run_key_token = None
+    reset_run_key = None
+    if run_scoped:
+        # Every activation gets its own identity so overlapping runs sharing an
+        # emitter (or the process-wide Langfuse sink) cannot overwrite each
+        # other's agent spans.
+        run_key_token = _active_run_key_var.set(uuid.uuid4().hex)
+        reset_run_key = _active_run_key_var.reset
+
+    def _make_activation(emitter: Any, **kwargs: Any) -> ContextEmitterActivation:
+        return ContextEmitterActivation(
+            emitter,
+            run_key_token=run_key_token,
+            reset_run_key=reset_run_key,
+            **kwargs,
+        )
+
     if current is langfuse_emitter:
-        return ContextEmitterActivation(langfuse_emitter)
+        return _make_activation(langfuse_emitter)
 
     if current is None or not getattr(current, "enabled", False):
         token = set_context_emitter(langfuse_emitter)
-        return ContextEmitterActivation(
+        return _make_activation(
             langfuse_emitter,
             token=token,
             reset_emitter=reset_context_emitter,
@@ -538,23 +586,44 @@ def activate_context_emitter() -> Optional[ContextEmitterActivation]:
 
     # Another active emitter owns this context (e.g. replay recorder). Keep its
     # sequence/session state intact and attach Langfuse via a sink fanout.
-    if not _contains_sink(getattr(current, "_sink", None), bridge):
-        previous_sink = getattr(current, "_sink", None)
-        if previous_sink is not None:
-            fanout = _ContextSinkFanout(previous_sink, bridge)
-            lock = getattr(current, "_lock", None)
-            if lock is not None:
-                with lock:
-                    current._sink = fanout
-            else:
-                current._sink = fanout
-            return ContextEmitterActivation(
-                current,
-                wrapped_emitter=current,
-                previous_sink=previous_sink,
-                fanout=fanout,
-            )
-    return ContextEmitterActivation(current)
+    previous_sink = getattr(current, "_sink", None)
+    attachment = None
+    if previous_sink is not None:
+        with _observability_lock:
+            if not _contains_sink(previous_sink, bridge):
+                fanout = _ContextSinkFanout(previous_sink, bridge)
+                _swap_emitter_sink(current, fanout)
+                if run_scoped:
+                    attachment = _FanoutAttachment(current, previous_sink, fanout)
+                    _fanout_attachments[id(current)] = attachment
+            elif run_scoped:
+                tracked = _fanout_attachments.get(id(current))
+                if (
+                    tracked is not None
+                    and tracked.emitter is current
+                    and _contains_sink(previous_sink, tracked.fanout)
+                ):
+                    tracked.refcount += 1
+                    attachment = tracked
+    return _make_activation(current, attachment=attachment)
+
+
+def activate_context_emitter() -> Optional[ContextEmitterActivation]:
+    """Install Langfuse context tracing for the current run context.
+
+    Returns an activation handle whose ``restore()`` undoes the change, or
+    ``None`` when Langfuse is disabled/unavailable. Behaviour:
+
+    - No active emitter: install the cached Langfuse emitter (uses
+      ``sink.context_sink()`` so ContextEvents are bridged to ActionEvents).
+    - Our Langfuse emitter already active: reuse it, attaching this run's
+      unique identity token.
+    - Another enabled emitter active (e.g. the replay recorder): keep that
+      emitter and its sequence/session state, fan its sink out to both the
+      existing destination and the Langfuse bridge, and restore the previous
+      sink only after the last overlapping run releases it.
+    """
+    return _activate_context_emitter(run_scoped=True)
 
 
 def install_context_emitter() -> Optional[Any]:
@@ -565,7 +634,7 @@ def install_context_emitter() -> Optional[Any]:
     an already-active context emitter; see :func:`activate_context_emitter` for
     the run-scoped handle used by observability teardown.
     """
-    activation = activate_context_emitter()
+    activation = _activate_context_emitter(run_scoped=False)
     return activation.emitter if activation is not None else None
 
 
@@ -582,6 +651,8 @@ def reset_langfuse_observability_for_tests() -> None:
         _sink = None
         _context_emitter = None
         _context_bridge = None
+        _fanout_attachments.clear()
+    _active_run_key_var.set(None)
 
 
 class _ContextToActionBridge:
@@ -594,7 +665,31 @@ class _ContextToActionBridge:
     
     def __init__(self, langfuse_sink: LangfuseSink):
         self._langfuse_sink = langfuse_sink
-    
+
+    @staticmethod
+    def _agent_identity(event: ContextEvent) -> str:
+        """Return a run-scoped agent id so overlapping runs cannot share spans.
+
+        The per-activation run key is the strongest identity; direct bridge
+        users fall back to the event's run_id or session_id.
+        """
+        agent_name = event.agent_name or "unknown-agent"
+        scope = (
+            _active_run_key_var.get()
+            or getattr(event, "run_id", None)
+            or getattr(event, "session_id", None)
+        )
+        return f"{scope}:{agent_name}" if scope else agent_name
+
+    @staticmethod
+    def _event_metadata(event: ContextEvent) -> Dict[str, Any]:
+        metadata = dict(event.data) if event.data else {}
+        if getattr(event, "run_id", None) is not None:
+            metadata.setdefault("run_id", event.run_id)
+        if getattr(event, "session_id", None):
+            metadata.setdefault("session_id", event.session_id)
+        return metadata
+
     def emit(self, event: ContextEvent) -> None:
         """Convert ContextEvent to ActionEvent and forward to LangfuseSink."""
         if not event:
@@ -604,14 +699,15 @@ class _ContextToActionBridge:
         action_event_type = self._map_context_to_action_type(event.event_type)
         if action_event_type is None:
             return  # Skip unmappable events
-        
+
+        metadata = self._event_metadata(event)
         # Convert to ActionEvent
         action_event = ActionEvent(
             event_type=action_event_type,
             timestamp=event.timestamp,
-            agent_id=event.agent_name,  # Use agent_name as agent_id for consistency
+            agent_id=self._agent_identity(event),
             agent_name=event.agent_name,
-            metadata=event.data,
+            metadata=metadata,
             status="completed",  # Default status for context events
             duration_ms=event.data.get("duration_ms", 0) if event.data else 0,
         )
@@ -627,7 +723,7 @@ class _ContextToActionBridge:
             action_event.tool_result_summary = event.data.get("response_content") if event.data else None
         elif event.event_type in [ContextEventType.AGENT_START, ContextEventType.AGENT_END]:
             action_event.metadata = {
-                **(event.data if event.data else {}),
+                **metadata,
                 "input": event.data.get("input") if event.data else None,
                 "output": event.data.get("output") if event.data else None,
             }

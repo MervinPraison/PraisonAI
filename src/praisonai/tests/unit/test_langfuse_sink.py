@@ -355,8 +355,8 @@ class TestContextToActionBridge:
         bridge = sink.context_sink()
         
         # First create agent span
-        sink._spans["test-agent-test-agent"] = MagicMock()
-        sink._traces["test-agent-test-agent"] = MagicMock()
+        sink._spans["test-session:test-agent-test-agent"] = MagicMock()
+        sink._traces["test-session:test-agent-test-agent"] = MagicMock()
         
         context_event = ContextEvent(
             event_type=ContextEventType.AGENT_END,
@@ -369,7 +369,7 @@ class TestContextToActionBridge:
         bridge.emit(context_event)
         
         # Should end the agent span
-        mock_span = sink._spans.get("test-agent-test-agent")
+        mock_span = sink._spans.get("test-session:test-agent-test-agent")
         if mock_span:
             mock_span.end.assert_called_once()
     
@@ -382,7 +382,7 @@ class TestContextToActionBridge:
         
         # Create parent agent span
         mock_parent_span = MagicMock()
-        sink._spans["test-agent-test-agent"] = mock_parent_span
+        sink._spans["test-session:test-agent-test-agent"] = mock_parent_span
         
         context_event = ContextEvent(
             event_type=ContextEventType.TOOL_CALL_START,
@@ -408,7 +408,7 @@ class TestContextToActionBridge:
         
         # Create tool span that should be ended
         mock_tool_span = MagicMock()
-        sink._tool_stacks[("test-agent-test-agent", "search")] = [mock_tool_span]
+        sink._tool_stacks[("test-session:test-agent-test-agent", "search")] = [mock_tool_span]
         
         context_event = ContextEvent(
             event_type=ContextEventType.TOOL_CALL_END,
@@ -431,7 +431,7 @@ class TestContextToActionBridge:
         
         # Create parent agent span
         mock_parent_span = MagicMock()
-        sink._spans["test-agent-test-agent"] = mock_parent_span
+        sink._spans["test-session:test-agent-test-agent"] = mock_parent_span
         
         context_event = ContextEvent(
             event_type=ContextEventType.LLM_REQUEST,
@@ -500,6 +500,61 @@ class TestContextToActionBridge:
         sink._client.flush.reset_mock()
         bridge.close()
         sink._client.flush.assert_not_called()
+
+
+    def test_bridge_scopes_overlapping_runs_by_activation_key(self):
+        """Two overlapping runs with the same agent name keep separate spans."""
+        from praisonai.observability import langfuse as langfuse_obs
+        from praisonaiagents.trace.context_events import ContextEvent, ContextEventType
+
+        sink = _make_sink_with_mock_client()
+        bridge = sink.context_sink()
+        span_a, span_b = MagicMock(), MagicMock()
+        sink._client.start_observation.side_effect = [span_a, span_b]
+
+        token_a = langfuse_obs._active_run_key_var.set("run-a")
+        try:
+            bridge.emit(ContextEvent(
+                event_type=ContextEventType.AGENT_START,
+                timestamp=time.time(),
+                session_id="shared-session",
+                agent_name="Researcher",
+                data={"input": "A"},
+            ))
+        finally:
+            langfuse_obs._active_run_key_var.reset(token_a)
+
+        token_b = langfuse_obs._active_run_key_var.set("run-b")
+        try:
+            bridge.emit(ContextEvent(
+                event_type=ContextEventType.AGENT_START,
+                timestamp=time.time(),
+                session_id="shared-session",
+                agent_name="Researcher",
+                data={"input": "B"},
+            ))
+        finally:
+            langfuse_obs._active_run_key_var.reset(token_b)
+
+        assert len(sink._spans) == 2
+        assert any("run-a" in key for key in sink._spans)
+        assert any("run-b" in key for key in sink._spans)
+
+        token_a = langfuse_obs._active_run_key_var.set("run-a")
+        try:
+            bridge.emit(ContextEvent(
+                event_type=ContextEventType.AGENT_END,
+                timestamp=time.time(),
+                session_id="shared-session",
+                agent_name="Researcher",
+                data={"output": "A done"},
+            ))
+        finally:
+            langfuse_obs._active_run_key_var.reset(token_a)
+
+        span_a.end.assert_called_once()
+        span_b.end.assert_not_called()
+        assert len(sink._spans) == 1
 
 
 # ---------------------------------------------------------------------------
