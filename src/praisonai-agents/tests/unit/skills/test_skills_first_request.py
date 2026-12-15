@@ -7,6 +7,8 @@ while the system prompt was assembled, after tools were snapshotted.
 """
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 import pytest
 
@@ -106,6 +108,70 @@ def test_disabled_skill_tools_still_advertise_without_reader(project, monkeypatc
     req = model.requests[0]
     assert SKILL_NAME in (req.system_prompt or "")
     assert "read_file" not in req.tool_names
+
+
+def test_discovery_offers_only_the_reader_by_default(project):
+    path = project / "SKILL.md"
+    path.write_text(
+        f"---\nname: {SKILL_NAME}\ndescription: Project playbook.\n"
+        "allowed-tools: run_skill_script\n---\nBody text.\n",
+        encoding="utf-8",
+    )
+    model = ScriptedModel(["ok"])
+    agent = Agent(instructions="Helper.", llm=model, skills=SkillsConfig(auto_discover=True))
+
+    agent.start("first")
+
+    assert SKILL_NAME in model.requests[0].system_prompt
+    assert model.requests[0].tool_names == ("read_file",)
+
+
+def test_skill_initialization_is_shared_across_threads(project, monkeypatch):
+    from praisonaiagents.skills import SkillManager
+
+    entered = Event()
+    release = Event()
+    second_started = Event()
+    discover = SkillManager.discover
+
+    def paused_discovery(manager, *args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return discover(manager, *args, **kwargs)
+
+    monkeypatch.setattr(SkillManager, "discover", paused_discovery)
+    agent = Agent(instructions="Helper.", llm=ScriptedModel(["ok"]), skills=SkillsConfig(auto_discover=True))
+
+    def inspect_skills(started=None):
+        if started is not None:
+            started.set()
+        return agent.get_skills_prompt()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(inspect_skills)
+        try:
+            assert entered.wait(5)
+            second = executor.submit(inspect_skills, second_started)
+            assert second_started.wait(5)
+            with pytest.raises(TimeoutError):
+                second.result(timeout=0.2)
+        finally:
+            release.set()
+        assert SKILL_NAME in first.result(timeout=5)
+        assert SKILL_NAME in second.result(timeout=5)
+    assert [tool.__name__ for tool in agent.tools] == ["read_file"]
+
+
+def test_stream_and_astart_include_skills_on_first_request(project):
+    for asynchronous in (False, True):
+        model = ScriptedModel(["ok"])
+        agent = Agent(instructions="Helper.", llm=model, skills=SkillsConfig(auto_discover=True))
+        if asynchronous:
+            asyncio.run(agent.astart("first"))
+        else:
+            list(agent.start("first", stream=True))
+        assert SKILL_NAME in model.requests[0].system_prompt
+        assert model.requests[0].tool_names == ("read_file",)
 
 
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])

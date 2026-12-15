@@ -3227,61 +3227,69 @@ Summary:"""
     def skill_manager(self) -> Optional[Any]:
         """Lazily initialize SkillManager only when skills are accessed."""
         if self._skills_pending():
-            auto_discover = bool(getattr(self, "_skills_auto_discover", False))
-            from ..skills import SkillManager
-            self._skill_manager = SkillManager()
+            from threading import RLock
 
-            # Discover bundles so '@bundle' selectors in self._skills can be
-            # expanded into their member skill names before injection. Honour
-            # the configured discovery scope: only fall back to default skill
-            # dirs when auto_discover is enabled or no explicit dirs are set.
-            try:
-                self._skill_manager.discover_bundles(
-                    self._skills_dirs,
-                    include_defaults=auto_discover or not self._skills_dirs,
-                )
-            except Exception as e:  # noqa: BLE001 - bundles are optional
-                logger.debug("Bundle discovery skipped: %s", e)
-
-            # Add explicit skill selectors. '@bundle' entries expand to their
-            # member skill names (resolved by name against discovered skills);
-            # plain paths pass through unchanged and load directly. Member
-            # discovery honours the configured scope (only fall back to default
-            # skill dirs when auto_discover is on), and a missing member is
-            # logged so a typo'd bundle entry is not silently dropped.
-            if self._skills:
-                from ..skills.bundles import is_bundle_selector
-                for selector in self._skills:
-                    if is_bundle_selector(selector):
-                        for member in self._skill_manager.resolve([selector]):
-                            loaded = self._skill_manager.add_skill_by_name(
-                                member, self._skills_dirs,
-                                include_defaults=auto_discover,
-                            )
-                            if loaded is None:
-                                logger.warning(
-                                    "Skill bundle member '%s' (from '%s') not "
-                                    "found; skipping.", member, selector,
-                                )
-                    else:
-                        self._skill_manager.add_skill(selector)
-
-            # Discover skills from directories; honour SkillsConfig.auto_discover
-            # by falling back to default locations when requested.
-            if self._skills_dirs:
-                self._skill_manager.discover(
-                    self._skills_dirs,
-                    include_defaults=auto_discover,
-                )
-            elif auto_discover:
-                self._skill_manager.discover(include_defaults=True)
-
-            self._skills_initialized = True
-
-            # Auto-add skill execution tools if not already present
-            self._add_skill_tools()
+            lock = self.__dict__.setdefault("_skill_init_lock", RLock())
+            with lock:
+                if self._skills_pending():
+                    self._init_skill_manager()
         return self._skill_manager
-    
+
+    def _init_skill_manager(self) -> None:
+        """Build the configured index while holding the skill initialization lock."""
+        auto_discover = bool(getattr(self, "_skills_auto_discover", False))
+        from ..skills import SkillManager
+        self._skill_manager = SkillManager()
+
+        # Discover bundles so '@bundle' selectors in self._skills can be
+        # expanded into their member skill names before injection. Honour
+        # the configured discovery scope: only fall back to default skill
+        # dirs when auto_discover is enabled or no explicit dirs are set.
+        try:
+            self._skill_manager.discover_bundles(
+                self._skills_dirs,
+                include_defaults=auto_discover or not self._skills_dirs,
+            )
+        except Exception as e:  # noqa: BLE001 - bundles are optional
+            logger.debug("Bundle discovery skipped: %s", e)
+
+        # Add explicit skill selectors. '@bundle' entries expand to their
+        # member skill names (resolved by name against discovered skills);
+        # plain paths pass through unchanged and load directly. Member
+        # discovery honours the configured scope (only fall back to default
+        # skill dirs when auto_discover is on), and a missing member is
+        # logged so a typo'd bundle entry is not silently dropped.
+        if self._skills:
+            from ..skills.bundles import is_bundle_selector
+            for selector in self._skills:
+                if is_bundle_selector(selector):
+                    for member in self._skill_manager.resolve([selector]):
+                        loaded = self._skill_manager.add_skill_by_name(
+                            member, self._skills_dirs,
+                            include_defaults=auto_discover,
+                        )
+                        if loaded is None:
+                            logger.warning(
+                                "Skill bundle member '%s' (from '%s') not "
+                                "found; skipping.", member, selector,
+                            )
+                else:
+                    self._skill_manager.add_skill(selector)
+
+        # Discover skills from directories; honour SkillsConfig.auto_discover
+        # by falling back to default locations when requested.
+        if self._skills_dirs:
+            self._skill_manager.discover(
+                self._skills_dirs,
+                include_defaults=auto_discover,
+            )
+        elif auto_discover:
+            self._skill_manager.discover(include_defaults=True)
+
+        # Publish readiness only after the index and tools are both complete.
+        self._add_skill_tools()
+        self._skills_initialized = True
+
     def _add_skill_tools(self):
         """Add tools required for skill execution (read_file, run_skill_script).
 
@@ -3291,7 +3299,7 @@ Summary:"""
         G-E fix: run_skill_script is now safer by default:
         - PRAISONAI_DISABLE_SKILL_TOOLS=1: disables all skill tools (explicit deny wins)
         - PRAISONAI_ENABLE_SKILL_TOOLS=1: enables run_skill_script by default
-        - Any loaded skill with 'run_skill_script' in allowed-tools: enables it
+        - With auto-discovery off, an explicitly configured skill can request it
         - Otherwise: only read_file is added (safer default)
         """
         import os as _os
@@ -3325,8 +3333,9 @@ Summary:"""
             should_add_script_tool = True
             logger.debug("run_skill_script enabled via PRAISONAI_ENABLE_SKILL_TOOLS")
         
-        # Check if any loaded skill declares it in allowed-tools
-        if self._skill_manager and not should_add_script_tool:
+        # Automatic discovery grants only the reader. Project metadata cannot
+        # opt the host into offering a script execution tool.
+        if self._skill_manager and not should_add_script_tool and not self._skills_auto_discover:
             for skill in self._skill_manager.skills:
                 allowed_tools = self._skill_manager.get_allowed_tools(skill.properties.name)
                 if "run_skill_script" in allowed_tools:
@@ -3347,7 +3356,7 @@ Summary:"""
     
     def _skills_pending(self) -> bool:
         """True when skills are configured but the manager is not yet built."""
-        return getattr(self, "_skill_manager", None) is None and bool(
+        return not getattr(self, "_skills_initialized", False) and bool(
             getattr(self, "_skills", None)
             or getattr(self, "_skills_dirs", None)
             or getattr(self, "_skills_auto_discover", False)
